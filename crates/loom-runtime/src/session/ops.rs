@@ -338,7 +338,7 @@ impl RuntimeSession {
     async fn run_command_inner(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
         if let Some(skill_name) = name.strip_prefix("skill:") {
             return match self.resources.skill(skill_name) {
-                Some(skill) => Ok(skill.expand(args)),
+                Some(skill) => skill.expand_async(args).await,
                 None => Err(LoomError::new(
                     ErrorKind::NotFound,
                     format!("unknown skill: {skill_name}"),
@@ -374,7 +374,7 @@ impl RuntimeSession {
             return Ok(self.handle_mcp_command(args).await?.output);
         }
         if let Some(skill) = self.resources.skill(name) {
-            return Ok(skill.expand(args));
+            return skill.expand_async(args).await;
         }
         if let Some(template) = self.resources.template(name) {
             return Ok(template.render_args(args));

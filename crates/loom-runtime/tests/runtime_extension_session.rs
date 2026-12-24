@@ -207,11 +207,16 @@ async fn extension_host_merges_resources_runs_discovery_and_aligns_scope_identit
     assert!(tool_names(&session).contains(&"ext-marker-tool".to_string()));
     assert_eq!(session.hooks().len(), 1);
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().body,
+        session
+            .resources()
+            .skill("ext-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Extension body."
     );
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().source,
+        session.resources().skill("ext-skill").unwrap().source(),
         ResourceSource::Extension
     );
     assert_eq!(
@@ -219,7 +224,12 @@ async fn extension_host_merges_resources_runs_discovery_and_aligns_scope_identit
         "Template $1"
     );
     assert_eq!(
-        session.resources().skill("hook-skill").unwrap().body,
+        session
+            .resources()
+            .skill("hook-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Hook body."
     );
     assert_eq!(
@@ -320,7 +330,12 @@ async fn discovery_runs_without_config_dir_and_reload_uses_changed_resources() {
         "missing config_dir must not promote workspace to user config dir"
     );
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().body,
+        session
+            .resources()
+            .skill("ext-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Version one."
     );
     assert!(session.resources().skill("hook-skill").is_some());
@@ -335,7 +350,12 @@ async fn discovery_runs_without_config_dir_and_reload_uses_changed_resources() {
     assert!(session.reload_extensions());
     assert_eq!(discovery.calls.load(Ordering::SeqCst), 2);
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().body,
+        session
+            .resources()
+            .skill("ext-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Version two."
     );
     assert_eq!(session.extension_infos().0, 2);
@@ -369,7 +389,12 @@ async fn reload_discovers_packages_dirs_and_validates_entries() {
     assert!(session.resources().skill("alpha-skill").is_some());
     assert!(session.resources().skill("beta-skill").is_some());
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().body,
+        session
+            .resources()
+            .skill("ext-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Version two."
     );
     let calls = validator.calls.lock().unwrap().clone();

@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use loom_core::LoomError;
@@ -152,11 +152,16 @@ fn package_layer_discovers_user_and_trusted_project_roots_with_custom_state_dir(
     let layer = discover_package_layer(&layout, PackageLayerOptions::new(false));
     assert_eq!(layer.dirs, vec![user_dir.clone()]);
     assert_eq!(
-        layer.resources.skill("user-skill").unwrap().body,
+        layer
+            .resources
+            .skill("user-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "User body."
     );
     assert_eq!(
-        layer.resources.skill("user-skill").unwrap().source,
+        layer.resources.skill("user-skill").unwrap().source(),
         ResourceSource::User
     );
     assert!(layer.resources.skill("project-skill").is_none());
@@ -174,7 +179,7 @@ fn package_layer_discovers_user_and_trusted_project_roots_with_custom_state_dir(
             .resources
             .skill("project-skill")
             .unwrap()
-            .source,
+            .source(),
         ResourceSource::Project
     );
     assert!(trusted_layer.resources.skill("decoy-skill").is_none());
@@ -245,7 +250,12 @@ async fn package_layer_uses_lockfile_and_semver_active_version() {
     let locked = discover_package_layer(&layout, PackageLayerOptions::new(true));
     assert_eq!(locked.dirs, vec![installed_dir.clone()]);
     assert_eq!(
-        locked.resources.skill("versioned-skill").unwrap().body,
+        locked
+            .resources
+            .skill("versioned-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Installed body."
     );
 
@@ -401,15 +411,12 @@ fn package_layer_rejects_invalid_packages_and_satisfies_capability_fixed_point()
     );
 
     let mut base = ResourceSet::default();
-    base.skills.push(loom_resources::Skill {
-        name: "base-skill".to_string(),
-        description: "Base".to_string(),
-        body: "Base body.".to_string(),
-        source: ResourceSource::User,
-        path: PathBuf::from("/base/SKILL.md"),
-        disable_model_invocation: false,
-        allowed_tools: None,
-    });
+    base.skills.push(loom_resources::Skill::inline(
+        "base-skill",
+        "Base",
+        "Base body.",
+        loom_resources::SkillOrigin::inline(loom_resources::SkillOriginScope::User, "base-skill"),
+    ));
 
     let layer = discover_package_layer(
         &layout,
@@ -425,7 +432,12 @@ fn package_layer_rejects_invalid_packages_and_satisfies_capability_fixed_point()
     assert!(layer.resources.skill("consumer-skill").is_some());
     assert!(layer.resources.skill("base-consumer-skill").is_some());
     assert_eq!(
-        layer.resources.skill("z-provider-skill").unwrap().body,
+        layer
+            .resources
+            .skill("z-provider-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Provider body."
     );
     assert!(layer.resources.skill("needs-missing-skill").is_none());
@@ -520,11 +532,16 @@ async fn package_layer_includes_explicit_dirs_and_injects_validator() {
     );
     assert_eq!(layer.dirs, vec![extra.clone()]);
     assert_eq!(
-        layer.resources.skill("extra-skill").unwrap().body,
+        layer
+            .resources
+            .skill("extra-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Extra body."
     );
     assert_eq!(
-        layer.resources.skill("extra-skill").unwrap().source,
+        layer.resources.skill("extra-skill").unwrap().source(),
         ResourceSource::Extension
     );
     assert_eq!(calls.lock().unwrap().as_slice(), ["extra-pkg"]);
@@ -657,8 +674,8 @@ resource_filters = ["!skills/hidden*", "!prompts/dropped*"]
         .resources
         .skill("visible-skill")
         .expect("visible packaged skill");
-    assert_eq!(visible.body, "Visible body.");
-    assert_eq!(visible.source, ResourceSource::Project);
+    assert_eq!(visible.read_body_sync().unwrap(), "Visible body.");
+    assert_eq!(visible.source(), ResourceSource::Project);
     assert!(layer.resources.skill("hidden-skill").is_none());
     let template = layer.resources.template("shown").expect("packaged prompt");
     assert_eq!(template.description.as_deref(), Some("Shown prompt"));

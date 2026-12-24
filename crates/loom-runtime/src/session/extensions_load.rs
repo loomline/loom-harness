@@ -114,10 +114,12 @@ pub(crate) fn discover_package_layer_for(
     capabilities: HostCapabilities,
     validator: Option<Arc<dyn PackageValidator>>,
     extra_dirs: Vec<PathBuf>,
+    filters: &loom_resources::ResourceFilterSet,
 ) -> PackageLayer {
     let mut options = PackageLayerOptions::new(config.trust_project)
         .with_base_resources(base.clone())
-        .with_host_capabilities(capabilities);
+        .with_host_capabilities(capabilities)
+        .with_filters(filters.clone());
     if !extra_dirs.is_empty() {
         options = options.with_extra_package_dirs(extra_dirs);
     }
@@ -244,6 +246,7 @@ fn discover_packages(
             capabilities.clone(),
             inputs.services.package_validator(),
             extra_package_dirs(inputs.hooks),
+            &inputs.hooks.resource_filters,
         );
         (layer.dirs, layer.resources, layer.subagents)
     }

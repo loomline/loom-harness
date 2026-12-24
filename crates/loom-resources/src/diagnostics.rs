@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::filter::ResourceKind;
+use crate::model::SkillOrigin;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +34,8 @@ pub enum ResourceDiagnosticCode {
     MissingSkillFile,
     MetadataTruncated,
     UntrustedSkipped,
+    NoEntryPoint,
+    BodyTooLarge,
     Other,
 }
 
@@ -44,6 +47,8 @@ impl ResourceDiagnosticCode {
             Self::MissingSkillFile => "missing_skill_file",
             Self::MetadataTruncated => "metadata_truncated",
             Self::UntrustedSkipped => "untrusted_skipped",
+            Self::NoEntryPoint => "no_entry_point",
+            Self::BodyTooLarge => "body_too_large",
             Self::Other => "other",
         }
     }
@@ -179,6 +184,72 @@ impl ResourceDiagnostic {
             replaced_path: None,
             message: message.into(),
         }
+    }
+
+    pub fn skill_collision(
+        name: impl Into<String>,
+        winner: &SkillOrigin,
+        loser: &SkillOrigin,
+    ) -> Self {
+        let name = name.into();
+        let winner_path = winner.diagnostic_path();
+        let loser_path = loser.diagnostic_path();
+        let winner_label = format_origin_label(winner, &winner_path);
+        let loser_label = format_origin_label(loser, &loser_path);
+        let message = format!("skill `{name}` at {winner_label} overrides {loser_label}");
+        Self {
+            code: ResourceDiagnosticCode::Collision,
+            severity: ResourceDiagnosticSeverity::Warning,
+            kind: Some(ResourceKind::Skill),
+            name: Some(name),
+            path: winner_path,
+            replaced_path: Some(loser_path),
+            message,
+        }
+    }
+
+    pub fn no_entry_point(name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        let name = name.into();
+        let message = format!(
+            "skill `{name}` disables both model invocation and slash command invocation; it has no active entry point"
+        );
+        Self {
+            code: ResourceDiagnosticCode::NoEntryPoint,
+            severity: ResourceDiagnosticSeverity::Warning,
+            kind: Some(ResourceKind::Skill),
+            name: Some(name),
+            path: path.into(),
+            replaced_path: None,
+            message,
+        }
+    }
+
+    pub fn body_too_large(
+        name: impl Into<String>,
+        path: impl Into<PathBuf>,
+        body_bytes: usize,
+        body_lines: usize,
+    ) -> Self {
+        let name = name.into();
+        let message = format!(
+            "skill `{name}` body is large ({body_bytes} bytes, {body_lines} lines); consider keeping skill bodies concise or splitting references"
+        );
+        Self {
+            code: ResourceDiagnosticCode::BodyTooLarge,
+            severity: ResourceDiagnosticSeverity::Warning,
+            kind: Some(ResourceKind::Skill),
+            name: Some(name),
+            path: path.into(),
+            replaced_path: None,
+            message,
+        }
+    }
+}
+
+fn format_origin_label(origin: &SkillOrigin, path: &Path) -> String {
+    match &origin.provider_id {
+        Some(provider) => format!("{} (provider: {provider})", path.display()),
+        None => path.display().to_string(),
     }
 }
 

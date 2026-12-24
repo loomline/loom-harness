@@ -1,8 +1,8 @@
 //! Deterministic, budget-bounded S0 skill metadata index rendering with fair
 //! two-phase degradation (`full -> name-only -> omitted`).
 
+use crate::model::{SKILL_PATH_GUIDANCE, Skill};
 use crate::options::SkillsMetadataRender;
-use crate::resources::{SKILL_PATH_GUIDANCE, Skill};
 use crate::validate::normalize_skill_description;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,34 +284,42 @@ pub(crate) fn render_skills_metadata(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
     use super::*;
-    use crate::discovery::EXTENSION_VIRTUAL_PATH;
-    use crate::resources::ResourceSource;
+    use crate::model::{SkillBodySource, SkillOrigin, SkillOriginScope};
 
     fn disk_skill(name: &str, description: &str) -> Skill {
+        let dir = PathBuf::from(format!("/skills/{name}"));
+        let skill_md = dir.join("SKILL.md");
         Skill {
             name: name.to_string(),
             description: description.to_string(),
-            body: "body".to_string(),
-            source: ResourceSource::User,
-            path: PathBuf::from(format!("/skills/{name}/SKILL.md")),
-            disable_model_invocation: false,
+            license: None,
+            compatibility: None,
+            metadata: BTreeMap::new(),
             allowed_tools: None,
+            extra: BTreeMap::new(),
+            disable_model_invocation: false,
+            disable_slash_command: false,
+            origin: SkillOrigin::file(SkillOriginScope::User, &skill_md),
+            body_source: SkillBodySource::File {
+                skill_md,
+                bundle_root: Some(dir),
+                frontmatter_digest: String::new(),
+                integrity: None,
+            },
         }
     }
 
     fn inline_skill(name: &str, description: &str) -> Skill {
-        Skill {
-            name: name.to_string(),
-            description: description.to_string(),
-            body: "body".to_string(),
-            source: ResourceSource::Extension,
-            path: PathBuf::from(EXTENSION_VIRTUAL_PATH),
-            disable_model_invocation: false,
-            allowed_tools: None,
-        }
+        Skill::inline(
+            name,
+            description,
+            "body",
+            SkillOrigin::inline(SkillOriginScope::Extension, "test-ext"),
+        )
     }
 
     #[test]

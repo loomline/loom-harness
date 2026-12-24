@@ -11,12 +11,12 @@ async fn installed_package_loads_extension_and_bundled_resources() {
         "demo-pkg",
         "1.0.0",
         &["tool:register"],
-        &["skills/guide", "skills/inline.md"],
+        &["skills/pkg-guide", "skills/inline.md"],
         &["prompts/review.md"],
         PACKAGE_TOOL,
     );
     write_file(
-        &source.join("skills/guide/SKILL.md"),
+        &source.join("skills/pkg-guide/SKILL.md"),
         "---\nname: pkg-guide\ndescription: Package guide\n---\nUse the package guide.\n",
     );
     write_file(
@@ -49,7 +49,7 @@ async fn installed_package_loads_extension_and_bundled_resources() {
     let resources = session.resources().clone();
     let guide = resources.skill("pkg-guide").expect("bundled dir skill");
     assert_eq!(guide.description, "Package guide");
-    assert_eq!(guide.body, "Use the package guide.");
+    assert_eq!(guide.read_body_sync().unwrap(), "Use the package guide.");
     let inline = resources.skill("pkg-inline").expect("bundled file skill");
     assert_eq!(inline.description, "Inline skill");
     let review = resources.template("review").expect("bundled prompt");
@@ -80,7 +80,7 @@ async fn installed_package_loads_extension_and_bundled_resources() {
 
     let guide_output = session.run_command("pkg-guide", "").await.unwrap();
     assert!(guide_output.contains("Skill directory:"), "{guide_output}");
-    assert!(guide_output.contains("skills/guide"), "{guide_output}");
+    assert!(guide_output.contains("skills/pkg-guide"), "{guide_output}");
     assert!(
         guide_output.contains("Use the package guide."),
         "{guide_output}"

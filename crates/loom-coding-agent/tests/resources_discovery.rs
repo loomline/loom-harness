@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use loom_coding_agent::config::Config;
 use loom_coding_agent::session::{CodingSession, SessionOptions};
-use loom_resources::{EXTENSION_VIRTUAL_PATH, ResourceSource};
+use loom_resources::{ResourceSource, SkillOriginScope};
 use loom_testing::ScriptedProvider;
 use tempfile::tempdir;
 
@@ -76,7 +76,7 @@ async fn lua_resource_discovery_contributes_extension_resources_and_overrides() 
     let (_dir, workspace, config_dir) = workspace_and_config_dir();
     write_skill(
         &config_dir,
-        "shared",
+        "shared-skill",
         "shared-skill",
         "Disk description",
         "DISK BODY",
@@ -135,17 +135,18 @@ end)
     );
 
     let shared = resources.skill("shared-skill").expect("shared skill");
-    assert_eq!(shared.body, "B BODY");
+    assert_eq!(shared.read_body_sync().unwrap(), "B BODY");
     assert_eq!(shared.description, "From B");
-    assert_eq!(shared.source, ResourceSource::Extension);
-    assert_eq!(shared.path, PathBuf::from(EXTENSION_VIRTUAL_PATH));
+    assert_eq!(shared.source(), ResourceSource::Extension);
+    assert_eq!(shared.origin.scope, SkillOriginScope::Extension);
+    assert!(shared.filesystem_directory().is_none());
     assert_eq!(
-        resources.skill("only-a").unwrap().source,
+        resources.skill("only-a").unwrap().source(),
         ResourceSource::Extension
     );
     let disk = resources.skill("disk-only").unwrap();
-    assert_eq!(disk.source, ResourceSource::User);
-    assert_eq!(disk.body, "KEEP");
+    assert_eq!(disk.source(), ResourceSource::User);
+    assert_eq!(disk.read_body_sync().unwrap(), "KEEP");
 
     let prompt = resources.template("shared").expect("shared prompt");
     assert_eq!(prompt.body, "B $1");
@@ -180,7 +181,12 @@ end)
 "##,
     );
     let session = session_with(&workspace, test_config(true, vec![]), &config_dir);
-    let body = session.resources().skill("ctx-skill").unwrap().body.clone();
+    let body = session
+        .resources()
+        .skill("ctx-skill")
+        .unwrap()
+        .read_body_sync()
+        .unwrap();
     assert_eq!(
         body,
         format!("{}|{}|true", workspace.display(), config_dir.display()),
@@ -192,8 +198,8 @@ end)
         .resources()
         .skill("ctx-skill")
         .unwrap()
-        .body
-        .clone();
+        .read_body_sync()
+        .unwrap();
     assert!(body.ends_with("|false"), "{body}");
 }
 
@@ -231,7 +237,14 @@ end)
     );
     let session = session_with(&workspace, test_config(true, vec![]), &config_dir);
     let resources = session.resources();
-    assert_eq!(resources.skill("good-one").unwrap().body, "GOOD");
+    assert_eq!(
+        resources
+            .skill("good-one")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
+        "GOOD"
+    );
     assert_eq!(
         resources.theme("good-theme").unwrap().data["accent"],
         "green"
@@ -267,8 +280,14 @@ end)
 #[tokio::test]
 async fn config_filters_hide_user_and_extension_resources_and_survive_reload() {
     let (_dir, workspace, config_dir) = workspace_and_config_dir();
-    write_skill(&config_dir, "keep", "keep-skill", "Keep", "KEEP");
-    write_skill(&config_dir, "hidden", "hidden-skill", "Hidden", "HIDE");
+    write_skill(&config_dir, "keep-skill", "keep-skill", "Keep", "KEEP");
+    write_skill(
+        &config_dir,
+        "hidden-skill",
+        "hidden-skill",
+        "Hidden",
+        "HIDE",
+    );
     write_prompt(&config_dir, "keep.md", "Keep", "KEEP");
     write_prompt(&config_dir, "secret.md", "Secret", "SECRET");
     write_theme(&config_dir, "keep.json", "keep-theme", "#111111");
@@ -316,7 +335,14 @@ end)
     assert!(resources.template("secret").is_none());
     assert!(resources.theme("keep-theme").is_some());
     assert!(resources.theme("dark-theme").is_none());
-    assert_eq!(resources.skill("dynamic-skill").unwrap().body, "V1");
+    assert_eq!(
+        resources
+            .skill("dynamic-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
+        "V1"
+    );
     assert!(resources.skill("extension-hidden").is_none());
     assert!(resources.template("extension-secret").is_none());
     assert!(resources.theme("extension-dark").is_none());
@@ -336,7 +362,14 @@ end)
     );
     assert!(session.reload_extensions());
     let resources = session.resources();
-    assert_eq!(resources.skill("dynamic-skill").unwrap().body, "V2");
+    assert_eq!(
+        resources
+            .skill("dynamic-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
+        "V2"
+    );
     assert!(resources.skill("hidden-skill").is_none());
     assert!(resources.template("secret").is_none());
     assert!(resources.theme("dark-theme").is_none());

@@ -62,10 +62,11 @@ pub use loom_providers::{
     ProviderAuthSpec, ProviderConfig, ProviderFactory, ProviderSpec, WireAdapter, WireApi,
 };
 pub use loom_resources::{
-    DEFAULT_SKILLS_METADATA_MAX_BYTES, DefaultResourceLoader, ResourceDiagnostic,
-    ResourceDiagnosticCode, ResourceDiagnosticSeverity, ResourceLoadOptions, ResourceLoader,
-    ResourceSet, ResourceSource, Skill, SkillDirSpec, SkillsMetadataRender, Theme,
-    load_resources_with_options,
+    DEFAULT_SKILLS_METADATA_MAX_BYTES, DefaultResourceLoader, FileIntegrity, InlineSkillInput,
+    ResourceDiagnostic, ResourceDiagnosticCode, ResourceDiagnosticSeverity, ResourceLoadOptions,
+    ResourceLoader, ResourceSet, ResourceSource, Skill, SkillBodyProvider, SkillBodySource,
+    SkillBuilder, SkillDefinition, SkillDirSpec, SkillOrigin, SkillOriginScope,
+    SkillSourceLocation, SkillTrust, SkillsMetadataRender, Theme, load_resources_with_options,
 };
 #[cfg(feature = "packages")]
 pub use loom_runtime::PackageValidator;

@@ -792,8 +792,7 @@ impl AbiResourceDiscoveryHook for RecordingAbiDiscoveryHook {
                 name: "hook-skill".to_string(),
                 description: "Hook skill".to_string(),
                 body: "Hook body.".to_string(),
-                disable_model_invocation: false,
-                allowed_tools: None,
+                ..SkillContribution::default()
             }],
             templates: vec![PromptContribution {
                 name: "hook-template".to_string(),

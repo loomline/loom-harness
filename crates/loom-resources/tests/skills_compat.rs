@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,8 +11,9 @@ use loom_resources::{
     DEFAULT_SKILLS_METADATA_MAX_BYTES, DefaultResourceLoader, DiscoveredResources,
     ResourceDiagnostic, ResourceDiagnosticCode, ResourceDiagnosticSeverity,
     ResourceDiscoveryContext, ResourceDiscoveryHook, ResourceFilterSet, ResourceKind,
-    ResourceLoadOptions, ResourceLoader, ResourceSource, Skill, SkillContribution, SkillDirSpec,
-    apply_discovery_hooks, load_package_resources, load_resources_with_options,
+    ResourceLoadOptions, ResourceLoader, ResourceSource, Skill, SkillBodySource, SkillContribution,
+    SkillDirSpec, SkillOrigin, SkillOriginScope, apply_discovery_hooks, load_package_resources,
+    load_resources_with_options,
 };
 
 fn write_file(path: &Path, content: &str) {
@@ -64,7 +66,7 @@ fn yaml_frontmatter_supports_multiline_escapes_unknown_fields_and_strict_bool() 
     let rich = set.skill("rich").unwrap();
     assert_eq!(rich.description, "Line one\nLine two\n");
     assert!(rich.disable_model_invocation);
-    assert_eq!(rich.body, "Body text");
+    assert_eq!(rich.read_body_sync().unwrap(), "Body text");
     assert!(!set.has_model_invocable_skills());
     assert_eq!(set.skills_metadata_body(), None);
 
@@ -87,7 +89,7 @@ fn yaml_frontmatter_supports_multiline_escapes_unknown_fields_and_strict_bool() 
     assert!(
         set.errors
             .iter()
-            .any(|e| e.path.ends_with("empty-fm/SKILL.md") && e.message.contains("name"))
+            .any(|e| e.path.ends_with("empty-fm/SKILL.md") && e.message.contains("description"))
     );
     assert!(
         set.errors
@@ -108,12 +110,33 @@ fn agents_skills_precedence_trust_gating_dedup_and_helper_dirs() {
     let project_layout = workspace.join(".state/skills");
     let user_layout = config.join("skills");
 
-    write_skill(&user_layout, "s", "shared", "user-layout", "", "u0");
-    write_skill(&user_agents, "s", "shared", "user-agents", "", "u1");
-    write_skill(&user_extra, "s", "shared", "user-extra", "", "u2");
-    write_skill(&project_layout, "s", "shared", "project-layout", "", "p0");
-    write_skill(&project_agents, "s", "shared", "project-agents", "", "p1");
-    write_skill(&project_extra, "s", "shared", "project-extra", "", "p2");
+    write_skill(&user_agents, "shared", "shared", "user-agents", "", "u0");
+    write_skill(&user_layout, "shared", "shared", "user-layout", "", "u1");
+    write_skill(&user_extra, "shared", "shared", "user-extra", "", "u2");
+    write_skill(
+        &project_agents,
+        "shared",
+        "shared",
+        "project-agents",
+        "",
+        "p0",
+    );
+    write_skill(
+        &project_layout,
+        "shared",
+        "shared",
+        "project-layout",
+        "",
+        "p1",
+    );
+    write_skill(
+        &project_extra,
+        "shared",
+        "shared",
+        "project-extra",
+        "",
+        "p2",
+    );
 
     // Helper dirs starting with `.` or `_` must be ignored without errors.
     write_file(&project_agents.join(".git/config"), "ignored");
@@ -166,14 +189,16 @@ fn agents_skills_precedence_trust_gating_dedup_and_helper_dirs() {
         untrusted.diagnostics
     );
 
-    // Trusted: full precedence chain + 5 collisions for `shared`.
+    // Trusted: full symmetric precedence chain + 5 collisions for `shared`:
+    // user-agents < user-layout < user-extra < project-agents < project-layout < project-extra.
     let trusted = DefaultResourceLoader::with_options(options).load(&layout, true);
     let shared = trusted.skill("shared").unwrap();
-    let canonical_project_extra_skill = fs::canonicalize(project_extra.join("s/SKILL.md")).unwrap();
-    let canonical_project_agents_skill =
-        fs::canonicalize(project_agents.join("s/SKILL.md")).unwrap();
+    let canonical_project_extra_skill =
+        fs::canonicalize(project_extra.join("shared/SKILL.md")).unwrap();
+    let canonical_project_layout_skill =
+        fs::canonicalize(project_layout.join("shared/SKILL.md")).unwrap();
     assert_eq!(shared.description, "project-extra");
-    assert_eq!(shared.path, canonical_project_extra_skill);
+    assert_eq!(shared.path(), canonical_project_extra_skill);
 
     let collisions: Vec<&ResourceDiagnostic> = trusted
         .diagnostics
@@ -185,7 +210,7 @@ fn agents_skills_precedence_trust_gating_dedup_and_helper_dirs() {
     assert_eq!(collisions.len(), 5, "{collisions:?}");
     assert!(collisions.iter().any(|d| {
         d.path == canonical_project_extra_skill
-            && d.replaced_path.as_deref() == Some(canonical_project_agents_skill.as_path())
+            && d.replaced_path.as_deref() == Some(canonical_project_layout_skill.as_path())
     }));
     assert!(
         !trusted
@@ -226,14 +251,25 @@ fn agents_skills_precedence_trust_gating_dedup_and_helper_dirs() {
 fn metadata_budget_truncates_on_whole_entry_boundaries_and_handles_utf8() {
     let mut set = loom_resources::ResourceSet::default();
     for i in 0..10 {
+        let dir = PathBuf::from(format!("/skills/skill-{i}"));
+        let skill_md = dir.join("SKILL.md");
         set.skills.push(Skill {
             name: format!("skill-{i}"),
             description: format!("Description with unicode café #{i} {}", "x".repeat(40)),
-            body: "body".to_string(),
-            source: ResourceSource::User,
-            path: PathBuf::from(format!("/skills/skill-{i}/SKILL.md")),
-            disable_model_invocation: i == 0,
+            license: None,
+            compatibility: None,
+            metadata: BTreeMap::new(),
             allowed_tools: None,
+            extra: BTreeMap::new(),
+            disable_model_invocation: i == 0,
+            disable_slash_command: false,
+            origin: SkillOrigin::file(SkillOriginScope::User, &skill_md),
+            body_source: SkillBodySource::File {
+                skill_md,
+                bundle_root: Some(dir),
+                frontmatter_digest: String::new(),
+                integrity: None,
+            },
         });
     }
     let full = set.render_skills_metadata(None);
@@ -300,13 +336,9 @@ fn package_skill_root_scans_subdirs_ignores_helpers_and_records_collisions() {
         "alpha body",
     );
     write_skill(&pkg, "skills/beta", "beta", "Beta skill", "", "beta body");
-    write_skill(
-        &pkg,
-        "skills/dup",
-        "alpha",
-        "Alpha override",
-        "",
-        "alpha v2",
+    write_file(
+        &pkg.join("override.md"),
+        "---\nname: alpha\ndescription: Alpha override\n---\nalpha v2\n",
     );
     write_file(&pkg.join("skills/.hidden/notes.md"), "ignore");
     write_file(&pkg.join("skills/_shared/util.md"), "ignore");
@@ -314,7 +346,7 @@ fn package_skill_root_scans_subdirs_ignores_helpers_and_records_collisions() {
 
     let set = load_package_resources(
         &pkg,
-        &["skills".to_string()],
+        &["skills".to_string(), "override.md".to_string()],
         &[],
         ResourceSource::Extension,
     );
@@ -347,7 +379,7 @@ impl ResourceDiscoveryHook for OverrideHook {
                 description: self.0.clone(),
                 body: self.0.clone(),
                 disable_model_invocation: true,
-                allowed_tools: None,
+                ..SkillContribution::default()
             }],
             ..DiscoveredResources::default()
         })

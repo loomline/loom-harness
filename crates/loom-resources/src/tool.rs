@@ -7,18 +7,8 @@ use serde_json::{Value, json};
 
 use loom_core::{Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args};
 
+use crate::builder::sha256_hex;
 use crate::resources::ResourceSet;
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-    let mut out = String::with_capacity(digest.as_ref().len() * 2);
-    for &byte in digest.as_ref() {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
 
 /// Default single-load cap for expanded skill bodies returned by [`SkillTool`].
 pub const DEFAULT_SKILL_BODY_MAX_BYTES: usize = 8 * 1024;
@@ -146,7 +136,10 @@ impl Tool for SkillTool {
                 skill.name, skill.name
             )),
             Some(skill) => {
-                let expanded = skill.expand(args.args.as_deref().unwrap_or(""));
+                let expanded = match skill.expand_async(args.args.as_deref().unwrap_or("")).await {
+                    Ok(expanded) => expanded,
+                    Err(err) => return ToolResult::error(err.to_string()),
+                };
                 if self.deduplicate {
                     let digest = sha256_hex(expanded.as_bytes());
                     let key = (skill.name.clone(), digest.clone());
@@ -165,11 +158,17 @@ impl Tool for SkillTool {
                 if expanded.len() > self.max_body_bytes {
                     let total_bytes = expanded.len();
                     let head = truncate_utf8_at_byte_cap(&expanded, self.max_body_bytes);
-                    let notice = format!(
-                        "\n\n[truncated: skill body exceeded {} bytes (total {total_bytes} bytes); read full files under `{}` with paged tools]",
-                        self.max_body_bytes,
-                        skill.directory().display()
-                    );
+                    let notice = match skill.filesystem_directory() {
+                        Some(dir) => format!(
+                            "\n\n[truncated: skill body exceeded {} bytes (total {total_bytes} bytes); read full files under `{}` with paged tools]",
+                            self.max_body_bytes,
+                            dir.display()
+                        ),
+                        None => format!(
+                            "\n\n[truncated: skill body exceeded {} bytes (total {total_bytes} bytes)]",
+                            self.max_body_bytes
+                        ),
+                    };
                     ToolResult::text(format!("{head}{notice}"))
                 } else {
                     ToolResult::text(expanded)

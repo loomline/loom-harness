@@ -38,7 +38,12 @@ loom.register_tool{
     install_project(&workspace, &source).await;
     assert!(session.reload_extensions());
     assert_eq!(
-        session.resources().skill("reload-skill").unwrap().body,
+        session
+            .resources()
+            .skill("reload-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Skill v1."
     );
     assert_eq!(
@@ -68,7 +73,12 @@ loom.register_tool{
         "Prompt v2 now."
     );
     assert_eq!(
-        session.resources().skill("reload-skill").unwrap().body,
+        session
+            .resources()
+            .skill("reload-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Skill v2."
     );
     assert!(!session.reload_extensions());
@@ -149,7 +159,7 @@ loom.register_tool{
         .resources()
         .skill("versioned-skill")
         .expect("active version skill");
-    assert_eq!(skill.body, "New body.");
+    assert_eq!(skill.read_body_sync().unwrap(), "New body.");
     let errors = session.take_extension_errors();
     assert!(
         errors.is_empty(),
@@ -206,7 +216,7 @@ async fn lockfile_pins_active_installed_package_version() {
         .resources()
         .skill("locked-skill")
         .expect("locked version skill");
-    assert_eq!(skill.body, "Locked body.");
+    assert_eq!(skill.read_body_sync().unwrap(), "Locked body.");
     #[cfg(feature = "scripting")]
     {
         let names = tool_names(&session);
@@ -245,7 +255,12 @@ async fn tampered_installed_package_is_skipped_with_visible_diagnostic() {
 
     let (mut session, _provider) = session_with(&workspace, test_config(true));
     assert_eq!(
-        session.resources().skill("tamper-skill").unwrap().body,
+        session
+            .resources()
+            .skill("tamper-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Tamper body."
     );
 
@@ -420,7 +435,12 @@ async fn linked_package_is_discovered_in_place_and_reloads_source_edits() {
     config.trust_project = true;
     let (mut session, _provider) = session_with(&workspace, config);
     assert_eq!(
-        session.resources().skill("linked-skill").unwrap().body,
+        session
+            .resources()
+            .skill("linked-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Linked v1."
     );
     assert!(session.resources().theme("linked-theme").is_some());
@@ -432,7 +452,12 @@ async fn linked_package_is_discovered_in_place_and_reloads_source_edits() {
     );
     assert!(session.reload_extensions());
     assert_eq!(
-        session.resources().skill("linked-skill").unwrap().body,
+        session
+            .resources()
+            .skill("linked-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Linked v2."
     );
 

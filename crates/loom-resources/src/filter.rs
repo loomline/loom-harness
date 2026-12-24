@@ -17,7 +17,8 @@ use std::fmt;
 use loom_core::{ErrorKind, LoomError};
 use serde::{Deserialize, Serialize};
 
-use crate::resources::{ResourceSet, ResourceSource};
+use crate::model::ResourceSource;
+use crate::resources::ResourceSet;
 
 /// Filter errors are surfaced as configuration errors so hosts can report a
 /// malformed rule next to other config diagnostics.
@@ -193,6 +194,13 @@ impl ResourceFilterSet {
         self.rules.is_empty()
     }
 
+    /// Combine rules from `self` and `other` into a new filter set.
+    pub fn extended_with(&self, other: &Self) -> Self {
+        let mut rules = self.rules.clone();
+        rules.extend(other.rules.iter().cloned());
+        Self { rules }
+    }
+
     /// Decides whether a resource is visible in `scope`.
     ///
     /// Negative rules always win. If any include rule applies to the
@@ -236,12 +244,17 @@ impl ResourceFilterSet {
     }
 
     /// Retains only allowed skills, prompt templates, and themes. When `scope`
-    /// is [`ResourceScope::All`], each resource is checked against its own
-    /// source scope; otherwise `scope` is used for every resource in the set
-    /// (for example a package or bundled layer).
+    /// is [`ResourceScope::All`], each skill is checked against its own
+    /// [`crate::SkillOrigin::filter_scope`] (preserving `Package` and `Bundled`
+    /// scopes) and templates/themes against their source scope; otherwise
+    /// `scope` is used for every resource in the set.
     pub fn apply(&self, resources: &mut ResourceSet, scope: ResourceScope) {
         resources.skills.retain(|skill| {
-            let effective = effective_scope(scope, skill.source);
+            let effective = if scope == ResourceScope::All {
+                skill.origin.filter_scope()
+            } else {
+                scope
+            };
             self.allows(ResourceKind::Skill, &skill.name, effective)
         });
         resources.templates.retain(|template| {

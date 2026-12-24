@@ -15,6 +15,10 @@ impl ParsedFrontmatter {
         self.fields.get(Value::String(key.to_string()))
     }
 
+    pub(crate) fn mapping(&self) -> &Mapping {
+        &self.fields
+    }
+
     /// Return a string field when present. Absent or YAML `null` returns
     /// `Ok(None)`; any non-string scalar/collection returns an error.
     pub(crate) fn get_str(&self, key: &str) -> Result<Option<String>, String> {
@@ -112,7 +116,7 @@ pub(crate) fn parse_markdown(input: &str) -> Result<ParsedMarkdown, String> {
     Err("frontmatter is missing a closing `---` delimiter".to_string())
 }
 
-fn parse_yaml_mapping(source: &str) -> Result<ParsedFrontmatter, String> {
+pub(crate) fn parse_yaml_mapping(source: &str) -> Result<ParsedFrontmatter, String> {
     if source
         .lines()
         .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
@@ -128,7 +132,7 @@ fn parse_yaml_mapping(source: &str) -> Result<ParsedFrontmatter, String> {
     }
 }
 
-fn strip_line_ending(line: &str) -> &str {
+pub(crate) fn strip_line_ending(line: &str) -> &str {
     let line = line.strip_suffix('\n').unwrap_or(line);
     line.strip_suffix('\r').unwrap_or(line)
 }

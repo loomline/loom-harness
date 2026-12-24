@@ -134,15 +134,15 @@ impl ResourceLoader for StaticLoader {
             project_trusted,
         ));
         ResourceSet {
-            skills: vec![Skill {
-                name: "injected-skill".to_string(),
-                description: "Injected skill".to_string(),
-                body: "INJECTED BODY".to_string(),
-                source: ResourceSource::User,
-                path: config_dir.join("skills/injected-skill/SKILL.md"),
-                disable_model_invocation: false,
-                allowed_tools: None,
-            }],
+            skills: vec![Skill::inline(
+                "injected-skill",
+                "Injected skill",
+                "INJECTED BODY",
+                loom_embed::SkillOrigin::inline(
+                    loom_embed::SkillOriginScope::User,
+                    "injected-skill",
+                ),
+            )],
             templates: vec![PromptTemplate {
                 name: "injected-prompt".to_string(),
                 description: Some("Injected prompt".to_string()),

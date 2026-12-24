@@ -229,7 +229,7 @@ pub async fn handle_command(
         other => {
             if let Some(skill_name) = other.strip_prefix("skill:") {
                 if let Some(skill) = session.resources().skill(skill_name) {
-                    CommandAction::Input(skill.expand(arg))
+                    CommandAction::Input(skill.expand_async(arg).await?)
                 } else {
                     CommandAction::Output(format!("unknown skill: {skill_name}"))
                 }
@@ -248,7 +248,7 @@ pub async fn handle_command(
                     CommandAction::Output(output)
                 }
             } else if let Some(skill) = session.resources().skill(other) {
-                CommandAction::Input(skill.expand(arg))
+                CommandAction::Input(skill.expand_async(arg).await?)
             } else if let Some(template) = session.resources().template(other) {
                 CommandAction::Input(template.render_args(arg))
             } else {

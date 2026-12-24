@@ -270,7 +270,10 @@ impl RuntimeSession {
         } else {
             loaded.branch_id.clone()
         };
-        let resources = Arc::new(services.load_base_resources(config.trust_project));
+        let resources = Arc::new(
+            services
+                .load_base_resources_with_filters(config.trust_project, &hooks.resource_filters),
+        );
         let workspace = services.workspace().to_path_buf();
         let lease_for_cleanup = lease.clone();
         match Self::assemble(

@@ -56,11 +56,24 @@ fn loads_directory_and_file_skills_and_prompt_templates() {
         skills,
         vec![("direct", "Direct skill"), ("guide", "Package guide")]
     );
-    assert_eq!(set.skill("guide").unwrap().body, "Follow the guide.");
-    assert_eq!(set.skill("guide").unwrap().source, ResourceSource::Project);
     assert_eq!(
-        set.skill("guide").unwrap().path,
+        set.skill("guide").unwrap().read_body_sync().unwrap(),
+        "Follow the guide."
+    );
+    assert_eq!(
+        set.skill("guide").unwrap().source(),
+        ResourceSource::Project
+    );
+    assert_eq!(
+        set.skill("guide").unwrap().path(),
         fs::canonicalize(pkg.join("skills/guide/SKILL.md")).unwrap()
+    );
+    assert!(set.skill("guide").unwrap().filesystem_directory().is_some());
+    assert!(
+        set.skill("direct")
+            .unwrap()
+            .filesystem_directory()
+            .is_none()
     );
     let review = set.template("review").unwrap();
     assert_eq!(review.description.as_deref(), Some("Review the diff"));
@@ -184,19 +197,19 @@ fn later_resource_in_same_package_overrides_by_name() {
     let pkg = dir.path();
     write(
         pkg,
-        "first/SKILL.md",
+        "first/shared/SKILL.md",
         &skill_md("shared", "First", "First body"),
     );
     write(
         pkg,
-        "second/SKILL.md",
+        "second/shared/SKILL.md",
         &skill_md("shared", "Second", "Second body"),
     );
     write(pkg, "prompts/a/one.md", "one");
     write(pkg, "prompts/b/one.md", "two");
     let set = load_package_resources(
         pkg,
-        &["first".to_string(), "second".to_string()],
+        &["first/shared".to_string(), "second/shared".to_string()],
         &[
             "prompts/a/one.md".to_string(),
             "prompts/b/one.md".to_string(),
@@ -205,7 +218,7 @@ fn later_resource_in_same_package_overrides_by_name() {
     );
     assert!(set.errors.is_empty(), "{:?}", set.errors);
     assert_eq!(set.skills.len(), 1);
-    assert_eq!(set.skills[0].body, "Second body");
+    assert_eq!(set.skills[0].read_body_sync().unwrap(), "Second body");
     assert_eq!(set.templates.len(), 1);
     assert_eq!(set.templates[0].body, "two");
 }

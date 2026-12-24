@@ -750,6 +750,15 @@ impl SessionServices {
         self.resource_loader.load(&self.layout, project_trusted)
     }
 
+    pub fn load_base_resources_with_filters(
+        &self,
+        project_trusted: bool,
+        filters: &loom_resources::ResourceFilterSet,
+    ) -> ResourceSet {
+        self.resource_loader
+            .load_with_filters(&self.layout, project_trusted, filters)
+    }
+
     pub fn event_sink(&self) -> Option<Arc<dyn SessionEventSink>> {
         self.event_sink.clone()
     }

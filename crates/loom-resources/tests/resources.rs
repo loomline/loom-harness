@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use loom_layout::WorkspaceLayout;
 use loom_resources::{
-    PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, load_resources,
+    PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, SkillBodySource,
+    SkillOrigin, SkillOriginScope, load_resources,
 };
 
 struct TempDir {
@@ -67,7 +68,7 @@ fn skill_file(name: &str, description: &str, body: &str) -> String {
 fn loads_skill_with_quoted_frontmatter_and_trimmed_body() {
     let temp = TempDir::new("quoted");
     temp.write(
-        "config/skills/alpha-dir/SKILL.md",
+        "config/skills/alpha/SKILL.md",
         "---\nname: \"alpha\"\ndescription: 'Alpha description'\n# comment\n\n---\nBody first line\nBody second line\n\n",
     );
 
@@ -77,11 +78,14 @@ fn loads_skill_with_quoted_frontmatter_and_trimmed_body() {
     let skill = &set.skills[0];
     assert_eq!(skill.name, "alpha");
     assert_eq!(skill.description, "Alpha description");
-    assert_eq!(skill.body, "Body first line\nBody second line");
-    assert_eq!(skill.source, ResourceSource::User);
     assert_eq!(
-        skill.path,
-        fs::canonicalize(temp.path().join("config/skills/alpha-dir/SKILL.md")).unwrap()
+        skill.read_body_sync().unwrap(),
+        "Body first line\nBody second line"
+    );
+    assert_eq!(skill.source(), ResourceSource::User);
+    assert_eq!(
+        skill.path(),
+        fs::canonicalize(temp.path().join("config/skills/alpha/SKILL.md")).unwrap()
     );
     assert_eq!(set.skill("alpha"), Some(skill));
     assert_eq!(set.skill("missing"), None);
@@ -104,8 +108,8 @@ fn malformed_skills_are_collected_while_valid_ones_load() {
         "---\nname: no-description\n---\nbody",
     );
     temp.write(
-        "config/skills/no-name/SKILL.md",
-        "---\ndescription: Missing name\n---\nbody",
+        "config/skills/Bad_Dir_Name/SKILL.md",
+        "---\ndescription: Invalid defaulted dir name\n---\nbody",
     );
     temp.write(
         "config/skills/empty-description/SKILL.md",
@@ -159,7 +163,7 @@ fn malformed_skills_are_collected_while_valid_ones_load() {
             .message
             .contains("description")
     );
-    assert!(error_for("no-name/SKILL.md").message.contains("name"));
+    assert!(error_for("Bad_Dir_Name/SKILL.md").message.contains("name"));
     assert!(
         error_for("empty-description/SKILL.md")
             .message
@@ -226,17 +230,17 @@ fn user_and_project_resources_merge_with_project_precedence_and_sorting() {
 
     let shared = set.skill("shared").unwrap();
     assert_eq!(shared.description, "Project shared");
-    assert_eq!(shared.body, "project shared body");
-    assert_eq!(shared.source, ResourceSource::Project);
+    assert_eq!(shared.read_body_sync().unwrap(), "project shared body");
+    assert_eq!(shared.source(), ResourceSource::Project);
     assert_eq!(
-        shared.path,
+        shared.path(),
         fs::canonicalize(temp.path().join("ws/.loom/skills/shared/SKILL.md")).unwrap()
     );
 
     let zeta = set.skill("zeta").unwrap();
-    assert_eq!(zeta.source, ResourceSource::User);
+    assert_eq!(zeta.source(), ResourceSource::User);
     let alpha = set.skill("alpha").unwrap();
-    assert_eq!(alpha.source, ResourceSource::Project);
+    assert_eq!(alpha.source(), ResourceSource::Project);
 
     let template_names: Vec<&str> = set.templates.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(template_names, vec!["common", "prompt-a", "prompt-b"]);
@@ -454,20 +458,38 @@ fn skills_metadata_body_is_deterministic() {
             Skill {
                 name: "beta".to_string(),
                 description: "Beta desc".to_string(),
-                body: "beta".to_string(),
-                source: ResourceSource::Project,
-                path: PathBuf::from("beta/SKILL.md"),
-                disable_model_invocation: false,
+                license: None,
+                compatibility: None,
+                metadata: BTreeMap::new(),
                 allowed_tools: None,
+                extra: BTreeMap::new(),
+                disable_model_invocation: false,
+                disable_slash_command: false,
+                origin: SkillOrigin::file(SkillOriginScope::Project, "beta/SKILL.md"),
+                body_source: SkillBodySource::File {
+                    skill_md: PathBuf::from("beta/SKILL.md"),
+                    bundle_root: Some(PathBuf::from("beta")),
+                    frontmatter_digest: String::new(),
+                    integrity: None,
+                },
             },
             Skill {
                 name: "alpha".to_string(),
                 description: "Alpha desc".to_string(),
-                body: "alpha".to_string(),
-                source: ResourceSource::User,
-                path: PathBuf::from("alpha/SKILL.md"),
-                disable_model_invocation: false,
+                license: None,
+                compatibility: None,
+                metadata: BTreeMap::new(),
                 allowed_tools: None,
+                extra: BTreeMap::new(),
+                disable_model_invocation: false,
+                disable_slash_command: false,
+                origin: SkillOrigin::file(SkillOriginScope::User, "alpha/SKILL.md"),
+                body_source: SkillBodySource::File {
+                    skill_md: PathBuf::from("alpha/SKILL.md"),
+                    bundle_root: Some(PathBuf::from("alpha")),
+                    frontmatter_digest: String::new(),
+                    integrity: None,
+                },
             },
         ],
         templates: Vec::new(),
@@ -486,11 +508,11 @@ fn skills_metadata_body_is_deterministic() {
 
     let temp = TempDir::new("metadata");
     temp.write(
-        "config/skills/a/SKILL.md",
+        "config/skills/alpha/SKILL.md",
         &skill_file("alpha", "Alpha desc", "alpha"),
     );
     temp.write(
-        "config/skills/b/SKILL.md",
+        "config/skills/beta/SKILL.md",
         &skill_file("beta", "Beta desc", "beta"),
     );
     let loaded = load_resources(&layout(&temp), false);
@@ -498,10 +520,10 @@ fn skills_metadata_body_is_deterministic() {
         loaded.skills_metadata_body(),
         Some(format!(
             "Resolve relative paths in a skill against that skill's directory (the parent of SKILL.md); use absolute paths in tool calls.\n\n- alpha: Alpha desc (directory: {})\n- beta: Beta desc (directory: {})",
-            fs::canonicalize(temp.path().join("config/skills/a"))
+            fs::canonicalize(temp.path().join("config/skills/alpha"))
                 .unwrap()
                 .display(),
-            fs::canonicalize(temp.path().join("config/skills/b"))
+            fs::canonicalize(temp.path().join("config/skills/beta"))
                 .unwrap()
                 .display()
         ))
@@ -672,9 +694,9 @@ fn custom_state_dir_name_is_used_for_project_resources() {
     assert!(set.errors.is_empty(), "unexpected errors: {:?}", set.errors);
     let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["project-skill"]);
-    assert_eq!(set.skills[0].source, ResourceSource::Project);
+    assert_eq!(set.skills[0].source(), ResourceSource::Project);
     assert_eq!(
-        set.skills[0].path,
+        set.skills[0].path(),
         fs::canonicalize(temp.path().join("ws/.custom/skills/project-skill/SKILL.md")).unwrap()
     );
     assert!(set.template("project-prompt").is_some());
@@ -683,23 +705,25 @@ fn custom_state_dir_name_is_used_for_project_resources() {
 
 #[test]
 fn skill_expand_includes_directory_guidance_and_verbatim_args() {
-    let skill = Skill {
-        name: "review".to_string(),
-        description: "Review".to_string(),
-        body: "Check scripts/lint.sh.".to_string(),
-        source: ResourceSource::User,
-        path: PathBuf::from("/tmp/skills/review/SKILL.md"),
-        disable_model_invocation: false,
-        allowed_tools: None,
-    };
+    let temp = TempDir::new("expand");
+    temp.write(
+        "config/skills/review/SKILL.md",
+        &skill_file("review", "Review", "Check scripts/lint.sh."),
+    );
+    let set = load_resources(&layout(&temp), false);
+    let skill = set.skill("review").unwrap();
+    let expected_dir = fs::canonicalize(temp.path().join("config/skills/review")).unwrap();
     let no_args = skill.expand("   ");
-    assert!(no_args.starts_with("Skill directory: /tmp/skills/review\n"));
+    assert!(
+        no_args.starts_with(&format!("Skill directory: {}\n", expected_dir.display())),
+        "{no_args}"
+    );
     assert!(no_args.contains("Resolve relative paths"));
     assert!(no_args.ends_with("\n\nCheck scripts/lint.sh."));
     assert!(!no_args.contains("Arguments:"));
 
     let with_args = skill.expand("  src/main.rs  --strict ");
-    assert!(with_args.contains("Skill directory: /tmp/skills/review\n"));
+    assert!(with_args.contains(&format!("Skill directory: {}\n", expected_dir.display())));
     assert!(with_args.contains("Check scripts/lint.sh."));
     assert!(
         with_args.ends_with("\n\nArguments:\n  src/main.rs  --strict "),

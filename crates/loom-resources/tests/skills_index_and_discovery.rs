@@ -13,12 +13,12 @@ use futures::executor::block_on;
 use loom_core::{ErrorKind, LoomError};
 use loom_layout::WorkspaceLayout;
 use loom_resources::{
-    DEFAULT_SKILLS_METADATA_MAX_BYTES, DiscoveredResources, EXTENSION_VIRTUAL_PATH,
-    MAX_SKILL_DESCRIPTION_LEN, PromptContribution, ResourceDiagnosticCode,
-    ResourceDiscoveryContext, ResourceDiscoveryHook, ResourceFilterSet, ResourceKind,
-    ResourceLoadOptions, ResourceScope, ResourceSet, ResourceSource, Skill, SkillContribution,
-    SkillDirSpec, ThemeContribution, apply_discovery_hooks, load_package_resources_with_themes,
-    load_resources, load_resources_with_options, normalize_skill_description,
+    DEFAULT_SKILLS_METADATA_MAX_BYTES, DiscoveredResources, MAX_SKILL_DESCRIPTION_LEN,
+    PromptContribution, ResourceDiagnosticCode, ResourceDiscoveryContext, ResourceDiscoveryHook,
+    ResourceFilterSet, ResourceKind, ResourceLoadOptions, ResourceScope, ResourceSet,
+    ResourceSource, Skill, SkillContribution, SkillDirSpec, SkillOrigin, SkillOriginScope,
+    ThemeContribution, apply_discovery_hooks, load_package_resources_with_themes, load_resources,
+    load_resources_with_options, normalize_skill_description,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -135,24 +135,18 @@ fn s0_metadata_enforces_hard_cap_and_omits_guidance_for_inline_only_skills() {
     // 1. Inline-only skills omit `(directory: ...)` and `SKILL_PATH_GUIDANCE`.
     let inline_set = ResourceSet {
         skills: vec![
-            Skill {
-                name: "zeta".to_string(),
-                description: "Zeta\n  inline".to_string(),
-                body: "z".to_string(),
-                source: ResourceSource::Extension,
-                path: PathBuf::from(EXTENSION_VIRTUAL_PATH),
-                disable_model_invocation: false,
-                allowed_tools: None,
-            },
-            Skill {
-                name: "alpha".to_string(),
-                description: "Alpha inline".to_string(),
-                body: "a".to_string(),
-                source: ResourceSource::Extension,
-                path: PathBuf::from("extension:alpha"),
-                disable_model_invocation: false,
-                allowed_tools: None,
-            },
+            Skill::inline(
+                "zeta",
+                "Zeta\n  inline",
+                "z",
+                SkillOrigin::inline(SkillOriginScope::Extension, "ext-z"),
+            ),
+            Skill::inline(
+                "alpha",
+                "Alpha inline",
+                "a",
+                SkillOrigin::inline(SkillOriginScope::Extension, "ext-a"),
+            ),
         ],
         ..ResourceSet::default()
     };
@@ -301,7 +295,7 @@ fn trust_gate_runs_before_dedup_highest_precedence_wins_and_paths_are_canonical(
     let skill = untrusted
         .skill("dup")
         .expect("user root must survive untrusted project root on same path");
-    assert_eq!(skill.source, ResourceSource::User);
+    assert_eq!(skill.source(), ResourceSource::User);
     assert_eq!(skill.description, "from-shared");
 
     // 2. When trusted, duplicate canonical root keeps the HIGHEST-precedence spec:
@@ -318,10 +312,10 @@ fn trust_gate_runs_before_dedup_highest_precedence_wins_and_paths_are_canonical(
         ));
     let trusted = load_resources_with_options(&layout, true, &options_high_wins);
     let winner = trusted.skill("dup").expect("dup skill");
-    assert_eq!(winner.source, ResourceSource::Project);
+    assert_eq!(winner.source(), ResourceSource::Project);
     assert_eq!(winner.description, "from-shared");
     assert_eq!(
-        winner.path,
+        winner.path(),
         fs::canonicalize(shared_root.join("dup/SKILL.md")).unwrap()
     );
 
@@ -338,12 +332,12 @@ fn trust_gate_runs_before_dedup_highest_precedence_wins_and_paths_are_canonical(
     );
     let loaded = rel_set.skill("dup").expect("relative root skill");
     assert!(
-        loaded.path.is_absolute() && !loaded.path.to_string_lossy().contains(".."),
+        loaded.path().is_absolute() && !loaded.path().to_string_lossy().contains(".."),
         "expected canonical absolute path, got: {}",
-        loaded.path.display()
+        loaded.path().display()
     );
     assert_eq!(
-        loaded.path,
+        loaded.path(),
         fs::canonicalize(shared_root.join("dup/SKILL.md")).unwrap()
     );
 }
@@ -403,8 +397,7 @@ impl ResourceDiscoveryHook for FailingAndInvalidHook {
                 name: "Bad Name".to_string(),
                 description: "desc".to_string(),
                 body: "body".to_string(),
-                disable_model_invocation: false,
-                allowed_tools: None,
+                ..SkillContribution::default()
             }],
             templates: vec![PromptContribution {
                 name: "bad/prompt".to_string(),

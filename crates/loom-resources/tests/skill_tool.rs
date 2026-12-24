@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::executor::block_on;
@@ -6,30 +5,26 @@ use loom_core::cancellation::CancellationToken;
 use loom_core::message::{ContentBlock, ToolResult};
 use loom_core::tool::{Tool, ToolContext};
 use loom_layout::WorkspaceLayout;
-use loom_resources::{ResourceSet, ResourceSource, Skill, SkillTool, load_resources};
+use loom_resources::{
+    ResourceSet, Skill, SkillOrigin, SkillOriginScope, SkillTool, load_resources,
+};
 use serde_json::{Value, json};
 
 fn sample_set() -> Arc<ResourceSet> {
     Arc::new(ResourceSet {
         skills: vec![
-            Skill {
-                name: "alpha".to_string(),
-                description: "Alpha does things".to_string(),
-                body: "Alpha body\nline two".to_string(),
-                source: ResourceSource::User,
-                path: PathBuf::from("/nonexistent/alpha/SKILL.md"),
-                disable_model_invocation: false,
-                allowed_tools: None,
-            },
-            Skill {
-                name: "beta".to_string(),
-                description: "Beta does things".to_string(),
-                body: "Beta body".to_string(),
-                source: ResourceSource::Project,
-                path: PathBuf::from("/nonexistent/beta/SKILL.md"),
-                disable_model_invocation: false,
-                allowed_tools: None,
-            },
+            Skill::inline(
+                "alpha",
+                "Alpha does things",
+                "Alpha body\nline two",
+                SkillOrigin::inline(SkillOriginScope::User, "alpha"),
+            ),
+            Skill::inline(
+                "beta",
+                "Beta does things",
+                "Beta body",
+                SkillOrigin::inline(SkillOriginScope::Project, "beta"),
+            ),
         ],
         templates: Vec::new(),
         themes: Vec::new(),
@@ -115,14 +110,13 @@ fn execute_returns_skill_body_from_in_memory_set() {
     assert!(!result.is_error);
     let output = text(&result);
     assert!(output.contains("Alpha body\nline two"), "{output}");
-    assert!(output.contains("/nonexistent/alpha"), "{output}");
-    assert!(output.contains("Resolve relative paths"), "{output}");
+    assert!(!output.contains("Skill directory:"), "{output}");
 
     let result = block_on(tool.execute(json!({"name": "beta"}), ctx()));
     assert!(!result.is_error);
     let output = text(&result);
     assert!(output.contains("Beta body"), "{output}");
-    assert!(output.contains("/nonexistent/beta"), "{output}");
+    assert!(!output.contains("Skill directory:"), "{output}");
 }
 
 #[test]
@@ -184,16 +178,15 @@ fn execute_invalid_args_is_an_error() {
 
 #[test]
 fn execute_rejects_disable_model_invocation_skill() {
+    let mut manual = Skill::inline(
+        "manual",
+        "Manual only",
+        "Secret body",
+        SkillOrigin::inline(SkillOriginScope::User, "manual"),
+    );
+    manual.disable_model_invocation = true;
     let set = Arc::new(ResourceSet {
-        skills: vec![Skill {
-            name: "manual".to_string(),
-            description: "Manual only".to_string(),
-            body: "Secret body".to_string(),
-            source: ResourceSource::User,
-            path: PathBuf::from("/nonexistent/manual/SKILL.md"),
-            disable_model_invocation: true,
-            allowed_tools: None,
-        }],
+        skills: vec![manual],
         ..ResourceSet::default()
     });
     assert!(!set.has_model_invocable_skills());

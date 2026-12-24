@@ -694,7 +694,12 @@ async fn extension_resources_commands_and_metadata_flow_to_protocol() {
     let mut session =
         CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
     assert_eq!(
-        session.resources().skill("review").unwrap().body,
+        session
+            .resources()
+            .skill("review")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Inspect the diff carefully."
     );
     assert_eq!(
@@ -808,7 +813,12 @@ async fn reload_updates_extension_resources_and_dispatches_lifecycle() {
     let mut session =
         CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
     assert_eq!(
-        session.resources().skill("review").unwrap().body,
+        session
+            .resources()
+            .skill("review")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Inspect the diff carefully."
     );
 
@@ -818,7 +828,12 @@ async fn reload_updates_extension_resources_and_dispatches_lifecycle() {
     write_script(&workspace, "resources.lua", &v2);
     assert!(session.reload_extensions());
     assert_eq!(
-        session.resources().skill("review").unwrap().body,
+        session
+            .resources()
+            .skill("review")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Read every hunk."
     );
     assert_eq!(

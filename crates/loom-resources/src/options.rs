@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use crate::resources::ResourceSource;
+use crate::filter::ResourceFilterSet;
+use crate::model::{ResourceSource, SkillOriginScope};
 
 /// Default byte cap for rendered skill metadata injected into system prompts.
 pub const DEFAULT_SKILLS_METADATA_MAX_BYTES: usize = 16 * 1024;
@@ -12,6 +13,7 @@ pub const DEFAULT_SKILLS_METADATA_MAX_BYTES: usize = 16 * 1024;
 pub struct SkillDirSpec {
     pub path: PathBuf,
     pub source: ResourceSource,
+    pub origin_scope: SkillOriginScope,
     pub requires_trust: bool,
 }
 
@@ -20,8 +22,15 @@ impl SkillDirSpec {
         Self {
             path: path.into(),
             source,
+            origin_scope: SkillOriginScope::from_resource_source(source),
             requires_trust,
         }
+    }
+
+    pub fn with_origin_scope(mut self, scope: SkillOriginScope) -> Self {
+        self.origin_scope = scope;
+        self.source = scope.resource_source();
+        self
     }
 }
 
@@ -33,6 +42,7 @@ pub struct ResourceLoadOptions {
     pub include_agents_skills: bool,
     pub user_agents_skills_dir: Option<PathBuf>,
     pub metadata_budget_bytes: Option<usize>,
+    pub filters: ResourceFilterSet,
 }
 
 impl Default for ResourceLoadOptions {
@@ -42,6 +52,7 @@ impl Default for ResourceLoadOptions {
             include_agents_skills: false,
             user_agents_skills_dir: None,
             metadata_budget_bytes: Some(DEFAULT_SKILLS_METADATA_MAX_BYTES),
+            filters: ResourceFilterSet::default(),
         }
     }
 }
@@ -76,6 +87,11 @@ impl ResourceLoadOptions {
 
     pub fn with_metadata_budget_bytes(mut self, max_bytes: Option<usize>) -> Self {
         self.metadata_budget_bytes = max_bytes;
+        self
+    }
+
+    pub fn with_filters(mut self, filters: ResourceFilterSet) -> Self {
+        self.filters = filters;
         self
     }
 }

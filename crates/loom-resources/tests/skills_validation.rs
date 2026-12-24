@@ -54,7 +54,7 @@ fn skill_frontmatter_validation_enforces_name_and_description_rules() {
     let max_desc = "d".repeat(MAX_SKILL_DESCRIPTION_LEN);
     write_skill(
         &skills,
-        "max-valid",
+        &max_name,
         &format!(
             "---\nname: {max_name}\ndescription: {max_desc}\nallowed-tools: read search\n---\nbody\n"
         ),

@@ -1,17 +1,21 @@
 //! Bundled skills and prompt templates declared by extension package
 //! manifests.
 
-use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::builder::{DiskSkillNameRule, SkillBuilder};
 use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
-use crate::filter::ResourceKind;
+use crate::filter::{ResourceFilterSet, ResourceKind};
 use crate::frontmatter::parse_markdown;
+use crate::model::{ResourceSource, Skill, SkillOrigin, SkillOriginScope};
+use crate::resolve::{
+    resolve_skill_candidates, resolve_template_candidates, resolve_theme_candidates,
+};
 use crate::resources::{
-    DEFAULT_SKILLS_METADATA_MAX_BYTES, PromptTemplate, ResourceError, ResourceSet, ResourceSource,
-    Skill, Theme, is_ignored_skill_subdir, parse_skill_markdown, parse_theme_content,
-    push_diagnostic_error, push_parse_error,
+    DEFAULT_SKILLS_METADATA_MAX_BYTES, PromptTemplate, ResourceError, ResourceSet, Theme,
+    is_ignored_skill_subdir, parse_theme_content, push_diagnostic_error, push_parse_error,
 };
 
 /// Loads a package's manifest-declared skills and prompt templates relative to
@@ -35,18 +39,50 @@ pub fn load_package_resources_with_themes(
     themes: &[String],
     source: ResourceSource,
 ) -> ResourceSet {
-    let mut skill_map = BTreeMap::new();
-    let mut template_map = BTreeMap::new();
-    let mut theme_map = BTreeMap::new();
+    let origin_scope = match source {
+        ResourceSource::User => SkillOriginScope::UserPackage,
+        ResourceSource::Project => SkillOriginScope::ProjectPackage,
+        ResourceSource::Extension => SkillOriginScope::Builtin,
+    };
+    load_package_resources_with_origin(package_dir, skills, prompts, themes, origin_scope, None)
+}
+
+#[derive(Clone, Copy)]
+struct PackageSkillContext<'a> {
+    package_dir: &'a Path,
+    origin_scope: SkillOriginScope,
+    provider_id: Option<&'a str>,
+}
+
+/// Loads a package's manifest-declared skills, prompts, and themes with an
+/// explicit [`SkillOriginScope`] and optional `provider_id` (package name) so
+/// package skills retain real package/bundled provenance for scoped filters
+/// and layered precedence.
+pub fn load_package_resources_with_origin(
+    package_dir: &Path,
+    skills: &[String],
+    prompts: &[String],
+    themes: &[String],
+    origin_scope: SkillOriginScope,
+    provider_id: Option<&str>,
+) -> ResourceSet {
+    let source = origin_scope.resource_source();
+    let skill_ctx = PackageSkillContext {
+        package_dir,
+        origin_scope,
+        provider_id,
+    };
+    let mut skill_candidates = Vec::new();
+    let mut template_candidates = Vec::new();
+    let mut theme_candidates = Vec::new();
     let mut errors = Vec::new();
     let mut diagnostics = Vec::new();
 
     for relative in skills {
         load_bundled_skill(
-            package_dir,
+            skill_ctx,
             relative,
-            source,
-            &mut skill_map,
+            &mut skill_candidates,
             &mut errors,
             &mut diagnostics,
         );
@@ -56,7 +92,7 @@ pub fn load_package_resources_with_themes(
             package_dir,
             relative,
             source,
-            &mut template_map,
+            &mut template_candidates,
             &mut errors,
             &mut diagnostics,
         );
@@ -66,17 +102,25 @@ pub fn load_package_resources_with_themes(
             package_dir,
             relative,
             source,
-            &mut theme_map,
+            &mut theme_candidates,
             &mut errors,
             &mut diagnostics,
         );
     }
 
+    let empty_filter = ResourceFilterSet::default();
+    let resolved_skills =
+        resolve_skill_candidates(skill_candidates, &empty_filter, &mut diagnostics);
+    let resolved_templates =
+        resolve_template_candidates(template_candidates, &empty_filter, &mut diagnostics);
+    let resolved_themes =
+        resolve_theme_candidates(theme_candidates, &empty_filter, &mut diagnostics);
+
     sort_diagnostics(&mut diagnostics);
     ResourceSet {
-        skills: skill_map.into_values().collect(),
-        templates: template_map.into_values().collect(),
-        themes: theme_map.into_values().collect(),
+        skills: resolved_skills,
+        templates: resolved_templates,
+        themes: resolved_themes,
         errors,
         diagnostics,
         metadata_budget_bytes: Some(DEFAULT_SKILLS_METADATA_MAX_BYTES),
@@ -312,68 +356,107 @@ fn markdown_extension(path: &Path) -> bool {
 }
 
 fn load_bundled_skill_file(
-    package_dir: &Path,
+    ctx: PackageSkillContext<'_>,
     skill_path: PathBuf,
-    source: ResourceSource,
-    skills: &mut BTreeMap<String, Skill>,
+    is_directory_skill: bool,
+    skills: &mut Vec<Skill>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) -> bool {
     let Some(canonical_path) = require_regular_file(
         &skill_path,
-        package_dir,
+        ctx.package_dir,
         ResourceKind::Skill,
         errors,
         diagnostics,
     ) else {
         return false;
     };
-    let content = match fs::read_to_string(&canonical_path) {
-        Ok(content) => content,
-        Err(err) => {
+
+    let treat_as_dir_skill =
+        is_directory_skill || canonical_path.file_name() == Some(OsStr::new("SKILL.md"));
+    let (bundle_root, name_rule) = if treat_as_dir_skill {
+        let Some(parent) = canonical_path.parent() else {
             push_diagnostic_error(
                 errors,
                 diagnostics,
                 Some(ResourceKind::Skill),
                 None,
                 &canonical_path,
-                format!("failed to read file: {err}"),
+                "skill file has no parent directory",
             );
             return false;
-        }
-    };
-    let skill = match parse_skill_markdown(&content, source, canonical_path.clone()) {
-        Ok(skill) => skill,
-        Err((name, message)) => {
-            push_parse_error(
+        };
+        let Some(dir_name) = parent.file_name().and_then(|name| name.to_str()) else {
+            push_diagnostic_error(
                 errors,
                 diagnostics,
-                ResourceKind::Skill,
-                name,
+                Some(ResourceKind::Skill),
+                None,
                 &canonical_path,
-                message,
+                "skill directory name is not valid UTF-8",
             );
             return false;
-        }
+        };
+        (
+            Some(parent.to_path_buf()),
+            DiskSkillNameRule::DirectoryMatch(dir_name.to_string()),
+        )
+    } else {
+        let Some(stem) = canonical_path.file_stem().and_then(|stem| stem.to_str()) else {
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Skill),
+                None,
+                &canonical_path,
+                "bundled skill file name is not valid UTF-8",
+            );
+            return false;
+        };
+        (None, DiskSkillNameRule::FileStemDefault(stem.to_string()))
     };
-    let name = skill.name.clone();
-    let winner_path = skill.path.clone();
-    if let Some(previous) = skills.insert(name.clone(), skill) {
-        diagnostics.push(ResourceDiagnostic::collision(
-            ResourceKind::Skill,
-            name,
-            winner_path,
-            previous.path,
-        ));
+
+    let mut origin = SkillOrigin::file(ctx.origin_scope, canonical_path.clone());
+    if let Some(id) = ctx.provider_id {
+        origin = origin.with_provider_id(id);
     }
-    true
+
+    match SkillBuilder::from_file(canonical_path, bundle_root, name_rule, origin, None) {
+        Ok(built) => {
+            skills.push(built.skill);
+            diagnostics.extend(built.warnings);
+            true
+        }
+        Err(err) => {
+            if err.is_parse_error {
+                push_parse_error(
+                    errors,
+                    diagnostics,
+                    ResourceKind::Skill,
+                    err.name,
+                    err.path,
+                    err.message,
+                );
+            } else {
+                push_diagnostic_error(
+                    errors,
+                    diagnostics,
+                    Some(ResourceKind::Skill),
+                    err.name,
+                    err.path,
+                    err.message,
+                );
+            }
+            false
+        }
+    }
 }
 
 fn load_bundled_skill_root(
-    package_dir: &Path,
+    ctx: PackageSkillContext<'_>,
     root: &Path,
-    source: ResourceSource,
-    skills: &mut BTreeMap<String, Skill>,
+    skills: &mut Vec<Skill>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
@@ -442,14 +525,7 @@ fn load_bundled_skill_root(
         let skill_file = entry_path.join("SKILL.md");
         match fs::symlink_metadata(&skill_file) {
             Ok(_) => {
-                if load_bundled_skill_file(
-                    package_dir,
-                    skill_file,
-                    source,
-                    skills,
-                    errors,
-                    diagnostics,
-                ) {
+                if load_bundled_skill_file(ctx, skill_file, true, skills, errors, diagnostics) {
                     loaded_any = true;
                 }
             }
@@ -480,15 +556,14 @@ fn load_bundled_skill_root(
 }
 
 fn load_bundled_skill(
-    package_dir: &Path,
+    ctx: PackageSkillContext<'_>,
     relative: &str,
-    source: ResourceSource,
-    skills: &mut BTreeMap<String, Skill>,
+    skills: &mut Vec<Skill>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
     let Some(path) = resolve_relative(
-        package_dir,
+        ctx.package_dir,
         relative,
         ResourceKind::Skill,
         errors,
@@ -514,17 +589,11 @@ fn load_bundled_skill(
         let single_skill = path.join("SKILL.md");
         match fs::symlink_metadata(&single_skill) {
             Ok(_) => {
-                let _ = load_bundled_skill_file(
-                    package_dir,
-                    single_skill,
-                    source,
-                    skills,
-                    errors,
-                    diagnostics,
-                );
+                let _ =
+                    load_bundled_skill_file(ctx, single_skill, true, skills, errors, diagnostics);
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                load_bundled_skill_root(package_dir, &path, source, skills, errors, diagnostics);
+                load_bundled_skill_root(ctx, &path, skills, errors, diagnostics);
             }
             Err(err) => {
                 push_diagnostic_error(
@@ -538,7 +607,7 @@ fn load_bundled_skill(
             }
         }
     } else if markdown_extension(&path) {
-        let _ = load_bundled_skill_file(package_dir, path, source, skills, errors, diagnostics);
+        let _ = load_bundled_skill_file(ctx, path, false, skills, errors, diagnostics);
     } else {
         push_diagnostic_error(
             errors,
@@ -555,7 +624,7 @@ fn load_bundled_prompt(
     package_dir: &Path,
     relative: &str,
     source: ResourceSource,
-    templates: &mut BTreeMap<String, PromptTemplate>,
+    templates: &mut Vec<PromptTemplate>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
@@ -652,31 +721,20 @@ fn load_bundled_prompt(
             return;
         }
     };
-    let winner_path = path.clone();
-    if let Some(previous) = templates.insert(
-        name.clone(),
-        PromptTemplate {
-            name: name.clone(),
-            description,
-            body: parsed.body,
-            source,
-            path,
-        },
-    ) {
-        diagnostics.push(ResourceDiagnostic::collision(
-            ResourceKind::Prompt,
-            name,
-            winner_path,
-            previous.path,
-        ));
-    }
+    templates.push(PromptTemplate {
+        name,
+        description,
+        body: parsed.body,
+        source,
+        path,
+    });
 }
 
 fn load_bundled_theme(
     package_dir: &Path,
     relative: &str,
     source: ResourceSource,
-    themes: &mut BTreeMap<String, Theme>,
+    themes: &mut Vec<Theme>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
@@ -723,18 +781,7 @@ fn load_bundled_theme(
         }
     };
     match parse_theme_content(&path, source, &content, is_toml) {
-        Ok(theme) => {
-            let name = theme.name.clone();
-            let winner_path = theme.path.clone();
-            if let Some(previous) = themes.insert(name.clone(), theme) {
-                diagnostics.push(ResourceDiagnostic::collision(
-                    ResourceKind::Theme,
-                    name,
-                    winner_path,
-                    previous.path,
-                ));
-            }
-        }
+        Ok(theme) => themes.push(theme),
         Err(message) => {
             push_parse_error(
                 errors,

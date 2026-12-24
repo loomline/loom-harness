@@ -10,7 +10,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_core::{Tool, ToolContext, ToolResult};
 use loom_providers::ModelCatalog;
-use loom_resources::{ResourceLoader, ResourceSet, ResourceSource, Skill, SkillTool};
+use loom_resources::{
+    ResourceLoader, ResourceSet, Skill, SkillOrigin, SkillOriginScope, SkillTool,
+};
 use loom_runtime::mcp::{McpServerConfig, McpServerState, McpSettings};
 use loom_runtime::{
     EnvKeys, RuntimeConfig, RuntimeHooks, RuntimeSession, SessionOptions, SessionPaths,
@@ -90,16 +92,15 @@ fn secondary_host_can_disable_enable_and_replace_mcp_and_skills() {
     assert!(disabled_session.toolkit().origin_of("skill").is_none());
 
     // 2. Skills enabled via SkillTool + MCP enabled via injected settings.
+    let mut host_guide = Skill::inline(
+        "host-guide",
+        "Guide",
+        "Follow host instructions.",
+        SkillOrigin::inline(SkillOriginScope::User, "host-guide"),
+    );
+    host_guide.allowed_tools = Some(vec!["read".to_string()]);
     let skill_set = ResourceSet {
-        skills: vec![Skill {
-            name: "host-guide".to_string(),
-            description: "Guide".to_string(),
-            body: "Follow host instructions.".to_string(),
-            source: ResourceSource::User,
-            path: dir.path().join("skills/host-guide/SKILL.md"),
-            disable_model_invocation: false,
-            allowed_tools: Some(vec!["read".to_string()]),
-        }],
+        skills: vec![host_guide],
         ..ResourceSet::default()
     };
     let mcp_settings = McpSettings {

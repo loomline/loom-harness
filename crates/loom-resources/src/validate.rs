@@ -3,7 +3,8 @@
 use std::path::Path;
 
 use crate::frontmatter::ParsedFrontmatter;
-use crate::resources::{ResourceSource, Theme};
+use crate::model::ResourceSource;
+use crate::resources::Theme;
 
 /// Maximum character length permitted for a `SKILL.md` `name` field.
 pub const MAX_SKILL_NAME_LEN: usize = 64;

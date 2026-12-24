@@ -2,6 +2,8 @@
 //! extension registrations.
 
 #[cfg(feature = "extensions")]
+use std::collections::BTreeMap;
+#[cfg(feature = "extensions")]
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,11 +14,14 @@ use loom_ext::abi::{
 };
 #[cfg(feature = "extensions")]
 use loom_resources::{
-    DiscoveredResources, PromptTemplate, ResourceDiscoveryHook, ResourceSource, Skill, Theme,
+    DiscoveredResources, PromptTemplate, ResourceDiagnostic, ResourceDiscoveryHook, ResourceError,
+    ResourceKind as ResKind, ResourceSource, Skill, SkillBuilder, SkillOrigin, SkillOriginScope,
+    Theme,
 };
 use loom_resources::{
-    ResourceDiagnostic, ResourceDiscoveryContext, ResourceFilterSet, ResourceKind as ResKind,
-    ResourceScope, ResourceSet, apply_discovery_hooks, sort_diagnostics,
+    ResourceDiscoveryContext, ResourceFilterSet, ResourceSet, apply_discovery_hooks,
+    resolve_skill_candidates, resolve_template_candidates, resolve_theme_candidates,
+    sort_diagnostics,
 };
 
 /// Host callback applied to the merged resource set after filtering (for
@@ -33,7 +38,7 @@ pub struct ResourceMergeOptions {
     /// Context for extension resource discovery hooks. When absent, hooks are
     /// skipped and filters still apply to the merged set.
     pub discovery_context: Option<ResourceDiscoveryContext>,
-    /// Host resource filter rules applied after discovery hooks.
+    /// Host resource filter rules applied before precedence override resolution.
     pub filters: ResourceFilterSet,
     /// Optional host policy callback run last.
     pub policy: Option<ResourcePolicyFn>,
@@ -71,81 +76,39 @@ impl ResourceMergeOptions {
     }
 }
 
-fn replace_or_push<T>(entries: &mut Vec<T>, entry: T, name: impl Fn(&T) -> &str) -> Option<T> {
-    let key = name(&entry).to_string();
-    if let Some(existing) = entries.iter_mut().find(|existing| name(existing) == key) {
-        Some(std::mem::replace(existing, entry))
-    } else {
-        entries.push(entry);
-        None
-    }
-}
-
 /// Merges skills, prompt templates, and themes from `source` into `target`.
-/// Same-named entries from `source` replace target entries and emit collision
-/// diagnostics; all lists stay sorted by name and source errors/diagnostics are
-/// merged deterministically.
+/// Skills follow scoped layered precedence (`Builtin < User < UserPackage <
+/// Project < ProjectPackage < Extension < Custom`, later entries win within a
+/// tier); same-named entries emit collision diagnostics; all lists stay sorted
+/// by name and source errors/diagnostics are merged deterministically.
 pub fn merge_resource_sets(target: &mut ResourceSet, source: &ResourceSet) {
-    for skill in &source.skills {
-        let name = skill.name.clone();
-        let winner_path = skill.path.clone();
-        if let Some(previous) = replace_or_push(&mut target.skills, skill.clone(), |skill| {
-            skill.name.as_str()
-        }) {
-            target.diagnostics.push(ResourceDiagnostic::collision(
-                ResKind::Skill,
-                name,
-                winner_path,
-                previous.path,
-            ));
-        }
-    }
-    for template in &source.templates {
-        let name = template.name.clone();
-        let winner_path = template.path.clone();
-        if let Some(previous) =
-            replace_or_push(&mut target.templates, template.clone(), |t| t.name.as_str())
-        {
-            target.diagnostics.push(ResourceDiagnostic::collision(
-                ResKind::Prompt,
-                name,
-                winner_path,
-                previous.path,
-            ));
-        }
-    }
-    for theme in &source.themes {
-        let name = theme.name.clone();
-        let winner_path = theme.path.clone();
-        if let Some(previous) = replace_or_push(&mut target.themes, theme.clone(), |theme| {
-            theme.name.as_str()
-        }) {
-            target.diagnostics.push(ResourceDiagnostic::collision(
-                ResKind::Theme,
-                name,
-                winner_path,
-                previous.path,
-            ));
-        }
-    }
+    let empty_filter = ResourceFilterSet::default();
+
+    let mut skill_candidates = std::mem::take(&mut target.skills);
+    skill_candidates.extend(source.skills.iter().cloned());
+    target.skills =
+        resolve_skill_candidates(skill_candidates, &empty_filter, &mut target.diagnostics);
+
+    let mut template_candidates = std::mem::take(&mut target.templates);
+    template_candidates.extend(source.templates.iter().cloned());
+    target.templates =
+        resolve_template_candidates(template_candidates, &empty_filter, &mut target.diagnostics);
+
+    let mut theme_candidates = std::mem::take(&mut target.themes);
+    theme_candidates.extend(source.themes.iter().cloned());
+    target.themes =
+        resolve_theme_candidates(theme_candidates, &empty_filter, &mut target.diagnostics);
+
     target.errors.extend(source.errors.iter().cloned());
     target
         .diagnostics
         .extend(source.diagnostics.iter().cloned());
     sort_diagnostics(&mut target.diagnostics);
-    target
-        .skills
-        .sort_by(|left, right| left.name.cmp(&right.name));
-    target
-        .templates
-        .sort_by(|left, right| left.name.cmp(&right.name));
-    target
-        .themes
-        .sort_by(|left, right| left.name.cmp(&right.name));
 }
 
 #[cfg(feature = "extensions")]
 struct AbiDiscoveryHookAdapter {
+    extension_id: String,
     hook: Arc<dyn AbiResourceDiscoveryHook>,
     scope: AbiExecutionScope,
 }
@@ -153,6 +116,10 @@ struct AbiDiscoveryHookAdapter {
 #[cfg(feature = "extensions")]
 #[async_trait::async_trait]
 impl ResourceDiscoveryHook for AbiDiscoveryHookAdapter {
+    fn provider_id(&self) -> Option<&str> {
+        Some(&self.extension_id)
+    }
+
     async fn discover(
         &self,
         context: &ResourceDiscoveryContext,
@@ -226,68 +193,74 @@ fn decode_discovered_resources(
 }
 
 #[cfg(feature = "extensions")]
-fn apply_resource_contribution(merged: &mut ResourceSet, resource: ResourceContribution) {
+struct CollectedExtensionResources {
+    skills: Vec<Skill>,
+    templates: Vec<PromptTemplate>,
+    themes: Vec<Theme>,
+    errors: Vec<ResourceError>,
+    diagnostics: Vec<ResourceDiagnostic>,
+    hooks: Vec<Arc<dyn ResourceDiscoveryHook>>,
+}
+
+#[cfg(feature = "extensions")]
+fn collect_resource_contribution(
+    extension_id: &str,
+    resource: ResourceContribution,
+    out: &mut CollectedExtensionResources,
+) {
     let source = ResourceSource::Extension;
     let description = resource
         .metadata
         .get("description")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
-    let path = resource
-        .path
-        .unwrap_or_else(|| PathBuf::from(format!("extension:{}", resource.name)));
     match resource.kind {
         ResourceKind::Skill => {
-            let disable_model_invocation = resource
-                .metadata
-                .get("disable_model_invocation")
-                .or_else(|| resource.metadata.get("disable-model-invocation"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let name = resource.name.clone();
-            let winner_path = path.clone();
-            let entry = Skill {
-                name: resource.name,
-                description: description.unwrap_or_default(),
-                body: resource.content.unwrap_or_default(),
-                source,
-                path,
-                disable_model_invocation,
-                allowed_tools: None,
-            };
-            if let Some(previous) =
-                replace_or_push(&mut merged.skills, entry, |skill| skill.name.as_str())
-            {
-                merged.diagnostics.push(ResourceDiagnostic::collision(
-                    ResKind::Skill,
-                    name,
-                    winner_path,
-                    previous.path,
-                ));
+            // Extension-registered skills always route through SkillBuilder
+            // with host-stamped inline provenance (never fabricating fake
+            // filesystem paths or trusting extension-supplied paths).
+            let origin = SkillOrigin::inline(SkillOriginScope::Extension, extension_id)
+                .with_provider_id(extension_id);
+            let body = resource.content.unwrap_or_default();
+            match SkillBuilder::from_structured_metadata(
+                resource.name.clone(),
+                body,
+                resource.metadata,
+                BTreeMap::new(),
+                origin,
+            ) {
+                Ok(built) => {
+                    out.skills.push(built.skill);
+                    out.diagnostics.extend(built.warnings);
+                }
+                Err(err) => {
+                    let message = format!(
+                        "invalid skill contribution `{}`: {}",
+                        resource.name, err.message
+                    );
+                    out.errors
+                        .push(ResourceError::new(err.path.clone(), message.clone()));
+                    out.diagnostics.push(ResourceDiagnostic::parse_error(
+                        ResKind::Skill,
+                        Some(resource.name),
+                        err.path,
+                        message,
+                    ));
+                }
             }
         }
         ResourceKind::Prompt => {
-            let name = resource.name.clone();
-            let winner_path = path.clone();
-            let entry = PromptTemplate {
+            let path = resource.path.unwrap_or_else(|| PathBuf::from(extension_id));
+            out.templates.push(PromptTemplate {
                 name: resource.name,
                 description: description.filter(|desc| !desc.is_empty()),
                 body: resource.content.unwrap_or_default(),
                 source,
                 path,
-            };
-            if let Some(previous) = replace_or_push(&mut merged.templates, entry, |template| {
-                template.name.as_str()
-            }) {
-                merged.diagnostics.push(ResourceDiagnostic::collision(
-                    ResKind::Prompt,
-                    name,
-                    winner_path,
-                    previous.path,
-                ));
-            }
+            });
         }
         ResourceKind::Theme => {
+            let path = resource.path.unwrap_or_else(|| PathBuf::from(extension_id));
             let data = if !resource.metadata.is_null() {
                 resource.metadata
             } else {
@@ -296,66 +269,52 @@ fn apply_resource_contribution(merged: &mut ResourceSet, resource: ResourceContr
                     .and_then(|raw| serde_json::from_str(&raw).ok())
                     .unwrap_or(serde_json::Value::Null)
             };
-            let name = resource.name.clone();
-            let winner_path = path.clone();
-            let entry = Theme {
+            out.themes.push(Theme {
                 name: resource.name,
                 description,
                 data,
                 source,
                 path,
-            };
-            if let Some(previous) =
-                replace_or_push(&mut merged.themes, entry, |theme| theme.name.as_str())
-            {
-                merged.diagnostics.push(ResourceDiagnostic::collision(
-                    ResKind::Theme,
-                    name,
-                    winner_path,
-                    previous.path,
-                ));
-            }
+            });
         }
         ResourceKind::Custom(_) => {}
     }
 }
 
 #[cfg(feature = "extensions")]
-fn merge_contributed_resources(
+fn collect_contributed_resources(
     contributions: &ExtensionContributionSet,
-    merged: &mut ResourceSet,
     scope: AbiExecutionScope,
-) -> Vec<Arc<dyn ResourceDiscoveryHook>> {
-    for resource in contributions.resources() {
-        apply_resource_contribution(merged, resource.clone());
-    }
-    sort_diagnostics(&mut merged.diagnostics);
-    merged
-        .skills
-        .sort_by(|left, right| left.name.cmp(&right.name));
-    merged
-        .templates
-        .sort_by(|left, right| left.name.cmp(&right.name));
-    merged
-        .themes
-        .sort_by(|left, right| left.name.cmp(&right.name));
-    contributions
-        .resource_discovery_hooks()
-        .map(|hook| {
-            Arc::new(AbiDiscoveryHookAdapter {
+) -> CollectedExtensionResources {
+    let mut out = CollectedExtensionResources {
+        skills: Vec::new(),
+        templates: Vec::new(),
+        themes: Vec::new(),
+        errors: Vec::new(),
+        diagnostics: Vec::new(),
+        hooks: Vec::new(),
+    };
+    for entry in &contributions.entries {
+        for resource in &entry.resources {
+            collect_resource_contribution(&entry.extension_id, resource.clone(), &mut out);
+        }
+        for hook in &entry.resource_discovery_hooks {
+            out.hooks.push(Arc::new(AbiDiscoveryHookAdapter {
+                extension_id: entry.extension_id.clone(),
                 hook: Arc::clone(hook),
                 scope: scope.clone(),
-            }) as Arc<dyn ResourceDiscoveryHook>
-        })
-        .collect()
+            }) as Arc<dyn ResourceDiscoveryHook>);
+        }
+    }
+    out
 }
 
 /// Combines base, package, and extension-registered resources, applies
 /// extension resource discovery hooks when a discovery context is supplied,
-/// applies the host filter set, and finally runs the optional host policy.
-///
-/// Precedence: base < package < extension registrations < discovery hook
-/// contributions (later same-name entries win within each layer).
+/// filters every candidate in its own `(scope, kind)` BEFORE override
+/// resolution with scoped layered precedence (`Builtin < User < UserPackage <
+/// Project < ProjectPackage < Extension`), and finally runs the optional host
+/// policy.
 #[cfg(feature = "extensions")]
 pub async fn merge_resources(
     contributions: Option<&ExtensionContributionSet>,
@@ -372,26 +331,65 @@ pub async fn merge_resources_with_scope(
     scope: AbiExecutionScope,
 ) -> ResourceSet {
     let ResourceMergeOptions {
-        mut base_resources,
+        base_resources,
         package_resources,
         discovery_context,
         filters,
         policy,
     } = options;
-    merge_resource_sets(&mut base_resources, &package_resources);
+
+    let mut skill_candidates = base_resources.skills;
+    let mut template_candidates = base_resources.templates;
+    let mut theme_candidates = base_resources.themes;
+    let mut errors = base_resources.errors;
+    let mut diagnostics = base_resources.diagnostics;
+    let metadata_budget_bytes = base_resources.metadata_budget_bytes;
+
+    skill_candidates.extend(package_resources.skills);
+    template_candidates.extend(package_resources.templates);
+    theme_candidates.extend(package_resources.themes);
+    errors.extend(package_resources.errors);
+    diagnostics.extend(package_resources.diagnostics);
+
     let hooks = match contributions {
         Some(contributions) => {
-            merge_contributed_resources(contributions, &mut base_resources, scope)
+            let collected = collect_contributed_resources(contributions, scope);
+            skill_candidates.extend(collected.skills);
+            template_candidates.extend(collected.templates);
+            theme_candidates.extend(collected.themes);
+            errors.extend(collected.errors);
+            diagnostics.extend(collected.diagnostics);
+            collected.hooks
         }
         None => Vec::new(),
     };
+
     let mut merged = match discovery_context {
-        Some(context) => apply_discovery_hooks(base_resources, &hooks, &context, &filters).await,
+        Some(context) => {
+            let combined = ResourceSet {
+                skills: skill_candidates,
+                templates: template_candidates,
+                themes: theme_candidates,
+                errors,
+                diagnostics,
+                metadata_budget_bytes,
+            };
+            apply_discovery_hooks(combined, &hooks, &context, &filters).await
+        }
         None => {
-            if !filters.is_empty() {
-                filters.apply(&mut base_resources, ResourceScope::All);
+            let skills = resolve_skill_candidates(skill_candidates, &filters, &mut diagnostics);
+            let templates =
+                resolve_template_candidates(template_candidates, &filters, &mut diagnostics);
+            let themes = resolve_theme_candidates(theme_candidates, &filters, &mut diagnostics);
+            sort_diagnostics(&mut diagnostics);
+            ResourceSet {
+                skills,
+                templates,
+                themes,
+                errors,
+                diagnostics,
+                metadata_budget_bytes,
             }
-            base_resources
         }
     };
     if let Some(policy) = policy {
@@ -400,28 +398,60 @@ pub async fn merge_resources_with_scope(
     merged
 }
 
-/// Combines base and package resources, applying filters and host policy when
-/// the `extensions` feature is disabled.
+/// Combines base and package resources, applying filters before override and
+/// host policy when the `extensions` feature is disabled.
 #[cfg(not(feature = "extensions"))]
 pub async fn merge_resources(
     _contributions: Option<()>,
     options: ResourceMergeOptions,
 ) -> ResourceSet {
     let ResourceMergeOptions {
-        mut base_resources,
+        base_resources,
         package_resources,
         discovery_context,
         filters,
         policy,
     } = options;
-    merge_resource_sets(&mut base_resources, &package_resources);
+
+    let mut skill_candidates = base_resources.skills;
+    let mut template_candidates = base_resources.templates;
+    let mut theme_candidates = base_resources.themes;
+    let mut errors = base_resources.errors;
+    let mut diagnostics = base_resources.diagnostics;
+    let metadata_budget_bytes = base_resources.metadata_budget_bytes;
+
+    skill_candidates.extend(package_resources.skills);
+    template_candidates.extend(package_resources.templates);
+    theme_candidates.extend(package_resources.themes);
+    errors.extend(package_resources.errors);
+    diagnostics.extend(package_resources.diagnostics);
+
     let mut merged = match discovery_context {
-        Some(context) => apply_discovery_hooks(base_resources, &[], &context, &filters).await,
+        Some(context) => {
+            let combined = ResourceSet {
+                skills: skill_candidates,
+                templates: template_candidates,
+                themes: theme_candidates,
+                errors,
+                diagnostics,
+                metadata_budget_bytes,
+            };
+            apply_discovery_hooks(combined, &[], &context, &filters).await
+        }
         None => {
-            if !filters.is_empty() {
-                filters.apply(&mut base_resources, ResourceScope::All);
+            let skills = resolve_skill_candidates(skill_candidates, &filters, &mut diagnostics);
+            let templates =
+                resolve_template_candidates(template_candidates, &filters, &mut diagnostics);
+            let themes = resolve_theme_candidates(theme_candidates, &filters, &mut diagnostics);
+            sort_diagnostics(&mut diagnostics);
+            ResourceSet {
+                skills,
+                templates,
+                themes,
+                errors,
+                diagnostics,
+                metadata_budget_bytes,
             }
-            base_resources
         }
     };
     if let Some(policy) = policy {

@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use loom_core::ErrorKind;
 use loom_resources::{
     PromptTemplate, ResourceError, ResourceFilterRule, ResourceFilterSet, ResourceKind,
-    ResourceScope, ResourceSet, ResourceSource, Skill, Theme, scope_for_source, wildcard_match,
+    ResourceScope, ResourceSet, ResourceSource, Skill, SkillOrigin, SkillOriginScope, Theme,
+    scope_for_source, wildcard_match,
 };
 use serde_json::json;
 
@@ -12,15 +13,12 @@ fn parse(lines: &[&str]) -> ResourceFilterSet {
 }
 
 fn skill(name: &str, source: ResourceSource) -> Skill {
-    Skill {
-        name: name.to_string(),
-        description: format!("{name} desc"),
-        body: format!("{name} body"),
-        source,
-        path: PathBuf::from(format!("/virtual/{name}/SKILL.md")),
-        disable_model_invocation: false,
-        allowed_tools: None,
-    }
+    Skill::inline(
+        name,
+        format!("{name} desc"),
+        format!("{name} body"),
+        SkillOrigin::inline(SkillOriginScope::from_resource_source(source), name),
+    )
 }
 
 fn template(name: &str, source: ResourceSource) -> PromptTemplate {

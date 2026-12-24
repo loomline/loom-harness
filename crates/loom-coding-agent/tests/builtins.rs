@@ -234,7 +234,12 @@ async fn reload_rebuilds_builtin_skill_tool_from_refreshed_resources() {
 
     assert!(session.reload_extensions());
     assert_eq!(
-        session.resources().skill("review").unwrap().body,
+        session
+            .resources()
+            .skill("review")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Inspect the diff carefully."
     );
     assert!(session.tools().iter().any(|tool| tool.name() == "skill"));

@@ -1,9 +1,8 @@
 //! Dynamic resource discovery hooks.
 //!
 //! Hooks run after base resource discovery and may contribute skills, prompt
-//! templates, and themes. Contributions always carry
-//! [`ResourceSource::Extension`] and a virtual `<extension>` path. Later hooks
-//! override earlier hooks and base resources with the same name per kind.
+//! templates, and themes. Skill contributions route through [`SkillBuilder`]
+//! and filter in their own scope before precedence override resolution.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -13,15 +12,20 @@ use async_trait::async_trait;
 use loom_core::LoomError;
 use serde::{Deserialize, Serialize};
 
+use crate::builder::{InlineSkillInput, SkillBuilder};
 use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
-use crate::filter::{ResourceFilterSet, ResourceKind, ResourceScope};
+use crate::filter::{ResourceFilterSet, ResourceKind};
+use crate::model::{ResourceSource, Skill, SkillOrigin, SkillOriginScope};
+use crate::resolve::{
+    resolve_skill_candidates, resolve_template_candidates, resolve_theme_candidates,
+};
 use crate::resources::{
-    PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, Theme,
-    push_diagnostic_error, push_parse_error, validate_resource_token_name,
-    validate_skill_description, validate_skill_name, validate_theme_name,
+    PromptTemplate, ResourceError, ResourceSet, Theme, push_diagnostic_error, push_parse_error,
+    validate_resource_token_name, validate_theme_name,
 };
 
-/// Virtual path assigned to resources contributed by discovery hooks.
+/// Virtual label assigned to hook-contributed resources when the hook does not
+/// declare an explicit `provider_id`.
 pub const EXTENSION_VIRTUAL_PATH: &str = "<extension>";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,15 +35,33 @@ pub struct ResourceDiscoveryContext {
     pub project_trusted: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillContribution {
     pub name: String,
     pub description: String,
     pub body: String,
-    #[serde(default)]
+    #[serde(default, alias = "disable-model-invocation")]
     pub disable_model_invocation: bool,
+    #[serde(default, alias = "disable-slash-command")]
+    pub disable_slash_command: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatibility: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+    #[serde(
+        default,
+        alias = "allowed-tools",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub allowed_tools: Option<Vec<String>>,
+    #[serde(
+        default,
+        alias = "virtual-resources",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub virtual_resources: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +92,12 @@ pub struct DiscoveredResources {
 
 #[async_trait]
 pub trait ResourceDiscoveryHook: Send + Sync {
+    /// Optional provider/extension identifier stamped on contributed skills
+    /// for diagnostics and provenance.
+    fn provider_id(&self) -> Option<&str> {
+        None
+    }
+
     async fn discover(
         &self,
         context: &ResourceDiscoveryContext,
@@ -77,52 +105,43 @@ pub trait ResourceDiscoveryHook: Send + Sync {
     ) -> Result<DiscoveredResources, LoomError>;
 }
 
-/// Runs `hooks` in order over `base`, records hook and contribution errors,
-/// merges valid contributions (later same-name entries win), and finally
-/// applies `filter` with each resource's own source scope.
+/// Runs `hooks` in order over `base`, validates every contribution through
+/// [`SkillBuilder`], records hook and contribution errors, filters every
+/// candidate in its own `(scope, kind)` BEFORE override resolution, and
+/// selects winners deterministically.
 pub async fn apply_discovery_hooks(
     base: ResourceSet,
     hooks: &[Arc<dyn ResourceDiscoveryHook>],
     context: &ResourceDiscoveryContext,
     filter: &ResourceFilterSet,
 ) -> ResourceSet {
-    let mut skills: BTreeMap<String, Skill> = base
-        .skills
-        .into_iter()
-        .map(|skill| (skill.name.clone(), skill))
-        .collect();
-    let mut templates: BTreeMap<String, PromptTemplate> = base
-        .templates
-        .into_iter()
-        .map(|template| (template.name.clone(), template))
-        .collect();
-    let mut themes: BTreeMap<String, Theme> = base
-        .themes
-        .into_iter()
-        .map(|theme| (theme.name.clone(), theme))
-        .collect();
+    let mut skill_candidates = base.skills;
+    let mut template_candidates = base.templates;
+    let mut theme_candidates = base.themes;
     let mut errors = base.errors;
     let mut diagnostics = base.diagnostics;
     let metadata_budget_bytes = base.metadata_budget_bytes;
 
     for hook in hooks {
+        let provider_id = hook.provider_id().map(str::to_string);
         match hook.discover(context, filter).await {
             Ok(discovered) => {
-                merge_skills(
+                collect_skills(
                     discovered.skills,
-                    &mut skills,
+                    provider_id.as_deref(),
+                    &mut skill_candidates,
                     &mut errors,
                     &mut diagnostics,
                 );
-                merge_templates(
+                collect_templates(
                     discovered.templates,
-                    &mut templates,
+                    &mut template_candidates,
                     &mut errors,
                     &mut diagnostics,
                 );
-                merge_themes(
+                collect_themes(
                     discovered.themes,
-                    &mut themes,
+                    &mut theme_candidates,
                     &mut errors,
                     &mut diagnostics,
                 );
@@ -138,17 +157,19 @@ pub async fn apply_discovery_hooks(
         }
     }
 
+    let skills = resolve_skill_candidates(skill_candidates, filter, &mut diagnostics);
+    let templates = resolve_template_candidates(template_candidates, filter, &mut diagnostics);
+    let themes = resolve_theme_candidates(theme_candidates, filter, &mut diagnostics);
+
     sort_diagnostics(&mut diagnostics);
-    let mut result = ResourceSet {
-        skills: skills.into_values().collect(),
-        templates: templates.into_values().collect(),
-        themes: themes.into_values().collect(),
+    ResourceSet {
+        skills,
+        templates,
+        themes,
         errors,
         diagnostics,
         metadata_budget_bytes,
-    };
-    filter.apply(&mut result, ResourceScope::All);
-    result
+    }
 }
 
 fn extension_path() -> PathBuf {
@@ -160,6 +181,7 @@ fn push_contribution_error(
     diagnostics: &mut Vec<ResourceDiagnostic>,
     kind: ResourceKind,
     name: &str,
+    diag_path: impl Into<PathBuf>,
     message: impl AsRef<str>,
 ) {
     let formatted = format!("invalid {kind} contribution `{name}`: {}", message.as_ref());
@@ -168,65 +190,57 @@ fn push_contribution_error(
         diagnostics,
         kind,
         Some(name.to_string()),
-        EXTENSION_VIRTUAL_PATH,
+        diag_path,
         formatted,
     );
 }
 
-fn merge_skills(
+fn collect_skills(
     contributions: Vec<SkillContribution>,
-    skills: &mut BTreeMap<String, Skill>,
+    provider_id: Option<&str>,
+    skills: &mut Vec<Skill>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
     for contribution in contributions {
-        if let Err(message) = validate_skill_name(&contribution.name) {
-            push_contribution_error(
+        let name_for_err = contribution.name.clone();
+        let origin = match provider_id {
+            Some(id) => SkillOrigin::inline(SkillOriginScope::Extension, id).with_provider_id(id),
+            None => SkillOrigin::inline(SkillOriginScope::Extension, EXTENSION_VIRTUAL_PATH),
+        };
+        let input = InlineSkillInput {
+            name: contribution.name,
+            description: contribution.description,
+            body: contribution.body,
+            license: contribution.license,
+            compatibility: contribution.compatibility,
+            metadata: contribution.metadata,
+            allowed_tools: contribution.allowed_tools,
+            extra: BTreeMap::new(),
+            disable_model_invocation: contribution.disable_model_invocation,
+            disable_slash_command: contribution.disable_slash_command,
+            virtual_resources: contribution.virtual_resources,
+        };
+        match SkillBuilder::from_inline(input, origin) {
+            Ok(built) => {
+                skills.push(built.skill);
+                diagnostics.extend(built.warnings);
+            }
+            Err(err) => push_contribution_error(
                 errors,
                 diagnostics,
                 ResourceKind::Skill,
-                &contribution.name,
-                message,
-            );
-            continue;
-        }
-        if let Err(message) = validate_skill_description(&contribution.description) {
-            push_contribution_error(
-                errors,
-                diagnostics,
-                ResourceKind::Skill,
-                &contribution.name,
-                message,
-            );
-            continue;
-        }
-        let name = contribution.name;
-        let path = extension_path();
-        if let Some(previous) = skills.insert(
-            name.clone(),
-            Skill {
-                name: name.clone(),
-                description: contribution.description,
-                body: contribution.body,
-                source: ResourceSource::Extension,
-                path: path.clone(),
-                disable_model_invocation: contribution.disable_model_invocation,
-                allowed_tools: contribution.allowed_tools,
-            },
-        ) {
-            diagnostics.push(ResourceDiagnostic::collision(
-                ResourceKind::Skill,
-                name,
-                path,
-                previous.path,
-            ));
+                &name_for_err,
+                err.path,
+                err.message,
+            ),
         }
     }
 }
 
-fn merge_templates(
+fn collect_templates(
     contributions: Vec<PromptContribution>,
-    templates: &mut BTreeMap<String, PromptTemplate>,
+    templates: &mut Vec<PromptTemplate>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
@@ -237,35 +251,24 @@ fn merge_templates(
                 diagnostics,
                 ResourceKind::Prompt,
                 &contribution.name,
+                EXTENSION_VIRTUAL_PATH,
                 message,
             );
             continue;
         }
-        let name = contribution.name;
-        let path = extension_path();
-        if let Some(previous) = templates.insert(
-            name.clone(),
-            PromptTemplate {
-                name: name.clone(),
-                description: contribution.description,
-                body: contribution.body,
-                source: ResourceSource::Extension,
-                path: path.clone(),
-            },
-        ) {
-            diagnostics.push(ResourceDiagnostic::collision(
-                ResourceKind::Prompt,
-                name,
-                path,
-                previous.path,
-            ));
-        }
+        templates.push(PromptTemplate {
+            name: contribution.name,
+            description: contribution.description,
+            body: contribution.body,
+            source: ResourceSource::Extension,
+            path: extension_path(),
+        });
     }
 }
 
-fn merge_themes(
+fn collect_themes(
     contributions: Vec<ThemeContribution>,
-    themes: &mut BTreeMap<String, Theme>,
+    themes: &mut Vec<Theme>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
@@ -276,6 +279,7 @@ fn merge_themes(
                 diagnostics,
                 ResourceKind::Theme,
                 &contribution.name,
+                EXTENSION_VIRTUAL_PATH,
                 message,
             );
             continue;
@@ -288,6 +292,7 @@ fn merge_themes(
                     diagnostics,
                     ResourceKind::Theme,
                     &contribution.name,
+                    EXTENSION_VIRTUAL_PATH,
                     "theme data object must not be empty",
                 );
                 continue;
@@ -298,29 +303,18 @@ fn merge_themes(
                     diagnostics,
                     ResourceKind::Theme,
                     &contribution.name,
+                    EXTENSION_VIRTUAL_PATH,
                     "theme data must be an object",
                 );
                 continue;
             }
         }
-        let name = contribution.name;
-        let path = extension_path();
-        if let Some(previous) = themes.insert(
-            name.clone(),
-            Theme {
-                name: name.clone(),
-                description: contribution.description,
-                data: contribution.data,
-                source: ResourceSource::Extension,
-                path: path.clone(),
-            },
-        ) {
-            diagnostics.push(ResourceDiagnostic::collision(
-                ResourceKind::Theme,
-                name,
-                path,
-                previous.path,
-            ));
-        }
+        themes.push(Theme {
+            name: contribution.name,
+            description: contribution.description,
+            data: contribution.data,
+            source: ResourceSource::Extension,
+            path: extension_path(),
+        });
     }
 }

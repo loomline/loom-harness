@@ -182,7 +182,10 @@ impl RuntimeSession {
         let services = SessionServices::new(paths, options);
         let (config, resolved, permission_mode, permission_rules, catalog) =
             prepare_construction(&config, resolved_model, &services, &hooks)?;
-        let resources = Arc::new(services.load_base_resources(config.trust_project));
+        let resources = Arc::new(
+            services
+                .load_base_resources_with_filters(config.trust_project, &hooks.resource_filters),
+        );
         let raw_store = services.session_store();
         let session = raw_store.create()?;
         let session_id = session.id;

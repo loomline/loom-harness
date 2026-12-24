@@ -19,8 +19,9 @@ use loom_packages::{
     inspect_package_with_validator, verify_and_intersect_capabilities,
 };
 use loom_resources::{
-    ResourceFilterSet, ResourceScope, ResourceSet, ResourceSource,
-    load_package_resources_with_themes,
+    ResourceFilterSet, ResourceScope, ResourceSet, ResourceSource, SkillOriginScope,
+    load_package_resources_with_origin, resolve_skill_candidates, resolve_template_candidates,
+    resolve_theme_candidates, sort_diagnostics,
 };
 use loom_subagent::SubagentDefinition;
 
@@ -33,6 +34,7 @@ pub struct InstalledPackage {
     pub dir: PathBuf,
     pub manifest: AbiManifest,
     pub source: ResourceSource,
+    pub origin_scope: SkillOriginScope,
 }
 
 /// One package-layer load or validation diagnostic.
@@ -78,6 +80,9 @@ pub struct PackageLayerOptions {
     pub host_capabilities: HostCapabilities,
     /// Optional language-specific entry validator.
     pub validator: Option<Arc<dyn PackageValidator>>,
+    /// Optional resource filters applied to package candidates before
+    /// precedence override resolution.
+    pub filters: ResourceFilterSet,
 }
 
 impl Default for PackageLayerOptions {
@@ -88,6 +93,7 @@ impl Default for PackageLayerOptions {
             base_resources: ResourceSet::default(),
             host_capabilities: HostCapabilities::standard(),
             validator: None,
+            filters: ResourceFilterSet::default(),
         }
     }
 }
@@ -135,6 +141,11 @@ impl PackageLayerOptions {
         self.validator = Some(validator);
         self
     }
+
+    pub fn with_filters(mut self, filters: ResourceFilterSet) -> Self {
+        self.filters = filters;
+        self
+    }
 }
 
 struct Candidate {
@@ -176,9 +187,10 @@ fn read_installed_manifest(dir: &Path) -> Result<AbiManifest, String> {
 /// loaded. Unlocked directories are skipped with diagnostics.
 fn scan_scope_packages(
     root: &Path,
-    source: ResourceSource,
+    origin_scope: SkillOriginScope,
     lock_path: &Path,
 ) -> (Vec<InstalledPackage>, Vec<PackageDiagnostic>, Lockfile) {
+    let source = origin_scope.resource_source();
     let mut packages = Vec::new();
     let mut diagnostics = Vec::new();
     let lockfile = match Lockfile::load(lock_path) {
@@ -242,6 +254,7 @@ fn scan_scope_packages(
             dir,
             manifest,
             source,
+            origin_scope,
         });
     }
 
@@ -367,18 +380,18 @@ fn scan_installed_packages(
     if let (Some(root), Some(lockfile)) =
         (layout.user_packages_dir(), layout.user_packages_lockfile())
     {
-        roots.push((root, ResourceSource::User, lockfile));
+        roots.push((root, SkillOriginScope::UserPackage, lockfile));
     }
     if project_trusted {
         roots.push((
             layout.packages_dir(),
-            ResourceSource::Project,
+            SkillOriginScope::ProjectPackage,
             layout.packages_lockfile(),
         ));
     }
-    for (root, source, lock_path) in roots {
+    for (root, origin_scope, lock_path) in roots {
         let (scope_packages, scope_diagnostics, lockfile) =
-            scan_scope_packages(&root, source, &lock_path);
+            scan_scope_packages(&root, origin_scope, &lock_path);
         for entry in lockfile.packages() {
             merged_lock.upsert(entry.clone());
         }
@@ -479,12 +492,13 @@ fn validate_package_static(
 }
 
 fn load_package_resources(package: &InstalledPackage) -> (ResourceSet, Vec<PackageDiagnostic>) {
-    let mut resources = load_package_resources_with_themes(
+    let mut resources = load_package_resources_with_origin(
         &package.dir,
         &package.manifest.skills,
         &package.manifest.prompts,
         &package.manifest.themes,
-        package.source,
+        package.origin_scope,
+        Some(&package.manifest.name),
     );
     let mut diagnostics: Vec<PackageDiagnostic> = resources
         .errors
@@ -601,6 +615,7 @@ pub fn discover_package_layer(
                 dir: dir.clone(),
                 manifest,
                 source: ResourceSource::Extension,
+                origin_scope: SkillOriginScope::Builtin,
             }),
             Err(message) => diagnostics.push(PackageDiagnostic {
                 package: None,
@@ -684,13 +699,39 @@ pub fn discover_package_layer(
         diagnostics,
         ..PackageLayer::default()
     };
+    let mut skill_candidates = Vec::new();
+    let mut template_candidates = Vec::new();
+    let mut theme_candidates = Vec::new();
     for candidate in accepted {
         layer.dirs.push(candidate.package.dir);
-        merge_resource_sets(&mut layer.resources, &candidate.resources);
+        skill_candidates.extend(candidate.resources.skills);
+        template_candidates.extend(candidate.resources.templates);
+        theme_candidates.extend(candidate.resources.themes);
+        layer.resources.errors.extend(candidate.resources.errors);
+        layer
+            .resources
+            .diagnostics
+            .extend(candidate.resources.diagnostics);
         layer.subagents.extend(candidate.subagents);
         layer.diagnostics.extend(candidate.resource_diagnostics);
         layer.diagnostics.extend(candidate.subagent_diagnostics);
     }
+    layer.resources.skills = resolve_skill_candidates(
+        skill_candidates,
+        &options.filters,
+        &mut layer.resources.diagnostics,
+    );
+    layer.resources.templates = resolve_template_candidates(
+        template_candidates,
+        &options.filters,
+        &mut layer.resources.diagnostics,
+    );
+    layer.resources.themes = resolve_theme_candidates(
+        theme_candidates,
+        &options.filters,
+        &mut layer.resources.diagnostics,
+    );
+    sort_diagnostics(&mut layer.resources.diagnostics);
     layer
 }
 

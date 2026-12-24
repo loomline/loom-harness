@@ -216,7 +216,12 @@ fn load_policy_preview_validates_before_swap_and_retries_changed_fingerprints() 
     let initial_previews = adapter.preview_calls();
     assert!(policy.previews().is_empty());
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().body,
+        session
+            .resources()
+            .skill("ext-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Version one."
     );
 
@@ -229,7 +234,12 @@ fn load_policy_preview_validates_before_swap_and_retries_changed_fingerprints() 
     assert_eq!(adapter.preview_calls(), initial_previews + 1);
     assert_eq!(policy.previews(), vec![(1, 0)]);
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().body,
+        session
+            .resources()
+            .skill("ext-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Version one."
     );
 
@@ -237,7 +247,12 @@ fn load_policy_preview_validates_before_swap_and_retries_changed_fingerprints() 
     assert!(session.try_reload_extensions().unwrap());
     assert_eq!(adapter.preview_calls(), initial_previews + 3);
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().body,
+        session
+            .resources()
+            .skill("ext-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Version two."
     );
     assert_eq!(policy.reload_events().last().unwrap(), "on_reloaded:true");
@@ -256,7 +271,12 @@ fn load_policy_preview_validates_before_swap_and_retries_changed_fingerprints() 
     assert_eq!(adapter.preview_calls(), preview_calls + 2);
     assert_eq!(policy.previews().len(), 3);
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().body,
+        session
+            .resources()
+            .skill("ext-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Version three."
     );
     session.shutdown();
@@ -371,7 +391,12 @@ async fn reload_rebuild_rejection_rolls_back_resources_and_provider_then_retries
     )
     .unwrap();
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().body,
+        session
+            .resources()
+            .skill("ext-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Version one."
     );
     assert_eq!(run_turn_text(&mut session).await, "one");
@@ -393,7 +418,12 @@ async fn reload_rebuild_rejection_rolls_back_resources_and_provider_then_retries
     assert_eq!(hook.before_views().len(), 1);
     assert!(hook.after_views().is_empty());
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().body,
+        session
+            .resources()
+            .skill("ext-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Version one."
     );
     assert_eq!(run_turn_text(&mut session).await, "one");
@@ -408,7 +438,12 @@ async fn reload_rebuild_rejection_rolls_back_resources_and_provider_then_retries
     assert_eq!(hook.before_views().len(), 1);
     assert_eq!(hook.after_views().len(), 1);
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().body,
+        session
+            .resources()
+            .skill("ext-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Version two."
     );
     assert_eq!(run_turn_text(&mut session).await, "two");
@@ -430,14 +465,24 @@ async fn reload_rebuild_rejection_rolls_back_resources_and_provider_then_retries
         "{error}"
     );
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().body,
+        session
+            .resources()
+            .skill("ext-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Version two."
     );
     assert!(hook.before_views().is_empty());
     policy.set_reloaded_error(None);
     assert!(session.try_reload_extensions().unwrap());
     assert_eq!(
-        session.resources().skill("ext-skill").unwrap().body,
+        session
+            .resources()
+            .skill("ext-skill")
+            .unwrap()
+            .read_body_sync()
+            .unwrap(),
         "Version three."
     );
     assert_eq!(run_turn_text(&mut session).await, "two");

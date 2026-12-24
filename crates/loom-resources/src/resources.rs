@@ -6,83 +6,20 @@ use std::path::{Path, PathBuf};
 use loom_layout::WorkspaceLayout;
 use serde::{Deserialize, Serialize};
 
+use crate::builder::{DiskSkillNameRule, SkillBuilder};
 use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
-use crate::filter::ResourceKind;
+use crate::filter::{ResourceFilterSet, ResourceKind, ResourceScope};
 use crate::frontmatter::parse_markdown;
+pub use crate::model::{ResourceSource, Skill, SkillOrigin, SkillOriginScope};
 pub use crate::options::{
     DEFAULT_SKILLS_METADATA_MAX_BYTES, ResourceLoadOptions, SkillDirSpec, SkillsMetadataRender,
 };
-pub(crate) use crate::validate::{
-    parse_allowed_tools, parse_theme_content, required_field, validate_resource_token_name,
-    validate_skill_description, validate_skill_name, validate_theme_name,
+use crate::resolve::{
+    resolve_skill_candidates, resolve_template_candidates, resolve_theme_candidates,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResourceSource {
-    User,
-    Project,
-    Extension,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Skill {
-    pub name: String,
-    pub description: String,
-    pub body: String,
-    pub source: ResourceSource,
-    pub path: PathBuf,
-    pub disable_model_invocation: bool,
-    /// Optional `allowed-tools` frontmatter parsed strictly as metadata;
-    /// never grants permissions or widens tool authorization.
-    pub allowed_tools: Option<Vec<String>>,
-}
-
-pub(crate) const SKILL_PATH_GUIDANCE: &str = "Resolve relative paths in a skill against that skill's directory (the parent of SKILL.md); use absolute paths in tool calls.";
-
-impl Skill {
-    /// Directory containing the skill's `SKILL.md`, used to resolve relative
-    /// paths referenced by the skill instructions.
-    pub fn directory(&self) -> &Path {
-        self.path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(&self.path)
-    }
-
-    /// Real filesystem directory for disk-backed skills, or `None` for
-    /// inline/content-only virtual skills (empty path, `<extension>`, or
-    /// `extension:<name>`).
-    pub fn filesystem_directory(&self) -> Option<&Path> {
-        if self.path.as_os_str().is_empty() {
-            return None;
-        }
-        if let Some(raw) = self.path.to_str()
-            && (raw == crate::discovery::EXTENSION_VIRTUAL_PATH || raw.starts_with("extension:"))
-        {
-            return None;
-        }
-        self.path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-    }
-
-    /// Expand this skill for model or user invocation, including its directory
-    /// and path-resolution guidance plus optional verbatim arguments.
-    pub fn expand(&self, args: &str) -> String {
-        let mut expanded = format!(
-            "Skill directory: {}\n{}\n\n{}",
-            self.directory().display(),
-            SKILL_PATH_GUIDANCE,
-            self.body
-        );
-        if !args.trim().is_empty() {
-            expanded.push_str("\n\nArguments:\n");
-            expanded.push_str(args);
-        }
-        expanded
-    }
-}
+pub(crate) use crate::validate::{
+    parse_theme_content, validate_resource_token_name, validate_theme_name,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptTemplate {
@@ -336,6 +273,21 @@ pub(crate) fn push_diagnostic_error(
 /// filters continue to layer on top.
 pub trait ResourceLoader: Send + Sync {
     fn load(&self, layout: &WorkspaceLayout, project_trusted: bool) -> ResourceSet;
+
+    /// Load resources applying `filters` to every candidate in its own
+    /// `(scope, kind)` BEFORE precedence override resolution.
+    fn load_with_filters(
+        &self,
+        layout: &WorkspaceLayout,
+        project_trusted: bool,
+        filters: &ResourceFilterSet,
+    ) -> ResourceSet {
+        let mut set = self.load(layout, project_trusted);
+        if !filters.is_empty() {
+            filters.apply(&mut set, ResourceScope::All);
+        }
+        set
+    }
 }
 
 /// Default loader backed by filesystem discovery in
@@ -363,6 +315,24 @@ impl ResourceLoader for DefaultResourceLoader {
     fn load(&self, layout: &WorkspaceLayout, project_trusted: bool) -> ResourceSet {
         load_resources_with_options(layout, project_trusted, &self.options)
     }
+
+    fn load_with_filters(
+        &self,
+        layout: &WorkspaceLayout,
+        project_trusted: bool,
+        filters: &ResourceFilterSet,
+    ) -> ResourceSet {
+        if filters.is_empty() {
+            return load_resources_with_options(layout, project_trusted, &self.options);
+        }
+        let mut effective = self.options.clone();
+        effective.filters = if effective.filters.is_empty() {
+            filters.clone()
+        } else {
+            effective.filters.extended_with(filters)
+        };
+        load_resources_with_options(layout, project_trusted, &effective)
+    }
 }
 
 /// Discover user resources from the layout's config directory and, when
@@ -376,46 +346,58 @@ pub fn load_resources(layout: &WorkspaceLayout, project_trusted: bool) -> Resour
 
 /// Discover resources with explicit composable options (optional
 /// `.agents/skills` roots, extra skill directories, trust gating, canonical
-/// root deduplication, and deterministic collision/skip diagnostics).
+/// root deduplication, filter-before-override, and deterministic diagnostics).
 ///
 /// Skill precedence (low to high):
-/// 1. user layout skills
+/// 1. builtin extra skill dirs
 /// 2. user `.agents/skills` (when enabled and configured)
-/// 3. user extra skill dirs (untrusted-ok)
-/// 4. project layout skills (when trusted)
-/// 5. project `.agents/skills` (when enabled and trusted)
-/// 6. project extra skill dirs (when trusted)
-/// 7. extension-source extra skill dirs
+/// 3. user layout skills (`<config_dir>/skills`)
+/// 4. user extra skill dirs (untrusted-ok)
+/// 5. user package extra skill dirs
+/// 6. project `.agents/skills` (when enabled and trusted)
+/// 7. project layout skills (`<state_dir>/skills`, when trusted)
+/// 8. project extra skill dirs (when trusted)
+/// 9. project package extra skill dirs (when trusted)
+/// 10. extension / custom extra skill dirs
 pub fn load_resources_with_options(
     layout: &WorkspaceLayout,
     project_trusted: bool,
     options: &ResourceLoadOptions,
 ) -> ResourceSet {
-    let mut skills = BTreeMap::new();
-    let mut templates = BTreeMap::new();
-    let mut themes = BTreeMap::new();
+    let mut skill_candidates = Vec::new();
+    let mut template_candidates = Vec::new();
+    let mut theme_candidates = Vec::new();
     let mut errors = Vec::new();
     let mut diagnostics = Vec::new();
 
     let mut skill_roots: Vec<SkillDirSpec> = Vec::new();
-    if let Some(dir) = layout.user_skills_dir() {
-        skill_roots.push(SkillDirSpec::new(dir, ResourceSource::User, false));
+    // 1. Builtin extra dirs
+    for spec in &options.extra_skill_dirs {
+        if spec.origin_scope == SkillOriginScope::Builtin {
+            skill_roots.push(spec.clone());
+        }
     }
+    // 2. User tier: ~/.agents/skills < <config_dir>/skills < user extra dirs
     if options.include_agents_skills
         && let Some(dir) = &options.user_agents_skills_dir
     {
         skill_roots.push(SkillDirSpec::new(dir.clone(), ResourceSource::User, false));
     }
+    if let Some(dir) = layout.user_skills_dir() {
+        skill_roots.push(SkillDirSpec::new(dir, ResourceSource::User, false));
+    }
     for spec in &options.extra_skill_dirs {
-        if spec.source == ResourceSource::User && !spec.requires_trust {
+        if spec.origin_scope == SkillOriginScope::User && !spec.requires_trust {
             skill_roots.push(spec.clone());
         }
     }
-    skill_roots.push(SkillDirSpec::new(
-        layout.skills_dir(),
-        ResourceSource::Project,
-        true,
-    ));
+    // 3. UserPackage extra dirs
+    for spec in &options.extra_skill_dirs {
+        if spec.origin_scope == SkillOriginScope::UserPackage {
+            skill_roots.push(spec.clone());
+        }
+    }
+    // 4. Project tier: .agents/skills < <state_dir>/skills < project extra dirs
     if options.include_agents_skills {
         skill_roots.push(SkillDirSpec::new(
             layout.workspace_root().join(".agents").join("skills"),
@@ -423,20 +405,35 @@ pub fn load_resources_with_options(
             true,
         ));
     }
+    skill_roots.push(SkillDirSpec::new(
+        layout.skills_dir(),
+        ResourceSource::Project,
+        true,
+    ));
     for spec in &options.extra_skill_dirs {
-        if spec.source == ResourceSource::Project
-            || (spec.source == ResourceSource::User && spec.requires_trust)
+        if spec.origin_scope == SkillOriginScope::Project
+            || (spec.origin_scope == SkillOriginScope::User && spec.requires_trust)
         {
             skill_roots.push(spec.clone());
         }
     }
+    // 5. ProjectPackage extra dirs
     for spec in &options.extra_skill_dirs {
-        if spec.source == ResourceSource::Extension {
+        if spec.origin_scope == SkillOriginScope::ProjectPackage {
+            skill_roots.push(spec.clone());
+        }
+    }
+    // 6. Extension / Custom extra dirs
+    for spec in &options.extra_skill_dirs {
+        if matches!(
+            spec.origin_scope,
+            SkillOriginScope::Extension | SkillOriginScope::Custom
+        ) {
             skill_roots.push(spec.clone());
         }
     }
 
-    // 1. Trust-gate BEFORE canonicalization and dedup so an untrusted project
+    // Trust-gate BEFORE canonicalization and dedup so an untrusted project
     // root sharing a path with a user root never suppresses the user root.
     let mut trusted_roots = Vec::with_capacity(skill_roots.len());
     for spec in skill_roots {
@@ -452,13 +449,13 @@ pub fn load_resources_with_options(
         trusted_roots.push(spec);
     }
 
-    // 2. Reject symlinked roots before loading and deduplicate canonical roots
+    // Reject symlinked roots before loading and deduplicate canonical roots
     // keeping the highest-precedence spec (iterate highest -> lowest, then
     // reverse back to ascending load order).
     enum ResolvedRoot {
         Directory {
             canonical_path: PathBuf,
-            source: ResourceSource,
+            origin_scope: SkillOriginScope,
         },
         Symlink {
             path: PathBuf,
@@ -484,7 +481,7 @@ pub fn load_resources_with_options(
                     if seen_canonical_roots.insert(canonical.clone()) {
                         resolved_roots.push(ResolvedRoot::Directory {
                             canonical_path: canonical,
-                            source: spec.source,
+                            origin_scope: spec.origin_scope,
                         });
                     }
                 }
@@ -514,11 +511,11 @@ pub fn load_resources_with_options(
         match root {
             ResolvedRoot::Directory {
                 canonical_path,
-                source,
+                origin_scope,
             } => load_skills(
                 &canonical_path,
-                source,
-                &mut skills,
+                origin_scope,
+                &mut skill_candidates,
                 &mut errors,
                 &mut diagnostics,
             ),
@@ -545,7 +542,7 @@ pub fn load_resources_with_options(
         load_templates(
             &dir,
             ResourceSource::User,
-            &mut templates,
+            &mut template_candidates,
             &mut errors,
             &mut diagnostics,
         );
@@ -554,7 +551,7 @@ pub fn load_resources_with_options(
         load_themes(
             &dir,
             ResourceSource::User,
-            &mut themes,
+            &mut theme_candidates,
             &mut errors,
             &mut diagnostics,
         );
@@ -563,24 +560,29 @@ pub fn load_resources_with_options(
         load_templates(
             &layout.prompts_dir(),
             ResourceSource::Project,
-            &mut templates,
+            &mut template_candidates,
             &mut errors,
             &mut diagnostics,
         );
         load_themes(
             &layout.themes_dir(),
             ResourceSource::Project,
-            &mut themes,
+            &mut theme_candidates,
             &mut errors,
             &mut diagnostics,
         );
     }
 
+    let skills = resolve_skill_candidates(skill_candidates, &options.filters, &mut diagnostics);
+    let templates =
+        resolve_template_candidates(template_candidates, &options.filters, &mut diagnostics);
+    let themes = resolve_theme_candidates(theme_candidates, &options.filters, &mut diagnostics);
+
     sort_diagnostics(&mut diagnostics);
     ResourceSet {
-        skills: skills.into_values().collect(),
-        templates: templates.into_values().collect(),
-        themes: themes.into_values().collect(),
+        skills,
+        templates,
+        themes,
         errors,
         diagnostics,
         metadata_budget_bytes: options.metadata_budget_bytes,
@@ -659,41 +661,10 @@ pub(crate) fn is_ignored_skill_subdir(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|text| text.starts_with('.') || text.starts_with('_'))
 }
 
-pub(crate) fn parse_skill_markdown(
-    content: &str,
-    source: ResourceSource,
-    path: PathBuf,
-) -> Result<Skill, (Option<String>, String)> {
-    let parsed = parse_markdown(content).map_err(|message| (None, message))?;
-    let Some(fields) = parsed.frontmatter else {
-        return Err((None, "missing frontmatter".to_string()));
-    };
-    let name = required_field(&fields, "name").map_err(|message| (None, message))?;
-    validate_skill_name(&name).map_err(|message| (Some(name.clone()), message))?;
-    let description = required_field(&fields, "description")
-        .and_then(|value| validate_skill_description(&value).map(|()| value))
-        .map_err(|message| (Some(name.clone()), message))?;
-    let disable_model_invocation = fields
-        .get_bool("disable-model-invocation")
-        .map_err(|message| (Some(name.clone()), message))?
-        .unwrap_or(false);
-    let allowed_tools =
-        parse_allowed_tools(&fields).map_err(|message| (Some(name.clone()), message))?;
-    Ok(Skill {
-        name,
-        description,
-        body: parsed.body,
-        source,
-        path,
-        disable_model_invocation,
-        allowed_tools,
-    })
-}
-
 fn load_skills(
     dir: &Path,
-    source: ResourceSource,
-    skills: &mut BTreeMap<String, Skill>,
+    origin_scope: SkillOriginScope,
+    skills: &mut Vec<Skill>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
@@ -785,43 +756,51 @@ fn load_skills(
                 continue;
             }
         };
-        let content = match fs::read_to_string(&canonical_path) {
-            Ok(content) => content,
+        let Some(dir_name) = entry_name.to_str().map(str::to_string) else {
+            push_diagnostic_error(
+                errors,
+                diagnostics,
+                Some(ResourceKind::Skill),
+                None,
+                &canonical_path,
+                "skill directory name is not valid UTF-8",
+            );
+            continue;
+        };
+        let bundle_root = canonical_path.parent().map(Path::to_path_buf);
+        let origin = SkillOrigin::file(origin_scope, canonical_path.clone());
+        match SkillBuilder::from_file(
+            canonical_path,
+            bundle_root,
+            DiskSkillNameRule::DirectoryMatch(dir_name),
+            origin,
+            None,
+        ) {
+            Ok(built) => {
+                skills.push(built.skill);
+                diagnostics.extend(built.warnings);
+            }
             Err(err) => {
-                push_diagnostic_error(
-                    errors,
-                    diagnostics,
-                    Some(ResourceKind::Skill),
-                    None,
-                    &canonical_path,
-                    format!("failed to read file: {err}"),
-                );
-                continue;
+                if err.is_parse_error {
+                    push_parse_error(
+                        errors,
+                        diagnostics,
+                        ResourceKind::Skill,
+                        err.name,
+                        err.path,
+                        err.message,
+                    );
+                } else {
+                    push_diagnostic_error(
+                        errors,
+                        diagnostics,
+                        Some(ResourceKind::Skill),
+                        err.name,
+                        err.path,
+                        err.message,
+                    );
+                }
             }
-        };
-        let skill = match parse_skill_markdown(&content, source, canonical_path.clone()) {
-            Ok(skill) => skill,
-            Err((name, message)) => {
-                push_parse_error(
-                    errors,
-                    diagnostics,
-                    ResourceKind::Skill,
-                    name,
-                    &canonical_path,
-                    message,
-                );
-                continue;
-            }
-        };
-        let name = skill.name.clone();
-        let winner_path = skill.path.clone();
-        if let Some(previous) = skills.insert(name.clone(), skill) {
-            diagnostics.push(ResourceDiagnostic::collision(
-                ResourceKind::Skill,
-                name,
-                winner_path,
-                previous.path,
-            ));
         }
     }
 }
@@ -829,7 +808,7 @@ fn load_skills(
 fn load_templates(
     dir: &Path,
     source: ResourceSource,
-    templates: &mut BTreeMap<String, PromptTemplate>,
+    templates: &mut Vec<PromptTemplate>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
@@ -927,31 +906,20 @@ fn load_templates(
                 continue;
             }
         };
-        let winner_path = path.clone();
-        if let Some(previous) = templates.insert(
-            name.clone(),
-            PromptTemplate {
-                name: name.clone(),
-                description,
-                body: parsed.body,
-                source,
-                path,
-            },
-        ) {
-            diagnostics.push(ResourceDiagnostic::collision(
-                ResourceKind::Prompt,
-                name,
-                winner_path,
-                previous.path,
-            ));
-        }
+        templates.push(PromptTemplate {
+            name,
+            description,
+            body: parsed.body,
+            source,
+            path,
+        });
     }
 }
 
 fn load_themes(
     dir: &Path,
     source: ResourceSource,
-    themes: &mut BTreeMap<String, Theme>,
+    themes: &mut Vec<Theme>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
 ) {
@@ -1005,18 +973,7 @@ fn load_themes(
             }
         };
         match parse_theme_content(&path, source, &content, is_toml) {
-            Ok(theme) => {
-                let name = theme.name.clone();
-                let winner_path = theme.path.clone();
-                if let Some(previous) = themes.insert(name.clone(), theme) {
-                    diagnostics.push(ResourceDiagnostic::collision(
-                        ResourceKind::Theme,
-                        name,
-                        winner_path,
-                        previous.path,
-                    ));
-                }
-            }
+            Ok(theme) => themes.push(theme),
             Err(message) => {
                 push_parse_error(
                     errors,

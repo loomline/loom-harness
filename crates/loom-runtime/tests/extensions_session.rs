@@ -10,7 +10,8 @@ use loom_ext::abi::{
 };
 use loom_resources::{
     DiscoveredResources, PromptContribution, PromptTemplate, ResourceDiscoveryContext,
-    ResourceFilterSet, ResourceSet, ResourceSource, Skill, SkillContribution,
+    ResourceFilterSet, ResourceSet, ResourceSource, Skill, SkillContribution, SkillOrigin,
+    SkillOriginScope,
 };
 use loom_runtime::extensions::{
     ResourceMergeOptions, merge_resource_sets, merge_resources, merge_resources_blocking,
@@ -19,15 +20,12 @@ use serde_json::{Value, json};
 use tempfile::tempdir;
 
 fn test_skill(name: &str, body: &str, source: ResourceSource) -> Skill {
-    Skill {
-        name: name.to_string(),
-        description: format!("{name} description"),
-        body: body.to_string(),
-        source,
-        path: PathBuf::from(format!("/tmp/{name}.md")),
-        disable_model_invocation: false,
-        allowed_tools: None,
-    }
+    Skill::inline(
+        name,
+        format!("{name} description"),
+        body,
+        SkillOrigin::inline(SkillOriginScope::from_resource_source(source), name),
+    )
 }
 
 fn skill_resource(name: &str, body: &str) -> ResourceContribution {
@@ -67,8 +65,7 @@ impl AbiResourceDiscoveryHook for CountingDiscoveryHook {
                 name: "hook-skill".to_string(),
                 description: "from hook".to_string(),
                 body: "hook body".to_string(),
-                disable_model_invocation: false,
-                allowed_tools: None,
+                ..SkillContribution::default()
             }],
             templates: vec![PromptContribution {
                 name: "hook-tpl".to_string(),
@@ -142,7 +139,7 @@ async fn session_merges_resources_with_hooks_filters_and_policy() {
     let skill_names: Vec<&str> = merged.skills.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(skill_names, vec!["base-skill", "ext-skill"]);
     assert_eq!(
-        merged.skill("ext-skill").unwrap().source,
+        merged.skill("ext-skill").unwrap().source(),
         ResourceSource::Extension
     );
     let tpl_names: Vec<&str> = merged.templates.iter().map(|t| t.name.as_str()).collect();
@@ -204,6 +201,9 @@ fn merge_resource_sets_overrides_by_name_and_sorts() {
     merge_resource_sets(&mut target, &source);
     let names: Vec<&str> = target.skills.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["alpha", "mid", "zeta"]);
-    assert_eq!(target.skill("alpha").unwrap().body, "new-alpha");
+    assert_eq!(
+        target.skill("alpha").unwrap().read_body_sync().unwrap(),
+        "new-alpha"
+    );
     assert_eq!(target.template("t1").unwrap().body, "new");
 }
