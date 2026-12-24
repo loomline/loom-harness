@@ -3,29 +3,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use loom_core::{
-    ContentBlock, ErrorKind, LoomError, Message, ModelEvent, ModelProvider, ModelRequest,
-    ModelStream, Role, StopReason, Usage,
+    ContentBlock, LoomError, Message, ModelEvent, ModelProvider, ModelRequest, ModelStream, Role,
+    StopReason, Usage,
 };
 use serde_json::{Value, json};
-use tracing::Instrument;
 
+use crate::anthropic_request::build_anthropic_request_for_provider;
 pub use crate::anthropic_request::{
     build_anthropic_request, build_anthropic_request_with_cache,
     build_anthropic_request_with_capabilities,
 };
-use crate::auth::{AuthProvider, AuthStyle, ProviderAuth, apply_headers, prepare_request_headers};
-use crate::catalog::{ModelCapabilities, ModelCatalog, WireApi, validate_request_capabilities};
-use crate::errors::{SendOutcome, classify_stream_read_error, maybe_refresh_on_401, send_once};
-use crate::hooks::apply_header_hooks;
-use crate::images::{ANTHROPIC_MEDIA_LIMITS, validate_request_media};
+use crate::auth::{AuthProvider, AuthStyle, ProviderAuth};
+use crate::catalog::{ModelCapabilities, ModelCatalog, WireApi};
+use crate::hooks::RequestHeaderHook;
+use crate::images::ANTHROPIC_MEDIA_LIMITS;
+use crate::provider_core::ProviderCore;
 use crate::shared::{
-    NextOutcome, StreamErrorMeta, build_tool_call_block, json_status,
-    next_stream_or_cancel_with_timeout, provider_error_from_message, stream_idle_timeout_error,
+    StreamErrorMeta, build_tool_call_block, json_status, provider_error_from_message,
     stream_protocol_error,
 };
-use crate::sse::SseDecoder;
+use crate::transport::{StreamDecoder, stream_sse};
 
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+const DEFAULT_PROVIDER_NAME: &str = "anthropic";
 pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Marker text used to carry Anthropic `redacted_thinking` opaque payloads in
 /// `ContentBlock::Thinking`; the opaque data travels in the signature field.
@@ -33,15 +33,8 @@ pub(crate) const REDACTED_THINKING_TEXT: &str = "[Reasoning redacted]";
 
 #[derive(Clone)]
 pub struct AnthropicProvider {
-    pub(crate) client: reqwest::Client,
-    pub(crate) auth: ProviderAuth,
-    pub(crate) auth_provider: Option<Arc<dyn AuthProvider>>,
-    pub(crate) base_url: String,
+    pub(crate) core: ProviderCore,
     pub(crate) prompt_cache: bool,
-    pub(crate) model_capabilities: Option<ModelCapabilities>,
-    pub(crate) catalog: Option<ModelCatalog>,
-    pub(crate) stream_idle_timeout: Option<Duration>,
-    pub(crate) header_hooks: Vec<std::sync::Arc<dyn crate::hooks::RequestHeaderHook>>,
 }
 
 impl AnthropicProvider {
@@ -50,16 +43,17 @@ impl AnthropicProvider {
     }
 
     pub fn from_api_key(api_key: impl Into<String>) -> Self {
+        Self::from_core(ProviderCore::from_api_key(
+            DEFAULT_PROVIDER_NAME,
+            DEFAULT_BASE_URL,
+            api_key,
+        ))
+    }
+
+    pub(crate) fn from_core(core: ProviderCore) -> Self {
         Self {
-            client: reqwest::Client::new(),
-            auth: ProviderAuth::api_key(api_key),
-            auth_provider: None,
-            base_url: DEFAULT_BASE_URL.to_string(),
+            core,
             prompt_cache: false,
-            model_capabilities: None,
-            catalog: None,
-            stream_idle_timeout: None,
-            header_hooks: Vec::new(),
         }
     }
 
@@ -72,41 +66,43 @@ impl AnthropicProvider {
         }
     }
 
+    pub fn with_provider_name(mut self, name: impl Into<String>) -> Self {
+        self.core = self.core.with_provider_name(name);
+        self
+    }
+
     /// Replace the provider authentication (API key or OAuth). An auth-level
     /// base URL, when set, overrides the provider base URL.
     pub fn with_auth(mut self, auth: ProviderAuth) -> Self {
-        if let Some(base_url) = auth.base_url() {
-            self.base_url = base_url.to_string();
-        }
-        self.auth = auth;
+        self.core = self.core.with_auth(auth);
         self
     }
 
     /// Plug in a custom request-signing [`AuthProvider`] (SigV4, ADC, HMAC).
     pub fn with_auth_provider(mut self, provider: Arc<dyn AuthProvider>) -> Self {
-        self.auth_provider = Some(provider);
+        self.core = self.core.with_auth_provider(provider);
         self
     }
 
     /// Add a custom request header; overrides colliding auth/default headers.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.auth = self.auth.with_header(name, value);
+        self.core = self.core.with_header(name, value);
         self
     }
 
     /// Add multiple custom request headers.
     pub fn with_headers(mut self, headers: impl IntoIterator<Item = (String, String)>) -> Self {
-        self.auth = self.auth.with_headers(headers);
+        self.core = self.core.with_headers(headers);
         self
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.base_url = base_url.into();
+        self.core = self.core.with_base_url(base_url);
         self
     }
 
     pub fn with_client(mut self, client: reqwest::Client) -> Self {
-        self.client = client;
+        self.core = self.core.with_client(client);
         self
     }
 
@@ -123,226 +119,78 @@ impl AnthropicProvider {
     /// Attach effective model capabilities for request-boundary media and
     /// structured-output gating.
     pub fn with_model_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
-        self.model_capabilities = Some(capabilities);
+        self.core = self.core.with_model_capabilities(capabilities);
         self
     }
 
     /// Attach a catalog used to resolve effective model capabilities at
     /// request time.
     pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
-        self.catalog = Some(catalog);
+        self.core = self.core.with_catalog(catalog);
         self
     }
 
     /// Configure an idle timeout enforced while awaiting each SSE chunk.
     pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.stream_idle_timeout = Some(timeout);
+        self.core = self.core.with_stream_idle_timeout(timeout);
         self
     }
 
     pub fn stream_idle_timeout(&self) -> Option<Duration> {
-        self.stream_idle_timeout
+        self.core.stream_idle_timeout()
     }
 
     pub fn base_url(&self) -> &str {
-        &self.base_url
+        self.core.base_url()
     }
 
-    fn effective_capabilities(&self, model: &str) -> Option<ModelCapabilities> {
-        self.model_capabilities.clone().or_else(|| {
-            let catalog = self.catalog.as_ref()?;
-            catalog
-                .get_by_key(&WireApi::AnthropicMessages, Some("anthropic"), model)
-                .or_else(|| catalog.get_by_key(&WireApi::AnthropicMessages, None, model))
-                .or_else(|| catalog.get(model))
-                .map(|info| info.effective_capabilities().clone())
-        })
+    pub fn with_header_hook(mut self, hook: Arc<dyn RequestHeaderHook>) -> Self {
+        self.core = self.core.with_header_hook(hook);
+        self
+    }
+
+    pub fn with_header_hooks(
+        mut self,
+        hooks: impl IntoIterator<Item = Arc<dyn RequestHeaderHook>>,
+    ) -> Self {
+        self.core = self.core.with_header_hooks(hooks);
+        self
     }
 }
 
 impl ModelProvider for AnthropicProvider {
     fn name(&self) -> &str {
-        "anthropic"
+        self.core.provider_name()
     }
 
     fn stream(&self, request: ModelRequest) -> ModelStream {
-        let client = self.client.clone();
-        let auth = self.auth.clone();
-        let auth_provider = self.auth_provider.clone();
-        let base_url = self.base_url.clone();
+        let config = self.core.transport_config(
+            &WireApi::AnthropicMessages,
+            &request.model,
+            "/v1/messages",
+            DEFAULT_PROVIDER_NAME,
+            AuthStyle::XApiKey,
+            vec![
+                ("anthropic-version", ANTHROPIC_VERSION),
+                ("content-type", "application/json"),
+            ],
+            ANTHROPIC_MEDIA_LIMITS,
+        );
+        let provider_name = config.provider_name.clone();
         let prompt_cache = self.prompt_cache;
-        let capabilities = self.effective_capabilities(&request.model);
-        let idle_timeout = self.stream_idle_timeout;
-        let header_hooks = self.header_hooks.clone();
-
-        Box::pin(async_stream::stream! {
-            // Debug-level span: libraries only emit spans; the host installs
-            // the subscriber/exporter and decides filtering.
-            let request_span = tracing::debug_span!(
-                "provider.request",
-                provider = "anthropic",
-                model = %request.model,
-                status = tracing::field::Empty,
-            );
-            if let Err(error) = validate_request_media(&request, ANTHROPIC_MEDIA_LIMITS) {
-                yield ModelEvent::Error(error);
-                return;
-            }
-            if let Some(ref caps) = capabilities
-                && let Err(error) = validate_request_capabilities(&request, caps)
-            {
-                yield ModelEvent::Error(error);
-                return;
-            }
-            let body = match build_anthropic_request_with_capabilities(
-                &request,
-                prompt_cache,
-                capabilities.as_ref(),
-            ) {
-                Ok(body) => body,
-                Err(error) => {
-                    yield ModelEvent::Error(error);
-                    return;
-                }
-            };
-            let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
-            let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-            let cancel = request.attempt.cancel.clone();
-            let mut headers = match prepare_request_headers(
-                &auth,
-                auth_provider.as_ref(),
-                &client,
-                AuthStyle::XApiKey,
-                &[
-                    ("anthropic-version", ANTHROPIC_VERSION),
-                    ("content-type", "application/json"),
-                ],
-                &url,
-                body_text.as_bytes(),
-                &cancel,
-            )
-            .await
-            {
-                Ok(headers) => headers,
-                Err(error) if error.kind == ErrorKind::Cancelled => return,
-                Err(error) => {
-                    yield ModelEvent::Error(error);
-                    return;
-                }
-            };
-            if let Err(error) =
-                apply_header_hooks(&header_hooks, "anthropic", &request.model, &mut headers)
-            {
-                yield ModelEvent::Error(error);
-                return;
-            }
-
-            // One attempt only: retries are owned by the core RetryMiddleware.
-            let outcome = send_once("anthropic", &cancel, || {
-                apply_headers(client.post(&url), &headers).body(body_text.clone())
-            })
-            .instrument(request_span.clone())
-            .await;
-
-            let response = match outcome {
-                SendOutcome::Cancelled => return,
-                SendOutcome::Error(error) => {
-                    if let Some(status) = crate::errors::http_status_of(&error) {
-                        request_span.record("status", status);
-                    }
-                    let error = maybe_refresh_on_401(
-                        error,
-                        request.attempt.attempt,
-                        &auth,
-                        auth_provider.as_ref(),
-                        &client,
-                        &cancel,
-                    )
-                    .await;
-                    if error.kind == ErrorKind::Cancelled {
-                        return;
-                    }
-                    {
-                        let _enter = request_span.enter();
-                        tracing::debug!(error = %error, "provider request failed");
-                    }
-                    yield ModelEvent::Error(error);
-                    return;
-                }
-                SendOutcome::Response(response) => {
-                    request_span.record("status", response.status().as_u16());
-                    response
-                }
-            };
-
-            let mut state = AnthropicState {
-                model: request.model.clone(),
+        let body_provider = provider_name.clone();
+        stream_sse(
+            config,
+            request,
+            move |req, caps| {
+                build_anthropic_request_for_provider(req, prompt_cache, caps, &body_provider)
+            },
+            move |req| AnthropicState {
+                provider: provider_name,
+                model: req.model.clone(),
                 ..Default::default()
-            };
-            let mut decoder = SseDecoder::new();
-            let byte_stream = response.bytes_stream();
-            futures::pin_mut!(byte_stream);
-            let mut terminated = false;
-            let mut cancelled = false;
-
-            'read: loop {
-                match next_stream_or_cancel_with_timeout(byte_stream.as_mut(), &cancel, idle_timeout)
-                    .instrument(request_span.clone())
-                    .await
-                {
-                    NextOutcome::Cancelled => {
-                        cancelled = true;
-                        break 'read;
-                    }
-                    NextOutcome::TimedOut => {
-                        yield ModelEvent::Error(stream_idle_timeout_error());
-                        terminated = true;
-                        break 'read;
-                    }
-                    NextOutcome::Eof => {
-                        for payload in decoder.finish() {
-                            let (events, done) = handle_anthropic_payload(&payload, &mut state);
-                            for event in events {
-                                yield event;
-                            }
-                            if done {
-                                terminated = true;
-                                break 'read;
-                            }
-                        }
-                        break 'read;
-                    }
-                    NextOutcome::Item(Ok(bytes)) => {
-                        for payload in decoder.push(&bytes) {
-                            let (events, done) = handle_anthropic_payload(&payload, &mut state);
-                            for event in events {
-                                yield event;
-                            }
-                            if done {
-                                terminated = true;
-                                break 'read;
-                            }
-                        }
-                    }
-                    NextOutcome::Item(Err(error)) => {
-                        let error = classify_stream_read_error("anthropic", &error);
-                        {
-                            let _enter = request_span.enter();
-                            tracing::debug!(error = %error, "provider stream read failed");
-                        }
-                        yield ModelEvent::Error(error);
-                        terminated = true;
-                        break 'read;
-                    }
-                }
-            }
-
-            if !cancelled && !terminated {
-                yield ModelEvent::Error(stream_protocol_error(
-                    "anthropic stream ended before message_stop",
-                ));
-            }
-        })
+            },
+        )
     }
 }
 
@@ -420,7 +268,18 @@ struct AnthropicState {
     provider_indices: BTreeMap<usize, usize>,
     usage: AnthropicUsageState,
     stop_reason: Option<StopReason>,
+    provider: String,
     model: String,
+}
+
+impl StreamDecoder for AnthropicState {
+    fn handle_payload(&mut self, payload: &str) -> (Vec<ModelEvent>, bool) {
+        handle_anthropic_payload(payload, self)
+    }
+
+    fn missing_termination(&self) -> LoomError {
+        stream_protocol_error("anthropic stream ended before message_stop")
+    }
 }
 
 impl AnthropicState {
@@ -720,7 +579,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                 content,
                 stop_reason: Some(stop_reason),
                 usage: Some(state.usage.finish()),
-                provider: Some("anthropic".to_string()),
+                provider: Some(state.provider.clone()),
                 model: Some(state.model.clone()),
                 provenance: None,
             }));

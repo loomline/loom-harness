@@ -11,9 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use futures::future::Either;
 use futures::lock::Mutex as AsyncMutex;
-use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
+use loom_core::{ErrorKind, ErrorPhase, LoomError};
 use serde::{Deserialize, Serialize};
 
 /// Refresh an OAuth token when it expires within this skew window.
@@ -489,34 +488,6 @@ impl AuthProvider for ProviderAuth {
     }
 }
 
-/// Resolve headers (and apply custom request-signing [`AuthProvider`] if
-/// supplied) over serialized request parts, raced against cancellation.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn prepare_request_headers(
-    auth: &ProviderAuth,
-    auth_provider: Option<&Arc<dyn AuthProvider>>,
-    client: &reqwest::Client,
-    style: AuthStyle,
-    defaults: &[(&str, &str)],
-    url: &str,
-    body_bytes: &[u8],
-    cancel: &CancellationToken,
-) -> Result<Vec<(String, String)>, LoomError> {
-    if let Some(signer) = auth_provider {
-        let mut parts = RequestParts::new("POST", url, Vec::new(), body_bytes.to_vec());
-        match crate::shared::race_cancel(signer.apply_auth(&mut parts), cancel).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(error),
-            Err(()) => return Err(LoomError::cancel()),
-        }
-        for (name, value) in defaults {
-            ensure_header(&mut parts.headers, name, value);
-        }
-        return Ok(parts.headers);
-    }
-    request_headers(auth, client, style, defaults, cancel).await
-}
-
 /// Insert or replace a header by case-insensitive name.
 pub(crate) fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
     if let Some(existing) = headers
@@ -537,33 +508,6 @@ pub(crate) fn ensure_header(headers: &mut Vec<(String, String)>, name: &str, val
     {
         headers.push((name.to_string(), value.to_string()));
     }
-}
-
-/// Resolve auth/custom headers and append provider defaults that are not
-/// already present. Custom headers therefore win over both auth and defaults.
-pub(crate) async fn request_headers(
-    auth: &ProviderAuth,
-    client: &reqwest::Client,
-    style: AuthStyle,
-    defaults: &[(&str, &str)],
-    cancel: &CancellationToken,
-) -> Result<Vec<(String, String)>, LoomError> {
-    if cancel.is_cancelled() {
-        return Err(LoomError::cancel());
-    }
-    // Header resolution may perform an OAuth refresh (network round trip plus
-    // body read); race it against cancellation so a cancelled turn does not
-    // wait for the token endpoint.
-    let resolve_fut = Box::pin(auth.resolve_headers(client, style));
-    let cancel_fut = Box::pin(cancel.cancelled());
-    let mut headers = match futures::future::select(resolve_fut, cancel_fut).await {
-        Either::Left((result, _)) => result?,
-        Either::Right(_) => return Err(LoomError::cancel()),
-    };
-    for (name, value) in defaults {
-        ensure_header(&mut headers, name, value);
-    }
-    Ok(headers)
 }
 
 /// Apply a resolved header list to a request builder.

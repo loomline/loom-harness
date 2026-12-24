@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
-use loom_core::ModelEvent;
+use loom_core::{LoomError, ModelEvent};
 use serde_json::Value;
 
 mod events;
 
-pub(crate) use events::handle_responses_payload;
-use events::{has_replay_signature, merge_reasoning_signature};
+use crate::shared::stream_protocol_error;
+use crate::transport::StreamDecoder;
+use events::{handle_responses_payload, has_replay_signature, merge_reasoning_signature};
 
 #[derive(Debug, Default)]
 struct ResponsesTextState {
@@ -172,12 +173,14 @@ pub(crate) struct ResponsesState {
     slots: Vec<ResponsesSlot>,
     output_slots: BTreeMap<OutputKey, usize>,
     item_slots: BTreeMap<String, usize>,
+    provider: String,
     model: String,
 }
 
 impl ResponsesState {
-    pub(crate) fn new(model: String) -> Self {
+    pub(crate) fn new(provider: String, model: String) -> Self {
         Self {
+            provider,
             model,
             ..Default::default()
         }
@@ -506,5 +509,15 @@ impl ResponsesState {
         if !arguments.is_empty() {
             entry.arguments = arguments.to_string();
         }
+    }
+}
+
+impl StreamDecoder for ResponsesState {
+    fn handle_payload(&mut self, payload: &str) -> (Vec<ModelEvent>, bool) {
+        handle_responses_payload(payload, self)
+    }
+
+    fn missing_termination(&self) -> LoomError {
+        stream_protocol_error("openai-responses stream ended before response.completed")
     }
 }

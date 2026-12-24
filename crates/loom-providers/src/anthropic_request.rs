@@ -53,6 +53,15 @@ pub fn build_anthropic_request_with_capabilities(
     prompt_cache: bool,
     capabilities: Option<&ModelCapabilities>,
 ) -> Result<Value, LoomError> {
+    build_anthropic_request_for_provider(request, prompt_cache, capabilities, "anthropic")
+}
+
+pub(crate) fn build_anthropic_request_for_provider(
+    request: &ModelRequest,
+    prompt_cache: bool,
+    capabilities: Option<&ModelCapabilities>,
+    provider_name: &str,
+) -> Result<Value, LoomError> {
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
     let max_tokens = request.params.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
@@ -94,7 +103,12 @@ pub fn build_anthropic_request_with_capabilities(
     }
 
     let mut mapped_messages: Vec<(String, Vec<Value>)> = Vec::new();
-    map_anthropic_messages(&request.messages, &request.model, &mut mapped_messages)?;
+    map_anthropic_messages(
+        &request.messages,
+        provider_name,
+        &request.model,
+        &mut mapped_messages,
+    )?;
     // Anchor the message cache breakpoint on S1+S2 BEFORE appending S3
     // `ephemeral_tail` so merged trailing user content keeps `cache_control`
     // pinned to the last stable S2 block rather than mutating S3 reminders.
@@ -103,6 +117,7 @@ pub fn build_anthropic_request_with_capabilities(
     }
     map_anthropic_messages(
         &request.ephemeral_tail,
+        provider_name,
         &request.model,
         &mut mapped_messages,
     )?;
@@ -167,6 +182,7 @@ pub fn build_anthropic_request_with_capabilities(
 
 fn map_anthropic_messages(
     source: &[Message],
+    provider_name: &str,
     model: &str,
     mapped_messages: &mut Vec<(String, Vec<Value>)>,
 ) -> Result<(), LoomError> {
@@ -210,7 +226,7 @@ fn map_anthropic_messages(
             }
             Role::Assistant => {
                 let mut content = Vec::new();
-                for block in outbound_blocks(message, "anthropic", model) {
+                for block in outbound_blocks(message, provider_name, model) {
                     match block {
                         ContentBlock::Text { text } if !text.trim().is_empty() => {
                             content.push(json!({"type": "text", "text": text}));

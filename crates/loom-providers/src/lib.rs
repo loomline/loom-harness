@@ -25,9 +25,8 @@ mod catalog_overlay;
 mod defaults;
 mod errors;
 mod params;
+mod provider_core;
 mod shared;
-// Wired to built-in providers in the follow-up transport migration slice.
-#[allow(dead_code)]
 pub(crate) mod transport;
 
 pub use anthropic::{

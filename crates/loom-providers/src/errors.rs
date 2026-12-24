@@ -226,39 +226,6 @@ pub(crate) fn classify_http_error(
     reclassify_overflow(error, code, has_retry_after, body)
 }
 
-/// On HTTP 401 during the initial attempt (`attempt <= 1`, since
-/// `ModelAttemptContext` is 1-based by default), ask the auth provider to
-/// refresh credentials once. If refresh succeeds (`Ok(true)`), mark the 401
-/// error retryable so `RetryMiddleware` performs a single retry.
-pub(crate) async fn maybe_refresh_on_401(
-    mut error: LoomError,
-    attempt: u32,
-    auth: &crate::auth::ProviderAuth,
-    auth_provider: Option<&std::sync::Arc<dyn crate::auth::AuthProvider>>,
-    client: &reqwest::Client,
-    cancel: &CancellationToken,
-) -> LoomError {
-    if attempt > 1 || http_status_of(&error) != Some(401) {
-        return error;
-    }
-    let refresh_fut = async {
-        if let Some(signer) = auth_provider {
-            signer.on_unauthorized().await
-        } else {
-            auth.force_refresh(client).await
-        }
-    };
-    match crate::shared::race_cancel(refresh_fut, cancel).await {
-        Ok(Ok(true)) => {
-            error.retryable = true;
-            error
-        }
-        Ok(Ok(false)) => error,
-        Ok(Err(refresh_error)) => refresh_error,
-        Err(()) => LoomError::cancel(),
-    }
-}
-
 /// Failure to reach the provider (DNS, connection refused, TLS, request
 /// timeout). Always retryable; the core retry middleware decides how often.
 pub(crate) fn classify_transport_error(label: &str, error: &reqwest::Error) -> LoomError {

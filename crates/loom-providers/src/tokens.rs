@@ -10,11 +10,13 @@ pub use loom_compaction::{
 use loom_core::{ContentBlock, ErrorKind, ErrorPhase, LoomError, ModelRequest};
 use serde::Deserialize;
 
-use crate::anthropic::{ANTHROPIC_VERSION, AnthropicProvider, build_anthropic_request_with_cache};
-use crate::auth::{AuthStyle, apply_headers, request_headers};
+use crate::anthropic::{ANTHROPIC_VERSION, AnthropicProvider};
+use crate::anthropic_request::build_anthropic_request_for_provider;
+use crate::auth::{AuthStyle, apply_headers};
 use crate::catalog::ModelInfo;
 use crate::errors::{classify_http_error, classify_stream_read_error, classify_transport_error};
 use crate::shared::race_cancel;
+use crate::transport::prepare_request_headers_for_spec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TokenEstimate {
@@ -103,7 +105,12 @@ impl AnthropicProvider {
     /// tokenizer. Errors classify like normal requests; the body is a single
     /// attempt and retries remain with core middleware.
     pub async fn count_tokens(&self, request: &ModelRequest) -> Result<TokenEstimate, LoomError> {
-        let mut body = build_anthropic_request_with_cache(request, self.prompt_cache)?;
+        let mut body = build_anthropic_request_for_provider(
+            request,
+            self.prompt_cache,
+            None,
+            self.core.provider_name(),
+        )?;
         if let Some(object) = body.as_object_mut() {
             // The counting endpoint accepts only the prompt-defining fields of
             // a Messages payload; strip generation controls and extra options
@@ -120,25 +127,29 @@ impl AnthropicProvider {
             ];
             object.retain(|key, _| COUNTING_FIELDS.contains(&key.as_str()));
         }
+        let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
+        let url = format!(
+            "{}/v1/messages/count_tokens",
+            self.core.base_url().trim_end_matches('/')
+        );
         let cancel = &request.attempt.cancel;
-        let headers = request_headers(
-            &self.auth,
-            &self.client,
+        let headers = prepare_request_headers_for_spec(
+            self.core.auth(),
+            self.core.extra_headers(),
+            self.core.client(),
             AuthStyle::XApiKey,
             &[
                 ("anthropic-version", ANTHROPIC_VERSION),
                 ("content-type", "application/json"),
             ],
+            &url,
+            body_text.as_bytes(),
             cancel,
         )
         .await?;
-        let url = format!(
-            "{}/v1/messages/count_tokens",
-            self.base_url.trim_end_matches('/')
-        );
         let response = match race_cancel(
-            apply_headers(self.client.post(&url), &headers)
-                .json(&body)
+            apply_headers(self.core.client().post(&url), &headers)
+                .body(body_text)
                 .send(),
             cancel,
         )

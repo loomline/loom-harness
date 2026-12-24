@@ -9,7 +9,8 @@ use crate::anthropic::AnthropicProvider;
 use crate::catalog::{ModelCatalog, ModelInfo, WireApi};
 use crate::openai::OpenAiProvider;
 use crate::openai_responses::OpenAiResponsesProvider;
-use crate::spec::{ProviderAuthSpec, ProviderConfig, ProviderSpec};
+use crate::provider_core::ProviderCore;
+use crate::spec::{ProviderConfig, ProviderSpec};
 
 /// Factory adapter for one wire protocol.
 pub trait WireAdapter: Send + Sync {
@@ -115,23 +116,6 @@ fn canonicalize_api(api: &WireApi) -> WireApi {
     WireApi::parse(api.as_str())
 }
 
-fn require_auth(spec: &ProviderSpec) -> Result<&ProviderAuthSpec, LoomError> {
-    spec.auth.as_ref().ok_or_else(|| {
-        LoomError::config(format!(
-            "provider `{}` ({}) requires authentication",
-            spec.config.provider, spec.config.api
-        ))
-    })
-}
-
-fn configured_base_url(config: &ProviderConfig) -> Option<&str> {
-    config
-        .base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-}
-
 struct AnthropicMessagesAdapter;
 
 impl WireAdapter for AnthropicMessagesAdapter {
@@ -148,7 +132,7 @@ impl WireAdapter for AnthropicMessagesAdapter {
     }
 
     fn default_base_url(&self) -> Option<&'static str> {
-        Some("https://api.anthropic.com")
+        Some(crate::anthropic::DEFAULT_BASE_URL)
     }
 
     fn validate(&self, config: &ProviderConfig) -> Result<(), LoomError> {
@@ -157,37 +141,9 @@ impl WireAdapter for AnthropicMessagesAdapter {
     }
 
     fn build(&self, spec: &ProviderSpec) -> Result<Arc<dyn ModelProvider>, LoomError> {
-        let auth = require_auth(spec)?;
+        let core = ProviderCore::from_spec("anthropic", crate::anthropic::DEFAULT_BASE_URL, spec)?;
         let prompt_cache = spec.config.prompt_cache()?;
-        let mut provider = AnthropicProvider::from_api_key("");
-        match auth {
-            ProviderAuthSpec::Standard(standard) => provider = provider.with_auth(standard.clone()),
-            ProviderAuthSpec::Custom(signer) => {
-                provider = provider.with_auth_provider(signer.clone());
-            }
-        }
-        // Apply explicit config base_url after with_auth so it overrides auth.base_url().
-        if let Some(base_url) = configured_base_url(&spec.config) {
-            provider = provider.with_base_url(base_url);
-        }
-        if !spec.headers.is_empty() {
-            provider = provider.with_headers(spec.headers.clone());
-        }
-        if let Some(client) = &spec.client {
-            provider = provider.with_client(client.clone());
-        }
-        if let Some(capabilities) = &spec.capabilities {
-            provider = provider.with_model_capabilities(capabilities.clone());
-        }
-        if let Some(catalog) = &spec.catalog {
-            provider = provider.with_catalog(catalog.clone());
-        }
-        if let Some(timeout) = spec.stream_idle_timeout {
-            provider = provider.with_stream_idle_timeout(timeout);
-        }
-        if !spec.header_hooks.is_empty() {
-            provider = provider.with_header_hooks(spec.header_hooks.clone());
-        }
+        let mut provider = AnthropicProvider::from_core(core);
         if let Some(enabled) = prompt_cache {
             provider = provider.with_prompt_cache(enabled);
         }
@@ -211,7 +167,7 @@ impl WireAdapter for OpenAiChatAdapter {
     }
 
     fn default_base_url(&self) -> Option<&'static str> {
-        Some("https://api.openai.com/v1")
+        Some(crate::openai::DEFAULT_BASE_URL)
     }
 
     fn validate(&self, config: &ProviderConfig) -> Result<(), LoomError> {
@@ -220,37 +176,9 @@ impl WireAdapter for OpenAiChatAdapter {
     }
 
     fn build(&self, spec: &ProviderSpec) -> Result<Arc<dyn ModelProvider>, LoomError> {
-        let auth = require_auth(spec)?;
+        let core = ProviderCore::from_spec("openai", crate::openai::DEFAULT_BASE_URL, spec)?;
         let compat = spec.config.openai_compat()?;
-        let mut provider = OpenAiProvider::from_api_key("");
-        match auth {
-            ProviderAuthSpec::Standard(standard) => provider = provider.with_auth(standard.clone()),
-            ProviderAuthSpec::Custom(signer) => {
-                provider = provider.with_auth_provider(signer.clone());
-            }
-        }
-        // Apply explicit config base_url after with_auth so it overrides auth.base_url().
-        if let Some(base_url) = configured_base_url(&spec.config) {
-            provider = provider.with_base_url(base_url);
-        }
-        if !spec.headers.is_empty() {
-            provider = provider.with_headers(spec.headers.clone());
-        }
-        if let Some(client) = &spec.client {
-            provider = provider.with_client(client.clone());
-        }
-        if let Some(capabilities) = &spec.capabilities {
-            provider = provider.with_model_capabilities(capabilities.clone());
-        }
-        if let Some(catalog) = &spec.catalog {
-            provider = provider.with_catalog(catalog.clone());
-        }
-        if let Some(timeout) = spec.stream_idle_timeout {
-            provider = provider.with_stream_idle_timeout(timeout);
-        }
-        if !spec.header_hooks.is_empty() {
-            provider = provider.with_header_hooks(spec.header_hooks.clone());
-        }
+        let mut provider = OpenAiProvider::from_core(core);
         if let Some(compat) = compat {
             provider = provider.with_compat(compat);
         }
@@ -274,40 +202,15 @@ impl WireAdapter for OpenAiResponsesAdapter {
     }
 
     fn default_base_url(&self) -> Option<&'static str> {
-        Some("https://api.openai.com/v1")
+        Some(crate::openai_responses::DEFAULT_BASE_URL)
     }
 
     fn build(&self, spec: &ProviderSpec) -> Result<Arc<dyn ModelProvider>, LoomError> {
-        let auth = require_auth(spec)?;
-        let mut provider = OpenAiResponsesProvider::from_api_key("");
-        match auth {
-            ProviderAuthSpec::Standard(standard) => provider = provider.with_auth(standard.clone()),
-            ProviderAuthSpec::Custom(signer) => {
-                provider = provider.with_auth_provider(signer.clone());
-            }
-        }
-        // Apply explicit config base_url after with_auth so it overrides auth.base_url().
-        if let Some(base_url) = configured_base_url(&spec.config) {
-            provider = provider.with_base_url(base_url);
-        }
-        if !spec.headers.is_empty() {
-            provider = provider.with_headers(spec.headers.clone());
-        }
-        if let Some(client) = &spec.client {
-            provider = provider.with_client(client.clone());
-        }
-        if let Some(capabilities) = &spec.capabilities {
-            provider = provider.with_model_capabilities(capabilities.clone());
-        }
-        if let Some(catalog) = &spec.catalog {
-            provider = provider.with_catalog(catalog.clone());
-        }
-        if let Some(timeout) = spec.stream_idle_timeout {
-            provider = provider.with_stream_idle_timeout(timeout);
-        }
-        if !spec.header_hooks.is_empty() {
-            provider = provider.with_header_hooks(spec.header_hooks.clone());
-        }
-        Ok(Arc::new(provider))
+        let core = ProviderCore::from_spec(
+            "openai-responses",
+            crate::openai_responses::DEFAULT_BASE_URL,
+            spec,
+        )?;
+        Ok(Arc::new(OpenAiResponsesProvider::from_core(core)))
     }
 }

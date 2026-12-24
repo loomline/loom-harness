@@ -546,7 +546,7 @@ fn finalize_responses(
         content,
         stop_reason: Some(stop_reason),
         usage: Some(usage),
-        provider: Some("openai-responses".to_string()),
+        provider: Some(state.provider.clone()),
         model: Some(state.model.clone()),
         provenance: None,
     }));

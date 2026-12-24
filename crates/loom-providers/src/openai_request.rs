@@ -38,6 +38,15 @@ pub fn build_openai_request_with_options(
     compat: &OpenAiCompat,
     capabilities: Option<&ModelCapabilities>,
 ) -> Result<Value, LoomError> {
+    build_openai_request_for_provider(request, compat, capabilities, "openai")
+}
+
+pub(crate) fn build_openai_request_for_provider(
+    request: &ModelRequest,
+    compat: &OpenAiCompat,
+    capabilities: Option<&ModelCapabilities>,
+    provider_name: &str,
+) -> Result<Value, LoomError> {
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
     body.insert("stream".into(), Value::Bool(true));
@@ -127,6 +136,7 @@ pub fn build_openai_request_with_options(
     }
     append_openai_messages(
         &request.messages,
+        provider_name,
         &request.model,
         compat,
         thinking_enabled,
@@ -137,6 +147,7 @@ pub fn build_openai_request_with_options(
     }
     append_openai_messages(
         &request.ephemeral_tail,
+        provider_name,
         &request.model,
         compat,
         thinking_enabled,
@@ -219,6 +230,7 @@ fn add_last_message_cache_breakpoint(messages: &mut [Value]) {
 
 fn append_openai_messages(
     input: &[Message],
+    provider_name: &str,
     model: &str,
     compat: &OpenAiCompat,
     thinking_enabled: bool,
@@ -245,7 +257,7 @@ fn append_openai_messages(
             }
             Role::Assistant => {
                 let blocks: Vec<&ContentBlock> =
-                    outbound_blocks(message, "openai", model).collect();
+                    outbound_blocks(message, provider_name, model).collect();
                 let content_text = join_text_blocks_iter(blocks.iter().copied(), "\n");
                 let tool_calls: Vec<Value> = blocks
                     .iter()
