@@ -1,12 +1,13 @@
 //! Bidirectional JSON-RPC 2.0 wire types for [`RpcRuntimeAdapter`](crate::adapter::RpcRuntimeAdapter).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
-use loom_core::{ErrorKind, ErrorPhase, LoomError};
+use loom_core::{ErrorKind, ErrorPhase, HookRegistration, LoomError};
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AbiExecutionView, COMMAND_REGISTER, CallLease,
-    CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER, MIDDLEWARE_REGISTER, RichCommandSpec,
-    ServiceError, TOOL_REGISTER,
+    ABI_API_VERSION, AbiExecutionScope, AbiExecutionView, COMMAND_REGISTER, COMPACTION_REGISTER,
+    CallLease, CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER, MIDDLEWARE_REGISTER,
+    PROVIDER_REGISTER, RichCommandSpec, SUBAGENT_REGISTER, ServiceError, TOOL_REGISTER,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,22 +23,133 @@ use crate::protocol::{
 
 /// Hook names supported over the bidirectional RPC bridge.
 pub const SUPPORTED_RPC_HOOKS: &[&str] = &[
+    "transform_input",
+    "claim_input",
+    "transform_context",
+    "request_context",
+    "convert_to_llm",
+    "before_provider_request",
+    "after_provider_response",
     "before_tool_call",
     "after_tool_call",
-    "on_system_prompt",
-    "transform_context",
-    "before_provider_request",
-    "model_select",
-    "tool_loadout",
-    "provider_headers",
     "on_turn_end",
+    "before_settle",
+    "compact_before",
+    "compact_summary",
+    "tool_loadout",
+    "on_system_prompt",
+    "model_select",
+    "thinking_select",
+    "provider_headers",
+    "on_event",
     "resource_discovery",
 ];
 
 /// Middleware around-points supported over the bidirectional RPC bridge.
-///
-/// `compaction` and `system_prompt` remain in-process Rust host middleware.
-pub const SUPPORTED_RPC_MIDDLEWARE_POINTS: &[&str] = &["model_call", "tool_call"];
+pub const SUPPORTED_RPC_MIDDLEWARE_POINTS: &[&str] =
+    &["model_call", "tool_call", "compaction", "system_prompt"];
+
+/// Hook declaration accepted either as a bare point name or an object carrying
+/// per-handler registration metadata (`stage`, `once`, `timeout_ms`, `handler_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RpcHookDescriptor {
+    Name(String),
+    Object {
+        #[serde(alias = "name")]
+        point: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handler_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        once: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
+}
+
+impl RpcHookDescriptor {
+    pub fn point_name(&self) -> &str {
+        match self {
+            Self::Name(name) => name.as_str(),
+            Self::Object { point, .. } => point.as_str(),
+        }
+    }
+
+    pub fn handler_id(&self) -> Option<&str> {
+        match self {
+            Self::Name(_) => None,
+            Self::Object { handler_id, .. } => handler_id.as_deref(),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let point = self.point_name();
+        if !SUPPORTED_RPC_HOOKS.contains(&point) {
+            return Err(format!("unsupported RPC hook `{point}`"));
+        }
+        if let Self::Object {
+            timeout_ms: Some(0),
+            ..
+        } = self
+        {
+            return Err(format!("RPC hook `{point}` timeout_ms must be > 0"));
+        }
+        if let Self::Object {
+            handler_id: Some(id),
+            ..
+        } = self
+            && id.trim().is_empty()
+        {
+            return Err(format!("RPC hook `{point}` handler_id must not be empty"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn to_registration(&self, extension_id: &str, index: usize) -> HookRegistration {
+        let default_name = match self.handler_id() {
+            Some(id) => id.to_string(),
+            None => format!("{extension_id}:{}:{index}", self.point_name()),
+        };
+        let mut reg = HookRegistration::new(default_name);
+        if let Self::Object {
+            stage,
+            once,
+            timeout_ms,
+            ..
+        } = self
+        {
+            if let Some(stage) = stage {
+                reg.stage = *stage;
+            }
+            if let Some(once) = once {
+                reg.once = *once;
+            }
+            if let Some(ms) = timeout_ms {
+                reg.timeout = Some(Duration::from_millis(*ms));
+            }
+        }
+        reg
+    }
+}
+
+/// Model provider descriptor advertised by an RPC extension in `initialize`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RpcProviderDescriptor {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub catalog_models: Vec<Value>,
+}
+
+impl RpcProviderDescriptor {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("provider descriptor `name` must not be empty".to_string());
+        }
+        Ok(())
+    }
+}
 
 /// Parameters sent in the host -> plugin `initialize` request for ABI adapters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -127,7 +239,7 @@ impl MiddlewareDescriptor {
         for point in self.points() {
             if !SUPPORTED_RPC_MIDDLEWARE_POINTS.contains(&point.as_str()) {
                 return Err(format!(
-                    "unsupported RPC middleware point `{point}` (supported: model_call, tool_call)"
+                    "unsupported RPC middleware point `{point}` (supported: model_call, tool_call, compaction, system_prompt)"
                 ));
             }
         }
@@ -159,8 +271,12 @@ pub struct AbiInitializeResult {
     pub tools: Vec<ToolDescriptor>,
     pub commands: Vec<AbiCommandDescriptor>,
     pub events: Vec<String>,
-    pub hooks: Vec<String>,
+    pub hooks: Vec<RpcHookDescriptor>,
     pub middlewares: Vec<MiddlewareDescriptor>,
+    pub providers: Vec<RpcProviderDescriptor>,
+    pub subagents: Vec<Value>,
+    pub session_mutations: Vec<String>,
+    pub compaction_handler: Option<bool>,
     pub resources: Vec<RpcResourceSpec>,
     pub bus_topics: Vec<String>,
     pub custom_slots: BTreeMap<String, Vec<Value>>,
@@ -205,10 +321,35 @@ impl AbiInitializeResult {
                 .map_err(|msg| invalid_init(extension_id, msg))?;
         }
         for hook in &self.hooks {
-            if !SUPPORTED_RPC_HOOKS.contains(&hook.as_str()) {
+            hook.validate()
+                .map_err(|msg| invalid_init(extension_id, msg))?;
+        }
+        for provider in &self.providers {
+            provider
+                .validate()
+                .map_err(|msg| invalid_init(extension_id, msg))?;
+        }
+        for subagent in &self.subagents {
+            let valid = subagent
+                .as_object()
+                .and_then(|map| map.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.trim().is_empty());
+            if !valid {
                 return Err(invalid_init(
                     extension_id,
-                    format!("unsupported RPC hook `{hook}`"),
+                    "subagent descriptor must be an object with non-empty `name`".to_string(),
+                ));
+            }
+        }
+        for mutation in &self.session_mutations {
+            if !matches!(
+                mutation.as_str(),
+                "session_before_switch" | "session_before_fork" | "session_before_tree" | "*"
+            ) {
+                return Err(invalid_init(
+                    extension_id,
+                    format!("unsupported session mutation `{mutation}`"),
                 ));
             }
         }
@@ -244,8 +385,20 @@ impl AbiInitializeResult {
         if !self.hooks.is_empty() && !granted.contains(HOOK_REGISTER) {
             return Err(missing_cap(extension_id, HOOK_REGISTER));
         }
+        if !self.session_mutations.is_empty() && !granted.contains(HOOK_REGISTER) {
+            return Err(missing_cap(extension_id, HOOK_REGISTER));
+        }
         if !self.middlewares.is_empty() && !granted.contains(MIDDLEWARE_REGISTER) {
             return Err(missing_cap(extension_id, MIDDLEWARE_REGISTER));
+        }
+        if !self.providers.is_empty() && !granted.contains(PROVIDER_REGISTER) {
+            return Err(missing_cap(extension_id, PROVIDER_REGISTER));
+        }
+        if !self.subagents.is_empty() && !granted.contains(SUBAGENT_REGISTER) {
+            return Err(missing_cap(extension_id, SUBAGENT_REGISTER));
+        }
+        if self.compaction_handler == Some(true) && !granted.contains(COMPACTION_REGISTER) {
+            return Err(missing_cap(extension_id, COMPACTION_REGISTER));
         }
         if !self.events.is_empty() && !granted.contains(EVENT_SUBSCRIBE) {
             return Err(missing_cap(extension_id, EVENT_SUBSCRIBE));
@@ -350,6 +503,8 @@ pub struct HookCallParams {
     #[serde(default)]
     pub call_id: String,
     pub hook: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_id: Option<String>,
     pub payload: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
@@ -421,4 +576,35 @@ pub struct MiddlewareModelCallResponse {
     pub message: Option<Value>,
     pub reason: Option<String>,
     pub wrap_response: bool,
+}
+
+/// Host -> plugin `middleware/compaction` request payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MiddlewareCompactionParams {
+    pub call_id: String,
+    pub middleware_id: String,
+    pub messages: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_lease: Option<CallLease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<AbiExecutionView>,
+    pub scope: AbiExecutionScope,
+}
+
+/// Host -> plugin `middleware/system_prompt` request payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MiddlewareSystemPromptParams {
+    pub call_id: String,
+    pub middleware_id: String,
+    pub sections: Value,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_lease: Option<CallLease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<AbiExecutionView>,
+    pub scope: AbiExecutionScope,
 }

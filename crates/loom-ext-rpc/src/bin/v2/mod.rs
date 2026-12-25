@@ -454,15 +454,26 @@ fn handle_request(
             }
         }
         "middleware/tool_call" => parity::handle_tool_middleware(&shared, id, params),
+        "middleware/compaction" => parity::handle_compaction_middleware(&shared, id, params),
+        "middleware/system_prompt" => parity::handle_system_prompt_middleware(&shared, id, params),
+        "provider/stream" => parity::handle_provider_stream(&shared, id, params),
+        "session_mutation/before" => parity::handle_session_mutation(&shared, id, params),
+        "compaction/run" => parity::handle_compaction_run(&shared, id, params),
         "rpc/call" => {
-            let rpc_method = params.get("method").and_then(Value::as_str).unwrap_or("");
-            if rpc_method == "ping" {
-                shared.respond_result(
-                    &id,
-                    json!({ "pong": params.get("params").cloned().unwrap_or(Value::Null) }),
-                );
-            } else {
-                shared.respond_error(&id, -32601, &format!("unknown rpc method `{rpc_method}`"));
+            if !parity::handle_rpc_method_parity(&shared, &id, &params) {
+                let rpc_method = params.get("method").and_then(Value::as_str).unwrap_or("");
+                if rpc_method == "ping" {
+                    shared.respond_result(
+                        &id,
+                        json!({ "pong": params.get("params").cloned().unwrap_or(Value::Null) }),
+                    );
+                } else {
+                    shared.respond_error(
+                        &id,
+                        -32601,
+                        &format!("unknown rpc method `{rpc_method}`"),
+                    );
+                }
             }
         }
         _ => shared.respond_error(&id, -32601, &format!("Method not found: {method}")),

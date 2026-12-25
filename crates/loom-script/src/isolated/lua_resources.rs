@@ -3,7 +3,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
+use loom_core::HookRegistration;
 use loom_ext::abi::{
     RESOURCE_REGISTER, ResourceKind, SKILL_REGISTER, SUBAGENT_REGISTER, TEMPLATE_REGISTER,
 };
@@ -14,7 +16,7 @@ use serde_json::{Map, Value as JsonValue, json};
 use crate::convert::{field, lua_to_json};
 use crate::isolated::lua_api::{
     IsolatedRegistration, IsolatedSetupState, expect_table, optional_string, reg_err,
-    required_string,
+    required_string, store_callback,
 };
 
 fn parse_optional_bool_pair(
@@ -259,6 +261,194 @@ pub(crate) fn install_slot_and_resources(
                 .push(IsolatedRegistration::Subagent(value));
             Ok(())
         })?,
+    )?;
+    install_rpc_method_registration(lua, loom, state)?;
+    Ok(())
+}
+
+/// Parses optional 3rd argument `opts` table for `loom.on(event, fn, opts)`.
+pub(crate) fn parse_hook_options(
+    event_name: &str,
+    default_name: String,
+    opts: Option<Value>,
+) -> LuaResult<HookRegistration> {
+    let mut registration = HookRegistration::new(default_name);
+    let Some(opts) = opts else {
+        return Ok(registration);
+    };
+    let table = match opts {
+        Value::Nil => return Ok(registration),
+        Value::Table(t) => t,
+        other => {
+            return Err(reg_err(format!(
+                "loom.on `{event_name}`: options must be a table, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    let context = format!("loom.on `{event_name}` options");
+    if let Some(name) = optional_string(&table, "name", &context)? {
+        if name.trim().is_empty() {
+            return Err(reg_err(format!("{context}: `name` must not be empty")));
+        }
+        registration.name = name;
+    }
+    match field(&table, "stage") {
+        Value::Nil => {}
+        Value::Integer(stage) => {
+            registration.stage = i32::try_from(stage)
+                .map_err(|_| reg_err(format!("{context}: `stage` out of i32 range")))?;
+        }
+        Value::Number(stage) if stage.fract() == 0.0 && stage.is_finite() => {
+            registration.stage = i32::try_from(stage as i64)
+                .map_err(|_| reg_err(format!("{context}: `stage` out of i32 range")))?;
+        }
+        other => {
+            return Err(reg_err(format!(
+                "{context}: `stage` must be an integer, got {}",
+                other.type_name()
+            )));
+        }
+    }
+    match field(&table, "once") {
+        Value::Nil => {}
+        Value::Boolean(once) => registration.once = once,
+        other => {
+            return Err(reg_err(format!(
+                "{context}: `once` must be a boolean, got {}",
+                other.type_name()
+            )));
+        }
+    }
+    match field(&table, "timeout_ms") {
+        Value::Nil => {}
+        Value::Integer(ms) if ms > 0 => {
+            registration.timeout = Some(Duration::from_millis(ms as u64));
+        }
+        Value::Number(ms) if ms > 0.0 && ms.fract() == 0.0 && ms.is_finite() => {
+            registration.timeout = Some(Duration::from_millis(ms as u64));
+        }
+        Value::Integer(_) | Value::Number(_) => {
+            return Err(reg_err(format!(
+                "{context}: `timeout_ms` must be a positive integer"
+            )));
+        }
+        other => {
+            return Err(reg_err(format!(
+                "{context}: `timeout_ms` must be a positive integer, got {}",
+                other.type_name()
+            )));
+        }
+    }
+    Ok(registration)
+}
+
+fn install_rpc_method_registration(
+    lua: &Lua,
+    loom: &Table,
+    state: &Rc<RefCell<IsolatedSetupState>>,
+) -> LuaResult<()> {
+    let st = Rc::clone(state);
+    loom.set(
+        "register_rpc_method",
+        lua.create_function(
+            move |lua, (first, second, third): (Value, Option<Value>, Option<Value>)| {
+                st.borrow().ensure_accepting("loom.register_rpc_method")?;
+                let (method, required_capability, handler) = match first {
+                    Value::Table(spec) => {
+                        let method = match field(&spec, "name") {
+                            Value::Nil => {
+                                required_string(&spec, "method", "loom.register_rpc_method")?
+                            }
+                            Value::String(s) => s.to_string_lossy(),
+                            other => {
+                                return Err(reg_err(format!(
+                                    "loom.register_rpc_method: `name` must be a string, got {}",
+                                    other.type_name()
+                                )));
+                            }
+                        };
+                        let required_capability = optional_string(
+                            &spec,
+                            "required_capability",
+                            "loom.register_rpc_method",
+                        )?;
+                        let handler = match (field(&spec, "handler"), field(&spec, "execute")) {
+                            (Value::Function(f), _) => f,
+                            (_, Value::Function(f)) => f,
+                            (Value::Nil, Value::Nil) => match second {
+                                Some(Value::Function(f)) => f,
+                                _ => {
+                                    return Err(reg_err(
+                                        "loom.register_rpc_method: `handler` function is required",
+                                    ));
+                                }
+                            },
+                            (other, _) => {
+                                return Err(reg_err(format!(
+                                    "loom.register_rpc_method: `handler` must be a function, got {}",
+                                    other.type_name()
+                                )));
+                            }
+                        };
+                        (method, required_capability, handler)
+                    }
+                    Value::String(name) => {
+                        let method = name.to_string_lossy();
+                        let handler = match second {
+                            Some(Value::Function(f)) => f,
+                            Some(other) => {
+                                return Err(reg_err(format!(
+                                    "loom.register_rpc_method `{method}`: handler must be a function, got {}",
+                                    other.type_name()
+                                )));
+                            }
+                            None => {
+                                return Err(reg_err(format!(
+                                    "loom.register_rpc_method `{method}`: handler function is required"
+                                )));
+                            }
+                        };
+                        let required_capability = match third {
+                            None | Some(Value::Nil) => None,
+                            Some(Value::Table(opts)) => optional_string(
+                                &opts,
+                                "required_capability",
+                                "loom.register_rpc_method",
+                            )?,
+                            Some(other) => {
+                                return Err(reg_err(format!(
+                                    "loom.register_rpc_method `{method}`: options must be a table, got {}",
+                                    other.type_name()
+                                )));
+                            }
+                        };
+                        (method, required_capability, handler)
+                    }
+                    other => {
+                        return Err(reg_err(format!(
+                            "loom.register_rpc_method: expected method name string or spec table, got {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                if method.trim().is_empty() || method.contains('/') {
+                    return Err(reg_err(format!(
+                        "loom.register_rpc_method: invalid method name `{method}`"
+                    )));
+                }
+                let callback_key = st.borrow_mut().next_key("rpc", &method);
+                store_callback(lua, &callback_key, handler)?;
+                st.borrow_mut()
+                    .registrations
+                    .push(IsolatedRegistration::RpcMethod {
+                        method,
+                        required_capability,
+                        callback_key,
+                    });
+                Ok(())
+            },
+        )?,
     )?;
     Ok(())
 }

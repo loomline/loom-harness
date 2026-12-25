@@ -3,7 +3,9 @@
 
 pub mod config;
 mod contributions;
+mod contributions_extra;
 mod contributions_hooks;
+mod contributions_hooks_extra;
 mod contributions_middleware;
 pub mod protocol;
 mod resources;
@@ -17,16 +19,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::{ErrorKind, ErrorPhase, HookPoint, LoomError};
+use loom_core::{ErrorKind, ErrorPhase, HookPoint, HookRegistration, LoomError};
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope,
-    COMPACTION_REGISTER, CallLease, ExtensionContribution, ExtensionContributionSet,
-    ExtensionLoadError, ExtensionLoadSpec, HOOK_REGISTER, HookContribution, HostServiceRouter,
-    LifecycleEvent, MiddlewareKind, NamedMiddleware, PROVIDER_REGISTER, RpcMethodContribution,
-    RuntimeAdapter, RuntimeSupportMatrix, SUBAGENT_REGISTER, ServiceCall, ServiceError,
-    ToolContribution,
+    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope, CallLease,
+    ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
+    HOOK_REGISTER, HookContribution, HostServiceRouter, LifecycleEvent, MiddlewareKind,
+    NamedMiddleware, ProviderContribution, RpcMethodContribution, RuntimeAdapter,
+    RuntimeSupportMatrix, ServiceCall, ServiceError, ToolContribution,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub use config::{
     DEFAULT_ABI_REQUEST_TIMEOUT_MS, DEFAULT_ABI_STARTUP_TIMEOUT_MS, RpcLaunchSpec, RpcLimitsConfig,
@@ -35,15 +36,19 @@ pub use config::{
 pub use protocol::{
     AbiCommandCallParams, AbiCommandDescriptor, AbiInitializeParams, AbiInitializeResult,
     AbiToolCallParams, HookCallParams, HookDecisionResponse, MAX_RPC_VIRTUAL_RESOURCE_BYTES,
-    MAX_RPC_VIRTUAL_RESOURCE_ENTRIES, MiddlewareDescriptor, MiddlewareModelCallParams,
-    MiddlewareModelCallResponse, MiddlewareToolCallParams, RpcMethodDescriptor, RpcResourceKind,
-    RpcResourceSpec, SUPPORTED_RPC_HOOKS, SUPPORTED_RPC_MIDDLEWARE_POINTS, ServiceInvokeParams,
+    MAX_RPC_VIRTUAL_RESOURCE_ENTRIES, MiddlewareCompactionParams, MiddlewareDescriptor,
+    MiddlewareModelCallParams, MiddlewareModelCallResponse, MiddlewareSystemPromptParams,
+    MiddlewareToolCallParams, RpcHookDescriptor, RpcMethodDescriptor, RpcProviderDescriptor,
+    RpcResourceKind, RpcResourceSpec, SUPPORTED_RPC_HOOKS, SUPPORTED_RPC_MIDDLEWARE_POINTS,
+    ServiceInvokeParams,
 };
 
 use config::validate_and_negotiate;
 use contributions::{
     RpcAbiCommand, RpcAbiHook, RpcAbiMiddleware, RpcAbiServiceHandler, RpcAbiTool,
 };
+use contributions_extra::{RpcAbiCompactionHandler, RpcAbiProvider, RpcAbiSessionMutationHandler};
+use contributions_hooks_extra::{hook_points_for_name, primary_hook_point_for_name};
 use resources::{RpcResourceDiscoveryHook, check_resource_capability};
 use transport::RpcAsyncTransport;
 
@@ -71,21 +76,6 @@ impl HostServiceRouter for PreviewDenyRouter {
     }
 }
 
-fn rpc_hook_point(name: &str) -> Option<HookPoint> {
-    match name {
-        "before_tool_call" => Some(HookPoint::ToolBefore),
-        "after_tool_call" => Some(HookPoint::ToolAfter),
-        "on_system_prompt" => Some(HookPoint::PromptAssemble),
-        "transform_context" => Some(HookPoint::ContextTransform),
-        "before_provider_request" => Some(HookPoint::ModelRequest),
-        "model_select" => Some(HookPoint::ModelSelect),
-        "tool_loadout" => Some(HookPoint::ToolLoadout),
-        "provider_headers" => Some(HookPoint::ModelHeaders),
-        "on_turn_end" => Some(HookPoint::TurnEnd),
-        _ => None,
-    }
-}
-
 struct LoadedRpcExtension {
     extension_id: String,
     origin: loom_ext::abi::ExtensionOrigin,
@@ -93,9 +83,12 @@ struct LoadedRpcExtension {
     bus_topics: BTreeSet<String>,
     tools: Vec<Arc<RpcAbiTool>>,
     commands: Vec<Arc<RpcAbiCommand>>,
-    hook: Option<(BTreeSet<HookPoint>, Arc<RpcAbiHook>)>,
+    hooks: Vec<(HookRegistration, BTreeSet<HookPoint>, Arc<RpcAbiHook>)>,
     resource_discovery_hook: Option<Arc<RpcResourceDiscoveryHook>>,
     middlewares: Vec<(String, Arc<RpcAbiMiddleware>)>,
+    providers: Vec<(String, Vec<Value>, Arc<RpcAbiProvider>)>,
+    session_mutation: Option<Arc<RpcAbiSessionMutationHandler>>,
+    compaction_handler: Option<Arc<RpcAbiCompactionHandler>>,
     base_contribution: ExtensionContribution,
 }
 
@@ -247,10 +240,11 @@ impl RpcAdapterGeneration {
                     Arc::new(tool.with_scope_and_lease(scope.clone(), lease.clone())),
                 ));
             }
-            if let Some((points, hook)) = &ext.hook {
-                contribution.hooks.push(HookContribution::for_points(
-                    points.iter().copied(),
+            for (registration, points, hook) in &ext.hooks {
+                contribution.hooks.push(HookContribution::new(
                     Arc::new(hook.with_scope_and_lease(scope.clone(), lease.clone())),
+                    registration.clone(),
+                    points.iter().copied(),
                 ));
             }
             for (id, mw) in &ext.middlewares {
@@ -266,14 +260,32 @@ impl RpcAdapterGeneration {
                     Arc::new(cmd.with_lease(lease.clone())) as Arc<dyn loom_ext::abi::AbiCommand>
                 })
                 .collect();
-            contribution.providers = ext.base_contribution.providers.clone();
+            for (name, catalog_models, provider) in &ext.providers {
+                contribution.providers.push(
+                    ProviderContribution::new(
+                        name.clone(),
+                        Arc::new(provider.with_scope_and_lease(scope.clone(), lease.clone())),
+                    )
+                    .with_catalog_models(catalog_models.clone()),
+                );
+            }
             contribution.resources = ext.base_contribution.resources.clone();
             contribution.subagents = ext.base_contribution.subagents.clone();
             contribution.rpc_methods = ext.base_contribution.rpc_methods.clone();
-            contribution.session_mutations = ext.base_contribution.session_mutations.clone();
+            if let Some(handler) = &ext.session_mutation {
+                contribution.session_mutations.push((
+                    ext.extension_id.clone(),
+                    Arc::new(handler.with_scope_and_lease(scope.clone(), lease.clone())),
+                ));
+            }
             if let Some(discovery_hook) = &ext.resource_discovery_hook {
                 contribution.resource_discovery_hooks.push(Arc::new(
                     discovery_hook.with_scope_and_lease(scope.clone(), lease.clone()),
+                ));
+            }
+            if let Some(compaction) = &ext.compaction_handler {
+                contribution.compaction_handler = Some(Arc::new(
+                    compaction.with_scope_and_lease(scope.clone(), lease.clone()),
                 ));
             }
             contribution.custom_slots = ext.base_contribution.custom_slots.clone();
@@ -448,7 +460,9 @@ fn build_contribution(
         contribution.commands.push(command.clone());
         commands.push(command);
     }
-    if !init.hooks.is_empty() && !granted.contains(HOOK_REGISTER) {
+    if (!init.hooks.is_empty() || !init.session_mutations.is_empty())
+        && !granted.contains(HOOK_REGISTER)
+    {
         return Err(LoomError::new(
             ErrorKind::Permission,
             format!(
@@ -457,29 +471,32 @@ fn build_contribution(
             ),
         ));
     }
-    let mut core_hooks = BTreeSet::new();
-    let mut hook_points = BTreeSet::new();
+    let mut hooks = Vec::new();
     let mut has_resource_discovery = false;
-    for hook_name in init.hooks {
+    for (index, descriptor) in init.hooks.into_iter().enumerate() {
+        let hook_name = descriptor.point_name().to_string();
         if hook_name == "resource_discovery" {
             has_resource_discovery = true;
-        } else {
-            if let Some(point) = rpc_hook_point(&hook_name) {
-                hook_points.insert(point);
-            }
-            core_hooks.insert(hook_name);
+            continue;
         }
-    }
-    let hook = if !core_hooks.is_empty() {
-        let hook = Arc::new(RpcAbiHook::new(transport.clone(), core_hooks, None));
-        contribution.hooks.push(HookContribution::for_points(
-            hook_points.iter().copied(),
-            hook.clone(),
+        let points = hook_points_for_name(&hook_name);
+        let mut registration = descriptor.to_registration(&spec.id, index);
+        if let Some(primary) = primary_hook_point_for_name(&hook_name) {
+            registration.point = Some(primary);
+        }
+        let hook = Arc::new(RpcAbiHook::new(
+            transport.clone(),
+            BTreeSet::from([hook_name]),
+            descriptor.handler_id().map(ToOwned::to_owned),
+            None,
         ));
-        Some((hook_points, hook))
-    } else {
-        None
-    };
+        contribution.hooks.push(HookContribution::new(
+            hook.clone(),
+            registration.clone(),
+            points.iter().copied(),
+        ));
+        hooks.push((registration, points, hook));
+    }
     let resource_discovery_hook = if has_resource_discovery {
         let discovery = Arc::new(RpcResourceDiscoveryHook::new(transport.clone(), None));
         contribution
@@ -498,6 +515,36 @@ fn build_contribution(
             .push(NamedMiddleware::new(id.clone(), middleware.clone()));
         middlewares.push((id, middleware));
     }
+    let mut providers = Vec::new();
+    for provider_desc in init.providers {
+        let provider = Arc::new(RpcAbiProvider::new(
+            provider_desc.name.clone(),
+            transport.clone(),
+            None,
+        ));
+        contribution.providers.push(
+            ProviderContribution::new(provider_desc.name.clone(), provider.clone())
+                .with_catalog_models(provider_desc.catalog_models.clone()),
+        );
+        providers.push((provider_desc.name, provider_desc.catalog_models, provider));
+    }
+    contribution.subagents = init.subagents;
+    let session_mutation = if !init.session_mutations.is_empty() {
+        let handler = Arc::new(RpcAbiSessionMutationHandler::new(transport.clone(), None));
+        contribution
+            .session_mutations
+            .push((spec.id.clone(), handler.clone()));
+        Some(handler)
+    } else {
+        None
+    };
+    let compaction_handler = if init.compaction_handler == Some(true) {
+        let handler = Arc::new(RpcAbiCompactionHandler::new(transport.clone(), None));
+        contribution.compaction_handler = Some(handler.clone());
+        Some(handler)
+    } else {
+        None
+    };
     for resource in init.resources {
         check_resource_capability(&spec.id, resource.kind, granted)?;
         let decoded = resource.into_contribution().map_err(|msg| {
@@ -539,9 +586,12 @@ fn build_contribution(
         bus_topics,
         tools,
         commands,
-        hook,
+        hooks,
         resource_discovery_hook,
         middlewares,
+        providers,
+        session_mutation,
+        compaction_handler,
         base_contribution: contribution,
     })
 }
@@ -553,27 +603,20 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
     }
 
     fn support_matrix(&self) -> RuntimeSupportMatrix {
+        let mut supported_hooks = BTreeSet::new();
+        for name in SUPPORTED_RPC_HOOKS {
+            supported_hooks.extend(hook_points_for_name(name));
+        }
         RuntimeSupportMatrix {
-            supported_hooks: SUPPORTED_RPC_HOOKS
-                .iter()
-                .filter_map(|name| rpc_hook_point(name))
-                .collect(),
-            supported_middlewares: [MiddlewareKind::ModelCall, MiddlewareKind::ToolCall]
-                .into_iter()
-                .collect(),
-            supports_providers: false,
+            supported_hooks,
+            supported_middlewares: MiddlewareKind::ALL.iter().copied().collect(),
+            supports_providers: true,
             supports_resources: true,
-            supports_subagents: false,
-            supports_session_mutations: false,
+            supports_subagents: true,
+            supports_session_mutations: true,
             supports_rpc_methods: true,
-            supports_compaction_handler: false,
-            unsupported_capabilities: [
-                PROVIDER_REGISTER.to_string(),
-                SUBAGENT_REGISTER.to_string(),
-                COMPACTION_REGISTER.to_string(),
-            ]
-            .into_iter()
-            .collect(),
+            supports_compaction_handler: true,
+            unsupported_capabilities: BTreeSet::new(),
         }
     }
 

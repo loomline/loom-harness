@@ -1,13 +1,14 @@
-//! ABI middleware adapter (`model_call` and pre-call `tool_call`) backed by
-//! [`RpcAsyncTransport`].
+//! ABI middleware adapter (`model_call`, pre-call `tool_call`, `compaction`,
+//! and `system_prompt`) backed by [`RpcAsyncTransport`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    ErrorKind, ErrorPhase, LoomError, Message, Middleware, ModelCallNext, ModelEvent, ModelRequest,
-    ModelStream, ToolCallContext, ToolCallNext, ToolResult,
+    CompactionNext, ErrorKind, ErrorPhase, LoomError, Message, Middleware, ModelCallNext,
+    ModelEvent, ModelRequest, ModelStream, PromptSection, SystemPrompt, SystemPromptNext,
+    ToolCallContext, ToolCallNext, ToolResult,
 };
 use loom_ext::abi::{
     AbiExecutionScope, CallLease, ModelCallDecision, ModelRequestPatch, ToolCallDecision,
@@ -16,7 +17,8 @@ use serde_json::Value;
 
 use crate::adapter::contributions_hooks::serialize_model_request;
 use crate::adapter::protocol::{
-    MiddlewareModelCallParams, MiddlewareModelCallResponse, MiddlewareToolCallParams,
+    MiddlewareCompactionParams, MiddlewareModelCallParams, MiddlewareModelCallResponse,
+    MiddlewareSystemPromptParams, MiddlewareToolCallParams,
 };
 use crate::adapter::transport::RpcAsyncTransport;
 
@@ -315,13 +317,13 @@ impl Middleware for RpcAbiMiddleware {
             Ok(decision) => decision,
             Err(error) => {
                 let err = LoomError::new(
-                    ErrorKind::Upstream,
+                    ErrorKind::InvalidRequest,
                     format!(
                         "invalid tool_call middleware `{}` decision: {error}",
                         self.id
                     ),
                 )
-                .with_phase(ErrorPhase::Protocol);
+                .with_phase(ErrorPhase::Middleware);
                 return ToolResult::with_error(err.clone(), err.message);
             }
         };
@@ -333,6 +335,184 @@ impl Middleware for RpcAbiMiddleware {
                 ToolResult::with_error(err.clone(), err.message)
             }
         }
+    }
+
+    async fn compaction(
+        &self,
+        messages: Vec<Message>,
+        next: CompactionNext,
+    ) -> Result<String, LoomError> {
+        let scope = self
+            .bound_scope
+            .clone()
+            .unwrap_or_else(|| self.transport.current_scope());
+        let call_id = self.next_call_id("compaction");
+        let _scope_guard = self.transport.enter_call_scope(&call_id, &scope);
+        let timeout = self.transport.request_timeout();
+        let serialized = serde_json::to_value(&messages).map_err(|error| {
+            LoomError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize compaction messages: {error}"),
+            )
+            .with_phase(ErrorPhase::Middleware)
+        })?;
+        let params = MiddlewareCompactionParams {
+            call_id: call_id.clone(),
+            middleware_id: self.id.clone(),
+            messages: serialized,
+            timeout_ms: Some(self.timeout_ms()),
+            call_lease: self.bound_lease.clone(),
+            execution: None,
+            scope,
+        };
+        let params = serde_json::to_value(params).map_err(|error| {
+            LoomError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize compaction middleware request: {error}"),
+            )
+            .with_phase(ErrorPhase::Middleware)
+        })?;
+        let response = self
+            .transport
+            .request(
+                "middleware/compaction",
+                params,
+                timeout,
+                None,
+                Some(&call_id),
+            )
+            .await?;
+        if response.is_null() {
+            return next(messages).await;
+        }
+        let Value::Object(map) = response else {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "invalid compaction middleware `{}` response: expected object or null",
+                    self.id
+                ),
+            )
+            .with_phase(ErrorPhase::Middleware));
+        };
+        if let Some(result) = map.get("result") {
+            let text = result.as_str().ok_or_else(|| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "invalid compaction middleware `{}` `result`: expected string",
+                        self.id
+                    ),
+                )
+                .with_phase(ErrorPhase::Middleware)
+            })?;
+            return Ok(text.to_string());
+        }
+        if let Some(raw_messages) = map.get("messages") {
+            let parsed: Vec<Message> =
+                serde_json::from_value(raw_messages.clone()).map_err(|error| {
+                    LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        format!(
+                            "invalid compaction middleware `{}` `messages`: {error}",
+                            self.id
+                        ),
+                    )
+                    .with_phase(ErrorPhase::Middleware)
+                })?;
+            return next(parsed).await;
+        }
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!(
+                "compaction middleware `{}` must return `messages` or `result`",
+                self.id
+            ),
+        )
+        .with_phase(ErrorPhase::Middleware))
+    }
+
+    async fn system_prompt(
+        &self,
+        prompt: SystemPrompt,
+        next: SystemPromptNext,
+    ) -> Result<SystemPrompt, LoomError> {
+        let scope = self
+            .bound_scope
+            .clone()
+            .unwrap_or_else(|| self.transport.current_scope());
+        let call_id = self.next_call_id("system_prompt");
+        let _scope_guard = self.transport.enter_call_scope(&call_id, &scope);
+        let timeout = self.transport.request_timeout();
+        let sections = serde_json::to_value(&prompt.sections).map_err(|error| {
+            LoomError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize system_prompt sections: {error}"),
+            )
+            .with_phase(ErrorPhase::Middleware)
+        })?;
+        let params = MiddlewareSystemPromptParams {
+            call_id: call_id.clone(),
+            middleware_id: self.id.clone(),
+            sections,
+            prompt: prompt.render(),
+            timeout_ms: Some(self.timeout_ms()),
+            call_lease: self.bound_lease.clone(),
+            execution: None,
+            scope,
+        };
+        let params = serde_json::to_value(params).map_err(|error| {
+            LoomError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize system_prompt middleware request: {error}"),
+            )
+            .with_phase(ErrorPhase::Middleware)
+        })?;
+        let response = self
+            .transport
+            .request(
+                "middleware/system_prompt",
+                params,
+                timeout,
+                None,
+                Some(&call_id),
+            )
+            .await?;
+        if response.is_null() {
+            return next(prompt).await;
+        }
+        let Value::Object(map) = response else {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "invalid system_prompt middleware `{}` response: expected object or null",
+                    self.id
+                ),
+            )
+            .with_phase(ErrorPhase::Middleware));
+        };
+        let Some(raw_sections) = map.get("sections") else {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "system_prompt middleware `{}` response missing `sections`",
+                    self.id
+                ),
+            )
+            .with_phase(ErrorPhase::Middleware));
+        };
+        let parsed: Vec<PromptSection> =
+            serde_json::from_value(raw_sections.clone()).map_err(|error| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "invalid system_prompt middleware `{}` `sections`: {error}",
+                        self.id
+                    ),
+                )
+                .with_phase(ErrorPhase::Middleware)
+            })?;
+        next(SystemPrompt { sections: parsed }).await
     }
 }
 
@@ -347,10 +527,10 @@ async fn handle_shared_model_decision(
         Err(error) => {
             return single_error_stream(
                 LoomError::new(
-                    ErrorKind::Upstream,
+                    ErrorKind::InvalidRequest,
                     format!("invalid middleware `{id}` ModelCallDecision: {error}"),
                 )
-                .with_phase(ErrorPhase::Protocol),
+                .with_phase(ErrorPhase::Middleware),
             );
         }
     };
@@ -371,10 +551,10 @@ async fn handle_shared_model_decision(
         }
         ModelCallDecision::Accept | ModelCallDecision::Replace { .. } => single_error_stream(
             LoomError::new(
-                ErrorKind::Upstream,
+                ErrorKind::InvalidRequest,
                 format!("middleware `{id}` returned response-phase decision in request phase"),
             )
-            .with_phase(ErrorPhase::Protocol),
+            .with_phase(ErrorPhase::Middleware),
         ),
     }
 }

@@ -47,7 +47,8 @@ shapes.
 | `register_skill(spec)` | `skill:register` or `resource:register` | Skill (`name`, `description`, `instructions`, plus optional `license`, `compatibility`, `metadata`, `allowed_tools`/`allowed-tools`, `disable_model_invocation`/`disable-model-invocation`, `disable_slash_command`/`disable-slash-command`, `virtual_resources`/`virtual-resources`); validated through `loom_resources::SkillBuilder` |
 | `register_template(spec)` | `template:register` or `resource:register` | Prompt template (`name`, `description`, `template`) |
 | `register_subagent(spec)` | `subagent:register` | Subagent definition (`name`, `description`, `prompt`, `model`, `tools`, `disallowed_tools`, `permission_mode`, `max_turns`, `timeout_ms`) |
-| `on(event, callback)` | `hook:register` (transforms), `event:subscribe` (notifications) | Register a hook or lifecycle handler, see below |
+| `register_rpc_method(spec_or_name, handler?, opts?)` | (optional `required_capability` at call time) | Expose namespaced extension RPC method `ext/<id>/<method>` (`name`/`method`, `required_capability?`, `handler`/`execute`) |
+| `on(event, callback, opts?)` | `hook:register` (transforms), `event:subscribe` (notifications) | Register a hook or lifecycle handler with optional `{name?, stage?, once?, timeout_ms?}`, see below |
 | `append_entry{namespace?, data}` | `session:write` | Append an extension entry (`data` required) |
 | `append_content(spec)` | `session:write` | Append an extension content entry (`custom_type`, `content`, optional `visibility`, `provenance`), see below |
 | `set_state{key, value, status?}` | `state:write` | Append extension state (`status = {text, level}` with `level` in `info`, `warning`, `error`, `success`) |
@@ -103,6 +104,12 @@ Transform and decision hooks (`hook:register`):
   `allow_only`, `disable`, `enable`, `deny_namespaces`, and
   `activate_namespaces` (each an array of strings); unknown action keys fail
   closed.
+- `claim_input`: return `nil`/`false` or `{action = "unclaimed"}`, or `{action = "handled", message?}`.
+- `on_turn_end`: return `nil`/`false` or a `TurnEndAction` table `{items?, control?}` (`"continue"` | `"force_continue"`).
+- `before_settle`: return `nil`/`false` or a `TurnEndAction` table `{items?, control?}`.
+- `compact_before`: return `nil`/`false` or a `Verdict` table `{action = "continue" | "deny" | "ask", reason?}`.
+- `compact_summary`: return `nil`/`false`, a summary string, or `{summary = string}`.
+- `on_event`: receive serialized `HookEvent` notification payloads across all `Notify` points (plus `turn.end`, and `prompt.assemble` when `prompt:modify` is granted).
 - `model_select`, `thinking_select`, `provider_headers`, `resource_discovery`:
   provider/model selection and resource discovery, see hook contracts below.
 - `request_context`: inject request-only context items.

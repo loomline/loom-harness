@@ -563,6 +563,7 @@ impl RpcResourceDiscoveryHook {
         let params = HookCallParams {
             call_id: call_id.clone(),
             hook: "resource_discovery".to_string(),
+            handler_id: None,
             payload: context,
             timeout_ms: Some(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
             call_lease: self.bound_lease.clone(),

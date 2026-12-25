@@ -5,13 +5,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use loom_core::{
-    ContextTransform, ErrorKind, ErrorPhase, Hook, LoomError, Message, ModelParams, ModelRequest,
-    ModelSelectionAction, ModelSelectionContext, PromptSection, ProviderHeaderContext,
-    ToolCallPayload, ToolGate, ToolLoadout, ToolResult, ToolResultAction, TurnEndAction, Verdict,
+    AgentInput, ContextItem, ContextTransform, ErrorKind, ErrorPhase, Hook, HookEvent,
+    InputClaimed, LoomError, Message, ModelParams, ModelRequest, ModelSelectionAction,
+    ModelSelectionContext, PromptSection, ProviderHeaderContext, RequestContext, ToolCallPayload,
+    ToolGate, ToolLoadout, ToolResult, ToolResultAction, TurnEndAction, Verdict,
 };
 use loom_ext::abi::{AbiExecutionScope, CallLease, WireToolCallPayload};
 use serde_json::{Value, json};
 
+use crate::adapter::contributions_hooks_extra::{
+    apply_loadout_patch, call_after_provider_response, call_before_settle, call_claim_input,
+    call_compact_before, call_compact_summary, call_convert_to_llm, call_model_selection,
+    call_on_event, call_request_context, call_transform_input, hook_invalid_request,
+};
 use crate::adapter::protocol::{HookCallParams, HookDecisionResponse};
 use crate::adapter::transport::RpcAsyncTransport;
 
@@ -19,6 +25,7 @@ use crate::adapter::transport::RpcAsyncTransport;
 pub(crate) struct RpcAbiHook {
     transport: RpcAsyncTransport,
     supported_hooks: BTreeSet<String>,
+    handler_id: Option<String>,
     bound_scope: Option<AbiExecutionScope>,
     bound_lease: Option<CallLease>,
     next_call_id: AtomicU64,
@@ -28,11 +35,13 @@ impl RpcAbiHook {
     pub(crate) fn new(
         transport: RpcAsyncTransport,
         supported_hooks: BTreeSet<String>,
+        handler_id: Option<String>,
         bound_scope: Option<AbiExecutionScope>,
     ) -> Self {
         Self {
             transport,
             supported_hooks,
+            handler_id,
             bound_scope,
             bound_lease: None,
             next_call_id: AtomicU64::new(1),
@@ -47,6 +56,7 @@ impl RpcAbiHook {
         Self {
             transport: self.transport.clone(),
             supported_hooks: self.supported_hooks.clone(),
+            handler_id: self.handler_id.clone(),
             bound_scope: Some(scope),
             bound_lease: lease,
             next_call_id: AtomicU64::new(1),
@@ -64,7 +74,7 @@ impl RpcAbiHook {
         )
     }
 
-    async fn call_hook(
+    pub(super) async fn call_hook(
         &self,
         hook: &str,
         payload: Value,
@@ -84,6 +94,7 @@ impl RpcAbiHook {
         let params = HookCallParams {
             call_id: call_id.clone(),
             hook: hook.to_string(),
+            handler_id: self.handler_id.clone(),
             payload,
             timeout_ms: Some(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
             call_lease: self.bound_lease.clone(),
@@ -104,6 +115,74 @@ impl RpcAbiHook {
 
 #[async_trait]
 impl Hook for RpcAbiHook {
+    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+        if !self.supports("transform_input") {
+            return Ok(());
+        }
+        call_transform_input(self, input).await
+    }
+
+    async fn claim_input(&self, input: &AgentInput) -> Result<Option<InputClaimed>, LoomError> {
+        if !self.supports("claim_input") {
+            return Ok(None);
+        }
+        call_claim_input(self, input).await
+    }
+
+    async fn request_context(
+        &self,
+        context: &RequestContext<'_>,
+    ) -> Result<Vec<ContextItem>, LoomError> {
+        if !self.supports("request_context") {
+            return Ok(Vec::new());
+        }
+        call_request_context(self, context).await
+    }
+
+    async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+        if !self.supports("convert_to_llm") {
+            return Ok(());
+        }
+        call_convert_to_llm(self, messages).await
+    }
+
+    async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
+        if !self.supports("after_provider_response") {
+            return Ok(());
+        }
+        call_after_provider_response(self, message).await
+    }
+
+    async fn before_settle(
+        &self,
+        continuation_active: bool,
+    ) -> Result<Option<TurnEndAction>, LoomError> {
+        if !self.supports("before_settle") {
+            return Ok(None);
+        }
+        call_before_settle(self, continuation_active).await
+    }
+
+    async fn compact_before(&self, messages: &[Message]) -> Result<Verdict, LoomError> {
+        if !self.supports("compact_before") {
+            return Ok(Verdict::Continue);
+        }
+        call_compact_before(self, messages).await
+    }
+
+    async fn compact_summary(&self, messages: &[Message]) -> Result<Option<String>, LoomError> {
+        if !self.supports("compact_summary") {
+            return Ok(None);
+        }
+        call_compact_summary(self, messages).await
+    }
+
+    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        if !self.supports("on_event") {
+            return Ok(());
+        }
+        call_on_event(self, event).await
+    }
     async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
         if !self.supports("before_tool_call") {
             return Ok(ToolGate::Allow);
@@ -127,11 +206,10 @@ impl Hook for RpcAbiHook {
             .await?;
         if value.get("action").is_some() {
             let gate: ToolGate = serde_json::from_value(value).map_err(|error| {
-                LoomError::new(
-                    ErrorKind::Upstream,
+                hook_invalid_request(
+                    "before_tool_call",
                     format!("invalid before_tool_call ToolGate response: {error}"),
                 )
-                .with_phase(ErrorPhase::Hook)
             })?;
             if let ToolGate::Rewrite { ref arguments } = gate {
                 call.arguments = arguments.clone();
@@ -196,11 +274,10 @@ impl Hook for RpcAbiHook {
             .await?;
         if value.get("action").is_some() {
             let action: ToolResultAction = serde_json::from_value(value).map_err(|error| {
-                LoomError::new(
-                    ErrorKind::Upstream,
+                hook_invalid_request(
+                    "after_tool_call",
                     format!("invalid after_tool_call ToolResultAction response: {error}"),
                 )
-                .with_phase(ErrorPhase::Hook)
             })?;
             if let ToolResultAction::Replace(ref replacement) = action {
                 *result = replacement.clone();
@@ -244,11 +321,10 @@ impl Hook for RpcAbiHook {
             return Ok(TurnEndAction::default());
         }
         serde_json::from_value(value).map_err(|error| {
-            LoomError::new(
-                ErrorKind::Upstream,
+            hook_invalid_request(
+                "on_turn_end",
                 format!("invalid on_turn_end TurnEndAction response: {error}"),
             )
-            .with_phase(ErrorPhase::Hook)
         })
     }
 
@@ -319,11 +395,10 @@ impl Hook for RpcAbiHook {
             .await?;
         if value.get("action").is_some() {
             return serde_json::from_value::<Verdict>(value).map_err(|error| {
-                LoomError::new(
-                    ErrorKind::Upstream,
+                hook_invalid_request(
+                    "before_provider_request",
                     format!("invalid before_provider_request Verdict response: {error}"),
                 )
-                .with_phase(ErrorPhase::Hook)
             });
         }
         let response: HookDecisionResponse = serde_json::from_value(value).map_err(|error| {
@@ -362,7 +437,11 @@ impl Hook for RpcAbiHook {
     }
 
     fn has_model_selection_hook(&self, thinking: bool) -> bool {
-        !thinking && self.supports("model_select")
+        if thinking {
+            self.supports("thinking_select")
+        } else {
+            self.supports("model_select")
+        }
     }
 
     async fn model_select(
@@ -372,60 +451,17 @@ impl Hook for RpcAbiHook {
         if !self.supports("model_select") {
             return Ok(ModelSelectionAction::Continue);
         }
-        let payload = json!({
-            "provider": selection.provider,
-            "model": selection.model,
-            "params": selection.params,
-            "trigger": selection.trigger,
-        });
-        let value = self.call_hook("model_select", payload, None, None).await?;
-        let action = value
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("continue");
-        match action {
-            "" | "continue" => Ok(ModelSelectionAction::Continue),
-            "replace" => {
-                let provider = value
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let model = value
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let params = match value.get("params").filter(|v| !v.is_null()) {
-                    Some(raw) => Some(serde_json::from_value::<ModelParams>(raw.clone()).map_err(
-                        |error| {
-                            LoomError::new(
-                                ErrorKind::Upstream,
-                                format!("invalid model_select params: {error}"),
-                            )
-                            .with_phase(ErrorPhase::Hook)
-                        },
-                    )?),
-                    None => None,
-                };
-                Ok(ModelSelectionAction::Replace {
-                    provider,
-                    model,
-                    params,
-                })
-            }
-            "reject" => {
-                let reason = value
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("rejected by RPC hook")
-                    .to_string();
-                Ok(ModelSelectionAction::Reject(reason))
-            }
-            other => Err(LoomError::new(
-                ErrorKind::Upstream,
-                format!("unknown model_select action `{other}`"),
-            )
-            .with_phase(ErrorPhase::Hook)),
+        call_model_selection(self, "model_select", selection).await
+    }
+
+    async fn thinking_select(
+        &self,
+        selection: &mut ModelSelectionContext,
+    ) -> Result<ModelSelectionAction, LoomError> {
+        if !self.supports("thinking_select") {
+            return Ok(ModelSelectionAction::Continue);
         }
+        call_model_selection(self, "thinking_select", selection).await
     }
 
     async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
@@ -454,54 +490,7 @@ impl Hook for RpcAbiHook {
             "enabled": loadout.enabled(),
         });
         let value = self.call_hook("tool_loadout", payload, None, None).await?;
-        let Some(map) = value.as_object() else {
-            return if value.is_null() {
-                Ok(())
-            } else {
-                Err(LoomError::new(
-                    ErrorKind::Upstream,
-                    "invalid tool_loadout response: expected JSON object",
-                )
-                .with_phase(ErrorPhase::Hook))
-            };
-        };
-        for key in map.keys() {
-            if !matches!(
-                key.as_str(),
-                "allow_only" | "disable" | "enable" | "deny_namespaces" | "activate_namespaces"
-            ) {
-                return Err(LoomError::new(
-                    ErrorKind::Upstream,
-                    format!("unknown tool_loadout action `{key}`"),
-                )
-                .with_phase(ErrorPhase::Hook));
-            }
-        }
-        if let Some(names) = map.get("allow_only").and_then(Value::as_array) {
-            let allowed: Vec<&str> = names.iter().filter_map(Value::as_str).collect();
-            loadout.allow_only(allowed);
-        }
-        if let Some(names) = map.get("disable").and_then(Value::as_array) {
-            for name in names.iter().filter_map(Value::as_str) {
-                loadout.disable(name);
-            }
-        }
-        if let Some(names) = map.get("enable").and_then(Value::as_array) {
-            for name in names.iter().filter_map(Value::as_str) {
-                loadout.enable(name);
-            }
-        }
-        if let Some(namespaces) = map.get("deny_namespaces").and_then(Value::as_array) {
-            for ns in namespaces.iter().filter_map(Value::as_str) {
-                loadout.deny_namespace(ns);
-            }
-        }
-        if let Some(namespaces) = map.get("activate_namespaces").and_then(Value::as_array) {
-            for ns in namespaces.iter().filter_map(Value::as_str) {
-                loadout.activate_namespace(ns);
-            }
-        }
-        Ok(())
+        apply_loadout_patch(value, loadout)
     }
 
     async fn provider_headers(

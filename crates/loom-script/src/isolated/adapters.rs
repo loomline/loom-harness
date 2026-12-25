@@ -15,7 +15,7 @@ use loom_core::{
 use loom_ext::abi::{
     AbiCommand, AbiExecutionScope, AbiResourceDiscoveryHook, AbiSessionMutationHandler, CallLease,
     CommandContext, CommandOutcome, ModelCallDecision, ModelRequestPatch, RichCommandSpec,
-    SessionMutation, SessionMutationDecision, ToolCallDecision,
+    SessionMutation, SessionMutationDecision, ToolCallDecision, WireSessionMutationDecision,
 };
 use serde_json::{Map, Value as JsonValue, json};
 
@@ -175,6 +175,15 @@ impl IsolatedMiddleware {
     }
 
     fn fail(&self, point: IsolatedMiddlewarePoint, message: impl Into<String>) -> LoomError {
+        self.fail_kind(point, ErrorKind::Internal, message)
+    }
+
+    fn fail_kind(
+        &self,
+        point: IsolatedMiddlewarePoint,
+        kind: ErrorKind,
+        message: impl Into<String>,
+    ) -> LoomError {
         let message = message.into();
         self.vm.record_error(format!(
             "middleware:{}:{}: {message}",
@@ -182,7 +191,7 @@ impl IsolatedMiddleware {
             point.as_str()
         ));
         LoomError::new(
-            ErrorKind::Internal,
+            kind,
             format!("extension middleware `{}` failed: {message}", self.id),
         )
         .with_phase(ErrorPhase::Middleware)
@@ -263,7 +272,13 @@ impl Middleware for IsolatedMiddleware {
                     let decision: ModelCallDecision =
                         match serde_json::from_value(JsonValue::Object(map)) {
                             Ok(decision) => decision,
-                            Err(e) => return error_stream(self.fail(point, e.to_string())),
+                            Err(e) => {
+                                return error_stream(self.fail_kind(
+                                    point,
+                                    ErrorKind::InvalidRequest,
+                                    e.to_string(),
+                                ));
+                            }
                         };
                     return match decision {
                         ModelCallDecision::Proceed { request: patch } => {
@@ -281,8 +296,9 @@ impl Middleware for IsolatedMiddleware {
                             error_stream(error.to_loom_error(ErrorPhase::Middleware))
                         }
                         ModelCallDecision::Accept | ModelCallDecision::Replace { .. } => {
-                            error_stream(self.fail(
+                            error_stream(self.fail_kind(
                                 point,
+                                ErrorKind::InvalidRequest,
                                 "accept/replace decisions are only valid in response phase",
                             ))
                         }
@@ -354,7 +370,8 @@ impl Middleware for IsolatedMiddleware {
                         match serde_json::from_value(JsonValue::Object(map)) {
                             Ok(decision) => decision,
                             Err(e) => {
-                                let error = self.fail(point, e.to_string());
+                                let error =
+                                    self.fail_kind(point, ErrorKind::InvalidRequest, e.to_string());
                                 return ToolResult::with_error(error.clone(), error.message);
                             }
                         };
@@ -368,8 +385,9 @@ impl Middleware for IsolatedMiddleware {
                     };
                 }
                 if !map.is_empty() {
-                    let error = self.fail(
+                    let error = self.fail_kind(
                         point,
+                        ErrorKind::InvalidRequest,
                         "expected ToolCallDecision (`action`: proceed|short_circuit|error), nil, or empty table",
                     );
                     return ToolResult::with_error(error.clone(), error.message);
@@ -411,17 +429,19 @@ impl Middleware for IsolatedMiddleware {
                     return Ok(result.clone());
                 }
                 if let Some(value) = map.get("messages") {
-                    let parsed =
-                        parse_messages_json(value.clone()).map_err(|e| self.fail(point, e))?;
+                    let parsed = parse_messages_json(value.clone())
+                        .map_err(|e| self.fail_kind(point, ErrorKind::InvalidRequest, e))?;
                     return next(parsed).await;
                 }
-                Err(self.fail(
+                Err(self.fail_kind(
                     point,
+                    ErrorKind::InvalidRequest,
                     "compaction middleware must return `messages` or `result`",
                 ))
             }
-            other => Err(self.fail(
+            other => Err(self.fail_kind(
                 point,
+                ErrorKind::InvalidRequest,
                 format!("expected object table or nil, got {}", other.type_name()),
             )),
         }
@@ -448,15 +468,16 @@ impl Middleware for IsolatedMiddleware {
         match reply {
             LuaReply::Nil | LuaReply::Bool(false) => next(prompt).await,
             LuaReply::Table(JsonValue::Object(map)) => {
-                let value = map
-                    .get("sections")
-                    .cloned()
-                    .ok_or_else(|| self.fail(point, "missing `sections`"))?;
-                let parsed = parse_sections_json(value).map_err(|e| self.fail(point, e))?;
+                let value = map.get("sections").cloned().ok_or_else(|| {
+                    self.fail_kind(point, ErrorKind::InvalidRequest, "missing `sections`")
+                })?;
+                let parsed = parse_sections_json(value)
+                    .map_err(|e| self.fail_kind(point, ErrorKind::InvalidRequest, e))?;
                 next(SystemPrompt { sections: parsed }).await
             }
-            other => Err(self.fail(
+            other => Err(self.fail_kind(
                 point,
+                ErrorKind::InvalidRequest,
                 format!("expected object table or nil, got {}", other.type_name()),
             )),
         }
@@ -659,11 +680,15 @@ impl IsolatedSessionMutationHandler {
     }
 
     fn fail(&self, message: impl Into<String>) -> LoomError {
+        self.fail_kind(ErrorKind::Internal, message)
+    }
+
+    fn fail_kind(&self, kind: ErrorKind, message: impl Into<String>) -> LoomError {
         let message = message.into();
         self.vm
             .record_error(format!("hook:{}: {message}", self.event_name));
         LoomError::new(
-            ErrorKind::Internal,
+            kind,
             format!("extension hook `{}` failed: {message}", self.event_name),
         )
         .with_phase(ErrorPhase::Hook)
@@ -697,21 +722,8 @@ impl AbiSessionMutationHandler for IsolatedSessionMutationHandler {
             )
             .await
             .map_err(|e| self.fail(e))?;
-        parse_session_mutation_decision(reply).map_err(|e| self.fail(e))
-    }
-}
-
-fn veto_reason(map: &Map<String, JsonValue>, what: &str) -> Result<String, String> {
-    match map.get("reason") {
-        Some(JsonValue::String(reason)) if !reason.is_empty() => Ok(reason.clone()),
-        Some(JsonValue::String(_)) => Err(format!(
-            "invalid session mutation veto: `{what}` reason must not be empty"
-        )),
-        Some(other) => Err(format!(
-            "invalid session mutation veto: `{what}` reason must be a non-empty string, got {}",
-            json_type_name(other)
-        )),
-        None => Err("invalid session mutation veto: missing required field `reason`".to_string()),
+        parse_session_mutation_decision(reply)
+            .map_err(|e| self.fail_kind(ErrorKind::InvalidRequest, e))
     }
 }
 
@@ -719,19 +731,19 @@ fn parse_session_mutation_decision(reply: LuaReply) -> Result<SessionMutationDec
     match reply {
         LuaReply::Nil | LuaReply::Bool(false) => Ok(SessionMutationDecision::Continue),
         LuaReply::Table(JsonValue::Object(map)) => {
-            if let Some(action) = map.get("action") {
-                let action = action.as_str().ok_or_else(|| {
-                    format!(
-                        "invalid session mutation `action`: expected string, got {}",
-                        json_type_name(action)
-                    )
-                })?;
-                if action != "veto" {
-                    return Err(format!(
-                        "invalid session mutation `action` value `{action}`: expected veto"
-                    ));
+            if map.contains_key("action") {
+                let wire: WireSessionMutationDecision =
+                    serde_json::from_value(JsonValue::Object(map))
+                        .map_err(|e| format!("invalid WireSessionMutationDecision: {e}"))?;
+                if let WireSessionMutationDecision::Veto { ref reason } = wire
+                    && reason.is_empty()
+                {
+                    return Err(
+                        "invalid session mutation veto: `action` reason must not be empty"
+                            .to_string(),
+                    );
                 }
-                return Ok(SessionMutationDecision::Veto(veto_reason(&map, "action")?));
+                return Ok(wire.into_decision());
             }
             for key in ["veto", "deny"] {
                 if let Some(value) = map.get(key) {

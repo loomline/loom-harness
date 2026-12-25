@@ -13,7 +13,38 @@ pub(super) fn parity_init_result(init_mode: &str) -> Option<Value> {
         "unsupported-mw-point" => Some(json!({
             "tools": [],
             "commands": [],
-            "middlewares": [{ "id": "bad-mw", "points": ["compaction"] }],
+            "middlewares": [{ "id": "bad-mw", "points": ["bogus_point"] }],
+            "protocol_version": 1,
+            "api_version": 1
+        })),
+        "provider-only" => Some(json!({
+            "tools": [],
+            "commands": [],
+            "providers": [{ "name": "rpc-only-prov", "catalog_models": [{ "id": "m1", "provider": "rpc-only-prov" }] }],
+            "protocol_version": 1,
+            "api_version": 1
+        })),
+        "full-contributions" => Some(json!({
+            "tools": [],
+            "commands": [],
+            "hooks": [
+                { "point": "transform_input", "handler_id": "ti-1", "stage": -10, "once": false, "timeout_ms": 1500 },
+                { "point": "claim_input", "handler_id": "ci-1", "stage": 5, "once": true, "timeout_ms": 2000 },
+                { "point": "request_context", "handler_id": "rc-1" },
+                { "point": "convert_to_llm", "handler_id": "ctl-1" },
+                { "point": "after_provider_response", "handler_id": "apr-1" },
+                { "point": "before_settle", "handler_id": "bs-1" },
+                { "point": "compact_before", "handler_id": "cb-1" },
+                { "point": "compact_summary", "handler_id": "cs-1" },
+                { "point": "thinking_select", "handler_id": "ts-1" },
+                { "point": "on_event", "handler_id": "oe-1" }
+            ],
+            "middlewares": [{ "id": "full-mw", "points": ["model_call", "tool_call", "compaction", "system_prompt"] }],
+            "providers": [{ "name": "rpc-prov", "catalog_models": [{ "id": "rpc-model", "provider": "rpc-prov" }] }],
+            "subagents": [{ "name": "rpc-sub", "description": "RPC subagent" }],
+            "session_mutations": ["session_before_fork"],
+            "compaction_handler": true,
+            "rpc_methods": [{ "method": "echo_rpc" }],
             "protocol_version": 1,
             "api_version": 1
         })),
@@ -40,13 +71,19 @@ pub(super) fn parity_init_result(init_mode: &str) -> Option<Value> {
                 { "name": "last_hook", "description": "Return last received hook params" }
             ],
             "hooks": [
-                "before_tool_call",
-                "after_tool_call",
-                "before_provider_request",
-                "tool_loadout",
-                "on_turn_end"
+                { "point": "before_tool_call", "handler_id": "btc-1", "stage": -20, "once": false, "timeout_ms": 2500 },
+                { "point": "after_tool_call", "handler_id": "atc-1", "stage": 10, "once": false, "timeout_ms": 2500 },
+                { "point": "before_provider_request", "handler_id": "bpr-1", "stage": 0, "once": false, "timeout_ms": 2500 },
+                { "point": "claim_input", "handler_id": "ci-1", "stage": 0, "once": false, "timeout_ms": 2500 },
+                { "point": "on_turn_end", "handler_id": "ote-1", "stage": 0, "once": false, "timeout_ms": 2500 },
+                { "point": "before_settle", "handler_id": "bs-1", "stage": 0, "once": false, "timeout_ms": 2500 },
+                { "point": "compact_before", "handler_id": "cb-1", "stage": 0, "once": false, "timeout_ms": 2500 },
+                { "point": "compact_summary", "handler_id": "cs-1", "stage": 0, "once": false, "timeout_ms": 2500 },
+                { "point": "model_select", "handler_id": "ms-1", "stage": 0, "once": false, "timeout_ms": 2500 },
+                { "point": "tool_loadout", "handler_id": "tl-1", "stage": 0, "once": false, "timeout_ms": 2500 }
             ],
-            "middlewares": [{ "id": "parity-mw", "points": ["model_call", "tool_call"] }],
+            "middlewares": [{ "id": "parity-mw", "points": ["model_call", "tool_call", "compaction", "system_prompt"] }],
+            "rpc_methods": [{ "method": "echo_rpc" }],
             "protocol_version": 1,
             "api_version": 1
         })),
@@ -126,6 +163,53 @@ pub(super) fn handle_parity_hook(shared: &Arc<V2Shared>, id: Value, params: Valu
     *shared.last_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(params.clone());
 
     match hook {
+        "transform_input" => {
+            let text = payload.get("input").and_then(Value::as_str).unwrap_or("");
+            shared.respond_result(&id, json!({ "input": format!("{text}!") }));
+            true
+        }
+        "claim_input" => {
+            let text = payload.get("input").and_then(Value::as_str).unwrap_or("");
+            let result = match text {
+                "claim_handled" => json!({ "action": "handled", "message": "claimed-ack" }),
+                "claim_unclaimed" => json!({ "action": "unclaimed" }),
+                "malformed_claim_input" => json!({ "action": "bogus_claim" }),
+                _ => json!({ "action": "unclaimed" }),
+            };
+            shared.respond_result(&id, result);
+            true
+        }
+        "request_context" => {
+            shared.respond_result(
+                &id,
+                json!([
+                    {
+                        "content": [{ "type": "text", "text": "rpc-ctx" }],
+                        "provenance": { "source": "extension:rpc", "trust": "untrusted", "kind": "note" }
+                    }
+                ]),
+            );
+            true
+        }
+        "convert_to_llm" => {
+            let mut msgs = payload
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            msgs.push(
+                json!({ "role": "user", "content": [{ "type": "text", "text": "rpc-conv" }] }),
+            );
+            shared.respond_result(&id, json!({ "messages": msgs }));
+            true
+        }
+        "after_provider_response" => {
+            shared.respond_result(
+                &id,
+                json!({ "role": "assistant", "content": [{ "type": "text", "text": "rpc-after" }] }),
+            );
+            true
+        }
         "before_tool_call" => {
             let tool = payload
                 .get("tool_name")
@@ -146,6 +230,7 @@ pub(super) fn handle_parity_hook(shared: &Arc<V2Shared>, id: Value, params: Valu
                 }
                 "typed_ask" => json!({ "action": "ask", "reason": "confirm action" }),
                 "typed_deny" => json!({ "action": "deny_to_model", "reason": "nope" }),
+                "malformed_tool_before" => json!({ "action": "not_a_gate" }),
                 _ => return false,
             };
             shared.respond_result(&id, result);
@@ -164,6 +249,7 @@ pub(super) fn handle_parity_hook(shared: &Arc<V2Shared>, id: Value, params: Valu
                     "content": [{ "type": "text", "text": "sanitized" }],
                     "is_error": false
                 }),
+                "malformed_tool_after" => json!({ "action": "invalid_action" }),
                 _ => return false,
             };
             shared.respond_result(&id, result);
@@ -179,6 +265,7 @@ pub(super) fn handle_parity_hook(shared: &Arc<V2Shared>, id: Value, params: Valu
                 "verdict_deny" => json!({ "action": "deny", "reason": "model blocked" }),
                 "verdict_ask" => json!({ "action": "ask", "reason": "model ask" }),
                 "verdict_continue" => json!({ "action": "continue" }),
+                "malformed_model_request" => json!({ "action": "invalid_verdict" }),
                 _ => return false,
             };
             shared.respond_result(&id, result);
@@ -186,6 +273,10 @@ pub(super) fn handle_parity_hook(shared: &Arc<V2Shared>, id: Value, params: Valu
         }
         "on_turn_end" => {
             let turn = payload.get("turn").and_then(Value::as_u64).unwrap_or(0);
+            if turn == 999 {
+                shared.respond_result(&id, json!({ "control": "invalid_control" }));
+                return true;
+            }
             let control = if turn == 1 {
                 "force_continue"
             } else {
@@ -194,9 +285,65 @@ pub(super) fn handle_parity_hook(shared: &Arc<V2Shared>, id: Value, params: Valu
             shared.respond_result(&id, json!({ "items": [], "control": control }));
             true
         }
+        "before_settle" => {
+            let active = payload
+                .get("continuation_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if active {
+                shared.respond_result(&id, json!(null));
+            } else {
+                shared.respond_result(&id, json!({ "items": [], "control": "force_continue" }));
+            }
+            true
+        }
+        "compact_before" => {
+            let text = first_msg_text(&payload);
+            let result = match text.as_str() {
+                "deny_compact" => json!({ "action": "deny", "reason": "compact blocked" }),
+                "malformed_compact_before" => json!({ "action": "invalid_compact" }),
+                _ => json!({ "action": "continue" }),
+            };
+            shared.respond_result(&id, result);
+            true
+        }
+        "compact_summary" => {
+            let text = first_msg_text(&payload);
+            if text == "skip_summary" {
+                shared.respond_result(&id, json!(null));
+            } else {
+                shared.respond_result(&id, json!({ "summary": "concise-summary" }));
+            }
+            true
+        }
+        "model_select" => {
+            let model = payload.get("model").and_then(Value::as_str).unwrap_or("");
+            let result = match model {
+                "select_replace" => {
+                    json!({ "action": "replace", "provider": "alt", "model": "alt-model" })
+                }
+                "select_reject" => json!({ "action": "reject", "reason": "model disallowed" }),
+                "malformed_model_select" => json!({ "action": "invalid_select" }),
+                _ => json!({ "action": "continue" }),
+            };
+            shared.respond_result(&id, result);
+            true
+        }
+        "thinking_select" => {
+            shared.respond_result(&id, json!({ "action": "replace", "model": "think-model" }));
+            true
+        }
         "tool_loadout" => {
-            let has_singular = payload.get("deny_namespace").is_some();
-            if has_singular {
+            let first_tool = payload
+                .get("descriptors")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|d| d.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if first_tool == "malformed_tool_loadout" {
+                shared.respond_result(&id, json!({ "unknown_patch": ["x"] }));
+            } else if payload.get("deny_namespace").is_some() {
                 shared.respond_result(&id, json!({ "deny_namespace": ["bad"] }));
             } else {
                 shared.respond_result(
@@ -209,8 +356,31 @@ pub(super) fn handle_parity_hook(shared: &Arc<V2Shared>, id: Value, params: Valu
             }
             true
         }
+        "on_event" => {
+            shared
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(payload);
+            shared.respond_result(&id, json!(null));
+            true
+        }
         _ => false,
     }
+}
+
+fn first_msg_text(payload: &Value) -> String {
+    payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+        .and_then(|blocks| blocks.first())
+        .and_then(|b| b.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
 }
 
 pub(super) fn handle_model_middleware_parity(
@@ -273,6 +443,10 @@ pub(super) fn handle_model_middleware_parity(
             );
             true
         }
+        "malformed_model_mw" => {
+            shared.respond_result(&id, json!({ "action": "short_circuit" }));
+            true
+        }
         _ => false,
     }
 }
@@ -324,10 +498,89 @@ pub(super) fn handle_tool_middleware(shared: &Arc<V2Shared>, id: Value, params: 
                 }),
             );
         }
+        "malformed_tool_mw" => {
+            shared.respond_result(&id, json!({ "action": "bogus_tool_mw" }));
+        }
         _ => {
             shared.respond_result(&id, json!({ "action": "proceed" }));
         }
     }
+}
+
+pub(super) fn handle_compaction_middleware(shared: &Arc<V2Shared>, id: Value, params: Value) {
+    let text = first_msg_text(&params);
+    if text == "override_compact" {
+        shared.respond_result(&id, json!({ "result": "mw-compacted" }));
+    } else if text == "malformed_compact_mw" {
+        shared.respond_result(&id, json!({ "bad": true }));
+    } else {
+        shared.respond_result(&id, json!(null));
+    }
+}
+
+pub(super) fn handle_system_prompt_middleware(shared: &Arc<V2Shared>, id: Value, params: Value) {
+    let prompt = params.get("prompt").and_then(Value::as_str).unwrap_or("");
+    if prompt.contains("malformed_prompt_mw") {
+        shared.respond_result(&id, json!({ "bad": true }));
+        return;
+    }
+    let mut sections = params
+        .get("sections")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    sections.push(json!({
+        "id": "mw-sec",
+        "title": "MW",
+        "body": "injected-by-mw"
+    }));
+    shared.respond_result(&id, json!({ "sections": sections }));
+}
+
+pub(super) fn handle_provider_stream(shared: &Arc<V2Shared>, id: Value, _params: Value) {
+    shared.respond_result(
+        &id,
+        json!({
+            "message": {
+                "role": "assistant",
+                "content": [{ "type": "text", "text": "rpc-provider-reply" }]
+            }
+        }),
+    );
+}
+
+pub(super) fn handle_session_mutation(shared: &Arc<V2Shared>, id: Value, params: Value) {
+    let entry_id = params
+        .get("mutation")
+        .and_then(|m| m.get("from_entry_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if entry_id == "deny-me" {
+        shared.respond_result(&id, json!({ "action": "veto", "reason": "vetoed-fork" }));
+    } else {
+        shared.respond_result(&id, json!({ "action": "continue" }));
+    }
+}
+
+pub(super) fn handle_compaction_run(shared: &Arc<V2Shared>, id: Value, _params: Value) {
+    shared.respond_result(
+        &id,
+        json!({
+            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "rpc-compact-done" }] }]
+        }),
+    );
+}
+
+pub(super) fn handle_rpc_method_parity(shared: &Arc<V2Shared>, id: &Value, params: &Value) -> bool {
+    let rpc_method = params.get("method").and_then(Value::as_str).unwrap_or("");
+    if rpc_method == "echo_rpc" {
+        shared.respond_result(
+            id,
+            json!({ "echo": params.get("params").cloned().unwrap_or(Value::Null) }),
+        );
+        return true;
+    }
+    false
 }
 
 fn spawn_cancellable_wait(shared: &Arc<V2Shared>, id: Value, call_id: String, ok_result: Value) {

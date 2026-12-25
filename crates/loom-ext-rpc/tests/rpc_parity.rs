@@ -142,7 +142,7 @@ async fn handshake_rejects_unsupported_middleware_point() {
     assert!(
         generation.load_errors()[0]
             .message
-            .contains("unsupported RPC middleware point `compaction`"),
+            .contains("unsupported RPC middleware point `bogus_point`"),
         "unexpected error: {}",
         generation.load_errors()[0].message
     );
@@ -223,11 +223,26 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
         json!("lease_invalid")
     );
 
-    // Typed hooks: ToolCallPayload, ToolGate::{Rewrite, AbortRun, Ask, DenyToModel}, ToolResultAction::{Block, Replace}, Verdict, TurnEndAction, tool_loadout.
-    let hook = leased.hooks().next().unwrap().hook.clone();
+    // Typed hooks (one HookContribution per declared handler): ToolCallPayload, ToolGate::{Rewrite, AbortRun, Ask, DenyToModel}, ToolResultAction::{Block, Replace}, Verdict, TurnEndAction, tool_loadout.
+    let hook_for = |point: loom_core::HookPoint| {
+        leased
+            .hooks()
+            .find(|h| h.has_point(point))
+            .unwrap_or_else(|| panic!("missing hook for {point:?}"))
+            .hook
+            .clone()
+    };
+    let before_tool = hook_for(loom_core::HookPoint::ToolBefore);
+    let after_tool = hook_for(loom_core::HookPoint::ToolAfter);
+    let model_req_hook = hook_for(loom_core::HookPoint::ModelRequest);
+    let turn_end_hook = hook_for(loom_core::HookPoint::TurnEnd);
+    let loadout_hook = hook_for(loom_core::HookPoint::ToolLoadout);
 
     let mut rewrite_call = make_tool_payload("typed_rewrite");
-    let gate = hook.before_tool_call(&mut rewrite_call).await.unwrap();
+    let gate = before_tool
+        .before_tool_call(&mut rewrite_call)
+        .await
+        .unwrap();
     assert!(matches!(gate, ToolGate::Rewrite { .. }));
     assert_eq!(rewrite_call.arguments["has_spec"], json!(true));
     assert_eq!(rewrite_call.arguments["has_origin"], json!(true));
@@ -237,7 +252,8 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     assert_eq!(rewrite_call.arguments["saw_lease"], json!(true));
 
     assert_eq!(
-        hook.before_tool_call(&mut make_tool_payload("abort_me"))
+        before_tool
+            .before_tool_call(&mut make_tool_payload("abort_me"))
             .await
             .unwrap(),
         ToolGate::AbortRun {
@@ -245,7 +261,8 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
         }
     );
     assert_eq!(
-        hook.before_tool_call(&mut make_tool_payload("typed_ask"))
+        before_tool
+            .before_tool_call(&mut make_tool_payload("typed_ask"))
             .await
             .unwrap(),
         ToolGate::Ask {
@@ -253,7 +270,8 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
         }
     );
     assert_eq!(
-        hook.before_tool_call(&mut make_tool_payload("typed_deny"))
+        before_tool
+            .before_tool_call(&mut make_tool_payload("typed_deny"))
             .await
             .unwrap(),
         ToolGate::DenyToModel {
@@ -263,7 +281,8 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
 
     let mut res_to_block = ToolResult::text("secret");
     assert_eq!(
-        hook.after_tool_call(&make_tool_payload("block_result"), &mut res_to_block)
+        after_tool
+            .after_tool_call(&make_tool_payload("block_result"), &mut res_to_block)
             .await
             .unwrap(),
         ToolResultAction::Block {
@@ -271,7 +290,7 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
         }
     );
     let mut res_to_replace = ToolResult::text("raw");
-    let replaced = hook
+    let replaced = after_tool
         .after_tool_call(&make_tool_payload("replace_result"), &mut res_to_replace)
         .await
         .unwrap();
@@ -284,15 +303,18 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
         ..Default::default()
     };
     assert_eq!(
-        hook.before_provider_request(&mut req_deny).await.unwrap(),
+        model_req_hook
+            .before_provider_request(&mut req_deny)
+            .await
+            .unwrap(),
         Verdict::Deny {
             reason: "model blocked".to_string()
         }
     );
 
-    let turn_action = hook.on_turn_end(1, false).await.unwrap();
+    let turn_action = turn_end_hook.on_turn_end(1, false).await.unwrap();
     assert_eq!(turn_action.control, TurnControl::ForceContinue);
-    let turn_action_2 = hook.on_turn_end(2, true).await.unwrap();
+    let turn_action_2 = turn_end_hook.on_turn_end(2, true).await.unwrap();
     assert_eq!(turn_action_2.control, TurnControl::Continue);
 
     let descriptors = vec![
@@ -320,7 +342,8 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
         },
     ];
     let mut loadout = ToolLoadout::new(descriptors, Vec::new());
-    hook.tool_loadout(&mut loadout).await.unwrap();
+    loadout_hook.tool_loadout(&mut loadout).await.unwrap();
+    let hook = before_tool;
     assert!(!loadout.active_tools().contains(&"s1".to_string()));
     assert!(loadout.active_tools().contains(&"e1".to_string()));
 
@@ -513,6 +536,119 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
         cancels_json.iter().any(|id| id.contains("model_call")),
         "expected middleware cancel in {cancels_json:?}"
     );
+
+    generation.shutdown(Duration::from_secs(1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn rpc_supports_providers_subagents_session_mutations_compaction_and_hook_metadata() {
+    let full_caps: &[&str] = &[
+        TOOL_REGISTER,
+        COMMAND_REGISTER,
+        HOOK_REGISTER,
+        MIDDLEWARE_REGISTER,
+        loom_ext::abi::PROVIDER_REGISTER,
+        loom_ext::abi::SUBAGENT_REGISTER,
+        loom_ext::abi::COMPACTION_REGISTER,
+        loom_ext::abi::CONTEXT_READ,
+        loom_ext::abi::PROMPT_MODIFY,
+        loom_ext::abi::MODEL_REQUEST,
+        loom_ext::abi::TOOL_INTERCEPT,
+    ];
+    let mut spec = parity_spec("rpc-full-contrib", "full-contributions");
+    spec.manifest.requires = full_caps.iter().map(|s| (*s).to_string()).collect();
+    let router = Arc::new(LeaseCheckingRouter {
+        expected_lease: CallLease::new("tok"),
+        authoritative_scope: AbiExecutionScope::root("full-sess"),
+    });
+    let adapter = RpcRuntimeAdapter::new();
+    let matrix = adapter.support_matrix();
+    assert!(matrix.supports_providers);
+    assert!(matrix.supports_subagents);
+    assert!(matrix.supports_session_mutations);
+    assert!(matrix.supports_compaction_handler);
+    assert!(matrix.supports_rpc_methods);
+    assert!(matrix.unsupported_capabilities.is_empty());
+
+    let generation = adapter
+        .load_generation(1, &[spec], &caps(full_caps), router)
+        .await
+        .unwrap();
+    assert!(
+        generation.load_errors().is_empty(),
+        "{:?}",
+        generation.load_errors()
+    );
+    let contrib = generation.contributions();
+
+    // Per-handler hook registration metadata preserved.
+    let ti = contrib
+        .hooks()
+        .find(|h| h.has_point(loom_core::HookPoint::InputTransform))
+        .expect("transform_input hook");
+    assert_eq!(ti.registration.name, "ti-1");
+    assert_eq!(ti.registration.stage, -10);
+    assert!(!ti.registration.once);
+    assert_eq!(ti.registration.timeout, Some(Duration::from_millis(1500)));
+
+    let ci = contrib
+        .hooks()
+        .find(|h| h.has_point(loom_core::HookPoint::InputClaim))
+        .expect("claim_input hook");
+    assert_eq!(ci.registration.name, "ci-1");
+    assert_eq!(ci.registration.stage, 5);
+    assert!(ci.registration.once);
+    assert_eq!(ci.registration.timeout, Some(Duration::from_millis(2000)));
+
+    // Providers, subagents, session mutations, compaction handler.
+    let prov = contrib.providers().next().expect("rpc provider");
+    assert_eq!(prov.name, "rpc-prov");
+    let events: Vec<_> = prov
+        .provider
+        .stream(ModelRequest {
+            model: "rpc-model".to_string(),
+            attempt: ModelAttemptContext::from_cancel(CancellationToken::new()),
+            ..Default::default()
+        })
+        .collect()
+        .await;
+    assert_eq!(events.len(), 1);
+    assert!(matches!(&events[0], ModelEvent::Message(_)));
+
+    assert_eq!(contrib.subagents().count(), 1);
+
+    let (_id, mutation) = contrib
+        .session_mutations()
+        .next()
+        .expect("session mutation");
+    let veto = mutation
+        .before_mutation(
+            &loom_ext::abi::SessionMutation::Fork {
+                from_entry_id: "deny-me".to_string(),
+            },
+            &AbiExecutionScope::root("full-sess"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        veto,
+        loom_ext::abi::SessionMutationDecision::Veto("vetoed-fork".to_string())
+    );
+
+    let (_cid, compactor) = contrib.compaction_handler().expect("compaction handler");
+    let compacted = compactor
+        .compact(
+            loom_ext::abi::AbiCompactionRequest {
+                trigger: loom_core::CompactionTrigger::Manual,
+                instructions: None,
+                messages: vec![Message::user("hi")],
+            },
+            &AbiExecutionScope::root("full-sess"),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(compacted.messages.unwrap().len(), 1);
 
     generation.shutdown(Duration::from_secs(1)).await.unwrap();
 }

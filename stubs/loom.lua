@@ -71,6 +71,19 @@
 ---@field description? string
 ---@field template string
 
+---@class LoomRpcMethodSpec
+---@field name? string Method name without `/` (alias: `method`)
+---@field method? string Alias for `name`
+---@field required_capability? string Optional capability enforced at call time
+---@field handler? fun(params: any, ctx: LoomContext): any Handler function (alias: `execute`)
+---@field execute? fun(params: any, ctx: LoomContext): any
+
+---@class LoomHookOptions
+---@field name? string Optional stable handler name
+---@field stage? integer Optional ordering stage (default 0)
+---@field once? boolean Optional one-shot flag (default false)
+---@field timeout_ms? integer Optional positive per-handler timeout in ms
+
 ---@class LoomSubagentSpec
 ---@field name string
 ---@field description? string
@@ -408,6 +421,7 @@
 ---| "board_posted"
 ---| "timer_fired"
 ---| "transform_input"
+---| "claim_input"
 ---| "context"
 ---| "transform_context"
 ---| "convert_to_llm"
@@ -417,12 +431,17 @@
 ---| "after_model_call"
 ---| "before_tool_call"
 ---| "after_tool_call"
+---| "on_turn_end"
+---| "before_settle"
+---| "compact_before"
+---| "compact_summary"
 ---| "on_system_prompt"
 ---| "request_context"
 ---| "tool_loadout"
 ---| "model_select"
 ---| "thinking_select"
 ---| "provider_headers"
+---| "on_event"
 ---| "resource_discovery"
 ---| "session_before_switch"
 ---| "session_before_fork"
@@ -436,8 +455,9 @@
 ---@field register_skill fun(spec: LoomSkillSpec): nil Requires `skill:register` or `resource:register`
 ---@field register_template fun(spec: LoomTemplateSpec): nil Requires `template:register` or `resource:register`
 ---@field register_subagent fun(spec: LoomSubagentSpec): nil Requires `subagent:register`
+---@field register_rpc_method fun(spec_or_name: LoomRpcMethodSpec|string, handler?: fun(params: any, ctx: LoomContext): any, opts?: {required_capability?: string}): nil Exposes `ext/<id>/<method>`
 ---@field register_slot? fun(slot_name: string, value: any): nil Isolated per-extension VM ABI only: registers a host-defined custom slot payload at load time
----@field on fun(event: LoomEventName, callback: fun(event: table, ctx: LoomContext): any): nil Transform events require `hook:register`; notifications require `event:subscribe`
+---@field on fun(event: LoomEventName, callback: fun(event: table, ctx: LoomContext): any, opts?: LoomHookOptions): nil Transform events require `hook:register`; notifications require `event:subscribe`
 ---@field append_entry fun(spec: LoomAppendEntrySpec): string
 ---@field append_content fun(spec: LoomAppendContentSpec): string Requires `session:write` and an EntrySink
 ---@field set_state fun(spec: LoomSetStateSpec): string Requires `state:write` and an EntrySink
@@ -521,7 +541,8 @@ function loom.register_middleware(spec) end
 function loom.register_skill(spec) end
 function loom.register_template(spec) end
 function loom.register_subagent(spec) end
-function loom.on(event, callback) end
+function loom.register_rpc_method(spec_or_name, handler, opts) end
+function loom.on(event, callback, opts) end
 function loom.append_entry(spec) end
 function loom.append_content(spec) end
 function loom.set_state(spec) end

@@ -12,8 +12,10 @@ mod discovery;
 mod generation;
 mod hook_parse;
 mod hooks;
+mod hooks_extra;
 mod lua_api;
 mod lua_resources;
+mod rpc;
 mod stream;
 mod vm;
 
@@ -23,14 +25,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::{CancellationToken, HookPoint, LoomError};
+use loom_core::{CancellationToken, HookDispatchKind, HookPoint, LoomError};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, COMPACTION_REGISTER,
     CallLease, CapabilityGrant, ExtensionContribution, ExtensionContributionSet,
     ExtensionLoadError, ExtensionLoadSpec, ExtensionOrigin, HookContribution, HostCapabilities,
-    HostServiceRouter, MiddlewareKind, NamedMiddleware, ProviderContribution, ResourceContribution,
-    RichCommandSpec, RuntimeAdapter, RuntimeSupportMatrix, ServiceCall, ServiceError,
-    ToolContribution,
+    HostServiceRouter, MiddlewareKind, NamedMiddleware, PROMPT_MODIFY, ProviderContribution,
+    ResourceContribution, RichCommandSpec, RpcMethodContribution, RuntimeAdapter,
+    RuntimeSupportMatrix, ServiceCall, ServiceError, ToolContribution,
 };
 use serde_json::Value as JsonValue;
 
@@ -40,10 +42,12 @@ use crate::isolated::adapters::{
     IsolatedSessionMutationHandler, IsolatedTool,
 };
 use crate::isolated::hooks::{IsolatedHook, IsolatedHookEntry};
+use crate::isolated::hooks_extra::{hook_points_for_kind, primary_hook_point};
 use crate::isolated::lua_api::{
-    IsolatedHookKind, IsolatedLifecycleKind, IsolatedMiddlewarePoint, IsolatedRegistration,
+    IsolatedLifecycleKind, IsolatedMiddlewarePoint, IsolatedRegistration,
     IsolatedSessionMutationKind, IsolatedToolSpec,
 };
+use crate::isolated::rpc::IsolatedRpcHandler;
 use crate::isolated::vm::IsolatedVm;
 
 pub use discovery::{
@@ -99,24 +103,11 @@ enum RetainedItem {
         callback_key: String,
         catalog_models: Vec<JsonValue>,
     },
-}
-
-fn isolated_hook_point(kind: IsolatedHookKind) -> HookPoint {
-    match kind {
-        IsolatedHookKind::TransformInput => HookPoint::InputTransform,
-        IsolatedHookKind::TransformContext => HookPoint::ContextTransform,
-        IsolatedHookKind::ConvertToLlm => HookPoint::ModelConvert,
-        IsolatedHookKind::BeforeProviderRequest => HookPoint::ModelRequest,
-        IsolatedHookKind::AfterProviderResponse => HookPoint::ModelResponse,
-        IsolatedHookKind::BeforeToolCall => HookPoint::ToolBefore,
-        IsolatedHookKind::AfterToolCall => HookPoint::ToolAfter,
-        IsolatedHookKind::OnSystemPrompt => HookPoint::PromptAssemble,
-        IsolatedHookKind::RequestContext => HookPoint::ContextInject,
-        IsolatedHookKind::ToolLoadout => HookPoint::ToolLoadout,
-        IsolatedHookKind::ModelSelect => HookPoint::ModelSelect,
-        IsolatedHookKind::ThinkingSelect => HookPoint::ModelThinking,
-        IsolatedHookKind::ProviderHeaders => HookPoint::ModelHeaders,
-    }
+    RpcMethod {
+        method: String,
+        required_capability: Option<String>,
+        callback_key: String,
+    },
 }
 
 pub(super) struct LoadedVmHandlers {
@@ -130,6 +121,7 @@ pub(super) struct LoadedVmHandlers {
     static_resources: Vec<ResourceContribution>,
     static_subagents: Vec<JsonValue>,
     static_custom_slots: Vec<(String, JsonValue)>,
+    allow_prompt_modify: bool,
 }
 
 impl LoadedVmHandlers {
@@ -146,7 +138,6 @@ impl LoadedVmHandlers {
         bound_lease: Option<CallLease>,
     ) -> ExtensionContribution {
         let mut contribution = ExtensionContribution::new(&self.extension_id, self.origin.clone());
-        let mut hooks = Vec::new();
         for item in &self.retained {
             match item {
                 RetainedItem::Tool(spec) => {
@@ -160,7 +151,23 @@ impl LoadedVmHandlers {
                         )),
                     ));
                 }
-                RetainedItem::Hook(entry) => hooks.push(entry.clone()),
+                RetainedItem::Hook(entry) => {
+                    let points = hook_points_for_kind(entry.kind, self.allow_prompt_modify);
+                    let mut registration = entry.registration.clone();
+                    if let Some(point) = primary_hook_point(entry.kind) {
+                        registration.point = Some(point);
+                    }
+                    contribution.hooks.push(HookContribution::new(
+                        Arc::new(IsolatedHook::new(
+                            self.vm.clone(),
+                            vec![entry.clone()],
+                            bound_scope.clone(),
+                            bound_lease.clone(),
+                        )),
+                        registration,
+                        points,
+                    ));
+                }
                 RetainedItem::SessionMutation {
                     kind,
                     event_name,
@@ -223,22 +230,25 @@ impl LoadedVmHandlers {
                         .with_catalog_models(catalog_models.clone()),
                     );
                 }
+                RetainedItem::RpcMethod {
+                    method,
+                    required_capability,
+                    callback_key,
+                } => {
+                    contribution.rpc_methods.push(RpcMethodContribution::new(
+                        self.extension_id.clone(),
+                        method.clone(),
+                        required_capability.clone(),
+                        Arc::new(IsolatedRpcHandler::new(
+                            self.vm.clone(),
+                            self.extension_id.clone(),
+                            method.clone(),
+                            required_capability.clone(),
+                            callback_key.clone(),
+                        )),
+                    ));
+                }
             }
-        }
-        if !hooks.is_empty() {
-            let points: BTreeSet<HookPoint> = hooks
-                .iter()
-                .map(|entry| isolated_hook_point(entry.kind))
-                .collect();
-            contribution.hooks.push(HookContribution::for_points(
-                points,
-                Arc::new(IsolatedHook::new(
-                    self.vm.clone(),
-                    hooks,
-                    bound_scope,
-                    bound_lease.clone(),
-                )),
-            ));
         }
         contribution.commands = self
             .static_commands
@@ -350,6 +360,7 @@ impl LuaRuntimeAdapter {
         }
         let grant = CapabilityGrant::from_requirements(effective_tokens, &host_caps)
             .map_err(|e| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, e.message))?;
+        let allow_prompt_modify = grant.contains(PROMPT_MODIFY);
 
         let (entry_path, script) = read_entry_source(spec)
             .map_err(|msg| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, msg))?;
@@ -414,11 +425,13 @@ impl LuaRuntimeAdapter {
                     kind,
                     event_name,
                     callback_key,
+                    registration,
                 } => {
                     retained.push(RetainedItem::Hook(IsolatedHookEntry {
                         kind,
                         event_name,
                         callback_key,
+                        registration,
                     }));
                 }
                 IsolatedRegistration::SessionMutation {
@@ -491,6 +504,17 @@ impl LuaRuntimeAdapter {
                 IsolatedRegistration::Subagent(value) => {
                     static_subagents.push(value);
                 }
+                IsolatedRegistration::RpcMethod {
+                    method,
+                    required_capability,
+                    callback_key,
+                } => {
+                    retained.push(RetainedItem::RpcMethod {
+                        method,
+                        required_capability,
+                        callback_key,
+                    });
+                }
                 IsolatedRegistration::CustomSlot { slot, value } => {
                     static_custom_slots.push((slot, value));
                 }
@@ -508,6 +532,7 @@ impl LuaRuntimeAdapter {
             static_resources,
             static_subagents,
             static_custom_slots,
+            allow_prompt_modify,
         };
         let contribution = handlers.build_contribution(None);
         if let Err(error) = contribution.validate() {
@@ -524,30 +549,41 @@ impl LuaRuntimeAdapter {
 }
 
 pub(crate) fn lua_support_matrix() -> RuntimeSupportMatrix {
+    let mut supported_hooks: BTreeSet<HookPoint> = [
+        HookPoint::InputTransform,
+        HookPoint::InputClaim,
+        HookPoint::ContextTransform,
+        HookPoint::ModelConvert,
+        HookPoint::ModelRequest,
+        HookPoint::ModelResponse,
+        HookPoint::ToolBefore,
+        HookPoint::ToolAfter,
+        HookPoint::TurnEnd,
+        HookPoint::RunBeforeSettle,
+        HookPoint::CompactBefore,
+        HookPoint::CompactSummary,
+        HookPoint::PromptAssemble,
+        HookPoint::ContextInject,
+        HookPoint::ToolLoadout,
+        HookPoint::ModelSelect,
+        HookPoint::ModelThinking,
+        HookPoint::ModelHeaders,
+    ]
+    .into_iter()
+    .collect();
+    for point in HookPoint::ALL {
+        if matches!(point.dispatch_kind(), HookDispatchKind::Notify) {
+            supported_hooks.insert(*point);
+        }
+    }
     RuntimeSupportMatrix {
-        supported_hooks: [
-            HookPoint::InputTransform,
-            HookPoint::ContextTransform,
-            HookPoint::ModelConvert,
-            HookPoint::ModelRequest,
-            HookPoint::ModelResponse,
-            HookPoint::ToolBefore,
-            HookPoint::ToolAfter,
-            HookPoint::PromptAssemble,
-            HookPoint::ContextInject,
-            HookPoint::ToolLoadout,
-            HookPoint::ModelSelect,
-            HookPoint::ModelThinking,
-            HookPoint::ModelHeaders,
-        ]
-        .into_iter()
-        .collect(),
+        supported_hooks,
         supported_middlewares: MiddlewareKind::ALL.iter().copied().collect(),
         supports_providers: true,
         supports_resources: true,
         supports_subagents: true,
         supports_session_mutations: true,
-        supports_rpc_methods: false,
+        supports_rpc_methods: true,
         supports_compaction_handler: false,
         unsupported_capabilities: [COMPACTION_REGISTER.to_string()].into_iter().collect(),
     }

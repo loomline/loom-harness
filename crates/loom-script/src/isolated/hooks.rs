@@ -3,9 +3,10 @@
 use async_trait::async_trait;
 use loom_core::{
     AgentInput, CancellationToken, ContentBlock, ContextItem, ContextTransform, ErrorKind,
-    ErrorPhase, Hook, LoomError, Message, ModelRequest, ModelSelectionAction,
-    ModelSelectionContext, PromptSection, ProviderHeaderContext, RequestContext, ToolCallPayload,
-    ToolGate, ToolLoadout, ToolResult, ToolResultAction, Verdict,
+    ErrorPhase, Hook, HookEvent, HookRegistration, InputClaimed, LoomError, Message, ModelRequest,
+    ModelSelectionAction, ModelSelectionContext, PromptSection, ProviderHeaderContext,
+    RequestContext, ToolCallPayload, ToolGate, ToolLoadout, ToolResult, ToolResultAction,
+    TurnEndAction, Verdict,
 };
 use loom_ext::abi::{AbiExecutionScope, CallLease};
 use serde::Serialize;
@@ -19,7 +20,11 @@ use crate::decision::{
 use crate::isolated::hook_parse::{
     AfterToolOutcome, apply_before_tool_reply, apply_messages_reply, apply_model_selection_reply,
     apply_transform_input, loadout_event, parse_after_tool_reply, parse_message_json,
-    parse_provider_headers, parse_request_context_reply, parse_string_list_field, typed_tool_event,
+    parse_provider_headers, parse_request_context_reply, typed_tool_event,
+};
+use crate::isolated::hooks_extra::{
+    apply_wire_tool_loadout_reply, hook_invalid_request, parse_claim_input_reply,
+    parse_compact_before_reply, parse_compact_summary_reply, parse_turn_end_reply,
 };
 use crate::isolated::lua_api::IsolatedHookKind;
 use crate::isolated::vm::IsolatedVm;
@@ -29,6 +34,7 @@ pub(crate) struct IsolatedHookEntry {
     pub(crate) kind: IsolatedHookKind,
     pub(crate) event_name: String,
     pub(crate) callback_key: String,
+    pub(crate) registration: HookRegistration,
 }
 
 pub(crate) struct IsolatedHook {
@@ -51,6 +57,10 @@ impl IsolatedHook {
             bound_scope,
             bound_lease,
         }
+    }
+
+    pub(crate) fn vm(&self) -> &IsolatedVm {
+        &self.vm
     }
 
     fn resolve_scope(&self) -> AbiExecutionScope {
@@ -129,7 +139,8 @@ impl IsolatedHook {
         &self,
         kind: IsolatedHookKind,
         selection: &mut ModelSelectionContext,
-    ) -> Result<(), LoomError> {
+    ) -> Result<ModelSelectionAction, LoomError> {
+        let mut last = ModelSelectionAction::Continue;
         for entry in self.hooks_for(kind) {
             let params = self.serialize(entry, "params", &selection.params)?;
             let payload = json!({
@@ -142,9 +153,15 @@ impl IsolatedHook {
                 "trigger": selection.trigger,
             });
             let reply = self.call(entry, payload, CancellationToken::new()).await?;
-            apply_model_selection_reply(self, entry, reply, selection)?;
+            match apply_model_selection_reply(self, entry, reply, selection)? {
+                ModelSelectionAction::Continue => {}
+                ModelSelectionAction::Reject(reason) => {
+                    return Ok(ModelSelectionAction::Reject(reason));
+                }
+                replace @ ModelSelectionAction::Replace { .. } => last = replace,
+            }
         }
-        Ok(())
+        Ok(last)
     }
 }
 
@@ -170,6 +187,25 @@ impl Hook for IsolatedHook {
             apply_transform_input(self, entry, reply, single_text.is_some(), input)?;
         }
         Ok(())
+    }
+
+    async fn claim_input(&self, input: &AgentInput) -> Result<Option<InputClaimed>, LoomError> {
+        for entry in self.hooks_for(IsolatedHookKind::ClaimInput) {
+            let single_text = match input.content.as_slice() {
+                [ContentBlock::Text { text }] => Some(text.clone()),
+                _ => None,
+            };
+            let payload = json!({
+                "type": entry.event_name,
+                "input": single_text,
+                "content": self.serialize(entry, "input", &input.content)?,
+            });
+            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            if let Some(claimed) = parse_claim_input_reply(self, entry, reply)? {
+                return Ok(Some(claimed));
+            }
+        }
+        Ok(None)
     }
 
     async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
@@ -251,8 +287,10 @@ impl Hook for IsolatedHook {
                 return Err(self.invalid_return(entry, "object table, nil, or false", &reply));
             };
             if map.contains_key("action") {
-                let verdict: Verdict = serde_json::from_value(JsonValue::Object(map))
-                    .map_err(|e| self.fail(entry, format!("invalid Verdict: {e}")))?;
+                let verdict: Verdict =
+                    serde_json::from_value(JsonValue::Object(map)).map_err(|e| {
+                        hook_invalid_request(self, entry, format!("invalid Verdict: {e}"))
+                    })?;
                 match verdict {
                     Verdict::Continue => continue,
                     other => return Ok(other),
@@ -407,6 +445,75 @@ impl Hook for IsolatedHook {
         }
     }
 
+    async fn on_turn_end(
+        &self,
+        turn: usize,
+        continuation_active: bool,
+    ) -> Result<TurnEndAction, LoomError> {
+        let mut combined = TurnEndAction::default();
+        for entry in self.hooks_for(IsolatedHookKind::OnTurnEnd) {
+            let payload = json!({
+                "type": entry.event_name,
+                "turn": turn,
+                "continuation_active": continuation_active,
+            });
+            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            if let Some(action) = parse_turn_end_reply(self, entry, reply)? {
+                combined.items.extend(action.items);
+                if matches!(action.control, loom_core::TurnControl::ForceContinue) {
+                    combined.control = loom_core::TurnControl::ForceContinue;
+                }
+            }
+        }
+        Ok(combined)
+    }
+
+    async fn before_settle(
+        &self,
+        continuation_active: bool,
+    ) -> Result<Option<TurnEndAction>, LoomError> {
+        for entry in self.hooks_for(IsolatedHookKind::BeforeSettle) {
+            let payload = json!({
+                "type": entry.event_name,
+                "continuation_active": continuation_active,
+            });
+            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            if let Some(action) = parse_turn_end_reply(self, entry, reply)? {
+                return Ok(Some(action));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn compact_before(&self, messages: &[Message]) -> Result<Verdict, LoomError> {
+        for entry in self.hooks_for(IsolatedHookKind::CompactBefore) {
+            let payload = json!({
+                "type": entry.event_name,
+                "messages": self.serialize(entry, "messages", messages)?,
+            });
+            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let verdict = parse_compact_before_reply(self, entry, reply)?;
+            if !matches!(verdict, Verdict::Continue) {
+                return Ok(verdict);
+            }
+        }
+        Ok(Verdict::Continue)
+    }
+
+    async fn compact_summary(&self, messages: &[Message]) -> Result<Option<String>, LoomError> {
+        for entry in self.hooks_for(IsolatedHookKind::CompactSummary) {
+            let payload = json!({
+                "type": entry.event_name,
+                "messages": self.serialize(entry, "messages", messages)?,
+            });
+            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            if let Some(summary) = parse_compact_summary_reply(self, entry, reply)? {
+                return Ok(Some(summary));
+            }
+        }
+        Ok(None)
+    }
+
     async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::OnSystemPrompt) {
             let payload = json!({
@@ -501,49 +608,16 @@ impl Hook for IsolatedHook {
                 continue;
             }
             let LuaReply::Table(JsonValue::Object(map)) = reply else {
-                return Err(self.invalid_return(entry, "table, nil, or false", &reply));
+                return Err(hook_invalid_request(
+                    self,
+                    entry,
+                    format!(
+                        "invalid tool_loadout return: expected table, nil, or false, got {}",
+                        reply.type_name()
+                    ),
+                ));
             };
-            for key in map.keys() {
-                if !matches!(
-                    key.as_str(),
-                    "allow_only" | "disable" | "enable" | "deny_namespaces" | "activate_namespaces"
-                ) {
-                    return Err(self.fail(entry, format!("unknown tool_loadout action `{key}`")));
-                }
-            }
-            if let Some(names) =
-                parse_string_list_field(&map, "allow_only").map_err(|e| self.fail(entry, e))?
-            {
-                loadout.allow_only(names);
-            }
-            if let Some(names) =
-                parse_string_list_field(&map, "disable").map_err(|e| self.fail(entry, e))?
-            {
-                for name in names {
-                    loadout.disable(&name);
-                }
-            }
-            if let Some(ns) =
-                parse_string_list_field(&map, "deny_namespaces").map_err(|e| self.fail(entry, e))?
-            {
-                for namespace in ns {
-                    loadout.deny_namespace(&namespace);
-                }
-            }
-            if let Some(names) =
-                parse_string_list_field(&map, "enable").map_err(|e| self.fail(entry, e))?
-            {
-                for name in names {
-                    loadout.enable(&name);
-                }
-            }
-            if let Some(ns) = parse_string_list_field(&map, "activate_namespaces")
-                .map_err(|e| self.fail(entry, e))?
-            {
-                for namespace in ns {
-                    loadout.activate_namespace(&namespace);
-                }
-            }
+            apply_wire_tool_loadout_reply(self, entry, map, loadout)?;
         }
         Ok(())
     }
@@ -562,8 +636,7 @@ impl Hook for IsolatedHook {
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         self.run_model_selection(IsolatedHookKind::ModelSelect, selection)
-            .await?;
-        Ok(ModelSelectionAction::Continue)
+            .await
     }
 
     async fn thinking_select(
@@ -571,8 +644,7 @@ impl Hook for IsolatedHook {
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         self.run_model_selection(IsolatedHookKind::ThinkingSelect, selection)
-            .await?;
-        Ok(ModelSelectionAction::Continue)
+            .await
     }
 
     async fn provider_headers(
@@ -595,5 +667,13 @@ impl Hook for IsolatedHook {
             result.map_err(|e| e.with_retryable(false).with_phase(ErrorPhase::Setup))?;
         }
         Ok(headers)
+    }
+
+    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        for entry in self.hooks_for(IsolatedHookKind::OnEvent) {
+            let payload = self.serialize(entry, "event", event)?;
+            let _ = self.call(entry, payload, CancellationToken::new()).await?;
+        }
+        Ok(())
     }
 }

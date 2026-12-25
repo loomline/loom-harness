@@ -12,13 +12,13 @@ use loom_core::{
     ToolLoadout, ToolResult,
 };
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AbiManifest, AgentKind, COMMAND_REGISTER, CommandContext,
-    EVENT_PUBLISH, EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER,
-    HostServiceRouter, LifecycleEvent, MIDDLEWARE_REGISTER, MODEL_CALL, PROVIDER_REGISTER,
-    RuntimeAdapter, SESSION_CONTROL, SESSION_READ, SESSION_WRITE, SKILL_REGISTER, STATE_WRITE,
-    SUBAGENT_REGISTER, ServiceCall, ServiceError, SessionMutation, SessionMutationDecision,
-    SessionStartReason, TEMPLATE_REGISTER, TOOL_REGISTER, TURN_REQUEST, UI_REQUEST,
-    parse_abi_manifest_toml,
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, AgentKind, COMMAND_REGISTER, CONTEXT_READ,
+    CommandContext, EVENT_PUBLISH, EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin,
+    HOOK_REGISTER, HostServiceRouter, LifecycleEvent, MIDDLEWARE_REGISTER, MODEL_CALL,
+    PROVIDER_REGISTER, RuntimeAdapter, SESSION_CONTROL, SESSION_READ, SESSION_WRITE,
+    SKILL_REGISTER, STATE_WRITE, SUBAGENT_REGISTER, ServiceCall, ServiceError, SessionMutation,
+    SessionMutationDecision, SessionStartReason, TEMPLATE_REGISTER, TOOL_REGISTER, TURN_REQUEST,
+    UI_REQUEST, parse_abi_manifest_toml,
 };
 use loom_script::{LuaRuntimeAdapter, discover_lua_specs_in_dirs};
 use serde_json::{Value, json};
@@ -150,6 +150,7 @@ fn all_caps() -> BTreeSet<String> {
         TURN_REQUEST,
         MODEL_CALL,
         UI_REQUEST,
+        CONTEXT_READ,
     ]
     .into_iter()
     .map(str::to_string)
@@ -331,16 +332,21 @@ end)
         generation.load_errors()
     );
 
-    let hook = generation
-        .contributions()
-        .hooks()
-        .next()
-        .unwrap()
-        .hook
-        .clone();
+    let hook_for = |point: loom_core::HookPoint| {
+        generation
+            .contributions()
+            .hooks()
+            .find(|h| h.has_point(point))
+            .unwrap_or_else(|| panic!("missing hook for {point:?}"))
+            .hook
+            .clone()
+    };
 
     let mut input = AgentInput::text("hi");
-    hook.transform_input(&mut input).await.unwrap();
+    hook_for(loom_core::HookPoint::InputTransform)
+        .transform_input(&mut input)
+        .await
+        .unwrap();
     assert!(matches!(input.content.first(), Some(ContentBlock::Text { text }) if text == "hi!"));
 
     let prompt = SystemPrompt {
@@ -355,7 +361,10 @@ end)
         tools: &tools,
         params: &params,
     };
-    hook.transform_context(&mut ctx_t).await.unwrap();
+    hook_for(loom_core::HookPoint::ContextTransform)
+        .transform_context(&mut ctx_t)
+        .await
+        .unwrap();
     assert_eq!(messages.len(), 1);
 
     let req_ctx = RequestContext {
@@ -364,12 +373,18 @@ end)
         tools: &tools,
         params: &params,
     };
-    let items = hook.request_context(&req_ctx).await.unwrap();
+    let items = hook_for(loom_core::HookPoint::ContextInject)
+        .request_context(&req_ctx)
+        .await
+        .unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].provenance.kind, "note");
     assert_eq!(items[0].provenance.source, "extension:hooks");
 
-    hook.convert_to_llm(&mut messages).await.unwrap();
+    hook_for(loom_core::HookPoint::ModelConvert)
+        .convert_to_llm(&mut messages)
+        .await
+        .unwrap();
     assert_eq!(messages.len(), 2);
 
     let mut req = ModelRequest {
@@ -381,11 +396,17 @@ end)
         attempt: loom_core::ModelAttemptContext::from_cancel(CancellationToken::new()),
         ..Default::default()
     };
-    hook.before_provider_request(&mut req).await.unwrap();
+    hook_for(loom_core::HookPoint::ModelRequest)
+        .before_provider_request(&mut req)
+        .await
+        .unwrap();
     assert_eq!(req.model, "m-mod");
 
     let mut resp = Message::assistant_text("orig");
-    hook.after_provider_response(&mut resp).await.unwrap();
+    hook_for(loom_core::HookPoint::ModelResponse)
+        .after_provider_response(&mut resp)
+        .await
+        .unwrap();
     assert!(
         matches!(resp.content.first(), Some(ContentBlock::Text { text }) if text == "rewritten")
     );
@@ -396,12 +417,15 @@ end)
         params: ModelParams::default(),
         trigger: Some("turn".into()),
     };
-    hook.model_select(&mut sel).await.unwrap();
+    hook_for(loom_core::HookPoint::ModelSelect)
+        .model_select(&mut sel)
+        .await
+        .unwrap();
     assert_eq!(sel.provider, "p2");
     assert_eq!(sel.model, "m1-sel");
     assert!(sel.params.thinking.is_some());
 
-    let headers = hook
+    let headers = hook_for(loom_core::HookPoint::ModelHeaders)
         .provider_headers(&ProviderHeaderContext {
             provider: "anthropic".into(),
             model: "claude".into(),
@@ -414,7 +438,10 @@ end)
     );
 
     let mut loadout = ToolLoadout::new(Vec::new(), Vec::new());
-    hook.tool_loadout(&mut loadout).await.unwrap();
+    hook_for(loom_core::HookPoint::ToolLoadout)
+        .tool_loadout(&mut loadout)
+        .await
+        .unwrap();
 
     let (_id, mut_handler) = generation
         .contributions()

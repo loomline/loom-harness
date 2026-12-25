@@ -205,10 +205,21 @@ loom.register_middleware({
     assert!(!res.is_error, "{:?}", res.error);
     assert_eq!(router.take(), vec![Some(lease)]);
 
-    // Shared serde decisions in hooks.
-    let hook = leased.hooks().next().unwrap().hook.clone();
+    // Shared serde decisions in hooks (one HookContribution per registered handler).
+    let hook_for = |point: loom_core::HookPoint| {
+        leased
+            .hooks()
+            .find(|h| h.has_point(point))
+            .unwrap_or_else(|| panic!("missing hook for {point:?}"))
+            .hook
+            .clone()
+    };
+    let before_tool = hook_for(loom_core::HookPoint::ToolBefore);
+    let after_tool = hook_for(loom_core::HookPoint::ToolAfter);
+    let hook = hook_for(loom_core::HookPoint::ModelRequest);
     assert_eq!(
-        hook.before_tool_call(&mut tool_payload("abort_it"))
+        before_tool
+            .before_tool_call(&mut tool_payload("abort_it"))
             .await
             .unwrap(),
         ToolGate::AbortRun {
@@ -217,7 +228,7 @@ loom.register_middleware({
     );
     let mut rw = tool_payload("rewrite_it");
     assert_eq!(
-        hook.before_tool_call(&mut rw).await.unwrap(),
+        before_tool.before_tool_call(&mut rw).await.unwrap(),
         ToolGate::Rewrite {
             arguments: json!({ "rewritten": true })
         }
@@ -226,7 +237,8 @@ loom.register_middleware({
 
     let mut res = ToolResult::text("secret");
     assert_eq!(
-        hook.after_tool_call(&tool_payload("block_it"), &mut res)
+        after_tool
+            .after_tool_call(&tool_payload("block_it"), &mut res)
             .await
             .unwrap(),
         ToolResultAction::Block {

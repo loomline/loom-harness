@@ -2,8 +2,9 @@
 
 use loom_core::{
     AgentInput, ContentBlock, ContextItem, ContextTrust, ErrorKind, ErrorPhase, LoomError, Message,
-    MessageProvenance, ModelParams, ModelSelectionContext, ThinkingConfig, ToolAnnotations,
-    ToolCallPayload, ToolExposure, ToolGate, ToolLoadout, ToolResult, ToolResultAction, ToolSpec,
+    MessageProvenance, ModelParams, ModelSelectionAction, ModelSelectionContext, ThinkingConfig,
+    ToolAnnotations, ToolCallPayload, ToolExposure, ToolGate, ToolLoadout, ToolResult,
+    ToolResultAction, ToolSpec,
 };
 use serde_json::{Map, Value as JsonValue, json};
 
@@ -12,6 +13,7 @@ use crate::decision::{
     Decision, has_key, parse_decision, parse_messages_json, unsupported_decision,
 };
 use crate::isolated::hooks::{IsolatedHook, IsolatedHookEntry};
+use crate::isolated::hooks_extra::{hook_invalid_request, parse_wire_model_selection_action};
 
 pub(crate) fn parse_content_blocks_json(json: JsonValue) -> Result<Vec<ContentBlock>, String> {
     match json {
@@ -150,7 +152,7 @@ pub(crate) fn apply_before_tool_reply(
     };
     if map.contains_key("action") {
         let gate: ToolGate = serde_json::from_value(json)
-            .map_err(|e| hook.fail(entry, format!("invalid ToolGate: {e}")))?;
+            .map_err(|e| hook_invalid_request(hook, entry, format!("invalid ToolGate: {e}")))?;
         return match gate {
             ToolGate::Allow => Ok(None),
             ToolGate::Rewrite { arguments: next } => {
@@ -246,8 +248,10 @@ pub(crate) fn parse_after_tool_reply(
         return Err(hook.invalid_return(entry, "table, nil, or false", &reply));
     };
     if map.contains_key("action") {
-        let action: ToolResultAction = serde_json::from_value(JsonValue::Object(map))
-            .map_err(|e| hook.fail(entry, format!("invalid ToolResultAction: {e}")))?;
+        let action: ToolResultAction =
+            serde_json::from_value(JsonValue::Object(map)).map_err(|e| {
+                hook_invalid_request(hook, entry, format!("invalid ToolResultAction: {e}"))
+            })?;
         return match action {
             ToolResultAction::Continue => Ok(AfterToolOutcome::Continue),
             ToolResultAction::Replace(replacement) => Ok(AfterToolOutcome::Replace(replacement)),
@@ -469,35 +473,62 @@ pub(crate) fn apply_model_selection_reply(
     entry: &IsolatedHookEntry,
     reply: LuaReply,
     selection: &mut ModelSelectionContext,
-) -> Result<(), LoomError> {
+) -> Result<ModelSelectionAction, LoomError> {
     if reply.is_pass() {
-        return Ok(());
+        return Ok(ModelSelectionAction::Continue);
     }
     let json = match reply {
         LuaReply::Table(json) => json,
         LuaReply::String(text) if text.is_empty() || text == "continue" || text == "pass" => {
-            return Ok(());
+            return Ok(ModelSelectionAction::Continue);
         }
-        other => return Err(hook.invalid_return(entry, "table or nil", &other)),
+        other => {
+            return Err(hook_invalid_request(
+                hook,
+                entry,
+                format!(
+                    "invalid model selection return: expected table or nil, got {}",
+                    other.type_name()
+                ),
+            ));
+        }
     };
     let Some(map) = json.as_object() else {
-        return Err(hook.fail(entry, "expected object table"));
+        return Err(hook_invalid_request(hook, entry, "expected object table"));
     };
-    if let Some(action) = map.get("action").and_then(JsonValue::as_str) {
-        match action.trim().to_ascii_lowercase().as_str() {
-            "continue" | "pass" => return Ok(()),
-            "reject" | "deny" => {
-                let reason = map
-                    .get("reason")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("rejected by extension");
-                return Err(reject_selection_error(reason));
+    if map.contains_key("action") {
+        let action = parse_wire_model_selection_action(hook, entry, json)?;
+        if let ModelSelectionAction::Replace {
+            ref provider,
+            ref model,
+            ref params,
+        } = action
+        {
+            if let Some(p) = provider {
+                if p.trim().is_empty() {
+                    return Err(hook_invalid_request(
+                        hook,
+                        entry,
+                        "invalid `provider`: must not be empty",
+                    ));
+                }
+                selection.provider = p.trim().to_string();
             }
-            "replace" | "modify" => {}
-            other => {
-                return Err(hook.fail(entry, format!("unknown action `{other}`")));
+            if let Some(m) = model {
+                if m.trim().is_empty() {
+                    return Err(hook_invalid_request(
+                        hook,
+                        entry,
+                        "invalid `model`: must not be empty",
+                    ));
+                }
+                selection.model = m.trim().to_string();
+            }
+            if let Some(p) = params {
+                selection.params = p.clone();
             }
         }
+        return Ok(action);
     }
     if let Some(reject) = map.get("reject") {
         let reason = match reject {
@@ -507,7 +538,8 @@ pub(crate) fn apply_model_selection_reply(
                 .and_then(JsonValue::as_str)
                 .unwrap_or("rejected by extension"),
             other => {
-                return Err(hook.fail(
+                return Err(hook_invalid_request(
+                    hook,
                     entry,
                     format!(
                         "invalid `reject` value: expected string or true, got {}",
@@ -520,24 +552,32 @@ pub(crate) fn apply_model_selection_reply(
     }
     if let Some(JsonValue::String(provider)) = map.get("provider") {
         if provider.trim().is_empty() {
-            return Err(hook.fail(entry, "invalid `provider`: must not be empty"));
+            return Err(hook_invalid_request(
+                hook,
+                entry,
+                "invalid `provider`: must not be empty",
+            ));
         }
         selection.provider = provider.trim().to_string();
     }
     if let Some(JsonValue::String(model)) = map.get("model") {
         if model.trim().is_empty() {
-            return Err(hook.fail(entry, "invalid `model`: must not be empty"));
+            return Err(hook_invalid_request(
+                hook,
+                entry,
+                "invalid `model`: must not be empty",
+            ));
         }
         selection.model = model.trim().to_string();
     }
     if let Some(params_val) = map.get("params").filter(|v| !v.is_null()) {
         selection.params = serde_json::from_value::<ModelParams>(params_val.clone())
-            .map_err(|e| hook.fail(entry, format!("invalid `params`: {e}")))?;
+            .map_err(|e| hook_invalid_request(hook, entry, format!("invalid `params`: {e}")))?;
     }
     if let Some(thinking_val) = map.get("thinking").filter(|v| !v.is_null()) {
         selection.params.thinking = Some(parse_thinking(hook, entry, thinking_val)?);
     }
-    Ok(())
+    Ok(ModelSelectionAction::Continue)
 }
 
 fn reject_selection_error(reason: &str) -> LoomError {
@@ -624,35 +664,6 @@ pub(crate) fn parse_provider_headers(
         other => return Err(hook.invalid_return(entry, "table or nil", &LuaReply::Table(other))),
     }
     Ok(())
-}
-
-pub(crate) fn parse_string_list_field(
-    map: &Map<String, JsonValue>,
-    key: &str,
-) -> Result<Option<Vec<String>>, String> {
-    match map.get(key) {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(JsonValue::Object(empty)) if empty.is_empty() => Ok(Some(Vec::new())),
-        Some(JsonValue::Array(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    JsonValue::String(s) => out.push(s.clone()),
-                    other => {
-                        return Err(format!(
-                            "invalid `{key}` item: expected string, got {}",
-                            json_type_name(other)
-                        ));
-                    }
-                }
-            }
-            Ok(Some(out))
-        }
-        Some(other) => Err(format!(
-            "invalid `{key}`: expected array of strings, got {}",
-            json_type_name(other)
-        )),
-    }
 }
 
 fn exposure_str(exposure: ToolExposure) -> &'static str {

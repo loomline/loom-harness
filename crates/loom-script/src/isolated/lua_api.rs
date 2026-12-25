@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use loom_core::{ExecutionMode, ToolAnnotations, ToolScope};
+use loom_core::{ExecutionMode, HookRegistration, ToolAnnotations, ToolScope};
 use loom_ext::abi::{
     COMMAND_REGISTER, CapabilityGrant, CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER,
     HostServiceRouter, MIDDLEWARE_REGISTER, PROVIDER_REGISTER, ResourceKind, RichCommandSpec,
@@ -24,7 +24,7 @@ use crate::isolated::bridge::{
     install_bus, install_cache, install_ephemeral, install_jobs, install_model_complete,
     install_session_helpers, install_ui,
 };
-use crate::isolated::lua_resources::install_slot_and_resources;
+use crate::isolated::lua_resources::{install_slot_and_resources, parse_hook_options};
 use crate::isolated::vm::ActiveVmCall;
 use crate::json_api::install_json;
 use crate::tool_meta::{
@@ -38,36 +38,48 @@ pub(crate) const APPEND_ENTRY_KEY: &str = "__loom_append_entry";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IsolatedHookKind {
     TransformInput,
+    ClaimInput,
     TransformContext,
     ConvertToLlm,
     BeforeProviderRequest,
     AfterProviderResponse,
     BeforeToolCall,
     AfterToolCall,
+    OnTurnEnd,
+    BeforeSettle,
+    CompactBefore,
+    CompactSummary,
     OnSystemPrompt,
     RequestContext,
     ToolLoadout,
     ModelSelect,
     ThinkingSelect,
     ProviderHeaders,
+    OnEvent,
 }
 
 impl IsolatedHookKind {
     fn parse(name: &str) -> Option<Self> {
         match name {
             "transform_input" => Some(Self::TransformInput),
+            "claim_input" => Some(Self::ClaimInput),
             "transform_context" | "context" => Some(Self::TransformContext),
             "convert_to_llm" => Some(Self::ConvertToLlm),
             "before_provider_request" | "before_model_call" => Some(Self::BeforeProviderRequest),
             "after_provider_response" | "after_model_call" => Some(Self::AfterProviderResponse),
             "before_tool_call" => Some(Self::BeforeToolCall),
             "after_tool_call" => Some(Self::AfterToolCall),
+            "on_turn_end" => Some(Self::OnTurnEnd),
+            "before_settle" => Some(Self::BeforeSettle),
+            "compact_before" => Some(Self::CompactBefore),
+            "compact_summary" => Some(Self::CompactSummary),
             "on_system_prompt" => Some(Self::OnSystemPrompt),
             "request_context" => Some(Self::RequestContext),
             "tool_loadout" => Some(Self::ToolLoadout),
             "model_select" => Some(Self::ModelSelect),
             "thinking_select" => Some(Self::ThinkingSelect),
             "provider_headers" => Some(Self::ProviderHeaders),
+            "on_event" => Some(Self::OnEvent),
             _ => None,
         }
     }
@@ -198,6 +210,7 @@ pub(crate) enum IsolatedRegistration {
         kind: IsolatedHookKind,
         event_name: String,
         callback_key: String,
+        registration: HookRegistration,
     },
     SessionMutation {
         kind: IsolatedSessionMutationKind,
@@ -237,6 +250,11 @@ pub(crate) enum IsolatedRegistration {
         metadata: JsonValue,
     },
     Subagent(JsonValue),
+    RpcMethod {
+        method: String,
+        required_capability: Option<String>,
+        callback_key: String,
+    },
     CustomSlot {
         slot: String,
         value: JsonValue,
@@ -669,89 +687,93 @@ fn install_hook_registration(
     let st = Rc::clone(state);
     loom.set(
         "on",
-        lua.create_function(move |lua, (event_name, callback): (Value, Value)| {
-            let event_name = match event_name {
-                Value::String(s) => s.to_string_lossy(),
-                other => {
+        lua.create_function(
+            move |lua, (event_name, callback, opts): (Value, Value, Option<Value>)| {
+                let event_name = match event_name {
+                    Value::String(s) => s.to_string_lossy(),
+                    other => {
+                        return Err(reg_err(format!(
+                            "loom.on: event name must be a string, got {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                let is_notification = IsolatedLifecycleKind::parse(&event_name).is_some();
+                let is_hook = IsolatedHookKind::parse(&event_name).is_some()
+                    || IsolatedSessionMutationKind::parse(&event_name).is_some()
+                    || event_name == "resource_discovery";
+                if !is_notification && !is_hook {
                     return Err(reg_err(format!(
-                        "loom.on: event name must be a string, got {}",
-                        other.type_name()
+                        "loom.on: unknown hook event `{event_name}` (expected a hook point, life cycle event, or on_system_prompt)"
                     )));
                 }
-            };
-            let is_notification = IsolatedLifecycleKind::parse(&event_name).is_some();
-            let is_hook = IsolatedHookKind::parse(&event_name).is_some()
-                || IsolatedSessionMutationKind::parse(&event_name).is_some()
-                || event_name == "resource_discovery";
-            if !is_notification && !is_hook {
-                return Err(reg_err(format!(
-                    "loom.on: unknown hook event `{event_name}` (expected a hook point, life cycle event, or on_system_prompt)"
-                )));
-            }
-            let capability = if is_notification {
-                EVENT_SUBSCRIBE
-            } else {
-                HOOK_REGISTER
-            };
-            st.borrow().begin_registration("loom.on", capability)?;
-            let func = match callback {
-                Value::Function(f) => f,
-                other => {
-                    return Err(reg_err(format!(
-                        "loom.on `{event_name}`: callback must be a function, got {}",
-                        other.type_name()
-                    )));
+                let capability = if is_notification {
+                    EVENT_SUBSCRIBE
+                } else {
+                    HOOK_REGISTER
+                };
+                st.borrow().begin_registration("loom.on", capability)?;
+                let func = match callback {
+                    Value::Function(f) => f,
+                    other => {
+                        return Err(reg_err(format!(
+                            "loom.on `{event_name}`: callback must be a function, got {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                if let Some(kind) = IsolatedHookKind::parse(&event_name) {
+                    let key = st.borrow_mut().next_key("hook", &event_name);
+                    let registration = parse_hook_options(&event_name, key.clone(), opts)?;
+                    store_callback(lua, &key, func)?;
+                    st.borrow_mut()
+                        .registrations
+                        .push(IsolatedRegistration::Hook {
+                            kind,
+                            event_name,
+                            callback_key: key,
+                            registration,
+                        });
+                    return Ok(());
                 }
-            };
-            if let Some(kind) = IsolatedHookKind::parse(&event_name) {
-                let key = st.borrow_mut().next_key("hook", &event_name);
-                store_callback(lua, &key, func)?;
-                st.borrow_mut()
-                    .registrations
-                    .push(IsolatedRegistration::Hook {
-                        kind,
-                        event_name,
-                        callback_key: key,
-                    });
-                return Ok(());
-            }
-            if let Some(kind) = IsolatedSessionMutationKind::parse(&event_name) {
-                let key = st.borrow_mut().next_key("session_mutation", &event_name);
-                store_callback(lua, &key, func)?;
-                st.borrow_mut()
-                    .registrations
-                    .push(IsolatedRegistration::SessionMutation {
-                        kind,
-                        event_name,
-                        callback_key: key,
-                    });
-                return Ok(());
-            }
-            if event_name == "resource_discovery" {
-                let key = st.borrow_mut().next_key("hook", &event_name);
-                store_callback(lua, &key, func)?;
-                st.borrow_mut()
-                    .registrations
-                    .push(IsolatedRegistration::ResourceDiscovery {
-                        event_name,
-                        callback_key: key,
-                    });
-                return Ok(());
-            }
-            if let Some(kind) = IsolatedLifecycleKind::parse(&event_name) {
-                let key = st.borrow_mut().next_key("lifecycle", &event_name);
-                store_callback(lua, &key, func)?;
-                st.borrow_mut()
-                    .registrations
-                    .push(IsolatedRegistration::Lifecycle {
-                        kind,
-                        event_name,
-                        callback_key: key,
-                    });
-                return Ok(());
-            }
-            unreachable!()
-        })?,
+                if let Some(kind) = IsolatedSessionMutationKind::parse(&event_name) {
+                    let key = st.borrow_mut().next_key("session_mutation", &event_name);
+                    store_callback(lua, &key, func)?;
+                    st.borrow_mut()
+                        .registrations
+                        .push(IsolatedRegistration::SessionMutation {
+                            kind,
+                            event_name,
+                            callback_key: key,
+                        });
+                    return Ok(());
+                }
+                if event_name == "resource_discovery" {
+                    let key = st.borrow_mut().next_key("hook", &event_name);
+                    store_callback(lua, &key, func)?;
+                    st.borrow_mut()
+                        .registrations
+                        .push(IsolatedRegistration::ResourceDiscovery {
+                            event_name,
+                            callback_key: key,
+                        });
+                    return Ok(());
+                }
+                if let Some(kind) = IsolatedLifecycleKind::parse(&event_name) {
+                    let key = st.borrow_mut().next_key("lifecycle", &event_name);
+                    store_callback(lua, &key, func)?;
+                    st.borrow_mut()
+                        .registrations
+                        .push(IsolatedRegistration::Lifecycle {
+                            kind,
+                            event_name,
+                            callback_key: key,
+                        });
+                    return Ok(());
+                }
+                unreachable!()
+            },
+        )?,
     )?;
     Ok(())
 }

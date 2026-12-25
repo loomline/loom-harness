@@ -21,9 +21,10 @@ pub const DEFAULT_ABI_STARTUP_TIMEOUT_MS: u64 = 10_000;
 
 /// Capabilities the out-of-process JSON-RPC adapter cannot carry.
 ///
-/// Streaming `ModelProvider` registration is not bridged over JSON-RPC, so
-/// manifests requiring it fail closed during negotiation.
-pub const UNSUPPORTED_RPC_CAPABILITIES: &[&str] = &["provider:register"];
+/// The async bidirectional JSON-RPC adapter bridges all standard extension
+/// capabilities including streaming providers, subagents, session mutations,
+/// and compaction handlers.
+pub const UNSUPPORTED_RPC_CAPABILITIES: &[&str] = &[];
 
 /// Serializable transport limits configured under `runtime_config.limits`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

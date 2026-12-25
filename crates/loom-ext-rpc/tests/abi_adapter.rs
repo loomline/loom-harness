@@ -290,8 +290,19 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
         .unwrap();
     assert_eq!(outcome.output.as_deref(), Some("pong:world"));
 
-    // Hook: before_tool_call deny & rewrite, plus on_system_prompt.
-    let hook = contributions.hooks().next().unwrap().hook.clone();
+    // Hook: before_tool_call deny & rewrite, plus on_system_prompt (one contribution per handler).
+    let hook = contributions
+        .hooks()
+        .find(|h| h.has_point(loom_core::HookPoint::ToolBefore))
+        .expect("before_tool_call hook")
+        .hook
+        .clone();
+    let prompt_hook = contributions
+        .hooks()
+        .find(|h| h.has_point(loom_core::HookPoint::PromptAssemble))
+        .expect("on_system_prompt hook")
+        .hook
+        .clone();
     let test_spec = |name: &str| ToolSpec {
         name: name.to_string(),
         description: String::new(),
@@ -344,7 +355,7 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
     assert_eq!(rewrite.arguments["rewritten"], json!(true));
 
     let mut sections = vec![PromptSection::new("base", "Base", "hi")];
-    hook.on_system_prompt(&mut sections).await.unwrap();
+    prompt_hook.on_system_prompt(&mut sections).await.unwrap();
     assert!(sections.iter().any(|s| s.id == "v2-hook"));
 
     // Middleware request/response wrapping.
@@ -603,18 +614,23 @@ async fn capability_negotiation_never_fakes_standard_capabilities() {
     assert!(generation.load_errors()[0].message.contains(TOOL_REGISTER));
     assert!(generation.contributions().is_empty());
 
-    // Unsupported RPC capability (`provider:register`) must fail closed even when host has it.
-    let prov_spec = v2_spec("v2-prov", &["provider:register"], &[]);
+    // `provider:register` is now supported by the RPC runtime when granted by host.
+    let prov_spec = v2_spec(
+        "v2-prov",
+        &["provider:register"],
+        &["--v2-init-mode", "provider-only"],
+    );
     let generation = adapter
         .load_generation(2, &[prov_spec], &caps(&["provider:register"]), router)
         .await
         .unwrap();
-    assert_eq!(generation.load_errors().len(), 1);
     assert!(
-        generation.load_errors()[0]
-            .message
-            .contains("provider:register")
+        generation.load_errors().is_empty(),
+        "unexpected provider load error: {:?}",
+        generation.load_errors()
     );
+    assert_eq!(generation.contributions().providers().count(), 1);
+    generation.shutdown(Duration::from_secs(1)).await.unwrap();
 }
 
 #[cfg(unix)]
@@ -789,7 +805,7 @@ async fn preview_collects_declarations_and_cleans_up_child_process() {
             .commands()
             .any(|c| c.spec().name == "ping")
     );
-    assert_eq!(preview.contributions.hooks().count(), 1);
+    assert_eq!(preview.contributions.hooks().count(), 8);
     assert_eq!(preview.contributions.middlewares().count(), 1);
     assert_eq!(preview.contributions.rpc_methods().count(), 1);
 
