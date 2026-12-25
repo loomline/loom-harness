@@ -428,7 +428,7 @@ impl CodingSession {
         self.host.state().plan_ref().is_active()
     }
 
-    pub fn plan_path(&self) -> &Path {
+    pub fn plan_path(&self) -> PathBuf {
         self.host.state().plan_ref().plan_path()
     }
 

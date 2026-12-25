@@ -409,15 +409,23 @@ pub struct RuntimeSessionBackend {
     approval_recorder: Option<Arc<dyn ApprovalRecorder>>,
     active_subagents: Option<ActiveSubagentCounter>,
     applied_model_switch: SharedAppliedSwitch,
+    #[cfg(feature = "extensions")]
+    completer_aliases: crate::app_server_complete::SharedCommandAliasMap,
 }
 
 impl RuntimeSessionBackend {
     pub fn new(session: RuntimeSession) -> Self {
+        #[cfg(feature = "extensions")]
+        let completer_aliases = Arc::new(std::sync::RwLock::new(
+            crate::app_server_complete::build_alias_map(&session.command_infos()),
+        ));
         Self {
             session,
             approval_recorder: Some(Arc::new(RuntimeApprovalRecorder::new())),
             active_subagents: None,
             applied_model_switch: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "extensions")]
+            completer_aliases,
         }
     }
 
@@ -576,11 +584,16 @@ impl SessionBackend for RuntimeSessionBackend {
     fn command_completer(&self) -> Option<Arc<dyn loom_app_server::CommandCompleter>> {
         #[cfg(feature = "extensions")]
         {
+            crate::app_server_complete::refresh_alias_map(
+                &self.completer_aliases,
+                &self.session.command_infos(),
+            );
             let scope_provider = self.session.live_scope_provider("command_complete");
             Some(Arc::new(
                 crate::app_server_complete::RuntimeCommandCompleter::new(
                     self.session.composite_host.clone(),
                     scope_provider,
+                    Arc::clone(&self.completer_aliases),
                 ),
             ))
         }
@@ -818,7 +831,10 @@ impl SessionBackend for RuntimeSessionBackend {
     }
 
     async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
-        Ok(self.session.command_infos())
+        let infos = self.session.command_infos();
+        #[cfg(feature = "extensions")]
+        crate::app_server_complete::refresh_alias_map(&self.completer_aliases, &infos);
+        Ok(infos)
     }
 
     async fn run_command(
@@ -831,7 +847,15 @@ impl SessionBackend for RuntimeSessionBackend {
     }
 
     fn take_commands_changed(&mut self) -> bool {
-        self.session.take_commands_changed()
+        let changed = self.session.take_commands_changed();
+        #[cfg(feature = "extensions")]
+        if changed {
+            crate::app_server_complete::refresh_alias_map(
+                &self.completer_aliases,
+                &self.session.command_infos(),
+            );
+        }
+        changed
     }
 
     async fn list_extensions(

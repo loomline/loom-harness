@@ -102,9 +102,30 @@ impl RuntimeSession {
         let old_tools = std::mem::replace(&mut self.activated_tools, tools);
         let old_toolkit =
             std::mem::replace(&mut self.toolkit, Toolkit::new(Vec::new(), Vec::new()));
+        #[cfg(feature = "extensions")]
+        let old_tool_control = self
+            .extension_controller
+            .as_ref()
+            .map(|c| c.tool_registry.state_for(&self.session_id));
+        #[cfg(feature = "extensions")]
+        super::tool_control::sync_tool_control_toolkit(
+            self.extension_controller.as_ref(),
+            &self.session_id,
+            &old_toolkit,
+            self.store.as_ref(),
+            true,
+        );
         if let Err(error) = self.rebuild_agent() {
             self.activated_groups = old_groups;
             self.activated_tools = old_tools;
+            #[cfg(feature = "extensions")]
+            if let Some(controller) = self.extension_controller.as_ref() {
+                controller.tool_registry.register_toolkit(
+                    &self.session_id,
+                    old_toolkit.clone(),
+                    old_tool_control,
+                );
+            }
             self.toolkit = old_toolkit;
             self.refresh_extension_scope();
             return Err(error);
@@ -115,7 +136,7 @@ impl RuntimeSession {
             &self.session_id,
             &self.toolkit,
             self.store.as_ref(),
-            true,
+            false,
         );
         Ok(())
     }

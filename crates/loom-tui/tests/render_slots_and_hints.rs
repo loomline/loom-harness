@@ -504,3 +504,158 @@ fn keybinding_hints_never_override_user_or_reserved_keys_and_free_chord_runs_com
         Some(Action::RunCommand("ext_ping".to_string()))
     );
 }
+
+#[test]
+fn keybinding_hints_reject_bare_and_shift_printable_keys_and_never_hijack_search_or_vim_insert() {
+    let mut state = AppState::from_snapshot(&empty_snapshot());
+    state.set_commands(vec![
+        cmd(
+            "hijack_lower",
+            Some(KeybindingHint {
+                chord: "a".to_string(),
+                description: None,
+            }),
+        ),
+        cmd(
+            "hijack_shift",
+            Some(KeybindingHint {
+                chord: "shift+a".to_string(),
+                description: None,
+            }),
+        ),
+        cmd(
+            "hijack_slash",
+            Some(KeybindingHint {
+                chord: "/".to_string(),
+                description: None,
+            }),
+        ),
+        cmd(
+            "hijack_space",
+            Some(KeybindingHint {
+                chord: "space".to_string(),
+                description: None,
+            }),
+        ),
+        cmd(
+            "ext_chord",
+            Some(KeybindingHint {
+                chord: "alt+k".to_string(),
+                description: None,
+            }),
+        ),
+    ]);
+
+    for (code, mods) in [
+        (KeyCode::Char('a'), KeyModifiers::NONE),
+        (KeyCode::Char('A'), KeyModifiers::SHIFT),
+        (KeyCode::Char('/'), KeyModifiers::NONE),
+        (KeyCode::Char(' '), KeyModifiers::NONE),
+    ] {
+        let key = KeyStroke::new(code, mods);
+        assert_eq!(
+            state.keymap.resolve(&[Context::Global], key),
+            None,
+            "printable key {key:?} must never be claimed by extension hint"
+        );
+    }
+
+    // Even a valid chorded extension hint must not execute inside search mode.
+    let chord_key = KeyStroke::new(KeyCode::Char('k'), KeyModifiers::ALT);
+    let _ = state.handle_term(TermInput::Key(KeyStroke::new(
+        KeyCode::Char('f'),
+        KeyModifiers::CONTROL,
+    )));
+    let search_effects = state.handle_term(TermInput::Key(chord_key));
+    assert!(
+        !search_effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunCommand { .. })),
+        "extension hint must not fire in search mode: {search_effects:?}"
+    );
+    let _ = state.handle_term(TermInput::Key(KeyStroke::new(
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+    )));
+
+    // Enable Vim and enter Insert mode: chorded extension hint must not fire.
+    let _ = state.vim.toggle();
+    let _ = state.handle_term(TermInput::Key(KeyStroke::new(
+        KeyCode::Char('i'),
+        KeyModifiers::NONE,
+    )));
+    let vim_effects = state.handle_term(TermInput::Key(chord_key));
+    assert!(
+        !vim_effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunCommand { .. })),
+        "extension hint must not fire in Vim insert mode: {vim_effects:?}"
+    );
+}
+
+#[test]
+fn empty_and_whitespace_only_render_slots_fall_back_to_descriptor_defaults() {
+    for slots in [
+        UiRenderSlots {
+            header: None,
+            summary: None,
+            body: None,
+            detail: None,
+        },
+        UiRenderSlots {
+            header: Some("   ".to_string()),
+            summary: Some("\t\n".to_string()),
+            body: Some(String::new()),
+            detail: Some("  ".to_string()),
+        },
+    ] {
+        assert!(slots.is_effectively_empty());
+
+        let mut snap = empty_snapshot();
+        snap.ui_render_descriptors = vec![UiRenderDescriptor {
+            extension: "ext".to_string(),
+            kind: UiRenderKind::Tool,
+            custom_type: "lookup".to_string(),
+            fallback_text: "fallback descriptor body".to_string(),
+            title: Some("FallbackTitle".to_string()),
+            label: Some("fb-label".to_string()),
+            accent: None,
+            structured_content: Some(json!({"info": "structured value"})),
+            slots: Some(slots),
+        }];
+        let mut state = AppState::from_snapshot(&snap);
+        state.handle_session_event(&event(
+            2,
+            SessionEvent::ToolStart {
+                tool_call_id: "c1".to_string(),
+                tool_name: "lookup".to_string(),
+                arguments: json!({"q": "rust"}),
+            },
+        ));
+        state.handle_session_event(&event(
+            3,
+            SessionEvent::ToolEnd {
+                tool_call_id: "c1".to_string(),
+                tool_name: "lookup".to_string(),
+                result: ToolResult::text("tool output"),
+                is_error: false,
+                error: None,
+                duration_ms: Some(12),
+                truncated: None,
+            },
+        ));
+        let text = draw_text(&mut state, 100, 14);
+        assert!(
+            text.contains("FallbackTitle"),
+            "empty slots must fall back to descriptor title: {text}"
+        );
+        assert!(
+            text.contains("fb-label"),
+            "empty slots must fall back to descriptor label: {text}"
+        );
+        assert!(
+            text.contains("fallback descriptor body"),
+            "empty slots must fall back to descriptor fallback_text: {text}"
+        );
+    }
+}

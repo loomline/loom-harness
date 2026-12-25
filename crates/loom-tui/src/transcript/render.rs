@@ -73,7 +73,9 @@ pub(crate) fn render_cell(
             };
             let renderer = renderers.resolve(name);
             let descriptor = tool_render_descriptor(name, descriptors);
-            let slots = descriptor.and_then(|desc| desc.slots.as_ref());
+            let slots = descriptor
+                .and_then(|desc| desc.slots.as_ref())
+                .filter(|s| !s.is_effectively_empty());
             let mut lines = if let Some(slots) = slots {
                 render_tool_lines_with_slots(
                     &fields,
@@ -166,7 +168,7 @@ pub(crate) fn render_cell(
             label.as_deref(),
             accent.as_deref(),
             structured_content.as_ref(),
-            slots.as_ref(),
+            slots.as_ref().filter(|s| !s.is_effectively_empty()),
             options.tools_expanded,
             width,
             theme,

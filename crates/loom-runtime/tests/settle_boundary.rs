@@ -4,13 +4,9 @@
 mod session_support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use loom_core::{
-    AgentEndReason, AgentInput, CancellationToken, ErrorKind, MAX_BOUNDARY_ENTRY_BYTES, Message,
-    ModelEvent, PendingBoundaryEntry,
-};
-use loom_runtime::{DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS, RuntimeHooks, RuntimeSession};
+use loom_core::{ErrorKind, MAX_BOUNDARY_ENTRY_BYTES, PendingBoundaryEntry};
+use loom_runtime::{RuntimeHooks, RuntimeSession};
 use loom_session::EntryKind;
 use loom_testing::ScriptedProvider;
 use serde_json::json;
@@ -145,16 +141,18 @@ fn boundary_entries_validate_atomically_before_session_append() {
 #[cfg(feature = "extensions")]
 mod extension_budget {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
+    use loom_core::{AgentEndReason, AgentInput, CancellationToken, Message, ModelEvent};
     use loom_ext::abi::{
         ABI_API_VERSION, AbiExecutionScope, AbiManifest, EVENT_SUBSCRIBE, ExtensionContribution,
         ExtensionOrigin, HostServiceRouter, InputDelivery, InputRequest, LifecycleEvent,
         SERVICE_INPUT_ADMISSION, ServiceCall, TURN_REQUEST,
     };
     use loom_ext_host::{NativeExtension, StaticRustAdapter};
-    use loom_runtime::ExtensionHostSpec;
     use loom_runtime::extensions::InMemoryRuntimeSource;
+    use loom_runtime::{DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS, ExtensionHostSpec};
 
     struct SelfExcitingExt {
         settled_calls: Arc<AtomicUsize>,

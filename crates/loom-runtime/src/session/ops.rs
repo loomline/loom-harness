@@ -4,9 +4,11 @@
 use std::sync::Arc;
 
 use loom_compaction::CompactionHandler;
+#[cfg(feature = "mcp")]
+use loom_core::ErrorKind;
 use loom_core::{
-    CancellationToken, CompactionTrigger, ContentBlock, ErrorKind, HookEvent, LoomError,
-    PermissionBroker, PermissionMode,
+    CancellationToken, CompactionTrigger, ContentBlock, HookEvent, LoomError, PermissionBroker,
+    PermissionMode,
 };
 #[cfg(feature = "extensions")]
 use loom_ext::abi::{LifecycleEvent, SessionMutation};
@@ -327,12 +329,12 @@ impl RuntimeSession {
         let handler: Arc<dyn CompactionHandler> =
             if let Some(handler) = &self.hook_config.compaction_handler {
                 Arc::clone(handler)
-            } else if let Some(ext_handler) = ext_compaction {
+            } else if let Some(_ext_handler) = ext_compaction {
                 #[cfg(feature = "extensions")]
                 {
                     Arc::new(
                         super::compaction::AbiCompactionHandlerAdapter::new(
-                            ext_handler,
+                            _ext_handler,
                             Arc::clone(&self.store),
                             self.live_scope_provider("compaction"),
                         )
@@ -340,10 +342,7 @@ impl RuntimeSession {
                     )
                 }
                 #[cfg(not(feature = "extensions"))]
-                {
-                    let _ = ext_handler;
-                    unreachable!()
-                }
+                unreachable!()
             } else {
                 let compaction_config = self.config.compaction_config(&self.resolved.info);
                 let summarizer = self.services.summarizer(

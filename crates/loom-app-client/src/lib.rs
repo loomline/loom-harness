@@ -31,7 +31,7 @@ pub use loom_protocol::events::{
 };
 pub use loom_protocol::params::{
     ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
-    AttachmentCommitParams, ClientInfo, CommandListParams, CommandRunParams,
+    AttachmentCommitParams, ClientInfo, CommandCompleteParams, CommandListParams, CommandRunParams,
     DEFAULT_FILE_SEARCH_LIMIT, DEFAULT_SESSION_HISTORY_LIMIT, EXTENSION_API_VERSION,
     ExtensionListParams, ExtensionReloadParams, FileSearchCancelParams, FileSearchParams,
     InitializeParams, InitializeResult, InteractionResolveParams, MAX_FILE_SEARCH_LIMIT,

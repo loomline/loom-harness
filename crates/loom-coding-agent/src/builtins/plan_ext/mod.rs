@@ -73,6 +73,7 @@ pub struct PlanExtShared {
     router: Arc<RwLock<Option<Arc<dyn HostServiceRouter>>>>,
     generation: Arc<AtomicU64>,
     session_id: Arc<RwLock<String>>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl PlanExtShared {
@@ -84,6 +85,25 @@ impl PlanExtShared {
             router: Arc::new(RwLock::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
             session_id: Arc::new(RwLock::new(String::new())),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Clone sharing live plan/session/sync state while binding an isolated
+    /// candidate `(generation, router)` so staged reloads never mutate the
+    /// active generation's router before commit.
+    pub(super) fn with_bound_router(
+        &self,
+        generation: u64,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Self {
+        Self {
+            plan: self.plan.clone(),
+            workspace: self.workspace.clone(),
+            router: Arc::new(RwLock::new(Some(router))),
+            generation: Arc::new(AtomicU64::new(generation)),
+            session_id: Arc::clone(&self.session_id),
+            sync_lock: Arc::clone(&self.sync_lock),
         }
     }
 
@@ -129,8 +149,10 @@ impl PlanExtShared {
     }
 
     /// Update active state, persist via `SERVICE_SESSION_LOG`, and sync footer
-    /// descriptor via `SERVICE_UI`.
+    /// descriptor via `SERVICE_UI`, serialized so concurrent toggles cannot
+    /// interleave out of order.
     pub async fn set_active_and_sync(&self, active: bool, scope: &AbiExecutionScope) {
+        let _guard = self.sync_lock.lock().await;
         self.plan.set_active(active);
         if !scope.session_id.is_empty() {
             self.set_session_id(scope.session_id.clone());
@@ -157,19 +179,23 @@ impl PlanExtShared {
             generation,
             &effective_scope,
             active,
-            self.plan.plan_path(),
+            &self.plan.plan_path(),
         )
         .await;
         ui::sync_footer_descriptor(&router, generation, &effective_scope, active).await;
     }
 
     /// Restore plan state from `SERVICE_SESSION_LOG` for the active branch.
+    /// When no persisted `plan/state` entry exists, resets active mode to
+    /// `false` and restores the session's default plan file path so active
+    /// plan state never leaks across sessions or branches.
     pub async fn restore_from_log(
         &self,
         generation: u64,
         router: &Arc<dyn HostServiceRouter>,
         scope: &AbiExecutionScope,
     ) {
+        let _guard = self.sync_lock.lock().await;
         if !scope.session_id.is_empty() {
             self.set_session_id(scope.session_id.clone());
         }
@@ -180,6 +206,13 @@ impl PlanExtShared {
                 self.plan.set_plan_file_if_confined(&plan_file);
             }
             self.plan.set_active(active);
+        } else {
+            if !scope.session_id.is_empty() {
+                self.plan.reset_for_session(&scope.session_id);
+            } else {
+                self.plan.reset_to_default_path();
+                self.plan.set_active(false);
+            }
         }
         ui::sync_footer_descriptor(router, generation, scope, self.plan.is_active()).await;
     }
@@ -284,7 +317,10 @@ impl NativeExtension for PlanExtension {
         generation: u64,
         router: Arc<dyn HostServiceRouter>,
     ) -> Result<ExtensionContribution, LoomError> {
-        self.shared.bind_router(generation, router);
+        // Bind the candidate router only on the per-generation handle passed to
+        // staged contributions; live `self.shared` updates only after commit in
+        // `on_lifecycle(LifecycleEvent::SessionStart { .. })`.
+        let staged_shared = self.shared.with_bound_router(generation, router);
 
         let mut contribution =
             ExtensionContribution::new(PLAN_EXTENSION_ID, ExtensionOrigin::Builtin);
@@ -294,7 +330,7 @@ impl NativeExtension for PlanExtension {
                 .tools
                 .push(loom_ext::abi::ToolContribution::new(
                     ExtensionOrigin::Builtin,
-                    Arc::new(EnterPlanModeTool::new(self.shared.clone())),
+                    Arc::new(EnterPlanModeTool::new(staged_shared.clone())),
                 ));
         }
         if !self.disabled.is_tool(EXIT_PLAN_MODE_TOOL) {
@@ -302,7 +338,7 @@ impl NativeExtension for PlanExtension {
                 .tools
                 .push(loom_ext::abi::ToolContribution::new(
                     ExtensionOrigin::Builtin,
-                    Arc::new(ExitPlanModeTool::new(self.shared.clone())),
+                    Arc::new(ExitPlanModeTool::new(staged_shared.clone())),
                 ));
         }
         if !self.disabled.is_tool(WRITE_PLAN_TOOL) {
@@ -310,7 +346,7 @@ impl NativeExtension for PlanExtension {
                 .tools
                 .push(loom_ext::abi::ToolContribution::new(
                     ExtensionOrigin::Builtin,
-                    Arc::new(WritePlanTool::new(self.shared.clone())),
+                    Arc::new(WritePlanTool::new(staged_shared.clone())),
                 ));
         }
 
@@ -354,7 +390,7 @@ impl NativeExtension for PlanExtension {
         if !self.disabled.is_command("plan") {
             contribution
                 .commands
-                .push(Arc::new(PlanAbiCommand::new(self.shared.clone())));
+                .push(Arc::new(PlanAbiCommand::new(staged_shared.clone())));
         }
 
         // Namespaced RPC methods: `ext/plan/status`, `ext/plan/toggle`, `ext/plan/view`.
@@ -365,7 +401,7 @@ impl NativeExtension for PlanExtension {
                     PLAN_EXTENSION_ID,
                     method,
                     None,
-                    Arc::new(PlanRpcHandler::new(self.shared.clone(), method)),
+                    Arc::new(PlanRpcHandler::new(staged_shared.clone(), method)),
                 ));
         }
 
@@ -381,6 +417,7 @@ impl NativeExtension for PlanExtension {
     ) -> Result<(), LoomError> {
         match event {
             LifecycleEvent::SessionStart { session_id, .. } => {
+                self.shared.bind_router(generation, Arc::clone(&router));
                 let mut effective_scope = scope;
                 if let Some(sid) = session_id
                     && !sid.is_empty()

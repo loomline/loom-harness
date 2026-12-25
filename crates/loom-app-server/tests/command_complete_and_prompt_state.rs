@@ -371,3 +371,265 @@ async fn nested_ui_prompts_track_exact_depth_and_survive_snapshot_read() {
         0
     );
 }
+
+#[tokio::test]
+async fn rejected_suspension_prepare_leaves_sibling_pending_interactions_intact() {
+    use loom_app_server::{ServerConfig, SessionBackend, SteerSink, serve};
+    use loom_core::{
+        AgentEndReason, AgentEvent, AgentInput, ExecutionRef, InteractionResolution,
+        PendingInteraction, PermissionBroker, SuspensionRequest,
+    };
+    use loom_session::{EntryKind, FileSessionStore, SessionStore};
+    use tokio::io::{BufReader, split};
+
+    struct RejectPrepareBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        settled_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct NoopSteer;
+    impl SteerSink for NoopSteer {
+        fn steer(&self, _input: AgentInput) -> bool {
+            false
+        }
+    }
+
+    #[async_trait]
+    impl SessionBackend for RejectPrepareBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            Some("test".to_string())
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NoopSteer)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+        async fn resume_suspension(
+            &mut self,
+            _interaction_id: &str,
+            _resolution: InteractionResolution,
+            _cancel: CancellationToken,
+            on_prepared: Option<tokio::sync::oneshot::Sender<Result<(), LoomError>>>,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            let err = LoomError::new(loom_core::ErrorKind::Conflict, "stale extension generation");
+            if let Some(tx) = on_prepared {
+                let _ = tx.send(Err(err.clone()));
+            }
+            Err(err)
+        }
+        async fn notify_settled(
+            &mut self,
+            _reason: Option<AgentEndReason>,
+            _error: Option<LoomError>,
+        ) {
+            self.settled_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let session = store.create().unwrap();
+    let session_id = session.id.clone();
+
+    let exec = ExecutionRef::new(&session_id, "runtime", "inv-1")
+        .with_branch(Some("main".to_string()))
+        .for_operation("op-1");
+    store
+        .append(
+            &session_id,
+            EntryKind::SuspensionRecord {
+                execution: exec,
+                request: SuspensionRequest::UserInput {
+                    interaction_id: "ix-bad".to_string(),
+                    tool_call_id: "call-1".to_string(),
+                    operation_id: "op-1".to_string(),
+                    attempt: 1,
+                    prompt: "Proceed?".to_string(),
+                    options: vec!["yes".to_string()],
+                    remaining_timeout_ms: None,
+                    argument_digest: None,
+                    extension_id: None,
+                    extension_generation: None,
+                    checkpoint: None,
+                },
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &session_id,
+            EntryKind::PendingInteraction {
+                interaction: PendingInteraction::user_input("ix-sibling", "keep me pending")
+                    .with_session_id(&session_id),
+            },
+        )
+        .unwrap();
+
+    let settled_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let settled_for_factory = Arc::clone(&settled_calls);
+    let store_for_factory = store.clone();
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (server_r, server_w) = split(server_io);
+    let blob_store = Arc::new(common::MemoryBlobStore::default());
+    let config = ServerConfig::new(blob_store).with_store(store.clone());
+    let factory = Arc::new(move |req: loom_app_server::BackendRequest| {
+        let sid = req
+            .session_id
+            .unwrap_or_else(|| store_for_factory.create().unwrap().id);
+        Ok(Box::new(RejectPrepareBackend {
+            session_id: sid,
+            store: store_for_factory.clone(),
+            settled_calls: Arc::clone(&settled_for_factory),
+        }) as Box<dyn SessionBackend>)
+    });
+    let server_task = tokio::spawn(async move {
+        let _ = serve(BufReader::new(server_r), server_w, config, factory).await;
+    });
+
+    let mut client = TestClient::new(client_io);
+    client.initialize().await;
+    // Load the existing session so `interaction/resolve` hits RejectPrepareBackend.
+    let _ = client
+        .call("session/load", json!({ "session_id": session_id }))
+        .await;
+    let err = client
+        .call_err(
+            "interaction/resolve",
+            json!({
+                "session_id": session_id,
+                "interaction_id": "ix-bad",
+                "resolution": { "type": "answered", "answer": "yes" },
+            }),
+        )
+        .await;
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("stale extension generation"),
+        "got: {err}"
+    );
+    // Allow the rejected turn task to finish unwinding before checking store state.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Sibling pending interaction must remain unresolved while the connection is live.
+    let loaded = store.load(&session_id).unwrap();
+    let remaining = loom_session::pending_ephemeral_interactions(&loaded).unwrap();
+    assert!(
+        remaining.iter().any(|i| i.id == "ix-sibling"),
+        "sibling pending interaction must not be cancelled: {remaining:?}"
+    );
+    assert_eq!(settled_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    drop(client);
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn cold_loaded_suspension_abandoned_by_new_prompt_clears_ui_prompt_count() {
+    use loom_app_server::runtime::RuntimeShared;
+    use loom_app_server::server::Outbound;
+    use loom_core::{ExecutionRef, SuspensionRequest};
+    use loom_session::{EntryKind, FileSessionStore, SessionStore};
+    use tokio::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let session = store.create().unwrap();
+    let session_id = session.id.clone();
+    let (outbound, mut rx) = mpsc::channel(16);
+    let shared = Arc::new(RuntimeShared::new(
+        session_id.clone(),
+        store.clone(),
+        outbound,
+        16,
+    ));
+
+    // Seed a cold-loaded suspension as active in pending_ui_prompt_ids.
+    let exec = ExecutionRef::new(&session_id, "runtime", "inv-cold")
+        .with_branch(Some("main".to_string()))
+        .for_operation("op-cold");
+    store
+        .append(
+            &session_id,
+            EntryKind::SuspensionRecord {
+                execution: exec.clone(),
+                request: SuspensionRequest::UserInput {
+                    interaction_id: "ix-cold".to_string(),
+                    tool_call_id: "call-cold".to_string(),
+                    operation_id: "op-cold".to_string(),
+                    attempt: 1,
+                    prompt: "Continue?".to_string(),
+                    options: vec!["yes".to_string()],
+                    remaining_timeout_ms: None,
+                    argument_digest: None,
+                    extension_id: None,
+                    extension_generation: None,
+                    checkpoint: None,
+                },
+            },
+        )
+        .unwrap();
+    assert!(
+        shared
+            .open_ui_prompt("interaction:ix-cold".to_string())
+            .await
+    );
+    assert_eq!(shared.pending_ui_prompt_count(), 1);
+
+    // Abandoning the suspension in the store and reconciling clears the count to 0.
+    store
+        .append(
+            &session_id,
+            EntryKind::SuspensionResolved {
+                execution: exec,
+                interaction_id: "ix-cold".to_string(),
+                resolution: loom_core::InteractionResolution::denied(Some("abandoned".to_string())),
+                grant_ref: None,
+            },
+        )
+        .unwrap();
+    shared.reconcile_interaction_ui_prompts().await;
+    assert_eq!(shared.pending_ui_prompt_count(), 0);
+
+    let mut saw_cleared = false;
+    while let Ok(outbound) = rx.try_recv() {
+        if let Outbound::Notification(notif) = outbound
+            && let Some(params) = notif.params
+            && let Ok(parsed) = serde_json::from_value::<loom_protocol::SessionEventParams>(params)
+            && matches!(
+                parsed.event,
+                SessionEvent::UiPromptStateChanged {
+                    active_count: 0,
+                    depth: 0,
+                    waiting_for_input: false,
+                }
+            )
+        {
+            saw_cleared = true;
+        }
+    }
+    assert!(
+        saw_cleared,
+        "expected UiPromptStateChanged with active_count=0"
+    );
+}

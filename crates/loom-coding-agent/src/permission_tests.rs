@@ -1,0 +1,487 @@
+use super::*;
+use loom_core::{PermissionMode, ToolAnnotations};
+use loom_policy::PermissionRule;
+use serde_json::json;
+
+fn plan_state() -> PlanModeState {
+    PlanModeState::new("/tmp/loom-plan-ws", "sess1")
+}
+
+fn policy_with_base(mode: &str, plan: &PlanModeState) -> CodingPermissionPolicy {
+    CodingPermissionPolicy::new(PolicyEngine::new(PermissionMode::new(mode)), plan.clone())
+}
+
+fn request(tool_name: &str, arguments: serde_json::Value, is_read_only: bool) -> PermissionRequest {
+    let annotations = match tool_name {
+        "write" | "edit" | "exit_plan_mode" => ToolAnnotations::default().with_file_edit_hint(true),
+        "read" | "glob" | "enter_plan_mode" | "skill" | "tool_search" => ToolAnnotations {
+            read_only_hint: true,
+            ..ToolAnnotations::default()
+        },
+        "bash" => ToolAnnotations::default().with_shell_command_arg("command"),
+        _ => ToolAnnotations::default(),
+    };
+    PermissionRequest::new(
+        "call-1",
+        tool_name,
+        arguments,
+        PermissionMode::new("default"),
+        is_read_only,
+    )
+    .with_annotations(annotations)
+}
+
+#[test]
+fn plan_paths_are_lexical_and_workspace_bound() {
+    let plan = plan_state();
+    assert_eq!(plan.plan_dir(), Path::new("/tmp/loom-plan-ws/.loom/plans"));
+    assert_eq!(
+        plan.plan_path(),
+        Path::new("/tmp/loom-plan-ws/.loom/plans/sess1.md")
+    );
+    assert!(!plan.is_active());
+    plan.set_active(true);
+    assert!(plan.is_active());
+    plan.set_active(false);
+    assert!(!plan.is_active());
+}
+
+#[test]
+fn exit_plan_mode_asks_only_while_active() {
+    let plan = plan_state();
+    let policy = policy_with_base("bypass", &plan);
+    let exit = request("exit_plan_mode", json!({"plan": "p"}), false);
+    assert_eq!(policy.evaluate(&exit), PermissionDecision::allow());
+
+    plan.set_active(true);
+    assert_eq!(
+        policy.evaluate(&exit),
+        PermissionDecision::ask("approve plan before leaving plan mode")
+    );
+}
+
+#[test]
+fn active_plan_allows_read_only_and_meta_tools() {
+    let plan = plan_state();
+    plan.set_active(true);
+    let policy = policy_with_base("default", &plan);
+    assert_eq!(
+        policy.evaluate(&request("read", json!({"path": "any.txt"}), true)),
+        PermissionDecision::allow()
+    );
+    assert_eq!(
+        policy.evaluate(&request("glob", json!({"pattern": "*"}), true)),
+        PermissionDecision::allow()
+    );
+    for tool in ["enter_plan_mode", "skill", "tool_search"] {
+        assert_eq!(
+            policy.evaluate(&request(tool, json!({}), false)),
+            PermissionDecision::allow(),
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn active_plan_allows_write_edit_only_inside_plan_dir() {
+    let plan = plan_state();
+    plan.set_active(true);
+    let policy = policy_with_base("bypass", &plan);
+
+    for tool in ["write", "edit"] {
+        for allowed in [
+            ".loom/plans/sess1.md",
+            "./.loom/plans/sess1.md",
+            ".loom/plans/sub/../sess1.md",
+            "/tmp/loom-plan-ws/.loom/plans/sess1.md",
+        ] {
+            assert_eq!(
+                policy.evaluate(&request(tool, json!({"path": allowed}), false)),
+                PermissionDecision::allow(),
+                "{tool} {allowed}"
+            );
+        }
+        for denied in [
+            "notes.txt",
+            "src/.loom/plans/sess1.md",
+            "../outside.md",
+            ".loom/plans/../../notes.txt",
+            "/tmp/other/sess1.md",
+            "/etc/passwd",
+        ] {
+            assert_eq!(
+                policy.evaluate(&request(tool, json!({"path": denied}), false)),
+                PermissionDecision::deny(PLAN_WRITE_DENIED),
+                "{tool} {denied}"
+            );
+        }
+        assert_eq!(
+            policy.evaluate(&request(tool, json!({}), false)),
+            PermissionDecision::deny(PLAN_WRITE_DENIED),
+            "{tool} missing path"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn active_plan_denies_write_through_symlinked_plan_paths() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(workspace.join(".loom")).unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, workspace.join(".loom").join("plans")).unwrap();
+    let plan = PlanModeState::new(&workspace, "sess1");
+    plan.set_active(true);
+    let policy = policy_with_base("bypass", &plan);
+    assert_eq!(
+        policy.evaluate(&request(
+            "write",
+            json!({"path": ".loom/plans/sess1.md"}),
+            false
+        )),
+        PermissionDecision::deny(PLAN_WRITE_DENIED),
+        "symlinked plan directory must not escape the workspace"
+    );
+
+    let workspace = dir.path().join("ws2");
+    std::fs::create_dir_all(workspace.join(".loom").join("plans")).unwrap();
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, "keep").unwrap();
+    symlink(&target, workspace.join(".loom/plans/sess1.md")).unwrap();
+    let plan = PlanModeState::new(&workspace, "sess1");
+    plan.set_active(true);
+    let policy = policy_with_base("bypass", &plan);
+    assert_eq!(
+        policy.evaluate(&request(
+            "edit",
+            json!({"path": ".loom/plans/sess1.md"}),
+            false
+        )),
+        PermissionDecision::deny(PLAN_WRITE_DENIED),
+        "symlinked plan file must not redirect the write"
+    );
+}
+
+#[test]
+fn active_plan_denies_other_mutating_tools() {
+    let plan = plan_state();
+    plan.set_active(true);
+    let policy = policy_with_base("bypass", &plan);
+    assert_eq!(
+        policy.evaluate(&request("bash", json!({"command": "echo hi"}), false)),
+        PermissionDecision::deny(
+            "plan mode is read-only; tool `bash` is unavailable until the plan is approved"
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_contents_ignores_symlink_target() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let plan = PlanModeState::new(&workspace, "sess1");
+    std::fs::create_dir_all(plan.plan_dir()).unwrap();
+    let secret = dir.path().join("secret.txt");
+    std::fs::write(&secret, "TOP SECRET").unwrap();
+    symlink(&secret, plan.plan_path()).unwrap();
+    assert_eq!(plan.plan_contents(), None);
+}
+
+#[test]
+fn plan_contents_caps_size_and_rejects_non_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let plan = PlanModeState::new(&workspace, "sess1");
+    std::fs::create_dir_all(plan.plan_dir()).unwrap();
+    std::fs::write(plan.plan_path(), "# Plan\n- step").unwrap();
+    assert_eq!(plan.plan_contents().as_deref(), Some("# Plan\n- step"));
+
+    std::fs::write(plan.plan_path(), "x".repeat(128 * 1024)).unwrap();
+    assert_eq!(plan.plan_contents(), None);
+
+    std::fs::remove_file(plan.plan_path()).unwrap();
+    std::fs::create_dir(plan.plan_path()).unwrap();
+    assert_eq!(plan.plan_contents(), None);
+}
+
+#[test]
+fn active_plan_preserves_explicit_base_deny_rules() {
+    let plan = plan_state();
+    plan.set_active(true);
+    let base = PolicyEngine::with_rules(
+        PermissionMode::new("default"),
+        vec![
+            PermissionRule::new("bash", PermissionDecision::deny("bash blocked")),
+            PermissionRule::new("read", PermissionDecision::deny("read blocked")),
+            PermissionRule::new("exit_plan_mode", PermissionDecision::deny("exit blocked")),
+        ],
+    );
+    let policy = CodingPermissionPolicy::new(base, plan);
+    assert_eq!(
+        policy.evaluate(&request("bash", json!({"command": "echo hi"}), false)),
+        PermissionDecision::deny("bash blocked")
+    );
+    assert_eq!(
+        policy.evaluate(&request("read", json!({"path": "any.txt"}), true)),
+        PermissionDecision::deny("read blocked")
+    );
+    assert_eq!(
+        policy.evaluate(&request("exit_plan_mode", json!({"plan": "p"}), false)),
+        PermissionDecision::deny("exit blocked")
+    );
+}
+
+#[test]
+fn active_plan_preserves_explicit_base_ask_rules() {
+    let plan = plan_state();
+    plan.set_active(true);
+    let base = PolicyEngine::with_rules(
+        PermissionMode::new("default"),
+        vec![
+            PermissionRule::new("bash", PermissionDecision::ask("ask bash")),
+            PermissionRule::new("read", PermissionDecision::ask("ask read")),
+            PermissionRule::new("exit_plan_mode", PermissionDecision::ask("ask exit")),
+        ],
+    );
+    let policy = CodingPermissionPolicy::new(base, plan);
+    assert_eq!(
+        policy.evaluate(&request("bash", json!({"command": "echo hi"}), false)),
+        PermissionDecision::ask("ask bash")
+    );
+    assert_eq!(
+        policy.evaluate(&request("read", json!({"path": "any.txt"}), true)),
+        PermissionDecision::ask("ask read")
+    );
+    assert_eq!(
+        policy.evaluate(&request("exit_plan_mode", json!({"plan": "p"}), false)),
+        PermissionDecision::ask("ask exit")
+    );
+}
+
+#[test]
+fn active_plan_ignores_mode_fallback_ask_for_plan_writes() {
+    let plan = plan_state();
+    plan.set_active(true);
+    let policy = policy_with_base("default", &plan);
+    assert_eq!(
+        policy.evaluate(&request(
+            "write",
+            json!({"path": ".loom/plans/sess1.md"}),
+            false
+        )),
+        PermissionDecision::allow()
+    );
+    assert_eq!(
+        policy.evaluate(&request("write", json!({"path": "notes.txt"}), false)),
+        PermissionDecision::deny(PLAN_WRITE_DENIED)
+    );
+}
+
+#[test]
+fn inactive_plan_delegates_to_base_policy() {
+    let plan = plan_state();
+    let policy = policy_with_base("default", &plan);
+    assert_eq!(
+        policy.evaluate(&request("read", json!({"path": "x"}), true)),
+        PermissionDecision::allow()
+    );
+    assert_eq!(
+        policy.evaluate(&request("write", json!({"path": "x"}), false)),
+        PermissionDecision::ask("tool `write` requires approval")
+    );
+
+    // Bypass allows everything except an explicit deny rule.
+    let plan = plan_state();
+    let base = PolicyEngine::with_rules(
+        PermissionMode::new("bypass"),
+        vec![PermissionRule::new(
+            "bash",
+            PermissionDecision::deny("blocked"),
+        )],
+    );
+    let policy = CodingPermissionPolicy::new(base, plan);
+    assert_eq!(
+        policy.evaluate(&request("bash", json!({"command": "echo hi"}), false)),
+        PermissionDecision::deny("blocked")
+    );
+    assert_eq!(
+        policy.evaluate(&request("write", json!({"path": "x"}), false)),
+        PermissionDecision::allow()
+    );
+}
+
+#[test]
+fn permission_snapshot_composes_definition_modes_without_widening() {
+    let plan = plan_state();
+    let rules =
+        vec![PermissionRule::new("write", PermissionDecision::allow()).with_path("allowed.txt")];
+    let parent = CodingPermissionSnapshot::new(PermissionMode::new("bypass"), rules, plan.clone());
+    let child = parent.narrowed_by_mode(Some(&PermissionMode::new("dont-ask")));
+    assert_eq!(child.mode().as_str(), PermissionMode::DONT_ASK);
+    let allowed_write = request("write", json!({"path": "allowed.txt"}), false);
+    assert_eq!(child.evaluate(&allowed_write), PermissionDecision::allow());
+    let other_write = request("write", json!({"path": "other.txt"}), false);
+    assert_eq!(
+        child.evaluate(&other_write),
+        PermissionDecision::deny("tool `write` requires approval (dont-ask mode)")
+    );
+    assert_eq!(
+        child.evaluate(&request("bash", json!({"command": "echo hi"}), false)),
+        PermissionDecision::deny("tool `bash` requires approval (dont-ask mode)")
+    );
+
+    // A less restrictive grandchild definition cannot widen the already
+    // narrowed parent snapshot, and the effective mode stays narrowed.
+    let grandchild = child.narrowed_by_mode(Some(&PermissionMode::new("bypass")));
+    assert_eq!(grandchild.mode().as_str(), PermissionMode::DONT_ASK);
+    assert_eq!(
+        grandchild.evaluate(&other_write),
+        PermissionDecision::deny("tool `write` requires approval (dont-ask mode)")
+    );
+
+    // Explicit parent ask rules still beat a bypass definition mode.
+    let ask_parent = CodingPermissionSnapshot::new(
+        PermissionMode::new("default"),
+        vec![PermissionRule::new(
+            "write",
+            PermissionDecision::ask("confirm write"),
+        )],
+        plan.clone(),
+    );
+    let elevated = ask_parent.narrowed_by_mode(Some(&PermissionMode::new("bypass")));
+    assert_eq!(
+        elevated.evaluate(&allowed_write),
+        PermissionDecision::ask("confirm write")
+    );
+    assert_eq!(elevated.mode().as_str(), PermissionMode::DEFAULT);
+
+    // The existing unrestricted `narrowed` path still blocks everything.
+    let legacy = parent.narrowed(Some(Arc::new(PolicyEngine::new(PermissionMode::new(
+        "dont-ask",
+    )))));
+    assert_eq!(
+        legacy.evaluate(&allowed_write),
+        PermissionDecision::deny("tool `write` requires approval (dont-ask mode)")
+    );
+}
+
+#[test]
+fn always_allow_rule_scopes_by_command_path_or_tool() {
+    let shell = ToolAnnotations::default().with_shell_command_arg("command");
+    let bash = always_allow_rule("bash", &json!({"command": "echo hi*"}), &shell).unwrap();
+    assert_eq!(
+        bash,
+        PermissionRule::new("bash", PermissionDecision::allow())
+            .with_command("echo hi\\*")
+            .with_source(loom_policy::RuleSource::Grant)
+    );
+    let edit = ToolAnnotations::default().with_file_edit_hint(true);
+    let write = always_allow_rule("write", &json!({"path": "src/a.rs"}), &edit).unwrap();
+    assert_eq!(
+        write,
+        PermissionRule::new("write", PermissionDecision::allow())
+            .with_path("src/a.rs")
+            .with_source(loom_policy::RuleSource::Grant)
+    );
+    // Unannotated tools and annotated shell tools without their command
+    // argument never fall back to a tool-wide allow rule.
+    assert!(
+        always_allow_rule("custom", &json!({"other": 1}), &ToolAnnotations::default()).is_none()
+    );
+    assert!(always_allow_rule("bash", &json!({"path": "x"}), &shell).is_none());
+}
+
+#[test]
+fn always_allow_rule_uses_annotated_argument_keys_for_custom_tools() {
+    let shell = ToolAnnotations::default().with_shell_command_arg("cmdline");
+    let custom_shell = always_allow_rule("run", &json!({"cmdline": "ls *"}), &shell).unwrap();
+    assert_eq!(
+        custom_shell,
+        PermissionRule::new("run", PermissionDecision::allow())
+            .with_command("ls \\*")
+            .with_source(loom_policy::RuleSource::Grant)
+    );
+    let edit = ToolAnnotations::default().with_file_edit_hint(true);
+    let custom_edit = always_allow_rule("apply_patch", &json!({"path": "a b.rs"}), &edit).unwrap();
+    assert_eq!(
+        custom_edit,
+        PermissionRule::new("apply_patch", PermissionDecision::allow())
+            .with_path("a b.rs")
+            .with_source(loom_policy::RuleSource::Grant)
+    );
+    // Unannotated tools with path args get a scoped path rule from
+    // `suggest_scoped_rules_with_protected`.
+    let scoped = always_allow_rule(
+        "custom",
+        &json!({"path": "src/a.rs"}),
+        &ToolAnnotations::default(),
+    );
+    assert_eq!(
+        scoped,
+        Some(
+            PermissionRule::new("custom", PermissionDecision::allow())
+                .with_path("src/a.rs")
+                .with_source(loom_policy::RuleSource::Grant)
+        )
+    );
+}
+
+#[test]
+fn active_plan_uses_annotations_for_custom_tools() {
+    let plan = plan_state();
+    plan.set_active(true);
+    let policy = policy_with_base("bypass", &plan);
+    let edit = ToolAnnotations::default().with_file_edit_hint(true);
+
+    let allowed = request(
+        "apply_patch",
+        json!({"path": ".loom/plans/sess1.md"}),
+        false,
+    )
+    .with_annotations(edit.clone());
+    assert_eq!(policy.evaluate(&allowed), PermissionDecision::allow());
+
+    let denied = request("apply_patch", json!({"path": "notes.txt"}), false).with_annotations(edit);
+    assert!(matches!(
+        policy.evaluate(&denied),
+        PermissionDecision::Deny { .. }
+    ));
+
+    let read_only = request("inspect_state", json!({}), false).with_annotations(ToolAnnotations {
+        read_only_hint: true,
+        ..ToolAnnotations::default()
+    });
+    assert_eq!(policy.evaluate(&read_only), PermissionDecision::allow());
+
+    let unannotated = request(
+        "custom_mutate",
+        json!({"path": ".loom/plans/sess1.md"}),
+        false,
+    );
+    assert!(matches!(
+        policy.evaluate(&unannotated),
+        PermissionDecision::Deny { .. }
+    ));
+}
+
+#[test]
+fn set_plan_file_if_confined_rejects_plan_dir_and_non_md_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let plan = PlanModeState::new(&workspace, "sess1");
+    let original = plan.plan_path();
+    assert!(!plan.set_plan_file_if_confined(".loom/plans"));
+    assert!(!plan.set_plan_file_if_confined(".loom/plans/"));
+    assert!(!plan.set_plan_file_if_confined(".loom/plans/notes.txt"));
+    assert!(!plan.set_plan_file_if_confined("notes.md"));
+    assert_eq!(plan.plan_path(), original);
+    assert!(plan.set_plan_file_if_confined(".loom/plans/custom.md"));
+    assert!(plan.plan_path().ends_with("custom.md"));
+}

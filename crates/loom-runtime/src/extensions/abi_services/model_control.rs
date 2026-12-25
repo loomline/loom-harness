@@ -47,6 +47,9 @@ pub struct QueuedModelControlRequest {
     pub request: ModelControlRequest,
 }
 
+/// Maximum queued `model_control` mutations retained per `(session_id, extension_id)`.
+pub const MAX_QUEUED_MODEL_CONTROL_REQUESTS_PER_OWNER: usize = 16;
+
 /// Host [`ServiceHandler`] implementing `SERVICE_MODEL_CONTROL`.
 pub struct RuntimeModelControlService {
     store: RwLock<Option<Arc<dyn SessionStore>>>,
@@ -121,15 +124,34 @@ impl RuntimeModelControlService {
     }
 
     fn enqueue(&self, call: &ServiceCall, request: ModelControlRequest) {
-        self.queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(QueuedModelControlRequest {
-                extension_id: call.extension_id.clone(),
-                generation: call.generation,
-                session_id: call.scope.session_id.clone(),
-                request,
-            });
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let same_kind = |existing: &ModelControlRequest, incoming: &ModelControlRequest| {
+            std::mem::discriminant(existing) == std::mem::discriminant(incoming)
+        };
+        queue.retain(|item| {
+            !(item.session_id == call.scope.session_id
+                && item.extension_id == call.extension_id
+                && same_kind(&item.request, &request))
+        });
+        let owner_count = queue
+            .iter()
+            .filter(|item| {
+                item.session_id == call.scope.session_id && item.extension_id == call.extension_id
+            })
+            .count();
+        if owner_count >= MAX_QUEUED_MODEL_CONTROL_REQUESTS_PER_OWNER
+            && let Some(pos) = queue.iter().position(|item| {
+                item.session_id == call.scope.session_id && item.extension_id == call.extension_id
+            })
+        {
+            queue.remove(pos);
+        }
+        queue.push_back(QueuedModelControlRequest {
+            extension_id: call.extension_id.clone(),
+            generation: call.generation,
+            session_id: call.scope.session_id.clone(),
+            request,
+        });
     }
 
     fn context_usage_json(
@@ -265,5 +287,57 @@ impl ServiceHandler for RuntimeModelControlService {
                 "unknown model_control method `{other}`"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::CancellationToken;
+    use loom_ext::abi::AbiExecutionScope;
+
+    #[tokio::test]
+    async fn model_control_queue_coalesces_duplicates_per_owner() {
+        let service = RuntimeModelControlService::new();
+        let scope = AbiExecutionScope::root("sess-1");
+        for i in 0..50 {
+            let call = ServiceCall::new(
+                "ext-a",
+                1,
+                scope.clone(),
+                CancellationToken::new(),
+                SERVICE_MODEL_CONTROL,
+                "set_model",
+                json!({ "model": format!("model-{i}") }),
+            );
+            service.invoke(call).await.expect("set_model");
+            let think_call = ServiceCall::new(
+                "ext-a",
+                1,
+                scope.clone(),
+                CancellationToken::new(),
+                SERVICE_MODEL_CONTROL,
+                "set_thinking_level",
+                json!({ "thinking_level": if i % 2 == 0 { "low" } else { "high" } }),
+            );
+            service
+                .invoke(think_call)
+                .await
+                .expect("set_thinking_level");
+        }
+        let queued = service.take_requests();
+        assert_eq!(queued.len(), 2);
+        assert_eq!(
+            queued[0].request,
+            ModelControlRequest::SetModel {
+                model: "model-49".to_string()
+            }
+        );
+        assert_eq!(
+            queued[1].request,
+            ModelControlRequest::SetThinkingLevel {
+                thinking_level: "high".to_string()
+            }
+        );
     }
 }

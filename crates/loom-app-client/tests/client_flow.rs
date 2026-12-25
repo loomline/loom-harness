@@ -411,6 +411,10 @@ async fn client_flow_against_real_server() {
     let mut first_events = Vec::new();
     loop {
         let params = next_session_event(&mut harness.events).await;
+        if matches!(params.event, SessionEvent::UiPromptStateChanged { .. }) {
+            assert_eq!(cursor.advance(&params), CursorAdvance::Transient);
+            continue;
+        }
         assert_eq!(cursor.advance(&params), CursorAdvance::Advanced);
         assert!(!pending.apply(&params.event));
         let done = matches!(params.event, SessionEvent::AgentEnd { .. });
@@ -542,6 +546,10 @@ async fn client_flow_against_real_server() {
     assert!(!prompt.queued);
     let interaction_id = loop {
         let params = next_session_event(&mut harness.events).await;
+        if matches!(params.event, SessionEvent::UiPromptStateChanged { .. }) {
+            assert_eq!(cursor.advance(&params), CursorAdvance::Transient);
+            continue;
+        }
         assert_eq!(cursor.advance(&params), CursorAdvance::Advanced);
         let changed = pending.apply(&params.event);
         match &params.event {
@@ -581,6 +589,10 @@ async fn client_flow_against_real_server() {
     let mut assistant_after = None;
     loop {
         let params = next_session_event(&mut harness.events).await;
+        if matches!(params.event, SessionEvent::UiPromptStateChanged { .. }) {
+            assert_eq!(cursor.advance(&params), CursorAdvance::Transient);
+            continue;
+        }
         assert_eq!(cursor.advance(&params), CursorAdvance::Advanced);
         let changed = pending.apply(&params.event);
         match &params.event {

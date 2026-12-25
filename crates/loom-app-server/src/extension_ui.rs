@@ -493,6 +493,16 @@ impl ExtensionUiShared {
             );
             registry.waiters.insert(request_id.clone(), receiver);
         }
+        let prompt_key = format!("ext_ui:{request_id}");
+        let prompt_runtime = self.prompt_runtime(&request.session_id);
+        if let Some(runtime) = &prompt_runtime
+            && !runtime.open_ui_prompt(prompt_key.clone()).await
+        {
+            let mut registry = self.lock_registry();
+            registry.pending.remove(&request_id);
+            registry.waiters.remove(&request_id);
+            return Err(LoomError::cancel());
+        }
         let params = ExtensionUiShowParams {
             session_id: request.session_id.clone(),
             request_id: request_id.clone(),
@@ -505,13 +515,15 @@ impl ExtensionUiShared {
             .emit(&request.session_id, methods::EXTENSION_UI_SHOW, value)
             .await
         {
-            let mut registry = self.lock_registry();
-            registry.pending.remove(&request_id);
-            registry.waiters.remove(&request_id);
+            {
+                let mut registry = self.lock_registry();
+                registry.pending.remove(&request_id);
+                registry.waiters.remove(&request_id);
+            }
+            if let Some(runtime) = &prompt_runtime {
+                runtime.close_ui_prompt(&prompt_key).await;
+            }
             return Err(LoomError::cancel());
-        }
-        if let Some(runtime) = self.prompt_runtime(&request.session_id) {
-            runtime.open_ui_prompt(format!("ext_ui:{request_id}")).await;
         }
         Ok(handle)
     }

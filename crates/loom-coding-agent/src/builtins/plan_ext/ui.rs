@@ -186,7 +186,7 @@ async fn try_show_plan_modal(shared: &PlanExtShared, scope: &AbiExecutionScope) 
         return false;
     };
     let document = plan_ui_document(
-        shared.plan().plan_path(),
+        &shared.plan().plan_path(),
         shared.plan().plan_contents().as_deref(),
     );
     let call = ServiceCall::new(

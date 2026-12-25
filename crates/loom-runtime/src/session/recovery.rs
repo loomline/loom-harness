@@ -660,22 +660,21 @@ impl RuntimeSession {
                 .with_details(serde_json::json!({ "code": "argument_digest_mismatch" })));
             }
             Some(ref digest) => {
-                if let Some(args) = call_args {
-                    let recomputed = canonical_arguments_digest(args);
-                    if &recomputed != digest {
-                        return Err(LoomError::new(
-                            ErrorKind::Conflict,
-                            format!(
-                                "suspension interaction `{interaction_id}` argument digest mismatch"
-                            ),
-                        )
-                        .with_retryable(false)
-                        .with_details(serde_json::json!({
-                            "code": "argument_digest_mismatch",
-                            "expected": digest,
-                            "actual": recomputed,
-                        })));
-                    }
+                let effective_args = call_args.cloned().unwrap_or_else(|| serde_json::json!({}));
+                let recomputed = canonical_arguments_digest(&effective_args);
+                if &recomputed != digest {
+                    return Err(LoomError::new(
+                        ErrorKind::Conflict,
+                        format!(
+                            "suspension interaction `{interaction_id}` argument digest mismatch"
+                        ),
+                    )
+                    .with_retryable(false)
+                    .with_details(serde_json::json!({
+                        "code": "argument_digest_mismatch",
+                        "expected": digest,
+                        "actual": recomputed,
+                    })));
                 }
                 digest.clone()
             }

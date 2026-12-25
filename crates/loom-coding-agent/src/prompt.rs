@@ -139,7 +139,8 @@ impl Hook for PlanPromptHook {
             parts.push(PLAN_MODE_CONSTRAINT.to_string());
         }
         if let Some(contents) = contents {
-            let path_display = self.plan.plan_path().display();
+            let plan_path = self.plan.plan_path();
+            let path_display = plan_path.display();
             let (preview, truncated) = truncate_plan_preview(&contents, PLAN_CONTEXT_MAX_CHARS);
             if truncated {
                 parts.push(format!(

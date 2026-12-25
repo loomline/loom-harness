@@ -10,12 +10,12 @@ use crate::slash::SlashCommand;
 /// followed by whitespace and an argument prefix.
 pub fn parse_command_completion_context(text: &str) -> Option<(String, String)> {
     let body = text.strip_prefix('/')?;
-    let ws_idx = body.find(char::is_whitespace)?;
+    let (ws_idx, ws_ch) = body.char_indices().find(|(_, ch)| ch.is_whitespace())?;
     let command = &body[..ws_idx];
     if command.is_empty() {
         return None;
     }
-    let rest = &body[ws_idx + 1..];
+    let rest = &body[ws_idx + ws_ch.len_utf8()..];
     Some((command.to_string(), rest.to_string()))
 }
 

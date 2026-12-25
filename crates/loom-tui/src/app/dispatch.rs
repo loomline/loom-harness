@@ -150,7 +150,10 @@ impl AppState {
                 DispatchOutcome::Handled(Vec::new())
             }
             Some(Action::PaletteAccept) => {
-                self.command_completion.accept_selected(&mut self.composer);
+                if self.command_completion.accept_selected(&mut self.composer) {
+                    self.vim.note_non_vim_edit(self.composer.editor_mut());
+                    self.sync_palette();
+                }
                 DispatchOutcome::Handled(Vec::new())
             }
             Some(Action::PaletteDismiss) => {
@@ -196,7 +199,7 @@ impl AppState {
         }
         let action = self
             .keymap
-            .resolve(&[Context::Search, Context::Global], key);
+            .resolve_without_extension_hints(&[Context::Search, Context::Global], key);
         match action {
             Some(Action::FindNext) => DispatchOutcome::Handled(self.search_next()),
             Some(Action::FindPrevious) => DispatchOutcome::Handled(self.search_previous()),
@@ -233,6 +236,16 @@ impl AppState {
             self.keymap.resolve(&VIM_LOOKUP_CONTEXTS, key)
         } else {
             self.keymap.resolve(&DEFAULT_LOOKUP_CONTEXTS, key)
+        }
+    }
+
+    fn lookup_action_without_extension_hints(&self, key: KeyStroke) -> Option<Action> {
+        if self.vim.enabled() {
+            self.keymap
+                .resolve_without_extension_hints(&VIM_LOOKUP_CONTEXTS, key)
+        } else {
+            self.keymap
+                .resolve_without_extension_hints(&DEFAULT_LOOKUP_CONTEXTS, key)
         }
     }
 
@@ -310,7 +323,7 @@ impl AppState {
             let effects = self.sync_mentions();
             return DispatchOutcome::Handled(effects);
         }
-        if let Some(action) = self.lookup_action(key) {
+        if let Some(action) = self.lookup_action_without_extension_hints(key) {
             let effects = self.perform_action(action, key);
             if self.vim.enabled() {
                 self.vim.reconcile(self.composer.editor_mut());

@@ -436,3 +436,180 @@ async fn disabling_plan_extension_removes_all_tools_commands_hooks_rpc_and_predi
         );
     }
 }
+
+#[tokio::test]
+async fn failed_prepare_reload_preserves_active_plan_extension_router() {
+    use loom_coding_agent::builtin_policy::BuiltinDisableSet;
+    use loom_coding_agent::builtins::PlanExtension;
+    use loom_coding_agent::permission::PlanModeState;
+    use loom_ext::abi::{HostServiceRouter, ServiceCall, ServiceError};
+    use loom_ext_host::NativeExtension;
+
+    struct RecordingRouter {
+        id: &'static str,
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl HostServiceRouter for RecordingRouter {
+        fn supports_service(&self, _service: &str) -> bool {
+            true
+        }
+
+        fn service_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{}:{}:{}", self.id, call.generation, call.method));
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let plan = PlanModeState::new(dir.path(), "sess-reload");
+    let ext = PlanExtension::new(plan, BuiltinDisableSet::default());
+
+    let live_router = Arc::new(RecordingRouter {
+        id: "live",
+        calls: Mutex::new(Vec::new()),
+    });
+    let _live_contrib = ext
+        .build_contributions_for(1, live_router.clone())
+        .expect("live contributions");
+    let scope = AbiExecutionScope::root("sess-reload");
+    ext.on_lifecycle(
+        loom_ext::abi::LifecycleEvent::SessionStart {
+            reason: loom_ext::abi::SessionStartReason::Initial,
+            session_id: Some("sess-reload".to_string()),
+        },
+        scope.clone(),
+        1,
+        live_router.clone(),
+    )
+    .await
+    .expect("live session start");
+
+    // Stage a candidate generation 2 router, then abort without calling SessionStart.
+    let candidate_router = Arc::new(RecordingRouter {
+        id: "candidate",
+        calls: Mutex::new(Vec::new()),
+    });
+    let _staged_contrib = ext
+        .build_contributions_for(2, candidate_router.clone())
+        .expect("staged contributions");
+
+    // Live shared handle must still target generation 1 and live_router.
+    let (live_gen, _) = ext.shared().router().expect("live router bound");
+    assert_eq!(live_gen, 1);
+    ext.shared().set_active_and_sync(true, &scope).await;
+    assert!(
+        live_router
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("live:1:")),
+        "live router must receive post-abort calls: {:?}",
+        live_router.calls.lock().unwrap()
+    );
+    assert!(
+        candidate_router.calls.lock().unwrap().is_empty(),
+        "aborted candidate router must never be mutated onto live shared handle"
+    );
+}
+
+#[tokio::test]
+async fn switching_to_session_without_persisted_plan_state_resets_active_and_footer() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let cfg = test_config();
+    let mut host = CodingHostSession::new_with_provider_and_resolved(
+        &workspace,
+        cfg.clone(),
+        resolved(&cfg),
+        Arc::new(ScriptedProvider::new(vec![])),
+    )
+    .unwrap();
+    host.run_command("plan", "on").await.unwrap();
+    assert!(host.state().plan().is_active());
+    let (descriptors, _) = host.session().ui_descriptor_state();
+    assert!(
+        descriptors
+            .iter()
+            .any(|d| d.extension == "plan" && d.id == PLAN_FOOTER_DESCRIPTOR_ID)
+    );
+
+    // Switch to a brand-new session with no persisted plan/state entry.
+    let fresh_id = host.session().store().create().unwrap().id;
+    host.session_mut().switch_session(&fresh_id).await.unwrap();
+    assert!(
+        !host.state().plan().is_active(),
+        "plan mode must reset to inactive when target session has no plan/state entry"
+    );
+    let (descriptors_after, _) = host.session().ui_descriptor_state();
+    assert!(
+        !descriptors_after
+            .iter()
+            .any(|d| d.extension == "plan" && d.id == PLAN_FOOTER_DESCRIPTOR_ID),
+        "footer descriptor must be cleared on session switch: {descriptors_after:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plan_before_tool_call_rejects_symlink_parent_traversal() {
+    use loom_coding_agent::builtins::PlanBeforeToolCallHook;
+    use loom_coding_agent::permission::PlanModeState;
+    use loom_core::{Hook, ToolAnnotations, ToolCallPayload, ToolGate};
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let plans_dir = workspace.join(".loom").join("plans");
+    std::fs::create_dir_all(&plans_dir).unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, plans_dir.join("sym")).unwrap();
+
+    let plan = PlanModeState::new(&workspace, "sess-sym");
+    plan.set_active(true);
+    assert!(
+        !plan.allows_write_path(".loom/plans/sym/../escaped.md"),
+        "raw symlink prefix followed by .. must be rejected"
+    );
+
+    let hook = PlanBeforeToolCallHook::new(plan);
+    let mut call = ToolCallPayload {
+        call_id: "c1".to_string(),
+        tool_name: "write".to_string(),
+        arguments: json!({ "path": ".loom/plans/sym/../escaped.md" }),
+        cancel: CancellationToken::new(),
+        spec: loom_core::ToolSpec {
+            name: "write".to_string(),
+            description: "write file".to_string(),
+            parameters: json!({"type": "object"}),
+            timeout: None,
+            execution_mode: loom_core::ExecutionMode::Sequential,
+            exposure: loom_core::ToolExposure::Direct,
+            namespace: None,
+            default_active: true,
+            annotations: ToolAnnotations::default().with_file_edit_hint(true),
+            result_compactability: loom_core::ResultCompactability::default(),
+        },
+        origin: None,
+        namespace: None,
+        exposure: loom_core::ToolExposure::Direct,
+        annotations: ToolAnnotations::default().with_file_edit_hint(true),
+    };
+    let gate = hook.before_tool_call(&mut call).await.expect("hook runs");
+    assert!(
+        matches!(gate, ToolGate::DenyToModel { .. }),
+        "expected DenyToModel for symlink parent traversal, got: {gate:?}"
+    );
+}

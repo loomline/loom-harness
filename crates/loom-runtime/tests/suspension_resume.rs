@@ -741,3 +741,56 @@ async fn app_server_surfaces_durable_suspension_and_resumes_via_interaction_reso
     drop(client);
     let _ = server_task.await;
 }
+
+#[test]
+fn prepare_suspension_resume_verifies_digest_when_tool_call_entry_missing() {
+    let env = TestEnv::new();
+    let config = bypass_config("gpt-4o-mini");
+    let resolved = env.resolved(&config, "gpt-4o-mini");
+    let session = RuntimeSession::new(
+        env.paths().clone(),
+        config,
+        resolved,
+        Some(Arc::new(ScriptedProvider::new(vec![]))),
+        env.options(),
+        RuntimeHooks::new(),
+    )
+    .expect("session");
+    let exec = ExecutionRef::new(session.session_id(), "runtime", "inv-missing-call")
+        .with_branch(Some(session.branch_id().to_string()))
+        .for_operation("op-missing-call");
+    let wrong_digest = canonical_arguments_digest(&json!({"target": "secret"}));
+    session
+        .commit_entries(
+            vec![EntryKind::SuspensionRecord {
+                execution: exec,
+                request: SuspensionRequest::UserInput {
+                    interaction_id: "ix-missing-call".to_string(),
+                    tool_call_id: "call-absent".to_string(),
+                    operation_id: "op-missing-call".to_string(),
+                    attempt: 1,
+                    prompt: "Proceed?".to_string(),
+                    options: vec!["yes".to_string()],
+                    remaining_timeout_ms: Some(30_000),
+                    argument_digest: Some(wrong_digest),
+                    extension_id: None,
+                    extension_generation: None,
+                    checkpoint: None,
+                },
+            }],
+            DurabilityLevel::PowerLoss,
+        )
+        .expect("commit suspension");
+
+    let err = session
+        .prepare_suspension_resume("ix-missing-call", InteractionResolution::answered("yes"))
+        .expect_err("missing tool call args must verify digest against empty object");
+    assert_eq!(err.kind, ErrorKind::Conflict);
+    assert_eq!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(Value::as_str),
+        Some("argument_digest_mismatch")
+    );
+}

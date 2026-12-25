@@ -70,11 +70,13 @@ impl LiveSessionState {
         guard.hooks = hooks.clone();
     }
 
+    #[cfg(feature = "app-server")]
     pub(crate) fn config_and_hooks(&self) -> (RuntimeConfig, HookRegistry) {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (guard.config.clone(), guard.hooks.clone())
     }
 
+    #[cfg(feature = "extensions")]
     pub(crate) fn scope_fields(&self) -> (ResolvedModel, PermissionMode) {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (guard.resolved.clone(), guard.permission_mode.clone())
@@ -914,6 +916,7 @@ impl RuntimeSession {
             .unwrap_or_else(|error| error.into_inner()) = self.session_id.clone();
         self.set_last_trigger("resume");
         self.activated_groups.clear();
+        self.settled_wake_continuations = 0;
         if let Err(error) = self.rebuild_agent() {
             self.session_id = old_id.clone();
             self.branch_id = old_branch_id;
@@ -951,11 +954,13 @@ impl RuntimeSession {
         #[cfg(feature = "extensions")]
         {
             if let Some(controller) = &self.extension_controller {
-                let controller_owned = Arc::clone(controller);
-                let old_id_owned = old_id.clone();
-                crate::extensions::spec::block_on_runtime(async move {
-                    controller_owned.clear_session(&old_id_owned).await;
-                });
+                if session_id != old_id {
+                    let controller_owned = Arc::clone(controller);
+                    let old_id_owned = old_id.clone();
+                    crate::extensions::spec::block_on_runtime(async move {
+                        controller_owned.clear_session(&old_id_owned).await;
+                    });
+                }
                 controller
                     .ui
                     .reset_descriptors_for_session(&self.session_id);
@@ -987,6 +992,7 @@ impl RuntimeSession {
 
     /// Build a scope provider closure that reads live session id, model,
     /// provider, and permission mode on every invocation.
+    #[cfg(feature = "extensions")]
     pub(crate) fn live_scope_provider(
         &self,
         trigger: &'static str,

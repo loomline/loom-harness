@@ -201,3 +201,8 @@ required-features = ["extensions", "packages", "app-server"]
 name = "skills_layered_precedence"
 path = "tests/skills_layered_precedence.rs"
 required-features = ["extensions", "packages"]
+
+[[test]]
+name = "suspension_resume"
+path = "tests/suspension_resume.rs"
+required-features = ["app-server"]

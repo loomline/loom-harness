@@ -438,8 +438,11 @@ pub async fn resolve_all_pending(
             resolution.clone(),
         );
         if let Err(_error) = resolved {
-            // Already resolved through another path: still unblock the waiters
-            // fail-closed instead of leaving calls hanging.
+            // Already resolved through another path or store error: still
+            // unblock the waiters and clear the UI prompt entry fail-closed.
+            shared
+                .close_ui_prompt(&format!("interaction:{}", interaction.id))
+                .await;
             if let Some(tx) = permission_waiter {
                 let _ = tx.send(PermissionDecision::deny(reason));
             }
@@ -466,7 +469,8 @@ pub async fn resolve_all_pending(
 }
 
 /// Unblocks any waiter whose pending interaction was not found in the store so
-/// shutdown paths never leave a waiter hanging.
+/// shutdown paths never leave a waiter hanging, and clears matching
+/// `interaction:<id>` UI prompt entries.
 async fn deny_all_waiters(shared: &Arc<RuntimeShared>, reason: &str) {
     let (permission_waiters, input_waiters) = {
         let mut state = shared.state.lock().await;
@@ -475,10 +479,16 @@ async fn deny_all_waiters(shared: &Arc<RuntimeShared>, reason: &str) {
             std::mem::take(&mut state.input_waiters),
         )
     };
-    for (_id, tx) in permission_waiters {
+    let mut cleared_ids = Vec::with_capacity(permission_waiters.len() + input_waiters.len());
+    for (id, tx) in permission_waiters {
+        cleared_ids.push(id);
         let _ = tx.send(PermissionDecision::deny(reason));
     }
-    for (_id, tx) in input_waiters {
+    for (id, tx) in input_waiters {
+        cleared_ids.push(id);
         let _ = tx.send(InteractionResolution::denied(Some(reason.to_string())));
+    }
+    for id in cleared_ids {
+        shared.close_ui_prompt(&format!("interaction:{id}")).await;
     }
 }

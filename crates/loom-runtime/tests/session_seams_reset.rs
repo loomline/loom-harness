@@ -496,3 +496,43 @@ async fn reset_to_new_session_append_failure_deletes_new_session_and_restores_ol
     assert_eq!(assistants, vec!["after rollback", "after steer"]);
     session.shutdown();
 }
+
+#[tokio::test]
+async fn switch_session_resets_settle_budget_and_self_switch_preserves_state() {
+    let env = TestEnv::new();
+    let ext = Arc::new(TestExt::new("fake-ext"));
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
+    let config = bypass_config("gpt-4o-mini");
+    let resolved = env.resolved(&config, "gpt-4o-mini");
+    let mut session = RuntimeSession::new(
+        env.paths(),
+        config,
+        resolved,
+        Some(Arc::new(ScriptedProvider::new(Vec::new()))),
+        env.options()
+            .with_extension_host_spec(spec_with(adapter, source)),
+        gated_hooks(),
+    )
+    .unwrap();
+    let session_id = session.session_id().to_string();
+    populate_ephemeral_state(&session).await;
+    let controller = session.extension_controller().unwrap().clone();
+    assert_eq!(controller.admitter.queued_wake_count(&session_id), 1);
+
+    // Self-switch must not wipe the live session's extension controller state.
+    session.switch_session(&session_id).await.unwrap();
+    assert_eq!(
+        controller.admitter.queued_wake_count(&session_id),
+        1,
+        "switching to the active session id must not clear its live state"
+    );
+    assert_eq!(session.settled_wake_continuations(), 0);
+
+    // Switching to another session resets the settle continuation budget.
+    let other_id = env.store.create().unwrap().id;
+    session.switch_session(&other_id).await.unwrap();
+    assert_eq!(session.session_id(), other_id);
+    assert_eq!(session.settled_wake_continuations(), 0);
+    session.shutdown();
+}

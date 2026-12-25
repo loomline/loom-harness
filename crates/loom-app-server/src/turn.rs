@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, InteractionResolution, LoomError,
@@ -410,6 +410,9 @@ async fn run_turn_task(
         Translator::new(turn_id.clone(), index).with_context_window(context_window);
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
     let mut saw_agent_end = false;
+    let is_resume_suspension = matches!(execution, TurnExecution::ResumeSuspension { .. });
+    let prepared_failed = Arc::new(AtomicBool::new(false));
+    let mut prep_forwarder: Option<tokio::task::JoinHandle<()>> = None;
     let result = {
         let mut on_event = |event: &AgentEvent| {
             let _ = tx.send(event.clone());
@@ -427,12 +430,27 @@ async fn run_turn_task(
                     resolution,
                     on_prepared,
                 } => {
+                    let (prep_tx, prep_rx) = oneshot::channel::<Result<(), LoomError>>();
+                    let prepared_failed_fwd = Arc::clone(&prepared_failed);
+                    prep_forwarder = Some(tokio::spawn(async move {
+                        match prep_rx.await {
+                            Ok(res) => {
+                                if res.is_err() {
+                                    prepared_failed_fwd.store(true, Ordering::Release);
+                                }
+                                let _ = on_prepared.send(res);
+                            }
+                            Err(_) => {
+                                prepared_failed_fwd.store(true, Ordering::Release);
+                            }
+                        }
+                    }));
                     backend
                         .resume_suspension(
                             &interaction_id,
                             resolution,
                             cancel,
-                            Some(on_prepared),
+                            Some(prep_tx),
                             &mut on_event,
                         )
                         .await
@@ -484,6 +502,30 @@ async fn run_turn_task(
     };
     if shared.is_deleted() {
         drop(backend);
+        return;
+    }
+    if let Some(handle) = prep_forwarder.take() {
+        let _ = handle.await;
+    }
+    // Pre-execution suspension preparation failures were returned directly to
+    // the `interaction/resolve` caller: exit cleanly without failing the turn,
+    // cancelling sibling pending interactions, or firing settled error hooks.
+    if is_resume_suspension && result.is_err() && prepared_failed.load(Ordering::Acquire) {
+        drop(backend);
+        let mut state = shared.state.lock().await;
+        if shared.is_deleted() || shared.is_deleting() {
+            state.active = None;
+            state.follow_ups.clear();
+        } else {
+            let is_current = state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.turn_id == turn_id);
+            if is_current && !promote_follow_up_locked(&runtime, &mut state).await {
+                state.active = None;
+            }
+        }
+        shared.sync_user_input_pending(&state);
         return;
     }
     // The backend turn is over even if no AgentEnd event was emitted. Close
@@ -572,6 +614,7 @@ async fn run_turn_task(
         Err(error) => Some(error.clone()),
     };
     let _ = crate::broker::resolve_all_pending(&shared, "cancelled").await;
+    shared.reconcile_interaction_ui_prompts().await;
     drop(backend);
     // Promote a queued follow-up atomically with clearing the active turn so a
     // concurrent prompt or delete cannot observe a half-started turn.

@@ -303,6 +303,7 @@ impl RuntimeSession {
         }
         self.skill_load_cache.clear();
         self.steer_router.reset();
+        self.settled_wake_continuations = 0;
         self.reset_context_epoch(EpochSwitchReason::ExplicitReset);
         self.set_last_trigger("user");
         #[cfg(feature = "extensions")]

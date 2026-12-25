@@ -72,6 +72,8 @@ struct PreparedSessionCommit {
     #[cfg(feature = "mcp")]
     mcp_changed: bool,
     #[cfg(feature = "mcp")]
+    prepared_mcp_manager: Option<crate::mcp::McpManager>,
+    #[cfg(feature = "mcp")]
     extension_mcp_servers: BTreeMap<String, loom_mcp::McpServerConfig>,
     #[cfg(feature = "mcp")]
     extension_mcp_diagnostics: Vec<String>,
@@ -149,20 +151,12 @@ impl RuntimeSession {
     }
 
     #[cfg(all(feature = "mcp", feature = "extensions"))]
-    fn apply_extension_mcp_servers(
-        &mut self,
-        servers: BTreeMap<String, loom_mcp::McpServerConfig>,
-    ) -> Result<(), LoomError> {
-        if let Some(mcp) = &mut self.mcp {
-            let _ = mcp.set_extension_servers(servers);
-            if mcp.extension_servers().is_empty() && !mcp.config().has_sources() {
-                mcp.shutdown();
-                self.mcp = None;
-            }
-            return Ok(());
-        }
-        if servers.is_empty() {
-            return Ok(());
+    fn prepare_extension_mcp_manager(
+        &self,
+        servers: &BTreeMap<String, loom_mcp::McpServerConfig>,
+    ) -> Result<Option<crate::mcp::McpManager>, LoomError> {
+        if self.mcp.is_some() || servers.is_empty() {
+            return Ok(None);
         }
         let effective_config =
             self.services.mcp_config().cloned().unwrap_or_else(|| {
@@ -179,9 +173,27 @@ impl RuntimeSession {
                 ..crate::mcp::McpManagerOptions::default()
             },
         )?;
-        let _ = manager.set_extension_servers(servers);
-        self.mcp = Some(manager);
-        Ok(())
+        let _ = manager.set_extension_servers(servers.clone());
+        Ok(Some(manager))
+    }
+
+    #[cfg(all(feature = "mcp", feature = "extensions"))]
+    fn apply_extension_mcp_servers(
+        &mut self,
+        servers: BTreeMap<String, loom_mcp::McpServerConfig>,
+        prepared_manager: Option<crate::mcp::McpManager>,
+    ) {
+        if let Some(mcp) = &mut self.mcp {
+            let _ = mcp.set_extension_servers(servers);
+            if mcp.extension_servers().is_empty() && !mcp.config().has_sources() {
+                mcp.shutdown();
+                self.mcp = None;
+            }
+            return;
+        }
+        if let Some(manager) = prepared_manager {
+            self.mcp = Some(manager);
+        }
     }
 
     #[cfg(feature = "extensions")]
@@ -345,7 +357,7 @@ impl RuntimeSession {
         let resources_changed = merged != *current_snapshot.resources;
         let subagents_changed = next_subagents != self.package_subagents;
         #[cfg(feature = "mcp")]
-        let (mcp_changed, extension_mcp_servers, extension_mcp_diagnostics) = {
+        let (mcp_changed, prepared_mcp_manager, extension_mcp_servers, extension_mcp_diagnostics) = {
             let disable = self
                 .extension_spec
                 .as_ref()
@@ -360,13 +372,13 @@ impl RuntimeSession {
                 Some(mcp) => mcp.extension_servers() != &collected.servers,
                 None => !collected.servers.is_empty(),
             };
-            if self.mcp.is_none()
-                && !collected.servers.is_empty()
-                && let Some(cfg) = self.services.mcp_config()
-            {
-                let _ = cfg.load()?;
-            }
-            (changed, collected.servers, collected.diagnostics)
+            let prepared_manager = self.prepare_extension_mcp_manager(&collected.servers)?;
+            (
+                changed,
+                prepared_manager,
+                collected.servers,
+                collected.diagnostics,
+            )
         };
         #[cfg(feature = "mcp")]
         let mcp_unchanged = !mcp_changed;
@@ -434,6 +446,8 @@ impl RuntimeSession {
             resources_changed,
             #[cfg(feature = "mcp")]
             mcp_changed,
+            #[cfg(feature = "mcp")]
+            prepared_mcp_manager,
             #[cfg(feature = "mcp")]
             extension_mcp_servers,
             #[cfg(feature = "mcp")]
@@ -600,7 +614,10 @@ impl RuntimeSession {
                 self.extension_errors
                     .extend(commit.extension_mcp_diagnostics);
                 if commit.mcp_changed {
-                    self.apply_extension_mcp_servers(commit.extension_mcp_servers)?;
+                    self.apply_extension_mcp_servers(
+                        commit.extension_mcp_servers,
+                        commit.prepared_mcp_manager,
+                    );
                     self.rebuild_agent()?;
                 }
             }

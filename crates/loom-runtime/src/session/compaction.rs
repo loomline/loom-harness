@@ -12,9 +12,11 @@ use async_trait::async_trait;
 use loom_compaction::{
     CompactionHandler, ContextBudget, estimate_message_tokens, estimate_messages_tokens,
 };
+#[cfg(feature = "extensions")]
+use loom_core::ContentBlock;
 use loom_core::{
-    CancellationToken, CompactionTrigger, ContentBlock, HookEvent, HookRegistry, LoomError,
-    Message, MiddlewareRegistry, Role, Usage,
+    CancellationToken, CompactionTrigger, HookEvent, HookRegistry, LoomError, Message,
+    MiddlewareRegistry, Role, Usage,
 };
 #[cfg(feature = "extensions")]
 use loom_ext::abi::{

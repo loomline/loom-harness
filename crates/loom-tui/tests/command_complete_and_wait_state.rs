@@ -144,3 +144,27 @@ fn command_completion_ignores_stale_responses_and_accepts_selection() {
     assert_eq!(composer.expanded_text(), "/deploy staging");
     assert!(!state.is_open());
 }
+
+#[test]
+fn command_completion_parses_multibyte_utf8_whitespace_without_panicking() {
+    let parsed_nbsp =
+        loom_tui::command_complete::parse_command_completion_context("/deploy\u{00A0}prod");
+    assert_eq!(
+        parsed_nbsp,
+        Some(("deploy".to_string(), "prod".to_string()))
+    );
+
+    let parsed_ideographic =
+        loom_tui::command_complete::parse_command_completion_context("/deploy\u{3000}prod");
+    assert_eq!(
+        parsed_ideographic,
+        Some(("deploy".to_string(), "prod".to_string()))
+    );
+
+    let commands = vec![completable_command("deploy")];
+    let mut state = CommandCompletionState::new();
+    assert_eq!(
+        state.sync("/deploy\u{3000}pr", &commands, true),
+        Some(("deploy".to_string(), "pr".to_string()))
+    );
+}

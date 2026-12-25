@@ -425,12 +425,12 @@ impl RuntimeSession {
                     "compaction",
                     Arc::new(CompactionMiddleware::new(wrapped).with_hooks(merged_hooks.clone())),
                 ));
-            } else if let Some(ext_handler) = ext_compaction {
+            } else if let Some(_ext_handler) = ext_compaction {
                 #[cfg(feature = "extensions")]
                 {
                     let adapted: Arc<dyn loom_compaction::CompactionHandler> = Arc::new(
                         super::compaction::AbiCompactionHandlerAdapter::new(
-                            ext_handler,
+                            _ext_handler,
                             Arc::clone(&self.store),
                             self.live_scope_provider("compaction"),
                         )
@@ -449,7 +449,9 @@ impl RuntimeSession {
                     ));
                 }
                 #[cfg(not(feature = "extensions"))]
-                let _ = ext_handler;
+                {
+                    // Extension compaction handlers are unavailable without the `extensions` feature.
+                }
             } else if self.hook_config.session_compaction {
                 let summarizer = self.services.summarizer(
                     Arc::clone(provider),

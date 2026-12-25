@@ -50,7 +50,7 @@ impl Hook for PlanToolLoadoutHook {
             .iter()
             .filter(|desc| {
                 let is_plan = is_plan_tool(&desc.name);
-                let is_read_only = desc.read_only || desc.annotations.read_only_hint;
+                let is_read_only = desc.read_only && desc.annotations.read_only_hint;
                 !is_plan && !is_read_only
             })
             .map(|desc| desc.name.clone())
@@ -171,7 +171,8 @@ impl Hook for PlanRequestContextHook {
             parts.push(PLAN_MODE_CONSTRAINT.to_string());
         }
         if let Some(contents) = contents {
-            let path_display = self.plan.plan_path().display();
+            let plan_path = self.plan.plan_path();
+            let path_display = plan_path.display();
             let (preview, truncated) = truncate_plan_preview(&contents, PLAN_CONTEXT_MAX_CHARS);
             if truncated {
                 parts.push(format!(

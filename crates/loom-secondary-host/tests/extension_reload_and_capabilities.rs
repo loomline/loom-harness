@@ -164,6 +164,26 @@ impl RuntimeAdapter for SecondaryUiSkillAdapter {
         router: Arc<dyn HostServiceRouter>,
         scope: &AbiExecutionScope,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        self.load_generation_with_leases(
+            generation,
+            specs,
+            host_capabilities,
+            router,
+            scope,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+    }
+
+    async fn load_generation_with_leases(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        scope: &AbiExecutionScope,
+        leases: &std::collections::BTreeMap<String, loom_ext::abi::CallLease>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         let label = self.label.lock().unwrap().clone();
         for spec in specs {
             router
@@ -183,7 +203,7 @@ impl RuntimeAdapter for SecondaryUiSkillAdapter {
                     generation,
                     scope: scope.clone(),
                     cancel: CancellationToken::new(),
-                    lease: None,
+                    lease: leases.get(&spec.id).cloned(),
                 })
                 .await
                 .map_err(|err| LoomError::config(format!("ui write failed: {err}")))?;

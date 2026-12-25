@@ -430,6 +430,25 @@ impl KeyMap {
     /// extension hints are consulted only as a last resort when
     /// `active_contexts` contains [`Context::Global`] and no binding matched.
     pub fn resolve(&self, active_contexts: &[Context], key: KeyStroke) -> Option<Action> {
+        self.resolve_inner(active_contexts, key, true)
+    }
+
+    /// Resolve `key` across `active_contexts` ignoring advisory extension
+    /// keybinding hints (used while typing inside search or Vim insert mode).
+    pub fn resolve_without_extension_hints(
+        &self,
+        active_contexts: &[Context],
+        key: KeyStroke,
+    ) -> Option<Action> {
+        self.resolve_inner(active_contexts, key, false)
+    }
+
+    fn resolve_inner(
+        &self,
+        active_contexts: &[Context],
+        key: KeyStroke,
+        include_hints: bool,
+    ) -> Option<Action> {
         for context in Context::RESOLUTION_ORDER {
             if !active_contexts.contains(&context) {
                 continue;
@@ -440,7 +459,8 @@ impl KeyMap {
                 None => {}
             }
         }
-        if active_contexts.contains(&Context::Global)
+        if include_hints
+            && active_contexts.contains(&Context::Global)
             && !is_protected_hint_key(key)
             && !self.bindings.iter().any(|binding| binding.key == key)
             && let Some((_, command)) = self
@@ -458,6 +478,14 @@ impl KeyMap {
 fn is_protected_hint_key(key: KeyStroke) -> bool {
     if crate::keymap_config::is_reserved_key(key) {
         return true;
+    }
+    if let KeyCode::Char(_) = key.code {
+        let has_chord_modifier = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        if !has_chord_modifier {
+            return true;
+        }
     }
     matches!(
         key.code,

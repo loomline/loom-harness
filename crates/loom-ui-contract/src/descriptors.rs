@@ -155,6 +155,22 @@ pub struct UiRenderSlots {
     pub detail: Option<String>,
 }
 
+impl UiRenderSlots {
+    /// Returns `true` when none of `header`, `summary`, `body`, or `detail`
+    /// contain non-whitespace text.
+    pub fn is_effectively_empty(&self) -> bool {
+        [
+            self.header.as_deref(),
+            self.summary.as_deref(),
+            self.body.as_deref(),
+            self.detail.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|text| text.trim().is_empty())
+    }
+}
+
 /// Advisory keybinding chord hint advertised by a command descriptor.
 ///
 /// Clients treat this strictly as a secondary hint: user-configured bindings
