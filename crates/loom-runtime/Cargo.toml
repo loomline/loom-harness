@@ -186,3 +186,8 @@ required-features = ["extensions", "packages", "app-server"]
 name = "session_seams_selection"
 path = "tests/session_seams_selection.rs"
 required-features = ["extensions", "packages", "app-server"]
+
+[[test]]
+name = "skills_layered_precedence"
+path = "tests/skills_layered_precedence.rs"
+required-features = ["extensions", "packages"]

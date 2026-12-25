@@ -2,13 +2,11 @@ mod session_support;
 
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use loom_core::{
-    AgentEndReason, CancellationToken, ContentBlock, LoomError, Message, ModelEvent, Role,
-    ToolContext,
+    AgentEndReason, CancellationToken, ContentBlock, Message, ModelEvent, Role, ToolContext,
 };
 use loom_resources::{
     DefaultSkillIndexRenderer, PromptTemplate, ResourceSet, ResourceSnapshot, ResourceSource,
@@ -290,6 +288,9 @@ async fn swap_resource_snapshot_updates_commands_and_skill_tool_consistently() {
 #[cfg(feature = "extensions")]
 #[tokio::test]
 async fn rejected_reload_before_commit_never_exposes_candidate_snapshot_to_live_handle() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use loom_core::LoomError;
     use loom_ext::abi::{
         AbiManifest, ExtensionContribution, ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter,
     };

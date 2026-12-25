@@ -1,6 +1,6 @@
 //! Behavioral tests for the unified `CommandRegistry` in `loom-runtime`.
 
-#[cfg(feature = "extensions")]
+#[cfg(all(feature = "extensions", feature = "packages", feature = "app-server"))]
 mod extension_support;
 mod session_support;
 
@@ -279,7 +279,7 @@ async fn swap_resource_snapshot_triggers_commands_changed_when_command_list_chan
     assert!(!session.take_commands_changed());
 }
 
-#[cfg(feature = "extensions")]
+#[cfg(all(feature = "extensions", feature = "packages", feature = "app-server"))]
 #[tokio::test]
 async fn extension_skill_prefix_is_rejected_with_diagnostic_and_output_mode_is_preserved() {
     use extension_support::{RecordingAdapter, RecordingSource, TestExt, spec_with};
@@ -543,7 +543,7 @@ async fn host_spec_alias_never_shadows_canonical_spec_or_template_and_resolves_w
     );
 }
 
-#[cfg(feature = "extensions")]
+#[cfg(all(feature = "extensions", feature = "packages", feature = "app-server"))]
 #[tokio::test]
 async fn command_registry_matches_ascii_case_insensitively_across_all_tiers_and_skills() {
     use extension_support::{RecordingAdapter, RecordingSource, TestExt, spec_with};
