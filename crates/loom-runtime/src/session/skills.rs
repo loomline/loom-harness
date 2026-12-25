@@ -343,13 +343,13 @@ impl ContextReportObserver for SkillCacheInvalidationObserver {
 
 /// Wraps a [`CompactionHandler`] so automatic mid-turn compaction clears the
 /// session's [`SkillLoadCache`] whenever messages are compacted.
-pub(crate) struct CacheClearingCompactionHandler {
+pub struct CacheClearingCompactionHandler {
     inner: Arc<dyn CompactionHandler>,
     cache: Arc<dyn SkillLoadCache>,
 }
 
 impl CacheClearingCompactionHandler {
-    pub(crate) fn new(inner: Arc<dyn CompactionHandler>, cache: Arc<dyn SkillLoadCache>) -> Self {
+    pub fn new(inner: Arc<dyn CompactionHandler>, cache: Arc<dyn SkillLoadCache>) -> Self {
         Self { inner, cache }
     }
 }

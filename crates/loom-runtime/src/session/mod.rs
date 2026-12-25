@@ -91,7 +91,8 @@ pub use seams::{
     SessionSwitchHook, ShutdownHook, ShutdownHookFn,
 };
 pub use skills::{
-    ResourceReloadPolicy, SkillsRuntimeConfig, build_skill_tool, build_skill_tool_from_handle,
+    CacheClearingCompactionHandler, ResourceReloadPolicy, SkillsRuntimeConfig, build_skill_tool,
+    build_skill_tool_from_handle,
 };
 pub use steer::{DeliveredSteer, SteerHandle, SteerOrigin, SteerRouter};
 

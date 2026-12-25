@@ -32,7 +32,7 @@ pub use approval::{
 pub use budget::{
     BoundedSubagentPayload, DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS, ReturnBudget, RolloutBudget,
     RolloutBudgetConfig, bound_child_notification, bound_failure_with_diff, bound_subagent_payload,
-    bound_subagent_payload_sync, bound_untrusted_failure_with_diff,
+    bound_subagent_payload_sync, bound_untrusted_failure_with_diff, fit_spilled_subagent_payload,
 };
 pub use contracts::{
     ChildNotification, ChildNotificationKind, ChildNotificationSink, ChildPhase,
@@ -61,7 +61,7 @@ pub use discovery::{
 };
 pub use execution_spec::{
     ChildBrokerGatedPolicy, ChildExecutionSpec, ChildServiceGrants, build_agent_path,
-    enforce_child_broker_grant,
+    enforce_child_broker_grant, narrow_context_budget,
 };
 pub use extension::{
     SUBAGENT_DEFINITION_KIND, decode_subagent_definition, encode_subagent_definition,
@@ -79,8 +79,8 @@ pub use isolation::{
     ChildExtensionIsolation, ChildJobGuard, ChildScopedHeaderHook, ScopedProviderHeadersFn,
 };
 pub use manifest::{
-    ChildContextManifest, ChildReturnEnvelope, ScopedBlobStore, ScopedHandleContent,
-    ScopedHandlePolicy, ScopedHandleReader,
+    BlobPutObserver, ChildContextManifest, ChildReturnEnvelope, ScopedBlobStore,
+    ScopedHandleContent, ScopedHandlePolicy, ScopedHandleReader,
 };
 pub use messaging::ChildCapabilityProfile;
 pub use notifications::{
@@ -98,8 +98,8 @@ pub use runner::{
     SubagentProgress,
 };
 pub use runtime::{
-    BackgroundHandle, ModelSwitchOutcome, SendInputOutcome, SubAgentEventSink, SubagentLimits,
-    SubagentOutcome, SubagentRuntime,
+    BackgroundHandle, ModelSwitchOutcome, ParentBlobStoreResolver, ParentSpillObserver,
+    SendInputOutcome, SubAgentEventSink, SubagentLimits, SubagentOutcome, SubagentRuntime,
 };
 pub use settings::{
     ChildSessionCleanup, DEFAULT_MAX_BACKGROUND_CHILDREN, DEFAULT_SUBAGENT_MAX_DEPTH,

@@ -2,10 +2,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use async_trait::async_trait;
 use loom_ext_host::ScopedJobService;
 use serde::{Deserialize, Serialize};
 
 use loom_artifacts::BlobStore;
+use loom_core::ArtifactRef;
 use loom_core::ModelSwitchSlot;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
@@ -64,6 +66,48 @@ impl SubagentLimits {
     pub fn with_max_depth(mut self, max_depth: usize) -> Self {
         self.max_depth = max_depth;
         self
+    }
+}
+
+/// Resolver selecting a per-parent [`BlobStore`] (for example, a child's
+/// worktree blob store wrapped with parent-handle grant persistence) when
+/// spilling oversized descendant returns or notifications.
+pub type ParentBlobStoreResolver = Arc<dyn Fn(&str) -> Option<Arc<dyn BlobStore>> + Send + Sync>;
+
+/// Observer invoked whenever a descendant return or notification spills an
+/// oversized payload into a [`BlobStore`] for `parent_session_id`.
+pub type ParentSpillObserver = Arc<dyn Fn(&str, &ArtifactRef) + Send + Sync>;
+
+struct SpillObservingBlobStore {
+    inner: Arc<dyn BlobStore>,
+    parent_session_id: String,
+    observers: Vec<ParentSpillObserver>,
+}
+
+#[async_trait]
+impl BlobStore for SpillObservingBlobStore {
+    async fn put(&self, bytes: Vec<u8>) -> Result<ArtifactRef, LoomError> {
+        let stored = self.inner.put(bytes).await?;
+        for observer in &self.observers {
+            let parent_id = self.parent_session_id.as_str();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer(parent_id, &stored);
+            }));
+        }
+        Ok(stored)
+    }
+
+    async fn len(&self, artifact: &ArtifactRef) -> Result<u64, LoomError> {
+        self.inner.len(artifact).await
+    }
+
+    async fn read(
+        &self,
+        artifact: &ArtifactRef,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>, LoomError> {
+        self.inner.read(artifact, offset, limit).await
     }
 }
 
@@ -130,6 +174,8 @@ struct RuntimeInner {
     model_switch_slots: Mutex<HashMap<String, ModelSwitchSlot>>,
     wake_callbacks: Mutex<HashMap<String, ChildWakeCallback>>,
     return_budget: Mutex<ReturnBudget>,
+    parent_blob_store_resolver: Mutex<Option<ParentBlobStoreResolver>>,
+    parent_spill_observers: Mutex<Vec<ParentSpillObserver>>,
     children: Mutex<HashMap<String, TrackedChild>>,
     max_background_children: AtomicUsize,
     shutdown: AtomicBool,
@@ -229,6 +275,8 @@ impl SubagentRuntime {
                 model_switch_slots: Mutex::new(HashMap::new()),
                 wake_callbacks: Mutex::new(HashMap::new()),
                 return_budget: Mutex::new(ReturnBudget::default()),
+                parent_blob_store_resolver: Mutex::new(None),
+                parent_spill_observers: Mutex::new(Vec::new()),
                 children: Mutex::new(HashMap::new()),
                 max_background_children: AtomicUsize::new(DEFAULT_MAX_BACKGROUND_CHILDREN),
                 shutdown: AtomicBool::new(false),
@@ -398,6 +446,40 @@ impl SubagentRuntime {
     pub fn return_budget(&self) -> ReturnBudget {
         self.inner.return_budget()
     }
+
+    /// Resolve the effective [`ReturnBudget`] for spills delivered to
+    /// `parent_session_id`, applying any installed [`ParentBlobStoreResolver`]
+    /// and wrapping its [`BlobStore`] with registered [`ParentSpillObserver`]s.
+    pub fn return_budget_for_parent(&self, parent_session_id: &str) -> ReturnBudget {
+        self.inner.return_budget_for_parent(parent_session_id)
+    }
+
+    /// Register an observer notified whenever a spill for `parent_session_id`
+    /// persists a new blob via [`BlobStore::put`].
+    pub fn add_parent_spill_observer(&self, observer: ParentSpillObserver) {
+        self.inner
+            .parent_spill_observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(observer);
+    }
+
+    /// Install an optional resolver providing a parent-scoped [`BlobStore`]
+    /// when spilling oversized returns or notifications for a given
+    /// `parent_session_id`. Falls back to `return_budget.blob_store` when
+    /// unset or returning `None`.
+    pub fn set_parent_blob_store_resolver(&self, resolver: Option<ParentBlobStoreResolver>) {
+        *self
+            .inner
+            .parent_blob_store_resolver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = resolver;
+    }
+
+    pub fn with_parent_blob_store_resolver(self, resolver: ParentBlobStoreResolver) -> Self {
+        self.set_parent_blob_store_resolver(Some(resolver));
+        self
+    }
 }
 
 impl Drop for SubagentRuntime {
@@ -538,6 +620,35 @@ impl RuntimeInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub(super) fn return_budget_for_parent(&self, parent_session_id: &str) -> ReturnBudget {
+        let mut budget = self.return_budget();
+        let resolver = self
+            .parent_blob_store_resolver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(resolver) = resolver
+            && let Some(store) = resolver(parent_session_id)
+        {
+            budget.blob_store = Some(store);
+        }
+        let observers = self
+            .parent_spill_observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !observers.is_empty()
+            && let Some(store) = budget.blob_store
+        {
+            budget.blob_store = Some(Arc::new(SpillObservingBlobStore {
+                inner: store,
+                parent_session_id: parent_session_id.to_string(),
+                observers,
+            }));
+        }
+        budget
     }
 
     fn lock_children(&self) -> std::sync::MutexGuard<'_, HashMap<String, TrackedChild>> {

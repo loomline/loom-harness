@@ -11,10 +11,9 @@ use std::sync::Arc;
 use loom_core::{ErrorKind, LoomError, PromptSection, Tool};
 use loom_layout::WorkspaceLayout;
 use loom_resources::{
-    BoundedSkillLoadCache, DefaultSkillIndexRenderer, ResourceLoadOptions, ResourceSet,
-    ResourceSnapshot, ResourceSnapshotHandle, ResourceSource, Skill, SkillDirSpec,
-    SkillOriginScope, load_resources_with_options, read_verified_skill_body,
-    resolve_skill_candidates,
+    DefaultSkillIndexRenderer, ResourceLoadOptions, ResourceSet, ResourceSnapshot,
+    ResourceSnapshotHandle, ResourceSource, Skill, SkillDirSpec, SkillLoadCache, SkillOriginScope,
+    load_resources_with_options, read_verified_skill_body, resolve_skill_candidates,
 };
 use loom_runtime::SkillsRuntimeConfig;
 use loom_subagent::{DefinitionSource, SubagentDefinition};
@@ -61,17 +60,18 @@ pub(crate) fn definition_excludes_skill(definition: &SubagentDefinition) -> bool
         .is_some_and(|allowed| !allowed.iter().any(|t| t == "skill"))
 }
 
-/// Build a fresh child `SkillTool` bound to `snapshot` and a brand-new
-/// [`BoundedSkillLoadCache`], re-wrapped with configured tool timeouts.
+/// Build a child `SkillTool` bound to `snapshot` and `cache`, re-wrapped with
+/// configured tool timeouts.
 pub(crate) fn build_child_skill_tool(
     snapshot: ResourceSnapshotHandle,
     skills_config: &SkillsRuntimeConfig,
     config: &Config,
+    cache: Arc<dyn SkillLoadCache>,
 ) -> Arc<dyn Tool> {
     let tool: Arc<dyn Tool> = Arc::new(loom_runtime::build_skill_tool_from_handle(
         snapshot,
         skills_config,
-        Arc::new(BoundedSkillLoadCache::new()),
+        cache,
         None,
     ));
     super::derive_runtime::wrap_child_tool(tool, config)

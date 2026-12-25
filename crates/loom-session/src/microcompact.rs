@@ -1,11 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use loom_artifacts::{ContextHandleRef, extract_context_handle_refs};
 use loom_compaction::estimate_messages_tokens;
-use loom_core::{ContentBlock, Message, Role};
+use loom_core::{ContentBlock, LoomError, Message, Role};
 
+use crate::entry::{EntryId, EntryKind};
 use crate::session::{
-    is_subagent_notification_message, is_synthetic_summary_message, is_task_notification_message,
+    Session, is_subagent_notification_message, is_synthetic_summary_message,
+    is_task_notification_message,
 };
 
 pub const DEFAULT_MICROCOMPACT_KEEP_TURNS: usize = 2;
@@ -423,6 +425,41 @@ where
         })
         .collect();
     cloned
+}
+
+fn index_block_tool_result_entry_ids(
+    blocks: &[ContentBlock],
+    entry_id: &EntryId,
+    out: &mut HashMap<String, EntryId>,
+) {
+    for block in blocks {
+        if let ContentBlock::ToolResult {
+            tool_call_id,
+            content,
+            ..
+        } = block
+        {
+            if !tool_call_id.is_empty() {
+                out.insert(tool_call_id.clone(), entry_id.clone());
+            }
+            index_block_tool_result_entry_ids(content, entry_id, out);
+        }
+    }
+}
+
+/// Map every `tool_call_id` on `session`'s active branch to the backing
+/// [`EntryId`] containing its [`ContentBlock::ToolResult`], for attaching
+/// `entry:<id>` recovery handles during [`microcompact_tool_batches`].
+pub fn index_tool_result_entry_ids(
+    session: &Session,
+) -> Result<HashMap<String, EntryId>, LoomError> {
+    let mut call_entry_ids = HashMap::new();
+    for entry in session.current_path()? {
+        if let EntryKind::Message { message } = &entry.kind {
+            index_block_tool_result_entry_ids(&message.content, &entry.id, &mut call_entry_ids);
+        }
+    }
+    Ok(call_entry_ids)
 }
 
 /// Batch-based, request-only microcompaction:

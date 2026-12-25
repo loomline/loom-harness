@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
@@ -11,13 +11,13 @@ use loom_core::{
     Message, ModelSwitchSlot, PromptSection, Role, ToolDefinition,
 };
 use loom_session::{
-    EntryKind, MicroCompactionConfig, SessionStore, limit_context_media, microcompact_messages,
-    record_prompt_snapshot, record_usage,
+    EntryKind, MicroCompactionConfig, SessionStore, index_tool_result_entry_ids,
+    limit_context_media, microcompact_tool_batches, record_prompt_snapshot, record_usage,
 };
 use loom_subagent::{
-    ChildAgentRunner, ChildBrokerGatedPolicy, ChildFinalizeContext, ChildRunResult, ChildRunSpec,
-    ChildSessionHandle, ChildSessionLauncher, ChildSessionSpec, ScopedHandlePolicy,
-    SubagentProgress,
+    ChildAgentRunner, ChildBrokerGatedPolicy, ChildContextManifest, ChildFinalizeContext,
+    ChildRunResult, ChildRunSpec, ChildSessionHandle, ChildSessionLauncher, ChildSessionSpec,
+    ScopedHandlePolicy, SubagentProgress, narrow_context_budget,
 };
 use serde_json::json;
 
@@ -321,6 +321,7 @@ impl SubagentHost {
                 spec,
                 resume,
                 &parent_context,
+                metadata.context_manifest.as_ref(),
                 worktree_path.as_deref(),
                 &provenance,
                 cancel,
@@ -346,15 +347,18 @@ impl SubagentHost {
         spec: &ChildRunSpec,
         resume: bool,
         parent_context: &SubagentContext,
+        persisted_manifest: Option<&ChildContextManifest>,
         worktree_path: Option<&Path>,
         provenance: &DefinitionProvenance,
         cancel: CancellationToken,
         progress: Option<SubagentProgress>,
     ) -> Result<RawChildRun, LoomError> {
         let child_session_id = spec.child_session_id.as_str();
-        let prompt = spec.prompt.as_str();
         let max_turns = spec.max_turns;
         let definition = &spec.definition;
+        if let Some(manifest) = &spec.context_manifest {
+            self.authorize_context_refs_for(&parent_context.session_id, &manifest.context_refs)?;
+        }
         let target_workspace = worktree_path
             .map(Path::to_path_buf)
             .unwrap_or_else(|| parent_context.workspace.clone());
@@ -362,10 +366,14 @@ impl SubagentHost {
             parent_context,
             child_session_id,
             &target_workspace,
-            spec.context_manifest.as_ref(),
+            spec.context_manifest.as_ref().or(persisted_manifest),
             resume,
         );
-        let (mut context, preloaded_skills) = derive_child_context_for_run(
+        let super::derive::DerivedChildRun {
+            mut context,
+            preloaded_skills,
+            skill_load_cache: child_skill_cache,
+        } = derive_child_context_for_run(
             self,
             parent_context,
             child_session_id,
@@ -376,6 +384,16 @@ impl SubagentHost {
             &handle_policy,
             &scoped_blob_store,
         )?;
+        let parent_budget = self.parent_context_budget_for(&parent_context.session_id);
+        let persisted_budget = persisted_manifest.and_then(|manifest| manifest.context_budget);
+        let spec_budget = spec
+            .context_manifest
+            .as_ref()
+            .and_then(|manifest| manifest.context_budget);
+        let effective_context_budget = narrow_context_budget(
+            narrow_context_budget(parent_budget, persisted_budget),
+            spec_budget,
+        );
         let preloaded_block = if !resume {
             build_preloaded_skills_prompt_block(
                 &preloaded_skills,
@@ -387,10 +405,15 @@ impl SubagentHost {
         } else {
             None
         };
+        let base_prompt: String = if resume {
+            spec.prompt.clone()
+        } else {
+            spec.rendered_initial_prompt()
+        };
         let effective_prompt: String = match preloaded_block {
-            Some(block) if prompt.is_empty() => block,
-            Some(block) => format!("{block}\n\n{prompt}"),
-            None => prompt.to_string(),
+            Some(block) if base_prompt.is_empty() => block,
+            Some(block) => format!("{block}\n\n{base_prompt}"),
+            None => base_prompt,
         };
         let child_workspace = context.workspace.clone();
         let definitions: Vec<ToolDefinition> = context
@@ -480,7 +503,12 @@ impl SubagentHost {
             ));
         }
         context.parent_prompt_sections = Some(system_prompt.sections.clone());
-        let _context_guard = self.register_child_context(child_session_id, context.clone());
+        let _context_guard = self.register_child_context_with_scope(
+            child_session_id,
+            context.clone(),
+            handle_policy.clone(),
+            effective_context_budget,
+        );
         let (allow_broker, guarded_broker) = self.approval_broker_for_child(child_session_id);
         let policy: Arc<dyn loom_core::PermissionPolicy> = Arc::new(ChildBrokerGatedPolicy::new(
             child_session_id,
@@ -515,7 +543,12 @@ impl SubagentHost {
         if let Some(broker) = guarded_broker {
             builder = builder.permission_broker(broker);
         }
-        let (middlewares, model_handles) = child_runtime_middlewares(&context, scoped_blob_store);
+        let (middlewares, model_handles) = child_runtime_middlewares(
+            &context,
+            scoped_blob_store,
+            effective_context_budget,
+            Some(child_skill_cache),
+        );
         self.register_child_model_handles(child_session_id, model_handles);
         for middleware in middlewares {
             builder = builder.middleware(middleware);
@@ -535,8 +568,25 @@ impl SubagentHost {
         let store = context.store.clone();
         let agent_context = if resume {
             let session = store.load(child_session_id)?;
-            let mut projected = session.project()?;
-            projected = microcompact_messages(&projected, &MicroCompactionConfig::default());
+            let call_entry_ids = index_tool_result_entry_ids(&session)?;
+            let compactability_map: HashMap<String, bool> = context
+                .toolkit
+                .all_tools()
+                .into_iter()
+                .map(|tool| {
+                    let spec = tool.spec();
+                    let compactable = spec.is_result_compactable();
+                    (spec.name, compactable)
+                })
+                .collect();
+            let projected = session.project()?;
+            let mut projected = microcompact_tool_batches(
+                &projected,
+                &MicroCompactionConfig::default(),
+                |tool_name| compactability_map.get(tool_name).copied().unwrap_or(false),
+                |tool_call_id| call_entry_ids.get(tool_call_id).cloned(),
+            )
+            .messages;
             limit_context_media(
                 &mut projected,
                 context.config.media.resolved_max_context_images(),
@@ -841,6 +891,8 @@ fn child_run_result(
                 final_text: last_assistant_text,
                 diff_summary,
                 envelope: None,
+                spilled_artifact: None,
+                spilled_original_chars: None,
             })
         }
         Some(AgentEndReason::Cancelled) => Err(LoomError::cancel()),

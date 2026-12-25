@@ -4,15 +4,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use loom_artifacts::{BlobStore, ContextHandleRef, extract_context_handle_refs};
+use loom_artifacts::{BlobStore, ContextHandleRef, normalize_blob_id};
 use loom_core::{
-    ContentBlock, HookRegistry, LoomError, MediaSource, Tool, ToolExposure, ToolOrigin, ToolScope,
-    Toolkit,
+    ArtifactRef, ContentBlock, ErrorKind, HookRegistry, LoomError, MediaSource, Role, Tool,
+    ToolExposure, ToolOrigin, ToolScope, Toolkit,
 };
 use loom_ext::abi::AbiExecutionScope;
+use loom_resources::{BoundedSkillLoadCache, SkillLoadCache};
 use loom_runtime::tools::ToolSearchTool;
 use loom_runtime::{ContextReadTool, ContextSearchTool};
-use loom_session::EntryKind;
+use loom_session::{EntryKind, Session, SessionStore};
 use loom_subagent::{
     ChildContextManifest, ChildDerivationOptions, DEFINE_SUBAGENT_TOOL_NAME, DELEGATE_TOOL_NAME,
     DefineSubagentTool, LIST_SUBAGENTS_TOOL_NAME, ListSubagentsTool, McpToolMetadataResolver,
@@ -33,6 +34,7 @@ pub(crate) use super::derive_runtime::{
 use super::skills::{
     DefinitionProvenance, build_child_skill_tool, definition_excludes_skill, derive_child_skills,
 };
+use super::spawn::child_metadata;
 use super::{SubagentContext, SubagentHost};
 
 /// Coding-agent-specific interactive or workflow tools excluded from subagents.
@@ -51,36 +53,93 @@ const HOST_DELEGATION_TOOL_NAMES: [&str; 5] = [
     DEFINE_SUBAGENT_TOOL_NAME,
 ];
 
-fn collect_block_handles(blocks: &[ContentBlock], policy: &ScopedHandlePolicy) {
+/// Trusted custom-entry tag persisted whenever a child creates a blob via
+/// [`ScopedBlobStore::put`]. Never writable by model-controlled tool output.
+pub(crate) const BLOB_GRANT_RECORD: &str = "blob_grant";
+
+fn collect_user_media_artifacts(blocks: &[ContentBlock], policy: &ScopedHandlePolicy) {
     for block in blocks {
-        match block {
-            ContentBlock::Text { text } => {
-                policy.allow_handles(extract_context_handle_refs(text));
-            }
-            ContentBlock::Hint { hint } => {
-                policy.allow_handles(extract_context_handle_refs(hint));
-            }
-            ContentBlock::ToolResult { content, .. } => {
-                collect_block_handles(content, policy);
-            }
-            ContentBlock::Media {
-                source: MediaSource::Artifact(reference),
-                ..
-            } => {
-                policy.allow_handle(ContextHandleRef::Blob(reference.id.clone()));
-            }
-            _ => {}
+        if let ContentBlock::Media {
+            source: MediaSource::Artifact(reference),
+            ..
+        } = block
+        {
+            policy.allow_handle(ContextHandleRef::Blob(reference.id.clone()));
         }
     }
 }
 
+/// Seed a child's [`ScopedHandlePolicy`] from trusted persisted metadata in
+/// `session`: its own entry ids, its original `ChildMetadata.context_manifest`
+/// (when not already supplied), trusted `blob_grant` records persisted by
+/// [`ScopedBlobStore::put`], and structured host-attached `Role::User` media
+/// artifacts. Raw text and `Role::Tool` outputs are NEVER scanned.
+fn seed_policy_from_child_session(
+    session: &Session,
+    policy: &ScopedHandlePolicy,
+) -> HashSet<String> {
+    if let Some(meta_manifest) = child_metadata(session).and_then(|meta| meta.context_manifest) {
+        policy.allow_handles(meta_manifest.context_refs);
+    }
+    let mut recorded_blobs = HashSet::new();
+    for entry in &session.entries {
+        policy.allow_handle(ContextHandleRef::SessionEntry(entry.id.clone()));
+        match &entry.kind {
+            EntryKind::Custom {
+                namespace: Some(namespace),
+                data,
+            } if namespace == "subagent"
+                && data.get("record").and_then(serde_json::Value::as_str)
+                    == Some(BLOB_GRANT_RECORD) =>
+            {
+                if let Some(raw_id) = data.get("blob_id").and_then(serde_json::Value::as_str)
+                    && let Ok(normalized) = normalize_blob_id(raw_id)
+                {
+                    recorded_blobs.insert(normalized.clone());
+                    policy.allow_handle(ContextHandleRef::Blob(normalized));
+                }
+            }
+            EntryKind::Message { message } if message.role == Role::User => {
+                collect_user_media_artifacts(&message.content, policy);
+            }
+            _ => {}
+        }
+    }
+    recorded_blobs
+}
+
+/// Reconstruct a persisted child session's effective [`ScopedHandlePolicy`]
+/// fail-closed for cold caller authorization checks.
+pub(crate) fn reconstruct_child_handle_policy(
+    store: &dyn SessionStore,
+    child_session_id: &str,
+) -> Result<ScopedHandlePolicy, LoomError> {
+    let session = store.load(child_session_id).map_err(|_| {
+        LoomError::new(
+            ErrorKind::Permission,
+            format!("cannot verify handle authorization for unknown session `{child_session_id}`"),
+        )
+    })?;
+    let meta = child_metadata(&session).ok_or_else(|| {
+        LoomError::new(
+            ErrorKind::Permission,
+            format!(
+                "session `{child_session_id}` has no subagent metadata for handle authorization"
+            ),
+        )
+    })?;
+    let policy = ScopedHandlePolicy::from_manifest(meta.context_manifest.as_ref());
+    seed_policy_from_child_session(&session, &policy);
+    Ok(policy)
+}
+
 /// Build the fail-closed handle policy and scoped blob store for one child run.
 ///
-/// The policy starts exclusively from `manifest.context_refs`. When resuming an
-/// existing child session (`seed_existing_session`), entries and artifact
-/// handles already persisted inside that child's own session log are also
-/// authorized so the child keeps access to its own prior turns and spilled
-/// artifacts without widening access to parent blobs.
+/// The policy starts exclusively from `manifest.context_refs`. Blobs created
+/// via [`ScopedBlobStore::put`] are persisted as trusted `blob_grant` custom
+/// entries in the child's session log so resuming (`seed_existing_session`)
+/// restores exact child-created and manifest-granted handles without ever
+/// scanning raw tool output text.
 pub(crate) fn prepare_child_handle_scope(
     parent: &SubagentContext,
     child_session_id: &str,
@@ -89,26 +148,63 @@ pub(crate) fn prepare_child_handle_scope(
     seed_existing_session: bool,
 ) -> (ScopedHandlePolicy, Arc<dyn BlobStore>) {
     let policy = ScopedHandlePolicy::from_manifest(manifest);
-    if seed_existing_session && let Ok(session) = parent.store.load(child_session_id) {
-        for entry in &session.entries {
-            policy.allow_handle(ContextHandleRef::SessionEntry(entry.id.clone()));
-            // Only extract blob handles from non-assistant messages (tool
-            // receipts and user/media attachments) so model-authored assistant
-            // text cannot smuggle an unauthorized parent SHA-256 across resume.
-            if let EntryKind::Message { message } = &entry.kind
-                && message.role != loom_core::Role::Assistant
-            {
-                collect_block_handles(&message.content, &policy);
-            }
-        }
-    }
+    let initial_recorded_blobs =
+        if seed_existing_session && let Ok(session) = parent.store.load(child_session_id) {
+            seed_policy_from_child_session(&session, &policy)
+        } else {
+            HashSet::new()
+        };
     let raw_blob_store: Arc<dyn BlobStore> = match &parent.services {
         Some(services) => services.blob_store_for_workspace(child_workspace),
         None => Arc::new(FileBlobStore::for_layout(&config::workspace_layout(
             child_workspace,
         ))),
     };
-    let scoped: Arc<dyn BlobStore> = Arc::new(ScopedBlobStore::new(raw_blob_store, policy.clone()));
+    let store_for_grants = Arc::clone(&parent.store);
+    let session_id_for_grants = child_session_id.to_string();
+    let policy_for_grants = policy.clone();
+    let recorded_blobs = Arc::new(Mutex::new(initial_recorded_blobs));
+    let scoped: Arc<dyn BlobStore> = Arc::new(
+        ScopedBlobStore::new(raw_blob_store, policy.clone()).with_on_put(Arc::new(
+            move |artifact: &ArtifactRef| {
+                let normalized = normalize_blob_id(&artifact.id)
+                    .unwrap_or_else(|_| artifact.id.trim().to_ascii_lowercase());
+                if recorded_blobs
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .contains(&normalized)
+                {
+                    return;
+                }
+                match store_for_grants.append(
+                    &session_id_for_grants,
+                    EntryKind::Custom {
+                        namespace: Some("subagent".to_string()),
+                        data: serde_json::json!({
+                            "record": BLOB_GRANT_RECORD,
+                            "blob_id": normalized,
+                        }),
+                    },
+                ) {
+                    Ok(entry) => {
+                        recorded_blobs
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(normalized);
+                        policy_for_grants.allow_handle(ContextHandleRef::SessionEntry(entry.id));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            child_session_id = %session_id_for_grants,
+                            blob_id = %normalized,
+                            error = %error,
+                            "failed to persist child blob_grant entry; will retry on subsequent put"
+                        );
+                    }
+                }
+            },
+        )),
+    );
     (policy, scoped)
 }
 
@@ -135,6 +231,12 @@ pub(crate) fn derive_child_context(
     )
 }
 
+pub(crate) struct DerivedChildRun {
+    pub(crate) context: SubagentContext,
+    pub(crate) preloaded_skills: Vec<loom_resources::Skill>,
+    pub(crate) skill_load_cache: Arc<dyn SkillLoadCache>,
+}
+
 pub(crate) fn derive_child_context_with_provenance(
     host: &SubagentHost,
     parent: &SubagentContext,
@@ -149,7 +251,7 @@ pub(crate) fn derive_child_context_with_provenance(
         .unwrap_or_else(|| parent.workspace.clone());
     let (handle_policy, scoped_blob_store) =
         prepare_child_handle_scope(parent, child_session_id, &child_workspace, None, false);
-    let (context, _) = derive_child_context_for_run(
+    let derived = derive_child_context_for_run(
         host,
         parent,
         child_session_id,
@@ -160,7 +262,7 @@ pub(crate) fn derive_child_context_with_provenance(
         &handle_policy,
         &scoped_blob_store,
     )?;
-    Ok(context)
+    Ok(derived.context)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -174,7 +276,7 @@ pub(crate) fn derive_child_context_for_run(
     provenance: &DefinitionProvenance,
     handle_policy: &ScopedHandlePolicy,
     scoped_blob_store: &Arc<dyn BlobStore>,
-) -> Result<(SubagentContext, Vec<loom_resources::Skill>), LoomError> {
+) -> Result<DerivedChildRun, LoomError> {
     let loaded = host.resolve_loaded_definition(&definition.name);
     validate_child_mcp_servers(loaded.as_ref(), definition, parent)?;
     // Treat `(origin_path, source)` as an atomic pair: only fall back to the
@@ -235,6 +337,7 @@ pub(crate) fn derive_child_context_for_run(
             host.clone(),
             depth,
             Some(child_session_id.to_string()),
+            Some(handle_policy.clone()),
         ),
         &parent.config,
     );
@@ -442,12 +545,14 @@ pub(crate) fn derive_child_context_for_run(
         && parent.skills_config.auto_register_tool
         && !parent.config.disabled_builtins().is_tool("skill")
         && !parent.skill_tool_excluded;
+    let child_skill_cache: Arc<dyn SkillLoadCache> = Arc::new(BoundedSkillLoadCache::new());
     if seeded_builtin_skill {
         assembled_pairs.push((
             build_child_skill_tool(
                 child_skills.resources_snapshot.clone(),
                 &parent.skills_config,
                 &parent.config,
+                Arc::clone(&child_skill_cache),
             ),
             ToolOrigin::Builtin,
         ));
@@ -459,9 +564,10 @@ pub(crate) fn derive_child_context_for_run(
     let mcp_resolver: &McpToolMetadataResolver<'_> = &resolve_mcp_tool_metadata;
     // Rebind the built-in `skill` tool via the generic `tool_rewriter` seam so
     // every child run (and every resume) gets a fresh `SkillLoadCache` bound to
-    // the child's own `ResourceSnapshotHandle`, while preserving extension
-    // overrides of `"skill"`.
+    // the child's own `ResourceSnapshotHandle` and shared with the child's
+    // compaction handler, while preserving extension overrides of `"skill"`.
     let child_snapshot_for_skill = child_skills.resources_snapshot.clone();
+    let cache_for_skill = Arc::clone(&child_skill_cache);
     let skill_rewriter = |name: &str, origin: &ToolOrigin, tool: Arc<dyn Tool>| -> Arc<dyn Tool> {
         if name == "skill"
             && *origin == ToolOrigin::Builtin
@@ -471,6 +577,7 @@ pub(crate) fn derive_child_context_for_run(
                 child_snapshot_for_skill.clone(),
                 &parent.skills_config,
                 &parent.config,
+                Arc::clone(&cache_for_skill),
             )
         } else {
             tool
@@ -565,8 +672,8 @@ pub(crate) fn derive_child_context_for_run(
         .map(|item| item.resolved_rules.clone())
         .unwrap_or_default();
 
-    Ok((
-        SubagentContext {
+    Ok(DerivedChildRun {
+        context: SubagentContext {
             workspace: child_workspace,
             store: parent.store.clone(),
             services: parent.services.clone(),
@@ -604,8 +711,9 @@ pub(crate) fn derive_child_context_for_run(
             parent_prompt_sections: parent.parent_prompt_sections.clone(),
             resolved_rules,
         },
-        child_skills.preloaded_skills,
-    ))
+        preloaded_skills: child_skills.preloaded_skills,
+        skill_load_cache: child_skill_cache,
+    })
 }
 
 #[cfg(test)]

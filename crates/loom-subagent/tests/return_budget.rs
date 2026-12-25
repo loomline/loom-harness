@@ -504,3 +504,63 @@ async fn foreground_failure_bounds_50k_error_and_200k_diff_and_preserves_root_ca
     assert!(failed_event.contains("FATAL ROOT CAUSE: assertion failed at parser.rs:429"));
     assert!(failed_event.contains("child-fg-fail"));
 }
+
+#[test]
+fn fit_spilled_subagent_payload_preserves_short_cleaned_preview_and_handles_multibyte_utf8() {
+    let artifact = ArtifactRef {
+        id: "a".repeat(64),
+        location: format!("blob:{}", "a".repeat(64)),
+        bytes: 12_345,
+        sha256: Some("a".repeat(64)),
+    };
+    let receipt = format!(
+        "\n[subagent output truncated: original 12000 chars; full output stored as blob:{} (12345 bytes)]",
+        artifact.id
+    );
+    // Combined payload exceeds budget_chars (320) because of the inner receipt,
+    // but once the duplicate inner receipt is stripped, the remaining preview
+    // ("short-body-unique-marker") is strictly <= preview_budget and must NOT be
+    // duplicated or get a spurious `[middle omitted]` marker.
+    let body = "short-body-unique-marker";
+    let payload_with_receipt = format!("{body}{receipt}{receipt}");
+    let fitted = loom_subagent::fit_spilled_subagent_payload(
+        &payload_with_receipt,
+        "child-1",
+        false,
+        320,
+        &artifact,
+        12_000,
+    );
+    assert!(fitted.truncated);
+    assert!(fitted.text.chars().count() <= 320, "{}", fitted.text);
+    assert!(
+        !fitted.text.contains("[middle omitted]"),
+        "short cleaned preview <= preview_budget must not insert middle-omitted marker: {}",
+        fitted.text
+    );
+    assert_eq!(
+        fitted.text.matches("short-body-unique-marker").count(),
+        1,
+        "short cleaned preview must not duplicate content: {}",
+        fitted.text
+    );
+    assert!(fitted.text.contains(&format!("blob:{}", artifact.id)));
+
+    // Multibyte UTF-8 characters (CJK + emoji) must stay within budget without panicking.
+    let utf8_payload = format!("前缀-{}😀🚀-后缀", "中文内容".repeat(200));
+    let fitted_utf8 = loom_subagent::fit_spilled_subagent_payload(
+        &utf8_payload,
+        "child-utf8",
+        false,
+        240,
+        &artifact,
+        12_000,
+    );
+    assert!(fitted_utf8.truncated);
+    assert!(
+        fitted_utf8.text.chars().count() <= 240,
+        "utf8 fitted text was {} chars",
+        fitted_utf8.text.chars().count()
+    );
+    assert!(fitted_utf8.text.contains(&format!("blob:{}", artifact.id)));
+}

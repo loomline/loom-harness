@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::{
-    ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolExposure, ToolResult, ToolScope,
+    ExecutionMode, ResultCompactability, Tool, ToolAnnotations, ToolContext, ToolExposure,
+    ToolResult, ToolScope,
 };
 
 /// Adapter that overrides a tool's declared timeout with a configured value.
@@ -66,6 +67,10 @@ impl Tool for TimeoutTool {
         self.inner.annotations()
     }
 
+    fn result_compactability(&self) -> ResultCompactability {
+        self.inner.result_compactability()
+    }
+
     fn is_read_only(&self) -> bool {
         self.inner.is_read_only()
     }
@@ -80,5 +85,48 @@ impl Tool for TimeoutTool {
 
     async fn execute(&self, args: serde_json::Value, ctx: ToolContext) -> ToolResult {
         self.inner.execute(args, ctx).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct CompactabilityStub(ResultCompactability);
+
+    #[async_trait]
+    impl Tool for CompactabilityStub {
+        fn name(&self) -> &str {
+            "stub"
+        }
+        fn description(&self) -> &str {
+            "stub"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type": "object"})
+        }
+        fn result_compactability(&self) -> ResultCompactability {
+            self.0
+        }
+        async fn execute(&self, _args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
+            ToolResult::text("ok")
+        }
+    }
+
+    #[test]
+    fn timeout_tool_forwards_result_compactability() {
+        for mode in [
+            ResultCompactability::Default,
+            ResultCompactability::Compactable,
+            ResultCompactability::Protected,
+        ] {
+            let wrapped = TimeoutTool::new(
+                Arc::new(CompactabilityStub(mode)),
+                Some(Duration::from_secs(5)),
+            );
+            assert_eq!(wrapped.result_compactability(), mode);
+            assert_eq!(wrapped.spec().result_compactability, mode);
+        }
     }
 }

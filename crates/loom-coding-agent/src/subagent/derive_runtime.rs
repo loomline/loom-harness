@@ -13,7 +13,9 @@ use loom_core::{
 use loom_ext::abi::AbiExecutionScope;
 use loom_mcp::{McpServerConfig, McpToolAdapter};
 use loom_providers::{ModelCatalog, ModelInfo};
-use loom_session::Summarizer;
+use loom_resources::SkillLoadCache;
+use loom_runtime::CacheClearingCompactionHandler;
+use loom_session::{CompactionConfig, Summarizer};
 use loom_subagent::{DefinitionSource, LoadedDefinition, McpToolMetadata, SubagentDefinition};
 
 use crate::budget::BudgetMiddleware;
@@ -274,12 +276,36 @@ pub(crate) fn resolve_child_model_and_thinking(
     })
 }
 
+/// Apply an optional `ChildContextManifest::context_budget` token ceiling to
+/// a child's [`CompactionConfig`]. Only tightens `context_window` (and clamps
+/// `keep_recent_tokens` proportionally so single-turn compaction can split
+/// within the narrowed window); never widens beyond the model window.
+pub(crate) fn apply_context_budget_ceiling(
+    cfg: &mut CompactionConfig,
+    context_budget: Option<usize>,
+) {
+    let Some(budget) = context_budget.filter(|&b| b > 0) else {
+        return;
+    };
+    cfg.context_window = if cfg.context_window == 0 {
+        budget
+    } else {
+        cfg.context_window.min(budget)
+    };
+    if cfg.keep_recent_tokens > 0 {
+        let input_budget = cfg.input_budget();
+        cfg.keep_recent_tokens = cfg.keep_recent_tokens.min((input_budget / 2).max(1));
+    }
+}
+
 /// Runtime middleware chain for one child run, rebuilt from the child's own
-/// session id/store, resolved model capabilities, workspace, and scoped blob
-/// store.
+/// session id/store, resolved model capabilities, workspace, optional manifest
+/// `context_budget`, child `SkillLoadCache`, and scoped blob store.
 pub(crate) fn child_runtime_middlewares(
     context: &SubagentContext,
     scoped_blob_store: Arc<dyn BlobStore>,
+    context_budget: Option<usize>,
+    skill_load_cache: Option<Arc<dyn SkillLoadCache>>,
 ) -> (
     Vec<Arc<dyn Middleware>>,
     super::child_lifecycle::ChildModelHandles,
@@ -296,9 +322,10 @@ pub(crate) fn child_runtime_middlewares(
     let media_caps = Arc::new(std::sync::RwLock::new(
         model_info.effective_capabilities().clone(),
     ));
-    let compaction_cfg = Arc::new(std::sync::RwLock::new(
-        config::compaction_config_for_model_info(&model_info, &context.config),
-    ));
+    let mut initial_compaction =
+        config::compaction_config_for_model_info(&model_info, &context.config);
+    apply_context_budget_ceiling(&mut initial_compaction, context_budget);
+    let compaction_cfg = Arc::new(std::sync::RwLock::new(initial_compaction));
     let summarizer: Arc<dyn Summarizer> = match &context.services {
         Some(services) => {
             let resolved = crate::config::ResolvedModel {
@@ -330,6 +357,7 @@ pub(crate) fn child_runtime_middlewares(
         Arc::clone(&media_caps),
         Arc::clone(&compaction_cfg),
         Arc::clone(&shared_summarizer),
+        context_budget,
     );
     let blob_store = scoped_blob_store;
     // Mirrors `session_build::runtime_middlewares` order with child-bound
@@ -362,7 +390,7 @@ pub(crate) fn child_runtime_middlewares(
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let handler: Arc<dyn CompactionHandler> = Arc::new(
+        let base_handler: Arc<dyn CompactionHandler> = Arc::new(
             CodingCompactionHandler::new(
                 context.store.clone(),
                 context.session_id.clone(),
@@ -373,6 +401,10 @@ pub(crate) fn child_runtime_middlewares(
             .with_shared_summarizer(shared_summarizer)
             .with_middlewares(child_compaction_middlewares),
         );
+        let handler: Arc<dyn CompactionHandler> = match skill_load_cache {
+            Some(cache) => Arc::new(CacheClearingCompactionHandler::new(base_handler, cache)),
+            None => base_handler,
+        };
         middlewares.push(Arc::new(CompactionMiddleware::new(handler)));
     }
     if let Some(budget) = &context.budget

@@ -225,6 +225,9 @@ fn format_head_tail_preview(payload: &str, preview_budget: usize) -> String {
     if preview_budget == 0 {
         return String::new();
     }
+    if payload.chars().count() <= preview_budget {
+        return payload.to_string();
+    }
     let sep_chars = MIDDLE_OMITTED_MARKER.chars().count();
     if preview_budget <= sep_chars + 16 {
         return take_head_chars(payload, preview_budget).to_string();
@@ -329,6 +332,84 @@ pub async fn bound_subagent_payload(
         truncated: true,
         original_chars,
         artifact,
+    }
+}
+
+/// Strip a trailing subagent truncation receipt pointing at `blob_id` so
+/// re-fitting an already-spilled payload inside a framed envelope never
+/// duplicates the receipt.
+fn strip_existing_spill_receipt(payload: &str, blob_id: &str) -> String {
+    let marker = format!("blob:{blob_id}");
+    let mut lines: Vec<&str> = payload.lines().collect();
+    lines.retain(|line| {
+        !(line.trim_start().starts_with("[subagent output truncated:") && line.contains(&marker))
+    });
+    lines.join("\n")
+}
+
+/// Re-fit a framed/rendered subagent return payload within `budget_chars` when
+/// the full original payload has already been spilled to `existing_artifact`.
+/// Never performs a second [`BlobStore::put`].
+pub fn fit_spilled_subagent_payload(
+    payload: &str,
+    child_session_id: &str,
+    is_error: bool,
+    budget_chars: usize,
+    existing_artifact: &ArtifactRef,
+    original_chars: usize,
+) -> BoundedSubagentPayload {
+    if budget_chars == 0 || payload.chars().count() <= budget_chars {
+        return BoundedSubagentPayload {
+            text: payload.to_string(),
+            truncated: false,
+            original_chars,
+            artifact: Some(existing_artifact.clone()),
+        };
+    }
+    let cleaned = strip_existing_spill_receipt(payload, &existing_artifact.id);
+    let receipt = format!(
+        "\n[subagent output truncated: original {original_chars} chars; full output stored as blob:{} ({} bytes)]",
+        existing_artifact.id, existing_artifact.bytes
+    );
+    let receipt_chars = receipt.chars().count();
+    let text = if is_error {
+        let header = if child_session_id.trim().is_empty() {
+            String::new()
+        } else {
+            format!("[subagent failed: child={}]\n", child_session_id.trim())
+        };
+        let overhead = header.chars().count() + receipt_chars;
+        if budget_chars <= overhead {
+            compact_fallback(
+                budget_chars,
+                child_session_id,
+                true,
+                Some(existing_artifact),
+                &receipt,
+            )
+        } else {
+            let preview_budget = budget_chars - overhead;
+            let preview = format_error_tail_preview(&cleaned, preview_budget);
+            format!("{header}{preview}{receipt}")
+        }
+    } else if budget_chars <= receipt_chars {
+        compact_fallback(
+            budget_chars,
+            child_session_id,
+            false,
+            Some(existing_artifact),
+            &receipt,
+        )
+    } else {
+        let preview_budget = budget_chars - receipt_chars;
+        let preview = format_head_tail_preview(&cleaned, preview_budget);
+        format!("{preview}{receipt}")
+    };
+    BoundedSubagentPayload {
+        text,
+        truncated: true,
+        original_chars,
+        artifact: Some(existing_artifact.clone()),
     }
 }
 

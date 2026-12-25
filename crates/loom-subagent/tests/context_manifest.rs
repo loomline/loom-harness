@@ -508,3 +508,229 @@ fn derive_child_context_keeps_unselected_deferred_tools_inactive_and_activates_s
             .is_tool_active("deferred_parent_active")
     );
 }
+
+#[test]
+fn grandchild_execution_spec_rejects_unauthorized_context_refs() {
+    let allowed_blob = "a".repeat(64);
+    let unauthorized_blob = "b".repeat(64);
+    let parent_snapshot =
+        SubagentPermissionSnapshot::new(PermissionMode::new("default"), Vec::new(), false);
+    let child_manifest = ChildContextManifest::new("child task")
+        .with_context_ref(ContextHandleRef::Blob(allowed_blob.clone()));
+    let child_spec = loom_subagent::ChildExecutionSpec::new(
+        "child-1",
+        "root-1",
+        "root-1",
+        1,
+        2,
+        parent_snapshot,
+        child_manifest,
+        SubagentDefinition::named("worker"),
+    );
+
+    let escalation_manifest = ChildContextManifest::new("grandchild escalation")
+        .with_context_ref(ContextHandleRef::Blob(unauthorized_blob));
+    let err = child_spec
+        .derive_grandchild(
+            "grandchild-1",
+            SubagentDefinition::named("helper"),
+            escalation_manifest,
+        )
+        .err()
+        .expect("grandchild manifest with unauthorized blob must fail closed");
+    assert_eq!(err.kind, ErrorKind::Permission, "{err}");
+
+    // Re-granting an authorized handle still succeeds.
+    let valid_manifest = ChildContextManifest::new("grandchild valid")
+        .with_context_ref(ContextHandleRef::Blob(allowed_blob.clone()));
+    let grandchild = child_spec
+        .derive_grandchild(
+            "grandchild-2",
+            SubagentDefinition::named("helper"),
+            valid_manifest,
+        )
+        .expect("re-granting authorized handle must succeed");
+    assert!(
+        grandchild
+            .handle_policy
+            .is_allowed(&ContextHandleRef::Blob(allowed_blob))
+    );
+}
+
+#[tokio::test]
+async fn delegate_tool_and_runtime_host_enforce_caller_handle_attenuation() {
+    let allowed_blob = "a".repeat(64);
+    let unauthorized_blob = "b".repeat(64);
+    let runtime = Arc::new(SubagentRuntime::new(
+        SubagentLimits::new(2, 4).with_max_depth(3),
+    ));
+    let mut registry = loom_subagent::SubagentRegistry::new();
+    registry
+        .register(SubagentDefinition::named("worker"))
+        .unwrap();
+    let seen_specs = Arc::new(Mutex::new(Vec::<ChildRunSpec>::new()));
+    let runner = Arc::new(CapturingRunner {
+        response: "ok".to_string(),
+        seen_specs: seen_specs.clone(),
+    });
+    let caller_policy = ScopedHandlePolicy::from_manifest(Some(
+        &ChildContextManifest::new("child-1")
+            .with_context_ref(ContextHandleRef::Blob(allowed_blob.clone())),
+    ));
+    let host = Arc::new(
+        loom_subagent::RuntimeSubagentToolHost::new(
+            runtime,
+            Arc::new(FixedLauncher {
+                child_id: "grandchild-1".to_string(),
+            }),
+            runner,
+            registry,
+            "root",
+            Arc::new(|_| {}),
+        )
+        .with_caller_handle_policy("child-1", caller_policy.clone()),
+    );
+
+    // 1. DelegateTool with host-enforced caller policy rejects unauthorized context_ref.
+    let tool_host_checked =
+        loom_subagent::DelegateTool::at_depth(host.clone(), 1).with_parent_session("child-1");
+    let rejected = tool_host_checked
+        .execute(
+            json!({
+                "prompt": "read secret",
+                "subagent": "worker",
+                "context_refs": [format!("blob:{unauthorized_blob}")],
+            }),
+            ToolContext::default(),
+        )
+        .await;
+    assert!(rejected.is_error, "expected permission error: {rejected:?}");
+    assert_eq!(
+        rejected.error.as_ref().map(|e| e.kind),
+        Some(ErrorKind::Permission)
+    );
+    assert!(
+        seen_specs.lock().unwrap().is_empty(),
+        "runner must never be invoked when handle authorization fails"
+    );
+
+    // 2. DelegateTool with tool-level caller_handle_policy also rejects fail-closed.
+    let tool_local_checked = loom_subagent::DelegateTool::at_depth(host.clone(), 1)
+        .with_parent_session("other-session")
+        .with_caller_handle_policy(caller_policy);
+    let rejected_local = tool_local_checked
+        .execute(
+            json!({
+                "prompt": "read secret",
+                "subagent": "worker",
+                "context_refs": [format!("blob:{unauthorized_blob}")],
+            }),
+            ToolContext::default(),
+        )
+        .await;
+    assert!(rejected_local.is_error);
+    assert_eq!(
+        rejected_local.error.as_ref().map(|e| e.kind),
+        Some(ErrorKind::Permission)
+    );
+
+    // 3. Re-granting an authorized handle succeeds and forwards manifest fields + context_budget.
+    let accepted = tool_host_checked
+        .execute(
+            json!({
+                "prompt": "inspect authorized blob",
+                "subagent": "worker",
+                "context_refs": [format!("blob:{allowed_blob}")],
+                "constraints": ["read-only"],
+                "completion_criteria": ["cite line numbers"],
+                "return_contract": "concise bullets",
+                "context_budget": 2048,
+            }),
+            ToolContext::default(),
+        )
+        .await;
+    assert!(!accepted.is_error, "unexpected error: {accepted:?}");
+    let specs = seen_specs.lock().unwrap();
+    assert_eq!(specs.len(), 1);
+    let manifest = specs[0].context_manifest.as_ref().expect("manifest set");
+    assert_eq!(manifest.context_budget, Some(2048));
+    let rendered = specs[0].rendered_initial_prompt();
+    assert!(rendered.contains("inspect authorized blob"), "{rendered}");
+    assert!(
+        rendered.contains(&format!("blob:{allowed_blob}")),
+        "{rendered}"
+    );
+    assert!(rendered.contains("read-only"), "{rendered}");
+    assert!(rendered.contains("cite line numbers"), "{rendered}");
+    assert!(rendered.contains("concise bullets"), "{rendered}");
+}
+
+#[tokio::test]
+async fn scoped_blob_store_on_put_observer_and_context_budget_monotonic_narrowing() {
+    let backing = Arc::new(MemoryBlobStore::new());
+    let authorized = backing.put(b"auth".to_vec()).await.unwrap();
+    let secret = backing.put(b"secret".to_vec()).await.unwrap();
+
+    let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded_sink = recorded.clone();
+    let initial_manifest = ChildContextManifest::new("work")
+        .with_context_ref(ContextHandleRef::Blob(authorized.id.clone()))
+        .with_context_budget(2_000);
+    let policy = ScopedHandlePolicy::from_manifest(Some(&initial_manifest));
+    let scoped = ScopedBlobStore::new(backing.clone() as Arc<dyn BlobStore>, policy).with_on_put(
+        Arc::new(move |artifact| {
+            recorded_sink.lock().unwrap().push(artifact.id.clone());
+        }),
+    );
+
+    let created = scoped.put(b"child-created-data".to_vec()).await.unwrap();
+    assert_eq!(*recorded.lock().unwrap(), vec![created.id.clone()]);
+
+    // Rebuild policy for resume from ONLY original manifest + trusted recorded puts.
+    let resumed_policy = ScopedHandlePolicy::from_manifest(Some(&initial_manifest));
+    for blob_id in recorded.lock().unwrap().iter() {
+        resumed_policy.allow_handle(ContextHandleRef::Blob(blob_id.clone()));
+    }
+    let resumed_store = ScopedBlobStore::new(backing as Arc<dyn BlobStore>, resumed_policy);
+    assert!(resumed_store.read(&authorized, 0, 64).await.is_ok());
+    assert!(resumed_store.read(&created, 0, 64).await.is_ok());
+    assert_eq!(
+        resumed_store.read(&secret, 0, 64).await.unwrap_err().kind,
+        ErrorKind::Permission
+    );
+
+    // ChildExecutionSpec narrows context_budget monotonically across grandchildren.
+    let parent_snapshot =
+        SubagentPermissionSnapshot::new(PermissionMode::new("default"), Vec::new(), false);
+    let child_spec = loom_subagent::ChildExecutionSpec::new(
+        "child-1",
+        "root-1",
+        "root-1",
+        1,
+        2,
+        parent_snapshot,
+        initial_manifest,
+        SubagentDefinition::named("worker"),
+    );
+    assert_eq!(child_spec.context_budget, Some(2_000));
+    let gc_wider = child_spec
+        .derive_grandchild(
+            "gc-wider",
+            SubagentDefinition::named("helper"),
+            ChildContextManifest::new("sub").with_context_budget(9_000),
+        )
+        .unwrap();
+    assert_eq!(
+        gc_wider.context_budget,
+        Some(2_000),
+        "grandchild must never widen parent context_budget"
+    );
+    let gc_tighter = child_spec
+        .derive_grandchild(
+            "gc-tighter",
+            SubagentDefinition::named("helper"),
+            ChildContextManifest::new("sub").with_context_budget(1_024),
+        )
+        .unwrap();
+    assert_eq!(gc_tighter.context_budget, Some(1_024));
+}

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use loom_core::ArtifactRef;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,12 @@ pub struct ChildRunResult {
     /// Structured return envelope produced by the runner or synthesized by the
     /// runtime from `final_text`.
     pub envelope: Option<ChildReturnEnvelope>,
+    /// Full original payload artifact spilled by the runtime when bounding an
+    /// oversized foreground result, so outer envelope wrappers can re-fit
+    /// within the return budget without spilling a second truncated blob.
+    pub spilled_artifact: Option<ArtifactRef>,
+    /// Original character count of the payload spilled into `spilled_artifact`.
+    pub spilled_original_chars: Option<usize>,
 }
 
 impl ChildRunResult {
@@ -29,6 +36,8 @@ impl ChildRunResult {
             final_text: final_text.into(),
             diff_summary: None,
             envelope: None,
+            spilled_artifact: None,
+            spilled_original_chars: None,
         }
     }
 
@@ -102,6 +111,30 @@ impl ChildRunSpec {
     pub fn with_context_manifest(mut self, manifest: ChildContextManifest) -> Self {
         self.context_manifest = Some(manifest);
         self
+    }
+
+    /// Render the initial user prompt for a fresh (non-resume) child run.
+    ///
+    /// When `context_manifest` is present, renders its structured sections
+    /// (`task_brief` falling back to `self.prompt`, authorized `context_refs`,
+    /// `constraints`, `completion_criteria`, and `return_contract`). Otherwise
+    /// returns `self.prompt`.
+    pub fn rendered_initial_prompt(&self) -> String {
+        match &self.context_manifest {
+            Some(manifest) => {
+                let mut effective = manifest.clone();
+                if effective.task_brief.trim().is_empty() {
+                    effective.task_brief = self.prompt.clone();
+                }
+                let rendered = effective.render_prompt();
+                if rendered.is_empty() {
+                    self.prompt.clone()
+                } else {
+                    rendered
+                }
+            }
+            None => self.prompt.clone(),
+        }
     }
 }
 

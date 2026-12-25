@@ -359,7 +359,7 @@ impl BackgroundRun {
             .as_ref()
             .and_then(|manifest| manifest.return_budget);
         let return_budget = inner
-            .return_budget()
+            .return_budget_for_parent(&self.setup.spec.parent_session_id)
             .narrowed_by(self.setup.spec.definition.return_budget)
             .narrowed_by(manifest_cap);
         let definition = {

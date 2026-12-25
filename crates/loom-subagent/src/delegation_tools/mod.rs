@@ -4,6 +4,7 @@
 //! depending on `loom-coding-agent`.
 
 use async_trait::async_trait;
+use loom_artifacts::ContextHandleRef;
 use loom_core::{CancellationToken, ErrorKind, LoomError};
 
 use crate::contracts::{ChildSessionSpec, ChildSummary, StopMode};
@@ -32,6 +33,17 @@ pub trait SubagentToolHost: Send + Sync {
 
     fn default_background(&self) -> bool {
         false
+    }
+
+    /// Verify that `caller_session_id` is authorized to grant every handle in
+    /// `context_refs` to a delegated child. Hosts with restricted child handle
+    /// scopes override this to enforce fail-closed attenuation.
+    fn authorize_context_refs(
+        &self,
+        _caller_session_id: &str,
+        _context_refs: &[ContextHandleRef],
+    ) -> Result<(), LoomError> {
+        Ok(())
     }
 
     async fn delegate_foreground(

@@ -39,6 +39,9 @@ impl SubagentHost {
         let definition = spec.definition.clone();
         let depth = spec.depth;
         let parent_session_id = spec.parent_session_id.clone();
+        if let Some(manifest) = &spec.context_manifest {
+            self.authorize_context_refs_for(&parent_session_id, &manifest.context_refs)?;
+        }
         let context = self.context_for(&parent_session_id)?;
         let status_sink = status_event_sink(context.store.clone(), parent_session_id.clone());
         // The runtime emits Started only after admission succeeds; defer the
@@ -420,12 +423,28 @@ impl SubagentHost {
             .as_ref()
             .and_then(|meta| meta.definition_spec.as_ref())
             .map(|definition| definition.name.clone());
-        let notifications = notifications_for_context(&context);
+        let def_return_budget = metadata
+            .as_ref()
+            .and_then(|meta| meta.definition_spec.as_ref())
+            .and_then(|definition| definition.return_budget);
+        let manifest_return_budget = metadata
+            .as_ref()
+            .and_then(|meta| meta.context_manifest.as_ref())
+            .and_then(|manifest| manifest.return_budget);
+        let parent_context = self
+            .context_for(&parent_session_id)
+            .unwrap_or_else(|_| context.clone());
+        let parent_blob_store = self
+            .blob_store_for_parent(&parent_session_id)
+            .unwrap_or_else(|| workspace_blob_store(&parent_context));
+        let notifications = notifications_for_context(&parent_context);
         let budget = self
             .inner
             .runtime
             .return_budget()
-            .with_blob_store(workspace_blob_store(&context));
+            .narrowed_by(def_return_budget)
+            .narrowed_by(manifest_return_budget)
+            .with_blob_store(parent_blob_store);
         let notification = loom_subagent::bound_child_notification(
             loom_subagent::ChildNotification {
                 child_session_id: child_session_id.to_string(),

@@ -595,3 +595,143 @@ fn inline_pinned_provenance_does_not_inherit_live_registry_origin_path() {
         err.message
     );
 }
+
+#[test]
+fn apply_context_budget_ceiling_clamps_keep_recent_tokens_including_zero_input_budget() {
+    use loom_session::CompactionConfig;
+
+    let mut tiny = CompactionConfig::new(200_000);
+    assert_eq!(tiny.keep_recent_tokens, 20_000);
+    crate::subagent::derive_runtime::apply_context_budget_ceiling(&mut tiny, Some(1));
+    assert_eq!(tiny.context_window, 1);
+    assert_eq!(tiny.input_budget(), 0);
+    assert_eq!(
+        tiny.keep_recent_tokens, 1,
+        "keep_recent_tokens must be clamped to 1 even when input_budget() == 0"
+    );
+
+    let mut narrowed = CompactionConfig::new(200_000);
+    crate::subagent::derive_runtime::apply_context_budget_ceiling(&mut narrowed, Some(2_800));
+    assert_eq!(narrowed.context_window, 2_800);
+    assert_eq!(narrowed.keep_recent_tokens, 1_120);
+
+    let mut disabled_keep = CompactionConfig::new(200_000);
+    disabled_keep.keep_recent_tokens = 0;
+    crate::subagent::derive_runtime::apply_context_budget_ceiling(&mut disabled_keep, Some(2_800));
+    assert_eq!(disabled_keep.context_window, 2_800);
+    assert_eq!(disabled_keep.keep_recent_tokens, 0);
+}
+
+#[tokio::test]
+async fn prepare_child_handle_scope_retries_blob_grant_persistence_after_transient_append_error() {
+    use loom_session::{EntryKind, Session, SessionEntry, SessionSummary};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailOnceAppendStore {
+        inner: Arc<dyn SessionStore>,
+        fail_next: AtomicBool,
+    }
+
+    impl SessionStore for FailOnceAppendStore {
+        fn create(&self) -> Result<Session, LoomError> {
+            self.inner.create()
+        }
+        fn load(&self, id: &str) -> Result<Session, LoomError> {
+            self.inner.load(id)
+        }
+        fn list(&self) -> Result<Vec<SessionSummary>, LoomError> {
+            self.inner.list()
+        }
+        fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(LoomError::new(
+                    ErrorKind::Internal,
+                    "transient append failure",
+                ));
+            }
+            self.inner.append(id, kind)
+        }
+        fn append_from(
+            &self,
+            id: &str,
+            parent_id: &loom_session::EntryId,
+            kind: EntryKind,
+        ) -> Result<SessionEntry, LoomError> {
+            self.inner.append_from(id, parent_id, kind)
+        }
+        fn set_leaf(&self, id: &str, leaf: &loom_session::EntryId) -> Result<(), LoomError> {
+            self.inner.set_leaf(id, leaf)
+        }
+        fn fork(&self, id: &str, entry_id: &loom_session::EntryId) -> Result<Session, LoomError> {
+            self.inner.fork(id, entry_id)
+        }
+        fn delete(&self, id: &str) -> Result<(), LoomError> {
+            self.inner.delete(id)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let backing_store: Arc<dyn SessionStore> = Arc::new(loom_testing::MemorySessionStore::new());
+    let child_session = backing_store.create().unwrap();
+    let flaky_store: Arc<dyn SessionStore> = Arc::new(FailOnceAppendStore {
+        inner: Arc::clone(&backing_store),
+        fail_next: AtomicBool::new(true),
+    });
+
+    let parent = SubagentContext {
+        workspace: ws.clone(),
+        store: Arc::clone(&flaky_store),
+        services: None,
+        provider: Arc::new(ScriptedProvider::new(vec![])),
+        provider_name: "openai".to_string(),
+        model: "test".to_string(),
+        params: ModelParams::default(),
+        config: crate::config::Config::default(),
+        session_id: "root".to_string(),
+        permission_snapshot: CodingPermissionSnapshot::new(
+            PermissionMode::new("bypass"),
+            Vec::new(),
+            PlanModeState::new(&ws, "root"),
+        ),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::default(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
+        toolkit: Toolkit::new(Vec::new(), Vec::new()),
+        hooks: HookRegistry::new(),
+        middlewares: Vec::new(),
+        context_hook: None,
+        provider_resolver: None,
+        notifications: None,
+        budget: None,
+        extension_definitions: Vec::new(),
+        model_info: None,
+        builtin_tool_names: HashSet::new(),
+        extension_hooks: HookRegistry::new(),
+        extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
+    };
+    let (_policy, scoped_store) =
+        prepare_child_handle_scope(&parent, &child_session.id, &ws, None, false);
+
+    // First put fails to persist blob_grant transiently.
+    let artifact1 = scoped_store.put(b"retry-payload".to_vec()).await.unwrap();
+    // Second put of the same content must retry and persist blob_grant.
+    let artifact2 = scoped_store.put(b"retry-payload".to_vec()).await.unwrap();
+    assert_eq!(artifact1.id, artifact2.id);
+
+    // Resume scope must now authorize the blob from the persisted blob_grant entry.
+    let (resumed_policy, _) =
+        prepare_child_handle_scope(&parent, &child_session.id, &ws, None, true);
+    assert!(
+        resumed_policy.is_allowed(&ContextHandleRef::Blob(artifact1.id)),
+        "transient append failure must not permanently suppress blob_grant persistence"
+    );
+}

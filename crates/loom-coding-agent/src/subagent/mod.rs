@@ -18,16 +18,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
+use async_trait::async_trait;
+use loom_artifacts::{BlobStore, ContextHandleRef};
 use loom_core::{
-    ErrorKind, HookRegistry, LoomError, Middleware, ModelParams, ModelProvider, PermissionBroker,
-    PromptSection, Toolkit,
+    ArtifactRef, ErrorKind, HookRegistry, LoomError, Middleware, ModelParams, ModelProvider,
+    PermissionBroker, PromptSection, Toolkit,
 };
 use loom_mcp::McpServerConfig;
 use loom_resources::{ResourceSet, ResourceSnapshotHandle};
 use loom_session::SessionStore;
 use loom_subagent::{
     ChildApprovalCleanupHook, ChildServiceGrants, DiscoveryReport, LoadedDefinition, ResolvedRule,
-    RolloutBudget, SubagentDefinition, SubagentRegistry, SubagentRuntime, TaskSpawner,
+    RolloutBudget, ScopedHandlePolicy, SubagentDefinition, SubagentRegistry, SubagentRuntime,
+    TaskSpawner,
 };
 
 use crate::config::{Config, ResolvedModel, build_catalog, discover_coding_subagents};
@@ -203,6 +206,8 @@ pub(crate) struct HostInner {
 pub(crate) struct HostContexts {
     pub(crate) root: SubagentContext,
     pub(crate) derived: HashMap<String, (u64, SubagentContext)>,
+    pub(crate) child_handle_policies: HashMap<String, (u64, ScopedHandlePolicy)>,
+    pub(crate) child_context_budgets: HashMap<String, (u64, Option<usize>)>,
     pub(crate) next_token: u64,
 }
 
@@ -242,6 +247,20 @@ impl Drop for ChildContextGuard {
                 .is_some_and(|(current, _)| *current == token)
             {
                 guard.derived.remove(&self.session_id);
+            }
+            if guard
+                .child_handle_policies
+                .get(&self.session_id)
+                .is_some_and(|(current, _)| *current == token)
+            {
+                guard.child_handle_policies.remove(&self.session_id);
+            }
+            if guard
+                .child_context_budgets
+                .get(&self.session_id)
+                .is_some_and(|(current, _)| *current == token)
+            {
+                guard.child_context_budgets.remove(&self.session_id);
             }
             drop(guard);
             if let Some(controller) = inner
@@ -302,6 +321,8 @@ impl SubagentHost {
                 contexts: StdMutex::new(HostContexts {
                     root: context,
                     derived: HashMap::new(),
+                    child_handle_policies: HashMap::new(),
+                    child_context_budgets: HashMap::new(),
                     next_token: 0,
                 }),
                 registry: StdMutex::new(registry),
@@ -341,6 +362,13 @@ impl SubagentHost {
                     }
                 }
             }));
+        let blob_weak = Arc::downgrade(&host.inner);
+        host.inner
+            .runtime
+            .set_parent_blob_store_resolver(Some(Arc::new(move |parent_session_id: &str| {
+                let inner = blob_weak.upgrade()?;
+                host_from_inner(inner).blob_store_for_parent(parent_session_id)
+            })));
         Ok(host)
     }
 
@@ -562,10 +590,12 @@ impl SubagentHost {
         Ok(base)
     }
 
-    pub(crate) fn register_child_context(
+    pub(crate) fn register_child_context_with_scope(
         &self,
         session_id: &str,
         context: SubagentContext,
+        handle_policy: ScopedHandlePolicy,
+        context_budget: Option<usize>,
     ) -> ChildContextGuard {
         let token = {
             let mut guard = self
@@ -585,6 +615,12 @@ impl SubagentHost {
             guard
                 .derived
                 .insert(session_id.to_string(), (token, context));
+            guard
+                .child_handle_policies
+                .insert(session_id.to_string(), (token, handle_policy));
+            guard
+                .child_context_budgets
+                .insert(session_id.to_string(), (token, context_budget));
             token
         };
         ChildContextGuard {
@@ -592,6 +628,148 @@ impl SubagentHost {
             session_id: session_id.to_string(),
             token: Some(token),
         }
+    }
+
+    /// Enforce fail-closed handle attenuation for delegations initiated by
+    /// `caller_session_id`. Root sessions hold ambient workspace authority;
+    /// delegated children may only grant handles they are themselves
+    /// authorized to read.
+    pub(crate) fn authorize_context_refs_for(
+        &self,
+        caller_session_id: &str,
+        context_refs: &[ContextHandleRef],
+    ) -> Result<(), LoomError> {
+        if context_refs.is_empty() {
+            return Ok(());
+        }
+        let (root_id, store, active_policy) = {
+            let guard = self
+                .inner
+                .contexts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            (
+                guard.root.session_id.clone(),
+                guard.root.store.clone(),
+                guard
+                    .child_handle_policies
+                    .get(caller_session_id)
+                    .map(|(_, policy)| policy.clone()),
+            )
+        };
+        if caller_session_id == root_id {
+            return Ok(());
+        }
+        let policy = match active_policy {
+            Some(policy) => policy,
+            None => derive::reconstruct_child_handle_policy(store.as_ref(), caller_session_id)?,
+        };
+        policy.authorize_handles(context_refs)
+    }
+
+    /// Grant `blob_id` to `parent_session_id` when it is a delegated child
+    /// session (not the root session): updates its active `ScopedHandlePolicy`
+    /// in memory and persists a trusted `blob_grant` record in its session log
+    /// so the parent child can read the spilled blob immediately and on resume.
+    pub(crate) fn grant_blob_to_parent_session(&self, parent_session_id: &str, blob_id: &str) {
+        let Ok(normalized) = loom_artifacts::normalize_blob_id(blob_id) else {
+            return;
+        };
+        let (root_id, store, active_policy) = {
+            let guard = self
+                .inner
+                .contexts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            (
+                guard.root.session_id.clone(),
+                guard.root.store.clone(),
+                guard
+                    .child_handle_policies
+                    .get(parent_session_id)
+                    .map(|(_, policy)| policy.clone()),
+            )
+        };
+        if parent_session_id == root_id {
+            return;
+        }
+        if let Some(policy) = &active_policy {
+            policy.allow_handle(ContextHandleRef::Blob(normalized.clone()));
+        }
+        if let Ok(entry) = store.append(
+            parent_session_id,
+            loom_session::EntryKind::Custom {
+                namespace: Some("subagent".to_string()),
+                data: serde_json::json!({
+                    "record": derive::BLOB_GRANT_RECORD,
+                    "blob_id": normalized,
+                }),
+            },
+        ) && let Some(policy) = &active_policy
+        {
+            policy.allow_handle(ContextHandleRef::SessionEntry(entry.id));
+        }
+    }
+
+    /// Resolve a [`BlobStore`] targeting `parent_session_id`'s workspace. When
+    /// `parent_session_id` is a non-root child session, every blob persisted
+    /// via `put` is automatically granted to `parent_session_id`.
+    pub(crate) fn blob_store_for_parent(
+        &self,
+        parent_session_id: &str,
+    ) -> Option<Arc<dyn BlobStore>> {
+        let parent_context = self
+            .context_for(parent_session_id)
+            .ok()
+            .or_else(|| self.snapshot())?;
+        let raw_store: Arc<dyn BlobStore> = match &parent_context.services {
+            Some(services) => services.blob_store_for_workspace(&parent_context.workspace),
+            None => Arc::new(crate::artifacts::FileBlobStore::for_layout(
+                &crate::config::workspace_layout(&parent_context.workspace),
+            )),
+        };
+        let root_id = self.snapshot().map(|root| root.session_id);
+        if root_id.as_deref() == Some(parent_session_id) {
+            return Some(raw_store);
+        }
+        Some(Arc::new(ParentGrantingBlobStore {
+            inner: raw_store,
+            host: Arc::downgrade(&self.inner),
+            parent_session_id: parent_session_id.to_string(),
+        }))
+    }
+
+    /// Resolve the active or persisted context token budget ceiling for
+    /// `parent_session_id`, if it is a narrowed child session.
+    pub(crate) fn parent_context_budget_for(&self, parent_session_id: &str) -> Option<usize> {
+        let (root_id, store, active_budget) = {
+            let guard = self
+                .inner
+                .contexts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            (
+                guard.root.session_id.clone(),
+                guard.root.store.clone(),
+                guard
+                    .child_context_budgets
+                    .get(parent_session_id)
+                    .map(|(_, budget)| *budget),
+            )
+        };
+        if parent_session_id == root_id {
+            return None;
+        }
+        if let Some(budget) = active_budget {
+            return budget.filter(|&b| b > 0);
+        }
+        store
+            .load(parent_session_id)
+            .ok()
+            .and_then(|session| child_metadata(&session))
+            .and_then(|meta| meta.context_manifest)
+            .and_then(|manifest| manifest.context_budget)
+            .filter(|&b| b > 0)
     }
 
     /// Check that `context` produces a valid definition registry without
@@ -623,6 +801,8 @@ impl SubagentHost {
             .unwrap_or_else(|error| error.into_inner());
         if contexts_guard.root.session_id != context.session_id {
             contexts_guard.derived.clear();
+            contexts_guard.child_handle_policies.clear();
+            contexts_guard.child_context_budgets.clear();
         }
         *registry_guard = registry;
         *report_guard = report;
@@ -658,6 +838,40 @@ impl SubagentHost {
             }
             None => Ok(false),
         }
+    }
+}
+
+/// [`BlobStore`] wrapper for spilling oversized descendant returns into the
+/// immediate parent child's workspace while granting ONLY blobs actually
+/// persisted via `put` to that parent child's handle scope and session log.
+struct ParentGrantingBlobStore {
+    inner: Arc<dyn BlobStore>,
+    host: Weak<HostInner>,
+    parent_session_id: String,
+}
+
+#[async_trait]
+impl BlobStore for ParentGrantingBlobStore {
+    async fn put(&self, bytes: Vec<u8>) -> Result<ArtifactRef, LoomError> {
+        let stored = self.inner.put(bytes).await?;
+        if let Some(inner) = self.host.upgrade() {
+            host_from_inner(inner)
+                .grant_blob_to_parent_session(&self.parent_session_id, &stored.id);
+        }
+        Ok(stored)
+    }
+
+    async fn len(&self, artifact: &ArtifactRef) -> Result<u64, LoomError> {
+        self.inner.len(artifact).await
+    }
+
+    async fn read(
+        &self,
+        artifact: &ArtifactRef,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>, LoomError> {
+        self.inner.read(artifact, offset, limit).await
     }
 }
 

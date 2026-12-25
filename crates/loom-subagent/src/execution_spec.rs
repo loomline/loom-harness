@@ -141,6 +141,21 @@ pub fn build_agent_path(
     }
 }
 
+/// Narrow an optional context token budget monotonically.
+///
+/// `None` and `Some(0)` leave the parent's ceiling unchanged; positive values
+/// can only tighten an existing ceiling, never widen it.
+pub fn narrow_context_budget(parent: Option<usize>, child: Option<usize>) -> Option<usize> {
+    let parent = parent.filter(|&budget| budget > 0);
+    let child = child.filter(|&budget| budget > 0);
+    match (parent, child) {
+        (Some(p), Some(c)) => Some(p.min(c)),
+        (Some(p), None) => Some(p),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
 /// Authority and execution derivation contract for a single child session.
 #[derive(Clone)]
 pub struct ChildExecutionSpec {
@@ -156,6 +171,7 @@ pub struct ChildExecutionSpec {
     pub handle_policy: ScopedHandlePolicy,
     pub context_manifest: ChildContextManifest,
     pub definition: SubagentDefinition,
+    pub context_budget: Option<usize>,
     pub return_budget: ReturnBudget,
 }
 
@@ -173,7 +189,10 @@ impl ChildExecutionSpec {
     ) -> Self {
         let workspace_root = permission_snapshot.workspace_root().map(Path::to_path_buf);
         let handle_policy = ScopedHandlePolicy::from_manifest(Some(&context_manifest));
-        let return_budget = ReturnBudget::default().narrowed_by(context_manifest.return_budget);
+        let context_budget = narrow_context_budget(None, context_manifest.context_budget);
+        let return_budget = ReturnBudget::default()
+            .narrowed_by(definition.return_budget)
+            .narrowed_by(context_manifest.return_budget);
         Self {
             child_session_id: child_session_id.into(),
             parent_session_id: parent_session_id.into(),
@@ -187,6 +206,7 @@ impl ChildExecutionSpec {
             handle_policy,
             context_manifest,
             definition,
+            context_budget,
             return_budget,
         }
     }
@@ -211,17 +231,24 @@ impl ChildExecutionSpec {
         self
     }
 
+    pub fn with_context_budget(mut self, budget: Option<usize>) -> Self {
+        self.context_budget = narrow_context_budget(budget, self.context_manifest.context_budget);
+        self
+    }
+
     pub fn with_return_budget(mut self, budget: ReturnBudget) -> Self {
-        self.return_budget = budget.narrowed_by(self.context_manifest.return_budget);
+        self.return_budget = budget
+            .narrowed_by(self.definition.return_budget)
+            .narrowed_by(self.context_manifest.return_budget);
         self
     }
 
     /// Derive an execution spec for a grandchild session.
     ///
-    /// Enforces depth bounds, narrows permission mode and return budget,
-    /// resets interactive service grants to deny-all via
-    /// [`ChildServiceGrants::for_grandchild`], and seeds a fresh
-    /// non-transitive [`ScopedHandlePolicy`] exclusively from `manifest`.
+    /// Enforces depth bounds, narrows permission mode, context budget, and
+    /// return budget, resets interactive service grants to deny-all via
+    /// [`ChildServiceGrants::for_grandchild`], and enforces fail-closed handle
+    /// attenuation via [`ScopedHandlePolicy::try_for_grandchild`].
     pub fn derive_grandchild(
         &self,
         grandchild_session_id: impl Into<String>,
@@ -242,8 +269,12 @@ impl ChildExecutionSpec {
         let narrowed_snapshot = self
             .permission_snapshot
             .narrowed_by_mode(definition.permission_mode.as_ref());
-        let handle_policy = self.handle_policy.for_grandchild(Some(&manifest));
-        let return_budget = self.return_budget.narrowed_by(manifest.return_budget);
+        let handle_policy = self.handle_policy.try_for_grandchild(Some(&manifest))?;
+        let context_budget = narrow_context_budget(self.context_budget, manifest.context_budget);
+        let return_budget = self
+            .return_budget
+            .narrowed_by(definition.return_budget)
+            .narrowed_by(manifest.return_budget);
         let agent_path = self.agent_path.as_deref().map(|parent_path| {
             let segment = (!definition.name.trim().is_empty()).then_some(definition.name.as_str());
             build_agent_path(Some(parent_path), segment, &grandchild_id)
@@ -261,6 +292,7 @@ impl ChildExecutionSpec {
             handle_policy,
             context_manifest: manifest,
             definition,
+            context_budget,
             return_budget,
         })
     }

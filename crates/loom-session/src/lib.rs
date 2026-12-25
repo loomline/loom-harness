@@ -61,8 +61,8 @@ pub use metadata::{
 pub use microcompact::{
     DEFAULT_MICROCOMPACT_KEEP_BATCHES, DEFAULT_MICROCOMPACT_KEEP_TURNS,
     DEFAULT_MICROCOMPACT_MAX_TOOL_RESULT_CHARS, DEFAULT_MICROCOMPACT_MIN_SAVINGS_TOKENS,
-    MicroCompactionConfig, MicroCompactionOutcome, microcompact_messages,
-    microcompact_tool_batches,
+    MicroCompactionConfig, MicroCompactionOutcome, index_tool_result_entry_ids,
+    microcompact_messages, microcompact_tool_batches,
 };
 pub use projections::{
     AuditProjection, ClientProjection, ModelProjection, project_audit, project_client,

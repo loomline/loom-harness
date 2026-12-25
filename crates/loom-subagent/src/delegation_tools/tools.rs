@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::contracts::{ChildSessionMode, ChildSessionSpec, StopMode};
 use crate::definition::SubagentDefinition;
+use crate::manifest::ScopedHandlePolicy;
 use crate::runner::SubagentProgress;
 use crate::runtime::SendInputOutcome;
 use crate::tools::DELEGATE_TOOL_NAME;
@@ -59,6 +60,8 @@ struct DelegateArgs {
     #[serde(default)]
     return_contract: Option<String>,
     #[serde(default)]
+    context_budget: Option<usize>,
+    #[serde(default)]
     return_budget: Option<usize>,
 }
 
@@ -68,6 +71,7 @@ pub struct DelegateTool {
     host: Arc<dyn SubagentToolHost>,
     depth: usize,
     parent_session_id: Option<String>,
+    caller_handle_policy: Option<ScopedHandlePolicy>,
     description: String,
 }
 
@@ -86,6 +90,7 @@ impl DelegateTool {
             host,
             depth,
             parent_session_id: None,
+            caller_handle_policy: None,
             description,
         }
     }
@@ -97,6 +102,13 @@ impl DelegateTool {
 
     pub fn with_parent_session(mut self, session_id: impl Into<String>) -> Self {
         self.parent_session_id = Some(session_id.into());
+        self
+    }
+
+    /// Constrain `context_refs` granted by this tool instance to handles
+    /// authorized by `policy` (fail-closed attenuation for nested subagents).
+    pub fn with_caller_handle_policy(mut self, policy: ScopedHandlePolicy) -> Self {
+        self.caller_handle_policy = Some(policy);
         self
     }
 
@@ -127,6 +139,7 @@ impl Tool for DelegateTool {
                 "constraints": { "type": "array", "items": { "type": "string" } },
                 "completion_criteria": { "type": "array", "items": { "type": "string" } },
                 "return_contract": { "type": "string" },
+                "context_budget": { "type": "integer", "minimum": 1, "description": "Optional input context token budget cap narrowing the child's effective context window." },
                 "return_budget": { "type": "integer", "minimum": 1 }
             },
             "required": ["prompt", "subagent"]
@@ -184,6 +197,21 @@ impl Tool for DelegateTool {
                 }
             }
         }
+        let parent_session_id = self
+            .parent_session_id
+            .clone()
+            .unwrap_or_else(|| self.host.parent_session_id());
+        if let Some(policy) = &self.caller_handle_policy
+            && let Err(error) = policy.authorize_handles(&parsed_refs)
+        {
+            return ToolResult::with_error(error.clone(), format!("delegation failed: {error}"));
+        }
+        if let Err(error) = self
+            .host
+            .authorize_context_refs(&parent_session_id, &parsed_refs)
+        {
+            return ToolResult::with_error(error.clone(), format!("delegation failed: {error}"));
+        }
         let mut manifest = crate::manifest::ChildContextManifest::new(&args.prompt)
             .with_context_refs(parsed_refs)
             .with_constraints(args.constraints)
@@ -191,13 +219,12 @@ impl Tool for DelegateTool {
         if let Some(contract) = args.return_contract {
             manifest = manifest.with_return_contract(contract);
         }
+        if let Some(budget) = args.context_budget {
+            manifest = manifest.with_context_budget(budget);
+        }
         if let Some(budget) = args.return_budget {
             manifest = manifest.with_return_budget(budget);
         }
-        let parent_session_id = self
-            .parent_session_id
-            .clone()
-            .unwrap_or_else(|| self.host.parent_session_id());
         let depth = self.depth + 1;
         let spec = ChildSessionSpec::new(parent_session_id, ChildSessionMode::Fresh)
             .with_name(brief_name(&args.prompt))

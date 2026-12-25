@@ -388,7 +388,8 @@ impl SubagentRuntime {
 
         let manifest_cap = context_manifest.as_ref().and_then(|m| m.return_budget);
         let return_budget = self
-            .return_budget()
+            .inner
+            .return_budget_for_parent(&spec.parent_session_id)
             .narrowed_by(definition.return_budget)
             .narrowed_by(manifest_cap);
         let final_state = state_for_result(&result, stop_mode);
@@ -432,6 +433,8 @@ impl SubagentRuntime {
                         result.final_text = bounded.text.clone();
                         envelope.summary = bounded.text;
                         result.diff_summary = None;
+                        result.spilled_artifact = bounded.artifact;
+                        result.spilled_original_chars = Some(bounded.original_chars);
                     }
                 }
                 result.envelope = Some(envelope);

@@ -328,9 +328,61 @@ impl ScopedHandlePolicy {
 
     /// Derive a strictly non-transitive policy for a grandchild session.
     /// Even if the immediate child could read parent handles, the grandchild
-    /// receives only handles explicitly re-granted in `manifest.context_refs`.
+    /// receives only handles explicitly re-granted in `manifest.context_refs`
+    /// that are also authorized for this caller policy (intersection, never
+    /// widening). Use [`Self::try_for_grandchild`] to reject unauthorized
+    /// grants fail-closed with [`ErrorKind::Permission`].
     pub fn for_grandchild(&self, manifest: Option<&ChildContextManifest>) -> Self {
-        Self::from_manifest(manifest)
+        let mut allowed = HashSet::new();
+        if let Some(manifest) = manifest {
+            for handle in &manifest.context_refs {
+                let normalized = normalize_handle(handle.clone());
+                if self.is_allowed(&normalized) {
+                    allowed.insert(normalized);
+                }
+            }
+        }
+        Self {
+            allowed: Arc::new(Mutex::new(allowed)),
+        }
+    }
+
+    /// Authorize every handle in `handles` against this caller policy,
+    /// failing closed with [`ErrorKind::Permission`] on the first unauthorized
+    /// handle so a child can never widen handle privileges when delegating.
+    pub fn authorize_handles(&self, handles: &[ContextHandleRef]) -> Result<(), LoomError> {
+        for handle in handles {
+            let normalized = normalize_handle(handle.clone());
+            if !self.is_allowed(&normalized) {
+                return Err(LoomError::new(
+                    ErrorKind::Permission,
+                    format!(
+                        "caller session is not authorized to grant handle {}",
+                        normalized.canonical()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Authorize every handle requested in `manifest.context_refs` against
+    /// this caller policy.
+    pub fn authorize_manifest(&self, manifest: &ChildContextManifest) -> Result<(), LoomError> {
+        self.authorize_handles(&manifest.context_refs)
+    }
+
+    /// Derive a strictly non-transitive policy for a grandchild session,
+    /// failing closed with [`ErrorKind::Permission`] if `manifest.context_refs`
+    /// requests any handle not authorized for this caller policy.
+    pub fn try_for_grandchild(
+        &self,
+        manifest: Option<&ChildContextManifest>,
+    ) -> Result<Self, LoomError> {
+        if let Some(manifest) = manifest {
+            self.authorize_manifest(manifest)?;
+        }
+        Ok(Self::from_manifest(manifest))
     }
 
     /// Record a handle created by or explicitly authorized for the child.
@@ -369,10 +421,18 @@ impl ScopedHandlePolicy {
     }
 }
 
+/// Observer invoked whenever [`ScopedBlobStore::put`] persists a new blob.
+///
+/// Hosts can use this seam to record trusted child-created blob grants in
+/// session metadata so resumed child sessions authorize genuinely created
+/// blobs without regex-scanning raw message or tool output text.
+pub type BlobPutObserver = Arc<dyn Fn(&ArtifactRef) + Send + Sync>;
+
 /// Fail-closed [`BlobStore`] wrapper enforcing a [`ScopedHandlePolicy`].
 ///
-/// - [`BlobStore::put`] delegates to the inner store and automatically
-///   authorizes the stored blob id in the child's [`ScopedHandlePolicy`].
+/// - [`BlobStore::put`] delegates to the inner store, automatically authorizes
+///   the stored blob id in the child's [`ScopedHandlePolicy`], and notifies
+///   any installed [`BlobPutObserver`].
 /// - [`BlobStore::len`] and [`BlobStore::read`] normalize `artifact.id` and
 ///   reject any unauthorized blob with [`ErrorKind::Permission`] before
 ///   touching the backing store.
@@ -380,19 +440,30 @@ impl ScopedHandlePolicy {
 pub struct ScopedBlobStore {
     inner: Arc<dyn BlobStore>,
     policy: ScopedHandlePolicy,
+    on_put: Option<BlobPutObserver>,
 }
 
 impl fmt::Debug for ScopedBlobStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScopedBlobStore")
             .field("policy", &self.policy)
+            .field("has_on_put", &self.on_put.is_some())
             .finish()
     }
 }
 
 impl ScopedBlobStore {
     pub fn new(inner: Arc<dyn BlobStore>, policy: ScopedHandlePolicy) -> Self {
-        Self { inner, policy }
+        Self {
+            inner,
+            policy,
+            on_put: None,
+        }
+    }
+
+    pub fn with_on_put(mut self, observer: BlobPutObserver) -> Self {
+        self.on_put = Some(observer);
+        self
     }
 
     pub fn policy(&self) -> &ScopedHandlePolicy {
@@ -429,6 +500,9 @@ impl BlobStore for ScopedBlobStore {
         let stored = self.inner.put(bytes).await?;
         self.policy
             .allow_handle(ContextHandleRef::Blob(stored.id.clone()));
+        if let Some(on_put) = &self.on_put {
+            on_put(&stored);
+        }
         Ok(stored)
     }
 
@@ -491,6 +565,11 @@ impl ScopedHandleReader {
             session_store,
             policy,
         }
+    }
+
+    pub fn with_on_blob_put(mut self, observer: BlobPutObserver) -> Self {
+        self.blob_store = self.blob_store.with_on_put(observer);
+        self
     }
 
     pub fn policy(&self) -> &ScopedHandlePolicy {

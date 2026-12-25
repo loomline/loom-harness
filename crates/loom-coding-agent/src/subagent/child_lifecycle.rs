@@ -58,6 +58,7 @@ pub(crate) struct ChildModelHandles {
     pub(crate) config: config::Config,
     pub(crate) services: Option<crate::session::SessionServices>,
     pub(crate) provider_name: Arc<RwLock<String>>,
+    pub(crate) context_budget: Option<usize>,
 }
 
 impl ChildModelHandles {
@@ -99,11 +100,16 @@ impl ChildModelHandles {
             .media_capabilities
             .write()
             .unwrap_or_else(|e| e.into_inner()) = model_info.effective_capabilities().clone();
+        let mut next_compaction =
+            config::compaction_config_for_model_info(&model_info, &self.config);
+        super::derive_runtime::apply_context_budget_ceiling(
+            &mut next_compaction,
+            self.context_budget,
+        );
         *self
             .compaction_config
             .write()
-            .unwrap_or_else(|e| e.into_inner()) =
-            config::compaction_config_for_model_info(&model_info, &self.config);
+            .unwrap_or_else(|e| e.into_inner()) = next_compaction;
         if let Some((provider, params)) = target_provider {
             let new_summarizer: Arc<dyn Summarizer> = match &self.services {
                 Some(services) => {
@@ -521,6 +527,7 @@ impl SubagentHost {
         media_capabilities: Arc<RwLock<ModelCapabilities>>,
         compaction_config: Arc<RwLock<CompactionConfig>>,
         summarizer: Arc<RwLock<Arc<dyn Summarizer>>>,
+        context_budget: Option<usize>,
     ) -> ChildModelHandles {
         ChildModelHandles {
             media_capabilities,
@@ -530,6 +537,7 @@ impl SubagentHost {
             config: context.config.clone(),
             services: context.services.clone(),
             provider_name: Arc::new(RwLock::new(context.provider_name.clone())),
+            context_budget,
         }
     }
 }

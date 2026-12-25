@@ -110,7 +110,12 @@ fn context_registry_guard_and_root_session_change_cleanup() {
     let root = host.context().unwrap();
     let mut child = root.clone();
     child.session_id = "child-x".to_string();
-    let guard = host.register_child_context("child-x", child);
+    let guard = host.register_child_context_with_scope(
+        "child-x",
+        child,
+        loom_subagent::ScopedHandlePolicy::new(),
+        None,
+    );
     assert_eq!(derived_len(&host), 1);
     assert_eq!(host.context_for("child-x").unwrap().session_id, "child-x");
     drop(guard);
@@ -119,7 +124,12 @@ fn context_registry_guard_and_root_session_change_cleanup() {
     assert_eq!(host.context_for(&root_id).unwrap().session_id, root_id);
     let mut child = root.clone();
     child.session_id = "child-y".to_string();
-    let guard = host.register_child_context("child-y", child);
+    let guard = host.register_child_context_with_scope(
+        "child-y",
+        child,
+        loom_subagent::ScopedHandlePolicy::new(),
+        None,
+    );
     assert_eq!(derived_len(&host), 1);
     let mut new_root = root.clone();
     new_root.session_id = "new-root".to_string();
