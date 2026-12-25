@@ -288,6 +288,9 @@ async fn foreground_delegate_single_spills_original_payload_under_tight_return_b
         ) -> Result<Vec<u8>, LoomError> {
             self.inner.read(artifact, offset, limit).await
         }
+        async fn erase(&self, id: &str) -> Result<bool, LoomError> {
+            self.inner.erase(id).await
+        }
     }
 
     let blobs = Arc::new(CountingBlobStore {

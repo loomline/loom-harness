@@ -78,6 +78,7 @@ impl ProjectionLedger {
         self.epoch_reason = reason;
         self.pending_switch_reason = Some(reason);
         self.frozen_overrides.clear();
+        self.last_stable_prefix_bytes.clear();
         self.last_leaf_id = None;
         self.s1_compaction_entry_id = None;
         self.catalog_generation = None;

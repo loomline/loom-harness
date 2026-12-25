@@ -11,6 +11,7 @@ pub mod activation;
 pub mod build;
 pub mod commands;
 pub mod compaction;
+pub mod erasure;
 pub mod extensions;
 pub(crate) mod extensions_load;
 pub mod hooks;
@@ -78,6 +79,7 @@ pub use compaction::{
     RuntimeCompactionHandler, latest_relevant_usage, latest_relevant_usage_and_delta,
     should_compact_for_threshold,
 };
+pub use erasure::{SecurityErasureReport, SecurityErasureRequest};
 pub use hooks::{
     BaseToolsProvider, CommandHandler, CommandHandlerFn, HostUiDescriptorsProvider,
     PromptAssembler, PromptContext, ProviderPolicy, RuntimeHooks, RuntimeHooks as SessionHooks,
@@ -994,6 +996,7 @@ impl RuntimeSession {
             return;
         }
         self.shutdown_called = true;
+        self.skill_load_cache.clear();
         #[cfg(feature = "mcp")]
         if let Some(mcp) = &mut self.mcp {
             mcp.shutdown();

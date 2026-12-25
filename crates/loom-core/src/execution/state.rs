@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::artifact::ArtifactRef;
 use crate::error::LoomError;
+use crate::message::ToolResult;
 
 use super::identity::CommitSeq;
 
@@ -509,6 +510,23 @@ fn apply_operation(
     Ok(())
 }
 
+type PostDeliveryCallback = Box<dyn FnOnce(&ToolResult) + Send>;
+
+/// One-shot post-delivery callbacks collected during a tool execution and
+/// invoked only once the call's outcome is committed and delivered.
+#[derive(Default)]
+pub(crate) struct PostDeliveryCallbacks(Vec<PostDeliveryCallback>);
+
+impl PostDeliveryCallbacks {
+    pub(crate) fn run(self, result: &ToolResult) {
+        for callback in self.0 {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                callback(result);
+            }));
+        }
+    }
+}
+
 /// Private per-operation overlay over an immutable [`StateAccessor`] snapshot.
 ///
 /// Reads observe the committed snapshot plus this operation's own uncommitted
@@ -517,16 +535,23 @@ fn apply_operation(
 pub struct EffectCollector {
     snapshot: Arc<dyn StateAccessor>,
     inner: Arc<Mutex<ExecutionEffects>>,
+    post_delivery: Arc<Mutex<Vec<PostDeliveryCallback>>>,
 }
 
 impl fmt::Debug for EffectCollector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let callbacks = self
+            .post_delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
         f.debug_struct("EffectCollector")
             .field("deltas", &guard.state.len())
             .field("artifacts", &guard.artifacts.len())
             .field("end_invocation", &guard.end_invocation)
             .field("suspended", &guard.suspension.is_some())
+            .field("post_delivery_callbacks", &callbacks)
             .finish()
     }
 }
@@ -536,6 +561,7 @@ impl EffectCollector {
         Self {
             snapshot,
             inner: Arc::new(Mutex::new(ExecutionEffects::default())),
+            post_delivery: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -615,6 +641,25 @@ impl EffectCollector {
             .is_some()
     }
 
+    pub fn on_result_delivered(&self, callback: impl FnOnce(&ToolResult) + Send + 'static) {
+        self.post_delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Box::new(callback));
+    }
+
+    pub(crate) fn discard_post_delivery(&self) {
+        self.post_delivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub(crate) fn take_post_delivery(&self) -> PostDeliveryCallbacks {
+        let mut guard = self.post_delivery.lock().unwrap_or_else(|e| e.into_inner());
+        PostDeliveryCallbacks(std::mem::take(&mut *guard))
+    }
+
     pub fn take_effects(&self) -> ExecutionEffects {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
@@ -623,6 +668,8 @@ impl EffectCollector {
     pub fn discard(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         *guard = ExecutionEffects::default();
+        drop(guard);
+        self.discard_post_delivery();
     }
 }
 

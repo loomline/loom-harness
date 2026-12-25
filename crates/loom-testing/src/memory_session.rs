@@ -7,6 +7,10 @@ use loom_session::commit::{
     BranchId, CommitReceipt, CommitRecord, DEFAULT_BRANCH_ID, DurabilityLevel, WriterLease,
 };
 use loom_session::entry::{EntryId, EntryKind, SessionEntry};
+use loom_session::erasure::{
+    EntryErasureRequest, EntryErasureResult, apply_erasure_in_memory, validate_erasure_request,
+    validate_erasure_targets,
+};
 use loom_session::session::Session;
 use loom_session::store::{SessionStore, SessionSummary, validate_session_id};
 
@@ -530,6 +534,61 @@ impl SessionStore for MemorySessionStore {
             DurabilityLevel::Process,
         )?;
         Ok(receipt.entries.pop())
+    }
+
+    fn preflight_erasure(
+        &self,
+        id: &str,
+        lease: Option<&WriterLease>,
+        request: &EntryErasureRequest,
+    ) -> Result<(), LoomError> {
+        validate_session_id(id)?;
+        let validated = validate_erasure_request(request)?;
+        let mut state = self.lock();
+        let session = Self::session_mut(&mut state, id)?;
+        let _ = session.check_authority(id, lease)?;
+        validate_erasure_targets(&session.entries, &validated.entry_ids)
+    }
+
+    fn erase_entries(
+        &self,
+        id: &str,
+        lease: Option<&WriterLease>,
+        request: EntryErasureRequest,
+    ) -> Result<EntryErasureResult, LoomError> {
+        validate_session_id(id)?;
+        let validated = validate_erasure_request(&request)?;
+        let mut state = self.lock();
+        let session = Self::session_mut(&mut state, id)?;
+        let epoch = session.check_authority(id, lease)?;
+        apply_erasure_in_memory(
+            &mut session.entries,
+            &mut session.commits,
+            &validated.entry_ids,
+            &validated.blob_ids,
+        )?;
+        let branch = session.branch_id.clone();
+        let mut receipt = session.commit(
+            epoch,
+            &branch,
+            vec![EntryKind::SecurityErasure {
+                reason: validated.reason,
+                erased_entry_ids: validated.entry_ids.clone(),
+                erased_blob_ids: validated.blob_ids.clone(),
+                erased_at_ms: validated.erased_at_ms,
+            }],
+            None,
+            DurabilityLevel::PowerLoss,
+        )?;
+        let audit_entry = receipt
+            .entries
+            .pop()
+            .expect("security erasure audit entry committed");
+        Ok(EntryErasureResult {
+            audit_entry,
+            erased_entry_ids: validated.entry_ids,
+            erased_blob_ids: validated.blob_ids,
+        })
     }
 
     fn delete(&self, id: &str) -> Result<(), LoomError> {

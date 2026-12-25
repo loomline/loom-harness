@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::artifact::ArtifactRef;
 use crate::cancellation::CancellationToken;
-use crate::message::AgentInput;
+use crate::message::{AgentInput, ToolResult};
 
 use super::control::{Deadline, ExecutionControl, TraceContext};
 use super::identity::CommitSeq;
@@ -243,6 +243,13 @@ impl Context {
 
     pub fn request_end_invocation(&self) {
         self.effects.request_end_invocation();
+    }
+
+    /// Register a callback invoked with the final post-middleware,
+    /// post-`after_tool_call` [`ToolResult`] only when this operation settles
+    /// cleanly (never on timeout, cancellation, panic, suspension, or hook error).
+    pub fn on_result_delivered(&self, callback: impl FnOnce(&ToolResult) + Send + 'static) {
+        self.effects.on_result_delivered(callback);
     }
 
     pub fn take_effects(&self) -> ExecutionEffects {

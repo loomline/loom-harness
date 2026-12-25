@@ -8,6 +8,7 @@ use loom_core::{CommitSeq, LoomError};
 
 use crate::commit::{CommitReceipt, DEFAULT_BRANCH_ID, DurabilityLevel, WriterLease};
 use crate::entry::{EntryId, EntryKind, SessionEntry};
+use crate::erasure::{EntryErasureRequest, EntryErasureResult};
 use crate::session::Session;
 
 pub use file::FileSessionStore;
@@ -191,6 +192,34 @@ pub trait SessionStore: Send + Sync {
             entries: committed,
         })
     }
+    /// Validate that this store supports security erasure, that `lease` holds
+    /// commit authority for session `id`, and that all targets in `request` are
+    /// valid before any external side effects (such as blob deletion) run.
+    fn preflight_erasure(
+        &self,
+        _id: &str,
+        _lease: Option<&WriterLease>,
+        _request: &EntryErasureRequest,
+    ) -> Result<(), LoomError> {
+        Err(LoomError::session(
+            "security entry erasure is not supported by this store",
+        ))
+    }
+
+    /// Permanently redact targeted entries in session `id` and append a durable
+    /// [`EntryKind::SecurityErasure`] audit record (respecting any active
+    /// writer lease). Stores that do not implement security erasure fail closed.
+    fn erase_entries(
+        &self,
+        _id: &str,
+        _lease: Option<&WriterLease>,
+        _request: EntryErasureRequest,
+    ) -> Result<EntryErasureResult, LoomError> {
+        Err(LoomError::session(
+            "security entry erasure is not supported by this store",
+        ))
+    }
+
     /// Delete a session and its history. Stores that cannot delete sessions
     /// inherit this default error so existing mocks keep compiling.
     fn delete(&self, _id: &str) -> Result<(), LoomError> {

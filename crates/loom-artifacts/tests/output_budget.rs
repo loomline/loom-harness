@@ -214,19 +214,169 @@ fn over_budget_stores_original_content_and_reports_artifact() {
 }
 
 #[test]
-fn store_error_is_reported_in_note() {
+fn store_error_preserves_untruncated_output_and_records_spill_error_metadata() {
+    let original_text = "BEGIN_SENTINEL_0123456789_END_SENTINEL";
+    let original = ToolResult::text(original_text);
     let out = block_on(apply_output_budget(
-        ToolResult::text("0123456789"),
+        original.clone(),
         "c1",
         "big",
         4,
         Some(&FailingStore),
     ));
+    assert!(
+        !out.is_error,
+        "spill failure must not turn tool output into tool error"
+    );
     assert_eq!(
-        out.content[1],
-        ContentBlock::text(
-            "\n[output truncated: showing 4 of 10 chars; artifact store error: disk full]"
-        )
+        out.content, original.content,
+        "full untruncated content must survive intact when BlobStore::put fails"
+    );
+    let metadata = out
+        .structured_output
+        .as_ref()
+        .expect("spill error metadata must be recorded in structured_output");
+    let spill_error = &metadata["output_budget_spill_error"];
+    assert_eq!(spill_error["truncated"], json!(false));
+    assert_eq!(
+        spill_error["total_chars"],
+        json!(original_text.chars().count())
+    );
+    assert_eq!(spill_error["max_output_chars"], json!(4));
+    assert!(
+        spill_error["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("disk full")),
+        "expected disk full error in metadata: {spill_error}"
+    );
+}
+
+#[test]
+fn store_error_preserves_existing_structured_output_and_agent_receives_full_payload() {
+    let original_text = "alpha_0123456789_omega";
+    let existing = ToolResult::text(original_text).with_structured_output(json!({"rows": 3}));
+    let out = block_on(apply_output_budget(
+        existing.clone(),
+        "c2",
+        "query",
+        6,
+        Some(&FailingStore),
+    ));
+    assert_eq!(out.content, existing.content);
+    let meta = out.structured_output.as_ref().expect("structured_output");
+    assert_eq!(meta["rows"], json!(3));
+    assert_eq!(meta["output_budget_spill_error"]["truncated"], json!(false));
+    assert!(
+        meta["output_budget_spill_error"]["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("disk full"))
+    );
+
+    // End-to-end through Agent + OutputBudgetMiddleware with FailingStore:
+    // the second model request receives the full 100-char payload intact.
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("call-fail-store", "big", json!({})),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let agent = Agent::builder(provider.clone(), "test-model")
+        .tool(Arc::new(BigTool))
+        .middleware(Arc::new(OutputBudgetMiddleware::new(
+            OutputBudgetConfig::new(20),
+            Some(Arc::new(FailingStore)),
+        )))
+        .build();
+
+    let events = block_on(
+        agent
+            .start(vec![], "go", CancellationToken::new())
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    );
+    let end_result = events.iter().find_map(|event| match event {
+        AgentEvent::ToolExecutionEnd {
+            tool_call_id,
+            result,
+            ..
+        } if tool_call_id == "call-fail-store" => Some(result.clone()),
+        _ => None,
+    });
+    let end_result = end_result.expect("ToolExecutionEnd event");
+    assert_eq!(
+        end_result.content,
+        vec![ContentBlock::text("x".repeat(100))]
+    );
+    assert!(
+        end_result
+            .structured_output
+            .as_ref()
+            .and_then(|v| v["output_budget_spill_error"]["error"].as_str())
+            .is_some_and(|msg| msg.contains("disk full"))
+    );
+
+    let requests = provider.requests();
+    let delivered = requests[1]
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            ContentBlock::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } if tool_call_id == "call-fail-store" => Some(content.clone()),
+            _ => None,
+        })
+        .expect("tool result in second request");
+    assert_eq!(delivered, vec![ContentBlock::text("x".repeat(100))]);
+}
+
+#[test]
+fn store_error_preserves_non_object_structured_output_and_mixed_content_blocks() {
+    let media = ContentBlock::Media {
+        kind: MediaKind::Image,
+        media_type: "image/png".to_string(),
+        source: MediaSource::Base64 {
+            data: "ABCD".repeat(10),
+        },
+        name: Some("shot.png".to_string()),
+    };
+    let custom = ContentBlock::custom("citation", json!({"source": "doc-1"}));
+    let original = ToolResult {
+        content: vec![
+            ContentBlock::text("FULL_MIXED_PAYLOAD_0123456789"),
+            media,
+            custom,
+        ],
+        is_error: false,
+        error: None,
+        structured_output: Some(json!([1, 2, 3])),
+    };
+
+    let out = block_on(apply_output_budget(
+        original.clone(),
+        "c-mixed",
+        "mixed",
+        5,
+        Some(&FailingStore),
+    ));
+    assert!(!out.is_error);
+    assert_eq!(
+        out.content, original.content,
+        "all original mixed Text + Media + Custom blocks must survive intact"
+    );
+    let meta = out
+        .structured_output
+        .as_ref()
+        .expect("structured_output must be present");
+    assert_eq!(meta["value"], json!([1, 2, 3]));
+    assert_eq!(meta["output_budget_spill_error"]["truncated"], json!(false));
+    assert!(
+        meta["output_budget_spill_error"]["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("disk full"))
     );
 }
 
@@ -546,6 +696,10 @@ impl BlobStore for ShaStore {
         limit: usize,
     ) -> Result<Vec<u8>, LoomError> {
         self.inner.read(artifact, offset, limit).await
+    }
+
+    async fn erase(&self, id: &str) -> Result<bool, LoomError> {
+        self.inner.erase(id).await
     }
 }
 

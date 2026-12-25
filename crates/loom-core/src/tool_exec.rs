@@ -10,7 +10,8 @@ use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::execution::{
     Deadline, EffectCommitPort, ExecutionEffects, ExecutionFrame, ExecutionRef, InvocationContext,
-    OperationCommitPort, OperationKind, ToolResumeContext, canonical_arguments_digest,
+    OperationCommitPort, OperationKind, PostDeliveryCallbacks, ToolResumeContext,
+    canonical_arguments_digest,
 };
 use crate::guard::{guard_hook, guard_sync, guarded};
 use crate::hooks::{HookRegistry, ToolCallContext, ToolCallPayload, ToolGate};
@@ -44,6 +45,7 @@ pub(crate) enum ToolOutcome {
     Done {
         result: ToolResult,
         effects: Box<ExecutionEffects>,
+        post_delivery: PostDeliveryCallbacks,
     },
     Cancelled,
 }
@@ -603,6 +605,7 @@ async fn execute_tool_call_inner(
                     format!("tool metadata error: {error}"),
                 ),
                 effects: Box::default(),
+                post_delivery: PostDeliveryCallbacks::default(),
             };
         }
     };
@@ -782,6 +785,7 @@ async fn execute_tool_call_inner(
     }
 
     let is_suspended = finished && body_ran && op_ctx.collector().has_suspension();
+    let mut after_hook_ok = true;
     if finished && body_ran && !is_suspended {
         // Hooks observe the context the body executed with, including any
         // middleware rewrite, and never run for short-circuited or suspended
@@ -799,6 +803,7 @@ async fn execute_tool_call_inner(
                         format!("tool metadata error: {error}"),
                     ),
                     effects: Box::default(),
+                    post_delivery: PostDeliveryCallbacks::default(),
                 };
             }
         };
@@ -833,6 +838,8 @@ async fn execute_tool_call_inner(
         match hook_outcome {
             AfterHookOutcome::Done(Ok(())) => {}
             AfterHookOutcome::Done(Err(e)) => {
+                after_hook_ok = false;
+                op_ctx.collector().discard_post_delivery();
                 result = ToolResult::with_error(e.clone(), format!("tool hook error: {e}"));
             }
             AfterHookOutcome::Cancelled => {
@@ -855,6 +862,7 @@ async fn execute_tool_call_inner(
                         format!("tool timed out after {}s", d.as_secs_f64()),
                     ),
                     effects: Box::default(),
+                    post_delivery: PostDeliveryCallbacks::default(),
                 };
             }
         }
@@ -863,6 +871,13 @@ async fn execute_tool_call_inner(
             return ToolOutcome::Cancelled;
         }
     }
+
+    let post_delivery = if finished && body_ran && !is_suspended && after_hook_ok {
+        op_ctx.collector().take_post_delivery()
+    } else {
+        op_ctx.collector().discard_post_delivery();
+        PostDeliveryCallbacks::default()
+    };
 
     let mut effects = if finished && body_ran {
         op_ctx.take_effects()
@@ -886,5 +901,6 @@ async fn execute_tool_call_inner(
     ToolOutcome::Done {
         result,
         effects: Box::new(effects),
+        post_delivery,
     }
 }

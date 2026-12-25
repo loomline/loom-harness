@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use loom_core::{CommitSeq, LoomError};
 use loom_session::{
-    CommitReceipt, DEFAULT_BRANCH_ID, DurabilityLevel, EntryId, EntryKind, Session, SessionEntry,
-    SessionStore, SessionSummary, WriterLease,
+    CommitReceipt, DEFAULT_BRANCH_ID, DurabilityLevel, EntryErasureRequest, EntryErasureResult,
+    EntryId, EntryKind, Session, SessionEntry, SessionStore, SessionSummary, WriterLease,
 };
 
 /// Shared slot holding a session's currently owned [`WriterLease`].
@@ -248,6 +248,36 @@ impl SessionStore for LeasedSessionStore {
             expected_revision,
             durability,
         )
+    }
+
+    fn preflight_erasure(
+        &self,
+        id: &str,
+        lease: Option<&WriterLease>,
+        request: &EntryErasureRequest,
+    ) -> Result<(), LoomError> {
+        let fallback = if lease.is_none() {
+            self.active_lease_for(id)
+        } else {
+            None
+        };
+        let effective = lease.or(fallback.as_ref());
+        self.inner.preflight_erasure(id, effective, request)
+    }
+
+    fn erase_entries(
+        &self,
+        id: &str,
+        lease: Option<&WriterLease>,
+        request: EntryErasureRequest,
+    ) -> Result<EntryErasureResult, LoomError> {
+        let fallback = if lease.is_none() {
+            self.active_lease_for(id)
+        } else {
+            None
+        };
+        let effective = lease.or(fallback.as_ref());
+        self.inner.erase_entries(id, effective, request)
     }
 
     fn delete(&self, id: &str) -> Result<(), LoomError> {

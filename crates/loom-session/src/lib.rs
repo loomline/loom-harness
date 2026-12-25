@@ -2,6 +2,7 @@ pub mod branch;
 pub mod commit;
 pub mod compaction;
 pub mod entry;
+pub mod erasure;
 pub mod extension;
 pub mod history;
 pub mod interaction;
@@ -36,6 +37,11 @@ pub use entry::{
     CURRENT_SCHEMA_VERSION, EntryId, EntryKind, ExtensionContentVisibility,
     ExtensionInputVisibility, ExtensionStateLevel, ExtensionStateStatus, LeafRecord, ParsedLine,
     SessionEntry, SubagentNotificationKind, migrate_entry, parse_entry_line, parse_entry_line_at,
+};
+pub use erasure::{
+    EntryErasureRequest, EntryErasureResult, REDACTED_CONTENT_PLACEHOLDER, ValidatedErasureRequest,
+    apply_erasure_in_memory, serialize_committed_session, validate_erasure_request,
+    validate_erasure_targets,
 };
 pub use extension::{
     ExtensionReadEntry, ExtensionStateSnapshot, append_extension_content, extension_namespace,

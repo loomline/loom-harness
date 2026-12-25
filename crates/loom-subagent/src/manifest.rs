@@ -520,6 +520,26 @@ impl BlobStore for ScopedBlobStore {
         self.ensure_allowed(artifact)?;
         self.inner.read(artifact, offset, limit).await
     }
+
+    async fn erase(&self, id: &str) -> Result<bool, LoomError> {
+        let normalized = normalize_blob_id(id).map_err(|_| {
+            LoomError::new(
+                ErrorKind::Permission,
+                format!("blob erase denied for invalid artifact id {id:?}"),
+            )
+        })?;
+        let handle = ContextHandleRef::Blob(normalized.clone());
+        if !self.policy.is_allowed(&handle) {
+            return Err(LoomError::new(
+                ErrorKind::Permission,
+                format!(
+                    "child session is not authorized to erase {}",
+                    handle.canonical()
+                ),
+            ));
+        }
+        self.inner.erase(&normalized).await
+    }
 }
 
 /// Content returned by [`ScopedHandleReader::read_handle`].

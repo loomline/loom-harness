@@ -26,6 +26,7 @@ pub use identity::{
     ExecutionTrigger, InvocationIdentity, OperationKind,
 };
 pub use services::{ExecutionServices, NoopExecutionServices};
+pub(crate) use state::PostDeliveryCallbacks;
 pub use state::{
     EffectCollector, ExecutionEffects, MemoryStateAccessor, MergedBatchEffects, NoopStateAccessor,
     StateAccessor, StateDelta, StateKey, StateOperation, StateScope, SuspensionRequest,

@@ -77,4 +77,14 @@ impl BlobStore for MemoryBlobStore {
         }
         Ok(bytes[offset..offset + take].to_vec())
     }
+
+    async fn erase(&self, id: &str) -> Result<bool, LoomError> {
+        let Some(normalized) = normalize_id(id) else {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("invalid blob id {id:?}: expected 64 hex characters"),
+            ));
+        };
+        Ok(self.lock().remove(&normalized).is_some())
+    }
 }

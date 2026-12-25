@@ -485,7 +485,11 @@ pub(crate) fn run_tool_batch(
                                     end = BatchEnd::Cancelled;
                                     break 'sequential;
                                 }
-                                ToolOutcome::Done { result, effects } => {
+                                ToolOutcome::Done {
+                                    result,
+                                    effects,
+                                    post_delivery,
+                                } => {
                                     let effects = *effects;
                                     let suspended = effects.is_suspended();
                                     let status = if suspended {
@@ -514,6 +518,7 @@ pub(crate) fn run_tool_batch(
                                     ended[index] = true;
                                     if !suspended {
                                         results[index] = Some(result.clone());
+                                        post_delivery.run(&result);
                                         yield ToolBatchEvent::Event(
                                             AgentEvent::ToolExecutionEnd {
                                                 tool_call_id: call.id.clone(),
@@ -710,7 +715,11 @@ pub(crate) fn run_tool_batch(
                                     end = BatchEnd::Cancelled;
                                     break 'parallel;
                                 }
-                                ToolOutcome::Done { result, effects } => {
+                                ToolOutcome::Done {
+                                    result,
+                                    effects,
+                                    post_delivery,
+                                } => {
                                     let call = &calls[index];
                                     let effects = *effects;
                                     let suspended = effects.is_suspended();
@@ -741,6 +750,7 @@ pub(crate) fn run_tool_batch(
                                     call_tokens.finish(index);
                                     if !suspended {
                                         results[index] = Some(result.clone());
+                                        post_delivery.run(&result);
                                         yield ToolBatchEvent::Event(
                                             AgentEvent::ToolExecutionEnd {
                                                 tool_call_id: call.id.clone(),

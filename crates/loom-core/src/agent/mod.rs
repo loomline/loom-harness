@@ -489,7 +489,14 @@ impl Agent {
                 ..
             } => match execute_tool_call(exec, tool, call, None, op_exec, 1, approved).await {
                 ToolOutcome::Cancelled => Err(LoomError::cancel()),
-                ToolOutcome::Done { result, .. } => Ok(result),
+                ToolOutcome::Done {
+                    result,
+                    post_delivery,
+                    ..
+                } => {
+                    post_delivery.run(&result);
+                    Ok(result)
+                }
             },
         }
     }
@@ -608,7 +615,11 @@ impl Agent {
                 }
                 Ok(ResumedToolOutcome::Cancelled)
             }
-            ToolOutcome::Done { result, effects } => {
+            ToolOutcome::Done {
+                result,
+                effects,
+                post_delivery,
+            } => {
                 let effects = *effects;
                 let suspended_req = effects.suspension.clone();
                 let is_suspended = suspended_req.is_some();
@@ -660,6 +671,7 @@ impl Agent {
                 if let Some(request) = suspended_req {
                     Ok(ResumedToolOutcome::Suspended { request })
                 } else {
+                    post_delivery.run(&result);
                     Ok(ResumedToolOutcome::Completed { result })
                 }
             }

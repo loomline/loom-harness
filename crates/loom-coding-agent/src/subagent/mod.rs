@@ -873,6 +873,10 @@ impl BlobStore for ParentGrantingBlobStore {
     ) -> Result<Vec<u8>, LoomError> {
         self.inner.read(artifact, offset, limit).await
     }
+
+    async fn erase(&self, id: &str) -> Result<bool, LoomError> {
+        self.inner.erase(id).await
+    }
 }
 
 #[cfg(test)]

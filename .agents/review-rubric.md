@@ -133,6 +133,28 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   in the early-return guard, use `fetch_max` on `catalog_generation`, and reject
   unloaded extension / disabled MCP dynamic origins in `build.rs` (`allow_migrated_dynamic_tool`).
 
+## Artifacts, Skill Cache & Security Erasure
+
+- **`OutputBudgetMiddleware` fail-safe `[hits: 1]`**:
+  On serialization or `BlobStore::put` error, `apply_output_budget` must return
+  the full untruncated content intact (across `None`, object, and non-object
+  `structured_output` plus mixed blocks) and attach `output_budget_spill_error`.
+- **Deferred `SkillLoadCache` commit & shutdown clear `[hits: 1]`**:
+  `SkillTool` defers `cache.record` via `Context::on_result_delivered`;
+  `PostDeliveryCallbacks::run` must fire ONLY in `tool_batch.rs` / `agent/mod.rs`
+  after `commit_outcome` succeeds and right at `ToolExecutionEnd` delivery (never
+  inside `execute_tool_call_inner`), and `RuntimeSession::shutdown` must clear
+  `skill_load_cache` even when injected/shared.
+- **Tier 4 Security Erasure atomicity & parity `[hits: 1]`**:
+  `RuntimeSession::erase_for_security` must check `is_session_idle()` and run
+  `store.preflight_erasure(...)` BEFORE deleting blobs, audit partial multi-blob
+  failures, and clear `skill_load_cache` + `reset_context_epoch(SecurityErasure)`
+  BEFORE `restore_activation_from_store_and_rebuild()`. `loom-session/src/erasure.rs`
+  must scrub companion `OperationOutcome`/`PendingInteraction`/`SuspensionRecord`
+  for both `ToolCall` and `ToolResult` IDs and redact state-machine variants in
+  place. Audit every `impl BlobStore` (`erase` + Unix dir `sync_all`) and
+  `impl SessionStore` (`preflight_erasure` + `erase_entries`) wrapper.
+
 ## Feature Gates & Build Hygiene
 
 - **Feature matrix, file-size & test naming `[hits: 2]`**:

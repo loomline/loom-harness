@@ -272,6 +272,16 @@ pub enum EntryKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artifact_ref: Option<ArtifactRef>,
     },
+    /// Durable Tier 4 security erasure audit record.
+    SecurityErasure {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        erased_entry_ids: Vec<EntryId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        erased_blob_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        erased_at_ms: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -100,6 +100,7 @@ fn entry_kind_name(kind: &EntryKind) -> &'static str {
         EntryKind::BranchCreated { .. } => "branch_created",
         EntryKind::BranchHead { .. } => "branch_head",
         EntryKind::TaskNotification { .. } => "task_notification",
+        EntryKind::SecurityErasure { .. } => "security_erasure",
     }
 }
 
@@ -212,6 +213,16 @@ fn entry_label(entry: &SessionEntry) -> Option<String> {
         EntryKind::TaskNotification { task_id, kind, .. } => {
             format!("task {kind}: {task_id}")
         }
+        EntryKind::SecurityErasure {
+            reason,
+            erased_entry_ids,
+            erased_blob_ids,
+            ..
+        } => format!(
+            "security erasure ({} entries, {} blobs): {reason}",
+            erased_entry_ids.len(),
+            erased_blob_ids.len()
+        ),
     };
     preview(&label)
 }

@@ -5,7 +5,9 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use loom_core::{Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args};
+use loom_core::{
+    ContentBlock, ErrorKind, Tool, ToolAnnotations, ToolContext, ToolResult, parse_tool_args,
+};
 
 use crate::body::{
     DEFAULT_MAX_SKILL_FILE_BYTES, DEFAULT_SKILL_BODY_MAX_BYTES, SkillBodyReader, expand_skill_args,
@@ -207,7 +209,10 @@ impl Tool for SkillTool {
         true
     }
 
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
+    async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
+        if ctx.is_cancelled() {
+            return ToolResult::error_kind(ErrorKind::Cancelled, "skill load cancelled");
+        }
         let args: SkillArgs = match parse_tool_args(args) {
             Ok(args) => args,
             Err(err) => return err,
@@ -227,6 +232,9 @@ impl Tool for SkillTool {
             Some(reader) => reader.read_verified_body(skill).await,
             None => read_verified_skill_body(skill, self.max_file_bytes).await,
         };
+        if ctx.is_cancelled() {
+            return ToolResult::error_kind(ErrorKind::Cancelled, "skill load cancelled");
+        }
         let body = match body {
             Ok(body) => body,
             Err(err) => return ToolResult::error(err.to_string()),
@@ -324,9 +332,28 @@ impl Tool for SkillTool {
             ));
         }
 
+        let result_content = vec![ContentBlock::text(output)];
         if self.deduplicate {
-            self.cache.record(key);
+            let cache = Arc::clone(&self.cache);
+            let expected_content = result_content.clone();
+            let key_for_commit = key.clone();
+            let deferred = ctx.on_result_delivered(move |final_result| {
+                // Only mark the skill page as visible in context when the final
+                // post-middleware, post-`after_tool_call` result delivered the
+                // unmodified, untruncated body without errors.
+                if !final_result.is_error && final_result.content == expected_content {
+                    cache.record(key_for_commit);
+                }
+            });
+            if !deferred && !ctx.is_cancelled() {
+                self.cache.record(key);
+            }
         }
-        ToolResult::text(output)
+        ToolResult {
+            content: result_content,
+            is_error: false,
+            error: None,
+            structured_output: None,
+        }
     }
 }

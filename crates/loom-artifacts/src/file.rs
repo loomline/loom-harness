@@ -159,6 +159,37 @@ impl BlobStore for FileBlobStore {
             .map_err(|err| io_error(format!("failed to read blob `{}`: {err}", path.display())))?;
         Ok(out)
     }
+
+    async fn erase(&self, id: &str) -> Result<bool, LoomError> {
+        let Some(path) = self.blob_path(id) else {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("invalid blob id {id:?}: expected 64 hex characters"),
+            ));
+        };
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    File::open(&self.root)
+                        .and_then(|dir| dir.sync_all())
+                        .map_err(|err| {
+                            io_error(format!(
+                                "failed to sync blob directory `{}` after erasing `{}`: {err}",
+                                self.root.display(),
+                                path.display()
+                            ))
+                        })?;
+                }
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(io_error(format!(
+                "failed to erase blob `{}`: {err}",
+                path.display()
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]

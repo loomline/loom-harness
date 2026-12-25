@@ -39,6 +39,17 @@ pub trait BlobStore: Send + Sync {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<u8>, LoomError>;
+
+    /// Permanently erase the stored blob identified by `id` (Tier 4 security
+    /// erasure). Returns `Ok(true)` when a stored blob was removed,
+    /// `Ok(false)` when no blob existed for `id`, or `Err(...)` when erasure is
+    /// unsupported, `id` is invalid, permission is denied, or storage I/O fails.
+    async fn erase(&self, _id: &str) -> Result<bool, LoomError> {
+        Err(LoomError::new(
+            loom_core::ErrorKind::InvalidRequest,
+            "blob erasure is not supported by this blob store",
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -309,12 +320,41 @@ fn truncate_blocks(blocks: &[ContentBlock], budget: &mut usize) -> Vec<ContentBl
     out
 }
 
+fn attach_spill_error_metadata(
+    structured_output: Option<serde_json::Value>,
+    error: &str,
+    total_chars: usize,
+    max_output_chars: usize,
+) -> Option<serde_json::Value> {
+    let detail = serde_json::json!({
+        "error": error,
+        "truncated": false,
+        "total_chars": total_chars,
+        "max_output_chars": max_output_chars,
+    });
+    match structured_output {
+        None => Some(serde_json::json!({
+            "output_budget_spill_error": detail,
+        })),
+        Some(serde_json::Value::Object(mut map)) => {
+            map.insert("output_budget_spill_error".to_string(), detail);
+            Some(serde_json::Value::Object(map))
+        }
+        Some(other) => Some(serde_json::json!({
+            "value": other,
+            "output_budget_spill_error": detail,
+        })),
+    }
+}
+
 /// Truncates `result` to at most `max_chars` chars of retained content and
 /// appends a note naming the artifact when one was stored. Text/Hint blocks
 /// are truncated head-first; over-budget Custom blocks are dropped because
-/// their JSON data cannot be truncated safely. The full original content is
-/// serialized as an [`Artifact`] and handed to `store` before truncation
-/// metadata is appended.
+/// their JSON data cannot be truncated safely. When a [`BlobStore`] is
+/// provided, the full original content is serialized as an [`Artifact`] and
+/// stored before truncation; if serialization or [`BlobStore::put`] fails,
+/// truncation is aborted and the untruncated original content is returned
+/// intact with structured spill error metadata so no facts are silently lost.
 pub async fn apply_output_budget(
     result: ToolResult,
     call_id: &str,
@@ -338,10 +378,7 @@ pub async fn apply_output_budget(
         };
     }
 
-    let mut truncated = truncate_blocks_with_strategy(&original_content, max_chars, is_error);
-    let shown = content_chars(&truncated);
-
-    let note = match store {
+    match store {
         Some(store) => {
             let artifact = Artifact {
                 tool_call_id: call_id.to_string(),
@@ -350,28 +387,60 @@ pub async fn apply_output_budget(
             };
             match serde_json::to_vec(&artifact) {
                 Ok(bytes) => match store.put(bytes).await {
-                    Ok(stored) => format!(
-                        "\n[output truncated: showing {shown} of {total} chars; handle blob:{}; full output stored as artifact {} at {} ({} bytes)]",
-                        stored.id, stored.id, stored.location, stored.bytes
-                    ),
-                    Err(e) => format!(
-                        "\n[output truncated: showing {shown} of {total} chars; artifact store error: {e}]"
+                    Ok(stored) => {
+                        let mut truncated =
+                            truncate_blocks_with_strategy(&artifact.content, max_chars, is_error);
+                        let shown = content_chars(&truncated);
+                        truncated.push(ContentBlock::text(format!(
+                            "\n[output truncated: showing {shown} of {total} chars; handle blob:{}; full output stored as artifact {} at {} ({} bytes)]",
+                            stored.id, stored.id, stored.location, stored.bytes
+                        )));
+                        ToolResult {
+                            content: truncated,
+                            is_error,
+                            error,
+                            structured_output,
+                        }
+                    }
+                    Err(err) => ToolResult {
+                        content: artifact.content,
+                        is_error,
+                        error,
+                        structured_output: attach_spill_error_metadata(
+                            structured_output,
+                            &err.to_string(),
+                            total,
+                            max_chars,
+                        ),
+                    },
+                },
+                Err(err) => ToolResult {
+                    content: artifact.content,
+                    is_error,
+                    error,
+                    structured_output: attach_spill_error_metadata(
+                        structured_output,
+                        &err.to_string(),
+                        total,
+                        max_chars,
                     ),
                 },
-                Err(e) => format!(
-                    "\n[output truncated: showing {shown} of {total} chars; artifact store error: {e}]"
-                ),
             }
         }
-        None => format!("\n[output truncated: showing {shown} of {total} chars]"),
-    };
-    truncated.push(ContentBlock::text(note));
-
-    ToolResult {
-        content: truncated,
-        is_error,
-        error,
-        structured_output,
+        None => {
+            let mut truncated =
+                truncate_blocks_with_strategy(&original_content, max_chars, is_error);
+            let shown = content_chars(&truncated);
+            truncated.push(ContentBlock::text(format!(
+                "\n[output truncated: showing {shown} of {total} chars]"
+            )));
+            ToolResult {
+                content: truncated,
+                is_error,
+                error,
+                structured_output,
+            }
+        }
     }
 }
 

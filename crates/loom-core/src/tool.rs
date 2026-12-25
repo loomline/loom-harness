@@ -552,6 +552,21 @@ impl ToolContext {
         })
     }
 
+    /// Register a post-delivery callback invoked with the final post-middleware
+    /// and post-`after_tool_call` [`ToolResult`] only when this call completes
+    /// without timeout, cancellation, panic, suspension, or hook error.
+    ///
+    /// Returns `true` when attached to an active execution overlay, or `false`
+    /// for standalone direct [`Tool::execute`] invocations without a host loop.
+    pub fn on_result_delivered(&self, callback: impl FnOnce(&ToolResult) + Send + 'static) -> bool {
+        if let Some(ctx) = &self.context {
+            ctx.on_result_delivered(callback);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Drain buffered effects from this call's overlay, if attached.
     pub fn take_effects(&self) -> Option<ExecutionEffects> {
         self.context.as_ref().map(Context::take_effects)

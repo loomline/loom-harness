@@ -164,6 +164,7 @@ pub fn is_client_visible_entry(entry: &SessionEntry) -> bool {
             | EntryKind::StateDelta { .. }
             | EntryKind::BranchCreated { .. }
             | EntryKind::BranchHead { .. }
+            | EntryKind::SecurityErasure { .. }
     )
 }
 

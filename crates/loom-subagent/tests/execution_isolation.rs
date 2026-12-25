@@ -130,6 +130,10 @@ impl BlobStore for CountingBlobStore {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read(artifact, offset, limit).await
     }
+
+    async fn erase(&self, id: &str) -> Result<bool, LoomError> {
+        self.inner.erase(id).await
+    }
 }
 
 struct CountingSessionStore {

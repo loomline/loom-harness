@@ -9,6 +9,10 @@ use uuid::Uuid;
 
 use crate::commit::{CommitReceipt, CommitRecord, DEFAULT_BRANCH_ID, DurabilityLevel, WriterLease};
 use crate::entry::{EntryId, EntryKind, SessionEntry};
+use crate::erasure::{
+    EntryErasureRequest, EntryErasureResult, apply_erasure_in_memory, serialize_committed_session,
+    validate_erasure_request, validate_erasure_targets,
+};
 use crate::session::Session;
 
 use super::lock::{
@@ -665,6 +669,93 @@ impl SessionStore for FileSessionStore {
             DurabilityLevel::Process,
         )?;
         Ok(receipt.entries.pop())
+    }
+
+    fn preflight_erasure(
+        &self,
+        id: &str,
+        lease: Option<&WriterLease>,
+        request: &EntryErasureRequest,
+    ) -> Result<(), LoomError> {
+        validate_session_id(id)?;
+        let validated = validate_erasure_request(request)?;
+        if let Some(lease) = lease
+            && lease.session_id != id
+        {
+            return Err(LoomError::writer_fenced(format!(
+                "writer lease is for session `{}`, not `{id}`",
+                lease.session_id
+            )));
+        }
+        let path = self.session_path(id);
+        let lock = session_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (session, _, _, _) = self.load_for_mutation(id)?;
+        let _ = check_commit_authority(&path, session.writer_epoch, lease.map(|l| l.writer_epoch))?;
+        validate_erasure_targets(&session.entries, &validated.entry_ids)
+    }
+
+    fn erase_entries(
+        &self,
+        id: &str,
+        lease: Option<&WriterLease>,
+        request: EntryErasureRequest,
+    ) -> Result<EntryErasureResult, LoomError> {
+        validate_session_id(id)?;
+        let validated = validate_erasure_request(&request)?;
+        if let Some(lease) = lease
+            && lease.session_id != id
+        {
+            return Err(LoomError::writer_fenced(format!(
+                "writer lease is for session `{}`, not `{id}`",
+                lease.session_id
+            )));
+        }
+        let path = self.session_path(id);
+        let lock = session_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (mut session, _, _, _) = self.load_for_mutation(id)?;
+        let writer_epoch =
+            check_commit_authority(&path, session.writer_epoch, lease.map(|l| l.writer_epoch))?;
+
+        apply_erasure_in_memory(
+            &mut session.entries,
+            &mut session.commits,
+            &validated.entry_ids,
+            &validated.blob_ids,
+        )?;
+
+        let audit_id = Self::generate_entry_id(&session, &[]);
+        let audit_entry = SessionEntry::new(
+            audit_id,
+            session.leaf.clone(),
+            EntryKind::SecurityErasure {
+                reason: validated.reason,
+                erased_entry_ids: validated.entry_ids.clone(),
+                erased_blob_ids: validated.blob_ids.clone(),
+                erased_at_ms: validated.erased_at_ms,
+            },
+        );
+        let commit_seq = session.commit_seq.next();
+        let commit = CommitRecord::new(
+            commit_seq,
+            writer_epoch,
+            &session.branch_id,
+            Some(audit_entry.id.clone()),
+            std::slice::from_ref(&audit_entry),
+            DurabilityLevel::PowerLoss,
+        );
+        session.entries.push(audit_entry.clone());
+        session.commits.push(commit);
+
+        let serialized = serialize_committed_session(&session.entries, &session.commits)?;
+        Self::atomic_write(&path, serialized.as_bytes(), DurabilityLevel::PowerLoss)?;
+
+        Ok(EntryErasureResult {
+            audit_entry,
+            erased_entry_ids: validated.entry_ids,
+            erased_blob_ids: validated.blob_ids,
+        })
     }
 
     fn delete(&self, id: &str) -> Result<(), LoomError> {
