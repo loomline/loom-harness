@@ -38,19 +38,85 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   error/handle-preserving `microcompact_tool_batches`, and wrap durable
   compaction in `CacheClearingCompactionHandler`.
 
+## Extension Host, Leases, Reload & 3-Runtime Parity
+
+- **Mandatory `CallLease` on every dispatch & live-session seam `[hits: 2]`**:
+  `CompositeHostBuilder::build()` enforces `router.set_require_call_leases(true)`.
+  Every host dispatch path — `LazyBusService` dispatcher, `CommandRegistry::execute`,
+  `RuntimeCommandCompleter`, `rebuild_agent`, `dispatch_lifecycle_with_leases`,
+  `dispatch_bus_with_leases`, custom points, and `invoke_extension_rpc` — must
+  mint or bind fresh leases against the *live* `AbiExecutionScope`
+  (`scoped_contributions_guarded` / `mint_guarded_leases_with_router`), never
+  reusing load-time leases after `new_session` / `switch_session`.
+- **Immutable per-call native lease wrappers (`static_lease_wrappers.rs`) `[hits: 2]`**:
+  Never store an active `CallLease` in a shared mutable cell on
+  `StaticRustAdapter` (races across concurrent scopes and clobbers sibling
+  calls). Wrap every native contribution kind (`Tool`, `Hook`, `Middleware`,
+  `Command`, `RpcHandler`, `CompactionHandler`, `CustomPointHandler`,
+  `InputAdmissionPredicate`) with an immutable per-call `LeasedNativeRouter`
+  and forward every defaulted trait method.
+- **Atomic reload & shutdown commit before async broker awaits `[hits: 2]`**:
+  In `loom-ext-host` (`reload.rs`, `composite.rs`, `services/ui.rs`), keep
+  `PreparedReload` armed across all pre-commit async quiesce awaits. Run
+  `ScopedUiService::commit_generation_store`, router `sync_generation`,
+  admission predicates, and the `active` generation swap synchronously with
+  zero `.await` points, disarm `PreparedReload`, and run
+  `apply_broker_plan(...).await` strictly post-commit so mid-await cancellation
+  never leaves UI/router split-brain.
+- **Adapter composition & origin-ordered tool overlay `[hits: 1]`**:
+  Never overwrite a caller-supplied `"native"` adapter when adding built-in
+  native extensions (`loom-coding-agent/src/host/mod.rs`); compose via
+  `PartitionedRuntimeAdapter`. In `loom-runtime/src/tools.rs::overlay_tools`,
+  apply `ToolOrigin::Builtin` entries before non-`Builtin` entries so user
+  extensions always override built-in extensions regardless of adapter order.
+- **3-runtime parity, host-owned suspend IDs & RPC scope policy `[hits: 2]`**:
+  `StaticRustAdapter`, `LuaRuntimeAdapter`, and `RpcRuntimeAdapter` must agree
+  on `RuntimeSupportMatrix` load-time rejection, data-plane capabilities, and
+  conformance behavior. On persistent tool suspension, always derive
+  `interaction_id` on the host (never trust plugin-supplied IDs) and fail closed
+  on canonical argument-digest verification. `invoke_extension_rpc`
+  (`ext/<id>/<method>`) must enforce `ScopePolicyResolver` alongside generation
+  and capability checks.
+
+## App-Server Prompt Tracking, TUI Hygiene & Plan Decoupling
+
+- **Cancellation `Drop` guard on `ExtensionUiShared::show` `[hits: 2]`**:
+  `loom-app-server/src/extension_ui.rs` and `turn.rs` must pair
+  `pending_ui_prompt_count` registration with an RAII `Drop` guard and atomic
+  resolve-unregister transitions so dropped futures or aborted turns cannot leak
+  `waiting_for_input: true` or race `UiPromptStateChanged`.
+- **TUI advisory keybinding hints & UTF-8 slicing `[hits: 1]`**:
+  `loom-tui/src/keymap.rs` must block unmodified printable `KeyCode::Char(_)`
+  keys from plugin `KeybindingHint` entries and use
+  `resolve_without_extension_hints` in search / Vim insert mode. Command
+  completion (`loom-tui/src/command_complete.rs`) must advance whitespace via
+  `char_indices()` + `ch.len_utf8()`, never `ws_idx + 1`.
+- **Harness boundaries & `PlanExtension` hygiene `[hits: 1]`**:
+  Keep zero `plan` / coding-agent concepts in harness crates (enforced by
+  `PLAN_MODE_FORBIDDEN_CRATES` and `EXT_ALLOWED_DEPS` in
+  `tools/check_boundaries.py`). Coding-agent-only `mode:plan` capability and
+  `plan_mode` scope metadata belong strictly in `loom-coding-agent/src/host/`.
+  `PlanExtension` (`builtins/plan_ext/`) must serialize async state+UI sync on
+  `sync_lock`, confine writes against `..` + symlinks + `O_NOFOLLOW`, and reset
+  session state cleanly across `new_session` / `switch_session`.
+
 ## Trait Wrapper Delegation Parity
 
-- **`Tool` decorators `[hits: 1]`**:
-  Any new defaulted method on `loom_core::Tool` (such as `result_compactability`,
-  `annotations`, `execution_mode`, `timeout`) must be audited across all wrapper
-  implementations (`TimeoutTool`, `GuardedTool`, `DisambiguatedTool`, etc.) and
-  tested with the wrapper explicitly enabled.
+- **`Tool` & extension adapter decorators `[hits: 2]`**:
+  Any new defaulted method on `loom_core::Tool` (`result_compactability`,
+  `annotations`, `execution_mode`, `timeout`), `CommandHandler`
+  (`supports_completion`), or `AdapterGeneration` (`with_call_leases`,
+  `dispatch_bus_with_leases`, `dispatch_lifecycle_with_leases`) must be audited
+  across all wrappers (`TimeoutTool`, `GuardedTool`, `DisambiguatedTool`,
+  `static_lease_wrappers.rs`, `PartitionedRuntimeAdapter`) and tested with the
+  wrapper explicitly enabled.
 
 ## Feature Gates & Build Hygiene
 
-- **No-default-features & test naming**:
-  Verify `loom-runtime` compiles cleanly without optional features when
-  re-exporting helpers, keep all `.rs` files <= 1000 non-comment/non-blank lines
-  (`python tools/check_file_size.py`), verify `python tools/check_boundaries.py`,
-  and name all tests strictly by behavior/invariant (zero phase/slice/version
-  labels).
+- **Feature matrix, file-size & test naming `[hits: 2]`**:
+  Verify `loom-runtime` and `loom-embed` compile cleanly across their feature
+  matrix (`--no-default-features`, single optional features, `--all-features`)
+  when adding feature-gated helpers or tests, keep all `.rs` files <= 1000
+  non-comment/non-blank lines (`python3 tools/check_file_size.py`), verify
+  `python3 tools/check_boundaries.py`, and name tests strictly by
+  behavior/invariant (zero phase/slice/version labels).
