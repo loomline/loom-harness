@@ -804,15 +804,19 @@ impl CompositeExtensionHost {
             self.router.leases().revoke_generation(outgoing.generation);
         }
         let next_gen = self.allocate_generation();
-        if let Some(ui) = &self.ui {
-            ui.commit_generation_with_broker(next_gen).await;
-        }
+        let ui_plan = self
+            .ui
+            .as_ref()
+            .map(|ui| ui.commit_generation_store(next_gen));
         if let Some(admission) = &self.admission {
             admission.clear_extension_predicates();
         }
         self.router.sync_generation(next_gen, HashMap::new());
         *self.active.write().expect("composite active lock poisoned") =
             Arc::new(ActiveGeneration::empty(next_gen));
+        if let (Some(ui), Some(plan)) = (&self.ui, ui_plan) {
+            ui.apply_broker_plan(plan).await;
+        }
         Ok(())
     }
 

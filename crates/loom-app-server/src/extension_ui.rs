@@ -483,6 +483,37 @@ impl ExtensionUiShared {
         };
         let prompt_key = format!("ext_ui:{request_id}");
         let prompt_runtime = self.prompt_runtime(&request.session_id);
+
+        struct ShowCleanupGuard<'a> {
+            shared: &'a ExtensionUiShared,
+            runtime: Option<Arc<crate::runtime::RuntimeShared>>,
+            request_id: String,
+            prompt_key: String,
+            armed: bool,
+        }
+        impl Drop for ShowCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                {
+                    let mut registry = self.shared.lock_registry();
+                    registry.pending.remove(&self.request_id);
+                    registry.waiters.remove(&self.request_id);
+                }
+                if let Some(runtime) = &self.runtime {
+                    runtime.unregister_ui_prompt_sync(&self.prompt_key);
+                }
+            }
+        }
+        let mut cleanup_guard = ShowCleanupGuard {
+            shared: self,
+            runtime: prompt_runtime.clone(),
+            request_id: request_id.clone(),
+            prompt_key: prompt_key.clone(),
+            armed: true,
+        };
+
         // Register the UI prompt BEFORE exposing `request_id` in `registry` so
         // any concurrent `close`, `close_session`, or `resolve` that sees the
         // request is guaranteed to find `ext_ui:<id>` already tracked and can
@@ -490,6 +521,7 @@ impl ExtensionUiShared {
         if let Some(runtime) = &prompt_runtime
             && !runtime.open_ui_prompt(prompt_key.clone()).await
         {
+            cleanup_guard.armed = false;
             return Err(LoomError::cancel());
         }
         let (sender, receiver) = oneshot::channel();
@@ -524,8 +556,10 @@ impl ExtensionUiShared {
             if let Some(runtime) = &prompt_runtime {
                 runtime.close_ui_prompt(&prompt_key).await;
             }
+            cleanup_guard.armed = false;
             return Err(LoomError::cancel());
         }
+        cleanup_guard.armed = false;
         Ok(handle)
     }
 
@@ -832,5 +866,97 @@ mod tests {
             .expect_err("closed outbound must fail show");
         assert_eq!(err.kind, ErrorKind::Cancelled);
         assert_eq!(runtime.pending_ui_prompt_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn show_and_close_session_under_contended_state_lock_leaves_no_leaked_prompt() {
+        let store: Arc<dyn loom_session::SessionStore> = Arc::new(
+            loom_session::FileSessionStore::new(tempfile::tempdir().unwrap().path()),
+        );
+        let session_id = store.create().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(8);
+        let close = CancellationToken::new();
+        let runtime = Arc::new(crate::runtime::RuntimeShared::new(
+            session_id.clone(),
+            store,
+            tx.clone(),
+            8,
+        ));
+        let shared = Arc::new(ExtensionUiShared::new(tx, close, Duration::from_secs(30)));
+        shared.set_capabilities(ClientUiCapabilities::all());
+        shared.register_runtime(session_id.clone(), Arc::downgrade(&runtime));
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+        // Hold `runtime.state` so `show`'s `open_ui_prompt` blocks on the lock.
+        // Before the ordering fix, `show` inserted into `registry.pending` first,
+        // so `close_session` would remove the request and run `close_ui_prompt`
+        // (no-op) before `open_ui_prompt` ran, leaking `ext_ui:<id>` permanently.
+        let state_guard = runtime.state.lock().await;
+        let show_shared = Arc::clone(&shared);
+        let show_sid = session_id.clone();
+        let show_task =
+            tokio::spawn(async move { show_shared.show(test_request(&show_sid)).await });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let close_shared = Arc::clone(&shared);
+        let close_sid = session_id.clone();
+        let close_task =
+            tokio::spawn(async move { close_shared.close_session(&close_sid, "cancelled").await });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        drop(state_guard);
+        let _ = show_task.await.unwrap();
+        close_task.await.unwrap();
+        shared.close_session(&session_id, "final").await;
+        assert_eq!(runtime.pending_ui_prompt_count(), 0);
+        drop(drain);
+    }
+
+    #[tokio::test]
+    async fn cancelling_show_mid_open_ui_prompt_leaves_no_orphaned_prompt() {
+        let store: Arc<dyn loom_session::SessionStore> = Arc::new(
+            loom_session::FileSessionStore::new(tempfile::tempdir().unwrap().path()),
+        );
+        let session_id = store.create().unwrap().id;
+        // Capacity-1 outbound channel with no reader, pre-filled so
+        // `open_ui_prompt` -> `emit_raw_locked` -> `outbound.send().await` suspends.
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(Outbound::Notification(Notification::new("filler")))
+            .unwrap();
+        let runtime = Arc::new(crate::runtime::RuntimeShared::new(
+            session_id.clone(),
+            store,
+            tx.clone(),
+            8,
+        ));
+        let shared = Arc::new(ExtensionUiShared::new(
+            tx,
+            CancellationToken::new(),
+            Duration::from_secs(30),
+        ));
+        shared.set_capabilities(ClientUiCapabilities::all());
+        shared.register_runtime(session_id.clone(), Arc::downgrade(&runtime));
+
+        let show_shared = Arc::clone(&shared);
+        let show_sid = session_id.clone();
+        let show_task =
+            tokio::spawn(async move { show_shared.show(test_request(&show_sid)).await });
+
+        // Wait until `open_ui_prompt` has inserted the prompt key and suspended on send.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while runtime.pending_ui_prompt_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("show must enter open_ui_prompt and suspend on backpressure");
+
+        show_task.abort();
+        let _ = show_task.await;
+
+        assert_eq!(runtime.pending_ui_prompt_count(), 0);
+        assert!(shared.lock_registry().pending.is_empty());
     }
 }

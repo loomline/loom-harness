@@ -759,6 +759,21 @@ impl RuntimeShared {
         self.unregister_ui_prompt_locked(&mut state, id).await;
     }
 
+    /// Synchronously removes a tracked UI prompt ID without emitting an async
+    /// event. Used by cancellation `Drop` guards to prevent orphaned entries
+    /// when a `show` future is dropped mid-await.
+    pub fn unregister_ui_prompt_sync(&self, id: &str) -> Option<usize> {
+        let mut set = self
+            .pending_ui_prompt_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if set.remove(id) {
+            Some(set.len())
+        } else {
+            None
+        }
+    }
+
     /// Reconciles tracked `interaction:*` UI prompt IDs against the persisted
     /// session store and live in-memory waiters, removing stale entries (for
     /// example cold-loaded suspensions abandoned at turn start) and emitting
