@@ -14,17 +14,19 @@ use async_trait::async_trait;
 use loom_core::{
     AgentInput, CancellationToken, CompactionNext, ContextItem, ContextTransform, ExecutionMode,
     Hook, HookEvent, InputClaimed, LoomError, Message, Middleware, MiddlewarePoint, ModelCallNext,
-    ModelRequest, ModelSelectionAction, ModelSelectionContext, ModelStream, PromptSection,
-    ProviderHeaderContext, RequestContext, ResultCompactability, StreamMode, SystemPrompt,
-    SystemPromptNext, Tool, ToolAnnotations, ToolCallContext, ToolCallNext, ToolCallPayload,
-    ToolContext, ToolExposure, ToolGate, ToolLoadout, ToolResult, ToolResultAction, ToolScope,
-    ToolSpec, TurnEndAction, Verdict,
+    ModelProvider, ModelRequest, ModelSelectionAction, ModelSelectionContext, ModelStream,
+    PromptSection, ProviderHeaderContext, RequestContext, ResultCompactability, StreamMode,
+    SystemPrompt, SystemPromptNext, Tool, ToolAnnotations, ToolCallContext, ToolCallNext,
+    ToolCallPayload, ToolContext, ToolExposure, ToolGate, ToolLoadout, ToolResult,
+    ToolResultAction, ToolScope, ToolSpec, TurnEndAction, Verdict,
 };
 use loom_ext::abi::{
-    AbiCommand, AbiCustomPointHandler, AbiExecutionScope, CallLease, CommandCompletionItem,
-    CommandContext, CommandOutcome, CustomPointContribution, ExtensionContribution,
-    ExtensionContributionSet, HookContribution, NamedMiddleware, RichCommandSpec,
-    RpcMethodContribution, ServiceCall, ServiceError, ServiceHandler, ToolContribution,
+    AbiCommand, AbiCompactionHandler, AbiCompactionRequest, AbiCompactionResult,
+    AbiCustomPointHandler, AbiExecutionScope, AbiResourceDiscoveryHook, AbiSessionMutationHandler,
+    CallLease, CommandCompletionItem, CommandContext, CommandOutcome, CustomPointContribution,
+    ExtensionContribution, ExtensionContributionSet, HookContribution, NamedMiddleware,
+    ProviderContribution, RichCommandSpec, RpcMethodContribution, ServiceCall, ServiceError,
+    ServiceHandler, SessionMutation, SessionMutationDecision, ToolContribution,
 };
 use serde_json::Value;
 
@@ -172,6 +174,53 @@ fn wrap_entry(
             )
         })
         .collect();
+    next.providers = entry
+        .providers
+        .iter()
+        .map(|contrib| {
+            ProviderContribution::new(
+                contrib.name.clone(),
+                Arc::new(LeaseScopedModelProvider {
+                    inner: Arc::clone(&contrib.provider),
+                    generation,
+                    leases: Arc::clone(leases),
+                }),
+            )
+            .with_catalog_models(contrib.catalog_models.clone())
+        })
+        .collect();
+    next.session_mutations = entry
+        .session_mutations
+        .iter()
+        .map(|(ext_id, handler)| {
+            (
+                ext_id.clone(),
+                Arc::new(LeaseScopedSessionMutationHandler {
+                    inner: Arc::clone(handler),
+                    generation,
+                    leases: Arc::clone(leases),
+                }) as Arc<dyn AbiSessionMutationHandler>,
+            )
+        })
+        .collect();
+    next.resource_discovery_hooks = entry
+        .resource_discovery_hooks
+        .iter()
+        .map(|hook| {
+            Arc::new(LeaseScopedResourceDiscoveryHook {
+                inner: Arc::clone(hook),
+                generation,
+                leases: Arc::clone(leases),
+            }) as Arc<dyn AbiResourceDiscoveryHook>
+        })
+        .collect();
+    next.compaction_handler = entry.compaction_handler.as_ref().map(|handler| {
+        Arc::new(LeaseScopedCompactionHandler {
+            inner: Arc::clone(handler),
+            generation,
+            leases: Arc::clone(leases),
+        }) as Arc<dyn AbiCompactionHandler>
+    });
     next
 }
 
@@ -595,5 +644,98 @@ impl ServiceHandler for LeaseScopedServiceHandler {
 
     async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
         with_scoped_native_leases(self.generation, &self.leases, self.inner.invoke(call)).await
+    }
+}
+
+struct LeaseScopedModelProvider {
+    inner: Arc<dyn ModelProvider>,
+    generation: u64,
+    leases: Arc<BTreeMap<String, CallLease>>,
+}
+
+impl ModelProvider for LeaseScopedModelProvider {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn stream(&self, request: ModelRequest) -> ModelStream {
+        let generation = self.generation;
+        let leases = Arc::clone(&self.leases);
+        let mut inner_stream = SCOPED_NATIVE_LEASES
+            .sync_scope((generation, Arc::clone(&leases)), || {
+                self.inner.stream(request)
+            });
+        Box::pin(futures::stream::poll_fn(move |cx| {
+            SCOPED_NATIVE_LEASES.sync_scope((generation, Arc::clone(&leases)), || {
+                inner_stream.as_mut().poll_next(cx)
+            })
+        }))
+    }
+}
+
+struct LeaseScopedSessionMutationHandler {
+    inner: Arc<dyn AbiSessionMutationHandler>,
+    generation: u64,
+    leases: Arc<BTreeMap<String, CallLease>>,
+}
+
+#[async_trait]
+impl AbiSessionMutationHandler for LeaseScopedSessionMutationHandler {
+    async fn before_mutation(
+        &self,
+        mutation: &SessionMutation,
+        scope: &AbiExecutionScope,
+    ) -> Result<SessionMutationDecision, LoomError> {
+        with_scoped_native_leases(
+            self.generation,
+            &self.leases,
+            self.inner.before_mutation(mutation, scope),
+        )
+        .await
+    }
+}
+
+struct LeaseScopedResourceDiscoveryHook {
+    inner: Arc<dyn AbiResourceDiscoveryHook>,
+    generation: u64,
+    leases: Arc<BTreeMap<String, CallLease>>,
+}
+
+#[async_trait]
+impl AbiResourceDiscoveryHook for LeaseScopedResourceDiscoveryHook {
+    async fn discover(
+        &self,
+        context: Value,
+        scope: &AbiExecutionScope,
+    ) -> Result<Value, LoomError> {
+        with_scoped_native_leases(
+            self.generation,
+            &self.leases,
+            self.inner.discover(context, scope),
+        )
+        .await
+    }
+}
+
+struct LeaseScopedCompactionHandler {
+    inner: Arc<dyn AbiCompactionHandler>,
+    generation: u64,
+    leases: Arc<BTreeMap<String, CallLease>>,
+}
+
+#[async_trait]
+impl AbiCompactionHandler for LeaseScopedCompactionHandler {
+    async fn compact(
+        &self,
+        request: AbiCompactionRequest,
+        scope: &AbiExecutionScope,
+        cancel: &CancellationToken,
+    ) -> Result<AbiCompactionResult, LoomError> {
+        with_scoped_native_leases(
+            self.generation,
+            &self.leases,
+            self.inner.compact(request, scope, cancel),
+        )
+        .await
     }
 }

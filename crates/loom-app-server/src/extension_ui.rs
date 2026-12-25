@@ -481,6 +481,17 @@ impl ExtensionUiShared {
             extension: request.extension.clone(),
             generation: request.generation,
         };
+        let prompt_key = format!("ext_ui:{request_id}");
+        let prompt_runtime = self.prompt_runtime(&request.session_id);
+        // Register the UI prompt BEFORE exposing `request_id` in `registry` so
+        // any concurrent `close`, `close_session`, or `resolve` that sees the
+        // request is guaranteed to find `ext_ui:<id>` already tracked and can
+        // never race ahead of `open_ui_prompt` to leave it leaked.
+        if let Some(runtime) = &prompt_runtime
+            && !runtime.open_ui_prompt(prompt_key.clone()).await
+        {
+            return Err(LoomError::cancel());
+        }
         let (sender, receiver) = oneshot::channel();
         {
             let mut registry = self.lock_registry();
@@ -492,16 +503,6 @@ impl ExtensionUiShared {
                 },
             );
             registry.waiters.insert(request_id.clone(), receiver);
-        }
-        let prompt_key = format!("ext_ui:{request_id}");
-        let prompt_runtime = self.prompt_runtime(&request.session_id);
-        if let Some(runtime) = &prompt_runtime
-            && !runtime.open_ui_prompt(prompt_key.clone()).await
-        {
-            let mut registry = self.lock_registry();
-            registry.pending.remove(&request_id);
-            registry.waiters.remove(&request_id);
-            return Err(LoomError::cancel());
         }
         let params = ExtensionUiShowParams {
             session_id: request.session_id.clone(),
@@ -757,5 +758,79 @@ impl ExtensionUiBroker for ProtocolExtensionUiBroker {
             crate::runtime::emit_ui_resources_locked(runtime, &mut state, Some(&self.shared)).await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_protocol::ui::UiNode;
+
+    fn test_request(session_id: &str) -> ExtensionUiRequest {
+        ExtensionUiRequest {
+            session_id: session_id.to_string(),
+            extension: "ext-test".to_string(),
+            generation: 1,
+            document: UiDocument {
+                title: Some("Prompt".to_string()),
+                body: vec![UiNode::Text {
+                    text: "Pick".to_string(),
+                    link: None,
+                }],
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn show_emit_failure_and_concurrent_close_session_leave_no_leaked_prompt_count() {
+        let store: Arc<dyn loom_session::SessionStore> = Arc::new(
+            loom_session::FileSessionStore::new(tempfile::tempdir().unwrap().path()),
+        );
+        let session_id = store.create().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(8);
+        let close = CancellationToken::new();
+        let runtime = Arc::new(crate::runtime::RuntimeShared::new(
+            session_id.clone(),
+            store,
+            tx.clone(),
+            8,
+        ));
+        let shared = Arc::new(ExtensionUiShared::new(tx, close, Duration::from_secs(30)));
+        shared.set_capabilities(ClientUiCapabilities::all());
+        shared.register_runtime(session_id.clone(), Arc::downgrade(&runtime));
+
+        // Drain outbound concurrently while racing `show` and `close_session`.
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        for _ in 0..50 {
+            let s1 = Arc::clone(&shared);
+            let s2 = Arc::clone(&shared);
+            let sid1 = session_id.clone();
+            let sid2 = session_id.clone();
+            let (show_res, ()) = tokio::join!(
+                s1.show(test_request(&sid1)),
+                s2.close_session(&sid2, "cancelled"),
+            );
+            let _ = show_res;
+        }
+        shared.close_session(&session_id, "final").await;
+        assert_eq!(runtime.pending_ui_prompt_count(), 0);
+
+        // Emit failure (outbound channel closed) also cleans up pending_ui_prompt_ids.
+        drop(drain);
+        let (dead_tx, dead_rx) = mpsc::channel(1);
+        drop(dead_rx);
+        let dead_shared = Arc::new(ExtensionUiShared::new(
+            dead_tx,
+            CancellationToken::new(),
+            Duration::from_secs(30),
+        ));
+        dead_shared.set_capabilities(ClientUiCapabilities::all());
+        dead_shared.register_runtime(session_id.clone(), Arc::downgrade(&runtime));
+        let err = dead_shared
+            .show(test_request(&session_id))
+            .await
+            .expect_err("closed outbound must fail show");
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+        assert_eq!(runtime.pending_ui_prompt_count(), 0);
     }
 }

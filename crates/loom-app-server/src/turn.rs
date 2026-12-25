@@ -509,18 +509,41 @@ async fn run_turn_task(
     }
     // Pre-execution suspension preparation failures were returned directly to
     // the `interaction/resolve` caller: exit cleanly without failing the turn,
-    // cancelling sibling pending interactions, or firing settled error hooks.
+    // cancelling sibling pending interactions, or firing settled error hooks,
+    // while preserving any accepted steering inputs as queued follow-ups.
     if is_resume_suspension && result.is_err() && prepared_failed.load(Ordering::Acquire) {
+        let mut backend_steers = backend.drain_undelivered_steers();
         drop(backend);
         let mut state = shared.state.lock().await;
+        let mut residual_steers: Vec<AgentInput> = Vec::new();
+        let is_current = state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.turn_id == turn_id);
+        if is_current && let Some(active) = state.active.as_mut() {
+            active.accepting_steer = false;
+            if let Some(steer) = active.steer.as_ref() {
+                steer.close();
+                residual_steers.extend(steer.drain_undelivered());
+            }
+            residual_steers.append(&mut active.pending_steers);
+        }
+        residual_steers.append(&mut backend_steers);
+        for input in &residual_steers {
+            remove_matching_pending_user_message(&mut state.pending_user_messages, input);
+        }
         if shared.is_deleted() || shared.is_deleting() {
             state.active = None;
             state.follow_ups.clear();
         } else {
-            let is_current = state
-                .active
-                .as_ref()
-                .is_some_and(|active| active.turn_id == turn_id);
+            for input in residual_steers.into_iter().rev() {
+                state.follow_ups.push_front(QueuedTurn {
+                    turn_id: Uuid::new_v4().simple().to_string(),
+                    input,
+                    wake: false,
+                    entry_backed: false,
+                });
+            }
             if is_current && !promote_follow_up_locked(&runtime, &mut state).await {
                 state.active = None;
             }

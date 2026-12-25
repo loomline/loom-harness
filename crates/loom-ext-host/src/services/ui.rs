@@ -35,7 +35,12 @@ struct StagedResourceEntry {
     declaration: UiResourceDeclaration,
 }
 
-struct CommitBrokerPlan {
+/// Asynchronous broker operations returned by
+/// [`ScopedUiService::commit_generation_store`] so callers can finish an
+/// in-memory generation swap synchronously before awaiting broker notifications.
+pub struct UiCommitBrokerPlan {
+    generation: u64,
+    broker: Option<Arc<dyn UiBrokerBackend>>,
     evicted_resources: Vec<(AbiExecutionScope, String, String)>,
     staged_resources: Vec<(String, StagedResourceEntry)>,
 }
@@ -115,15 +120,27 @@ impl ScopedUiService {
         let _ = plan;
     }
 
-    /// Like [`Self::commit_generation`], withdrawing evicted outgoing `ui://`
-    /// resources from the broker and promoting staged `ui://` resources only
-    /// when the broker accepts them (fail-closed, matching live writes).
-    pub async fn commit_generation_with_broker(&self, generation: u64) {
+    /// Synchronously promotes staged UI state for `generation` to live, removes
+    /// stale entries from earlier generations, advances `active_generation`, and
+    /// returns the broker withdrawal/declaration plan to run after the caller's
+    /// synchronous commit section finishes.
+    pub fn commit_generation_store(&self, generation: u64) -> UiCommitBrokerPlan {
         let broker = self.current_broker();
-        let plan = self.commit_generation_inner(generation, broker.is_none());
-        let Some(broker) = broker else {
+        let mut plan = self.commit_generation_inner(generation, broker.is_none());
+        plan.generation = generation;
+        plan.broker = broker;
+        plan
+    }
+
+    /// Executes broker resource withdrawals and declarations produced by
+    /// [`Self::commit_generation_store`]. Staged `ui://` resources are promoted
+    /// into live UI state only when the broker accepts them (fail-closed,
+    /// matching live writes).
+    pub async fn apply_broker_plan(&self, plan: UiCommitBrokerPlan) {
+        let Some(broker) = plan.broker else {
             return;
         };
+        let generation = plan.generation;
         for (scope, extension_id, uri) in plan.evicted_resources {
             let _ = broker.withdraw_resource(&scope, &extension_id, &uri).await;
         }
@@ -161,11 +178,19 @@ impl ScopedUiService {
         }
     }
 
+    /// Like [`Self::commit_generation`], withdrawing evicted outgoing `ui://`
+    /// resources from the broker and promoting staged `ui://` resources only
+    /// when the broker accepts them (fail-closed, matching live writes).
+    pub async fn commit_generation_with_broker(&self, generation: u64) {
+        let plan = self.commit_generation_store(generation);
+        self.apply_broker_plan(plan).await;
+    }
+
     fn commit_generation_inner(
         &self,
         generation: u64,
         insert_resources_immediately: bool,
-    ) -> CommitBrokerPlan {
+    ) -> UiCommitBrokerPlan {
         let mut store = self.store.write().expect("ui store lock poisoned");
         store.active_generation = generation;
         let staged_sessions = store.staged.remove(&generation).unwrap_or_default();
@@ -223,7 +248,9 @@ impl ScopedUiService {
             }
         }
 
-        CommitBrokerPlan {
+        UiCommitBrokerPlan {
+            generation,
+            broker: None,
             evicted_resources,
             staged_resources,
         }

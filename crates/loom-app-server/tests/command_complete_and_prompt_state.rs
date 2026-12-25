@@ -633,3 +633,376 @@ async fn cold_loaded_suspension_abandoned_by_new_prompt_clears_ui_prompt_count()
         "expected UiPromptStateChanged with active_count=0"
     );
 }
+
+#[tokio::test]
+async fn extension_ui_show_close_and_close_session_leave_no_leaked_prompt_count() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let env = TestEnv::new(vec![RunBehavior::Gated {
+        started: started.clone(),
+        release: release.clone(),
+    }]);
+    let (mut client, _handle) = spawn_server(&env);
+    client
+        .call(
+            "initialize",
+            json!({
+                "client_info": {"name": "test-client", "version": "0.1.0"},
+                "protocol_version": 1,
+                "capabilities": { "extension_ui": true }
+            }),
+        )
+        .await;
+    let session_id = create_session(&mut client).await;
+
+    // Broker `close` cancels the request and drops the tracked ext_ui entry.
+    env.push_extension_ui(ExtensionUiCommand::ShowCloseWait {
+        document: ui_doc("Close me"),
+        reason: Some("aborted".to_string()),
+    });
+    let close_err = client
+        .call_err(
+            "command/run",
+            json!({ "session_id": session_id, "name": "ui" }),
+        )
+        .await;
+    assert!(
+        close_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("aborted"),
+        "expected cancelled close error, got: {close_err}"
+    );
+    let _ = client
+        .events_until(|p| {
+            matches!(
+                p.event,
+                SessionEvent::UiPromptStateChanged {
+                    active_count: 1,
+                    depth: 1,
+                    waiting_for_input: true,
+                }
+            )
+        })
+        .await;
+    let _ = client
+        .events_until(|p| {
+            matches!(
+                p.event,
+                SessionEvent::UiPromptStateChanged {
+                    active_count: 0,
+                    depth: 0,
+                    waiting_for_input: false,
+                }
+            )
+        })
+        .await;
+    let read_after_close = client
+        .call("session/read", json!({ "session_id": session_id }))
+        .await;
+    assert_eq!(
+        read_after_close["snapshot"]
+            .get("pending_ui_prompt_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        0
+    );
+
+    // Open an extension UI prompt, start an active turn, then cancel it so
+    // `session/cancel` invokes `ExtensionUiShared::close_session`.
+    env.push_extension_ui(ExtensionUiCommand::ShowOnly {
+        document: ui_doc("Cancel me"),
+    });
+    let _ = client
+        .call(
+            "command/run",
+            json!({ "session_id": session_id, "name": "ui" }),
+        )
+        .await;
+    let _ = next_notification(&mut client, "extension/ui/show").await;
+    let _ = client
+        .events_until(|p| {
+            matches!(
+                p.event,
+                SessionEvent::UiPromptStateChanged {
+                    active_count: 1,
+                    depth: 1,
+                    waiting_for_input: true,
+                }
+            )
+        })
+        .await;
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "hold turn", "follow_up"),
+        )
+        .await;
+    started.notified().await;
+    let cancel_res = client
+        .call("session/cancel", json!({ "session_id": session_id }))
+        .await;
+    assert_eq!(cancel_res["status"], "cancelling");
+    release.notify_waiters();
+    let _ = client
+        .events_until(|p| {
+            matches!(
+                p.event,
+                SessionEvent::UiPromptStateChanged {
+                    active_count: 0,
+                    depth: 0,
+                    waiting_for_input: false,
+                }
+            )
+        })
+        .await;
+    let _ = client
+        .events_until(|p| matches!(p.event, SessionEvent::AgentEnd { .. }))
+        .await;
+    let read_after_cancel = client
+        .call("session/read", json!({ "session_id": session_id }))
+        .await;
+    assert_eq!(
+        read_after_cancel["snapshot"]
+            .get("pending_ui_prompt_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        0
+    );
+}
+
+#[tokio::test]
+async fn queued_steer_during_failing_suspension_prepare_is_preserved_as_follow_up() {
+    use loom_app_server::{ServerConfig, SessionBackend, SteerSink, serve};
+    use loom_core::{
+        AgentEndReason, AgentEvent, AgentInput, ExecutionRef, InteractionResolution,
+        PermissionBroker, SuspensionRequest,
+    };
+    use loom_session::{EntryKind, FileSessionStore, SessionStore};
+    use std::sync::Mutex;
+    use tokio::io::{BufReader, split};
+
+    struct RecordingSteer {
+        items: Arc<Mutex<Vec<AgentInput>>>,
+        closed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SteerSink for RecordingSteer {
+        fn steer(&self, input: AgentInput) -> bool {
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            self.items.lock().unwrap().push(input);
+            true
+        }
+
+        fn close(&self) {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn drain_undelivered(&self) -> Vec<AgentInput> {
+            std::mem::take(&mut *self.items.lock().unwrap())
+        }
+    }
+
+    struct DelayedRejectPrepareBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        resume_entered: Arc<Notify>,
+        resume_release: Arc<Notify>,
+        follow_up_inputs: Arc<Mutex<Vec<String>>>,
+        steer_items: Arc<Mutex<Vec<AgentInput>>>,
+        steer_closed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl SessionBackend for DelayedRejectPrepareBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            Some("test".to_string())
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(RecordingSteer {
+                items: Arc::clone(&self.steer_items),
+                closed: Arc::clone(&self.steer_closed),
+            })
+        }
+        fn prepare_turn_steering(&mut self) -> Box<dyn SteerSink> {
+            self.steer_closed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.steering_handle()
+        }
+        async fn run_turn(
+            &mut self,
+            input: AgentInput,
+            _cancel: CancellationToken,
+            on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            let text = input
+                .to_user_message()
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    loom_core::ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("");
+            self.follow_up_inputs.lock().unwrap().push(text);
+            on_event(&AgentEvent::AgentEnd {
+                reason: AgentEndReason::Completed,
+            });
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+        async fn resume_suspension(
+            &mut self,
+            _interaction_id: &str,
+            _resolution: InteractionResolution,
+            _cancel: CancellationToken,
+            on_prepared: Option<tokio::sync::oneshot::Sender<Result<(), LoomError>>>,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            self.resume_entered.notify_one();
+            self.resume_release.notified().await;
+            let err = LoomError::new(loom_core::ErrorKind::Conflict, "prepare failed");
+            if let Some(tx) = on_prepared {
+                let _ = tx.send(Err(err.clone()));
+            }
+            Err(err)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let session = store.create().unwrap();
+    let session_id = session.id.clone();
+
+    let exec = ExecutionRef::new(&session_id, "runtime", "inv-steer")
+        .with_branch(Some("main".to_string()))
+        .for_operation("op-steer");
+    store
+        .append(
+            &session_id,
+            EntryKind::SuspensionRecord {
+                execution: exec,
+                request: SuspensionRequest::UserInput {
+                    interaction_id: "ix-fail-steer".to_string(),
+                    tool_call_id: "call-1".to_string(),
+                    operation_id: "op-steer".to_string(),
+                    attempt: 1,
+                    prompt: "Proceed?".to_string(),
+                    options: vec!["yes".to_string()],
+                    remaining_timeout_ms: None,
+                    argument_digest: None,
+                    extension_id: None,
+                    extension_generation: None,
+                    checkpoint: None,
+                },
+            },
+        )
+        .unwrap();
+
+    let resume_entered = Arc::new(Notify::new());
+    let resume_release = Arc::new(Notify::new());
+    let follow_up_inputs = Arc::new(Mutex::new(Vec::new()));
+    let steer_items = Arc::new(Mutex::new(Vec::new()));
+    let steer_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let entered_for_factory = Arc::clone(&resume_entered);
+    let release_for_factory = Arc::clone(&resume_release);
+    let inputs_for_factory = Arc::clone(&follow_up_inputs);
+    let steers_for_factory = Arc::clone(&steer_items);
+    let closed_for_factory = Arc::clone(&steer_closed);
+    let store_for_factory = store.clone();
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (server_r, server_w) = split(server_io);
+    let blob_store = Arc::new(common::MemoryBlobStore::default());
+    let config = ServerConfig::new(blob_store).with_store(store.clone());
+    let factory = Arc::new(move |req: loom_app_server::BackendRequest| {
+        let sid = req
+            .session_id
+            .unwrap_or_else(|| store_for_factory.create().unwrap().id);
+        Ok(Box::new(DelayedRejectPrepareBackend {
+            session_id: sid,
+            store: store_for_factory.clone(),
+            resume_entered: Arc::clone(&entered_for_factory),
+            resume_release: Arc::clone(&release_for_factory),
+            follow_up_inputs: Arc::clone(&inputs_for_factory),
+            steer_items: Arc::clone(&steers_for_factory),
+            steer_closed: Arc::clone(&closed_for_factory),
+        }) as Box<dyn SessionBackend>)
+    });
+    let server_task = tokio::spawn(async move {
+        let _ = serve(BufReader::new(server_r), server_w, config, factory).await;
+    });
+
+    let mut client = TestClient::new(client_io);
+    client.initialize().await;
+    let _ = client
+        .call("session/load", json!({ "session_id": session_id }))
+        .await;
+
+    // Issue interaction/resolve without blocking the reader so we can send a
+    // concurrent steer while `resume_suspension` is active.
+    let resolve_id = client
+        .request_id(
+            "interaction/resolve",
+            json!({
+                "session_id": session_id,
+                "interaction_id": "ix-fail-steer",
+                "resolution": { "type": "answered", "answer": "yes" },
+            }),
+        )
+        .await;
+    resume_entered.notified().await;
+
+    let steer_res = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "keep my steer", "steer"),
+        )
+        .await;
+    assert_eq!(steer_res["queued"], true);
+    assert_eq!(
+        steer_items.lock().unwrap().len(),
+        1,
+        "steer must be accepted into the active resume turn sink before prepare fails"
+    );
+
+    resume_release.notify_one();
+
+    // Wait for both the failing resolve response and the promoted follow-up turn.
+    let resolve_err = client
+        .wait_response(resolve_id)
+        .await
+        .expect_err("expected prepare failed error");
+    assert!(
+        resolve_err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("prepare failed"),
+        "expected prepare failed error, got: {resolve_err}"
+    );
+    let _ = client
+        .events_until(|p| matches!(p.event, SessionEvent::AgentEnd { .. }))
+        .await;
+
+    assert_eq!(
+        *follow_up_inputs.lock().unwrap(),
+        vec!["keep my steer".to_string()],
+        "queued steer accepted before prepare failure must be promoted to a follow-up turn"
+    );
+
+    drop(client);
+    let _ = server_task.await;
+}

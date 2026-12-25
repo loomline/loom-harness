@@ -500,7 +500,30 @@ async fn reset_to_new_session_append_failure_deletes_new_session_and_restores_ol
 #[tokio::test]
 async fn switch_session_resets_settle_budget_and_self_switch_preserves_state() {
     let env = TestEnv::new();
-    let ext = Arc::new(TestExt::new("fake-ext"));
+    let ext = Arc::new(TestExt::new("fake-ext").with_lifecycle(
+        |event, scope, generation, router| async move {
+            if matches!(event, loom_ext::abi::LifecycleEvent::AgentSettled { .. }) {
+                let req = InputRequest::new(
+                    "wake",
+                    InputDelivery::Queue,
+                    format!("settle-wake-{}", scope.session_id),
+                    AgentInput::text("wake after settle"),
+                );
+                let _ = router
+                    .invoke(loom_ext::abi::ServiceCall::new(
+                        "fake-ext",
+                        generation,
+                        scope,
+                        CancellationToken::new(),
+                        SERVICE_INPUT_ADMISSION,
+                        "request_input",
+                        serde_json::to_value(&req).unwrap(),
+                    ))
+                    .await;
+            }
+            Ok(())
+        },
+    ));
     let adapter = Arc::new(RecordingAdapter::new(vec![ext]));
     let source = Arc::new(RecordingSource::new(adapter.specs()));
     let config = bypass_config("gpt-4o-mini");
@@ -511,23 +534,42 @@ async fn switch_session_resets_settle_budget_and_self_switch_preserves_state() {
         resolved,
         Some(Arc::new(ScriptedProvider::new(Vec::new()))),
         env.options()
-            .with_extension_host_spec(spec_with(adapter, source)),
+            .with_extension_host_spec(spec_with(adapter, source))
+            .with_max_settled_wake_continuations(3),
         gated_hooks(),
     )
     .unwrap();
     let session_id = session.session_id().to_string();
+    assert_eq!(
+        session
+            .dispatch_settled("user", Some(AgentEndReason::Completed), None)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(session.settled_wake_continuations(), 1);
     populate_ephemeral_state(&session).await;
     let controller = session.extension_controller().unwrap().clone();
-    assert_eq!(controller.admitter.queued_wake_count(&session_id), 1);
+    assert_eq!(controller.admitter.queued_wake_count(&session_id), 2);
+    assert_eq!(session.ui_descriptor_state().0.len(), 1);
 
-    // Self-switch must not wipe the live session's extension controller state.
+    // Self-switch must not wipe the live session's extension state, UI descriptors, or settle budget.
     session.switch_session(&session_id).await.unwrap();
     assert_eq!(
         controller.admitter.queued_wake_count(&session_id),
-        1,
+        2,
         "switching to the active session id must not clear its live state"
     );
-    assert_eq!(session.settled_wake_continuations(), 0);
+    assert_eq!(
+        session.ui_descriptor_state().0.len(),
+        1,
+        "switching to the active session id must not reset its UI descriptors"
+    );
+    assert_eq!(
+        session.settled_wake_continuations(),
+        1,
+        "switching to the active session id must preserve settle budget"
+    );
 
     // Switching to another session resets the settle continuation budget.
     let other_id = env.store.create().unwrap().id;

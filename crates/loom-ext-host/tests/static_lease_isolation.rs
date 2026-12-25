@@ -369,3 +369,390 @@ async fn concurrent_scoped_contributions_isolate_subagent_and_root_leases() {
     assert_eq!(root_val["agent_kind"], "Root");
     assert_eq!(root_val["session_id"], "sess-root");
 }
+
+struct ProbeProvider {
+    extension_id: String,
+    generation: u64,
+    router: Arc<dyn HostServiceRouter>,
+}
+
+impl loom_core::ModelProvider for ProbeProvider {
+    fn name(&self) -> &str {
+        "probe-provider"
+    }
+
+    fn stream(&self, request: loom_core::ModelRequest) -> loom_core::ModelStream {
+        let extension_id = self.extension_id.clone();
+        let generation = self.generation;
+        let router = Arc::clone(&self.router);
+        let cancel = request.cancel().clone();
+        Box::pin(futures::stream::once(async move {
+            let call = ServiceCall::new(
+                extension_id,
+                generation,
+                AbiExecutionScope::root("ignored-by-lease"),
+                cancel,
+                "probe",
+                "ping",
+                json!({}),
+            );
+            match router.invoke(call).await {
+                Ok(val) => loom_core::ModelEvent::Message(loom_core::Message::assistant_text(
+                    val.to_string(),
+                )),
+                Err(err) => loom_core::ModelEvent::Error(LoomError::config(err.to_string())),
+            }
+        }))
+    }
+}
+
+struct ProbeMutationHandler {
+    extension_id: String,
+    generation: u64,
+    router: Arc<dyn HostServiceRouter>,
+}
+
+#[async_trait]
+impl loom_ext::abi::AbiSessionMutationHandler for ProbeMutationHandler {
+    async fn before_mutation(
+        &self,
+        _mutation: &loom_ext::abi::SessionMutation,
+        _scope: &AbiExecutionScope,
+    ) -> Result<loom_ext::abi::SessionMutationDecision, LoomError> {
+        let call = ServiceCall::new(
+            self.extension_id.clone(),
+            self.generation,
+            AbiExecutionScope::root("ignored-by-lease"),
+            CancellationToken::new(),
+            "probe",
+            "ping",
+            json!({}),
+        );
+        self.router
+            .invoke(call)
+            .await
+            .map_err(|err| LoomError::config(err.to_string()))?;
+        Ok(loom_ext::abi::SessionMutationDecision::Continue)
+    }
+}
+
+struct ProbeDiscoveryHook {
+    extension_id: String,
+    generation: u64,
+    router: Arc<dyn HostServiceRouter>,
+}
+
+#[async_trait]
+impl loom_ext::abi::AbiResourceDiscoveryHook for ProbeDiscoveryHook {
+    async fn discover(
+        &self,
+        _context: Value,
+        _scope: &AbiExecutionScope,
+    ) -> Result<Value, LoomError> {
+        let call = ServiceCall::new(
+            self.extension_id.clone(),
+            self.generation,
+            AbiExecutionScope::root("ignored-by-lease"),
+            CancellationToken::new(),
+            "probe",
+            "ping",
+            json!({}),
+        );
+        self.router
+            .invoke(call)
+            .await
+            .map_err(|err| LoomError::config(err.to_string()))
+    }
+}
+
+struct ProbeCompactionHandler {
+    extension_id: String,
+    generation: u64,
+    router: Arc<dyn HostServiceRouter>,
+}
+
+#[async_trait]
+impl loom_ext::abi::AbiCompactionHandler for ProbeCompactionHandler {
+    async fn compact(
+        &self,
+        _request: loom_ext::abi::AbiCompactionRequest,
+        _scope: &AbiExecutionScope,
+        cancel: &CancellationToken,
+    ) -> Result<loom_ext::abi::AbiCompactionResult, LoomError> {
+        let call = ServiceCall::new(
+            self.extension_id.clone(),
+            self.generation,
+            AbiExecutionScope::root("ignored-by-lease"),
+            cancel.clone(),
+            "probe",
+            "ping",
+            json!({}),
+        );
+        self.router
+            .invoke(call)
+            .await
+            .map_err(|err| LoomError::config(err.to_string()))?;
+        Ok(loom_ext::abi::AbiCompactionResult { messages: None })
+    }
+}
+
+struct AllFourNativeExt {
+    id: String,
+}
+
+impl NativeExtension for AllFourNativeExt {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn origin(&self) -> ExtensionOrigin {
+        ExtensionOrigin::extension(&self.id)
+    }
+
+    fn manifest(&self) -> AbiManifest {
+        let mut m = AbiManifest::minimal(&self.id, "1.0.0");
+        m.runtime = Some("native".to_string());
+        m.requires = vec![
+            loom_ext::abi::PROVIDER_REGISTER.to_string(),
+            loom_ext::abi::HOOK_REGISTER.to_string(),
+            loom_ext::abi::SESSION_READ.to_string(),
+            loom_ext::abi::COMPACTION_REGISTER.to_string(),
+            CAP_PROBE.to_string(),
+        ];
+        m
+    }
+
+    fn build_contributions(
+        &self,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Result<ExtensionContribution, LoomError> {
+        self.build_contributions_for(0, router)
+    }
+
+    fn build_contributions_for(
+        &self,
+        generation: u64,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Result<ExtensionContribution, LoomError> {
+        let mut c = ExtensionContribution::new(&self.id, self.origin());
+        c.providers.push(loom_ext::abi::ProviderContribution::new(
+            "probe-provider",
+            Arc::new(ProbeProvider {
+                extension_id: self.id.clone(),
+                generation,
+                router: router.clone(),
+            }),
+        ));
+        c.session_mutations.push((
+            self.id.clone(),
+            Arc::new(ProbeMutationHandler {
+                extension_id: self.id.clone(),
+                generation,
+                router: router.clone(),
+            }),
+        ));
+        c.resource_discovery_hooks
+            .push(Arc::new(ProbeDiscoveryHook {
+                extension_id: self.id.clone(),
+                generation,
+                router: router.clone(),
+            }));
+        c.compaction_handler = Some(Arc::new(ProbeCompactionHandler {
+            extension_id: self.id.clone(),
+            generation,
+            router,
+        }));
+        Ok(c)
+    }
+}
+
+#[tokio::test]
+async fn scoped_contributions_isolate_leases_for_provider_mutation_discovery_and_compaction() {
+    use futures::StreamExt;
+    use loom_ext::abi::{
+        AbiCompactionRequest, COMPACTION_REGISTER, PROVIDER_REGISTER, RuntimeAdapter, SESSION_READ,
+        SessionMutation,
+    };
+
+    let router = Arc::new(ScopedServiceRouter::new());
+    router.set_require_call_leases(true);
+    router.set_scope_policy_resolver(Arc::new(|scope| match scope.agent_kind {
+        AgentKind::Root => ScopePolicy::root_unrestricted(),
+        _ => ScopePolicy::subagent_default().deny(CAP_PROBE),
+    }));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    router.register_service(Arc::new(ProbeService {
+        seen_kinds: Arc::clone(&seen),
+    }));
+
+    let ext = Arc::new(AllFourNativeExt {
+        id: "ext-all-four".to_string(),
+    });
+    let adapter = Arc::new(StaticRustAdapter::new());
+    adapter.register(ext.clone());
+    let ext_spec = ExtensionLoadSpec {
+        id: ext.id.clone(),
+        origin: ext.origin(),
+        manifest: ext.manifest(),
+        root_dir: None,
+        config: json!({}),
+        consented_capabilities: None,
+    };
+
+    let host = CompositeExtensionHost::builder()
+        .with_adapter(adapter.clone())
+        .with_router(router.clone())
+        .with_capabilities([
+            PROVIDER_REGISTER,
+            HOOK_REGISTER,
+            SESSION_READ,
+            COMPACTION_REGISTER,
+            CAP_PROBE,
+        ])
+        .build();
+
+    let source = InMemoryExtensionSource::new(vec![ext_spec.clone()]);
+    let root_scope = AbiExecutionScope::root("sess-root");
+    host.load(&source, root_scope.clone()).await.unwrap();
+
+    let sub_scope = AbiExecutionScope::child(&root_scope, "sess-sub");
+    let sub_contribs = host.scoped_contributions(sub_scope.clone());
+    let root_contribs = host.scoped_contributions(root_scope.clone());
+
+    let mutation = SessionMutation::Switch {
+        target_entry_id: "entry-1".to_string(),
+    };
+    let compact_req = AbiCompactionRequest {
+        trigger: loom_core::CompactionTrigger::Manual,
+        instructions: None,
+        messages: Vec::new(),
+    };
+
+    // 1. Provider: subagent stream poll denied; root stream poll allowed.
+    let sub_provider = sub_contribs.providers().next().unwrap().provider.clone();
+    let root_provider = root_contribs.providers().next().unwrap().provider.clone();
+    let sub_ev = sub_provider
+        .stream(loom_core::ModelRequest::default())
+        .next()
+        .await
+        .unwrap();
+    assert!(
+        matches!(sub_ev, loom_core::ModelEvent::Error(ref e) if e.message.contains("Subagent")),
+        "subagent provider must be denied by ScopePolicy, got: {sub_ev:?}"
+    );
+    let root_ev = root_provider
+        .stream(loom_core::ModelRequest::default())
+        .next()
+        .await
+        .unwrap();
+    assert!(
+        matches!(root_ev, loom_core::ModelEvent::Message(_)),
+        "root provider must succeed, got: {root_ev:?}"
+    );
+
+    // 2. Session mutation handler: subagent denied; root allowed.
+    let (_, sub_mut) = sub_contribs.session_mutations().next().unwrap();
+    let (_, root_mut) = root_contribs.session_mutations().next().unwrap();
+    let sub_mut_err = sub_mut
+        .before_mutation(&mutation, &sub_scope)
+        .await
+        .unwrap_err();
+    assert!(sub_mut_err.message.contains("Subagent"), "{sub_mut_err}");
+    assert!(
+        root_mut
+            .before_mutation(&mutation, &root_scope)
+            .await
+            .is_ok()
+    );
+
+    // 3. Resource discovery hook: subagent denied; root allowed.
+    let sub_disc = sub_contribs.resource_discovery_hooks().next().unwrap();
+    let root_disc = root_contribs.resource_discovery_hooks().next().unwrap();
+    let sub_disc_err = sub_disc.discover(json!({}), &sub_scope).await.unwrap_err();
+    assert!(sub_disc_err.message.contains("Subagent"), "{sub_disc_err}");
+    let root_disc_val = root_disc.discover(json!({}), &root_scope).await.unwrap();
+    assert_eq!(root_disc_val["agent_kind"], "Root");
+
+    // 4. Compaction handler: subagent denied; root allowed.
+    let (_, sub_cmp) = sub_contribs.compaction_handler().unwrap();
+    let (_, root_cmp) = root_contribs.compaction_handler().unwrap();
+    let sub_cmp_err = sub_cmp
+        .compact(compact_req.clone(), &sub_scope, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(sub_cmp_err.message.contains("Subagent"), "{sub_cmp_err}");
+    assert!(
+        root_cmp
+            .compact(compact_req.clone(), &root_scope, &CancellationToken::new())
+            .await
+            .is_ok()
+    );
+
+    // 5. Omitting an extension from scoped leases fails closed instead of
+    //    falling back to `active_lease`.
+    let caps = std::collections::BTreeSet::from([
+        PROVIDER_REGISTER.to_string(),
+        HOOK_REGISTER.to_string(),
+        SESSION_READ.to_string(),
+        COMPACTION_REGISTER.to_string(),
+        CAP_PROBE.to_string(),
+    ]);
+    let loaded = adapter
+        .load_generation(7, &[ext_spec], &caps, router.clone())
+        .await
+        .unwrap();
+    let root_claims = loom_ext::abi::CallLeaseClaims {
+        extension_id: ext.id.clone(),
+        generation: 7,
+        session_id: "sess-root".to_string(),
+        invocation_id: "inv-root".to_string(),
+        operation_id: None,
+        scope: root_scope.clone(),
+    };
+    let root_lease = router
+        .leases()
+        .mint(root_claims, None, CancellationToken::new());
+    let mut gen_leases = std::collections::BTreeMap::new();
+    gen_leases.insert(ext.id.clone(), root_lease);
+    router.sync_generation(7, std::collections::HashMap::from([(ext.id.clone(), caps)]));
+    loaded.set_generation_leases(&gen_leases);
+
+    let omitted = loaded.with_call_leases(sub_scope.clone(), &std::collections::BTreeMap::new());
+    let o_provider = omitted.providers().next().unwrap().provider.clone();
+    let o_ev = o_provider
+        .stream(loom_core::ModelRequest::default())
+        .next()
+        .await
+        .unwrap();
+    assert!(
+        matches!(o_ev, loom_core::ModelEvent::Error(ref e) if e.message.contains("missing required call lease")),
+        "omitted provider must fail closed, got: {o_ev:?}"
+    );
+    let (_, o_mut) = omitted.session_mutations().next().unwrap();
+    assert!(
+        o_mut
+            .before_mutation(&mutation, &sub_scope)
+            .await
+            .unwrap_err()
+            .message
+            .contains("missing required call lease")
+    );
+    let o_disc = omitted.resource_discovery_hooks().next().unwrap();
+    assert!(
+        o_disc
+            .discover(json!({}), &sub_scope)
+            .await
+            .unwrap_err()
+            .message
+            .contains("missing required call lease")
+    );
+    let (_, o_cmp) = omitted.compaction_handler().unwrap();
+    assert!(
+        o_cmp
+            .compact(compact_req, &sub_scope, &CancellationToken::new())
+            .await
+            .unwrap_err()
+            .message
+            .contains("missing required call lease")
+    );
+}

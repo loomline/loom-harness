@@ -632,13 +632,14 @@ impl CompositeExtensionHost {
         }
 
         let next_generation = prepared.generation;
-        if let Some(ui) = &self.ui {
-            ui.commit_generation_with_broker(next_generation).await;
-        }
-        // Keep `prepared` armed across all async quiesce/UI awaits above so
-        // mid-await cancellation triggers `Drop` rollback. Only disarm at the
-        // synchronous commit point below.
-        prepared.armed = false;
+        // Keep `prepared` armed across all async quiesce awaits above so
+        // mid-await cancellation triggers `Drop` rollback. Run the entire
+        // in-memory commit synchronously with zero `.await` points before
+        // invoking async broker notifications.
+        let ui_plan = self
+            .ui
+            .as_ref()
+            .map(|ui| ui.commit_generation_store(next_generation));
         if let Some(caps) = prepared.candidate_host_capabilities.take() {
             self.set_host_capabilities(caps);
         }
@@ -681,7 +682,8 @@ impl CompositeExtensionHost {
         });
 
         // Commit router grants, extension admission predicates, and active
-        // snapshot before SessionStart so handlers observe the live generation.
+        // snapshot before broker/SessionStart awaits so handlers observe the
+        // live generation with no split-brain window.
         if let Some(admission) = &self.admission {
             admission.set_extension_predicates(
                 new_active
@@ -694,6 +696,11 @@ impl CompositeExtensionHost {
         self.router
             .sync_generation(next_generation, committed_grants);
         *self.active.write().expect("composite active lock poisoned") = new_active.clone();
+        prepared.armed = false;
+
+        if let (Some(ui), Some(plan)) = (&self.ui, ui_plan) {
+            ui.apply_broker_plan(plan).await;
+        }
 
         let (_start_guards, start_leases) = self.mint_guarded_leases(
             next_generation,

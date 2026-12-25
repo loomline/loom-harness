@@ -157,12 +157,18 @@ impl PlanExtShared {
         if !scope.session_id.is_empty() {
             self.set_session_id(scope.session_id.clone());
         }
-        self.persist_and_sync_ui(active, scope).await;
+        self.persist_and_sync_ui_unlocked(active, scope).await;
     }
 
     /// Persist `active` to `SERVICE_SESSION_LOG` and sync the footer descriptor
-    /// for `scope` without mutating the live `PlanModeState` flag.
+    /// for `scope` without mutating the live `PlanModeState` flag, serialized
+    /// on `sync_lock` so rapid `set_plan_mode` calls cannot interleave.
     pub async fn persist_and_sync_ui(&self, active: bool, scope: &AbiExecutionScope) {
+        let _guard = self.sync_lock.lock().await;
+        self.persist_and_sync_ui_unlocked(active, scope).await;
+    }
+
+    async fn persist_and_sync_ui_unlocked(&self, active: bool, scope: &AbiExecutionScope) {
         let Some((generation, router)) = self.router() else {
             return;
         };

@@ -340,3 +340,302 @@ async fn preview_validator_runs_before_load_when_preflight_has_errors() {
         "candidate adapters must not be spawned when preflight validator rejects errors"
     );
 }
+
+struct BlockingUiBroker {
+    block_withdraw: bool,
+    withdraw_entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    declared: std::sync::Mutex<Vec<String>>,
+    withdrawn: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl loom_ext_host::UiBrokerBackend for BlockingUiBroker {
+    async fn show(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        _request: loom_ui_contract::ExtensionUiRequest,
+        _cancel: CancellationToken,
+    ) -> Result<loom_ui_contract::ExtensionUiHandle, loom_ext::abi::ServiceError> {
+        Err(loom_ext::abi::ServiceError::ServiceUnavailable {
+            service: "ui".to_string(),
+        })
+    }
+
+    async fn update(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        _handle: &loom_ui_contract::ExtensionUiHandle,
+        _document: loom_ui_contract::UiDocument,
+    ) -> Result<(), loom_ext::abi::ServiceError> {
+        Ok(())
+    }
+
+    async fn close(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        _handle: &loom_ui_contract::ExtensionUiHandle,
+        _reason: Option<String>,
+    ) -> Result<(), loom_ext::abi::ServiceError> {
+        Ok(())
+    }
+
+    async fn wait(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        _handle: &loom_ui_contract::ExtensionUiHandle,
+        _cancel: CancellationToken,
+    ) -> Result<loom_ui_contract::ExtensionUiResponse, loom_ext::abi::ServiceError> {
+        Err(loom_ext::abi::ServiceError::ServiceUnavailable {
+            service: "ui".to_string(),
+        })
+    }
+
+    async fn declare_resource(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        declaration: loom_ui_contract::UiResourceDeclaration,
+    ) -> Result<(), loom_ext::abi::ServiceError> {
+        self.declared.lock().unwrap().push(declaration.uri);
+        Ok(())
+    }
+
+    async fn withdraw_resource(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        uri: &str,
+    ) -> Result<(), loom_ext::abi::ServiceError> {
+        self.withdrawn.lock().unwrap().push(uri.to_string());
+        if self.block_withdraw {
+            self.withdraw_entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+}
+
+struct ResourceAdapter;
+
+#[async_trait]
+impl RuntimeAdapter for ResourceAdapter {
+    fn runtime_kind(&self) -> &str {
+        "fake"
+    }
+
+    async fn preview(
+        &self,
+        specs: &[ExtensionLoadSpec],
+        _host_capabilities: &BTreeSet<String>,
+    ) -> Result<AdapterPreview, LoomError> {
+        let mut contributions = ExtensionContributionSet::new();
+        for spec in specs {
+            contributions.push(ExtensionContribution::new(&spec.id, spec.origin.clone()));
+        }
+        Ok(AdapterPreview {
+            contributions,
+            load_errors: Vec::new(),
+        })
+    }
+
+    async fn load_generation(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        _host_capabilities: &BTreeSet<String>,
+        _router: Arc<dyn HostServiceRouter>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        let mut contributions = ExtensionContributionSet::new();
+        for spec in specs {
+            contributions.push(ExtensionContribution::new(&spec.id, spec.origin.clone()));
+        }
+        Ok(Box::new(BlockingShutdownGen {
+            generation,
+            contributions,
+            block_shutdown: false,
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        }))
+    }
+
+    async fn load_generation_with_leases(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        _host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        scope: &AbiExecutionScope,
+        leases: &std::collections::BTreeMap<String, loom_ext::abi::CallLease>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        let mut contributions = ExtensionContributionSet::new();
+        for spec in specs {
+            let descriptor = UiDescriptor {
+                id: "status".to_string(),
+                extension: spec.id.clone(),
+                slot: UiSlot::Status,
+                text: format!("gen-{generation}"),
+                title: None,
+                detail: None,
+                level: None,
+                progress: None,
+                custom_type: None,
+                ephemeral: false,
+            };
+            let declaration = loom_ui_contract::UiResourceDeclaration {
+                uri: format!("ui://{}/v{generation}", spec.id),
+                extension: spec.id.clone(),
+                title: Some(format!("v{generation}")),
+                fallback_text: format!("fallback v{generation}"),
+                structured_content: None,
+                csp: loom_ui_contract::UiCspPolicy::default(),
+                permissions: Vec::new(),
+            };
+            router
+                .invoke(ServiceCall {
+                    service: SERVICE_UI.to_string(),
+                    method: "set_descriptor".to_string(),
+                    params: json!({ "descriptor": descriptor }),
+                    extension_id: spec.id.clone(),
+                    generation,
+                    scope: scope.clone(),
+                    cancel: CancellationToken::new(),
+                    lease: leases.get(&spec.id).cloned(),
+                })
+                .await
+                .map_err(|e| LoomError::config(e.to_string()))?;
+            router
+                .invoke(ServiceCall {
+                    service: SERVICE_UI.to_string(),
+                    method: "declare_resource".to_string(),
+                    params: json!({ "declaration": declaration }),
+                    extension_id: spec.id.clone(),
+                    generation,
+                    scope: scope.clone(),
+                    cancel: CancellationToken::new(),
+                    lease: leases.get(&spec.id).cloned(),
+                })
+                .await
+                .map_err(|e| LoomError::config(e.to_string()))?;
+            contributions.push(ExtensionContribution::new(&spec.id, spec.origin.clone()));
+        }
+        Ok(Box::new(BlockingShutdownGen {
+            generation,
+            contributions,
+            block_shutdown: false,
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn cancelling_commit_reload_during_ui_broker_notification_keeps_host_and_ui_consistent() {
+    let withdraw_entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let broker = Arc::new(BlockingUiBroker {
+        block_withdraw: true,
+        withdraw_entered: withdraw_entered.clone(),
+        release: release.clone(),
+        declared: std::sync::Mutex::new(Vec::new()),
+        withdrawn: std::sync::Mutex::new(Vec::new()),
+    });
+    let ui = Arc::new(ScopedUiService::new());
+    ui.set_broker(broker);
+    let host = Arc::new(
+        CompositeExtensionHost::builder()
+            .with_adapter(Arc::new(ResourceAdapter))
+            .with_ui(ui.clone())
+            .with_capabilities([UI_REQUEST, loom_ext::abi::UI_RESOURCE])
+            .build(),
+    );
+
+    let scope = AbiExecutionScope::root("s-broker-cancel");
+    let mut res_spec = spec("ext-a", "fake");
+    res_spec
+        .manifest
+        .requires
+        .push(loom_ext::abi::UI_RESOURCE.to_string());
+    let source = InMemoryExtensionSource::new(vec![res_spec]);
+    host.load(&source, scope.clone()).await.unwrap();
+    assert_eq!(host.current_generation(), 1);
+    assert_eq!(ui.active_generation(), 1);
+
+    let prepared = host.prepare_reload(&source, &scope, None).await.unwrap();
+    assert_eq!(prepared.generation(), 2);
+
+    let host_clone = host.clone();
+    let task = tokio::spawn(async move {
+        let _ = host_clone.commit_reload(prepared).await;
+    });
+    withdraw_entered.notified().await;
+    task.abort();
+    let _ = task.await;
+
+    // The in-memory swap already committed synchronously before broker awaits,
+    // so aborting during broker notification must never leave host and UI split-brained.
+    assert_eq!(host.current_generation(), 2);
+    assert_eq!(ui.active_generation(), 2);
+    assert_eq!(
+        ui.descriptors_for_session("s-broker-cancel")[0].text,
+        "gen-2"
+    );
+    let old_gen_call = host
+        .router()
+        .invoke(ServiceCall::new(
+            "ext-a",
+            1,
+            scope.clone(),
+            CancellationToken::new(),
+            SERVICE_UI,
+            "clear_descriptors",
+            json!({}),
+        ))
+        .await;
+    assert!(
+        matches!(
+            old_gen_call,
+            Err(loom_ext::abi::ServiceError::StaleGeneration {
+                expected: 2,
+                actual: 1
+            })
+        ),
+        "generation 1 must be stale, got: {old_gen_call:?}"
+    );
+    let lease_2 = host.router().leases().mint(
+        loom_ext::abi::CallLeaseClaims {
+            extension_id: "ext-a".to_string(),
+            generation: 2,
+            session_id: scope.session_id.clone(),
+            invocation_id: "inv-check-2".to_string(),
+            operation_id: None,
+            scope: scope.clone(),
+        },
+        None,
+        CancellationToken::new(),
+    );
+    let new_gen_call = host
+        .router()
+        .invoke(
+            ServiceCall::new(
+                "ext-a",
+                2,
+                scope,
+                CancellationToken::new(),
+                SERVICE_UI,
+                "clear_descriptors",
+                json!({}),
+            )
+            .with_lease(lease_2),
+        )
+        .await;
+    assert!(
+        new_gen_call.is_ok(),
+        "generation 2 must be live, got: {new_gen_call:?}"
+    );
+    release.notify_one();
+}

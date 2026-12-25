@@ -904,6 +904,7 @@ impl RuntimeSession {
         let old_trigger = self.last_trigger();
         let old_groups = self.activated_groups.clone();
         let old_toolkit = self.toolkit.clone();
+        let old_settled_wake_continuations = self.settled_wake_continuations;
         if let Some(hook) = &self.hook_config.session_switch_hook {
             hook.before_switch(&old_id, session_id);
         }
@@ -916,7 +917,9 @@ impl RuntimeSession {
             .unwrap_or_else(|error| error.into_inner()) = self.session_id.clone();
         self.set_last_trigger("resume");
         self.activated_groups.clear();
-        self.settled_wake_continuations = 0;
+        if session_id != old_id {
+            self.settled_wake_continuations = 0;
+        }
         if let Err(error) = self.rebuild_agent() {
             self.session_id = old_id.clone();
             self.branch_id = old_branch_id;
@@ -932,6 +935,7 @@ impl RuntimeSession {
                 .unwrap_or_else(|error| error.into_inner()) = old_id.clone();
             self.activated_groups = old_groups;
             self.toolkit = old_toolkit;
+            self.settled_wake_continuations = old_settled_wake_continuations;
             self.set_last_trigger(old_trigger);
             if let Some(hook) = &self.hook_config.session_switch_hook {
                 hook.on_rollback(&old_id);
@@ -960,10 +964,10 @@ impl RuntimeSession {
                     crate::extensions::spec::block_on_runtime(async move {
                         controller_owned.clear_session(&old_id_owned).await;
                     });
+                    controller
+                        .ui
+                        .reset_descriptors_for_session(&self.session_id);
                 }
-                controller
-                    .ui
-                    .reset_descriptors_for_session(&self.session_id);
                 controller.admitter.set_local_user_pending(false);
             }
             if let Some(host) = &self.composite_host {
