@@ -6,6 +6,7 @@ mod contributions;
 mod contributions_hooks;
 mod contributions_middleware;
 pub mod protocol;
+mod resources;
 mod transport;
 mod transport_io;
 mod transport_loops;
@@ -20,8 +21,8 @@ use loom_core::{ErrorKind, ErrorPhase, LoomError};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope, CallLease,
     ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
-    HostServiceRouter, LifecycleEvent, NamedMiddleware, RpcMethodContribution, RuntimeAdapter,
-    ServiceCall, ServiceError, ToolContribution,
+    HOOK_REGISTER, HostServiceRouter, LifecycleEvent, NamedMiddleware, RpcMethodContribution,
+    RuntimeAdapter, ServiceCall, ServiceError, ToolContribution,
 };
 use serde_json::json;
 
@@ -31,15 +32,17 @@ pub use config::{
 };
 pub use protocol::{
     AbiCommandCallParams, AbiCommandDescriptor, AbiInitializeParams, AbiInitializeResult,
-    AbiToolCallParams, HookCallParams, HookDecisionResponse, MiddlewareDescriptor,
-    MiddlewareModelCallParams, MiddlewareModelCallResponse, MiddlewareToolCallParams,
-    RpcMethodDescriptor, SUPPORTED_RPC_HOOKS, SUPPORTED_RPC_MIDDLEWARE_POINTS, ServiceInvokeParams,
+    AbiToolCallParams, HookCallParams, HookDecisionResponse, MAX_RPC_VIRTUAL_RESOURCE_BYTES,
+    MAX_RPC_VIRTUAL_RESOURCE_ENTRIES, MiddlewareDescriptor, MiddlewareModelCallParams,
+    MiddlewareModelCallResponse, MiddlewareToolCallParams, RpcMethodDescriptor, RpcResourceKind,
+    RpcResourceSpec, SUPPORTED_RPC_HOOKS, SUPPORTED_RPC_MIDDLEWARE_POINTS, ServiceInvokeParams,
 };
 
 use config::validate_and_negotiate;
 use contributions::{
     RpcAbiCommand, RpcAbiHook, RpcAbiMiddleware, RpcAbiServiceHandler, RpcAbiTool,
 };
+use resources::{RpcResourceDiscoveryHook, check_resource_capability};
 use transport::RpcAsyncTransport;
 
 /// Runtime identifier matched against `AbiManifest::runtime`.
@@ -73,6 +76,7 @@ struct LoadedRpcExtension {
     bus_topics: BTreeSet<String>,
     tools: Vec<Arc<RpcAbiTool>>,
     hook: Option<Arc<RpcAbiHook>>,
+    resource_discovery_hook: Option<Arc<RpcResourceDiscoveryHook>>,
     middlewares: Vec<(String, Arc<RpcAbiMiddleware>)>,
     base_contribution: ExtensionContribution,
 }
@@ -230,8 +234,11 @@ impl RpcAdapterGeneration {
             contribution.subagents = ext.base_contribution.subagents.clone();
             contribution.rpc_methods = ext.base_contribution.rpc_methods.clone();
             contribution.session_mutations = ext.base_contribution.session_mutations.clone();
-            contribution.resource_discovery_hooks =
-                ext.base_contribution.resource_discovery_hooks.clone();
+            if let Some(discovery_hook) = &ext.resource_discovery_hook {
+                contribution.resource_discovery_hooks.push(Arc::new(
+                    discovery_hook.with_scope_and_lease(scope.clone(), lease.clone()),
+                ));
+            }
             contribution.custom_slots = ext.base_contribution.custom_slots.clone();
             set.push(contribution);
         }
@@ -356,7 +363,7 @@ impl RpcRuntimeAdapter {
                     .with_phase(ErrorPhase::Protocol)
                 })?;
             parsed.validate(&spec.id, &granted)?;
-            let loaded = build_contribution(spec, &transport, parsed)?;
+            let loaded = build_contribution(spec, &transport, &granted, parsed)?;
             loaded.base_contribution.validate()?;
             Ok::<_, LoomError>(loaded)
         }
@@ -375,6 +382,7 @@ impl RpcRuntimeAdapter {
 fn build_contribution(
     spec: &ExtensionLoadSpec,
     transport: &RpcAsyncTransport,
+    granted: &BTreeSet<String>,
     init: AbiInitializeResult,
 ) -> Result<LoadedRpcExtension, LoomError> {
     let mut contribution = ExtensionContribution::new(spec.id.clone(), spec.origin.clone());
@@ -398,11 +406,37 @@ fn build_contribution(
         let command = RpcAbiCommand::new(transport.clone(), descriptor.to_rich_spec());
         contribution.commands.push(Arc::new(command));
     }
-    let hook = if !init.hooks.is_empty() {
-        let supported: BTreeSet<String> = init.hooks.into_iter().collect();
-        let hook = Arc::new(RpcAbiHook::new(transport.clone(), supported, None));
+    if !init.hooks.is_empty() && !granted.contains(HOOK_REGISTER) {
+        return Err(LoomError::new(
+            ErrorKind::Permission,
+            format!(
+                "RPC extension `{}` missing capability: {HOOK_REGISTER}",
+                spec.id
+            ),
+        ));
+    }
+    let mut core_hooks = BTreeSet::new();
+    let mut has_resource_discovery = false;
+    for hook_name in init.hooks {
+        if hook_name == "resource_discovery" {
+            has_resource_discovery = true;
+        } else {
+            core_hooks.insert(hook_name);
+        }
+    }
+    let hook = if !core_hooks.is_empty() {
+        let hook = Arc::new(RpcAbiHook::new(transport.clone(), core_hooks, None));
         contribution.hooks.push(hook.clone());
         Some(hook)
+    } else {
+        None
+    };
+    let resource_discovery_hook = if has_resource_discovery {
+        let discovery = Arc::new(RpcResourceDiscoveryHook::new(transport.clone(), None));
+        contribution
+            .resource_discovery_hooks
+            .push(discovery.clone());
+        Some(discovery)
     } else {
         None
     };
@@ -414,6 +448,20 @@ fn build_contribution(
             .middlewares
             .push(NamedMiddleware::new(id.clone(), middleware.clone()));
         middlewares.push((id, middleware));
+    }
+    for resource in init.resources {
+        check_resource_capability(&spec.id, resource.kind, granted)?;
+        let decoded = resource.into_contribution().map_err(|msg| {
+            LoomError::new(
+                ErrorKind::Upstream,
+                format!(
+                    "RPC extension `{}` invalid resource descriptor: {msg}",
+                    spec.id
+                ),
+            )
+            .with_phase(ErrorPhase::Protocol)
+        })?;
+        contribution.resources.push(decoded);
     }
     for rpc_method in init.rpc_methods {
         let handler = RpcAbiServiceHandler::new(
@@ -442,6 +490,7 @@ fn build_contribution(
         bus_topics,
         tools,
         hook,
+        resource_discovery_hook,
         middlewares,
         base_contribution: contribution,
     })

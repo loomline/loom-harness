@@ -11,6 +11,11 @@ use loom_ext::abi::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::adapter::resources::check_resource_capability;
+pub use crate::adapter::resources::{
+    MAX_RPC_VIRTUAL_RESOURCE_BYTES, MAX_RPC_VIRTUAL_RESOURCE_ENTRIES, RpcResourceKind,
+    RpcResourceSpec,
+};
 use crate::protocol::{
     CANCELLED_ERROR_CODE, RPC_PROTOCOL_VERSION, RpcErrorObject, ToolDescriptor, error_codes,
 };
@@ -26,6 +31,7 @@ pub const SUPPORTED_RPC_HOOKS: &[&str] = &[
     "tool_loadout",
     "provider_headers",
     "on_turn_end",
+    "resource_discovery",
 ];
 
 /// Middleware around-points supported over the bidirectional RPC bridge.
@@ -155,6 +161,7 @@ pub struct AbiInitializeResult {
     pub events: Vec<String>,
     pub hooks: Vec<String>,
     pub middlewares: Vec<MiddlewareDescriptor>,
+    pub resources: Vec<RpcResourceSpec>,
     pub bus_topics: Vec<String>,
     pub custom_slots: BTreeMap<String, Vec<Value>>,
     pub rpc_methods: Vec<RpcMethodDescriptor>,
@@ -210,6 +217,11 @@ impl AbiInitializeResult {
                 .validate()
                 .map_err(|msg| invalid_init(extension_id, msg))?;
         }
+        for resource in &self.resources {
+            resource
+                .validate()
+                .map_err(|msg| invalid_init(extension_id, msg))?;
+        }
         for rpc_method in &self.rpc_methods {
             rpc_method
                 .validate()
@@ -237,6 +249,9 @@ impl AbiInitializeResult {
         }
         if !self.events.is_empty() && !granted.contains(EVENT_SUBSCRIBE) {
             return Err(missing_cap(extension_id, EVENT_SUBSCRIBE));
+        }
+        for resource in &self.resources {
+            check_resource_capability(extension_id, resource.kind, granted)?;
         }
         Ok(())
     }

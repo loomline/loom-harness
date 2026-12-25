@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 mod parity;
+mod resources;
 
 const CANCELLED_CODE: i64 = -32800;
 
@@ -156,6 +157,9 @@ fn spawn_grandchild_inheriting_stdio(pid_file: Option<&PathBuf>) -> Option<u32> 
 
 fn v2_init_result(init_mode: &str) -> Value {
     if let Some(result) = parity::parity_init_result(init_mode) {
+        return result;
+    }
+    if let Some(result) = resources::resources_init_result(init_mode) {
         return result;
     }
     match init_mode {
@@ -438,7 +442,9 @@ fn handle_request(
         }
         "command/call" => handle_command_call(shared, id, params),
         "hook/call" => {
-            if !parity::handle_parity_hook(&shared, id.clone(), params.clone()) {
+            if !resources::handle_resource_discovery_hook(&shared, id.clone(), params.clone())
+                && !parity::handle_parity_hook(&shared, id.clone(), params.clone())
+            {
                 handle_hook_call(&shared, &id, params);
             }
         }
