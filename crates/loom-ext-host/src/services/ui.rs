@@ -7,38 +7,225 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use loom_core::CancellationToken;
 pub use loom_ext::abi::UiBrokerBackend;
-use loom_ext::abi::{
-    AbiExecutionScope, ServiceCall, ServiceError, ServiceHandler, UI_REQUEST, UI_RESOURCE,
-    UiService,
-};
+use loom_ext::abi::{AbiExecutionScope, ServiceError, UiService};
 use loom_ui_contract::{
     ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiDescriptor, UiDocument,
     UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, parse_ui_resource_uri,
     validate_ui_descriptor, validate_ui_descriptors, validate_ui_render_descriptor,
     validate_ui_render_descriptors, validate_ui_resource_declaration, validate_ui_resources,
 };
-use serde_json::{Value, json};
+
+struct LiveResourceEntry {
+    generation: u64,
+    scope: AbiExecutionScope,
+    declaration: UiResourceDeclaration,
+}
 
 #[derive(Default)]
 struct SessionUiState {
     descriptors: BTreeMap<(String, String), (u64, UiDescriptor)>,
     render_descriptors: BTreeMap<(String, UiRenderKind, String), (u64, UiRenderDescriptor)>,
-    resources: BTreeMap<String, (u64, UiResourceDeclaration)>,
+    resources: BTreeMap<String, LiveResourceEntry>,
     dirty: bool,
+}
+
+struct StagedResourceEntry {
+    scope: AbiExecutionScope,
+    extension_id: String,
+    declaration: UiResourceDeclaration,
+}
+
+struct CommitBrokerPlan {
+    evicted_resources: Vec<(AbiExecutionScope, String, String)>,
+    staged_resources: Vec<(String, StagedResourceEntry)>,
+}
+
+#[derive(Default)]
+struct StagedSessionUiState {
+    descriptors: BTreeMap<(String, String), UiDescriptor>,
+    render_descriptors: BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>,
+    resources: BTreeMap<String, StagedResourceEntry>,
+}
+
+#[derive(Default)]
+struct UiStore {
+    active_generation: u64,
+    sessions: HashMap<String, SessionUiState>,
+    staged: HashMap<u64, HashMap<String, StagedSessionUiState>>,
+}
+
+impl UiStore {
+    fn is_staged_generation(&self, generation: u64) -> bool {
+        self.staged.contains_key(&generation)
+            || (self.active_generation > 0 && generation > self.active_generation)
+    }
 }
 
 /// Session-scoped [`UiService`] validating bounds at write time so offending
 /// writes are rejected without discarding existing state.
+///
+/// Writes from staged (candidate) reload generations are isolated in a
+/// per-generation staging table until [`Self::commit_generation`] promotes them
+/// or [`Self::discard_generation`] drops them.
 pub struct ScopedUiService {
     broker: RwLock<Option<Arc<dyn UiBrokerBackend>>>,
-    sessions: RwLock<HashMap<String, SessionUiState>>,
+    store: RwLock<UiStore>,
 }
 
 impl ScopedUiService {
     pub fn new() -> Self {
         Self {
             broker: RwLock::new(None),
-            sessions: RwLock::new(HashMap::new()),
+            store: RwLock::new(UiStore::default()),
+        }
+    }
+
+    pub fn active_generation(&self) -> u64 {
+        self.store
+            .read()
+            .expect("ui store lock poisoned")
+            .active_generation
+    }
+
+    /// Marks `generation` as staged so writes tagged with `generation` are
+    /// isolated from live session UI state until commit or discard.
+    pub fn stage_generation(&self, generation: u64) {
+        self.store
+            .write()
+            .expect("ui store lock poisoned")
+            .staged
+            .entry(generation)
+            .or_default();
+    }
+
+    /// Drops any staged descriptors, render descriptors, and resources recorded
+    /// for `generation`, leaving live session state untouched.
+    pub fn discard_generation(&self, generation: u64) {
+        self.store
+            .write()
+            .expect("ui store lock poisoned")
+            .staged
+            .remove(&generation);
+    }
+
+    /// Promotes staged UI state for `generation` to live, removes stale entries
+    /// from earlier generations, and advances `active_generation`.
+    pub fn commit_generation(&self, generation: u64) {
+        let plan = self.commit_generation_inner(generation, true);
+        let _ = plan;
+    }
+
+    /// Like [`Self::commit_generation`], withdrawing evicted outgoing `ui://`
+    /// resources from the broker and promoting staged `ui://` resources only
+    /// when the broker accepts them (fail-closed, matching live writes).
+    pub async fn commit_generation_with_broker(&self, generation: u64) {
+        let broker = self.current_broker();
+        let plan = self.commit_generation_inner(generation, broker.is_none());
+        let Some(broker) = broker else {
+            return;
+        };
+        for (scope, extension_id, uri) in plan.evicted_resources {
+            let _ = broker.withdraw_resource(&scope, &extension_id, &uri).await;
+        }
+        for (session_id, entry) in plan.staged_resources {
+            if broker
+                .declare_resource(&entry.scope, &entry.extension_id, entry.declaration.clone())
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let uri = entry.declaration.uri.clone();
+            let mut store = self.store.write().expect("ui store lock poisoned");
+            if store.active_generation != generation {
+                continue;
+            }
+            let live = store.sessions.entry(session_id).or_default();
+            let mut candidate: Vec<UiResourceDeclaration> = live
+                .resources
+                .iter()
+                .filter(|(existing_uri, _)| *existing_uri != &uri)
+                .map(|(_, existing)| existing.declaration.clone())
+                .collect();
+            candidate.push(entry.declaration.clone());
+            if validate_ui_resources(&candidate).is_ok() {
+                live.resources.insert(
+                    uri,
+                    LiveResourceEntry {
+                        generation,
+                        scope: entry.scope,
+                        declaration: entry.declaration,
+                    },
+                );
+            }
+        }
+    }
+
+    fn commit_generation_inner(
+        &self,
+        generation: u64,
+        insert_resources_immediately: bool,
+    ) -> CommitBrokerPlan {
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        store.active_generation = generation;
+        let staged_sessions = store.staged.remove(&generation).unwrap_or_default();
+        let mut evicted_resources = Vec::new();
+        let mut staged_resources = Vec::new();
+
+        for live in store.sessions.values_mut() {
+            let before_desc = live.descriptors.len();
+            let before_render = live.render_descriptors.len();
+            live.descriptors
+                .retain(|_, (entry_gen, _)| *entry_gen == generation);
+            live.render_descriptors
+                .retain(|_, (entry_gen, _)| *entry_gen == generation);
+            let mut kept_resources = BTreeMap::new();
+            for (uri, entry) in std::mem::take(&mut live.resources) {
+                if entry.generation == generation {
+                    kept_resources.insert(uri, entry);
+                } else {
+                    evicted_resources.push((entry.scope, entry.declaration.extension, uri));
+                }
+            }
+            live.resources = kept_resources;
+            if live.descriptors.len() != before_desc
+                || live.render_descriptors.len() != before_render
+            {
+                live.dirty = true;
+            }
+        }
+
+        for (session_id, staged) in staged_sessions {
+            let live = store.sessions.entry(session_id.clone()).or_default();
+            let changed = !staged.descriptors.is_empty() || !staged.render_descriptors.is_empty();
+            for (key, desc) in staged.descriptors {
+                live.descriptors.insert(key, (generation, desc));
+            }
+            for (key, desc) in staged.render_descriptors {
+                live.render_descriptors.insert(key, (generation, desc));
+            }
+            for (uri, entry) in staged.resources {
+                if insert_resources_immediately {
+                    live.resources.insert(
+                        uri,
+                        LiveResourceEntry {
+                            generation,
+                            scope: entry.scope,
+                            declaration: entry.declaration,
+                        },
+                    );
+                } else {
+                    staged_resources.push((session_id.clone(), entry));
+                }
+            }
+            if changed {
+                live.dirty = true;
+            }
+        }
+
+        CommitBrokerPlan {
+            evicted_resources,
+            staged_resources,
         }
     }
 
@@ -54,10 +241,10 @@ impl ScopedUiService {
         self.broker.read().expect("ui broker lock poisoned").clone()
     }
 
-    /// Removes ephemeral descriptors staged under `generation` across sessions.
+    /// Removes ephemeral descriptors recorded under `generation` across sessions.
     pub async fn clear_ephemeral_for_generation(&self, generation: u64) {
-        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-        for state in sessions.values_mut() {
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        for state in store.sessions.values_mut() {
             let before = state.descriptors.len();
             state
                 .descriptors
@@ -70,8 +257,8 @@ impl ScopedUiService {
 
     /// Removes ephemeral descriptors belonging to `session_id`.
     pub fn clear_ephemeral_for_session(&self, session_id: &str) {
-        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-        if let Some(state) = sessions.get_mut(session_id) {
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        if let Some(state) = store.sessions.get_mut(session_id) {
             let before = state.descriptors.len();
             state.descriptors.retain(|_, (_, desc)| !desc.ephemeral);
             if state.descriptors.len() != before {
@@ -82,8 +269,8 @@ impl ScopedUiService {
 
     /// Removes descriptors and render descriptors from generations older than `generation`.
     pub fn clear_stale_descriptors_for_generation(&self, session_id: &str, generation: u64) {
-        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-        if let Some(state) = sessions.get_mut(session_id) {
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        if let Some(state) = store.sessions.get_mut(session_id) {
             let before_desc = state.descriptors.len();
             let before_render = state.render_descriptors.len();
             state
@@ -102,8 +289,8 @@ impl ScopedUiService {
 
     /// Removes all descriptors and render descriptors owned by extensions for `session_id`.
     pub fn clear_descriptors_for_session(&self, session_id: &str) {
-        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-        if let Some(state) = sessions.get_mut(session_id) {
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        if let Some(state) = store.sessions.get_mut(session_id) {
             let changed = !state.descriptors.is_empty() || !state.render_descriptors.is_empty();
             state.descriptors.clear();
             state.render_descriptors.clear();
@@ -116,8 +303,8 @@ impl ScopedUiService {
     /// Removes all descriptors and render descriptors for `session_id` and
     /// unconditionally marks the session dirty so hosts emit a replacement.
     pub fn reset_descriptors_for_session(&self, session_id: &str) {
-        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-        let state = sessions.entry(session_id.to_string()).or_default();
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        let state = store.sessions.entry(session_id.to_string()).or_default();
         state.descriptors.clear();
         state.render_descriptors.clear();
         state.dirty = true;
@@ -128,8 +315,8 @@ impl ScopedUiService {
         &self,
         session_id: &str,
     ) -> Option<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)> {
-        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-        let state = sessions.get_mut(session_id)?;
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        let state = store.sessions.get_mut(session_id)?;
         if !state.dirty {
             return None;
         }
@@ -150,16 +337,18 @@ impl ScopedUiService {
 
     /// Removes all descriptors, render descriptors, and resources for `session_id`.
     pub fn clear_session(&self, session_id: &str) {
-        self.sessions
-            .write()
-            .expect("ui sessions lock poisoned")
-            .remove(session_id);
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        store.sessions.remove(session_id);
+        for staged_sessions in store.staged.values_mut() {
+            staged_sessions.remove(session_id);
+        }
     }
 
     pub fn descriptors_for_session(&self, session_id: &str) -> Vec<UiDescriptor> {
-        self.sessions
+        self.store
             .read()
-            .expect("ui sessions lock poisoned")
+            .expect("ui store lock poisoned")
+            .sessions
             .get(session_id)
             .map(|state| {
                 state
@@ -172,9 +361,10 @@ impl ScopedUiService {
     }
 
     pub fn render_descriptors_for_session(&self, session_id: &str) -> Vec<UiRenderDescriptor> {
-        self.sessions
+        self.store
             .read()
-            .expect("ui sessions lock poisoned")
+            .expect("ui store lock poisoned")
+            .sessions
             .get(session_id)
             .map(|state| {
                 state
@@ -187,15 +377,16 @@ impl ScopedUiService {
     }
 
     pub fn resources_for_session(&self, session_id: &str) -> Vec<UiResourceDeclaration> {
-        self.sessions
+        self.store
             .read()
-            .expect("ui sessions lock poisoned")
+            .expect("ui store lock poisoned")
+            .sessions
             .get(session_id)
             .map(|state| {
                 state
                     .resources
                     .values()
-                    .map(|(_, decl)| decl.clone())
+                    .map(|entry| entry.declaration.clone())
                     .collect()
             })
             .unwrap_or_default()
@@ -211,7 +402,7 @@ impl ScopedUiService {
             })
     }
 
-    fn set_descriptor_with_generation(
+    pub fn set_descriptor_with_generation(
         &self,
         scope: &AbiExecutionScope,
         extension_id: &str,
@@ -228,9 +419,28 @@ impl ScopedUiService {
             .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
 
         let key = (extension_id.to_string(), descriptor.id.clone());
-        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-        let state = sessions.entry(scope.session_id.clone()).or_default();
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        if store.is_staged_generation(generation) {
+            let state = store
+                .staged
+                .entry(generation)
+                .or_default()
+                .entry(scope.session_id.clone())
+                .or_default();
+            let mut candidate: Vec<UiDescriptor> = state
+                .descriptors
+                .iter()
+                .filter(|(existing_key, _)| *existing_key != &key)
+                .map(|(_, existing)| existing.clone())
+                .collect();
+            candidate.push(descriptor.clone());
+            validate_ui_descriptors(&candidate)
+                .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+            state.descriptors.insert(key, descriptor);
+            return Ok(());
+        }
 
+        let state = store.sessions.entry(scope.session_id.clone()).or_default();
         // Validate against the full proposed snapshot before mutating so an
         // oversized write leaves every existing descriptor intact.
         let mut candidate: Vec<UiDescriptor> = state
@@ -248,7 +458,33 @@ impl ScopedUiService {
         Ok(())
     }
 
-    fn set_render_descriptor_with_generation(
+    pub(super) fn remove_descriptor_with_generation(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        generation: u64,
+        id: &str,
+    ) -> bool {
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        let key = (extension_id.to_string(), id.to_string());
+        if store.is_staged_generation(generation) {
+            return store
+                .staged
+                .get_mut(&generation)
+                .and_then(|sessions| sessions.get_mut(&scope.session_id))
+                .is_some_and(|state| state.descriptors.remove(&key).is_some());
+        }
+        let Some(state) = store.sessions.get_mut(&scope.session_id) else {
+            return false;
+        };
+        let removed = state.descriptors.remove(&key).is_some();
+        if removed {
+            state.dirty = true;
+        }
+        removed
+    }
+
+    pub fn set_render_descriptor_with_generation(
         &self,
         scope: &AbiExecutionScope,
         extension_id: &str,
@@ -269,9 +505,28 @@ impl ScopedUiService {
             descriptor.kind,
             descriptor.custom_type.clone(),
         );
-        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-        let state = sessions.entry(scope.session_id.clone()).or_default();
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        if store.is_staged_generation(generation) {
+            let state = store
+                .staged
+                .entry(generation)
+                .or_default()
+                .entry(scope.session_id.clone())
+                .or_default();
+            let mut candidate: Vec<UiRenderDescriptor> = state
+                .render_descriptors
+                .iter()
+                .filter(|(existing_key, _)| *existing_key != &key)
+                .map(|(_, existing)| existing.clone())
+                .collect();
+            candidate.push(descriptor.clone());
+            validate_ui_render_descriptors(&candidate)
+                .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+            state.render_descriptors.insert(key, descriptor);
+            return Ok(());
+        }
 
+        let state = store.sessions.entry(scope.session_id.clone()).or_default();
         let mut candidate: Vec<UiRenderDescriptor> = state
             .render_descriptors
             .iter()
@@ -289,7 +544,73 @@ impl ScopedUiService {
         Ok(())
     }
 
-    async fn declare_resource_with_generation(
+    pub(super) fn remove_render_descriptor_with_generation(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        generation: u64,
+        kind: UiRenderKind,
+        custom_type: &str,
+    ) -> bool {
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        let key = (extension_id.to_string(), kind, custom_type.to_string());
+        if store.is_staged_generation(generation) {
+            return store
+                .staged
+                .get_mut(&generation)
+                .and_then(|sessions| sessions.get_mut(&scope.session_id))
+                .is_some_and(|state| state.render_descriptors.remove(&key).is_some());
+        }
+        let Some(state) = store.sessions.get_mut(&scope.session_id) else {
+            return false;
+        };
+        let removed = state.render_descriptors.remove(&key).is_some();
+        if removed {
+            state.dirty = true;
+        }
+        removed
+    }
+
+    pub(super) fn clear_descriptors_with_generation(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        generation: u64,
+    ) {
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        if store.is_staged_generation(generation) {
+            if let Some(state) = store
+                .staged
+                .get_mut(&generation)
+                .and_then(|sessions| sessions.get_mut(&scope.session_id))
+            {
+                state
+                    .descriptors
+                    .retain(|(owner, _), _| owner != extension_id);
+                state
+                    .render_descriptors
+                    .retain(|(owner, _, _), _| owner != extension_id);
+            }
+            return;
+        }
+        let Some(state) = store.sessions.get_mut(&scope.session_id) else {
+            return;
+        };
+        let before_desc = state.descriptors.len();
+        let before_render = state.render_descriptors.len();
+        state
+            .descriptors
+            .retain(|(owner, _), _| owner != extension_id);
+        state
+            .render_descriptors
+            .retain(|(owner, _, _), _| owner != extension_id);
+        if state.descriptors.len() != before_desc || state.render_descriptors.len() != before_render
+        {
+            state.dirty = true;
+        }
+    }
+
+    pub(super) async fn declare_resource_with_generation(
         &self,
         scope: &AbiExecutionScope,
         extension_id: &str,
@@ -309,14 +630,40 @@ impl ScopedUiService {
 
         let uri = declaration.uri.clone();
         {
-            let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-            let state = sessions.entry(scope.session_id.clone()).or_default();
+            let mut store = self.store.write().expect("ui store lock poisoned");
+            if store.is_staged_generation(generation) {
+                let state = store
+                    .staged
+                    .entry(generation)
+                    .or_default()
+                    .entry(scope.session_id.clone())
+                    .or_default();
+                let mut candidate: Vec<UiResourceDeclaration> = state
+                    .resources
+                    .iter()
+                    .filter(|(existing_uri, _)| *existing_uri != &uri)
+                    .map(|(_, existing)| existing.declaration.clone())
+                    .collect();
+                candidate.push(declaration.clone());
+                validate_ui_resources(&candidate)
+                    .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+                state.resources.insert(
+                    uri,
+                    StagedResourceEntry {
+                        scope: scope.clone(),
+                        extension_id: extension_id.to_string(),
+                        declaration,
+                    },
+                );
+                return Ok(());
+            }
 
+            let state = store.sessions.entry(scope.session_id.clone()).or_default();
             let mut candidate: Vec<UiResourceDeclaration> = state
                 .resources
                 .iter()
                 .filter(|(existing_uri, _)| *existing_uri != &uri)
-                .map(|(_, (_, existing))| existing.clone())
+                .map(|(_, existing)| existing.declaration.clone())
                 .collect();
             candidate.push(declaration.clone());
             validate_ui_resources(&candidate)
@@ -329,18 +676,98 @@ impl ScopedUiService {
                 .await?;
         }
 
-        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-        let state = sessions.entry(scope.session_id.clone()).or_default();
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        let state = store.sessions.entry(scope.session_id.clone()).or_default();
         let mut candidate: Vec<UiResourceDeclaration> = state
             .resources
             .iter()
             .filter(|(existing_uri, _)| *existing_uri != &uri)
-            .map(|(_, (_, existing))| existing.clone())
+            .map(|(_, existing)| existing.declaration.clone())
             .collect();
         candidate.push(declaration.clone());
         validate_ui_resources(&candidate)
             .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-        state.resources.insert(uri, (generation, declaration));
+        state.resources.insert(
+            uri,
+            LiveResourceEntry {
+                generation,
+                scope: scope.clone(),
+                declaration,
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) async fn withdraw_resource_with_generation(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        generation: u64,
+        uri: &str,
+    ) -> Result<(), ServiceError> {
+        let (authority, _path) = parse_ui_resource_uri(uri)
+            .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+        if authority != extension_id {
+            return Err(ServiceError::OwnershipViolation(format!(
+                "extension `{extension_id}` cannot withdraw ui resource owned by `{authority}`"
+            )));
+        }
+        {
+            let mut store = self.store.write().expect("ui store lock poisoned");
+            if store.is_staged_generation(generation) {
+                if let Some(state) = store
+                    .staged
+                    .get_mut(&generation)
+                    .and_then(|sessions| sessions.get_mut(&scope.session_id))
+                {
+                    if let Some(existing) = state.resources.get(uri)
+                        && existing.extension_id != extension_id
+                    {
+                        return Err(ServiceError::OwnershipViolation(format!(
+                            "extension `{extension_id}` cannot withdraw ui resource owned by `{}`",
+                            existing.extension_id
+                        )));
+                    }
+                    state.resources.remove(uri);
+                }
+                return Ok(());
+            }
+        }
+        let had_resource = {
+            let store = self.store.read().expect("ui store lock poisoned");
+            if let Some(state) = store.sessions.get(&scope.session_id) {
+                if let Some(existing) = state.resources.get(uri) {
+                    if existing.declaration.extension != extension_id {
+                        return Err(ServiceError::OwnershipViolation(format!(
+                            "extension `{extension_id}` cannot withdraw ui resource owned by `{}`",
+                            existing.declaration.extension
+                        )));
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if had_resource && let Some(broker) = self.current_broker() {
+            broker.withdraw_resource(scope, extension_id, uri).await?;
+        }
+        if had_resource {
+            let mut store = self.store.write().expect("ui store lock poisoned");
+            if let Some(state) = store.sessions.get_mut(&scope.session_id) {
+                if let Some(existing) = state.resources.get(uri)
+                    && existing.declaration.extension != extension_id
+                {
+                    return Err(ServiceError::OwnershipViolation(format!(
+                        "extension `{extension_id}` cannot withdraw ui resource owned by `{}`",
+                        existing.declaration.extension
+                    )));
+                }
+                state.resources.remove(uri);
+            }
+        }
         Ok(())
     }
 }
@@ -417,49 +844,8 @@ impl UiService for ScopedUiService {
         extension_id: &str,
         uri: &str,
     ) -> Result<(), ServiceError> {
-        let (authority, _path) = parse_ui_resource_uri(uri)
-            .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-        if authority != extension_id {
-            return Err(ServiceError::OwnershipViolation(format!(
-                "extension `{extension_id}` cannot withdraw ui resource owned by `{authority}`"
-            )));
-        }
-        let had_resource = {
-            let sessions = self.sessions.read().expect("ui sessions lock poisoned");
-            if let Some(state) = sessions.get(&scope.session_id) {
-                if let Some((_, existing)) = state.resources.get(uri) {
-                    if existing.extension != extension_id {
-                        return Err(ServiceError::OwnershipViolation(format!(
-                            "extension `{extension_id}` cannot withdraw ui resource owned by `{}`",
-                            existing.extension
-                        )));
-                    }
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        if had_resource && let Some(broker) = self.current_broker() {
-            broker.withdraw_resource(scope, extension_id, uri).await?;
-        }
-        if had_resource {
-            let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-            if let Some(state) = sessions.get_mut(&scope.session_id) {
-                if let Some((_, existing)) = state.resources.get(uri)
-                    && existing.extension != extension_id
-                {
-                    return Err(ServiceError::OwnershipViolation(format!(
-                        "extension `{extension_id}` cannot withdraw ui resource owned by `{}`",
-                        existing.extension
-                    )));
-                }
-                state.resources.remove(uri);
-            }
-        }
-        Ok(())
+        self.withdraw_resource_with_generation(scope, extension_id, 0, uri)
+            .await
     }
 
     async fn set_descriptor(
@@ -477,18 +863,7 @@ impl UiService for ScopedUiService {
         extension_id: &str,
         id: &str,
     ) -> Result<bool, ServiceError> {
-        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-        let Some(state) = sessions.get_mut(&scope.session_id) else {
-            return Ok(false);
-        };
-        let removed = state
-            .descriptors
-            .remove(&(extension_id.to_string(), id.to_string()))
-            .is_some();
-        if removed {
-            state.dirty = true;
-        }
-        Ok(removed)
+        Ok(self.remove_descriptor_with_generation(scope, extension_id, 0, id))
     }
 
     async fn set_render_descriptor(
@@ -507,18 +882,15 @@ impl UiService for ScopedUiService {
         kind: UiRenderKind,
         custom_type: &str,
     ) -> Result<bool, ServiceError> {
-        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-        let Some(state) = sessions.get_mut(&scope.session_id) else {
-            return Ok(false);
-        };
-        let removed = state
-            .render_descriptors
-            .remove(&(extension_id.to_string(), kind, custom_type.to_string()))
-            .is_some();
-        if removed {
-            state.dirty = true;
-        }
-        Ok(removed)
+        Ok(
+            self.remove_render_descriptor_with_generation(
+                scope,
+                extension_id,
+                0,
+                kind,
+                custom_type,
+            ),
+        )
     }
 
     async fn clear_descriptors(
@@ -526,215 +898,7 @@ impl UiService for ScopedUiService {
         scope: &AbiExecutionScope,
         extension_id: &str,
     ) -> Result<(), ServiceError> {
-        let mut sessions = self.sessions.write().expect("ui sessions lock poisoned");
-        let Some(state) = sessions.get_mut(&scope.session_id) else {
-            return Ok(());
-        };
-        let before_desc = state.descriptors.len();
-        let before_render = state.render_descriptors.len();
-        state
-            .descriptors
-            .retain(|(owner, _), _| owner != extension_id);
-        state
-            .render_descriptors
-            .retain(|(owner, _, _), _| owner != extension_id);
-        if state.descriptors.len() != before_desc || state.render_descriptors.len() != before_render
-        {
-            state.dirty = true;
-        }
+        self.clear_descriptors_with_generation(scope, extension_id, 0);
         Ok(())
-    }
-}
-
-#[async_trait]
-impl ServiceHandler for ScopedUiService {
-    fn service_name(&self) -> &str {
-        "ui"
-    }
-
-    fn required_capability(&self, method: &str) -> Option<&str> {
-        match method {
-            "show"
-            | "update"
-            | "close"
-            | "wait"
-            | "set_descriptor"
-            | "remove_descriptor"
-            | "set_render_descriptor"
-            | "remove_render_descriptor"
-            | "clear_descriptors" => Some(UI_REQUEST),
-            "declare_resource" | "withdraw_resource" => Some(UI_RESOURCE),
-            _ => None,
-        }
-    }
-
-    async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
-        match call.method.as_str() {
-            "show" => {
-                let raw = call.params.get("request").cloned().unwrap_or(call.params);
-                let doc_value = raw.get("document").cloned().unwrap_or(raw);
-                let document: UiDocument = serde_json::from_value(doc_value)
-                    .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-                let request = ExtensionUiRequest {
-                    extension: call.extension_id.clone(),
-                    generation: call.generation,
-                    document,
-                };
-                let handle = self
-                    .show(&call.scope, &call.extension_id, request, call.cancel)
-                    .await?;
-                serde_json::to_value(handle).map_err(|err| ServiceError::Internal(err.to_string()))
-            }
-            "update" => {
-                let handle: ExtensionUiHandle = serde_json::from_value(
-                    call.params.get("handle").cloned().unwrap_or(Value::Null),
-                )
-                .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-                let document: UiDocument = serde_json::from_value(
-                    call.params.get("document").cloned().unwrap_or(Value::Null),
-                )
-                .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-                self.update(&call.scope, &call.extension_id, &handle, document)
-                    .await?;
-                Ok(json!({ "ok": true }))
-            }
-            "close" => {
-                let handle: ExtensionUiHandle = serde_json::from_value(
-                    call.params.get("handle").cloned().unwrap_or(Value::Null),
-                )
-                .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-                let reason = call
-                    .params
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                self.close(&call.scope, &call.extension_id, &handle, reason)
-                    .await?;
-                Ok(json!({ "ok": true }))
-            }
-            "wait" => {
-                let handle: ExtensionUiHandle = serde_json::from_value(
-                    call.params.get("handle").cloned().unwrap_or(Value::Null),
-                )
-                .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-                let response = self
-                    .wait(&call.scope, &call.extension_id, &handle, call.cancel)
-                    .await?;
-                serde_json::to_value(response)
-                    .map_err(|err| ServiceError::Internal(err.to_string()))
-            }
-            "declare_resource" => {
-                let mut raw = call
-                    .params
-                    .get("declaration")
-                    .cloned()
-                    .unwrap_or(call.params);
-                if let Some(map) = raw.as_object_mut() {
-                    map.entry("extension".to_string())
-                        .or_insert_with(|| Value::String(call.extension_id.clone()));
-                }
-                let declaration: UiResourceDeclaration = serde_json::from_value(raw)
-                    .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-                self.declare_resource_with_generation(
-                    &call.scope,
-                    &call.extension_id,
-                    call.generation,
-                    declaration,
-                )
-                .await?;
-                Ok(json!({ "ok": true }))
-            }
-            "withdraw_resource" => {
-                let uri = call
-                    .params
-                    .get("uri")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        ServiceError::InvalidParams("ui.withdraw_resource requires `uri`".into())
-                    })?;
-                self.withdraw_resource(&call.scope, &call.extension_id, uri)
-                    .await?;
-                Ok(json!({ "ok": true }))
-            }
-            "set_descriptor" => {
-                let mut raw = call
-                    .params
-                    .get("descriptor")
-                    .cloned()
-                    .unwrap_or(call.params);
-                if let Some(map) = raw.as_object_mut() {
-                    map.entry("extension".to_string())
-                        .or_insert_with(|| Value::String(call.extension_id.clone()));
-                }
-                let descriptor: UiDescriptor = serde_json::from_value(raw)
-                    .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-                self.set_descriptor_with_generation(
-                    &call.scope,
-                    &call.extension_id,
-                    call.generation,
-                    descriptor,
-                )?;
-                Ok(json!({ "ok": true }))
-            }
-            "remove_descriptor" => {
-                let id = call
-                    .params
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        ServiceError::InvalidParams("ui.remove_descriptor requires `id`".into())
-                    })?;
-                let removed = self
-                    .remove_descriptor(&call.scope, &call.extension_id, id)
-                    .await?;
-                Ok(json!({ "removed": removed }))
-            }
-            "set_render_descriptor" => {
-                let mut raw = call
-                    .params
-                    .get("descriptor")
-                    .cloned()
-                    .unwrap_or(call.params);
-                if let Some(map) = raw.as_object_mut() {
-                    map.entry("extension".to_string())
-                        .or_insert_with(|| Value::String(call.extension_id.clone()));
-                }
-                let descriptor: UiRenderDescriptor = serde_json::from_value(raw)
-                    .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-                self.set_render_descriptor_with_generation(
-                    &call.scope,
-                    &call.extension_id,
-                    call.generation,
-                    descriptor,
-                )?;
-                Ok(json!({ "ok": true }))
-            }
-            "remove_render_descriptor" => {
-                let kind: UiRenderKind =
-                    serde_json::from_value(call.params.get("kind").cloned().unwrap_or(Value::Null))
-                        .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-                let custom_type = call
-                    .params
-                    .get("custom_type")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        ServiceError::InvalidParams(
-                            "ui.remove_render_descriptor requires `custom_type`".into(),
-                        )
-                    })?;
-                let removed = self
-                    .remove_render_descriptor(&call.scope, &call.extension_id, kind, custom_type)
-                    .await?;
-                Ok(json!({ "removed": removed }))
-            }
-            "clear_descriptors" => {
-                self.clear_descriptors(&call.scope, &call.extension_id)
-                    .await?;
-                Ok(json!({ "ok": true }))
-            }
-            other => Err(ServiceError::NotFound(format!(
-                "unknown ui method `{other}`"
-            ))),
-        }
     }
 }

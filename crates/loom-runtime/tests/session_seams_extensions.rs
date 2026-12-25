@@ -245,7 +245,7 @@ fn load_policy_preview_validates_before_swap_and_retries_changed_fingerprints() 
 
     policy.set_preview_error(None);
     assert!(session.try_reload_extensions().unwrap());
-    assert_eq!(adapter.preview_calls(), initial_previews + 3);
+    assert_eq!(adapter.preview_calls(), initial_previews + 2);
     assert_eq!(
         session
             .resources()
@@ -268,7 +268,7 @@ fn load_policy_preview_validates_before_swap_and_retries_changed_fingerprints() 
     source.set_specs(adapter.specs());
     policy.set_fingerprint(None);
     assert!(session.try_reload_extensions().unwrap());
-    assert_eq!(adapter.preview_calls(), preview_calls + 2);
+    assert_eq!(adapter.preview_calls(), preview_calls + 1);
     assert_eq!(policy.previews().len(), 3);
     assert_eq!(
         session

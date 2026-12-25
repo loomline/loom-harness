@@ -84,6 +84,14 @@ pub struct ToolBuildContext<'a> {
     pub extension_controller: Option<&'a Arc<RuntimeExtensionController>>,
     #[cfg(feature = "extensions")]
     pub composite_host: Option<&'a Arc<loom_ext_host::CompositeExtensionHost>>,
+    /// Active or candidate staged extension contributions for this rebuild.
+    /// During atomic extension reloads this carries generation `N+1` while
+    /// `composite_host` remains at generation `N` until commit.
+    #[cfg(feature = "extensions")]
+    pub extension_contributions: Option<&'a loom_ext::abi::ExtensionContributionSet>,
+    /// Candidate package-discovered subagent definitions during pre-commit
+    /// extension reload preparation (`None` on non-reload rebuilds).
+    pub candidate_package_subagents: Option<&'a [loom_subagent::SubagentDefinition]>,
 }
 
 /// Callback producing base tools from candidate session state on every

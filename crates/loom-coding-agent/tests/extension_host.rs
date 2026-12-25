@@ -690,3 +690,91 @@ async fn default_session_has_no_extension_host_without_scripting_feature() {
     assert_eq!(reason, AgentEndReason::Completed);
     assert_eq!(provider.requests().len(), 1);
 }
+
+#[tokio::test]
+async fn committed_reload_updates_delegate_tool_description_for_added_and_removed_package_subagents()
+ {
+    use loom_packages::{LockedPackage, Lockfile, package_tree_digest};
+
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config_dir = dir.path().join("config");
+    let user_packages = config_dir.join("packages");
+    let lock_path = config_dir.join("packages.lock");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&user_packages).unwrap();
+
+    let (spec, _ext, _source) = fake_extension_spec();
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let options = SessionOptions::new()
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .with_config_dir(&config_dir)
+        .with_extension_host_spec(spec);
+    let mut session =
+        CodingSession::new_with_options(&workspace, test_config(), provider, options).unwrap();
+
+    let delegate_desc = |session: &CodingSession| -> String {
+        session
+            .tools()
+            .iter()
+            .find(|tool| tool.name() == "delegate")
+            .expect("delegate tool registered")
+            .description()
+            .to_string()
+    };
+    assert!(
+        !delegate_desc(&session).contains("pkg-reviewer"),
+        "initial delegate description should not list pkg-reviewer: {}",
+        delegate_desc(&session)
+    );
+
+    // Install a locked package contributing `pkg-reviewer` subagent and reload ONCE.
+    let pkg_dir = user_packages.join("review-pack").join("1.0.0");
+    fs::create_dir_all(pkg_dir.join("agents")).unwrap();
+    fs::write(
+        pkg_dir.join("manifest.toml"),
+        "name = \"review-pack\"\nversion = \"1.0.0\"\nsubagents = [\"agents/pkg-reviewer.toml\"]\n",
+    )
+    .unwrap();
+    fs::write(pkg_dir.join("main.lua"), "-- package\n").unwrap();
+    fs::write(
+        pkg_dir.join("agents").join("pkg-reviewer.toml"),
+        "name = \"pkg-reviewer\"\ndescription = \"Reviews code from a package\"\nprompt = \"Review carefully.\"\n",
+    )
+    .unwrap();
+    let digest = package_tree_digest(&pkg_dir).unwrap();
+    let mut lockfile = Lockfile::new();
+    lockfile.upsert(LockedPackage {
+        name: "review-pack".to_string(),
+        version: "1.0.0".to_string(),
+        source: "local:review-pack".to_string(),
+        source_origin: None,
+        resolved: Default::default(),
+        digest: Some(digest),
+        capabilities: Vec::new(),
+        installed_path: Some("review-pack/1.0.0".to_string()),
+        dependencies: Vec::new(),
+        linked: false,
+        local_path: None,
+        provenance: None,
+        previous: None,
+    });
+    lockfile.save(&lock_path).unwrap();
+
+    assert!(session.try_reload_extensions().unwrap());
+    let after_add = delegate_desc(&session);
+    assert!(
+        after_add.contains("pkg-reviewer: Reviews code from a package"),
+        "delegate description must reflect newly added package subagent immediately after commit: {after_add}"
+    );
+
+    // Remove the package from the lockfile and reload ONCE -> delegate description drops it immediately.
+    Lockfile::new().save(&lock_path).unwrap();
+    assert!(session.try_reload_extensions().unwrap());
+    let after_remove = delegate_desc(&session);
+    assert!(
+        !after_remove.contains("pkg-reviewer"),
+        "delegate description must drop removed package subagent immediately after commit: {after_remove}"
+    );
+}

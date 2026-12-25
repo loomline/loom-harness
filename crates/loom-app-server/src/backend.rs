@@ -659,6 +659,13 @@ pub trait SessionBackend: Send {
         false
     }
 
+    /// Fallible extension reload surfaced by `extension/reload`. Defaults to
+    /// delegating to [`Self::reload_extensions`] so backends without fallible
+    /// reload validation continue to work unchanged.
+    fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
+        Ok(self.reload_extensions())
+    }
+
     /// Reload session resources (disk roots, verified packages, and active
     /// extension resource contributions/hooks) without requiring an extension
     /// host.

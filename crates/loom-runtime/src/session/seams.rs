@@ -91,15 +91,22 @@ pub trait ExtensionLoadPolicy: Send + Sync {
         Ok(())
     }
 
-    /// Called after a live extension reload succeeded. Returning `true` asks
-    /// the runtime to reselect the model provider unless a provider override is
-    /// installed.
+    /// Called while evaluating a candidate extension reload before commit.
+    /// Returning `true` asks the runtime to reselect the model provider unless
+    /// a provider override is installed. Implementations must avoid mutating
+    /// live host state here; perform post-commit host updates in
+    /// [`Self::on_committed`].
     fn on_reloaded(
         &self,
         _contributions: Option<&ExtensionContributionSet>,
     ) -> Result<bool, LoomError> {
         Ok(false)
     }
+
+    /// Called only after the candidate extension generation and agent rebuild
+    /// have committed. Hosts perform post-commit state mutations here so a
+    /// rejected reload leaves host state untouched.
+    fn on_committed(&self, _contributions: Option<&ExtensionContributionSet>) {}
 }
 
 /// Candidate agent state visible to rebuild hooks before and after commit.
@@ -126,6 +133,16 @@ pub struct RebuildView<'a> {
     pub extension_controller: Option<&'a Arc<RuntimeExtensionController>>,
     #[cfg(feature = "extensions")]
     pub composite_host: Option<&'a Arc<loom_ext_host::CompositeExtensionHost>>,
+    /// Active or candidate staged extension contributions for this rebuild.
+    /// During atomic extension reloads this carries generation `N+1` while
+    /// `composite_host` remains at generation `N` until commit.
+    #[cfg(feature = "extensions")]
+    pub extension_contributions: Option<&'a ExtensionContributionSet>,
+    /// Effective package and extension subagent definitions for this rebuild.
+    pub package_subagents: &'a [loom_subagent::SubagentDefinition],
+    /// Candidate package-discovered subagent definitions during pre-commit
+    /// extension reload preparation (`None` outside reload preparation).
+    pub candidate_package_subagents: Option<&'a [loom_subagent::SubagentDefinition]>,
 }
 
 /// Host callbacks around runtime session identity switches and resets.

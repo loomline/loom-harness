@@ -50,6 +50,11 @@ pub trait ExtensionFacet: Send {
         false
     }
 
+    /// Fallible extension reload surfaced by `extension/reload`.
+    fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
+        Ok(self.reload_extensions())
+    }
+
     /// Drains extension state updates appended since the previous call.
     fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
         Vec::new()

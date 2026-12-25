@@ -23,7 +23,9 @@ use loom_protocol::results::{
 };
 use loom_protocol::subsession::SubsessionDescriptor;
 use loom_protocol::triggers::TriggerGroup;
-use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiSlot};
+use loom_protocol::ui_descriptors::{
+    UiDescriptor, UiRenderDescriptor, UiResourceDeclaration, UiSlot,
+};
 use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
 use serde_json::json;
@@ -249,6 +251,10 @@ impl SessionBackend for CodingSessionBackend {
         Some(self.merged_ui_state(descriptors, render_descriptors))
     }
 
+    fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
+        self.session.runtime_backend().ui_resources()
+    }
+
     async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
         self.session
             .runtime_backend_mut()
@@ -423,6 +429,12 @@ impl SessionBackend for CodingSessionBackend {
 
     fn reload_extensions(&mut self) -> bool {
         let result = self.session.runtime_backend_mut().reload_extensions();
+        self.session.sync_config();
+        result
+    }
+
+    fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
+        let result = self.session.runtime_backend_mut().try_reload_extensions();
         self.session.sync_config();
         result
     }

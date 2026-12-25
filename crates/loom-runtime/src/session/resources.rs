@@ -235,10 +235,10 @@ impl RuntimeSession {
         );
 
         #[cfg(feature = "extensions")]
-        let contributions = self
-            .composite_host
-            .as_ref()
-            .map(|host| host.contributions());
+        let (contributions, extension_grants) = match &self.composite_host {
+            Some(host) => (Some(host.contributions()), Some(host.effective_grants())),
+            None => (None, None),
+        };
         #[cfg(not(feature = "extensions"))]
         let contributions: Option<loom_ext::abi::ExtensionContributionSet> = None;
 
@@ -249,6 +249,8 @@ impl RuntimeSession {
             config: &self.config,
             config_dir: self.services.config_dir(),
             contributions: contributions.as_ref(),
+            #[cfg(feature = "extensions")]
+            extension_grants: extension_grants.as_ref(),
             scope: &scope,
             base,
             package_resources,

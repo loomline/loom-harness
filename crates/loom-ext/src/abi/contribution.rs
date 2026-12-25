@@ -163,6 +163,12 @@ pub enum ResourceKind {
 }
 
 /// Plain descriptor for a skill, prompt, theme, or host-defined resource.
+///
+/// For [`ResourceKind::Skill`], `metadata` carries the aligned skill metadata
+/// fields (`description`, `license`, `compatibility`, `metadata`,
+/// `allowed-tools`, `disable-model-invocation`, `disable-slash-command`, and
+/// `virtual_resources`) as a pure JSON object validated by the host's skill
+/// builder without coupling `loom-ext` to resource I/O crates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceContribution {
     pub kind: ResourceKind,
@@ -335,6 +341,14 @@ impl ExtensionContribution {
             if command.spec().name.trim().is_empty() {
                 return Err(LoomError::config(format!(
                     "extension `{}` registered a command with an empty name",
+                    self.extension_id
+                )));
+            }
+        }
+        for resource in &self.resources {
+            if resource.name.trim().is_empty() {
+                return Err(LoomError::config(format!(
+                    "extension `{}` registered a resource with an empty name",
                     self.extension_id
                 )));
             }

@@ -20,13 +20,6 @@ use crate::extension_ui::ExtensionUiSlot;
 use super::RuntimeSession;
 use super::build::session_scope;
 pub(crate) use super::extensions_load::{ExtensionLoadInputs, load_session_extensions};
-#[cfg(feature = "extensions")]
-pub(crate) use super::extensions_load::{
-    ResourceMergeInputs, append_policy_diagnostics, host_capabilities, merge_session_resources,
-    model_catalog_json,
-};
-#[cfg(all(feature = "extensions", feature = "packages"))]
-pub(crate) use super::extensions_load::{discover_package_layer_for, extra_package_dirs};
 
 pub(crate) fn protocol_resource_diagnostic(
     diag: loom_resources::ResourceDiagnostic,
@@ -413,6 +406,16 @@ impl RuntimeSession {
         if let Some(ui) = self.composite_host.as_ref().and_then(|host| host.ui()) {
             ui.clear_descriptors_for_session(&self.session_id);
         }
+    }
+
+    /// Declared `ui://` resources owned by the active extension generation for
+    /// this session.
+    pub fn ui_resources(&self) -> Vec<loom_ui_contract::UiResourceDeclaration> {
+        #[cfg(feature = "extensions")]
+        if let Some(ui) = self.composite_host.as_ref().and_then(|host| host.ui()) {
+            return ui.resources_for_session(&self.session_id);
+        }
+        Vec::new()
     }
 
     #[cfg(feature = "app-server")]

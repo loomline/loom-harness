@@ -11,14 +11,18 @@ use std::sync::Mutex;
 
 #[cfg(feature = "extensions")]
 use loom_ext::abi::{
-    AbiExecutionScope, AbiResourceDiscoveryHook, ExtensionContributionSet, ResourceContribution,
-    ResourceKind,
+    AbiExecutionScope, AbiResourceDiscoveryHook, ExtensionContributionSet, HOOK_REGISTER,
+    RESOURCE_REGISTER, ResourceContribution, ResourceKind, SKILL_REGISTER, TEMPLATE_REGISTER,
+    THEME_REGISTER,
 };
 #[cfg(feature = "extensions")]
+use loom_ext_host::GrantedCapabilities;
+#[cfg(feature = "extensions")]
 use loom_resources::{
-    DiscoveredResources, PromptTemplate, ResourceDiagnostic, ResourceDiscoveryHook, ResourceError,
-    ResourceKind as ResKind, ResourceSource, Skill, SkillBuilder, SkillOrigin, SkillOriginScope,
-    Theme, apply_discovery_hooks,
+    DiscoveredResources, PromptTemplate, ResourceDiagnostic, ResourceDiagnosticCode,
+    ResourceDiagnosticSeverity, ResourceDiscoveryHook, ResourceError, ResourceKind as ResKind,
+    ResourceSource, Skill, SkillBuilder, SkillOrigin, SkillOriginScope, Theme,
+    apply_discovery_hooks,
 };
 use loom_resources::{
     ResourceDiscoveryContext, ResourceFilterSet, ResourceSet, resolve_skill_candidates,
@@ -47,6 +51,17 @@ pub struct ResourceMergeOptions {
     /// Whether skills from base, package, extension, and discovery hook
     /// sources are retained. Defaults to `true`.
     pub skills_enabled: bool,
+    /// Whether project-scoped extensions are trusted to contribute resources
+    /// and run discovery hooks. Defaults to `true` for standalone callers;
+    /// runtime sessions always pass `config.trust_project`.
+    pub project_trusted: bool,
+    /// Optional per-extension effective capability grants from the active or
+    /// staged [`loom_ext_host::CompositeExtensionHost`]. When `Some`, every
+    /// static resource contribution and every item emitted by a
+    /// `resource_discovery` hook is gated against the owning extension's
+    /// grants.
+    #[cfg(feature = "extensions")]
+    pub extension_grants: Option<BTreeMap<String, GrantedCapabilities>>,
 }
 
 impl Default for ResourceMergeOptions {
@@ -58,6 +73,9 @@ impl Default for ResourceMergeOptions {
             filters: ResourceFilterSet::default(),
             policy: None,
             skills_enabled: true,
+            project_trusted: true,
+            #[cfg(feature = "extensions")]
+            extension_grants: None,
         }
     }
 }
@@ -97,6 +115,17 @@ impl ResourceMergeOptions {
         self.skills_enabled = enabled;
         self
     }
+
+    pub fn with_project_trusted(mut self, trusted: bool) -> Self {
+        self.project_trusted = trusted;
+        self
+    }
+
+    #[cfg(feature = "extensions")]
+    pub fn with_extension_grants(mut self, grants: BTreeMap<String, GrantedCapabilities>) -> Self {
+        self.extension_grants = Some(grants);
+        self
+    }
 }
 
 /// Merges skills, prompt templates, and themes from `source` into `target`.
@@ -133,11 +162,71 @@ pub fn merge_resource_sets(target: &mut ResourceSet, source: &ResourceSet) {
 type SharedHookDiagnostics = Arc<Mutex<(Vec<ResourceError>, Vec<ResourceDiagnostic>)>>;
 
 #[cfg(feature = "extensions")]
+#[derive(Debug, Clone, Copy)]
+struct EntryCapabilityGate {
+    allow_skills: bool,
+    allow_templates: bool,
+    allow_themes: bool,
+    allow_hooks: bool,
+}
+
+#[cfg(feature = "extensions")]
+impl EntryCapabilityGate {
+    fn for_extension(
+        extension_id: &str,
+        extension_grants: Option<&BTreeMap<String, GrantedCapabilities>>,
+    ) -> Self {
+        let Some(grant_map) = extension_grants else {
+            return Self {
+                allow_skills: true,
+                allow_templates: true,
+                allow_themes: true,
+                allow_hooks: true,
+            };
+        };
+        let Some(grants) = grant_map.get(extension_id) else {
+            return Self {
+                allow_skills: false,
+                allow_templates: false,
+                allow_themes: false,
+                allow_hooks: false,
+            };
+        };
+        let has_resource = grants.contains(RESOURCE_REGISTER);
+        Self {
+            allow_skills: has_resource || grants.contains(SKILL_REGISTER),
+            allow_templates: has_resource || grants.contains(TEMPLATE_REGISTER),
+            allow_themes: has_resource || grants.contains(THEME_REGISTER),
+            allow_hooks: grants.contains(HOOK_REGISTER),
+        }
+    }
+}
+
+#[cfg(feature = "extensions")]
+fn capability_warning(
+    extension_id: &str,
+    kind: Option<ResKind>,
+    name: Option<String>,
+    message: String,
+) -> ResourceDiagnostic {
+    ResourceDiagnostic {
+        code: ResourceDiagnosticCode::Other,
+        severity: ResourceDiagnosticSeverity::Warning,
+        kind,
+        name,
+        path: PathBuf::from(extension_id),
+        replaced_path: None,
+        message,
+    }
+}
+
+#[cfg(feature = "extensions")]
 struct AbiDiscoveryHookAdapter {
     extension_id: String,
     hook: Arc<dyn AbiResourceDiscoveryHook>,
     scope: AbiExecutionScope,
     skills_enabled: bool,
+    gate: EntryCapabilityGate,
     hook_diagnostics: SharedHookDiagnostics,
 }
 
@@ -158,7 +247,7 @@ impl ResourceDiscoveryHook for AbiDiscoveryHookAdapter {
         })?;
         let value = self.hook.discover(payload, &self.scope).await?;
         let (discovered, errors, diagnostics) =
-            decode_discovered_resources(&self.extension_id, value, self.skills_enabled)?;
+            decode_discovered_resources(&self.extension_id, value, self.skills_enabled, self.gate)?;
         if !errors.is_empty() || !diagnostics.is_empty() {
             let mut guard = self
                 .hook_diagnostics
@@ -250,6 +339,7 @@ fn decode_discovered_resources(
     extension_id: &str,
     value: serde_json::Value,
     skills_enabled: bool,
+    gate: EntryCapabilityGate,
 ) -> Result<
     (
         DiscoveredResources,
@@ -277,6 +367,26 @@ fn decode_discovered_resources(
             )
         })?;
         for item in items {
+            let entry_name = item
+                .as_object()
+                .and_then(|m| m.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            if !gate.allow_skills {
+                let message = {
+                    let label = entry_name.as_deref().unwrap_or("<unnamed>");
+                    format!(
+                        "extension `{extension_id}` lacks `{SKILL_REGISTER}` or `{RESOURCE_REGISTER}` capability; dropped skill `{label}` from resource_discovery hook"
+                    )
+                };
+                diagnostics.push(capability_warning(
+                    extension_id,
+                    Some(ResKind::Skill),
+                    entry_name,
+                    message,
+                ));
+                continue;
+            }
             let mut obj = item.clone();
             let Some(skill_map) = obj.as_object_mut() else {
                 record_hook_parse_error(
@@ -289,10 +399,6 @@ fn decode_discovered_resources(
                 );
                 continue;
             };
-            let entry_name = skill_map
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string);
             if let Err(reason) = coerce_skill_entry_fields(skill_map) {
                 let label = entry_name.as_deref().unwrap_or("<unnamed>");
                 let message = format!("invalid skill contribution `{label}`: {reason}");
@@ -338,6 +444,21 @@ fn decode_discovered_resources(
                     .and_then(|m| m.get("name"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string);
+                if !gate.allow_templates {
+                    let message = {
+                        let label = entry_name.as_deref().unwrap_or("<unnamed>");
+                        format!(
+                            "extension `{extension_id}` lacks `{TEMPLATE_REGISTER}` or `{RESOURCE_REGISTER}` capability; dropped prompt `{label}` from resource_discovery hook"
+                        )
+                    };
+                    diagnostics.push(capability_warning(
+                        extension_id,
+                        Some(ResKind::Prompt),
+                        entry_name,
+                        message,
+                    ));
+                    continue;
+                }
                 match serde_json::from_value::<PromptContribution>(item.clone()) {
                     Ok(prompt) => out.templates.push(prompt),
                     Err(err) => {
@@ -370,6 +491,21 @@ fn decode_discovered_resources(
                 .and_then(|m| m.get("name"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string);
+            if !gate.allow_themes {
+                let message = {
+                    let label = entry_name.as_deref().unwrap_or("<unnamed>");
+                    format!(
+                        "extension `{extension_id}` lacks `{THEME_REGISTER}` or `{RESOURCE_REGISTER}` capability; dropped theme `{label}` from resource_discovery hook"
+                    )
+                };
+                diagnostics.push(capability_warning(
+                    extension_id,
+                    Some(ResKind::Theme),
+                    entry_name,
+                    message,
+                ));
+                continue;
+            }
             match serde_json::from_value::<ThemeContribution>(item.clone()) {
                 Ok(theme) => out.themes.push(theme),
                 Err(err) => {
@@ -407,6 +543,7 @@ fn collect_resource_contribution(
     extension_id: &str,
     resource: ResourceContribution,
     skills_enabled: bool,
+    gate: EntryCapabilityGate,
     out: &mut CollectedExtensionResources,
 ) {
     let source = ResourceSource::Extension;
@@ -418,6 +555,18 @@ fn collect_resource_contribution(
     match resource.kind {
         ResourceKind::Skill => {
             if !skills_enabled {
+                return;
+            }
+            if !gate.allow_skills {
+                out.diagnostics.push(capability_warning(
+                    extension_id,
+                    Some(ResKind::Skill),
+                    Some(resource.name.clone()),
+                    format!(
+                        "extension `{extension_id}` lacks `{SKILL_REGISTER}` or `{RESOURCE_REGISTER}` capability; skipped skill `{}`",
+                        resource.name
+                    ),
+                ));
                 return;
             }
             // Extension-registered skills always route through SkillBuilder
@@ -454,6 +603,18 @@ fn collect_resource_contribution(
             }
         }
         ResourceKind::Prompt => {
+            if !gate.allow_templates {
+                out.diagnostics.push(capability_warning(
+                    extension_id,
+                    Some(ResKind::Prompt),
+                    Some(resource.name.clone()),
+                    format!(
+                        "extension `{extension_id}` lacks `{TEMPLATE_REGISTER}` or `{RESOURCE_REGISTER}` capability; skipped prompt `{}`",
+                        resource.name
+                    ),
+                ));
+                return;
+            }
             let path = resource.path.unwrap_or_else(|| PathBuf::from(extension_id));
             out.templates.push(PromptTemplate {
                 name: resource.name,
@@ -465,6 +626,18 @@ fn collect_resource_contribution(
             });
         }
         ResourceKind::Theme => {
+            if !gate.allow_themes {
+                out.diagnostics.push(capability_warning(
+                    extension_id,
+                    Some(ResKind::Theme),
+                    Some(resource.name.clone()),
+                    format!(
+                        "extension `{extension_id}` lacks `{THEME_REGISTER}` or `{RESOURCE_REGISTER}` capability; skipped theme `{}`",
+                        resource.name
+                    ),
+                ));
+                return;
+            }
             let path = resource.path.unwrap_or_else(|| PathBuf::from(extension_id));
             let data = if !resource.metadata.is_null() {
                 resource.metadata
@@ -492,6 +665,8 @@ fn collect_contributed_resources(
     contributions: &ExtensionContributionSet,
     scope: AbiExecutionScope,
     skills_enabled: bool,
+    project_trusted: bool,
+    extension_grants: Option<&BTreeMap<String, GrantedCapabilities>>,
 ) -> CollectedExtensionResources {
     let hook_diagnostics: SharedHookDiagnostics = Arc::new(Mutex::new((Vec::new(), Vec::new())));
     let mut out = CollectedExtensionResources {
@@ -504,20 +679,52 @@ fn collect_contributed_resources(
         hook_diagnostics: Arc::clone(&hook_diagnostics),
     };
     for entry in &contributions.entries {
+        if entry.origin.is_untrusted_project(project_trusted) {
+            if !entry.resources.is_empty() || !entry.resource_discovery_hooks.is_empty() {
+                out.diagnostics.push(ResourceDiagnostic {
+                    code: ResourceDiagnosticCode::UntrustedSkipped,
+                    severity: ResourceDiagnosticSeverity::Warning,
+                    kind: None,
+                    name: Some(entry.extension_id.clone()),
+                    path: PathBuf::from(&entry.extension_id),
+                    replaced_path: None,
+                    message: format!(
+                        "skipped resource contributions from untrusted project extension `{}`",
+                        entry.extension_id
+                    ),
+                });
+            }
+            continue;
+        }
+        let gate = EntryCapabilityGate::for_extension(&entry.extension_id, extension_grants);
         for resource in &entry.resources {
             collect_resource_contribution(
                 &entry.extension_id,
                 resource.clone(),
                 skills_enabled,
+                gate,
                 &mut out,
             );
         }
         for hook in &entry.resource_discovery_hooks {
+            if !gate.allow_hooks {
+                out.diagnostics.push(capability_warning(
+                    &entry.extension_id,
+                    None,
+                    Some(entry.extension_id.clone()),
+                    format!(
+                        "extension `{}` lacks `{HOOK_REGISTER}` capability; skipped resource_discovery hook",
+                        entry.extension_id
+                    ),
+                ));
+                continue;
+            }
             out.hooks.push(Arc::new(AbiDiscoveryHookAdapter {
                 extension_id: entry.extension_id.clone(),
                 hook: Arc::clone(hook),
                 scope: scope.clone(),
                 skills_enabled,
+                gate,
                 hook_diagnostics: Arc::clone(&hook_diagnostics),
             }) as Arc<dyn ResourceDiscoveryHook>);
         }
@@ -578,7 +785,13 @@ async fn merge_resources_with_scope_inner(
         filters,
         policy,
         skills_enabled,
+        project_trusted,
+        extension_grants,
     } = options;
+    let effective_project_trusted = project_trusted
+        && discovery_context
+            .as_ref()
+            .is_none_or(|ctx| ctx.project_trusted);
 
     let mut skill_candidates = if skills_enabled {
         base_resources.skills
@@ -601,7 +814,13 @@ async fn merge_resources_with_scope_inner(
 
     let (hooks, hook_diagnostics) = match contributions {
         Some(contributions) => {
-            let collected = collect_contributed_resources(contributions, scope, skills_enabled);
+            let collected = collect_contributed_resources(
+                contributions,
+                scope,
+                skills_enabled,
+                effective_project_trusted,
+                extension_grants.as_ref(),
+            );
             if skills_enabled {
                 skill_candidates.extend(collected.skills);
             }
@@ -687,6 +906,7 @@ pub async fn try_merge_resources(
         filters,
         policy,
         skills_enabled,
+        project_trusted: _,
     } = options;
 
     let mut skill_candidates = if skills_enabled {

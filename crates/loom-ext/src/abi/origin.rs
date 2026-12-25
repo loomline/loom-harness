@@ -86,13 +86,21 @@ pub fn validate_extension_id(value: &str) -> Result<(), LoomError> {
 }
 
 /// Explicit source classification for a loaded extension or contribution.
+///
+/// Project-scoped variants (`ProjectExtension`, `ProjectPackage`,
+/// `ProjectCustom`) allow hosts and preloaded/custom extension sources to
+/// stamp workspace trust scope structurally so untrusted workspaces reject
+/// project-originated contributions fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum ExtensionOrigin {
     Builtin,
     Extension(String),
+    ProjectExtension(String),
     Package(String),
+    ProjectPackage(String),
     Custom(String),
+    ProjectCustom(String),
 }
 
 impl ExtensionOrigin {
@@ -104,22 +112,66 @@ impl ExtensionOrigin {
         Self::Extension(id.into())
     }
 
+    pub fn project_extension(id: impl Into<String>) -> Self {
+        Self::ProjectExtension(id.into())
+    }
+
     pub fn package(id: impl Into<String>) -> Self {
         Self::Package(id.into())
+    }
+
+    pub fn project_package(id: impl Into<String>) -> Self {
+        Self::ProjectPackage(id.into())
     }
 
     pub fn custom(id: impl Into<String>) -> Self {
         Self::Custom(id.into())
     }
 
+    pub fn project_custom(id: impl Into<String>) -> Self {
+        Self::ProjectCustom(id.into())
+    }
+
+    /// Stamps this origin as project-scoped while preserving its kind and id.
+    /// Built-in origins remain built-in.
+    pub fn in_project_scope(self) -> Self {
+        match self {
+            Self::Builtin => Self::Builtin,
+            Self::Extension(id) | Self::ProjectExtension(id) => Self::ProjectExtension(id),
+            Self::Package(id) | Self::ProjectPackage(id) => Self::ProjectPackage(id),
+            Self::Custom(id) | Self::ProjectCustom(id) => Self::ProjectCustom(id),
+        }
+    }
+
     pub fn is_builtin(&self) -> bool {
         matches!(self, Self::Builtin)
+    }
+
+    /// Returns `true` when this origin belongs to a project/workspace scope
+    /// and therefore requires explicit project trust before contributing
+    /// resources or running discovery hooks.
+    pub fn is_project_scoped(&self) -> bool {
+        matches!(
+            self,
+            Self::ProjectExtension(_) | Self::ProjectPackage(_) | Self::ProjectCustom(_)
+        )
+    }
+
+    /// Returns `true` when this origin is project-scoped and the host has not
+    /// trusted the active project workspace.
+    pub fn is_untrusted_project(&self, project_trusted: bool) -> bool {
+        self.is_project_scoped() && !project_trusted
     }
 
     pub fn id(&self) -> Option<&str> {
         match self {
             Self::Builtin => None,
-            Self::Extension(id) | Self::Package(id) | Self::Custom(id) => Some(id.as_str()),
+            Self::Extension(id)
+            | Self::ProjectExtension(id)
+            | Self::Package(id)
+            | Self::ProjectPackage(id)
+            | Self::Custom(id)
+            | Self::ProjectCustom(id) => Some(id.as_str()),
         }
     }
 
@@ -127,9 +179,9 @@ impl ExtensionOrigin {
     pub fn to_tool_origin(&self) -> ToolOrigin {
         match self {
             Self::Builtin => ToolOrigin::Builtin,
-            Self::Extension(id) => ToolOrigin::Extension(id.clone()),
-            Self::Package(id) => ToolOrigin::Package(id.clone()),
-            Self::Custom(id) => ToolOrigin::Custom(id.clone()),
+            Self::Extension(id) | Self::ProjectExtension(id) => ToolOrigin::Extension(id.clone()),
+            Self::Package(id) | Self::ProjectPackage(id) => ToolOrigin::Package(id.clone()),
+            Self::Custom(id) | Self::ProjectCustom(id) => ToolOrigin::Custom(id.clone()),
         }
     }
 }

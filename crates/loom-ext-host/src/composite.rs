@@ -5,6 +5,7 @@
 //! generation clock and a single [`ScopedServiceRouter`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use loom_ext::abi::{
 use tokio::sync::Mutex;
 use tracing::warn;
 
+use crate::reload::GrantedCapabilities;
 use crate::router::ScopedServiceRouter;
 use crate::services::admission::DefaultInputAdmissionService;
 use crate::services::bus::LazyBusService;
@@ -94,18 +96,19 @@ pub struct ReloadReport {
     pub load_errors: Vec<ExtensionLoadError>,
 }
 
-struct ActiveGeneration {
-    generation: u64,
-    adapters: Vec<Box<dyn AdapterGeneration>>,
-    contributions: ExtensionContributionSet,
-    load_errors: Vec<ExtensionLoadError>,
-    extension_infos: Vec<ExtensionRuntimeInfo>,
+pub(crate) struct ActiveGeneration {
+    pub(crate) generation: u64,
+    pub(crate) adapters: Vec<Box<dyn AdapterGeneration>>,
+    pub(crate) contributions: ExtensionContributionSet,
+    pub(crate) effective_grants: BTreeMap<String, GrantedCapabilities>,
+    pub(crate) load_errors: Vec<ExtensionLoadError>,
+    pub(crate) extension_infos: Vec<ExtensionRuntimeInfo>,
 }
 
-struct PartitionedSpecs {
-    partitions: BTreeMap<String, Vec<ExtensionLoadSpec>>,
-    errors: Vec<ExtensionLoadError>,
-    candidate_grants: HashMap<String, BTreeSet<String>>,
+pub(crate) struct PartitionedSpecs {
+    pub(crate) partitions: BTreeMap<String, Vec<ExtensionLoadSpec>>,
+    pub(crate) errors: Vec<ExtensionLoadError>,
+    pub(crate) candidate_grants: HashMap<String, BTreeSet<String>>,
 }
 
 impl ActiveGeneration {
@@ -114,6 +117,7 @@ impl ActiveGeneration {
             generation,
             adapters: Vec::new(),
             contributions: ExtensionContributionSet::new(),
+            effective_grants: BTreeMap::new(),
             load_errors: Vec::new(),
             extension_infos: Vec::new(),
         }
@@ -315,7 +319,8 @@ impl CompositeHostBuilder {
             admission: self.admission,
             drain_timeout: self.drain_timeout,
             shutdown_grace: self.shutdown_grace,
-            reload_lock: Mutex::new(()),
+            reload_lock: Arc::new(Mutex::new(())),
+            next_generation: AtomicU64::new(1),
             active,
         }
     }
@@ -329,25 +334,30 @@ impl Default for CompositeHostBuilder {
 
 /// Orchestrates multiple runtime adapters under one generation clock and router.
 pub struct CompositeExtensionHost {
-    adapters: BTreeMap<String, Arc<dyn RuntimeAdapter>>,
-    default_runtime: Option<String>,
-    host_capabilities: RwLock<BTreeSet<String>>,
-    router: Arc<ScopedServiceRouter>,
-    reload_policy: Arc<dyn ReloadPolicy>,
-    bus: Option<Arc<dyn BusService>>,
-    jobs: Option<Arc<ScopedJobService>>,
-    timer: Option<Arc<LazyTimerService>>,
-    ui: Option<Arc<ScopedUiService>>,
-    admission: Option<Arc<DefaultInputAdmissionService>>,
-    drain_timeout: Duration,
-    shutdown_grace: Duration,
-    reload_lock: Mutex<()>,
-    active: Arc<RwLock<Arc<ActiveGeneration>>>,
+    pub(crate) adapters: BTreeMap<String, Arc<dyn RuntimeAdapter>>,
+    pub(crate) default_runtime: Option<String>,
+    pub(crate) host_capabilities: RwLock<BTreeSet<String>>,
+    pub(crate) router: Arc<ScopedServiceRouter>,
+    pub(crate) reload_policy: Arc<dyn ReloadPolicy>,
+    pub(crate) bus: Option<Arc<dyn BusService>>,
+    pub(crate) jobs: Option<Arc<ScopedJobService>>,
+    pub(crate) timer: Option<Arc<LazyTimerService>>,
+    pub(crate) ui: Option<Arc<ScopedUiService>>,
+    pub(crate) admission: Option<Arc<DefaultInputAdmissionService>>,
+    pub(crate) drain_timeout: Duration,
+    pub(crate) shutdown_grace: Duration,
+    pub(crate) reload_lock: Arc<Mutex<()>>,
+    pub(crate) next_generation: AtomicU64,
+    pub(crate) active: Arc<RwLock<Arc<ActiveGeneration>>>,
 }
 
 impl CompositeExtensionHost {
     pub fn builder() -> CompositeHostBuilder {
         CompositeHostBuilder::new()
+    }
+
+    pub(crate) fn allocate_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::AcqRel)
     }
 
     pub fn current_generation(&self) -> u64 {
@@ -362,6 +372,16 @@ impl CompositeExtensionHost {
             .read()
             .expect("composite active lock poisoned")
             .contributions
+            .clone()
+    }
+
+    /// Returns the effective per-extension capability grants for the active
+    /// generation.
+    pub fn effective_grants(&self) -> BTreeMap<String, GrantedCapabilities> {
+        self.active
+            .read()
+            .expect("composite active lock poisoned")
+            .effective_grants
             .clone()
     }
 
@@ -486,159 +506,10 @@ impl CompositeExtensionHost {
         scope: AbiExecutionScope,
         reason: SessionStartReason,
     ) -> Result<ReloadReport, LoomError> {
-        let _guard = self.reload_lock.lock().await;
-
-        // Phase 1: Stage & Preview.
-        let discovered = source.discover().await?;
-        let spec_by_id: HashMap<String, ExtensionLoadSpec> = discovered
-            .iter()
-            .map(|spec| (spec.id.clone(), spec.clone()))
-            .collect();
-        let host_caps = self.host_capabilities();
-        let partitioned = self.partition_and_validate(discovered, &host_caps);
-        let mut combined_preview = AdapterPreview {
-            contributions: ExtensionContributionSet::new(),
-            load_errors: partitioned.errors.clone(),
-        };
-        for (runtime_kind, specs) in &partitioned.partitions {
-            let adapter = &self.adapters[runtime_kind];
-            let preview = adapter.preview(specs, &host_caps).await?;
-            combined_preview.contributions.merge(preview.contributions);
-            combined_preview.load_errors.extend(preview.load_errors);
-        }
-        self.reload_policy.validate_preview(&combined_preview)?;
-
-        let outgoing = self
-            .active
-            .read()
-            .expect("composite active lock poisoned")
-            .clone();
-        let next_generation = outgoing.generation + 1;
-
-        // Stage candidate grants alongside the still-active outgoing generation
-        // so top-level setup calls inside `load_generation_with_scope` target
-        // `next_generation` without taking down `outgoing` if loading fails.
-        self.router
-            .stage_generation(next_generation, partitioned.candidate_grants.clone());
-
-        // Phase 3a: Load all candidate adapters before quiescing outgoing.
-        let mut new_adapters: Vec<Box<dyn AdapterGeneration>> = Vec::new();
-        let mut new_contributions = ExtensionContributionSet::new();
-        let mut new_errors = partitioned.errors;
-        for (runtime_kind, specs) in &partitioned.partitions {
-            let adapter = &self.adapters[runtime_kind];
-            let loaded = match adapter
-                .load_generation_with_scope(
-                    next_generation,
-                    specs,
-                    &host_caps,
-                    self.router.clone(),
-                    &scope,
-                )
-                .await
-            {
-                Ok(loaded) => loaded,
-                Err(err) => {
-                    for candidate in &new_adapters {
-                        let _ = candidate.shutdown(self.shutdown_grace).await;
-                    }
-                    self.router.rollback_staged_generation();
-                    self.router.leases().revoke_generation(next_generation);
-                    return Err(err);
-                }
-            };
-            new_contributions.merge(loaded.contributions().clone());
-            new_errors.extend(loaded.load_errors().iter().cloned());
-            new_adapters.push(loaded);
-        }
-
-        let candidate_preview = AdapterPreview {
-            contributions: new_contributions.clone(),
-            load_errors: new_errors.clone(),
-        };
-        if let Err(err) = self.reload_policy.validate_preview(&candidate_preview) {
-            for candidate in &new_adapters {
-                let _ = candidate.shutdown(self.shutdown_grace).await;
-            }
-            self.router.rollback_staged_generation();
-            self.router.leases().revoke_generation(next_generation);
-            return Err(err);
-        }
-
-        // Phase 2: Candidate load succeeded; quiesce outgoing generation.
-        let cancelled_jobs = if outgoing.generation > 0 {
-            self.quiesce_generation(&outgoing, &scope, SessionShutdownReason::Reload)
-                .await
-        } else {
-            Vec::new()
-        };
-        if outgoing.generation > 0 {
-            self.router.leases().revoke_generation(outgoing.generation);
-        }
-
-        // Phase 3b: Commit grants and snapshot, then dispatch session_start.
-
-        let mut committed_grants = HashMap::new();
-        let mut loaded_extension_ids = Vec::new();
-        for entry in &new_contributions.entries {
-            loaded_extension_ids.push(entry.extension_id.clone());
-            if let Some(grants) = partitioned.candidate_grants.get(&entry.extension_id) {
-                committed_grants.insert(entry.extension_id.clone(), grants.clone());
-            } else {
-                committed_grants.insert(entry.extension_id.clone(), BTreeSet::new());
-            }
-        }
-
-        let extension_infos = build_extension_infos(
-            &spec_by_id,
-            &new_contributions,
-            &committed_grants,
-            &new_errors,
-        );
-
-        let new_active = Arc::new(ActiveGeneration {
-            generation: next_generation,
-            adapters: new_adapters,
-            contributions: new_contributions,
-            load_errors: new_errors.clone(),
-            extension_infos,
-        });
-
-        // Commit both router grants and active snapshot before session_start so
-        // handlers invoked during session_start see the new live generation.
-        self.router
-            .sync_generation(next_generation, committed_grants);
-        *self.active.write().expect("composite active lock poisoned") = new_active.clone();
-
-        for adapter in &new_active.adapters {
-            if let Err(err) = adapter
-                .dispatch_lifecycle(
-                    LifecycleEvent::SessionStart {
-                        reason,
-                        session_id: Some(scope.session_id.clone()),
-                    },
-                    scope.clone(),
-                )
-                .await
-            {
-                warn!(
-                    generation = next_generation,
-                    error = %err.message,
-                    "adapter session_start dispatch failed"
-                );
-            }
-        }
-        if !cancelled_jobs.is_empty()
-            && let Some(jobs) = &self.jobs
-        {
-            jobs.notify_cancelled_records(cancelled_jobs).await;
-        }
-
-        Ok(ReloadReport {
-            generation: next_generation,
-            loaded_extension_ids,
-            load_errors: new_errors,
-        })
+        let prepared = self
+            .prepare_reload_for_reason(source, &scope, None, reason)
+            .await?;
+        self.commit_reload(prepared).await
     }
 
     pub async fn dispatch_lifecycle(
@@ -733,14 +604,17 @@ impl CompositeExtensionHost {
                 .await;
             self.router.leases().revoke_generation(outgoing.generation);
         }
-        let next_gen = outgoing.generation + 1;
+        let next_gen = self.allocate_generation();
+        if let Some(ui) = &self.ui {
+            ui.commit_generation_with_broker(next_gen).await;
+        }
         self.router.sync_generation(next_gen, HashMap::new());
         *self.active.write().expect("composite active lock poisoned") =
             Arc::new(ActiveGeneration::empty(next_gen));
         Ok(())
     }
 
-    async fn quiesce_generation(
+    pub(crate) async fn quiesce_generation(
         &self,
         outgoing: &ActiveGeneration,
         scope: &AbiExecutionScope,
@@ -790,7 +664,7 @@ impl CompositeExtensionHost {
         cancelled_jobs
     }
 
-    fn partition_and_validate(
+    pub(crate) fn partition_and_validate(
         &self,
         discovered: Vec<ExtensionLoadSpec>,
         host_caps: &BTreeSet<String>,
@@ -895,7 +769,7 @@ fn spec_source(spec: &ExtensionLoadSpec) -> Option<String> {
     Some(path.display().to_string())
 }
 
-fn build_extension_infos(
+pub(crate) fn build_extension_infos(
     spec_by_id: &HashMap<String, ExtensionLoadSpec>,
     contributions: &ExtensionContributionSet,
     committed_grants: &HashMap<String, BTreeSet<String>>,

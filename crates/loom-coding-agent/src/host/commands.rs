@@ -130,7 +130,7 @@ impl RuntimeCommandHandler for ExtCommandHandler {
                 ext_commands::repl_usage()
             )
         } else if arg.eq_ignore_ascii_case("reload") {
-            if ctx.reload_extensions() {
+            if ctx.try_reload_extensions()? {
                 "extensions reloaded".to_string()
             } else {
                 "extensions unchanged".to_string()
@@ -156,7 +156,7 @@ impl RuntimeCommandHandler for ExtCommandHandler {
             match ext_commands::execute_request(&manager, request, Consent::new()).await? {
                 ext_commands::OpOutcome::Done(text) => {
                     if is_mutation {
-                        ctx.reload_extensions();
+                        ctx.try_reload_extensions()?;
                     }
                     text
                 }

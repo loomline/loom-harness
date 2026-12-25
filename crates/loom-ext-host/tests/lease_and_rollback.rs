@@ -453,16 +453,17 @@ async fn failed_candidate_reload_preserves_old_generation_and_router_grants() {
         vec![&json!({ "gen": 1 })]
     );
 
-    // 3. Subsequent healthy reload succeeds and advances to generation 2.
+    // 3. Subsequent healthy reload succeeds and advances monotonically past the
+    // two aborted candidate generations (2 and 3) to generation 4.
     flaky.return_load_error.store(false, Ordering::Release);
     let r2 = host
         .reload(&source, scope, SessionStartReason::Reload)
         .await
         .unwrap();
-    assert_eq!(r2.generation, 2);
-    assert_eq!(host.current_generation(), 2);
+    assert_eq!(r2.generation, 4);
+    assert_eq!(host.current_generation(), 4);
     assert_eq!(
         host.contributions().custom_slot("marker"),
-        vec![&json!({ "gen": 2 })]
+        vec![&json!({ "gen": 4 })]
     );
 }

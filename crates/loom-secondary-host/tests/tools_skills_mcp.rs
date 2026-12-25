@@ -28,8 +28,8 @@ use loom_embed::{
 };
 use loom_ext::abi::{
     AbiExecutionScope, AbiManifest, AbiResourceDiscoveryHook, ExtensionContribution,
-    ExtensionLoadSpec, ExtensionOrigin, HostCapabilities, HostServiceRouter, ResourceContribution,
-    ResourceKind,
+    ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER, HostCapabilities, HostServiceRouter,
+    ResourceContribution, ResourceKind, SKILL_REGISTER, TEMPLATE_REGISTER,
 };
 use loom_ext_host::{
     CompositeExtensionHost, InMemoryExtensionSource, NativeExtension, StaticRustAdapter,
@@ -137,6 +137,11 @@ impl SkillContributingExtension {
     fn manifest(&self) -> AbiManifest {
         let mut manifest = AbiManifest::minimal(&self.id, "0.1.0");
         manifest.runtime = Some("native".to_string());
+        manifest.requires = vec![
+            SKILL_REGISTER.to_string(),
+            TEMPLATE_REGISTER.to_string(),
+            HOOK_REGISTER.to_string(),
+        ];
         manifest
     }
 }

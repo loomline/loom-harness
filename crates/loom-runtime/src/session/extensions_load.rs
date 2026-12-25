@@ -1,6 +1,8 @@
 //! Extension host loading, capability advertising, and package-layer
 //! assembly for [`RuntimeSession`](super::RuntimeSession).
 
+#[cfg(feature = "extensions")]
+use std::collections::BTreeMap;
 use std::path::Path;
 #[cfg(any(feature = "extensions", feature = "packages"))]
 use std::path::PathBuf;
@@ -209,6 +211,8 @@ pub(crate) struct ResourceMergeInputs<'a> {
     pub(crate) config: &'a crate::config::RuntimeConfig,
     pub(crate) config_dir: Option<&'a Path>,
     pub(crate) contributions: Option<&'a ExtensionContributionSet>,
+    #[cfg(feature = "extensions")]
+    pub(crate) extension_grants: Option<&'a BTreeMap<String, loom_ext_host::GrantedCapabilities>>,
     pub(crate) scope: &'a AbiExecutionScope,
     pub(crate) base: ResourceSet,
     pub(crate) package_resources: ResourceSet,
@@ -235,6 +239,8 @@ fn merge_session_resources_inner(
         config,
         config_dir,
         contributions,
+        #[cfg(feature = "extensions")]
+        extension_grants,
         scope,
         base,
         package_resources,
@@ -254,7 +260,12 @@ fn merge_session_resources_inner(
     let mut options = ResourceMergeOptions::new(base)
         .with_package_resources(package_resources)
         .with_discovery_context(resource_discovery_context(workspace, config, config_dir))
-        .with_skills_enabled(hooks.skills_config.enabled);
+        .with_skills_enabled(hooks.skills_config.enabled)
+        .with_project_trusted(config.trust_project);
+    #[cfg(feature = "extensions")]
+    if let Some(grants) = extension_grants {
+        options = options.with_extension_grants(grants.clone());
+    }
     options.filters = hooks.resource_filters.clone();
     options.policy = hooks.resource_policy.clone();
     #[cfg(feature = "extensions")]
@@ -468,6 +479,8 @@ pub(crate) fn load_session_extensions(
             config: inputs.config,
             config_dir: inputs.services.config_dir(),
             contributions: None,
+            #[cfg(feature = "extensions")]
+            extension_grants: None,
             scope: &inputs.scope,
             base: inputs.resources.as_ref().clone(),
             package_resources,
@@ -503,6 +516,7 @@ pub(crate) fn load_session_extensions(
                 config: inputs.config,
                 config_dir: inputs.services.config_dir(),
                 contributions: None,
+                extension_grants: None,
                 scope: &inputs.scope,
                 base: inputs.resources.as_ref().clone(),
                 package_resources: discovered.resources,
@@ -644,6 +658,7 @@ pub(crate) fn load_session_extensions(
         };
 
         let contributions = composite_host.as_ref().map(|host| host.contributions());
+        let effective_grants = composite_host.as_ref().map(|host| host.effective_grants());
         let mut subagents = package_subagents;
         if let Some(contributions) = contributions.as_ref() {
             subagents.extend(loom_subagent::subagent_definitions_from_contributions(
@@ -655,6 +670,7 @@ pub(crate) fn load_session_extensions(
             config: inputs.config,
             config_dir: inputs.services.config_dir(),
             contributions: contributions.as_ref(),
+            extension_grants: effective_grants.as_ref(),
             scope: &inputs.scope,
             base: inputs.resources.as_ref().clone(),
             package_resources,

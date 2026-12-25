@@ -34,6 +34,8 @@ pub const RESOURCE_REGISTER: &str = "resource:register";
 pub const SKILL_REGISTER: &str = "skill:register";
 /// Capability required to register a prompt template.
 pub const TEMPLATE_REGISTER: &str = "template:register";
+/// Capability required to register a theme.
+pub const THEME_REGISTER: &str = "theme:register";
 /// Capability required to register a subagent definition.
 pub const SUBAGENT_REGISTER: &str = "subagent:register";
 /// Capability required to show, update, close, or wait on extension custom UI.
@@ -107,6 +109,7 @@ pub const STANDARD_CAPABILITIES: &[&str] = &[
     RESOURCE_REGISTER,
     SKILL_REGISTER,
     TEMPLATE_REGISTER,
+    THEME_REGISTER,
     SUBAGENT_REGISTER,
     UI_REQUEST,
     UI_RESOURCE,

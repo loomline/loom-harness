@@ -236,7 +236,11 @@ fn delegate_description_for(
     candidate.params = context.resolved.params.clone();
     candidate.model_info = Some(context.resolved.info.clone());
     candidate.resources_snapshot = context.resource_snapshot.clone();
-    candidate.extension_definitions = state.merged_extension_definitions(context.composite_host);
+    candidate.extension_definitions = state.merged_extension_definitions_from(
+        context.candidate_package_subagents,
+        context.extension_contributions,
+        context.composite_host,
+    );
     let catalog = match &candidate.services {
         Some(services) => services.build_model_catalog(&candidate.config),
         None => crate::config::build_catalog(&candidate.config),

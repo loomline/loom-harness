@@ -672,3 +672,156 @@ async fn resource_reload_works_without_extensions_enforces_idle_and_emits_comman
     let bad = client.call_err("resource/reload", json!({})).await;
     assert_eq!(bad["code"], -32602);
 }
+
+#[tokio::test]
+async fn extension_reload_routes_through_extension_facet_and_surfaces_errors() {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use loom_app_server::{
+        BackendFactory, BackendRequest, ExtensionFacet, ServerConfig, SessionBackend, SteerSink,
+        serve,
+    };
+    use loom_core::{AgentEndReason, AgentEvent, AgentInput, CancellationToken, PermissionBroker};
+    use loom_session::{FileSessionStore, SessionStore};
+    use tempfile::TempDir;
+
+    struct NoopSteerSink;
+
+    impl SteerSink for NoopSteerSink {
+        fn steer(&self, _input: AgentInput) -> bool {
+            false
+        }
+    }
+
+    struct CustomExtensionFacet {
+        outcomes: Arc<Mutex<VecDeque<Result<bool, LoomError>>>>,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    #[async_trait]
+    impl ExtensionFacet for CustomExtensionFacet {
+        fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
+            *self.calls.lock().unwrap() += 1;
+            self.outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(false))
+        }
+    }
+
+    struct FacetBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        facet: CustomExtensionFacet,
+    }
+
+    #[async_trait]
+    impl SessionBackend for FacetBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+
+        fn model(&self) -> Option<String> {
+            Some("test-model".to_string())
+        }
+
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NoopSteerSink)
+        }
+
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            Ok(AgentEndReason::Completed)
+        }
+
+        async fn compact(&mut self) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+
+        fn extension_facet(&self) -> Option<&dyn ExtensionFacet> {
+            Some(&self.facet)
+        }
+
+        fn extension_facet_mut(&mut self) -> Option<&mut dyn ExtensionFacet> {
+            Some(&mut self.facet)
+        }
+
+        fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
+            panic!("extension/reload must dispatch via ExtensionFacet when present");
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("sessions");
+    let outcomes = Arc::new(Mutex::new(VecDeque::from(vec![
+        Ok(true),
+        Err(LoomError::config("candidate extension rejected")),
+    ])));
+    let calls = Arc::new(Mutex::new(0usize));
+    let factory_outcomes = outcomes.clone();
+    let factory_calls = calls.clone();
+    let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
+        let store = Arc::new(FileSessionStore::new(root.clone()));
+        let session_id = match request.session_id {
+            Some(id) => {
+                store.load(&id)?;
+                id
+            }
+            None => store.create()?.id,
+        };
+        Ok(Box::new(FacetBackend {
+            session_id,
+            store,
+            facet: CustomExtensionFacet {
+                outcomes: factory_outcomes.clone(),
+                calls: factory_calls.clone(),
+            },
+        }))
+    });
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let _server = tokio::spawn(async move {
+        let _ = serve(
+            server_read,
+            server_write,
+            ServerConfig::new(Arc::new(common::MemoryBlobStore::default())),
+            factory,
+        )
+        .await;
+    });
+    let mut client = common::TestClient::new(client_io);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let ok = client
+        .call("extension/reload", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(ok["reloaded"], true);
+    assert_eq!(*calls.lock().unwrap(), 1);
+
+    let err = client
+        .call_err("extension/reload", json!({"session_id": session_id}))
+        .await;
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("candidate extension rejected"),
+        "expected facet reload error, got: {err}"
+    );
+    assert_eq!(*calls.lock().unwrap(), 2);
+}

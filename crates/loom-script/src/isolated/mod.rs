@@ -13,6 +13,7 @@ mod generation;
 mod hook_parse;
 mod hooks;
 mod lua_api;
+mod lua_resources;
 mod stream;
 mod vm;
 
@@ -304,11 +305,20 @@ impl LuaRuntimeAdapter {
             let _ = cap_set.insert(token);
         }
         let host_caps = HostCapabilities::from_set(cap_set);
-        let grant = CapabilityGrant::from_requirements(
-            spec.manifest.requires.iter().map(String::as_str),
-            &host_caps,
-        )
-        .map_err(|e| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, e.message))?;
+        let mut effective_tokens: Vec<&str> =
+            spec.manifest.requires.iter().map(String::as_str).collect();
+        for opt in &spec.manifest.optional_requires {
+            let host_allows = host_capabilities.contains(opt);
+            let consent_allows = spec
+                .consented_capabilities
+                .as_ref()
+                .is_none_or(|consented| consented.contains(opt));
+            if host_allows && consent_allows {
+                effective_tokens.push(opt.as_str());
+            }
+        }
+        let grant = CapabilityGrant::from_requirements(effective_tokens, &host_caps)
+            .map_err(|e| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, e.message))?;
 
         let (entry_path, script) = read_entry_source(spec)
             .map_err(|msg| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, msg))?;

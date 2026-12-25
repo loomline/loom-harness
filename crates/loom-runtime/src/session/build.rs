@@ -237,9 +237,29 @@ pub(crate) fn select_provider(
     hooks: &RuntimeHooks,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     #[cfg(feature = "extensions")]
-    if let Some(host) = composite_host
-        && let Some(entry) = host
-            .contributions()
+    let contributions = composite_host.map(|host| host.contributions());
+    select_provider_with_contributions(
+        services,
+        config,
+        resolved,
+        #[cfg(feature = "extensions")]
+        contributions.as_ref(),
+        hooks,
+    )
+}
+
+/// Like [`select_provider`], consulting an explicit candidate or committed
+/// [`loom_ext::abi::ExtensionContributionSet`] instead of querying a live host.
+pub(crate) fn select_provider_with_contributions(
+    services: &SessionServices,
+    config: &RuntimeConfig,
+    resolved: &ResolvedModel,
+    #[cfg(feature = "extensions")] contributions: Option<&loom_ext::abi::ExtensionContributionSet>,
+    hooks: &RuntimeHooks,
+) -> Result<Arc<dyn ModelProvider>, LoomError> {
+    #[cfg(feature = "extensions")]
+    if let Some(contributions) = contributions
+        && let Some(entry) = contributions
             .providers()
             .find(|provider| provider.name == resolved.provider)
     {
@@ -255,6 +275,38 @@ pub(crate) fn select_provider(
         .with_base_url_env_key_opt(hooks.env_keys.as_ref().map(|keys| keys.base_url.as_str()))
         .with_factory(services.provider_factory());
     crate::provider::build_provider(config, resolved, request)
+}
+
+#[derive(Default)]
+pub(crate) struct AgentRebuildOverrides<'a> {
+    pub(crate) candidate_snapshot: Option<Arc<loom_resources::ResourceSnapshot>>,
+    #[cfg(feature = "extensions")]
+    pub(crate) candidate_contributions: Option<&'a loom_ext::abi::ExtensionContributionSet>,
+    pub(crate) candidate_catalog: Option<&'a loom_providers::ModelCatalog>,
+    pub(crate) candidate_resolved: Option<&'a ResolvedModel>,
+    pub(crate) candidate_provider: Option<&'a Arc<dyn ModelProvider>>,
+    pub(crate) candidate_package_subagents: Option<&'a [loom_subagent::SubagentDefinition]>,
+    pub(crate) candidate_all_subagents: Option<&'a [loom_subagent::SubagentDefinition]>,
+}
+
+pub(crate) struct PreparedAgentRebuild {
+    candidate_snapshot: Option<Arc<loom_resources::ResourceSnapshot>>,
+    effective_resources: Arc<loom_resources::ResourceSet>,
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+    active_groups: Vec<String>,
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+    active_tools: Vec<String>,
+    tools: Vec<Arc<dyn Tool>>,
+    tool_origins: HashMap<String, ToolOrigin>,
+    tools_with_origins: Vec<(Arc<dyn Tool>, ToolOrigin)>,
+    toolkit: loom_core::Toolkit,
+    system_prompt: SystemPrompt,
+    merged_hooks: loom_core::HookRegistry,
+    hook_summary_reader: crate::context::projector::HookSummaryReader,
+    mw_report_reader: crate::context::projector::MiddlewareReportReader,
+    middlewares: Vec<Arc<dyn Middleware>>,
+    agent: Agent,
+    plan_active: bool,
 }
 
 pub(crate) fn weak_middlewares_from(
@@ -308,6 +360,8 @@ impl RuntimeSession {
 
     fn build_middlewares(
         &self,
+        provider: &Arc<dyn ModelProvider>,
+        resolved: &ResolvedModel,
         extension_middlewares: &[MiddlewareLayer],
     ) -> Vec<Arc<dyn Middleware>> {
         let mut layers = self.hook_config.middlewares.clone();
@@ -332,12 +386,12 @@ impl RuntimeSession {
                 ));
             } else if self.hook_config.session_compaction {
                 let summarizer = self.services.summarizer(
-                    Arc::clone(&self.provider),
-                    &self.resolved,
+                    Arc::clone(provider),
+                    resolved,
                     self.hook_config.summarizer_budget.clone(),
                     None,
                 );
-                let config = self.config.compaction_config(&self.resolved.info);
+                let config = self.config.compaction_config(&resolved.info);
                 let resolver = compaction_middleware_resolver(&self.compaction_middlewares);
                 let handler = Arc::new(
                     RuntimeCompactionHandler::new(
@@ -393,11 +447,29 @@ impl RuntimeSession {
         &mut self,
         candidate_snapshot: Option<Arc<loom_resources::ResourceSnapshot>>,
     ) -> Result<(), LoomError> {
-        self.refresh_extension_scope();
+        let prepared = self.prepare_agent_rebuild(AgentRebuildOverrides {
+            candidate_snapshot,
+            ..Default::default()
+        })?;
+        self.commit_agent_rebuild(prepared);
+        Ok(())
+    }
+
+    /// Builds a candidate agent and evaluates every [`RebuildHook::before_commit`]
+    /// against candidate state without mutating `self`, the extension host, or
+    /// the request projector.
+    pub(crate) fn prepare_agent_rebuild(
+        &self,
+        overrides: AgentRebuildOverrides<'_>,
+    ) -> Result<PreparedAgentRebuild, LoomError> {
+        let candidate_snapshot = overrides.candidate_snapshot;
+        let effective_catalog = overrides.candidate_catalog.unwrap_or(&self.catalog);
+        let effective_resolved = overrides.candidate_resolved.unwrap_or(&self.resolved);
+        let effective_provider = overrides.candidate_provider.unwrap_or(&self.provider);
         let effective_snapshot = candidate_snapshot
             .clone()
             .unwrap_or_else(|| self.resource_snapshot.current());
-        let effective_resources = &effective_snapshot.resources;
+        let effective_resources = Arc::clone(&effective_snapshot.resources);
         let candidate_handle = match &candidate_snapshot {
             Some(snapshot) => loom_resources::ResourceSnapshotHandle::new(Arc::clone(snapshot)),
             None => self.resource_snapshot.clone(),
@@ -438,8 +510,21 @@ impl RuntimeSession {
         #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
         let mut external_tools: Vec<(Arc<dyn Tool>, ToolOrigin)> = Vec::new();
         #[cfg(feature = "extensions")]
-        if let Some(composite) = &self.composite_host {
-            let contributions = composite.contributions();
+        let owned_live_contributions;
+        #[cfg(feature = "extensions")]
+        let effective_contributions: Option<&loom_ext::abi::ExtensionContributionSet> =
+            match overrides.candidate_contributions {
+                Some(contributions) => Some(contributions),
+                None => match &self.composite_host {
+                    Some(composite) => {
+                        owned_live_contributions = composite.contributions();
+                        Some(&owned_live_contributions)
+                    }
+                    None => None,
+                },
+            };
+        #[cfg(feature = "extensions")]
+        if let Some(contributions) = effective_contributions {
             for tool in contributions.tools() {
                 external_tools.push((Arc::clone(&tool.tool), tool.to_tool_origin()));
             }
@@ -459,7 +544,7 @@ impl RuntimeSession {
                 resources: effective_resources.as_ref(),
                 resource_snapshot: &self.resource_snapshot,
                 config: &self.config,
-                resolved: &self.resolved,
+                resolved: effective_resolved,
                 store: &self.store,
                 skills_config: &self.hook_config.skills_config,
                 skill_load_cache: &self.skill_load_cache,
@@ -468,6 +553,9 @@ impl RuntimeSession {
                 extension_controller: self.extension_controller.as_ref(),
                 #[cfg(feature = "extensions")]
                 composite_host: self.composite_host.as_ref(),
+                #[cfg(feature = "extensions")]
+                extension_contributions: effective_contributions,
+                candidate_package_subagents: overrides.candidate_package_subagents,
             }),
             None => self.hook_config.base_tools.clone(),
         };
@@ -619,7 +707,11 @@ impl RuntimeSession {
         }
         let system_prompt = build_prompt(&parts);
 
-        let middlewares = self.build_middlewares(&extension_middlewares);
+        let middlewares = self.build_middlewares(
+            effective_provider,
+            effective_resolved,
+            &extension_middlewares,
+        );
         let base_policy = self.current_permission_policy();
         let policy: Arc<dyn PermissionPolicy> = if self.services.observability_sink().is_some() {
             Arc::new(crate::observability::ObservabilityPermissionPolicy::new(
@@ -645,7 +737,7 @@ impl RuntimeSession {
             Arc::clone(&self.s3_budget),
             Arc::clone(&self.provenance_formatter),
             Arc::clone(&self.session_id_shared),
-            crate::provider::effective_prompt_cache(&self.config, &self.resolved),
+            crate::provider::effective_prompt_cache(&self.config, effective_resolved),
         )));
         let mut mw_registry = loom_core::MiddlewareRegistry::new();
         mw_registry.add(Arc::new(SystemPromptCaptureMiddleware::new(
@@ -658,19 +750,21 @@ impl RuntimeSession {
             self.prompt_capture.clone(),
         )));
         let mw_report_reader = Arc::new(mw_registry.weak_last_report_reader());
-        self.request_projector.set_hook_registry(Some(&agent_hooks));
-        self.request_projector
-            .set_middleware_report_reader(Some(mw_report_reader));
-        let mut builder = Agent::builder(Arc::clone(&self.provider), self.resolved.model.clone())
-            .toolkit(toolkit.clone())
-            .hooks(agent_hooks)
-            .params(self.resolved.params.clone())
-            .system_prompt(system_prompt.clone())
-            .projector(projector)
-            .permission_mode(self.permission_mode.clone())
-            .permission_policy(policy)
-            .model_switch(self.model_switch_slot.clone())
-            .middlewares(mw_registry);
+        let hook_summary_reader: crate::context::projector::HookSummaryReader =
+            Arc::new(agent_hooks.weak_summary_reader());
+        let mut builder = Agent::builder(
+            Arc::clone(effective_provider),
+            effective_resolved.model.clone(),
+        )
+        .toolkit(toolkit.clone())
+        .hooks(agent_hooks)
+        .params(effective_resolved.params.clone())
+        .system_prompt(system_prompt.clone())
+        .projector(projector)
+        .permission_mode(self.permission_mode.clone())
+        .permission_policy(policy)
+        .model_switch(self.model_switch_slot.clone())
+        .middlewares(mw_registry);
         if let Some(broker) = &self.permission_broker {
             builder = builder.permission_broker(Arc::clone(broker));
         }
@@ -682,9 +776,9 @@ impl RuntimeSession {
         let candidate_view = RebuildView {
             workspace: &self.workspace,
             config: &self.config,
-            resolved: &self.resolved,
-            catalog: &self.catalog,
-            provider: &self.provider,
+            resolved: effective_resolved,
+            catalog: effective_catalog,
+            provider: effective_provider,
             store: &self.store,
             permission_mode: &self.permission_mode,
             permission_rules: &self.permission_rules,
@@ -702,26 +796,55 @@ impl RuntimeSession {
             extension_controller: self.extension_controller.as_ref(),
             #[cfg(feature = "extensions")]
             composite_host: self.composite_host.as_ref(),
+            #[cfg(feature = "extensions")]
+            extension_contributions: effective_contributions,
+            package_subagents: overrides
+                .candidate_all_subagents
+                .unwrap_or(&self.package_subagents),
+            candidate_package_subagents: overrides.candidate_package_subagents,
         };
         for hook in &self.hook_config.rebuild_hooks {
-            if let Err(error) = hook.before_commit(&candidate_view) {
-                // Restore the stored extension scope if the refresh above saw
-                // candidate fields that were rejected before commit.
-                self.refresh_extension_scope();
-                return Err(error);
-            }
+            hook.before_commit(&candidate_view)?;
         }
 
-        if let Some(next_snapshot) = candidate_snapshot {
+        Ok(PreparedAgentRebuild {
+            candidate_snapshot,
+            effective_resources,
+            active_groups,
+            active_tools,
+            tools,
+            tool_origins,
+            tools_with_origins,
+            toolkit,
+            system_prompt,
+            merged_hooks,
+            hook_summary_reader,
+            mw_report_reader,
+            middlewares,
+            agent,
+            plan_active,
+        })
+    }
+
+    /// Atomically commits a [`PreparedAgentRebuild`] onto `self`, updates the
+    /// request projector and extension scope, and invokes every
+    /// [`RebuildHook::after_commit`].
+    pub(crate) fn commit_agent_rebuild(&mut self, prepared: PreparedAgentRebuild) {
+        if let Some(next_snapshot) = prepared.candidate_snapshot {
             self.swap_resource_snapshot(next_snapshot);
         } else {
-            self.resources = Arc::clone(effective_resources);
+            self.resources = prepared.effective_resources;
         }
-        self.services.set_header_hooks(&merged_hooks);
+        self.services.set_header_hooks(&prepared.merged_hooks);
+        self.request_projector
+            .set_hook_summary_reader(Some(prepared.hook_summary_reader));
+        self.request_projector
+            .set_middleware_report_reader(Some(prepared.mw_report_reader));
         self.request_projector
             .set_max_context_images(self.config.media.resolved_max_context_images());
-        self.request_projector.sync_toolkit_compactability(&toolkit);
-        let gen_toolkit = toolkit.clone();
+        self.request_projector
+            .sync_toolkit_compactability(&prepared.toolkit);
+        let gen_toolkit = prepared.toolkit.clone();
         self.request_projector
             .set_catalog_generation_reader(Some(Arc::new(move || {
                 gen_toolkit.catalog_generation()
@@ -733,23 +856,24 @@ impl RuntimeSession {
         self.request_projector
             .set_soft_limit_tokens((soft_limit > 0).then_some(soft_limit));
         #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
-        let mut next_activated_groups = super::activation::normalize_names(toolkit.active_groups());
+        let mut next_activated_groups =
+            super::activation::normalize_names(prepared.toolkit.active_groups());
         #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
         let mut next_activated_tools =
-            super::activation::normalize_names(toolkit.extra_active_tools());
+            super::activation::normalize_names(prepared.toolkit.extra_active_tools());
         // Preserve persisted MCP activations referencing servers that are
         // currently Idle/Pending so `prepare_turn_on_demand` connects them on
         // the next turn instead of dropping them on initial resume rebuild.
         #[cfg(feature = "mcp")]
         if let Some(mcp) = &self.mcp {
-            for group in &active_groups {
+            for group in &prepared.active_groups {
                 if mcp.matches_unconnected_activation(group)
                     && !next_activated_groups.contains(group)
                 {
                     next_activated_groups.push(group.clone());
                 }
             }
-            for tool in &active_tools {
+            for tool in &prepared.active_tools {
                 if mcp.matches_unconnected_activation(tool) && !next_activated_tools.contains(tool)
                 {
                     next_activated_tools.push(tool.clone());
@@ -762,18 +886,23 @@ impl RuntimeSession {
         }
         self.activated_groups = next_activated_groups;
         self.activated_tools = next_activated_tools;
-        self.tools = tools;
-        self.tool_origins = tool_origins;
-        self.toolkit = toolkit;
-        self.system_prompt = system_prompt;
-        self.hooks = merged_hooks;
+        self.tools = prepared.tools;
+        self.tool_origins = prepared.tool_origins;
+        self.toolkit = prepared.toolkit;
+        self.system_prompt = prepared.system_prompt;
+        self.hooks = prepared.merged_hooks;
         *self
             .compaction_middlewares
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = weak_middlewares_from(&middlewares);
-        self.middlewares = middlewares;
-        self.agent = agent;
+            .unwrap_or_else(|e| e.into_inner()) = weak_middlewares_from(&prepared.middlewares);
+        self.middlewares = prepared.middlewares;
+        self.agent = prepared.agent;
         self.sync_after_rebuild();
+        #[cfg(feature = "extensions")]
+        let committed_contributions = self
+            .composite_host
+            .as_ref()
+            .map(|host| host.contributions());
         let committed_view = RebuildView {
             workspace: &self.workspace,
             config: &self.config,
@@ -788,19 +917,22 @@ impl RuntimeSession {
             tools: &self.tools,
             toolkit: &self.toolkit,
             tool_origins: &self.tool_origins,
-            tools_with_origins: &tools_with_origins,
+            tools_with_origins: &prepared.tools_with_origins,
             hooks: &self.hooks,
             middlewares: &self.middlewares,
             system_prompt: &self.system_prompt,
-            plan_active,
+            plan_active: prepared.plan_active,
             #[cfg(feature = "extensions")]
             extension_controller: self.extension_controller.as_ref(),
             #[cfg(feature = "extensions")]
             composite_host: self.composite_host.as_ref(),
+            #[cfg(feature = "extensions")]
+            extension_contributions: committed_contributions.as_ref(),
+            package_subagents: &self.package_subagents,
+            candidate_package_subagents: None,
         };
         for hook in &self.hook_config.rebuild_hooks {
             hook.after_commit(&committed_view);
         }
-        Ok(())
     }
 }

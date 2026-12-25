@@ -52,6 +52,14 @@ async fn backend_run_command(
     }
 }
 
+fn backend_try_reload_extensions(backend: &mut dyn SessionBackend) -> Result<bool, LoomError> {
+    if let Some(facet) = backend.extension_facet_mut() {
+        facet.try_reload_extensions()
+    } else {
+        backend.try_reload_extensions()
+    }
+}
+
 pub(super) async fn command_list(
     state: &Arc<ConnectionState>,
     request: &Request,
@@ -239,7 +247,7 @@ pub(super) async fn extension_reload(
     let session_id = runtime.shared.session_id.clone();
     let mut backend = runtime.backend.lock().await;
     ensure_idle(&runtime, "cannot reload extensions while a turn is running").await?;
-    let reloaded = backend.reload_extensions();
+    let reloaded = backend_try_reload_extensions(backend.as_mut()).map_err(map_backend_error)?;
     let diagnostics = backend.resource_diagnostics();
     let commands = backend_list_commands(backend.as_mut(), &session_id).await;
     let commands_changed = backend.take_commands_changed();

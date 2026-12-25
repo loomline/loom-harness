@@ -14,9 +14,8 @@ use loom_core::{ExecutionMode, ToolAnnotations, ToolScope};
 use loom_ext::abi::{
     COMMAND_REGISTER, CapabilityGrant, CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER,
     HostServiceRouter, MIDDLEWARE_REGISTER, PROVIDER_REGISTER, ResourceKind, RichCommandSpec,
-    SKILL_REGISTER, SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER,
+    TOOL_REGISTER,
 };
-use loom_subagent::decode_subagent_definition;
 use mlua::{Function, Lua, Result as LuaResult, Table, Value};
 use serde_json::{Value as JsonValue, json};
 
@@ -25,6 +24,7 @@ use crate::isolated::bridge::{
     install_bus, install_cache, install_ephemeral, install_jobs, install_model_complete,
     install_session_helpers, install_ui,
 };
+use crate::isolated::lua_resources::install_slot_and_resources;
 use crate::isolated::vm::ActiveVmCall;
 use crate::json_api::install_json;
 use crate::tool_meta::{
@@ -328,6 +328,22 @@ impl IsolatedSetupState {
             .require(capability)
             .map_err(|error| reg_err(format!("{what}: {}", error.message)))
     }
+
+    pub(crate) fn begin_registration_any(
+        &self,
+        what: &str,
+        capabilities: &[&str],
+    ) -> LuaResult<()> {
+        self.ensure_accepting(what)?;
+        if capabilities.iter().any(|cap| self.grant.contains(cap)) {
+            Ok(())
+        } else {
+            Err(reg_err(format!(
+                "{what}: missing capability: {}",
+                capabilities.join(" or ")
+            )))
+        }
+    }
 }
 
 pub(crate) fn reg_err(message: impl Into<String>) -> mlua::Error {
@@ -344,7 +360,7 @@ pub(crate) fn expect_table(value: Value, context: &str) -> LuaResult<Table> {
     }
 }
 
-fn required_string(table: &Table, key: &str, context: &str) -> LuaResult<String> {
+pub(crate) fn required_string(table: &Table, key: &str, context: &str) -> LuaResult<String> {
     match field(table, key) {
         Value::String(s) => Ok(s.to_string_lossy()),
         Value::Nil => Err(reg_err(format!(
@@ -885,109 +901,6 @@ fn install_middleware_registration(
             st.borrow_mut()
                 .registrations
                 .push(IsolatedRegistration::Middleware { id, callbacks });
-            Ok(())
-        })?,
-    )?;
-    Ok(())
-}
-
-fn install_slot_and_resources(
-    lua: &Lua,
-    loom: &Table,
-    state: &Rc<RefCell<IsolatedSetupState>>,
-) -> LuaResult<()> {
-    let st = Rc::clone(state);
-    loom.set(
-        "register_slot",
-        lua.create_function(move |_, (slot, value): (Value, Value)| {
-            st.borrow().ensure_accepting("loom.register_slot")?;
-            let slot = match slot {
-                Value::String(s) => s.to_string_lossy(),
-                other => {
-                    return Err(reg_err(format!(
-                        "loom.register_slot: slot name must be a string, got {}",
-                        other.type_name()
-                    )));
-                }
-            };
-            if slot.trim().is_empty() {
-                return Err(reg_err("loom.register_slot: slot name must not be empty"));
-            }
-            let json = lua_to_json(value)
-                .map_err(|e| reg_err(format!("loom.register_slot `{slot}`: {e}")))?;
-            st.borrow_mut()
-                .registrations
-                .push(IsolatedRegistration::CustomSlot { slot, value: json });
-            Ok(())
-        })?,
-    )?;
-
-    let st = Rc::clone(state);
-    loom.set(
-        "register_skill",
-        lua.create_function(move |_, arg: Value| {
-            st.borrow()
-                .begin_registration("loom.register_skill", SKILL_REGISTER)?;
-            let spec = expect_table(arg, "loom.register_skill")?;
-            let name = required_string(&spec, "name", "loom.register_skill")?;
-            if name.trim().is_empty() {
-                return Err(reg_err("loom.register_skill: `name` must not be empty"));
-            }
-            let description = optional_string(&spec, "description", "loom.register_skill")?;
-            let instructions = required_string(&spec, "instructions", "loom.register_skill")?;
-            st.borrow_mut()
-                .registrations
-                .push(IsolatedRegistration::Resource {
-                    kind: ResourceKind::Skill,
-                    name,
-                    content: instructions,
-                    metadata: json!({ "description": description.unwrap_or_default() }),
-                });
-            Ok(())
-        })?,
-    )?;
-
-    let st = Rc::clone(state);
-    loom.set(
-        "register_template",
-        lua.create_function(move |_, arg: Value| {
-            st.borrow()
-                .begin_registration("loom.register_template", TEMPLATE_REGISTER)?;
-            let spec = expect_table(arg, "loom.register_template")?;
-            let name = required_string(&spec, "name", "loom.register_template")?;
-            if name.trim().is_empty() {
-                return Err(reg_err("loom.register_template: `name` must not be empty"));
-            }
-            let description = optional_string(&spec, "description", "loom.register_template")?;
-            let template = required_string(&spec, "template", "loom.register_template")?;
-            st.borrow_mut()
-                .registrations
-                .push(IsolatedRegistration::Resource {
-                    kind: ResourceKind::Prompt,
-                    name,
-                    content: template,
-                    metadata: json!({ "description": description.unwrap_or_default() }),
-                });
-            Ok(())
-        })?,
-    )?;
-
-    let st = Rc::clone(state);
-    loom.set(
-        "register_subagent",
-        lua.create_function(move |_, arg: Value| {
-            st.borrow()
-                .begin_registration("loom.register_subagent", SUBAGENT_REGISTER)?;
-            let value =
-                lua_to_json(arg).map_err(|e| reg_err(format!("loom.register_subagent: {e}")))?;
-            if !value.is_object() {
-                return Err(reg_err("loom.register_subagent: expected a table argument"));
-            }
-            decode_subagent_definition(&value)
-                .map_err(|e| reg_err(format!("loom.register_subagent: {}", e.message)))?;
-            st.borrow_mut()
-                .registrations
-                .push(IsolatedRegistration::Subagent(value));
             Ok(())
         })?,
     )?;

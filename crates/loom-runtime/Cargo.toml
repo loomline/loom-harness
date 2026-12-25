@@ -53,6 +53,11 @@ path = "tests/abi_services.rs"
 required-features = ["extensions"]
 
 [[test]]
+name = "atomic_extension_reload"
+path = "tests/atomic_extension_reload.rs"
+required-features = ["extensions", "packages", "app-server"]
+
+[[test]]
 name = "app_server_protocol"
 path = "tests/app_server_protocol.rs"
 required-features = ["app-server"]

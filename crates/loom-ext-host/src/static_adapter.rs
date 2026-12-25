@@ -13,7 +13,8 @@ use loom_core::LoomError;
 use loom_ext::abi::{
     AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview, BusEnvelope,
     ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
-    ExtensionOrigin, HostServiceRouter, LifecycleEvent, RuntimeAdapter, ServiceCall, ServiceError,
+    ExtensionOrigin, HostServiceRouter, LifecycleEvent, RESOURCE_REGISTER, ResourceKind,
+    RuntimeAdapter, SKILL_REGISTER, ServiceCall, ServiceError, TEMPLATE_REGISTER, THEME_REGISTER,
     validate_tool_read_only_consistency,
 };
 use serde_json::Value;
@@ -276,6 +277,7 @@ impl StaticRustAdapter {
             ));
         }
 
+        let mut grants = BTreeSet::new();
         for cap in &spec.manifest.requires {
             if !host_capabilities.contains(cap) {
                 return Err(ExtensionLoadError::new(
@@ -293,6 +295,17 @@ impl StaticRustAdapter {
                     format!("required capability `{cap}` is not consented"),
                 ));
             }
+            grants.insert(cap.clone());
+        }
+        for cap in &spec.manifest.optional_requires {
+            let host_allows = host_capabilities.contains(cap);
+            let consent_allows = spec
+                .consented_capabilities
+                .as_ref()
+                .is_none_or(|consented| consented.contains(cap));
+            if host_allows && consent_allows {
+                grants.insert(cap.clone());
+            }
         }
 
         let contribution = ext
@@ -309,9 +322,55 @@ impl StaticRustAdapter {
         contribution.validate().map_err(|err| {
             ExtensionLoadError::new(spec.id.clone(), NATIVE_RUNTIME_KIND, err.message)
         })?;
+        validate_resource_capabilities(&spec.id, &contribution, &grants)?;
 
         Ok((ext, contribution))
     }
+}
+
+fn validate_resource_capabilities(
+    extension_id: &str,
+    contribution: &ExtensionContribution,
+    grants: &BTreeSet<String>,
+) -> Result<(), ExtensionLoadError> {
+    for resource in &contribution.resources {
+        if resource.name.trim().is_empty() {
+            return Err(ExtensionLoadError::new(
+                extension_id,
+                NATIVE_RUNTIME_KIND,
+                format!("extension `{extension_id}` registered a resource with an empty name"),
+            ));
+        }
+        let allowed = match &resource.kind {
+            ResourceKind::Skill => {
+                grants.contains(SKILL_REGISTER) || grants.contains(RESOURCE_REGISTER)
+            }
+            ResourceKind::Prompt => {
+                grants.contains(TEMPLATE_REGISTER) || grants.contains(RESOURCE_REGISTER)
+            }
+            ResourceKind::Theme => {
+                grants.contains(THEME_REGISTER) || grants.contains(RESOURCE_REGISTER)
+            }
+            ResourceKind::Custom(_) => grants.contains(RESOURCE_REGISTER),
+        };
+        if !allowed {
+            let required = match &resource.kind {
+                ResourceKind::Skill => format!("{SKILL_REGISTER}` or `{RESOURCE_REGISTER}"),
+                ResourceKind::Prompt => format!("{TEMPLATE_REGISTER}` or `{RESOURCE_REGISTER}"),
+                ResourceKind::Theme => format!("{THEME_REGISTER}` or `{RESOURCE_REGISTER}"),
+                ResourceKind::Custom(_) => RESOURCE_REGISTER.to_string(),
+            };
+            return Err(ExtensionLoadError::new(
+                extension_id,
+                NATIVE_RUNTIME_KIND,
+                format!(
+                    "resource `{}` requires capability `{required}`",
+                    resource.name
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Default for StaticRustAdapter {

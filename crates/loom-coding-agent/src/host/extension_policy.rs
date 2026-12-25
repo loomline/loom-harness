@@ -127,11 +127,14 @@ impl ExtensionLoadPolicy for CodingExtensionLoadPolicy {
         &self,
         _contributions: Option<&ExtensionContributionSet>,
     ) -> Result<bool, LoomError> {
+        Ok(self.state.provider_override().is_none())
+    }
+
+    fn on_committed(&self, _contributions: Option<&ExtensionContributionSet>) {
         let base = self.base_resources();
         let layer = self.package_layer(&base);
         let diagnostics = Self::package_diagnostics(&layer);
         self.state
             .set_package_subagents(layer.subagents, diagnostics);
-        Ok(self.state.provider_override().is_none())
     }
 }

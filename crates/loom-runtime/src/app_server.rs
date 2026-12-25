@@ -363,6 +363,10 @@ impl SessionBackend for RuntimeSessionBackend {
             .map(protocol_ui_state)
     }
 
+    fn ui_resources(&self) -> Vec<loom_protocol::ui_descriptors::UiResourceDeclaration> {
+        self.session.ui_resources()
+    }
+
     async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
         self.session.notify_settled(reason, error).await;
     }
@@ -442,6 +446,10 @@ impl SessionBackend for RuntimeSessionBackend {
 
     fn reload_extensions(&mut self) -> bool {
         self.session.reload_extensions()
+    }
+
+    fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
+        self.session.try_reload_extensions()
     }
 
     async fn reload_resources(

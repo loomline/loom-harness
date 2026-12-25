@@ -1,10 +1,15 @@
-//! Extension reload orchestration for `RuntimeSession`.
+//! Atomic two-phase extension reload orchestration for `RuntimeSession`.
 //!
-//! Reloads merge host package roots, validate a throwaway preview when the
-//! host policy reports changed sources, swap resources and provider only after
-//! validation succeeds, and roll back candidate state when a rebuild rejects
-//! the result.
+//! Prepares candidate extension generations via
+//! [`loom_ext_host::CompositeExtensionHost::prepare_reload_with_validator`],
+//! merges candidate resources with per-extension capability grants and project
+//! trust gating, validates candidate catalog/model/provider/rebuild hooks
+//! against the staged generation, and only then commits both the extension host
+//! and session state. Any failure aborts the staged generation and leaves the
+//! live host, capabilities, UI descriptors, resources, and subagents untouched.
 
+#[cfg(feature = "extensions")]
+use std::collections::BTreeMap;
 #[cfg(feature = "extensions")]
 use std::path::PathBuf;
 #[cfg(feature = "extensions")]
@@ -12,14 +17,20 @@ use std::sync::Arc;
 
 use loom_core::LoomError;
 #[cfg(feature = "extensions")]
-use loom_ext::abi::{
-    AdapterPreview, ExtensionContributionSet, HostCapabilities, SessionStartReason,
-};
+use loom_core::ModelProvider;
+#[cfg(feature = "extensions")]
+use loom_ext::abi::{ExtensionContributionSet, HostCapabilities, SessionStartReason};
+#[cfg(feature = "extensions")]
+use loom_ext_host::{GrantedCapabilities, PreparedReload};
+#[cfg(feature = "extensions")]
+use loom_providers::ModelCatalog;
 #[cfg(feature = "extensions")]
 use loom_resources::{ResourceLoadRequest, ResourceSet};
 #[cfg(feature = "extensions")]
 use loom_subagent::SubagentDefinition;
 
+#[cfg(feature = "extensions")]
+use crate::catalog::ResolvedModel;
 #[cfg(feature = "extensions")]
 use crate::extensions::{
     ExtensionSourceContext,
@@ -28,14 +39,16 @@ use crate::extensions::{
 
 use super::RuntimeSession;
 #[cfg(feature = "extensions")]
-use super::build::select_provider;
+use super::build::{
+    AgentRebuildOverrides, PreparedAgentRebuild, select_provider_with_contributions,
+};
 #[cfg(feature = "extensions")]
-use super::extensions::{
-    ResourceMergeInputs, append_policy_diagnostics, host_capabilities, merge_session_resources,
-    model_catalog_json,
+use super::extensions_load::{
+    ResourceMergeInputs, append_policy_diagnostics, host_capabilities, model_catalog_json,
+    try_merge_session_resources,
 };
 #[cfg(all(feature = "extensions", feature = "packages"))]
-use super::extensions::{discover_package_layer_for, extra_package_dirs};
+use super::extensions_load::{discover_package_layer_for, extra_package_dirs};
 
 #[cfg(feature = "extensions")]
 #[allow(dead_code)]
@@ -46,6 +59,16 @@ pub(crate) struct SessionReloadInputs {
     package_resources: ResourceSet,
     package_subagents: Vec<SubagentDefinition>,
     capabilities: HostCapabilities,
+}
+
+#[cfg(feature = "extensions")]
+struct PreparedSessionCommit {
+    candidate_catalog: ModelCatalog,
+    candidate_resolved: ResolvedModel,
+    candidate_provider: Option<Arc<dyn ModelProvider>>,
+    next_subagents: Vec<SubagentDefinition>,
+    prepared_agent: PreparedAgentRebuild,
+    resources_changed: bool,
 }
 
 impl RuntimeSession {
@@ -138,18 +161,20 @@ impl RuntimeSession {
     }
 
     #[cfg(feature = "extensions")]
-    fn merge_session_resources(
+    fn try_merge_candidate_resources(
         &self,
         base: ResourceSet,
         package_resources: ResourceSet,
-        contributions: Option<&loom_ext::abi::ExtensionContributionSet>,
-    ) -> ResourceSet {
+        contributions: Option<&ExtensionContributionSet>,
+        extension_grants: Option<&BTreeMap<String, GrantedCapabilities>>,
+    ) -> Result<ResourceSet, LoomError> {
         let scope = self.main_scope();
-        merge_session_resources(ResourceMergeInputs {
+        try_merge_session_resources(ResourceMergeInputs {
             workspace: &self.workspace,
             config: &self.config,
             config_dir: self.services.config_dir(),
             contributions,
+            extension_grants,
             scope: &scope,
             base,
             package_resources,
@@ -157,8 +182,116 @@ impl RuntimeSession {
         })
     }
 
-    /// Reload the active extension host (with updated package dirs and host
-    /// capabilities) and recompute merged resources when anything changed.
+    #[cfg(feature = "extensions")]
+    fn validate_and_prepare_candidate_reload(
+        &self,
+        host: &Arc<loom_ext_host::CompositeExtensionHost>,
+        prepared: Option<&PreparedReload>,
+        inputs: SessionReloadInputs,
+        previous_ext_providers: &[String],
+        policy: Option<&Arc<dyn super::seams::ExtensionLoadPolicy>>,
+    ) -> Result<Option<PreparedSessionCommit>, LoomError> {
+        let reloaded = prepared.is_some();
+        let live_contributions;
+        let live_grants;
+        let (candidate_contributions, candidate_grants): (
+            &ExtensionContributionSet,
+            &BTreeMap<String, GrantedCapabilities>,
+        ) = match prepared {
+            Some(staged) => (staged.contributions(), staged.effective_grants()),
+            None => {
+                live_contributions = host.contributions();
+                live_grants = host.effective_grants();
+                (&live_contributions, &live_grants)
+            }
+        };
+
+        let ext_models =
+            crate::catalog::extension_catalog_models_from_contributions(candidate_contributions);
+        let candidate_catalog = crate::catalog::try_build_catalog_with_extensions(
+            &self.config,
+            self.services.base_model_catalog().clone(),
+            &ext_models,
+        )?;
+        let catalog_changed = candidate_catalog.models() != self.catalog.models();
+
+        let raw_package_subagents = inputs.package_subagents;
+        let mut next_subagents = raw_package_subagents.clone();
+        next_subagents.extend(loom_subagent::subagent_definitions_from_contributions(
+            candidate_contributions,
+        ));
+
+        let mut merged = self.try_merge_candidate_resources(
+            inputs.base,
+            inputs.package_resources,
+            Some(candidate_contributions),
+            Some(candidate_grants),
+        )?;
+        append_policy_diagnostics(&mut merged, &self.hook_config);
+
+        let current_snapshot = self.resource_snapshot.current();
+        let resources_changed = merged != *current_snapshot.resources;
+        let subagents_changed = next_subagents != self.package_subagents;
+        if !reloaded && !resources_changed && !subagents_changed && !catalog_changed {
+            return Ok(None);
+        }
+
+        let ext_provider_active = candidate_contributions.providers().next().is_some()
+            || previous_ext_providers
+                .iter()
+                .any(|name| name == &self.resolved.provider);
+        let reselect_provider = match policy {
+            Some(policy) => policy.on_reloaded(Some(candidate_contributions))?,
+            None => ext_provider_active,
+        };
+
+        let mut candidate_resolved = self.resolved.clone();
+        if let Some(info) = candidate_catalog
+            .get_for_provider(&candidate_resolved.provider, &candidate_resolved.model)
+            .or_else(|| candidate_catalog.get(&candidate_resolved.model))
+        {
+            candidate_resolved.info = info.clone();
+        }
+        if let Some(validator) = &self.hook_config.model_config_validator {
+            validator.validate(&self.config, &candidate_catalog, &candidate_resolved)?;
+        }
+        let candidate_provider = if reselect_provider && self.provider_override.is_none() {
+            Some(select_provider_with_contributions(
+                &self.services,
+                &self.config,
+                &candidate_resolved,
+                Some(candidate_contributions),
+                &self.hook_config,
+            )?)
+        } else {
+            None
+        };
+
+        let candidate_snapshot =
+            resources_changed.then(|| self.build_next_resource_snapshot(Arc::new(merged)));
+        let prepared_agent = self.prepare_agent_rebuild(AgentRebuildOverrides {
+            candidate_snapshot,
+            candidate_contributions: Some(candidate_contributions),
+            candidate_catalog: Some(&candidate_catalog),
+            candidate_resolved: Some(&candidate_resolved),
+            candidate_provider: candidate_provider.as_ref(),
+            candidate_package_subagents: Some(&raw_package_subagents),
+            candidate_all_subagents: Some(&next_subagents),
+        })?;
+
+        Ok(Some(PreparedSessionCommit {
+            candidate_catalog,
+            candidate_resolved,
+            candidate_provider,
+            next_subagents,
+            prepared_agent,
+            resources_changed,
+        }))
+    }
+
+    /// Atomically prepare, validate, and commit an extension reload (with
+    /// updated package dirs and host capabilities) and recompute merged
+    /// resources when anything changed.
     pub(crate) fn reload_extensions_internal(&mut self) -> Result<bool, LoomError> {
         #[cfg(not(feature = "extensions"))]
         {
@@ -186,7 +319,9 @@ impl RuntimeSession {
                 .collect();
 
             let inputs = self.session_reload_inputs(&extra_capabilities)?;
-            let mut reloaded = false;
+            let mut prepared: Option<PreparedReload> = None;
+            let mut discovery_load_errors = Vec::new();
+
             if let Some(spec) = self.extension_spec.clone()
                 && spec.has_discovery()
                 && (fingerprint.is_none() || fingerprint != self.last_extension_fingerprint)
@@ -201,58 +336,80 @@ impl RuntimeSession {
                     model_catalog: model_catalog_json(&self.catalog),
                 };
                 let output = block_on_runtime(spec.discover(&source_ctx))?;
-                if let Some(policy) = &policy {
-                    let preview = {
-                        let adapters = spec.resolve_adapters(&source_ctx);
-                        let host_caps: std::collections::BTreeSet<String> = inputs
-                            .capabilities
-                            .tokens()
-                            .iter()
-                            .map(str::to_string)
-                            .collect();
-                        let specs = output.specs.clone();
-                        let load_errors = output.load_errors.clone();
-                        let default_runtime = spec.default_runtime.clone();
-                        block_on_runtime(async move {
-                            let mut combined = AdapterPreview {
-                                contributions: ExtensionContributionSet::new(),
-                                load_errors,
-                            };
-                            for adapter in adapters {
-                                let kind = adapter.runtime_kind();
-                                let partition: Vec<_> = specs
-                                    .iter()
-                                    .filter(|s| {
-                                        s.manifest.runtime.as_deref().or(default_runtime.as_deref())
-                                            == Some(kind)
-                                    })
-                                    .cloned()
-                                    .collect();
-                                if partition.is_empty() {
-                                    continue;
-                                }
-                                let p = adapter.preview(&partition, &host_caps).await?;
-                                combined.contributions.merge(p.contributions);
-                                combined.load_errors.extend(p.load_errors);
-                            }
-                            Ok::<_, LoomError>(combined)
-                        })?
-                    };
-                    policy.validate_preview(&preview)?;
-                }
-                host.set_host_capabilities(
-                    inputs
-                        .capabilities
-                        .tokens()
-                        .iter()
-                        .map(str::to_string)
-                        .collect(),
-                );
+                discovery_load_errors = output.load_errors;
                 let scope = self.main_scope();
                 let source = StaticExtensionSource::new(output.specs);
+                let candidate_caps = inputs.capabilities.clone();
+                let policy_for_preview = policy.clone();
+                let discovery_errors_for_preview = discovery_load_errors.clone();
+                let host_for_prepare = Arc::clone(&host);
+                let staged = block_on_runtime(async move {
+                    if let Some(policy) = policy_for_preview {
+                        host_for_prepare
+                            .prepare_reload_with_validator(
+                                &source,
+                                &scope,
+                                Some(candidate_caps),
+                                SessionStartReason::Reload,
+                                move |preview| {
+                                    if discovery_errors_for_preview.is_empty() {
+                                        policy.validate_preview(preview)
+                                    } else {
+                                        let mut combined = preview.clone();
+                                        combined.load_errors.splice(
+                                            0..0,
+                                            discovery_errors_for_preview.iter().cloned(),
+                                        );
+                                        policy.validate_preview(&combined)
+                                    }
+                                },
+                            )
+                            .await
+                    } else {
+                        host_for_prepare
+                            .prepare_reload(&source, &scope, Some(candidate_caps))
+                            .await
+                    }
+                })?;
+                prepared = Some(staged);
+            }
+
+            let commit = match self.validate_and_prepare_candidate_reload(
+                &host,
+                prepared.as_ref(),
+                inputs,
+                &previous_ext_providers,
+                policy.as_ref(),
+            ) {
+                Ok(Some(commit)) => commit,
+                Ok(None) => {
+                    if let Some(staged) = prepared {
+                        let host_for_abort = Arc::clone(&host);
+                        block_on_runtime(async move {
+                            host_for_abort.abort_reload(staged).await;
+                        });
+                    }
+                    return Ok(false);
+                }
+                Err(error) => {
+                    if let Some(staged) = prepared {
+                        let host_for_abort = Arc::clone(&host);
+                        block_on_runtime(async move {
+                            host_for_abort.abort_reload(staged).await;
+                        });
+                    }
+                    return Err(error);
+                }
+            };
+
+            // Commit phase: every candidate validation and `before_commit` hook
+            // has passed. Commit the extension generation first so `on_committed`
+            // and `after_commit` observe the live generation `N+1`.
+            if let Some(staged) = prepared {
+                let host_for_commit = Arc::clone(&host);
                 let report =
-                    block_on_runtime(host.reload(&source, scope, SessionStartReason::Reload))?;
-                for err in output.load_errors {
+                    block_on_runtime(async move { host_for_commit.commit_reload(staged).await })?;
+                for err in discovery_load_errors {
                     self.extension_errors.push(format!(
                         "{} ({}): {}",
                         err.extension_id, err.runtime_kind, err.message
@@ -264,37 +421,7 @@ impl RuntimeSession {
                         err.extension_id, err.runtime_kind, err.message
                     ));
                 }
-                reloaded = true;
-            }
-
-            let contributions = host.contributions();
-            let ext_models =
-                crate::catalog::extension_catalog_models_from_contributions(&contributions);
-            let candidate_catalog = crate::catalog::try_build_catalog_with_extensions(
-                &self.config,
-                self.services.base_model_catalog().clone(),
-                &ext_models,
-            )?;
-            let catalog_changed = candidate_catalog.models() != self.catalog.models();
-            let mut next_subagents = inputs.package_subagents;
-            next_subagents.extend(loom_subagent::subagent_definitions_from_contributions(
-                &contributions,
-            ));
-            let mut merged = self.merge_session_resources(
-                inputs.base,
-                inputs.package_resources,
-                Some(&contributions),
-            );
-            append_policy_diagnostics(&mut merged, &self.hook_config);
-            let current_snapshot = self.resource_snapshot.current();
-            let resources_changed = merged != *current_snapshot.resources;
-            let subagents_changed = next_subagents != self.package_subagents;
-            if !reloaded && !resources_changed && !subagents_changed && !catalog_changed {
-                return Ok(false);
-            }
-            if reloaded {
-                let next_generation = host.current_generation();
-                if next_generation != previous_generation
+                if report.generation != previous_generation
                     && let Some(controller) = &self.extension_controller
                 {
                     let controller_owned = Arc::clone(controller);
@@ -302,58 +429,21 @@ impl RuntimeSession {
                     block_on_runtime(async move {
                         controller_owned.jobs.cancel_session(&session_id).await;
                     });
-                    controller
-                        .ui
-                        .clear_stale_descriptors_for_generation(&self.session_id, next_generation);
                 }
             }
-            let ext_provider_active = contributions.providers().next().is_some()
-                || previous_ext_providers
-                    .iter()
-                    .any(|name| name == &self.resolved.provider);
-            let reselect_provider = match &policy {
-                Some(policy) => policy.on_reloaded(Some(&contributions))?,
-                None => ext_provider_active,
-            };
-            let mut candidate_resolved = self.resolved.clone();
-            if let Some(info) = candidate_catalog
-                .get_for_provider(&candidate_resolved.provider, &candidate_resolved.model)
-                .or_else(|| candidate_catalog.get(&candidate_resolved.model))
-            {
-                candidate_resolved.info = info.clone();
-            }
-            if let Some(validator) = &self.hook_config.model_config_validator {
-                validator.validate(&self.config, &candidate_catalog, &candidate_resolved)?;
-            }
-            let candidate_provider = if reselect_provider && self.provider_override.is_none() {
-                Some(select_provider(
-                    &self.services,
-                    &self.config,
-                    &candidate_resolved,
-                    Some(&host),
-                    &self.hook_config,
-                )?)
-            } else {
-                None
-            };
-            let candidate_snapshot =
-                resources_changed.then(|| self.build_next_resource_snapshot(Arc::new(merged)));
-            let previous_subagents = std::mem::replace(&mut self.package_subagents, next_subagents);
-            let previous_provider = Arc::clone(&self.provider);
-            let previous_catalog = std::mem::replace(&mut self.catalog, candidate_catalog);
-            let previous_resolved = std::mem::replace(&mut self.resolved, candidate_resolved);
-            if let Some(provider) = candidate_provider {
+
+            self.package_subagents = commit.next_subagents;
+            self.catalog = commit.candidate_catalog;
+            self.resolved = commit.candidate_resolved;
+            if let Some(provider) = commit.candidate_provider {
                 self.provider = provider;
             }
-            if let Err(error) = self.rebuild_agent_with_candidate_snapshot(candidate_snapshot) {
-                self.package_subagents = previous_subagents;
-                self.provider = previous_provider;
-                self.catalog = previous_catalog;
-                self.resolved = previous_resolved;
-                self.refresh_extension_scope();
-                return Err(error);
+            if let Some(policy) = &policy {
+                let committed = host.contributions();
+                policy.on_committed(Some(&committed));
             }
-            if resources_changed {
+            self.commit_agent_rebuild(commit.prepared_agent);
+            if commit.resources_changed {
                 self.skill_load_cache.clear();
             }
             self.last_extension_fingerprint = fingerprint;

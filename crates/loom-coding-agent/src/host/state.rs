@@ -14,6 +14,7 @@ use loom_core::{
     ErrorKind, HookRegistry, LoomError, Middleware, MiddlewareRegistry, ModelEvent, ModelProvider,
     ModelRequest, ModelStream, PermissionMode, ToolOrigin,
 };
+use loom_ext::abi::ExtensionContributionSet;
 use loom_ext_host::CompositeExtensionHost;
 use loom_policy::PermissionRule;
 use loom_providers::ModelCapabilities;
@@ -443,8 +444,24 @@ impl CodingHostState {
         &self,
         composite_host: Option<&Arc<CompositeExtensionHost>>,
     ) -> Vec<SubagentDefinition> {
-        let mut definitions = self.package_subagents();
-        if let Some(host) = composite_host {
+        self.merged_extension_definitions_from(None, None, composite_host)
+    }
+
+    pub(crate) fn merged_extension_definitions_from(
+        &self,
+        candidate_package_subagents: Option<&[SubagentDefinition]>,
+        contributions: Option<&ExtensionContributionSet>,
+        composite_host: Option<&Arc<CompositeExtensionHost>>,
+    ) -> Vec<SubagentDefinition> {
+        let mut definitions = match candidate_package_subagents {
+            Some(subagents) => subagents.to_vec(),
+            None => self.package_subagents(),
+        };
+        if let Some(contributions) = contributions {
+            definitions.extend(loom_subagent::subagent_definitions_from_contributions(
+                contributions,
+            ));
+        } else if let Some(host) = composite_host {
             definitions.extend(loom_subagent::subagent_definitions_from_contributions(
                 &host.contributions(),
             ));
@@ -717,9 +734,19 @@ impl CodingHostState {
     pub(crate) fn subagent_context_from_view(&self, view: &RebuildView<'_>) -> SubagentContext {
         let config = coding_config_from_runtime(&self.config(), view.config);
         let extension_set = view.composite_host.cloned();
-        let (extension_hooks, extension_middlewares) = match &extension_set {
-            Some(host) => {
-                let contributions = host.contributions();
+        let owned_live_contributions;
+        let effective_contributions = match view.extension_contributions {
+            Some(contributions) => Some(contributions),
+            None => match &extension_set {
+                Some(host) => {
+                    owned_live_contributions = host.contributions();
+                    Some(&owned_live_contributions)
+                }
+                None => None,
+            },
+        };
+        let (extension_hooks, extension_middlewares) = match effective_contributions {
+            Some(contributions) => {
                 let mut hooks = HookRegistry::new();
                 for hook in contributions.hooks() {
                     hooks.add(Arc::clone(hook));
@@ -789,7 +816,11 @@ impl CodingHostState {
             provider_resolver: Some(self.provider_resolver(extension_set.clone())),
             notifications: Some(self.inner.notifications.clone()),
             budget: self.inner.budget.clone(),
-            extension_definitions: self.merged_extension_definitions(extension_set.as_ref()),
+            extension_definitions: self.merged_extension_definitions_from(
+                view.candidate_package_subagents,
+                effective_contributions,
+                extension_set.as_ref(),
+            ),
             model_info: Some(view.resolved.info.clone()),
             builtin_tool_names,
             extension_hooks,

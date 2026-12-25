@@ -7,6 +7,7 @@
 
 pub mod composite;
 pub mod lease;
+pub mod reload;
 pub mod router;
 pub mod services;
 pub mod static_adapter;
@@ -16,6 +17,7 @@ pub use composite::{
     FailOnAnyErrorPolicy, InMemoryExtensionSource, ReloadPolicy, ReloadReport,
 };
 pub use lease::{CallLeaseGuard, CallLeaseRegistry};
+pub use reload::{GrantedCapabilities, PreparedReload};
 pub use router::{ScopePolicyResolver, ScopedServiceRouter};
 pub use services::{
     BusDispatcher, DEFAULT_JOB_LOG_NAMESPACE, DEFAULT_MAX_CONSECUTIVE_TURNS,

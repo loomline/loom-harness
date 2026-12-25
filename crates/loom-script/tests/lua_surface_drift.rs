@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 const STUB: &str = include_str!("../../../stubs/loom.lua");
 const DOCS: &str = include_str!("../../../docs/lua-api.md");
 const LUA_API: &str = include_str!("../src/isolated/lua_api.rs");
+const LUA_RESOURCES: &str = include_str!("../src/isolated/lua_resources.rs");
 const BRIDGE: &str = include_str!("../src/isolated/bridge.rs");
 const BRIDGE_CTX: &str = include_str!("../src/isolated/bridge_ctx.rs");
 const JSON_API: &str = include_str!("../src/json_api.rs");
@@ -155,7 +156,7 @@ fn ui_loop_methods() -> BTreeSet<String> {
 
 fn implementation_api_paths() -> BTreeSet<String> {
     let mut top_level = BTreeSet::new();
-    for source in [LUA_API, BRIDGE, JSON_API] {
+    for source in [LUA_API, LUA_RESOURCES, BRIDGE, JSON_API] {
         top_level.extend(set_names(source, "loom"));
     }
     for root in TABLE_ROOTS {

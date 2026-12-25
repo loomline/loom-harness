@@ -5,9 +5,10 @@ use async_trait::async_trait;
 use loom_core::{AgentEndReason, ContentBlock, ErrorKind, LoomError, Message};
 use loom_ext::abi::{
     AbiExecutionScope, AbiResourceDiscoveryHook, AbiSessionMutationHandler, BackgroundWorkSummary,
-    ExtensionContribution, ExtensionContributionSet, ExtensionOrigin, InputDelivery, InputOutcome,
-    LifecycleEvent, SessionMutation, SessionMutationDecision, SessionShutdownReason,
-    SessionStartReason, check_session_mutation,
+    ExtensionContribution, ExtensionContributionSet, ExtensionOrigin, HostCapabilities,
+    InputDelivery, InputOutcome, LifecycleEvent, ResourceContribution, ResourceKind,
+    STANDARD_CAPABILITIES, SessionMutation, SessionMutationDecision, SessionShutdownReason,
+    SessionStartReason, THEME_REGISTER, check_session_mutation,
 };
 use serde_json::{Value, json};
 
@@ -263,4 +264,88 @@ async fn check_session_mutation_stops_on_first_veto_and_fails_closed() {
     assert_eq!(err.kind, ErrorKind::InvalidRequest);
     assert!(err.message.contains("ext-err"), "{}", err.message);
     assert!(err.message.contains("boom"), "{}", err.message);
+}
+
+#[test]
+fn theme_register_is_a_standard_capability_and_origins_track_project_trust() {
+    assert_eq!(THEME_REGISTER, "theme:register");
+    assert!(STANDARD_CAPABILITIES.contains(&THEME_REGISTER));
+    assert!(HostCapabilities::standard().supports(THEME_REGISTER));
+
+    let user_ext = ExtensionOrigin::extension("user-ext");
+    assert!(!user_ext.is_project_scoped());
+    assert!(!user_ext.is_untrusted_project(false));
+    assert!(!user_ext.is_untrusted_project(true));
+
+    let proj_ext = ExtensionOrigin::project_extension("proj-ext");
+    assert!(proj_ext.is_project_scoped());
+    assert!(proj_ext.is_untrusted_project(false));
+    assert!(!proj_ext.is_untrusted_project(true));
+    assert_eq!(proj_ext.id(), Some("proj-ext"));
+    assert_eq!(
+        proj_ext.to_tool_origin(),
+        loom_core::ToolOrigin::Extension("proj-ext".into())
+    );
+
+    let proj_pkg = ExtensionOrigin::package("pkg-a").in_project_scope();
+    assert_eq!(proj_pkg, ExtensionOrigin::project_package("pkg-a"));
+    assert!(proj_pkg.is_untrusted_project(false));
+    assert!(!proj_pkg.is_untrusted_project(true));
+    assert_eq!(
+        proj_pkg.to_tool_origin(),
+        loom_core::ToolOrigin::Package("pkg-a".into())
+    );
+
+    let proj_custom = ExtensionOrigin::custom("custom-a").in_project_scope();
+    assert_eq!(proj_custom, ExtensionOrigin::project_custom("custom-a"));
+    assert!(proj_custom.is_untrusted_project(false));
+    assert!(!proj_custom.is_untrusted_project(true));
+    assert_eq!(
+        proj_custom.to_tool_origin(),
+        loom_core::ToolOrigin::Custom("custom-a".into())
+    );
+
+    // Built-in origin stays built-in even after in_project_scope().
+    assert_eq!(
+        ExtensionOrigin::builtin().in_project_scope(),
+        ExtensionOrigin::Builtin
+    );
+
+    // Serde round-trip for project-scoped origins.
+    let encoded = serde_json::to_string(&proj_ext).unwrap();
+    let decoded: ExtensionOrigin = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, proj_ext);
+}
+
+#[test]
+fn contribution_validate_rejects_empty_resource_names_and_preserves_aligned_skill_metadata() {
+    let mut bad = ExtensionContribution::new("ext-bad", ExtensionOrigin::extension("ext-bad"));
+    bad.resources.push(ResourceContribution {
+        kind: ResourceKind::Skill,
+        name: "   ".to_string(),
+        path: None,
+        content: Some("body".to_string()),
+        metadata: json!({ "description": "desc" }),
+    });
+    let err = bad.validate().unwrap_err();
+    assert!(err.message.contains("empty name"), "{}", err.message);
+
+    let mut good = ExtensionContribution::new("ext-ok", ExtensionOrigin::extension("ext-ok"));
+    good.resources.push(ResourceContribution {
+        kind: ResourceKind::Skill,
+        name: "deploy".to_string(),
+        path: None,
+        content: Some("Run deploy steps.".to_string()),
+        metadata: json!({
+            "description": "Deploy service",
+            "license": "Apache-2.0",
+            "compatibility": "Linux/macOS",
+            "metadata": { "version": "1.0" },
+            "allowed-tools": ["read", "bash"],
+            "disable-model-invocation": false,
+            "disable-slash-command": true,
+            "virtual_resources": { "references/guide.md": "Guide text" }
+        }),
+    });
+    good.validate().unwrap();
 }
