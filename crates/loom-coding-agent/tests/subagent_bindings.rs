@@ -477,6 +477,9 @@ fn host_context(
         resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
             ResourceSet::default(),
         )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
         toolkit: {
             let read: Arc<dyn loom_core::Tool> = Arc::new(loom_coding_agent::tools::ReadTool::new(
                 workspace.to_path_buf(),

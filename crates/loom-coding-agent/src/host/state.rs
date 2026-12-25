@@ -119,6 +119,7 @@ struct CodingHostInner {
         Mutex<Option<std::collections::BTreeMap<String, loom_mcp::McpServerConfig>>>,
     user_mcp_servers: Mutex<Option<std::collections::BTreeMap<String, loom_mcp::McpServerConfig>>>,
     profile: Mutex<Option<SubagentDefinition>>,
+    skills_config: Mutex<loom_runtime::SkillsRuntimeConfig>,
 }
 
 /// Shared coding-agent host state for a [`RuntimeSession`] built by
@@ -163,6 +164,7 @@ impl CodingHostState {
                 mcp_servers_snapshot: Mutex::new(None),
                 user_mcp_servers: Mutex::new(None),
                 profile: Mutex::new(None),
+                skills_config: Mutex::new(loom_runtime::SkillsRuntimeConfig::enabled()),
             }),
         }
     }
@@ -637,6 +639,21 @@ impl CodingHostState {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) =
             weak_middlewares_from(session.middlewares());
+        *self
+            .inner
+            .skills_config
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = session.skills_config().clone();
+    }
+
+    fn profile_excludes_skill(&self) -> bool {
+        self.profile().is_some_and(|profile| {
+            profile.disallowed_tools.iter().any(|t| t == "skill")
+                || profile
+                    .tools
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.iter().any(|t| t == "skill"))
+        })
     }
 
     pub(crate) fn refresh_subagent_context_from_session(
@@ -703,6 +720,9 @@ impl CodingHostState {
                 self.inner.services.config_dir(),
             ))),
             resources_snapshot: session.resource_snapshot_handle(),
+            skills_config: session.skills_config().clone(),
+            skill_allowlist: None,
+            skill_tool_excluded: self.profile_excludes_skill(),
             toolkit: session.toolkit().clone(),
             hooks: self.builtin_shared_hooks(),
             middlewares: extension_middlewares,
@@ -765,13 +785,20 @@ impl CodingHostState {
                 .iter()
                 .map(|(tool, origin)| (tool.name().to_string(), origin.clone())),
         );
+        let skills_config = self
+            .inner
+            .skills_config
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
         let parent_prompt_sections = {
             let definitions: Vec<loom_core::ToolDefinition> = view
                 .tools_with_origins
                 .iter()
                 .map(|(tool, _)| loom_core::ToolDefinition::from(&tool.spec()))
                 .collect();
-            let skills_body = if view.toolkit.origin_of("skill").is_some() {
+            let skills_body = if skills_config.enabled && view.toolkit.origin_of("skill").is_some()
+            {
                 view.resource_snapshot
                     .current()
                     .rendered_model_index
@@ -809,6 +836,9 @@ impl CodingHostState {
                 self.inner.services.config_dir(),
             ))),
             resources_snapshot: view.resource_snapshot.clone(),
+            skills_config,
+            skill_allowlist: None,
+            skill_tool_excluded: self.profile_excludes_skill(),
             toolkit,
             hooks: self.builtin_shared_hooks(),
             middlewares: extension_middlewares,

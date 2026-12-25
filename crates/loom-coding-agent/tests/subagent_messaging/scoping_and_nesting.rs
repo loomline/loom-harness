@@ -115,6 +115,9 @@ async fn live_send_and_stop_reject_unowned_callers_and_allow_owner() {
         resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
             ResourceSet::default(),
         )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
         toolkit: Toolkit::new(Vec::new(), Vec::new()),
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),

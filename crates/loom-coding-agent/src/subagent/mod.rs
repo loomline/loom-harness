@@ -8,11 +8,13 @@ mod child_lifecycle;
 mod derive;
 mod derive_runtime;
 mod notifications;
+mod skills;
+mod skills_deps;
 mod spawn;
 mod tool_host;
 mod worktree;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
@@ -35,7 +37,11 @@ use loom_ext_host::CompositeExtensionHost;
 use loom_runtime::RuntimeExtensionController;
 use loom_runtime::session::SteerHandle;
 
-use derive::derive_child_context;
+use derive::derive_child_context_with_provenance;
+use skills::DefinitionProvenance;
+pub use skills::{
+    DEFAULT_SUBAGENT_SKILL_PRELOAD_ITEM_BYTES, DEFAULT_SUBAGENT_SKILL_PRELOAD_TOTAL_BYTES,
+};
 pub(crate) use spawn::{ChildMetadata, child_metadata};
 
 pub use builtins::{
@@ -76,6 +82,16 @@ pub struct SubagentContext {
     pub session_id: String,
     pub permission_snapshot: CodingPermissionSnapshot,
     pub resources_snapshot: ResourceSnapshotHandle,
+    /// Active runtime skills settings inherited from the parent session
+    /// (enable switch, paging/file caps, bundle limits, deduplication).
+    pub skills_config: loom_runtime::SkillsRuntimeConfig,
+    /// Monotonic skill-name allowlist inherited when an ancestor subagent was
+    /// narrowed by non-empty `dependencies.skills`.
+    pub skill_allowlist: Option<BTreeSet<String>>,
+    /// True when the parent profile or an ancestor subagent explicitly
+    /// excluded `"skill"` via `disallowed_tools` or a `tools` allowlist so
+    /// child derivation never seeds `"skill"` back in.
+    pub skill_tool_excluded: bool,
     pub toolkit: Toolkit,
     /// Shared hooks excluding the workspace-bound context hook, which children
     /// rebuild for their own workspace from `context_hook`.
@@ -523,13 +539,18 @@ impl SubagentHost {
             } else {
                 None
             };
-            base = derive_child_context(
+            let provenance = DefinitionProvenance {
+                origin_path: metadata.origin_path,
+                source: metadata.definition_source,
+            };
+            base = derive_child_context_with_provenance(
                 self,
                 &base,
                 &child_id,
                 &definition,
                 depth,
                 worktree_path.as_deref(),
+                &provenance,
             )?;
             derived_now.push(child_id);
         }

@@ -125,6 +125,9 @@ async fn child_worktree_keeps_extension_tools_when_every_builtin_is_overridden()
         resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
             ResourceSet::default(),
         )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
         toolkit: Toolkit::new(tools, Vec::new()),
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),
@@ -259,6 +262,9 @@ fn child_derivation_uses_custom_provider_factory_from_services() {
         resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
             ResourceSet::default(),
         )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
         toolkit: Toolkit::new(
             vec![Arc::new(ExtensionTool {
                 name: "write",
@@ -321,6 +327,9 @@ fn subagent_context_reads_live_resource_snapshot_updates() {
             PlanModeState::new(&workspace, &root.id),
         ),
         resources_snapshot: handle.clone(),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
         toolkit: Toolkit::new(Vec::new(), Vec::new()),
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),
@@ -370,4 +379,219 @@ fn subagent_context_reads_live_resource_snapshot_updates() {
     )));
     assert!(parent.resources().skill("reloaded").is_some());
     assert!(child.resources().skill("reloaded").is_some());
+}
+
+#[tokio::test]
+async fn child_derivation_preserves_extension_provided_skill_tool_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let store: Arc<dyn loom_session::SessionStore> =
+        Arc::new(loom_testing::MemorySessionStore::new());
+    let root = store.create().unwrap();
+    let config = crate::config::Config {
+        model: Some("gpt-4o".to_string()),
+        provider: Some("openai".to_string()),
+        ..crate::config::Config::default()
+    };
+    let mut builtin_tool_names = HashSet::new();
+    builtin_tool_names.insert("read".to_string());
+    let parent_toolkit = Toolkit::new_with_origins(
+        vec![
+            (
+                Arc::new(crate::tools::ReadTool::new(workspace.clone())) as Arc<dyn Tool>,
+                ToolOrigin::Builtin,
+            ),
+            (
+                Arc::new(ExtensionTool {
+                    name: "skill",
+                    workspace: workspace.clone(),
+                }) as Arc<dyn Tool>,
+                ToolOrigin::extension("custom-skills-ext"),
+            ),
+        ],
+        Vec::new(),
+    );
+    let parent = SubagentContext {
+        workspace: workspace.clone(),
+        store,
+        services: None,
+        provider: Arc::new(ScriptedProvider::new(vec![])),
+        provider_name: "openai".to_string(),
+        model: "gpt-4o".to_string(),
+        params: ModelParams::default(),
+        config,
+        session_id: root.id.clone(),
+        permission_snapshot: CodingPermissionSnapshot::new(
+            PermissionMode::new("bypass"),
+            Vec::new(),
+            PlanModeState::new(&workspace, &root.id),
+        ),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
+        toolkit: parent_toolkit,
+        hooks: HookRegistry::new(),
+        middlewares: Vec::new(),
+        context_hook: None,
+        provider_resolver: None,
+        notifications: None,
+        budget: None,
+        extension_definitions: Vec::new(),
+        model_info: None,
+        builtin_tool_names,
+        extension_hooks: HookRegistry::new(),
+        extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
+    };
+    let host = SubagentHost::new(parent.clone()).unwrap();
+    let child = derive_child_context(
+        &host,
+        &parent,
+        "child-ext-skill",
+        &SubagentDefinition::named("general-purpose"),
+        1,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        child.toolkit.origin_of("skill"),
+        Some(ToolOrigin::extension("custom-skills-ext"))
+    );
+    let skill = child
+        .toolkit
+        .active_tools()
+        .into_iter()
+        .find(|tool| tool.name() == "skill")
+        .expect("extension skill tool present");
+    let res = skill.execute(json!({}), tool_ctx("skill")).await;
+    assert!(
+        format!("{:?}", res.content).contains("extension:skill:"),
+        "extension skill override must be preserved verbatim: {:?}",
+        res.content
+    );
+}
+
+#[test]
+fn inline_pinned_provenance_does_not_inherit_live_registry_origin_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config_dir = dir.path().join("cfg");
+    let agents_dir = config_dir.join("agents");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(agents_dir.join("local-skill")).unwrap();
+    std::fs::write(
+        agents_dir.join("local-skill/SKILL.md"),
+        "---\nname: local-skill\ndescription: co-located with file agent\n---\nLOCAL_BODY\n",
+    )
+    .unwrap();
+    std::fs::write(
+        agents_dir.join("shared.md"),
+        "---\nname: shared\ndescription: file agent\n---\nFile body.\n",
+    )
+    .unwrap();
+
+    let services = crate::session::SessionServices::new(
+        &workspace,
+        crate::session::SessionOptions::new()
+            .with_config_dir(&config_dir)
+            .with_session_store(Arc::new(loom_testing::MemorySessionStore::new()))
+            .with_blob_store(Arc::new(loom_testing::MemoryBlobStore::new()))
+            .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new())),
+    );
+    let store = services.session_store();
+    let root = store.create().unwrap();
+    let config = crate::config::Config {
+        model: Some("gpt-4o".to_string()),
+        provider: Some("openai".to_string()),
+        trust_project: false,
+        ..crate::config::Config::default()
+    };
+    let parent = SubagentContext {
+        workspace: workspace.clone(),
+        store,
+        services: Some(services),
+        provider: Arc::new(ScriptedProvider::new(vec![])),
+        provider_name: "openai".to_string(),
+        model: "gpt-4o".to_string(),
+        params: ModelParams::default(),
+        config,
+        session_id: root.id.clone(),
+        permission_snapshot: CodingPermissionSnapshot::new(
+            PermissionMode::new("bypass"),
+            Vec::new(),
+            PlanModeState::new(&workspace, &root.id),
+        ),
+        resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
+            ResourceSet::default(),
+        )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
+        toolkit: Toolkit::new(
+            vec![Arc::new(crate::tools::ReadTool::new(workspace.clone())) as Arc<dyn Tool>],
+            Vec::new(),
+        ),
+        hooks: HookRegistry::new(),
+        middlewares: Vec::new(),
+        context_hook: None,
+        provider_resolver: None,
+        notifications: None,
+        budget: None,
+        extension_definitions: Vec::new(),
+        model_info: None,
+        builtin_tool_names: HashSet::new(),
+        extension_hooks: HookRegistry::new(),
+        extension_set: None,
+        mcp_servers_snapshot: None,
+        user_mcp_servers: None,
+        parent_prompt_sections: None,
+        resolved_rules: Vec::new(),
+    };
+    let host = SubagentHost::new(parent.clone()).unwrap();
+    assert!(
+        host.resolve_loaded_definition("shared")
+            .and_then(|l| l.origin_path)
+            .is_some(),
+        "live registry has file-backed `shared`"
+    );
+
+    // Pinned inline provenance (source = Some(Global), origin_path = None) MUST NOT
+    // borrow the same-named live registry file's origin_path.
+    let definition = SubagentDefinition::named("shared").with_dependencies(
+        loom_subagent::SubagentDependencies {
+            skills: vec!["./local-skill/SKILL.md".to_string()],
+            ..Default::default()
+        },
+    );
+    let inline_provenance = DefinitionProvenance {
+        origin_path: None,
+        source: Some(loom_subagent::DefinitionSource::Global),
+    };
+    let err = derive_child_context_with_provenance(
+        &host,
+        &parent,
+        "child-inline",
+        &definition,
+        1,
+        None,
+        &inline_provenance,
+    )
+    .err()
+    .expect("inline provenance must not inherit live registry file origin_path");
+    assert!(
+        err.message.to_ascii_lowercase().contains("untrusted")
+            || err
+                .message
+                .to_ascii_lowercase()
+                .contains("could not be read"),
+        "unexpected error: {}",
+        err.message
+    );
 }

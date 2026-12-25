@@ -226,6 +226,12 @@ impl ParentContext {
     }
 }
 
+/// Host-supplied callback for rebinding or wrapping inherited child tools
+/// (for example, rebinding a stateful per-session tool to a fresh child cache
+/// or snapshot) without coupling `loom-subagent` to any specific tool or
+/// resource crate.
+pub type ToolRewriter<'a> = dyn Fn(&str, &ToolOrigin, Arc<dyn Tool>) -> Arc<dyn Tool> + Sync + 'a;
+
 /// Depth and tool-filter policy applied when deriving a child context.
 pub struct ChildDerivationOptions<'a> {
     pub depth: usize,
@@ -233,6 +239,7 @@ pub struct ChildDerivationOptions<'a> {
     pub framework_excluded: &'a [&'a str],
     pub delegation_tool_names: &'a [&'a str],
     pub mcp_metadata: Option<&'a McpToolMetadataResolver<'a>>,
+    pub tool_rewriter: Option<&'a ToolRewriter<'a>>,
 }
 
 impl Default for ChildDerivationOptions<'_> {
@@ -243,6 +250,7 @@ impl Default for ChildDerivationOptions<'_> {
             framework_excluded: &[],
             delegation_tool_names: DEFAULT_DELEGATION_TOOL_NAMES.as_slice(),
             mcp_metadata: None,
+            tool_rewriter: None,
         }
     }
 }
@@ -270,6 +278,11 @@ impl<'a> ChildDerivationOptions<'a> {
 
     pub fn with_mcp_metadata(mut self, resolver: &'a McpToolMetadataResolver<'a>) -> Self {
         self.mcp_metadata = Some(resolver);
+        self
+    }
+
+    pub fn with_tool_rewriter(mut self, rewriter: &'a ToolRewriter<'a>) -> Self {
+        self.tool_rewriter = Some(rewriter);
         self
     }
 }
@@ -363,9 +376,12 @@ pub fn derive_child_context(
     let mut child_pairs: Vec<(Arc<dyn Tool>, ToolOrigin)> = filtered
         .into_iter()
         .map(|tool| {
-            let origin = origin_by_name
-                .remove(tool.name())
-                .unwrap_or(ToolOrigin::Builtin);
+            let name = tool.name().to_string();
+            let origin = origin_by_name.remove(&name).unwrap_or(ToolOrigin::Builtin);
+            let tool = match options.tool_rewriter {
+                Some(rewrite) => rewrite(&name, &origin, tool),
+                None => tool,
+            };
             (tool, origin)
         })
         .collect();

@@ -59,6 +59,9 @@ fn host_for(
         resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
             ResourceSet::default(),
         )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
         toolkit: Toolkit::new(Vec::new(), Vec::new()),
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),
@@ -727,6 +730,9 @@ async fn steer_child_rejects_input_after_loop_before_tail_persistence() {
         resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
             ResourceSet::default(),
         )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
         toolkit: Toolkit::new(
             vec![Arc::new(crate::tools::ReadTool::new(workspace.clone()))
                 as Arc<dyn loom_core::Tool>],

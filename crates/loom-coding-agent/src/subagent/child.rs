@@ -24,9 +24,14 @@ use serde_json::json;
 use crate::session_build::tool_names_from_definitions;
 
 use super::derive::{
-    child_runtime_middlewares, derive_child_context_with_scope, prepare_child_handle_scope,
+    child_runtime_middlewares, derive_child_context_for_run, prepare_child_handle_scope,
 };
 use super::notifications::notifications_for_context;
+use super::skills::{
+    DEFAULT_SUBAGENT_SKILL_PRELOAD_ITEM_BYTES, DEFAULT_SUBAGENT_SKILL_PRELOAD_TOTAL_BYTES,
+    DefinitionProvenance, build_preloaded_skills_prompt_block, render_child_skills_body,
+    update_self_prompt_sections,
+};
 use super::spawn::child_metadata;
 use super::worktree::{format_worktree_diff, worktree_diff_summary, worktree_path_for};
 use super::{HostInner, SubagentContext, SubagentHost, host_from_inner};
@@ -305,6 +310,10 @@ impl SubagentHost {
                 )
             })?;
         let parent_context = self.context_for(&parent_session_id)?;
+        let provenance = DefinitionProvenance {
+            origin_path: metadata.origin_path.clone(),
+            source: metadata.definition_source.clone(),
+        };
         let worktree_path =
             resolve_worktree(&parent_context, &metadata, child_session_id, &worktree)?;
         let outcome = self
@@ -313,6 +322,7 @@ impl SubagentHost {
                 resume,
                 &parent_context,
                 worktree_path.as_deref(),
+                &provenance,
                 cancel,
                 progress,
             )
@@ -330,12 +340,14 @@ impl SubagentHost {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_child_body(
         &self,
         spec: &ChildRunSpec,
         resume: bool,
         parent_context: &SubagentContext,
         worktree_path: Option<&Path>,
+        provenance: &DefinitionProvenance,
         cancel: CancellationToken,
         progress: Option<SubagentProgress>,
     ) -> Result<RawChildRun, LoomError> {
@@ -353,16 +365,33 @@ impl SubagentHost {
             spec.context_manifest.as_ref(),
             resume,
         );
-        let mut context = derive_child_context_with_scope(
+        let (mut context, preloaded_skills) = derive_child_context_for_run(
             self,
             parent_context,
             child_session_id,
             definition,
             spec.depth,
             worktree_path,
+            provenance,
             &handle_policy,
             &scoped_blob_store,
         )?;
+        let preloaded_block = if !resume {
+            build_preloaded_skills_prompt_block(
+                &preloaded_skills,
+                context.skills_config.max_file_bytes,
+                DEFAULT_SUBAGENT_SKILL_PRELOAD_ITEM_BYTES,
+                DEFAULT_SUBAGENT_SKILL_PRELOAD_TOTAL_BYTES,
+            )
+            .await?
+        } else {
+            None
+        };
+        let effective_prompt: String = match preloaded_block {
+            Some(block) if prompt.is_empty() => block,
+            Some(block) => format!("{block}\n\n{prompt}"),
+            None => prompt.to_string(),
+        };
         let child_workspace = context.workspace.clone();
         let definitions: Vec<ToolDefinition> = context
             .toolkit
@@ -375,24 +404,41 @@ impl SubagentHost {
         let inject_context_files = definition
             .inject_context_files
             .unwrap_or(!definition.exclude_default_components);
+        let child_skills_body =
+            if context.skills_config.enabled && context.toolkit.origin_of("skill").is_some() {
+                let snapshot = context.resources_snapshot.current();
+                render_child_skills_body(&snapshot, &context.config)
+            } else {
+                None
+            };
+        let child_config_dir = context
+            .services
+            .as_ref()
+            .map(|services| services.config_dir().to_path_buf())
+            .unwrap_or_else(|| crate::session::config_dir(&child_workspace));
         let mut system_prompt = if definition.exclude_default_components {
             loom_core::SystemPrompt::new()
         } else if definition.name == super::SELF_SUBAGENT_NAME
             && let Some(parent_sections) = &parent_context.parent_prompt_sections
         {
             let mut sections = parent_sections.clone();
-            if !inject_context_files {
-                sections.retain(|section| section.id != "context");
-            }
+            update_self_prompt_sections(
+                &mut sections,
+                &child_workspace,
+                worktree_path,
+                child_skills_body.as_deref(),
+                inject_context_files,
+            );
             loom_core::SystemPrompt { sections }
         } else {
-            let resources = context.resources();
-            let mut built = crate::prompt::build_system_prompt_sections_with_trust(
-                &child_workspace,
-                &definitions,
-                &resources,
-                context.config.trust_project,
-            );
+            let mut built =
+                crate::prompt::system_prompt_for_with_trust_and_config_dir_and_skills_body(
+                    &child_workspace,
+                    &definitions,
+                    context.config.trust_project,
+                    &child_config_dir,
+                    child_skills_body.as_deref(),
+                );
             if !inject_context_files {
                 built.sections.retain(|section| section.id != "context");
             }
@@ -520,7 +566,7 @@ impl SubagentHost {
             child_session_id,
             &handle_policy,
             EntryKind::Message {
-                message: Message::user(prompt),
+                message: Message::user(effective_prompt.as_str()),
             },
         )?;
 
@@ -532,7 +578,8 @@ impl SubagentHost {
             &child_workspace,
             &child_model,
         );
-        let (mut stream, core_steer) = agent.start(agent_context, prompt, cancel)?;
+        let (mut stream, core_steer) =
+            agent.start(agent_context, effective_prompt.as_str(), cancel)?;
         steer_router.attach(core_steer);
         let mut tool_results: Vec<ContentBlock> = Vec::new();
         let mut result_ids: HashSet<String> = HashSet::new();
@@ -540,7 +587,7 @@ impl SubagentHost {
         let mut last_assistant_text = String::new();
         let mut end_reason: Option<AgentEndReason> = None;
         let mut stream_error: Option<LoomError> = None;
-        let mut expect_initial_echo = !prompt.is_empty();
+        let mut expect_initial_echo = !effective_prompt.is_empty();
         while let Some(event) = stream.next().await {
             let step: Result<(), LoomError> = notifications.serialize_child_event(|| {
                 let step: Result<(), LoomError> = (|| {

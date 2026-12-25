@@ -30,6 +30,9 @@ pub(crate) use super::derive_runtime::{
     resolve_child_model_and_thinking, resolve_mcp_tool_metadata, validate_child_mcp_servers,
     workspace_tool, wrap_child_tool,
 };
+use super::skills::{
+    DefinitionProvenance, build_child_skill_tool, definition_excludes_skill, derive_child_skills,
+};
 use super::{SubagentContext, SubagentHost};
 
 /// Coding-agent-specific interactive or workflow tools excluded from subagents.
@@ -107,6 +110,7 @@ pub(crate) fn prepare_child_handle_scope(
 /// Derive a child's effective context from the immediate parent's context.
 /// Filtering, permission narrowing, workspace selection, and model resolution
 /// all start from the parent's already-narrowed values rather than the root.
+#[cfg(test)]
 pub(crate) fn derive_child_context(
     host: &SubagentHost,
     parent: &SubagentContext,
@@ -115,36 +119,84 @@ pub(crate) fn derive_child_context(
     depth: usize,
     worktree_path: Option<&Path>,
 ) -> Result<SubagentContext, LoomError> {
-    let child_workspace = worktree_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| parent.workspace.clone());
-    let (handle_policy, scoped_blob_store) =
-        prepare_child_handle_scope(parent, child_session_id, &child_workspace, None, false);
-    derive_child_context_with_scope(
+    derive_child_context_with_provenance(
         host,
         parent,
         child_session_id,
         definition,
         depth,
         worktree_path,
-        &handle_policy,
-        &scoped_blob_store,
+        &DefinitionProvenance::default(),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn derive_child_context_with_scope(
+pub(crate) fn derive_child_context_with_provenance(
     host: &SubagentHost,
     parent: &SubagentContext,
     child_session_id: &str,
     definition: &SubagentDefinition,
     depth: usize,
     worktree_path: Option<&Path>,
+    provenance: &DefinitionProvenance,
+) -> Result<SubagentContext, LoomError> {
+    let child_workspace = worktree_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| parent.workspace.clone());
+    let (handle_policy, scoped_blob_store) =
+        prepare_child_handle_scope(parent, child_session_id, &child_workspace, None, false);
+    let (context, _) = derive_child_context_for_run(
+        host,
+        parent,
+        child_session_id,
+        definition,
+        depth,
+        worktree_path,
+        provenance,
+        &handle_policy,
+        &scoped_blob_store,
+    )?;
+    Ok(context)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn derive_child_context_for_run(
+    host: &SubagentHost,
+    parent: &SubagentContext,
+    child_session_id: &str,
+    definition: &SubagentDefinition,
+    depth: usize,
+    worktree_path: Option<&Path>,
+    provenance: &DefinitionProvenance,
     handle_policy: &ScopedHandlePolicy,
     scoped_blob_store: &Arc<dyn BlobStore>,
-) -> Result<SubagentContext, LoomError> {
+) -> Result<(SubagentContext, Vec<loom_resources::Skill>), LoomError> {
     let loaded = host.resolve_loaded_definition(&definition.name);
     validate_child_mcp_servers(loaded.as_ref(), definition, parent)?;
+    // Treat `(origin_path, source)` as an atomic pair: only fall back to the
+    // live registry entry when neither field was pinned in child metadata so an
+    // inline pinned definition (`origin_path: None`) can never inherit an
+    // unrelated same-named file's `origin_path`.
+    let effective_provenance = if provenance.source.is_none() && provenance.origin_path.is_none() {
+        loaded
+            .as_ref()
+            .map(|item| DefinitionProvenance {
+                origin_path: item.origin_path.clone(),
+                source: Some(item.source.clone()),
+            })
+            .unwrap_or_default()
+    } else {
+        provenance.clone()
+    };
+    let child_skills =
+        derive_child_skills(parent, definition, worktree_path, &effective_provenance)?;
+    let child_has_model_invocable = child_skills
+        .resources_snapshot
+        .current()
+        .has_model_invocable_skills;
+    let parent_has_model_invocable = parent
+        .resources_snapshot
+        .current()
+        .has_model_invocable_skills;
 
     let max_depth = host.runtime().limits().max_depth;
     let child_workspace = worktree_path
@@ -290,6 +342,7 @@ pub(crate) fn derive_child_context_with_scope(
         assembled_pairs.push((list_subagents_tool.clone(), ToolOrigin::Builtin));
         assembled_pairs.push((define_subagent_tool.clone(), ToolOrigin::Builtin));
     }
+    let parent_has_any_skill_tool = parent_tools.iter().any(|(tool, _)| tool.name() == "skill");
     let mut placed_coordination = HashSet::new();
     for (tool, origin) in &parent_tools {
         let name = tool.name();
@@ -356,6 +409,13 @@ pub(crate) fn derive_child_context_with_scope(
             assembled_pairs.push((searcher, origin.clone()));
             continue;
         }
+        if name == "skill"
+            && *origin == ToolOrigin::Builtin
+            && is_parent_builtin(name)
+            && (!parent.skills_config.enabled || !child_has_model_invocable)
+        {
+            continue;
+        }
         if worktree_path.is_some()
             && is_parent_builtin(name)
             && let Some(rebound) =
@@ -366,17 +426,58 @@ pub(crate) fn derive_child_context_with_scope(
             assembled_pairs.push((tool.clone(), origin.clone()));
         }
     }
+    // Seed a built-in `skill` tool when the child's effective snapshot has
+    // model-invocable skills (e.g. from path-loaded `dependencies.skills` or
+    // worktree skills) and the parent lacked `skill` solely because the parent
+    // had zero model-invocable skills — never overriding explicit exclusions.
+    let seeded_builtin_skill = !parent_has_any_skill_tool
+        && !parent_has_model_invocable
+        && child_has_model_invocable
+        && parent.skills_config.enabled
+        && parent.skills_config.auto_register_tool
+        && !parent.config.disabled_builtins().is_tool("skill")
+        && !parent.skill_tool_excluded;
+    if seeded_builtin_skill {
+        assembled_pairs.push((
+            build_child_skill_tool(
+                child_skills.resources_snapshot.clone(),
+                &parent.skills_config,
+                &parent.config,
+            ),
+            ToolOrigin::Builtin,
+        ));
+    }
     // Preserve deferred exposure discipline: unselected deferred tools stay
     // inactive in the child toolkit until discovered via `tool_search` or
     // explicitly selected in `definition.tools` inside `host_derive_child`.
     let parent_toolkit = Toolkit::new_with_origins(assembled_pairs, Vec::new());
     let mcp_resolver: &McpToolMetadataResolver<'_> = &resolve_mcp_tool_metadata;
+    // Rebind the built-in `skill` tool via the generic `tool_rewriter` seam so
+    // every child run (and every resume) gets a fresh `SkillLoadCache` bound to
+    // the child's own `ResourceSnapshotHandle`, while preserving extension
+    // overrides of `"skill"`.
+    let child_snapshot_for_skill = child_skills.resources_snapshot.clone();
+    let skill_rewriter = |name: &str, origin: &ToolOrigin, tool: Arc<dyn Tool>| -> Arc<dyn Tool> {
+        if name == "skill"
+            && *origin == ToolOrigin::Builtin
+            && (seeded_builtin_skill || is_parent_builtin("skill"))
+        {
+            build_child_skill_tool(
+                child_snapshot_for_skill.clone(),
+                &parent.skills_config,
+                &parent.config,
+            )
+        } else {
+            tool
+        }
+    };
     let derivation_options = ChildDerivationOptions::default()
         .with_depth(depth)
         .with_max_depth(max_depth)
         .with_framework_excluded(&CODING_SUBAGENT_EXCLUDED_TOOLS)
         .with_delegation_tool_names(&HOST_DELEGATION_TOOL_NAMES)
-        .with_mcp_metadata(mcp_resolver);
+        .with_mcp_metadata(mcp_resolver)
+        .with_tool_rewriter(&skill_rewriter);
     // The generic snapshot mirrors coding-agent's mode and live plan flag for
     // structural derivation only; the returned policy is discarded because
     // CodingPermissionSnapshot owns the live plan state and plan-file overlay.
@@ -422,7 +523,11 @@ pub(crate) fn derive_child_context_with_scope(
         .all_tools_with_origins()
         .into_iter()
         .map(|(tool, _)| tool.name().to_string())
-        .filter(|name| name == SEND_MESSAGE_TOOL_NAME || is_parent_builtin(name))
+        .filter(|name| {
+            name == SEND_MESSAGE_TOOL_NAME
+                || (seeded_builtin_skill && name == "skill")
+                || is_parent_builtin(name)
+        })
         .collect();
 
     let inject_context_files = definition
@@ -454,40 +559,47 @@ pub(crate) fn derive_child_context_with_scope(
         .map(|item| item.resolved_rules.clone())
         .unwrap_or_default();
 
-    Ok(SubagentContext {
-        workspace: child_workspace,
-        store: parent.store.clone(),
-        services: parent.services.clone(),
-        provider,
-        provider_name,
-        model,
-        params,
-        model_info: Some(model_info),
-        config: parent.config.clone(),
-        session_id: child_session_id.to_string(),
-        permission_snapshot,
-        resources_snapshot: parent.resources_snapshot.clone(),
-        toolkit: child_toolkit,
-        builtin_tool_names,
-        // `hooks` carries only stateless shared hooks; the workspace-bound
-        // context hook lives in `context_hook` and is rebuilt for each
-        // descendant so ancestor workspaces are never re-applied.
-        hooks: derived.hooks,
-        // Only stateless extension middlewares are inherited; child run
-        // middlewares are rebuilt from this context's own bindings.
-        middlewares,
-        context_hook,
-        provider_resolver: parent.provider_resolver.clone(),
-        notifications: parent.notifications.clone(),
-        budget: parent.budget.clone(),
-        extension_definitions: parent.extension_definitions.clone(),
-        extension_hooks,
-        extension_set: parent.extension_set.clone(),
-        mcp_servers_snapshot: parent.mcp_servers_snapshot.clone(),
-        user_mcp_servers: parent.user_mcp_servers.clone(),
-        parent_prompt_sections: parent.parent_prompt_sections.clone(),
-        resolved_rules,
-    })
+    Ok((
+        SubagentContext {
+            workspace: child_workspace,
+            store: parent.store.clone(),
+            services: parent.services.clone(),
+            provider,
+            provider_name,
+            model,
+            params,
+            model_info: Some(model_info),
+            config: parent.config.clone(),
+            session_id: child_session_id.to_string(),
+            permission_snapshot,
+            resources_snapshot: child_skills.resources_snapshot,
+            skills_config: parent.skills_config.clone(),
+            skill_allowlist: child_skills.skill_allowlist,
+            skill_tool_excluded: parent.skill_tool_excluded
+                || definition_excludes_skill(definition),
+            toolkit: child_toolkit,
+            builtin_tool_names,
+            // `hooks` carries only stateless shared hooks; the workspace-bound
+            // context hook lives in `context_hook` and is rebuilt for each
+            // descendant so ancestor workspaces are never re-applied.
+            hooks: derived.hooks,
+            // Only stateless extension middlewares are inherited; child run
+            // middlewares are rebuilt from this context's own bindings.
+            middlewares,
+            context_hook,
+            provider_resolver: parent.provider_resolver.clone(),
+            notifications: parent.notifications.clone(),
+            budget: parent.budget.clone(),
+            extension_definitions: parent.extension_definitions.clone(),
+            extension_hooks,
+            extension_set: parent.extension_set.clone(),
+            mcp_servers_snapshot: parent.mcp_servers_snapshot.clone(),
+            user_mcp_servers: parent.user_mcp_servers.clone(),
+            parent_prompt_sections: parent.parent_prompt_sections.clone(),
+            resolved_rules,
+        },
+        child_skills.preloaded_skills,
+    ))
 }
 
 #[cfg(test)]

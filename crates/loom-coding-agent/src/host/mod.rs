@@ -509,6 +509,9 @@ fn prepare_coding_host(
             resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(
                 Arc::new(base_resources.clone()),
             ),
+            skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+            skill_allowlist: None,
+            skill_tool_excluded: false,
             toolkit: loom_core::Toolkit::new(Vec::new(), Vec::new()),
             hooks: loom_core::HookRegistry::new(),
             middlewares: Vec::new(),

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use loom_core::{ErrorKind, LoomError};
 use loom_session::{EntryKind, Session};
 use loom_subagent::{
-    ChildContextManifest, ChildSessionHandle, ChildSessionSpec, ParentChildRecord,
-    SubagentDefinition,
+    ChildContextManifest, ChildSessionHandle, ChildSessionSpec, DefinitionSource,
+    ParentChildRecord, SubagentDefinition,
 };
 use serde_json::{Value, json};
 
@@ -22,6 +22,8 @@ pub(crate) struct ChildMetadata {
     pub(crate) worktree: bool,
     pub(crate) worktree_path: Option<PathBuf>,
     pub(crate) context_manifest: Option<ChildContextManifest>,
+    pub(crate) origin_path: Option<PathBuf>,
+    pub(crate) definition_source: Option<DefinitionSource>,
 }
 
 pub(crate) fn child_metadata(session: &Session) -> Option<ChildMetadata> {
@@ -73,6 +75,14 @@ pub(crate) fn child_metadata(session: &Session) -> Option<ChildMetadata> {
                 .get("context_manifest")
                 .cloned()
                 .and_then(|value| serde_json::from_value::<ChildContextManifest>(value).ok()),
+            origin_path: data
+                .get("origin_path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from),
+            definition_source: data
+                .get("definition_source")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<DefinitionSource>(value).ok()),
         })
     })
 }
@@ -205,6 +215,17 @@ impl SubagentHost {
                 LoomError::new(
                     ErrorKind::Internal,
                     format!("failed to serialize child context manifest: {error}"),
+                )
+            })?;
+        }
+        if let Some(loaded) = self.resolve_loaded_definition(&spec.definition.name) {
+            if let Some(origin_path) = &loaded.origin_path {
+                data["origin_path"] = json!(origin_path.display().to_string());
+            }
+            data["definition_source"] = serde_json::to_value(&loaded.source).map_err(|error| {
+                LoomError::new(
+                    ErrorKind::Internal,
+                    format!("failed to serialize child definition source: {error}"),
                 )
             })?;
         }
@@ -352,5 +373,35 @@ mod tests {
         assert!(child_metadata(&session(vec![custom("status", status)])).is_none());
         assert!(child_metadata(&session(vec![custom("other", other_tagged)])).is_none());
         assert!(child_metadata(&session(vec![custom("number", non_string_tag)])).is_none());
+    }
+
+    #[test]
+    fn child_metadata_round_trips_origin_path_and_definition_source() {
+        let with_provenance = json!({
+            "record": "child_metadata",
+            "parent_session_id": "root",
+            "depth": 1,
+            "worktree": false,
+            "origin_path": "/cfg/agents/worker.md",
+            "definition_source": "global",
+        });
+        let parsed = child_metadata(&session(vec![custom("meta", with_provenance)]))
+            .expect("metadata with provenance");
+        assert_eq!(
+            parsed.origin_path,
+            Some(PathBuf::from("/cfg/agents/worker.md"))
+        );
+        assert_eq!(parsed.definition_source, Some(DefinitionSource::Global));
+
+        let without_provenance = json!({
+            "record": "child_metadata",
+            "parent_session_id": "root",
+            "depth": 1,
+            "worktree": false,
+        });
+        let parsed_legacy = child_metadata(&session(vec![custom("legacy", without_provenance)]))
+            .expect("metadata without provenance");
+        assert_eq!(parsed_legacy.origin_path, None);
+        assert_eq!(parsed_legacy.definition_source, None);
     }
 }

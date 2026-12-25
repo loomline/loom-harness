@@ -45,6 +45,9 @@ fn weak_middlewares_do_not_form_arc_cycle_with_coding_host_state() {
         resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(Arc::new(
             loom_resources::ResourceSet::default(),
         )),
+        skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+        skill_allowlist: None,
+        skill_tool_excluded: false,
         toolkit: loom_core::Toolkit::new(Vec::new(), Vec::new()),
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),

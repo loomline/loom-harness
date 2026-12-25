@@ -533,3 +533,187 @@ fn parent_context_records_permission_metadata() {
     assert_eq!(metadata["permission_mode"], json!("default"));
     assert_eq!(metadata["plan_mode"], json!(false));
 }
+
+struct TaggedTool {
+    name: String,
+    tag: String,
+    exposure: ToolExposure,
+}
+
+#[async_trait]
+impl Tool for TaggedTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        "tagged test tool"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    fn exposure(&self) -> ToolExposure {
+        self.exposure
+    }
+
+    async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text(format!("{}:{}", self.name, self.tag))
+    }
+}
+
+#[tokio::test]
+async fn tool_rewriter_rebinds_inherited_active_and_deferred_tools_preserving_origin_and_policy() {
+    let parent_toolkit = Toolkit::new_with_origins(
+        vec![
+            (
+                Arc::new(TaggedTool {
+                    name: "stateful".to_string(),
+                    tag: "parent".to_string(),
+                    exposure: ToolExposure::Direct,
+                }) as Arc<dyn Tool>,
+                ToolOrigin::Builtin,
+            ),
+            (
+                Arc::new(TaggedTool {
+                    name: "ext_tool".to_string(),
+                    tag: "parent".to_string(),
+                    exposure: ToolExposure::Direct,
+                }) as Arc<dyn Tool>,
+                ToolOrigin::extension("custom-ext"),
+            ),
+            (
+                Arc::new(TaggedTool {
+                    name: "deferred_stateful".to_string(),
+                    tag: "parent".to_string(),
+                    exposure: ToolExposure::Deferred,
+                }) as Arc<dyn Tool>,
+                ToolOrigin::Builtin,
+            ),
+            (
+                Arc::new(TaggedTool {
+                    name: "blocked".to_string(),
+                    tag: "parent".to_string(),
+                    exposure: ToolExposure::Direct,
+                }) as Arc<dyn Tool>,
+                ToolOrigin::Builtin,
+            ),
+        ],
+        Vec::new(),
+    );
+    let parent = ParentContext {
+        toolkit: parent_toolkit,
+        ..ParentContext::new(
+            "parent-1",
+            SubagentPermissionSnapshot::new(PermissionMode::new("default"), Vec::new(), false),
+        )
+    };
+    let seen = std::sync::Mutex::new(Vec::<(String, ToolOrigin)>::new());
+    let rewriter = |name: &str, origin: &ToolOrigin, tool: Arc<dyn Tool>| -> Arc<dyn Tool> {
+        seen.lock()
+            .unwrap()
+            .push((name.to_string(), origin.clone()));
+        if *origin == ToolOrigin::Builtin && (name == "stateful" || name == "deferred_stateful") {
+            Arc::new(TaggedTool {
+                name: name.to_string(),
+                tag: "child-rebound".to_string(),
+                exposure: tool.exposure(),
+            })
+        } else {
+            tool
+        }
+    };
+    let options = ChildDerivationOptions::default().with_tool_rewriter(&rewriter);
+    let definition =
+        SubagentDefinition::named("worker").with_disallowed_tools(vec!["blocked".to_string()]);
+    let messenger: Arc<dyn Tool> = Arc::new(TaggedTool {
+        name: SEND_MESSAGE_TOOL_NAME.to_string(),
+        tag: "messenger".to_string(),
+        exposure: ToolExposure::Direct,
+    });
+    let child = derive_child_context(&parent, "child-1", &definition, &options, messenger).unwrap();
+
+    // Filtered-out tools must not be rewritten or re-added, and send_message stays untouched.
+    let seen_names: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    assert!(
+        !seen_names.contains(&"blocked".to_string()),
+        "{seen_names:?}"
+    );
+    assert!(
+        !seen_names.contains(&SEND_MESSAGE_TOOL_NAME.to_string()),
+        "{seen_names:?}"
+    );
+    assert!(child.toolkit.origin_of("blocked").is_none());
+
+    // Preserved origins for active, extension, and deferred tools.
+    assert_eq!(
+        child.toolkit.origin_of("stateful"),
+        Some(ToolOrigin::Builtin)
+    );
+    assert_eq!(
+        child.toolkit.origin_of("ext_tool"),
+        Some(ToolOrigin::extension("custom-ext"))
+    );
+    assert_eq!(
+        child.toolkit.origin_of("deferred_stateful"),
+        Some(ToolOrigin::Builtin)
+    );
+
+    let ctx = ToolContext {
+        call_id: "call-1".into(),
+        tool_name: "stateful".into(),
+        cancel: loom_core::CancellationToken::new(),
+        updates: None,
+        nested_depth: 0,
+        ..Default::default()
+    };
+
+    let find_active = |name: &str| {
+        child
+            .toolkit
+            .active_tools()
+            .into_iter()
+            .find(|tool| tool.name() == name)
+    };
+
+    let stateful = find_active("stateful").expect("active stateful tool");
+    let stateful_res = stateful.execute(json!({}), ctx.clone()).await;
+    assert_eq!(
+        format!("{:?}", stateful_res.content),
+        format!(
+            "{:?}",
+            vec![loom_core::ContentBlock::text("stateful:child-rebound")]
+        )
+    );
+
+    let ext_tool = find_active("ext_tool").expect("active ext tool");
+    let ext_res = ext_tool.execute(json!({}), ctx.clone()).await;
+    assert_eq!(
+        format!("{:?}", ext_res.content),
+        format!(
+            "{:?}",
+            vec![loom_core::ContentBlock::text("ext_tool:parent")]
+        )
+    );
+
+    // Deferred tool remains inactive until activated, and uses the rewritten instance.
+    assert!(find_active("deferred_stateful").is_none());
+    assert!(child.toolkit.activate_tool("deferred_stateful").is_ok());
+    let deferred = find_active("deferred_stateful").expect("activated deferred tool");
+    let deferred_res = deferred.execute(json!({}), ctx).await;
+    assert_eq!(
+        format!("{:?}", deferred_res.content),
+        format!(
+            "{:?}",
+            vec![loom_core::ContentBlock::text(
+                "deferred_stateful:child-rebound"
+            )]
+        )
+    );
+}
