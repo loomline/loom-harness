@@ -1909,6 +1909,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures",
+ "libc",
  "loom-app-server",
  "loom-artifacts",
  "loom-collab",

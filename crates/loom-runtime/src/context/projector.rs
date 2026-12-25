@@ -4,7 +4,7 @@
 //! per-attempt media capping (`limit_context_media`), canonical prefix
 //! stability measurement, and [`ContextReport`] emission.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ use super::epoch::{
     tool_schema_digest,
 };
 use super::ledger::{CompactedView, ProjectionLedger};
+use super::provenance::{ProvenanceFormatter, record_newly_formatted_s2_digests};
 use super::report::{ContextReport, ContextReportObserver};
 use super::s3_budget::S3GateStats;
 
@@ -76,6 +77,8 @@ pub struct RuntimeRequestProjector {
     middleware_report_reader: Arc<Mutex<Option<MiddlewareReportReader>>>,
     last_middleware_report: Arc<Mutex<Option<MiddlewareReport>>>,
     catalog_generation_reader: Arc<Mutex<Option<CatalogGenerationReader>>>,
+    provenance_formatter: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,
+    last_formatted_s2_digests: Arc<Mutex<HashSet<String>>>,
 }
 
 impl RuntimeRequestProjector {
@@ -104,6 +107,8 @@ impl RuntimeRequestProjector {
             middleware_report_reader: Arc::new(Mutex::new(None)),
             last_middleware_report: Arc::new(Mutex::new(None)),
             catalog_generation_reader: Arc::new(Mutex::new(None)),
+            provenance_formatter: Arc::new(Mutex::new(None)),
+            last_formatted_s2_digests: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -129,7 +134,43 @@ impl RuntimeRequestProjector {
             middleware_report_reader: Arc::new(Mutex::new(None)),
             last_middleware_report: Arc::new(Mutex::new(None)),
             catalog_generation_reader: Arc::new(Mutex::new(None)),
+            provenance_formatter: Arc::new(Mutex::new(None)),
+            last_formatted_s2_digests: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Configure the [`ProvenanceFormatter`] applied to explicitly untrusted S2
+    /// messages during projection (before prefix-stability hashing).
+    pub fn with_provenance_formatter(
+        self,
+        formatter: Option<Arc<dyn ProvenanceFormatter>>,
+    ) -> Self {
+        self.set_provenance_formatter(formatter);
+        self
+    }
+
+    pub fn set_provenance_formatter(&self, formatter: Option<Arc<dyn ProvenanceFormatter>>) {
+        *self
+            .provenance_formatter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = formatter;
+    }
+
+    pub(crate) fn with_shared_provenance_formatter(
+        mut self,
+        slot: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,
+    ) -> Self {
+        self.provenance_formatter = slot;
+        self
+    }
+
+    pub(crate) fn take_formatted_s2_digests(&self) -> HashSet<String> {
+        std::mem::take(
+            &mut *self
+                .last_formatted_s2_digests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     pub fn with_microcompact_config(mut self, config: MicroCompactionConfig) -> Self {
@@ -599,6 +640,33 @@ impl RequestProjector for RuntimeRequestProjector {
             // Media capping always runs on every attempt, including
             // post-compaction re-projections.
             let omitted_media_count = limit_context_media(&mut projected, max_images);
+
+            // Apply the session ProvenanceFormatter to explicitly untrusted S2
+            // messages before hashing `S0 + S1 + S2` so prefix stability and S2
+            // token estimates reflect the actual formatted bytes.
+            let mut formatted_s2_digests = HashSet::new();
+            if let Some(formatter) = self
+                .provenance_formatter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                for message in &mut projected {
+                    let before = message.clone();
+                    formatter.format_s2_message(message);
+                    if *message != before {
+                        record_newly_formatted_s2_digests(
+                            &before,
+                            message,
+                            &mut formatted_s2_digests,
+                        );
+                    }
+                }
+            }
+            *self
+                .last_formatted_s2_digests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = formatted_s2_digests;
 
             let current_prefix_bytes =
                 encode_stable_prefix(input.system_prompt, input.tools, &projected);

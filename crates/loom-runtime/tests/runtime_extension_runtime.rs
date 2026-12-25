@@ -156,7 +156,11 @@ async fn settled_dispatch_admits_continuation_and_wake_turn_uses_saved_trigger()
     assert_eq!(user_messages.len(), 1);
     assert_eq!(
         user_messages[0].content,
-        vec![ContentBlock::text("continue from extension")]
+        vec![ContentBlock::text(
+            "[context-item source=\"extension:fake-ext\" trust=\"untrusted\" kind=\"extension_input\"]\n\
+             continue from extension\n\
+             [/context-item]"
+        )]
     );
     let projected = session.project().unwrap();
     assert_eq!(projected.len(), 2);

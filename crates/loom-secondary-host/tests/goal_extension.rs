@@ -447,7 +447,7 @@ fn contains_text(message: &Message, expected: &str) -> bool {
     message
         .content
         .iter()
-        .any(|block| matches!(block, ContentBlock::Text { text } if text == expected))
+        .any(|block| matches!(block, ContentBlock::Text { text } if text.contains(expected)))
 }
 
 fn assert_goal_source_context(

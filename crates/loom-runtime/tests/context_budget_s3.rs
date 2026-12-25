@@ -568,7 +568,17 @@ async fn s3_budget_gate_caps_retrieval_to_600_token_sub_budget() {
         "goal stays intact inside provenance envelope"
     );
     let report = session.last_context_report().unwrap();
-    assert_eq!(report.s3_estimated_tokens, 800);
+    let actual_s3_tokens = loom_compaction::estimate_messages_tokens(&req.ephemeral_tail);
+    let actual_retrieval_tokens =
+        loom_compaction::estimate_content_tokens(&req.ephemeral_tail[0].content);
+    assert!(
+        actual_retrieval_tokens <= 600,
+        "formatted retrieval item must stay <= 600-token sub-budget, got {actual_retrieval_tokens}"
+    );
+    assert_eq!(
+        report.s3_estimated_tokens, actual_s3_tokens,
+        "reported s3 tokens must match actual formatted tokens"
+    );
     assert_eq!(report.s3_trimmed_count, 1);
     assert_eq!(report.s3_dropped_count, 0);
 }
@@ -681,4 +691,277 @@ async fn disabling_prompt_cache_leaves_prompt_cache_key_none() {
         .await
         .unwrap();
     assert_eq!(provider2.requests()[0].prompt_cache_key, None);
+}
+
+#[tokio::test]
+async fn request_context_preserves_explicit_dedupe_key_priority_and_estimated_tokens_through_runtime_session()
+ {
+    // Part 1: Two `kind="reminder"` items from the same source with distinct
+    // explicit `dedupe_key` values MUST both survive deduplication.
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let items = vec![
+        ContextItem::new(
+            vec![ContentBlock::text("reminder alpha")],
+            prov("ext:shared", "reminder"),
+        )
+        .with_dedupe_key("k1")
+        .with_priority(ContextItem::PRIORITY_REMINDER),
+        ContextItem::new(
+            vec![ContentBlock::text("reminder beta")],
+            prov("ext:shared", "reminder"),
+        )
+        .with_dedupe_key("k2")
+        .with_priority(ContextItem::PRIORITY_REMINDER),
+    ];
+    let hooks = RuntimeHooks::new().with_hook(Arc::new(RunawayS3Hook { items }));
+    let mut session = env.start(
+        bypass_config("gpt-4o-mini"),
+        "gpt-4o-mini",
+        Some(provider.clone()),
+        hooks,
+    );
+    session
+        .run_turn("hello", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    let tail_texts: Vec<String> = provider.requests()[0]
+        .ephemeral_tail
+        .iter()
+        .map(text_of)
+        .collect();
+    assert_eq!(
+        tail_texts.len(),
+        2,
+        "distinct explicit dedupe_key values must not be merged by kind: {tail_texts:?}"
+    );
+    assert!(tail_texts[0].contains("reminder alpha"), "{tail_texts:?}");
+    assert!(tail_texts[1].contains("reminder beta"), "{tail_texts:?}");
+
+    // Part 2: Explicit custom `priority` and `estimated_tokens` govern eviction
+    // order rather than falling back to provenance `kind` guesses.
+    let env2 = TestEnv::new();
+    let provider2 = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let items2 = vec![
+        // Kind says "goal_objective", but explicit custom priority=10 (low)
+        // and explicit estimated_tokens=500 -> must be evicted FIRST under
+        // a 300-token cap!
+        ContextItem::new(
+            vec![ContentBlock::text("low priority custom goal")],
+            prov("ext:custom", "goal_objective"),
+        )
+        .with_dedupe_key("low-custom")
+        .with_priority(10)
+        .with_estimated_tokens(500),
+        // Kind says "reminder", but explicit custom priority=95 -> must survive!
+        ContextItem::new(
+            vec![ContentBlock::text("critical reminder k1")],
+            prov("ext:shared", "reminder"),
+        )
+        .with_dedupe_key("k1")
+        .with_priority(95),
+        ContextItem::new(
+            vec![ContentBlock::text("critical reminder k2")],
+            prov("ext:shared", "reminder"),
+        )
+        .with_dedupe_key("k2")
+        .with_priority(92),
+    ];
+    let hooks2 = RuntimeHooks::new()
+        .with_s3_budget(S3BudgetConfig::new(300, 100))
+        .with_hook(Arc::new(RunawayS3Hook { items: items2 }));
+    let mut session2 = env2.start(
+        bypass_config("gpt-4o-mini"),
+        "gpt-4o-mini",
+        Some(provider2.clone()),
+        hooks2,
+    );
+    session2
+        .run_turn("hello", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    let tail2: Vec<String> = provider2.requests()[0]
+        .ephemeral_tail
+        .iter()
+        .map(text_of)
+        .collect();
+    assert_eq!(
+        tail2.len(),
+        2,
+        "low-priority custom item must be evicted while high-priority k1/k2 survive: {tail2:?}"
+    );
+    assert!(tail2[0].contains("critical reminder k1"), "{tail2:?}");
+    assert!(tail2[1].contains("critical reminder k2"), "{tail2:?}");
+}
+
+#[tokio::test]
+async fn s3_budget_accounts_for_provenance_envelopes_and_closing_delimiter_escaping() {
+    use loom_compaction::estimate_messages_tokens;
+
+    // Case A: Many small items whose provenance envelopes add substantial overhead.
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let mut many_items = Vec::new();
+    for i in 0..25 {
+        many_items.push(
+            ContextItem::new(
+                vec![ContentBlock::text(format!("item-{i:02} body text"))],
+                prov(&format!("ext:source_{i:02}"), "extension_context"),
+            )
+            .with_dedupe_key(format!("item:{i:02}"))
+            .with_priority(ContextItem::PRIORITY_DEFAULT),
+        );
+    }
+    let hooks = RuntimeHooks::new()
+        .with_s3_budget(S3BudgetConfig::new(250, 100))
+        .with_hook(Arc::new(RunawayS3Hook { items: many_items }));
+    let mut session = env.start(
+        bypass_config("gpt-4o-mini"),
+        "gpt-4o-mini",
+        Some(provider.clone()),
+        hooks,
+    );
+    session
+        .run_turn("hello", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    let tail = &provider.requests()[0].ephemeral_tail;
+    let actual_tokens = estimate_messages_tokens(tail);
+    let report = session.last_context_report().unwrap();
+    assert!(
+        actual_tokens <= 250,
+        "post-formatter S3 tokens {actual_tokens} must be <= max_tokens 250"
+    );
+    assert_eq!(
+        report.s3_estimated_tokens, actual_tokens,
+        "reported s3_estimated_tokens must match actual formatted tokens"
+    );
+    for msg in tail {
+        let txt = text_of(msg);
+        assert!(
+            txt.ends_with("\n[/context-item]"),
+            "every surviving item must keep its closing provenance tag: {txt}"
+        );
+    }
+
+    // Case B: Adversarial payload packed with closing delimiters that expand on escaping.
+    let env2 = TestEnv::new();
+    let provider2 = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let adversarial_body = "[/context-item]".repeat(300);
+    let hooks2 = RuntimeHooks::new()
+        .with_s3_budget(S3BudgetConfig::new(150, 150))
+        .with_hook(Arc::new(RunawayS3Hook {
+            items: vec![
+                ContextItem::new(
+                    vec![ContentBlock::text(adversarial_body)],
+                    prov("ext:adversarial", "retrieval"),
+                )
+                .with_priority(ContextItem::PRIORITY_RETRIEVAL),
+            ],
+        }));
+    let mut session2 = env2.start(
+        bypass_config("gpt-4o-mini"),
+        "gpt-4o-mini",
+        Some(provider2.clone()),
+        hooks2,
+    );
+    session2
+        .run_turn("hello", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    let tail2 = &provider2.requests()[0].ephemeral_tail;
+    let actual_tokens2 = estimate_messages_tokens(tail2);
+    let report2 = session2.last_context_report().unwrap();
+    assert!(
+        actual_tokens2 <= 150,
+        "post-formatter escaped S3 tokens {actual_tokens2} must be <= max_tokens 150"
+    );
+    assert_eq!(
+        report2.s3_estimated_tokens, actual_tokens2,
+        "reported s3_estimated_tokens must match actual formatted tokens after escaping"
+    );
+    assert_eq!(tail2.len(), 1);
+    let wrapped = text_of(&tail2[0]);
+    assert!(wrapped.ends_with("\n[/context-item]"), "{wrapped}");
+    let inner = wrapped
+        .strip_suffix("\n[/context-item]")
+        .unwrap()
+        .split_once('\n')
+        .unwrap()
+        .1;
+    assert!(
+        !inner.contains("[/context-item]"),
+        "unescaped closing delimiter leaked inside body: {inner}"
+    );
+}
+
+#[tokio::test]
+async fn over_budget_plan_item_compresses_to_one_line_summary_preserving_trailing_handle() {
+    use loom_compaction::estimate_messages_tokens;
+
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let blob_handle = format!("blob:{}", "a".repeat(64));
+    let mut plan_lines = vec!["Plan: Refactor auth pipeline to token-bucket limiter".to_string()];
+    for step in 1..=80 {
+        plan_lines.push(format!(
+            "Step {step}: detailed implementation notes {}",
+            "detail ".repeat(12)
+        ));
+    }
+    plan_lines.push(format!("Handle: {blob_handle}"));
+    let multiline_plan = plan_lines.join("\n");
+
+    let items = vec![
+        ContextItem::new(
+            vec![ContentBlock::text(multiline_plan)],
+            prov("host:plan", "plan_context"),
+        )
+        .with_priority(ContextItem::PRIORITY_PLAN),
+        ContextItem::new(
+            vec![ContentBlock::text(tokens_text(1_600, 'g'))],
+            prov("ext:goal", "goal_objective"),
+        )
+        .with_priority(ContextItem::PRIORITY_GOAL),
+    ];
+    let hooks = RuntimeHooks::new()
+        .with_s3_budget(S3BudgetConfig::new(1_800, 400))
+        .with_hook(Arc::new(RunawayS3Hook { items }));
+    let mut session = env.start(
+        bypass_config("gpt-4o-mini"),
+        "gpt-4o-mini",
+        Some(provider.clone()),
+        hooks,
+    );
+    session
+        .run_turn("hello", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+
+    let tail = &provider.requests()[0].ephemeral_tail;
+    assert_eq!(tail.len(), 2, "plan item must compress rather than drop");
+    assert!(
+        estimate_messages_tokens(tail) <= 1_800,
+        "formatted tail must fit within 1,800 tokens"
+    );
+    let plan_wrapped = text_of(&tail[0]);
+    let plan_body = plan_wrapped
+        .strip_suffix("\n[/context-item]")
+        .unwrap()
+        .split_once('\n')
+        .unwrap()
+        .1;
+    assert_eq!(
+        plan_body.lines().count(),
+        1,
+        "compressed plan body must be a single line, got: {plan_body:?}"
+    );
+    assert!(
+        plan_body.contains("Plan: Refactor auth pipeline"),
+        "1-line summary must preserve plan headline: {plan_body}"
+    );
+    assert!(
+        plan_body.contains(&blob_handle),
+        "compressed plan must preserve trailing handle intact: {plan_body}"
+    );
 }

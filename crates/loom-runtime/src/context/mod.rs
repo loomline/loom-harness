@@ -8,6 +8,7 @@ pub mod projector;
 pub mod provenance;
 pub mod report;
 pub mod s3_budget;
+mod s3_compress;
 
 pub use anti_loop::{AntiLoopConfig, AntiLoopHook, PRIORITY_ANTI_LOOP};
 pub use epoch::{

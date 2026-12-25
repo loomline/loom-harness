@@ -8,7 +8,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::message::{ContentBlock, Message, Role, StopReason};
+use crate::execution::sha256_hex;
+use crate::message::{ContentBlock, Message, MessageProvenance, Role, StopReason};
+use crate::provider::EphemeralItemMeta;
 
 const INTERRUPTED_TOOL_RESULT_MESSAGE: &str =
     "Tool execution was interrupted before a result was recorded.";
@@ -110,7 +112,10 @@ pub fn normalize_request_messages(messages: &mut Vec<Message>) {
 
                 let expected_ids: HashSet<String> =
                     expected_calls.iter().map(|(id, _)| id.clone()).collect();
-                let mut matched_results: HashMap<String, ContentBlock> = HashMap::new();
+                let mut matched_results: HashMap<
+                    String,
+                    (ContentBlock, Option<MessageProvenance>),
+                > = HashMap::new();
                 let mut deferred_user_messages: Vec<Message> = Vec::new();
 
                 // Scan across following Tool and User messages up to the next
@@ -133,7 +138,10 @@ pub fn normalize_request_messages(messages: &mut Vec<Message>) {
                                     if expected_ids.contains(tool_call_id)
                                         && !matched_results.contains_key(tool_call_id)
                                     {
-                                        matched_results.insert(tool_call_id.clone(), block);
+                                        matched_results.insert(
+                                            tool_call_id.clone(),
+                                            (block, provenance.clone()),
+                                        );
                                     }
                                 }
                                 other => extra_tool_blocks.push(other),
@@ -150,6 +158,7 @@ pub fn normalize_request_messages(messages: &mut Vec<Message>) {
                         // matching results into the tool turn, keep any
                         // non-tool-result blocks as a deferred user message,
                         // and keep scanning for remaining calls in the batch.
+                        let provenance = next_msg.provenance.clone();
                         let mut remaining_user = Vec::new();
                         let original_user_content = std::mem::take(&mut next_msg.content);
                         for block in original_user_content {
@@ -160,7 +169,10 @@ pub fn normalize_request_messages(messages: &mut Vec<Message>) {
                                     if expected_ids.contains(tool_call_id)
                                         && !matched_results.contains_key(tool_call_id)
                                     {
-                                        matched_results.insert(tool_call_id.clone(), block);
+                                        matched_results.insert(
+                                            tool_call_id.clone(),
+                                            (block, provenance.clone()),
+                                        );
                                     }
                                 }
                                 other => remaining_user.push(other),
@@ -173,14 +185,38 @@ pub fn normalize_request_messages(messages: &mut Vec<Message>) {
                     }
                 }
 
-                let mut paired_blocks = Vec::with_capacity(expected_calls.len());
+                // Emit paired results in call order, grouping contiguous runs
+                // that share the same originating `MessageProvenance` so
+                // provenance is preserved without splitting homogeneous batches.
+                let mut current_group: Vec<ContentBlock> = Vec::with_capacity(expected_calls.len());
+                let mut current_prov: Option<Option<MessageProvenance>> = None;
                 for (id, name) in expected_calls {
-                    let block = matched_results
+                    let (block, prov) = matched_results
                         .remove(&id)
-                        .unwrap_or_else(|| synthetic_interrupted_result(&id, &name));
-                    paired_blocks.push(block);
+                        .unwrap_or_else(|| (synthetic_interrupted_result(&id, &name), None));
+                    match &current_prov {
+                        Some(group_prov) if *group_prov == prov => {
+                            current_group.push(block);
+                        }
+                        Some(_) => {
+                            let mut tool_msg =
+                                Message::tool_results(std::mem::take(&mut current_group));
+                            tool_msg.provenance = current_prov.take().flatten();
+                            out.push(tool_msg);
+                            current_group.push(block);
+                            current_prov = Some(prov);
+                        }
+                        None => {
+                            current_group.push(block);
+                            current_prov = Some(prov);
+                        }
+                    }
                 }
-                out.push(Message::tool_results(paired_blocks));
+                if !current_group.is_empty() {
+                    let mut tool_msg = Message::tool_results(current_group);
+                    tool_msg.provenance = current_prov.flatten();
+                    out.push(tool_msg);
+                }
                 out.extend(deferred_user_messages);
             }
             Role::Tool => {
@@ -211,4 +247,79 @@ pub fn normalize_request_messages(messages: &mut Vec<Message>) {
 
     drop(iter);
     *messages = out;
+}
+
+/// Strip pairing-only tool blocks (`ToolCall` / `ToolResult`) from an S3
+/// ephemeral content block slice.
+pub(crate) fn sanitize_ephemeral_blocks(blocks: &mut Vec<ContentBlock>) {
+    blocks.retain(|block| {
+        !matches!(
+            block,
+            ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. }
+        )
+    });
+}
+
+/// Normalize a request-only S3 `ephemeral_tail` slice in place before sending
+/// it to a model provider.
+///
+/// S3 carries strictly ephemeral non-pairing user context and stays structurally
+/// separate from `request.messages` (S1+S2). This idempotent pass:
+/// 1. Strips all `ContentBlock::ToolCall` and `ContentBlock::ToolResult` blocks
+///    so extensions or middleware cannot inject orphan tool wire objects.
+/// 2. Coerces every surviving message role to `Role::User` while preserving
+///    `provenance`.
+/// 3. Drops any message whose content becomes empty after sanitization.
+pub fn normalize_ephemeral_tail(ephemeral_tail: &mut Vec<Message>) {
+    let mut out = Vec::with_capacity(ephemeral_tail.len());
+    for mut message in ephemeral_tail.drain(..) {
+        sanitize_ephemeral_blocks(&mut message.content);
+        if message.content.is_empty() {
+            continue;
+        }
+        message.role = Role::User;
+        message.stop_reason = None;
+        message.usage = None;
+        message.provider = None;
+        message.model = None;
+        out.push(message);
+    }
+    *ephemeral_tail = out;
+}
+
+/// Normalize `ephemeral_tail` while keeping aligned [`EphemeralItemMeta`]
+/// entries synchronized when messages are dropped or sanitized.
+pub fn normalize_ephemeral_tail_with_meta(
+    ephemeral_tail: &mut Vec<Message>,
+    meta: &mut Vec<EphemeralItemMeta>,
+) {
+    if meta.len() != ephemeral_tail.len() {
+        normalize_ephemeral_tail(ephemeral_tail);
+        return;
+    }
+
+    let mut out_msgs = Vec::with_capacity(ephemeral_tail.len());
+    let mut out_meta = Vec::with_capacity(meta.len());
+    for (mut message, mut item_meta) in ephemeral_tail.drain(..).zip(meta.drain(..)) {
+        let before_len = message.content.len();
+        sanitize_ephemeral_blocks(&mut message.content);
+        if message.content.is_empty() {
+            continue;
+        }
+        let sanitized = message.content.len() != before_len;
+        if sanitized {
+            item_meta.content_digest =
+                sha256_hex(&serde_json::to_vec(&message.content).unwrap_or_default());
+            item_meta.estimated_tokens = None;
+        }
+        message.role = Role::User;
+        message.stop_reason = None;
+        message.usage = None;
+        message.provider = None;
+        message.model = None;
+        out_msgs.push(message);
+        out_meta.push(item_meta);
+    }
+    *ephemeral_tail = out_msgs;
+    *meta = out_meta;
 }

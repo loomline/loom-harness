@@ -765,15 +765,8 @@ fn middleware_next_limit_rewrite_validator_and_report() {
     let (fut, report) = registry.run_model_call_with_report(
         ModelRequest {
             model: "m".into(),
-            system: None,
             messages: vec![Message::user("hi")],
-            ephemeral_tail: Vec::new(),
-            prompt_cache_key: None,
-            tools: Vec::new(),
-            params: Default::default(),
-            attempt: Default::default(),
-            reprojection_attempt: 0,
-            overflow_compaction_attempt: 0,
+            ..Default::default()
         },
         |_req| {
             Box::pin(async move {
@@ -823,15 +816,7 @@ fn middleware_next_limit_rewrite_validator_and_report() {
     let fut = registry.run_model_call(
         ModelRequest {
             model: "allowed".into(),
-            system: None,
-            messages: Vec::new(),
-            ephemeral_tail: Vec::new(),
-            prompt_cache_key: None,
-            tools: Vec::new(),
-            params: Default::default(),
-            attempt: Default::default(),
-            reprojection_attempt: 0,
-            overflow_compaction_attempt: 0,
+            ..Default::default()
         },
         |_req| panic!("terminal must not run after rewrite rejection"),
     );

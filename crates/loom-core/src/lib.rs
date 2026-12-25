@@ -87,7 +87,9 @@ pub use nested_tool::{
     NestedCallParent, NestedToolCall, NestedToolCallRecord, NestedToolLimits, NestedToolRequest,
     NestedToolStatus, NestedToolTracker, ensure_not_cancelled,
 };
-pub use normalize::normalize_request_messages;
+pub use normalize::{
+    normalize_ephemeral_tail, normalize_ephemeral_tail_with_meta, normalize_request_messages,
+};
 pub use observability::{
     ObservabilityRecord, ObservabilitySink, REDACTED_VALUE, SPAN_AGENT_INVOCATION, SPAN_AGENT_STEP,
     SPAN_EXTENSION_CALLBACK, SPAN_HOOK_DISPATCH, SPAN_MIDDLEWARE_CALL, SPAN_MODEL_ATTEMPT,
@@ -104,7 +106,8 @@ pub use projector::{
 };
 pub use prompt::{PromptDiff, PromptSection, SystemPrompt};
 pub use provider::{
-    ModelParams, ModelProvider, ModelRequest, ModelStream, ThinkingConfig, ToolChoice,
+    EphemeralItemMeta, ModelParams, ModelProvider, ModelRequest, ModelStream, ThinkingConfig,
+    ToolChoice,
 };
 pub use retry::{RetryConfig, RetryMiddleware, backoff_delay};
 pub use run::{RunHandle, SteerHandle};

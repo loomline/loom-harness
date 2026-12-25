@@ -21,20 +21,23 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use loom_compaction::{
-    CHARS_PER_TOKEN_ESTIMATE, DEFAULT_S3_MAX_TOKENS, DEFAULT_S3_RETRIEVAL_MAX_TOKENS,
-    estimate_content_tokens, media_token_estimate,
+    DEFAULT_S3_MAX_TOKENS, DEFAULT_S3_RETRIEVAL_MAX_TOKENS, estimate_content_tokens,
+    estimate_messages_tokens,
 };
 use loom_core::{
-    ContentBlock, ContextItem, Hook, LoomError, Message, MessageProvenance, ModelRequest, Verdict,
+    ContentBlock, ContextItem, EphemeralItemMeta, Hook, LoomError, Message, MessageProvenance,
+    ModelRequest, Verdict, normalize_ephemeral_tail_with_meta,
 };
 use serde::{Deserialize, Serialize};
 
 use super::anti_loop::PRIORITY_ANTI_LOOP;
 use super::epoch::sha256_hex;
 use super::projector::RuntimeRequestProjector;
-use super::provenance::ProvenanceFormatter;
-
-const S3_TRUNCATION_MARKER: &str = "\n...[s3 truncated]";
+use super::provenance::{ProvenanceFormatter, format_unformatted_s2_message};
+use super::s3_compress::{
+    compress_plan_blocks_to_tokens, compress_plan_message_to_formatted_tokens,
+    formatted_message_tokens, truncate_blocks_to_tokens, truncate_message_to_formatted_tokens,
+};
 
 /// Configuration for [`S3BudgetGate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,14 +127,63 @@ impl S3BudgetGate {
     /// deriving priority and deduplication keys from each message's
     /// [`MessageProvenance`].
     pub fn apply_messages(&self, messages: &mut Vec<Message>) -> S3GateStats {
+        self.apply_messages_with_meta_and_formatter(messages, &mut Vec::new(), None)
+    }
+
+    /// Enforce S3 budgeting on `request.ephemeral_tail` while honoring
+    /// preserved [`EphemeralItemMeta`] (`priority`, `dedupe_key`,
+    /// `estimated_tokens`) and accounting for [`ProvenanceFormatter`] envelope
+    /// overhead and closing-delimiter escaping.
+    pub fn apply_request(
+        &self,
+        request: &mut ModelRequest,
+        formatter: Option<&dyn ProvenanceFormatter>,
+    ) -> S3GateStats {
+        self.apply_messages_with_meta_and_formatter(
+            &mut request.ephemeral_tail,
+            &mut request.ephemeral_tail_meta,
+            formatter,
+        )
+    }
+
+    /// Enforce S3 budgeting on `messages` with optional preserved
+    /// [`EphemeralItemMeta`] and optional [`ProvenanceFormatter`].
+    pub fn apply_messages_with_meta_and_formatter(
+        &self,
+        messages: &mut Vec<Message>,
+        meta: &mut Vec<EphemeralItemMeta>,
+        formatter: Option<&dyn ProvenanceFormatter>,
+    ) -> S3GateStats {
+        normalize_ephemeral_tail_with_meta(messages, meta);
         if messages.is_empty() {
+            meta.clear();
             return S3GateStats::default();
         }
         if !self.config.enabled {
-            let estimated_tokens = messages
+            let matched = reconcile_ephemeral_meta(messages, meta);
+            if let Some(fmt) = formatter {
+                for msg in messages.iter_mut() {
+                    fmt.format_s3_message(msg);
+                }
+            }
+            *meta = messages
                 .iter()
-                .map(|msg| estimate_content_tokens(&msg.content))
-                .sum();
+                .zip(matched)
+                .map(|(msg, item_meta)| {
+                    let (priority, dedupe_key) = match item_meta {
+                        Some((m, _)) => (m.priority, m.dedupe_key),
+                        None => (priority_for_provenance(msg.provenance.as_ref()), None),
+                    };
+                    EphemeralItemMeta {
+                        priority,
+                        dedupe_key,
+                        estimated_tokens: Some(estimate_content_tokens(&msg.content)),
+                        content_digest: content_blocks_digest(&msg.content),
+                        provenance: msg.provenance.clone(),
+                    }
+                })
+                .collect();
+            let estimated_tokens = estimate_messages_tokens(messages);
             return S3GateStats {
                 estimated_tokens,
                 trimmed_count: 0,
@@ -139,15 +191,35 @@ impl S3BudgetGate {
             };
         }
 
+        let matched_meta = reconcile_ephemeral_meta(messages, meta);
+        let initial_count = messages.len();
         let entries: Vec<S3Entry<Message>> = std::mem::take(messages)
             .into_iter()
+            .zip(matched_meta)
             .enumerate()
-            .map(|(original_index, msg)| {
-                let priority = priority_for_provenance(msg.provenance.as_ref());
+            .map(|(original_index, (msg, item_meta))| {
+                let (priority, explicit_dedupe, explicit_tokens) = match item_meta {
+                    Some((m, content_unchanged)) => (
+                        m.priority,
+                        m.dedupe_key,
+                        if content_unchanged {
+                            m.estimated_tokens
+                        } else {
+                            None
+                        },
+                    ),
+                    None => (priority_for_provenance(msg.provenance.as_ref()), None, None),
+                };
                 let category = classify_entry(priority, msg.provenance.as_ref());
-                let dedupe_key = singleton_dedupe_key(msg.provenance.as_ref());
+                let dedupe_key =
+                    explicit_dedupe.or_else(|| singleton_dedupe_key(msg.provenance.as_ref()));
                 let content_digest = content_blocks_digest(&msg.content);
-                let tokens = estimate_content_tokens(&msg.content);
+                let actual_formatted = formatted_message_tokens(&msg, formatter);
+                // Respect caller-supplied `estimated_tokens` for scheduling
+                // when larger than actual, while never letting an item
+                // under-report below its real post-formatter token count.
+                let tokens =
+                    explicit_tokens.map_or(actual_formatted, |est| est.max(actual_formatted));
                 S3Entry {
                     original_index,
                     priority,
@@ -161,13 +233,60 @@ impl S3BudgetGate {
             })
             .collect();
 
-        let (kept, stats) = run_gate(
+        let (mut kept, mut stats) = run_gate(
             entries,
             self.config,
-            |msg| &mut msg.content,
+            |msg, target| truncate_message_to_formatted_tokens(msg, target, formatter),
+            |msg, target| compress_plan_message_to_formatted_tokens(msg, target, formatter),
+            |msg| formatted_message_tokens(msg, formatter),
             |_msg, _new_tokens| {},
         );
+
+        // Apply the provenance formatter to surviving entries now that raw
+        // bodies are sized to fit with their envelopes.
+        if let Some(fmt) = formatter {
+            for entry in &mut kept {
+                fmt.format_s3_message(&mut entry.payload);
+                entry.tokens = estimate_content_tokens(&entry.payload.content);
+            }
+        }
+
+        // Secondary convergence pass: if the actual formatted total still
+        // exceeds `max_tokens` (for example under a non-monotonic custom
+        // formatter), drop lowest-priority / oldest entries until the real
+        // formatted token count is strictly `<= max_tokens`.
+        while !kept.is_empty()
+            && estimate_messages_tokens(&kept.iter().map(|e| e.payload.clone()).collect::<Vec<_>>())
+                > self.config.max_tokens
+        {
+            if let Some((drop_idx, _)) = kept
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| (e.priority, e.original_index))
+            {
+                kept.remove(drop_idx);
+            } else {
+                break;
+            }
+        }
+
+        kept.sort_by_key(|entry| entry.original_index);
+        let surviving_trimmed = kept.iter().filter(|entry| entry.was_trimmed).count();
+        let surviving_meta: Vec<EphemeralItemMeta> = kept
+            .iter()
+            .map(|entry| EphemeralItemMeta {
+                priority: entry.priority,
+                dedupe_key: entry.dedupe_key.clone(),
+                estimated_tokens: Some(entry.tokens),
+                content_digest: content_blocks_digest(&entry.payload.content),
+                provenance: entry.payload.provenance.clone(),
+            })
+            .collect();
         *messages = kept.into_iter().map(|entry| entry.payload).collect();
+        *meta = surviving_meta;
+        stats.estimated_tokens = estimate_messages_tokens(messages);
+        stats.trimmed_count = surviving_trimmed;
+        stats.dropped_count = initial_count.saturating_sub(messages.len());
         stats
     }
 
@@ -203,9 +322,8 @@ impl S3BudgetGate {
                     .clone()
                     .or_else(|| singleton_dedupe_key(Some(&item.provenance)));
                 let content_digest = content_blocks_digest(&item.content);
-                let tokens = item
-                    .estimated_tokens
-                    .unwrap_or_else(|| estimate_content_tokens(&item.content));
+                let actual = estimate_content_tokens(&item.content);
+                let tokens = item.estimated_tokens.map_or(actual, |est| est.max(actual));
                 S3Entry {
                     original_index,
                     priority,
@@ -222,7 +340,9 @@ impl S3BudgetGate {
         let (kept, stats) = run_gate(
             entries,
             self.config,
-            |item| &mut item.content,
+            |item, target| truncate_blocks_to_tokens(&mut item.content, target),
+            |item, target| compress_plan_blocks_to_tokens(&mut item.content, target),
+            |item| estimate_content_tokens(&item.content),
             |item, new_tokens| {
                 item.estimated_tokens = Some(new_tokens);
             },
@@ -230,6 +350,91 @@ impl S3BudgetGate {
         *items = kept.into_iter().map(|entry| entry.payload).collect();
         stats
     }
+}
+
+/// Match each message in `ephemeral_tail` against preserved
+/// [`EphemeralItemMeta`] entries, returning `(meta, content_unchanged)` per
+/// message even if earlier hooks filtered, reordered, edited, or appended to
+/// `ephemeral_tail`.
+fn reconcile_ephemeral_meta(
+    messages: &[Message],
+    meta: &[EphemeralItemMeta],
+) -> Vec<Option<(EphemeralItemMeta, bool)>> {
+    if meta.is_empty() {
+        return vec![None; messages.len()];
+    }
+    let mut used = vec![false; meta.len()];
+    let mut matched = vec![None; messages.len()];
+    let digests: Vec<String> = messages
+        .iter()
+        .map(|msg| content_blocks_digest(&msg.content))
+        .collect();
+
+    // Pass 1: exact same-index match on `(content_digest, provenance)`.
+    if meta.len() == messages.len() {
+        for i in 0..messages.len() {
+            if meta[i].content_digest == digests[i] && meta[i].provenance == messages[i].provenance
+            {
+                used[i] = true;
+                matched[i] = Some((meta[i].clone(), true));
+            }
+        }
+    }
+
+    // Pass 2: exact `(content_digest, provenance)` match anywhere (handles
+    // hooks that filtered or reordered `ephemeral_tail`).
+    for i in 0..messages.len() {
+        if matched[i].is_some() {
+            continue;
+        }
+        if let Some(meta_idx) = meta.iter().enumerate().position(|(idx, m)| {
+            !used[idx] && m.content_digest == digests[i] && m.provenance == messages[i].provenance
+        }) {
+            used[meta_idx] = true;
+            matched[i] = Some((meta[meta_idx].clone(), true));
+        }
+    }
+
+    // Pass 3: same-index provenance match when a hook edited message content in
+    // place (keep priority + dedupe_key, invalidate stale `estimated_tokens`).
+    if meta.len() == messages.len() {
+        for i in 0..messages.len() {
+            if matched[i].is_none() && !used[i] && meta[i].provenance == messages[i].provenance {
+                used[i] = true;
+                matched[i] = Some((meta[i].clone(), false));
+            }
+        }
+    }
+
+    // Pass 4: when sibling items were added, removed, or dropped by
+    // normalization (`meta.len() != messages.len()`), match any remaining
+    // message whose provenance uniquely matches a single unused metadata entry
+    // (preserving explicit `priority` and `dedupe_key` while invalidating stale
+    // `estimated_tokens`).
+    for i in 0..messages.len() {
+        if matched[i].is_some() {
+            continue;
+        }
+        let Some(prov) = messages[i].provenance.as_ref() else {
+            continue;
+        };
+        let matching_msgs = (0..messages.len())
+            .filter(|&j| matched[j].is_none() && messages[j].provenance.as_ref() == Some(prov))
+            .count();
+        let matching_metas: Vec<usize> = meta
+            .iter()
+            .enumerate()
+            .filter(|(idx, m)| !used[*idx] && m.provenance.as_ref() == Some(prov))
+            .map(|(idx, _)| idx)
+            .collect();
+        if matching_msgs == 1 && matching_metas.len() == 1 {
+            let meta_idx = matching_metas[0];
+            used[meta_idx] = true;
+            matched[i] = Some((meta[meta_idx].clone(), false));
+        }
+    }
+
+    matched
 }
 
 /// Derive a deterministic, provider-safe prompt-cache routing key from
@@ -324,14 +529,19 @@ struct S3Entry<T> {
     payload: T,
 }
 
-fn run_gate<T, FBlocks, FTokens>(
+fn run_gate<T, FTrunc, FPlan, FMeasure, FTokens>(
     mut entries: Vec<S3Entry<T>>,
     config: S3BudgetConfig,
-    mut blocks_mut: FBlocks,
+    mut truncate_entry: FTrunc,
+    mut compress_plan_entry: FPlan,
+    mut measure_tokens: FMeasure,
     mut update_tokens: FTokens,
 ) -> (Vec<S3Entry<T>>, S3GateStats)
 where
-    FBlocks: FnMut(&mut T) -> &mut Vec<ContentBlock>,
+    T: Clone + PartialEq,
+    FTrunc: FnMut(&mut T, usize) -> bool,
+    FPlan: FnMut(&mut T, usize) -> bool,
+    FMeasure: FnMut(&T) -> usize,
     FTokens: FnMut(&mut T, usize),
 {
     let initial_count = entries.len();
@@ -366,7 +576,8 @@ where
             &mut entries,
             S3Category::Retrieval,
             excess,
-            &mut blocks_mut,
+            &mut truncate_entry,
+            &mut measure_tokens,
             &mut update_tokens,
         );
     }
@@ -379,7 +590,8 @@ where
             &mut entries,
             S3Category::Retrieval,
             current - config.max_tokens,
-            &mut blocks_mut,
+            &mut truncate_entry,
+            &mut measure_tokens,
             &mut update_tokens,
         );
     }
@@ -389,20 +601,22 @@ where
             &mut entries,
             S3Category::Standard,
             current - config.max_tokens,
-            &mut blocks_mut,
+            &mut truncate_entry,
+            &mut measure_tokens,
             &mut update_tokens,
         );
     }
 
-    // Step 4: If still over total budget, trim (and drop only if exhausted)
-    // plan items (`plan_context`).
+    // Step 4: If still over total budget, compress plan / structured-summary
+    // items to a 1-line summary + preserved handle before dropping.
     let current = total_tokens(&entries);
     if current > config.max_tokens {
-        trim_or_drop_category(
+        compress_or_drop_plan_category(
             &mut entries,
-            S3Category::Plan,
             current - config.max_tokens,
-            &mut blocks_mut,
+            config.max_tokens,
+            &mut compress_plan_entry,
+            &mut measure_tokens,
             &mut update_tokens,
         );
     }
@@ -415,7 +629,8 @@ where
         trim_goal_items_to_budget(
             &mut entries,
             config.max_tokens,
-            &mut blocks_mut,
+            &mut truncate_entry,
+            &mut measure_tokens,
             &mut update_tokens,
         );
     }
@@ -525,14 +740,17 @@ fn drop_category_until<T>(entries: &mut Vec<S3Entry<T>>, category: S3Category, m
     });
 }
 
-fn trim_or_drop_category<T, FBlocks, FTokens>(
+fn trim_or_drop_category<T, FTrunc, FMeasure, FTokens>(
     entries: &mut Vec<S3Entry<T>>,
     category: S3Category,
     mut excess: usize,
-    blocks_mut: &mut FBlocks,
+    truncate_entry: &mut FTrunc,
+    measure_tokens: &mut FMeasure,
     update_tokens: &mut FTokens,
 ) where
-    FBlocks: FnMut(&mut T) -> &mut Vec<ContentBlock>,
+    T: Clone + PartialEq,
+    FTrunc: FnMut(&mut T, usize) -> bool,
+    FMeasure: FnMut(&T) -> usize,
     FTokens: FnMut(&mut T, usize),
 {
     if excess == 0 {
@@ -557,18 +775,24 @@ fn trim_or_drop_category<T, FBlocks, FTokens>(
             excess = excess.saturating_sub(item_tokens);
         } else {
             let target_tokens = item_tokens - excess;
-            let blocks = blocks_mut(&mut entries[idx].payload);
-            if truncate_blocks_to_tokens(blocks, target_tokens) {
-                let new_tokens = estimate_content_tokens(blocks).min(target_tokens);
-                let saved = item_tokens.saturating_sub(new_tokens);
-                entries[idx].tokens = new_tokens;
-                entries[idx].was_trimmed = true;
-                update_tokens(&mut entries[idx].payload, new_tokens);
-                excess = excess.saturating_sub(saved);
-            } else {
-                drop_flags[idx] = true;
-                excess = excess.saturating_sub(item_tokens);
+            let mut probe = entries[idx].payload.clone();
+            if truncate_entry(&mut probe, target_tokens) {
+                let new_tokens = measure_tokens(&probe);
+                if new_tokens <= target_tokens {
+                    let changed = probe != entries[idx].payload;
+                    let saved = item_tokens.saturating_sub(new_tokens);
+                    entries[idx].payload = probe;
+                    entries[idx].tokens = new_tokens;
+                    if changed {
+                        entries[idx].was_trimmed = true;
+                    }
+                    update_tokens(&mut entries[idx].payload, new_tokens);
+                    excess = excess.saturating_sub(saved);
+                    continue;
+                }
             }
+            drop_flags[idx] = true;
+            excess = excess.saturating_sub(item_tokens);
         }
     }
 
@@ -580,47 +804,109 @@ fn trim_or_drop_category<T, FBlocks, FTokens>(
     });
 }
 
-/// Water-filling cap for Step 5 (`GoalOrError`): compute the highest per-item
-/// ceiling `cap` such that `sum(min(tokens_i, cap)) <= max_tokens`, then
-/// truncate only items above `cap` so small critical goals/blockers remain
-/// untouched while oversized items shrink to fit.
-fn trim_goal_items_to_budget<T, FBlocks, FTokens>(
+/// Step 4 dedicated compression for `S3Category::Plan` items:
+/// Pass 4a probes 1-line summary + preserved handle compression transactionally
+/// (leaving the entry intact on failure); Pass 4b shrinks further or drops
+/// lowest-priority plan items only if total still exceeds `max_tokens`.
+fn compress_or_drop_plan_category<T, FPlan, FMeasure, FTokens>(
     entries: &mut Vec<S3Entry<T>>,
+    mut excess: usize,
     max_tokens: usize,
-    blocks_mut: &mut FBlocks,
+    compress_plan_entry: &mut FPlan,
+    measure_tokens: &mut FMeasure,
     update_tokens: &mut FTokens,
 ) where
-    FBlocks: FnMut(&mut T) -> &mut Vec<ContentBlock>,
+    T: Clone + PartialEq,
+    FPlan: FnMut(&mut T, usize) -> bool,
+    FMeasure: FnMut(&T) -> usize,
     FTokens: FnMut(&mut T, usize),
 {
-    if entries.is_empty() || total_tokens(entries) <= max_tokens {
+    if excess == 0 {
         return;
     }
+    let mut order: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.category == S3Category::Plan)
+        .map(|(idx, _)| idx)
+        .collect();
+    order.sort_by_key(|&idx| (entries[idx].priority, entries[idx].original_index));
 
-    // If there are more items than tokens available in `max_tokens`, drop the
-    // lowest-priority / oldest items first so surviving items get at least 1
-    // token each.
-    if entries.len() > max_tokens {
-        let to_drop = entries.len() - max_tokens;
-        let mut order: Vec<usize> = (0..entries.len()).collect();
-        order.sort_by_key(|&idx| (entries[idx].priority, entries[idx].original_index));
-        let mut drop_flags = vec![false; entries.len()];
-        for &idx in order.iter().take(to_drop) {
-            drop_flags[idx] = true;
+    let mut drop_flags = vec![false; entries.len()];
+
+    // Pass 4a: transactionally probe 1-line summary + preserved handle
+    // compression first, committing only when it strictly reduces tokens.
+    for &idx in &order {
+        if excess == 0 {
+            break;
         }
-        let mut idx = 0usize;
-        entries.retain(|_| {
-            let keep = !drop_flags[idx];
-            idx += 1;
-            keep
-        });
-        if total_tokens(entries) <= max_tokens {
-            return;
+        let item_tokens = entries[idx].tokens;
+        let target_tokens = if item_tokens > excess {
+            item_tokens - excess
+        } else {
+            item_tokens.saturating_sub(1).min(max_tokens.min(120))
+        };
+        if target_tokens == 0 {
+            continue;
+        }
+        let mut probe = entries[idx].payload.clone();
+        if compress_plan_entry(&mut probe, target_tokens) {
+            let new_tokens = measure_tokens(&probe);
+            if new_tokens < item_tokens && new_tokens <= target_tokens {
+                let changed = probe != entries[idx].payload;
+                let saved = item_tokens.saturating_sub(new_tokens);
+                entries[idx].payload = probe;
+                entries[idx].tokens = new_tokens;
+                if changed {
+                    entries[idx].was_trimmed = true;
+                }
+                update_tokens(&mut entries[idx].payload, new_tokens);
+                excess = excess.saturating_sub(saved);
+            }
         }
     }
 
-    // Water-filling: sort item sizes ascending to find the uniform cap for
-    // oversized items.
+    // Pass 4b: if still over budget after compression, shrink further or drop.
+    for idx in order {
+        if excess == 0 {
+            break;
+        }
+        let item_tokens = entries[idx].tokens;
+        if item_tokens <= excess {
+            drop_flags[idx] = true;
+            excess = excess.saturating_sub(item_tokens);
+        } else {
+            let target_tokens = item_tokens - excess;
+            let mut probe = entries[idx].payload.clone();
+            if compress_plan_entry(&mut probe, target_tokens) {
+                let new_tokens = measure_tokens(&probe);
+                if new_tokens <= target_tokens {
+                    let changed = probe != entries[idx].payload;
+                    let saved = item_tokens.saturating_sub(new_tokens);
+                    entries[idx].payload = probe;
+                    entries[idx].tokens = new_tokens;
+                    if changed {
+                        entries[idx].was_trimmed = true;
+                    }
+                    update_tokens(&mut entries[idx].payload, new_tokens);
+                    excess = excess.saturating_sub(saved);
+                    continue;
+                }
+            }
+            drop_flags[idx] = true;
+            excess = excess.saturating_sub(item_tokens);
+        }
+    }
+
+    let mut idx = 0usize;
+    entries.retain(|_| {
+        let keep = !drop_flags[idx];
+        idx += 1;
+        keep
+    });
+}
+
+fn compute_water_filling_cap<T>(entries: &[S3Entry<T>], max_tokens: usize) -> usize {
     let mut sorted_sizes: Vec<usize> = entries.iter().map(|entry| entry.tokens).collect();
     sorted_sizes.sort_unstable();
     let mut remaining_budget = max_tokens;
@@ -635,112 +921,92 @@ fn trim_goal_items_to_budget<T, FBlocks, FTokens>(
             break;
         }
     }
+    cap
+}
 
-    let mut drop_flags = vec![false; entries.len()];
-    for (idx, entry) in entries.iter_mut().enumerate() {
-        if entry.tokens > cap {
-            let blocks = blocks_mut(&mut entry.payload);
-            if truncate_blocks_to_tokens(blocks, cap) {
-                let new_tokens = estimate_content_tokens(blocks).min(cap);
-                entry.tokens = new_tokens;
-                entry.was_trimmed = true;
-                update_tokens(&mut entry.payload, new_tokens);
-            } else {
+/// Water-filling cap for Step 5 (`GoalOrError`): compute the highest per-item
+/// ceiling `cap` such that `sum(min(tokens_i, cap)) <= max_tokens`. Probes
+/// truncation non-destructively; if any remaining item cannot fit in `cap`
+/// (e.g. `cap` < provenance envelope overhead), drops ONLY the single lowest
+/// `(priority, original_index)` item and recomputes water-filling iteratively
+/// so highest-priority goals survive intact.
+fn trim_goal_items_to_budget<T, FTrunc, FMeasure, FTokens>(
+    entries: &mut Vec<S3Entry<T>>,
+    max_tokens: usize,
+    truncate_entry: &mut FTrunc,
+    measure_tokens: &mut FMeasure,
+    update_tokens: &mut FTokens,
+) where
+    T: Clone + PartialEq,
+    FTrunc: FnMut(&mut T, usize) -> bool,
+    FMeasure: FnMut(&T) -> usize,
+    FTokens: FnMut(&mut T, usize),
+{
+    loop {
+        if entries.is_empty() || total_tokens(entries) <= max_tokens {
+            return;
+        }
+
+        if entries.len() > max_tokens {
+            let to_drop = entries.len() - max_tokens;
+            let mut order: Vec<usize> = (0..entries.len()).collect();
+            order.sort_by_key(|&idx| (entries[idx].priority, entries[idx].original_index));
+            let mut drop_flags = vec![false; entries.len()];
+            for &idx in order.iter().take(to_drop) {
                 drop_flags[idx] = true;
             }
+            let mut idx = 0usize;
+            entries.retain(|_| {
+                let keep = !drop_flags[idx];
+                idx += 1;
+                keep
+            });
+            continue;
         }
-    }
 
-    let mut idx = 0usize;
-    entries.retain(|_| {
-        let keep = !drop_flags[idx];
-        idx += 1;
-        keep
-    });
-}
+        let cap = compute_water_filling_cap(entries, max_tokens);
+        let mut staged: Vec<Option<(T, usize, bool)>> = Vec::with_capacity(entries.len());
+        let mut all_fit = true;
 
-/// Truncate `blocks` in place so `estimate_content_tokens(blocks) <= target_tokens`.
-/// Returns `false` if no content can fit within `target_tokens` (caller should
-/// drop the entry instead).
-fn truncate_blocks_to_tokens(blocks: &mut Vec<ContentBlock>, target_tokens: usize) -> bool {
-    let max_chars = target_tokens.saturating_mul(CHARS_PER_TOKEN_ESTIMATE);
-    if max_chars == 0 {
-        blocks.clear();
-        return false;
-    }
-
-    let marker_chars = S3_TRUNCATION_MARKER.chars().count();
-    let mut remaining_chars = max_chars;
-    let mut out = Vec::with_capacity(blocks.len());
-
-    for block in blocks.drain(..) {
-        if remaining_chars == 0 {
-            break;
-        }
-        match block {
-            ContentBlock::Text { text } => {
-                let len = text.chars().count();
-                if len <= remaining_chars {
-                    remaining_chars -= len;
-                    out.push(ContentBlock::Text { text });
-                } else {
-                    out.push(ContentBlock::Text {
-                        text: truncate_text(&text, remaining_chars, marker_chars),
-                    });
-                    remaining_chars = 0;
+        for entry in entries.iter() {
+            if entry.tokens > cap {
+                let mut probe = entry.payload.clone();
+                if truncate_entry(&mut probe, cap) {
+                    let new_tokens = measure_tokens(&probe);
+                    if new_tokens <= cap {
+                        let changed = probe != entry.payload;
+                        staged.push(Some((probe, new_tokens, changed)));
+                        continue;
+                    }
                 }
-            }
-            ContentBlock::Hint { hint } => {
-                let len = hint.chars().count();
-                if len <= remaining_chars {
-                    remaining_chars -= len;
-                    out.push(ContentBlock::Hint { hint });
-                } else {
-                    out.push(ContentBlock::Hint {
-                        hint: truncate_text(&hint, remaining_chars, marker_chars),
-                    });
-                    remaining_chars = 0;
-                }
-            }
-            other => {
-                let block_chars = single_block_chars(&other);
-                if block_chars <= remaining_chars {
-                    remaining_chars -= block_chars;
-                    out.push(other);
-                }
+                all_fit = false;
+                break;
+            } else {
+                staged.push(None);
             }
         }
-    }
 
-    *blocks = out;
-    !blocks.is_empty()
-}
-
-fn truncate_text(text: &str, max_chars: usize, marker_chars: usize) -> String {
-    if max_chars <= marker_chars {
-        return text.chars().take(max_chars).collect();
-    }
-    let head_chars = max_chars - marker_chars;
-    let mut out: String = text.chars().take(head_chars).collect();
-    out.push_str(S3_TRUNCATION_MARKER);
-    out
-}
-
-fn single_block_chars(block: &ContentBlock) -> usize {
-    match block {
-        ContentBlock::Text { text } => text.chars().count(),
-        ContentBlock::Thinking { thinking, .. } => thinking.chars().count(),
-        ContentBlock::ToolCall {
-            name, arguments, ..
-        } => name.chars().count() + arguments.to_string().chars().count(),
-        ContentBlock::ToolResult { content, .. } => content.iter().map(single_block_chars).sum(),
-        ContentBlock::Media { kind, .. } => {
-            media_token_estimate(kind).saturating_mul(CHARS_PER_TOKEN_ESTIMATE)
+        if all_fit {
+            for (entry, update) in entries.iter_mut().zip(staged) {
+                if let Some((payload, new_tokens, changed)) = update {
+                    entry.payload = payload;
+                    entry.tokens = new_tokens;
+                    if changed {
+                        entry.was_trimmed = true;
+                    }
+                    update_tokens(&mut entry.payload, new_tokens);
+                }
+            }
+            return;
         }
-        ContentBlock::Hint { hint } => hint.chars().count(),
-        ContentBlock::Custom { kind, data } => {
-            kind.chars().count() + data.to_string().chars().count()
-        }
+
+        let drop_idx = entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| (e.priority, e.original_index))
+            .map(|(idx, _)| idx)
+            .expect("entries is non-empty");
+        entries.remove(drop_idx);
     }
 }
 
@@ -792,17 +1058,23 @@ impl Hook for RuntimeRequestHook {
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         let s3_config = *self.s3_budget.lock().unwrap_or_else(|e| e.into_inner());
-        let stats = S3BudgetGate::new(s3_config).apply_messages(&mut request.ephemeral_tail);
-        if let Some(formatter) = self
+        let formatter = self
             .provenance_formatter
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            for message in &mut request.ephemeral_tail {
-                formatter.format_s3_message(message);
+            .clone();
+
+        // Format any explicitly untrusted S2 messages not already wrapped
+        // during `RuntimeRequestProjector::project` (e.g. injected by
+        // `transform_context` or when a custom `RequestProjector` is active).
+        let already_formatted_s2 = self.request_projector.take_formatted_s2_digests();
+        if let Some(fmt) = formatter.as_deref() {
+            for message in &mut request.messages {
+                format_unformatted_s2_message(message, fmt, &already_formatted_s2);
             }
         }
+
+        let stats = S3BudgetGate::new(s3_config).apply_request(request, formatter.as_deref());
         self.request_projector.record_s3_stats(stats);
 
         if self.prompt_cache_enabled && request.prompt_cache_key.is_none() {
@@ -820,211 +1092,5 @@ impl Hook for RuntimeRequestHook {
 }
 
 #[cfg(test)]
-mod tests {
-    use loom_core::{ContextTrust, Role};
-
-    use super::*;
-
-    fn prov(source: &str, kind: &str) -> MessageProvenance {
-        MessageProvenance {
-            source: source.to_string(),
-            trust: ContextTrust::Untrusted,
-            kind: kind.to_string(),
-        }
-    }
-
-    fn text_of(msg: &Message) -> String {
-        msg.content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("")
-    }
-
-    fn tokens_text(tokens: usize, fill: char) -> String {
-        fill.to_string()
-            .repeat(tokens.saturating_mul(CHARS_PER_TOKEN_ESTIMATE))
-    }
-
-    #[test]
-    fn dedupe_keeps_latest_or_highest_priority_and_preserves_distinct_explicit_keys() {
-        let gate = S3BudgetGate::default();
-        let mut items = vec![
-            ContextItem::new(
-                vec![ContentBlock::text("reminder v1")],
-                prov("ext:a", "reminder"),
-            )
-            .with_priority(ContextItem::PRIORITY_REMINDER),
-            ContextItem::new(
-                vec![ContentBlock::text("reminder v2")],
-                prov("ext:a", "reminder"),
-            )
-            .with_priority(ContextItem::PRIORITY_REMINDER),
-            // Distinct explicit dedupe_key with same (source, kind) survives.
-            ContextItem::new(
-                vec![ContentBlock::text("retrieval 1")],
-                prov("ext:mem", "retrieval"),
-            )
-            .with_priority(ContextItem::PRIORITY_RETRIEVAL)
-            .with_dedupe_key("mem:1"),
-            ContextItem::new(
-                vec![ContentBlock::text("retrieval 2")],
-                prov("ext:mem", "retrieval"),
-            )
-            .with_priority(ContextItem::PRIORITY_RETRIEVAL)
-            .with_dedupe_key("mem:2"),
-            // Identical content with higher priority wins over lower priority.
-            ContextItem::new(
-                vec![ContentBlock::text("shared body")],
-                prov("ext:goal", "goal_objective"),
-            )
-            .with_priority(ContextItem::PRIORITY_GOAL),
-            ContextItem::new(
-                vec![ContentBlock::text("shared body")],
-                prov("ext:dup", "reminder"),
-            )
-            .with_priority(ContextItem::PRIORITY_REMINDER),
-        ];
-
-        let stats = gate.apply_items(&mut items);
-        assert_eq!(stats.dropped_count, 2);
-        assert_eq!(stats.trimmed_count, 0);
-        assert_eq!(items.len(), 4);
-        assert!(matches!(
-            &items[0].content[0],
-            ContentBlock::Text { text } if text == "reminder v2"
-        ));
-        assert_eq!(items[1].dedupe_key.as_deref(), Some("mem:1"));
-        assert_eq!(items[2].dedupe_key.as_deref(), Some("mem:2"));
-        assert_eq!(items[3].priority, ContextItem::PRIORITY_GOAL);
-    }
-
-    #[test]
-    fn five_step_hierarchy_evicts_reminders_caps_retrieval_trims_plan_preserves_goal() {
-        let gate = S3BudgetGate::default(); // max=2000, retrieval=600
-        let mut messages = vec![
-            Message::new(
-                Role::User,
-                vec![ContentBlock::text(tokens_text(1_000, 'r'))],
-            )
-            .with_provenance(prov("ext:rem", "reminder")),
-            Message::new(
-                Role::User,
-                vec![ContentBlock::text(tokens_text(1_000, 'm'))],
-            )
-            .with_provenance(prov("ext:mem", "retrieval")),
-            Message::new(
-                Role::User,
-                vec![ContentBlock::text(tokens_text(1_500, 'p'))],
-            )
-            .with_provenance(prov("host:plan", "plan_context")),
-            Message::new(
-                Role::User,
-                vec![ContentBlock::text(tokens_text(1_200, 'g'))],
-            )
-            .with_provenance(prov("ext:goal", "goal_objective")),
-        ];
-
-        let stats = gate.apply_messages(&mut messages);
-        assert!(stats.estimated_tokens <= 2_000);
-        assert_eq!(stats.dropped_count, 2, "reminder and retrieval dropped");
-        assert_eq!(stats.trimmed_count, 1, "plan truncated to fit");
-        assert_eq!(messages.len(), 2);
-        assert_eq!(
-            messages[0].provenance.as_ref().unwrap().kind,
-            "plan_context"
-        );
-        assert_eq!(estimate_content_tokens(&messages[0].content), 800);
-        assert!(text_of(&messages[0]).ends_with(S3_TRUNCATION_MARKER));
-        assert_eq!(
-            messages[1].provenance.as_ref().unwrap().kind,
-            "goal_objective"
-        );
-        assert_eq!(estimate_content_tokens(&messages[1].content), 1_200);
-    }
-
-    #[test]
-    fn step_five_water_filling_preserves_small_goal_when_error_item_exceeds_budget() {
-        let gate = S3BudgetGate::new(S3BudgetConfig::new(2_000, 600));
-        let mut messages = vec![
-            Message::new(Role::User, vec![ContentBlock::text(tokens_text(100, 'g'))])
-                .with_provenance(prov("ext:goal", "goal_objective")),
-            Message::new(
-                Role::User,
-                vec![ContentBlock::text(tokens_text(2_500, 'e'))],
-            )
-            .with_provenance(prov("runtime:err", "error_evidence")),
-        ];
-
-        let stats = gate.apply_messages(&mut messages);
-        assert_eq!(stats.estimated_tokens, 2_000);
-        assert_eq!(stats.dropped_count, 0);
-        assert_eq!(stats.trimmed_count, 1);
-        assert_eq!(messages.len(), 2);
-        assert_eq!(estimate_content_tokens(&messages[0].content), 100);
-        assert_eq!(estimate_content_tokens(&messages[1].content), 1_900);
-    }
-
-    #[test]
-    fn disabled_gate_reports_tokens_without_mutating() {
-        let gate = S3BudgetGate::new(S3BudgetConfig::disabled());
-        let mut messages = vec![
-            Message::new(
-                Role::User,
-                vec![ContentBlock::text(tokens_text(3_500, 'x'))],
-            )
-            .with_provenance(prov("ext:rem", "reminder")),
-        ];
-        let stats = gate.apply_messages(&mut messages);
-        assert_eq!(stats.estimated_tokens, 3_500);
-        assert_eq!(stats.trimmed_count, 0);
-        assert_eq!(stats.dropped_count, 0);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(estimate_content_tokens(&messages[0].content), 3_500);
-    }
-
-    #[test]
-    fn apply_messages_keeps_distinct_retrieval_and_extension_items_from_same_source() {
-        let gate = S3BudgetGate::default();
-        let mut messages = vec![
-            Message::new(Role::User, vec![ContentBlock::text("doc A about auth")])
-                .with_provenance(prov("mem:search", "retrieval")),
-            Message::new(Role::User, vec![ContentBlock::text("doc B about cache")])
-                .with_provenance(prov("mem:search", "retrieval")),
-            Message::new(Role::User, vec![ContentBlock::text("doc A about auth")])
-                .with_provenance(prov("mem:search", "retrieval")),
-            Message::new(Role::User, vec![ContentBlock::text("ext note 1")])
-                .with_provenance(prov("extension:demo", "extension_context")),
-            Message::new(Role::User, vec![ContentBlock::text("ext note 2")])
-                .with_provenance(prov("extension:demo", "extension_context")),
-        ];
-
-        let stats = gate.apply_messages(&mut messages);
-        assert_eq!(stats.dropped_count, 1, "only exact duplicate doc A dropped");
-        assert_eq!(messages.len(), 4);
-        let texts: Vec<String> = messages.iter().map(text_of).collect();
-        assert_eq!(
-            texts,
-            vec![
-                "doc B about cache",
-                "doc A about auth",
-                "ext note 1",
-                "ext note 2"
-            ]
-        );
-    }
-
-    #[test]
-    fn deterministic_session_cache_key_is_stable_and_bounded() {
-        let k1 = deterministic_session_cache_key("sess-alpha");
-        let k2 = deterministic_session_cache_key("sess-alpha");
-        let k3 = deterministic_session_cache_key("sess-beta");
-        assert_eq!(k1, k2);
-        assert_ne!(k1, k3);
-        assert!(k1.len() <= 64);
-        assert!(k1.starts_with("session-"));
-    }
-}
+#[path = "s3_budget_tests.rs"]
+mod tests;

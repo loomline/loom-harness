@@ -62,7 +62,7 @@ fn contains_text(message: &Message, text: &str) -> bool {
     message
         .content
         .iter()
-        .any(|block| matches!(block, ContentBlock::Text { text: block_text } if block_text == text))
+        .any(|block| matches!(block, ContentBlock::Text { text: block_text } if block_text.contains(text)))
 }
 
 fn is_plain_user_message(entry: &loom_session::SessionEntry, text: &str) -> bool {

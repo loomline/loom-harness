@@ -5,8 +5,25 @@ use crate::cancellation::CancellationToken;
 use crate::error::LoomError;
 use crate::event::ModelEvent;
 use crate::execution::ModelAttemptContext;
-use crate::message::Message;
+use crate::message::{Message, MessageProvenance};
 use crate::tool::ToolDefinition;
+
+/// Scheduling metadata preserved from a [`crate::hooks::ContextItem`] when
+/// materialized into [`ModelRequest::ephemeral_tail`].
+///
+/// Providers ignore this field and never emit it on the wire; runtime S3
+/// budget gates consume it to honor explicit `priority`, `dedupe_key`, and
+/// `estimated_tokens` without guessing from provenance `kind`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EphemeralItemMeta {
+    pub priority: u8,
+    pub dedupe_key: Option<String>,
+    pub estimated_tokens: Option<usize>,
+    /// SHA-256 hex digest of the materialized `content` blocks, used to
+    /// reconcile metadata if hooks reorder, filter, or edit `ephemeral_tail`.
+    pub content_digest: String,
+    pub provenance: Option<MessageProvenance>,
+}
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ThinkingConfig {
@@ -96,6 +113,11 @@ pub struct ModelRequest {
     /// so provider cache breakpoints stay pinned to S1+S2 and S3 reminders
     /// never interfere with S2 tool-call normalization.
     pub ephemeral_tail: Vec<Message>,
+    /// Preserved scheduling metadata (`priority`, `dedupe_key`,
+    /// `estimated_tokens`) captured from [`crate::hooks::ContextItem`] values
+    /// materialized into `ephemeral_tail`. Never serialized on provider wire
+    /// requests.
+    pub ephemeral_tail_meta: Vec<EphemeralItemMeta>,
     /// Optional deterministic prompt-cache routing key for providers that
     /// support cache-key routing (for example OpenAI Chat and Responses).
     pub prompt_cache_key: Option<String>,

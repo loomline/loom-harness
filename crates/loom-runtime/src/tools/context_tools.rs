@@ -14,13 +14,14 @@ pub use loom_artifacts::ContextHandleRef;
 use loom_artifacts::{
     BlobStore, DEFAULT_CONTEXT_READ_PAGE_BYTES, parse_context_handle_ref, read_artifact_page,
 };
+use loom_compaction::CHARS_PER_TOKEN_ESTIMATE;
 use loom_core::{
     ErrorKind, ResultCompactability, Role, Tool, ToolAnnotations, ToolContext, ToolExposure,
     ToolResult, parse_tool_args,
 };
 use loom_session::{
-    DEFAULT_HISTORY_SEARCH_MAX_RESULTS, DEFAULT_HISTORY_SEARCH_MAX_TOKENS, HistorySearchOptions,
-    SessionStore, read_session_entry_page, search_session_history,
+    DEFAULT_HISTORY_SEARCH_MAX_RESULTS, DEFAULT_HISTORY_SEARCH_MAX_TOKENS, HistorySearchHit,
+    HistorySearchOptions, SessionStore, read_session_entry_page, search_session_history,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -173,6 +174,11 @@ impl Tool for ContextReadTool {
     }
 
     fn parameters(&self) -> Value {
+        let max_page_bytes = if self.default_limit == 0 {
+            DEFAULT_CONTEXT_READ_PAGE_BYTES
+        } else {
+            self.default_limit
+        };
         json!({
             "type": "object",
             "properties": {
@@ -187,8 +193,9 @@ impl Tool for ContextReadTool {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": format!("Maximum bytes to return per page (default {DEFAULT_CONTEXT_READ_PAGE_BYTES})"),
-                    "minimum": 1
+                    "description": format!("Maximum bytes to return per page (default and max {max_page_bytes})"),
+                    "minimum": 1,
+                    "maximum": max_page_bytes
                 }
             },
             "required": ["handle"]
@@ -237,14 +244,14 @@ impl Tool for ContextReadTool {
         }
 
         let offset = args.offset.unwrap_or(0);
-        let default_limit = if self.default_limit == 0 {
+        let max_page_bytes = if self.default_limit == 0 {
             DEFAULT_CONTEXT_READ_PAGE_BYTES
         } else {
             self.default_limit
         };
         let limit = match args.limit {
-            Some(0) | None => default_limit,
-            Some(limit) => limit,
+            Some(0) | None => max_page_bytes,
+            Some(limit) => limit.min(max_page_bytes),
         };
 
         match handle_ref {
@@ -464,17 +471,81 @@ impl Tool for ContextSearchTool {
             max_tokens,
         };
         match search_session_history(&session, &options) {
-            Ok(hits) => {
-                let payload = json!({
-                    "count": hits.len(),
-                    "max_tokens": max_tokens,
-                    "hits": hits,
-                });
-                let text =
-                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
-                ToolResult::text(text)
-            }
+            Ok(hits) => ToolResult::text(fit_search_response_json(hits, max_tokens)),
             Err(err) => ToolResult::error_kind(err.kind, err.message),
         }
+    }
+}
+
+fn estimated_json_tokens(text: &str) -> usize {
+    text.chars().count().div_ceil(CHARS_PER_TOKEN_ESTIMATE)
+}
+
+fn render_search_payload(hits: &[HistorySearchHit], max_tokens: usize, pretty: bool) -> String {
+    let payload = json!({
+        "count": hits.len(),
+        "max_tokens": max_tokens,
+        "hits": hits,
+    });
+    if pretty {
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+    } else {
+        serde_json::to_string(&payload).unwrap_or_else(|_| payload.to_string())
+    }
+}
+
+/// Serialize `context_search` hits while strictly capping the **actual
+/// serialized JSON** (including keys, indentation, and JSON escape expansion)
+/// to `<= max_tokens` estimated tokens.
+fn fit_search_response_json(mut hits: Vec<HistorySearchHit>, max_tokens: usize) -> String {
+    // Drop lowest-relevance trailing hits until the serialized JSON fits (or
+    // only one hit remains to try snippet trimming).
+    while hits.len() > 1
+        && estimated_json_tokens(&render_search_payload(&hits, max_tokens, true)) > max_tokens
+    {
+        hits.pop();
+    }
+
+    if hits.len() == 1
+        && estimated_json_tokens(&render_search_payload(&hits, max_tokens, true)) > max_tokens
+    {
+        let original_snippet = hits[0].snippet.clone();
+        let total_chars = original_snippet.chars().count();
+        let mut lo = 0usize;
+        let mut hi = total_chars;
+        let mut best: Option<String> = None;
+
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let candidate = if mid < total_chars && mid >= 3 {
+                let mut prefix: String = original_snippet.chars().take(mid - 3).collect();
+                prefix.push_str("...");
+                prefix
+            } else {
+                original_snippet.chars().take(mid).collect()
+            };
+            hits[0].snippet = candidate;
+            if estimated_json_tokens(&render_search_payload(&hits, max_tokens, true)) <= max_tokens
+            {
+                best = Some(hits[0].snippet.clone());
+                lo = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+
+        match best {
+            Some(snippet) => hits[0].snippet = snippet,
+            None => hits.clear(),
+        }
+    }
+
+    let rendered = render_search_payload(&hits, max_tokens, true);
+    if estimated_json_tokens(&rendered) <= max_tokens {
+        rendered
+    } else {
+        render_search_payload(&hits, max_tokens, false)
     }
 }

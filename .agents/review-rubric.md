@@ -155,6 +155,24 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   place. Audit every `impl BlobStore` (`erase` + Unix dir `sync_all`) and
   `impl SessionStore` (`preflight_erasure` + `erase_entries`) wrapper.
 
+## S3 Budget, Provenance & Context Files
+
+- **S3 metadata alignment & transactional budgeting (`s3_budget.rs`, `s3_compress.rs`) `[hits: 1]`**:
+  Keep `ephemeral_tail` and `ephemeral_tail_meta` aligned via
+  `normalize_ephemeral_tail_with_meta` (including when disabled and at
+  `start_model_stream`). Probe compression/truncation on clones, short-circuit
+  when actual tokens already fit, split binary search (`false` -> `lo = mid + 1`,
+  over-budget -> `hi = mid - 1`), drop one lowest-priority item per Step-5
+  iteration when `fair_share < envelope_tokens`, and set `was_trimmed` only
+  when `probe != original`.
+- **S2/S3 provenance completeness & `context_files.rs` `openat` safety `[hits: 1]`**:
+  Preserve per-`ToolResult` provenance in `normalize_request_messages`, fold
+  `ContentBlock::Hint` and recurse nested `ToolResult` inside `DefaultProvenanceFormatter`,
+  record only `after - before` formatted S2 block digests, and format partial
+  mixes per block (`format_unformatted_s2_message`). In `context_files.rs`,
+  traverse every relative directory via `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+  with bounded `Read::take(cap + 1)`.
+
 ## Feature Gates & Build Hygiene
 
 - **Feature matrix, file-size & test naming `[hits: 2]`**:

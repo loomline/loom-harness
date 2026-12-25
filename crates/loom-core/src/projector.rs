@@ -11,14 +11,14 @@ use tracing::Instrument;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::ModelEvent;
-use crate::execution::ModelAttemptContext;
+use crate::execution::{ModelAttemptContext, sha256_hex};
 use crate::guard::{guard_hook, guard_sync, guarded, panic_error};
 use crate::hooks::{ContextTransform, HookEvent, HookRegistry, RequestContext, Verdict};
 use crate::message::{Message, Role};
 use crate::middleware::MiddlewareRegistry;
 use crate::permission::{PermissionBroker, PermissionDecision, PermissionMode, PermissionRequest};
 use crate::prompt::SystemPrompt;
-use crate::provider::{ModelParams, ModelProvider, ModelRequest, ModelStream};
+use crate::provider::{EphemeralItemMeta, ModelParams, ModelProvider, ModelRequest, ModelStream};
 use crate::tool::ToolDefinition;
 
 /// Default upper bound on compaction-triggered re-projections within a single
@@ -140,11 +140,27 @@ pub(crate) async fn assemble_model_request(
     .await?;
     // Materialize S3 request_context items into `ephemeral_tail` so they stay
     // structurally separate from S1+S2 (`request.messages`) and never interfere
-    // with S2 tool-call pairing or provider history cache breakpoints.
-    let ephemeral_tail: Vec<Message> = context_items
-        .into_iter()
-        .map(|item| Message::new(Role::User, item.content).with_provenance(item.provenance))
-        .collect();
+    // with S2 tool-call pairing or provider history cache breakpoints. Preserve
+    // scheduling metadata in `ephemeral_tail_meta` and strip orphan tool blocks
+    // upfront.
+    let mut ephemeral_tail = Vec::with_capacity(context_items.len());
+    let mut ephemeral_tail_meta = Vec::with_capacity(context_items.len());
+    for mut item in context_items {
+        crate::normalize::sanitize_ephemeral_blocks(&mut item.content);
+        if item.content.is_empty() {
+            continue;
+        }
+        let content_digest = sha256_hex(&serde_json::to_vec(&item.content).unwrap_or_default());
+        ephemeral_tail_meta.push(EphemeralItemMeta {
+            priority: item.priority,
+            dedupe_key: item.dedupe_key,
+            estimated_tokens: item.estimated_tokens,
+            content_digest,
+            provenance: Some(item.provenance.clone()),
+        });
+        ephemeral_tail
+            .push(Message::new(Role::User, item.content).with_provenance(item.provenance));
+    }
 
     guard_hook(
         args.hooks
@@ -163,6 +179,7 @@ pub(crate) async fn assemble_model_request(
         },
         messages: request_messages,
         ephemeral_tail,
+        ephemeral_tail_meta,
         prompt_cache_key: None,
         tools: args.tool_definitions.to_vec(),
         params: args.params.clone(),
@@ -266,6 +283,10 @@ pub(crate) async fn start_model_stream(
             // error with phase Stream.
             let inner = match guarded(ErrorPhase::Stream, "model provider", async move {
                 crate::normalize::normalize_request_messages(&mut req.messages);
+                crate::normalize::normalize_ephemeral_tail_with_meta(
+                    &mut req.ephemeral_tail,
+                    &mut req.ephemeral_tail_meta,
+                );
                 provider.stream(req)
             })
             .await

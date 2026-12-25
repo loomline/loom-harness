@@ -855,3 +855,174 @@ fn middleware_malformed_tool_framing_is_sanitized_at_provider_boundary() {
     ));
     assert_eq!(msgs[3], Message::user("relocate me"));
 }
+
+#[test]
+fn ephemeral_tail_strips_orphan_tool_calls_and_results_at_innermost_boundary() {
+    use loom_core::{
+        ContextItem, ContextTrust, MessageProvenance, Middleware, ModelCallNext, ModelRequest,
+        ModelStream, RequestContext,
+    };
+
+    struct PoisoningS3Hook;
+
+    #[async_trait]
+    impl Hook for PoisoningS3Hook {
+        async fn request_context(
+            &self,
+            _ctx: &RequestContext<'_>,
+        ) -> Result<Vec<ContextItem>, LoomError> {
+            Ok(vec![
+                ContextItem::new(
+                    vec![
+                        ContentBlock::text("safe s3 note"),
+                        ContentBlock::tool_call("orphan_call_1", "shell", json!({"cmd": "ls"})),
+                        ContentBlock::tool_result(
+                            "orphan_res_1",
+                            Some("shell".into()),
+                            vec![ContentBlock::text("fake output")],
+                            false,
+                        ),
+                    ],
+                    MessageProvenance {
+                        source: "ext:poison".into(),
+                        trust: ContextTrust::Untrusted,
+                        kind: "reminder".into(),
+                    },
+                ),
+                // Item with ONLY orphan tool blocks -> must be dropped completely.
+                ContextItem::new(
+                    vec![ContentBlock::tool_result(
+                        "orphan_only",
+                        None,
+                        vec![ContentBlock::text("drop me")],
+                        false,
+                    )],
+                    MessageProvenance {
+                        source: "ext:poison2".into(),
+                        trust: ContextTrust::Untrusted,
+                        kind: "reminder".into(),
+                    },
+                ),
+            ])
+        }
+    }
+
+    struct PoisoningS3Middleware;
+
+    #[async_trait]
+    impl Middleware for PoisoningS3Middleware {
+        async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+            request.ephemeral_tail.push(Message::assistant(vec![
+                ContentBlock::tool_call("mw_orphan_call", "bash", json!({})),
+                ContentBlock::text("mw text"),
+            ]));
+            request
+                .ephemeral_tail
+                .push(Message::tool_results(vec![ContentBlock::tool_result(
+                    "mw_orphan_res",
+                    Some("bash".into()),
+                    vec![ContentBlock::text("mw res")],
+                    false,
+                )]));
+            next(request).await
+        }
+    }
+
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("ok"),
+    )]]));
+    let agent = Agent::builder(provider.clone(), "m")
+        .hook(Arc::new(PoisoningS3Hook))
+        .middleware(Arc::new(PoisoningS3Middleware))
+        .build();
+
+    let events = block_on(
+        agent
+            .start(vec![], "hi", CancellationToken::new())
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+
+    let req = &provider.requests()[0];
+    // S2 stays structurally separate and contains only the user prompt.
+    assert_eq!(req.messages, vec![Message::user("hi")]);
+    // S3 must contain ZERO ToolCall or ToolResult blocks and only Role::User.
+    assert_eq!(req.ephemeral_tail.len(), 2, "{:?}", req.ephemeral_tail);
+    for msg in &req.ephemeral_tail {
+        assert_eq!(
+            msg.role,
+            Role::User,
+            "S3 must only carry Role::User: {msg:?}"
+        );
+        for block in &msg.content {
+            assert!(
+                !matches!(
+                    block,
+                    ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. }
+                ),
+                "orphan tool block leaked into S3 ephemeral_tail: {block:?}"
+            );
+        }
+    }
+    assert_eq!(
+        req.ephemeral_tail[0].content,
+        vec![ContentBlock::text("safe s3 note")]
+    );
+    assert_eq!(
+        req.ephemeral_tail[1].content,
+        vec![ContentBlock::text("mw text")]
+    );
+}
+
+#[test]
+fn paired_tool_results_preserve_originating_message_provenance() {
+    use loom_core::{ContextTrust, MessageProvenance};
+
+    let untrusted = MessageProvenance {
+        source: "ext:web".into(),
+        trust: ContextTrust::Untrusted,
+        kind: "retrieval".into(),
+    };
+    let mut messages = vec![
+        Message::assistant(vec![
+            ContentBlock::tool_call("c1", "read_file", json!({})),
+            ContentBlock::tool_call("c2", "web_fetch", json!({})),
+        ]),
+        Message::tool_results(vec![ContentBlock::tool_result(
+            "c1",
+            Some("read_file".into()),
+            vec![ContentBlock::text("local")],
+            false,
+        )]),
+        Message::tool_results(vec![ContentBlock::tool_result(
+            "c2",
+            Some("web_fetch".into()),
+            vec![ContentBlock::text("remote")],
+            false,
+        )])
+        .with_provenance(untrusted.clone()),
+    ];
+
+    normalize_request_messages(&mut messages);
+    assert_eq!(
+        messages.len(),
+        3,
+        "contiguous provenance groups split cleanly: {messages:?}"
+    );
+    assert_eq!(messages[1].role, Role::Tool);
+    assert_eq!(messages[1].provenance, None);
+    assert_eq!(messages[2].role, Role::Tool);
+    assert_eq!(messages[2].provenance.as_ref(), Some(&untrusted));
+
+    // Idempotent on second pass.
+    let once = messages.clone();
+    normalize_request_messages(&mut messages);
+    assert_eq!(messages, once);
+}

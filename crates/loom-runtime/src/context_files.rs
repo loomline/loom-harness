@@ -8,13 +8,20 @@
 //! limit on a UTF-8 character boundary.
 
 use std::collections::HashSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use loom_core::PromptSection;
 
 /// Default byte cap for a rendered section body.
 pub const DEFAULT_CONTEXT_MAX_BYTES: usize = 32 * 1024;
+/// Hard safety read cap for `max_bytes: None` entries so sparse or gigantic
+/// files cannot trigger OOM.
+const MAX_UNBOUNDED_CONTEXT_FILE_BYTES: usize = 4 * 1024 * 1024;
 const CONTEXT_TRUNCATED_MARKER: &str = "\n[context truncated]";
 
 /// How candidate files for one section are selected.
@@ -166,25 +173,179 @@ impl LoadedContext {
     }
 }
 
-/// A readable regular file (symlinks are rejected so a repository cannot point
-/// instruction files outside the workspace).
-fn read_regular_file(path: &Path) -> Option<String> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FileIdentity {
+    #[cfg(unix)]
+    Inode { dev: u64, ino: u64 },
+    #[cfg(not(unix))]
+    CanonicalPath(PathBuf),
+}
+
+struct LoadedFile {
+    path: PathBuf,
+    contents: String,
+    is_user: bool,
+    read_truncated: bool,
+}
+
+fn validate_relative_file_name(file_name: &str) -> Option<Vec<std::ffi::OsString>> {
+    let rel = Path::new(file_name);
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(seg) if !seg.is_empty() => parts.push(seg.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            Component::Normal(_) => return None,
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Open a regular file under `base_dir` at relative `file_name` without
+/// following symlinks at the leaf or any intermediate component of `file_name`.
+///
+/// On Unix, walks every intermediate relative segment with `openat(...,
+/// O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` and opens the leaf with
+/// `openat(..., O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`, verifying
+/// `file.metadata().is_file()` on the opened FD itself to eliminate both
+/// intermediate-directory and leaf symlink TOCTOU races.
+#[cfg(unix)]
+fn open_regular_file_nofollow(
+    base_dir: &Path,
+    file_name: &str,
+) -> Option<(PathBuf, File, FileIdentity)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let segments = validate_relative_file_name(file_name)?;
+    let c_base = CString::new(base_dir.as_os_str().as_bytes()).ok()?;
+    // `base_dir` itself may sit under OS-level symlinks (e.g. `/var -> /private/var`
+    // on macOS), so only the relative segments inside `file_name` require O_NOFOLLOW.
+    let base_fd = unsafe {
+        libc::open(
+            c_base.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if base_fd < 0 {
         return None;
     }
-    fs::read_to_string(path).ok()
-}
+    let mut dir_file = unsafe { File::from_raw_fd(base_fd) };
+    let mut display_path = base_dir.to_path_buf();
 
-fn is_regular_file(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => !metadata.file_type().is_symlink() && metadata.is_file(),
-        Err(_) => false,
+    for dir_seg in &segments[..segments.len() - 1] {
+        let c_seg = CString::new(dir_seg.as_bytes()).ok()?;
+        let next_fd = unsafe {
+            libc::openat(
+                dir_file.as_raw_fd(),
+                c_seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            return None;
+        }
+        dir_file = unsafe { File::from_raw_fd(next_fd) };
+        display_path.push(dir_seg);
     }
+
+    let leaf_seg = &segments[segments.len() - 1];
+    let c_leaf = CString::new(leaf_seg.as_bytes()).ok()?;
+    // O_NOFOLLOW prevents leaf symlink TOCTOU; O_NONBLOCK prevents hanging if
+    // the leaf is swapped with a FIFO before `is_file()` runs.
+    let leaf_fd = unsafe {
+        libc::openat(
+            dir_file.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if leaf_fd < 0 {
+        return None;
+    }
+    let file = unsafe { File::from_raw_fd(leaf_fd) };
+    display_path.push(leaf_seg);
+
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let identity = FileIdentity::Inode {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    };
+    Some((display_path, file, identity))
 }
 
-fn dedupe_key(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+#[cfg(not(unix))]
+fn open_regular_file_nofollow(
+    base_dir: &Path,
+    file_name: &str,
+) -> Option<(PathBuf, File, FileIdentity)> {
+    let segments = validate_relative_file_name(file_name)?;
+    let mut current = base_dir.to_path_buf();
+    for dir_seg in &segments[..segments.len() - 1] {
+        current.push(dir_seg);
+        let meta = fs::symlink_metadata(&current).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    current.push(&segments[segments.len() - 1]);
+
+    let meta = fs::symlink_metadata(&current).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let file = OpenOptions::new().read(true).open(&current).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let identity =
+        FileIdentity::CanonicalPath(fs::canonicalize(&current).unwrap_or_else(|_| current.clone()));
+    Some((current, file, identity))
+}
+
+/// Bounded streaming UTF-8 read from an already-opened regular file descriptor.
+///
+/// Reads at most `limit + 1` bytes (or `MAX_UNBOUNDED_CONTEXT_FILE_BYTES + 1`
+/// when `max_bytes` is `None`) so sparse or gigantic files cannot OOM the host.
+/// Gracefully handles multi-byte UTF-8 characters split at the read cap while
+/// still rejecting genuinely non-UTF-8 files.
+fn read_bounded_utf8(file: File, max_bytes: Option<usize>) -> Option<(String, bool)> {
+    let cap_bytes = max_bytes.unwrap_or(MAX_UNBOUNDED_CONTEXT_FILE_BYTES);
+    let read_limit = cap_bytes.saturating_add(1);
+    let mut buf = Vec::with_capacity(read_limit.min(DEFAULT_CONTEXT_MAX_BYTES + 1));
+    file.take(read_limit as u64).read_to_end(&mut buf).ok()?;
+
+    let read_truncated = buf.len() > cap_bytes;
+    let valid_len = match std::str::from_utf8(&buf) {
+        Ok(_) => {
+            if read_truncated {
+                // Trim back to at most `cap_bytes` on a UTF-8 char boundary.
+                let mut end = cap_bytes.min(buf.len());
+                while end > 0 && (buf[end] & 0b1100_0000) == 0b1000_0000 {
+                    end -= 1;
+                }
+                end
+            } else {
+                buf.len()
+            }
+        }
+        Err(err) if read_truncated && err.error_len().is_none() => {
+            // Valid UTF-8 up to an incomplete trailing multi-byte sequence cut
+            // short by `Read::take`.
+            err.valid_up_to().min(cap_bytes)
+        }
+        Err(_) => return None,
+    };
+
+    buf.truncate(valid_len);
+    let contents = String::from_utf8(buf).ok()?;
+    Some((contents, read_truncated))
 }
 
 fn floor_utf8_prefix(text: &str, max_bytes: usize) -> &str {
@@ -195,11 +356,16 @@ fn floor_utf8_prefix(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-fn truncate_body(body: String, max_bytes: Option<usize>) -> (String, bool) {
+fn truncate_body(body: String, max_bytes: Option<usize>, read_truncated: bool) -> (String, bool) {
     let Some(max_bytes) = max_bytes else {
-        return (body, false);
+        if !read_truncated {
+            return (body, false);
+        }
+        let mut truncated = body;
+        truncated.push_str(CONTEXT_TRUNCATED_MARKER);
+        return (truncated, true);
     };
-    if body.len() <= max_bytes {
+    if !read_truncated && body.len() <= max_bytes {
         return (body, false);
     }
     let marker_len = CONTEXT_TRUNCATED_MARKER.len();
@@ -213,21 +379,31 @@ fn truncate_body(body: String, max_bytes: Option<usize>) -> (String, bool) {
     (truncated, true)
 }
 
-fn render_merged_section(path: &Path, contents: &str) -> String {
-    format!("# {}\n{}", path.display(), contents)
+fn merged_header(path: &Path) -> String {
+    format!("# {}\n", path.display())
 }
 
-fn render_merged_body(entries: &[(PathBuf, String, bool)]) -> String {
-    entries
-        .iter()
-        .map(|(path, contents, _)| render_merged_section(path, contents))
-        .collect::<Vec<_>>()
-        .join("\n\n")
+fn write_sliced_section(out: &mut String, header: &str, contents: &str, limit: usize) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    if limit <= header.len() {
+        let slice = floor_utf8_prefix(header, limit);
+        if slice.is_empty() {
+            return false;
+        }
+        out.push_str(slice);
+        return true;
+    }
+    out.push_str(header);
+    let body_budget = limit - header.len();
+    out.push_str(floor_utf8_prefix(contents, body_budget));
+    true
 }
 
 /// Render and budget merged ancestor files (`[user_config?, outermost, ...,
-/// workspace]`) so the final body (including `"\n[context truncated]"`) is
-/// strictly `<= max_bytes`.
+/// workspace]`) without cloning full intermediate bodies so the final body
+/// (including `"\n[context truncated]"`) is strictly `<= max_bytes`.
 ///
 /// When over budget, retains user global config and workspace-nearest files
 /// first, then nearer ancestors, trimming or dropping outermost ancestors
@@ -235,17 +411,51 @@ fn render_merged_body(entries: &[(PathBuf, String, bool)]) -> String {
 /// global config first, then retained ancestors outermost-to-workspace) so
 /// workspace-nearest rules always appear last.
 fn render_and_truncate_merged(
-    entries: &[(PathBuf, String, bool)],
+    entries: &[LoadedFile],
     max_bytes: Option<usize>,
 ) -> (String, Vec<PathBuf>, bool) {
-    let full = render_merged_body(entries);
-    let all_files: Vec<PathBuf> = entries.iter().map(|(path, _, _)| path.clone()).collect();
-    let Some(max_bytes) = max_bytes else {
-        return (full, all_files, false);
-    };
-    if full.len() <= max_bytes {
-        return (full, all_files, false);
+    let sep_len = 2usize; // "\n\n"
+    let headers: Vec<String> = entries.iter().map(|e| merged_header(&e.path)).collect();
+    let section_lens: Vec<usize> = entries
+        .iter()
+        .zip(&headers)
+        .map(|(e, h)| h.len().saturating_add(e.contents.len()))
+        .collect();
+    let any_read_truncated = entries.iter().any(|e| e.read_truncated);
+    let total_len = section_lens
+        .iter()
+        .copied()
+        .sum::<usize>()
+        .saturating_add(entries.len().saturating_sub(1).saturating_mul(sep_len));
+
+    if !any_read_truncated && max_bytes.is_none_or(|cap| total_len <= cap) {
+        let mut body = String::with_capacity(total_len);
+        for (idx, (entry, header)) in entries.iter().zip(&headers).enumerate() {
+            if idx > 0 {
+                body.push_str("\n\n");
+            }
+            body.push_str(header);
+            body.push_str(&entry.contents);
+        }
+        let all_files = entries.iter().map(|e| e.path.clone()).collect();
+        return (body, all_files, false);
     }
+
+    let Some(max_bytes) = max_bytes else {
+        let mut body =
+            String::with_capacity(total_len.saturating_add(CONTEXT_TRUNCATED_MARKER.len()));
+        for (idx, (entry, header)) in entries.iter().zip(&headers).enumerate() {
+            if idx > 0 {
+                body.push_str("\n\n");
+            }
+            body.push_str(header);
+            body.push_str(&entry.contents);
+        }
+        body.push_str(CONTEXT_TRUNCATED_MARKER);
+        let all_files = entries.iter().map(|e| e.path.clone()).collect();
+        return (body, all_files, true);
+    };
+
     let marker_len = CONTEXT_TRUNCATED_MARKER.len();
     if max_bytes <= marker_len {
         let marker = CONTEXT_TRUNCATED_MARKER.trim_start_matches('\n');
@@ -257,110 +467,76 @@ fn render_and_truncate_merged(
     }
 
     let content_budget = max_bytes - marker_len;
-    let sep_len = 2usize; // "\n\n"
-    let rendered: Vec<(usize, PathBuf, String, usize)> = entries
-        .iter()
-        .enumerate()
-        .map(|(idx, (path, contents, _))| {
-            let header_len = format!("# {}\n", path.display()).len();
-            (
-                idx,
-                path.clone(),
-                render_merged_section(path, contents),
-                header_len,
-            )
-        })
-        .collect();
-
     let user_idx = entries
         .first()
-        .and_then(|(_, _, is_user)| is_user.then_some(0usize));
+        .and_then(|entry| entry.is_user.then_some(0usize));
     let first_ancestor_idx = usize::from(user_idx.is_some());
     let ancestor_count = entries.len().saturating_sub(first_ancestor_idx);
     let nearest_idx = (ancestor_count > 0).then(|| entries.len() - 1);
 
-    let mut chosen: Vec<(usize, PathBuf, String)> = Vec::new();
+    // `(original_idx, byte_limit)` selections without cloning full file contents.
+    let mut chosen: Vec<(usize, usize)> = Vec::new();
     let mut remaining = content_budget;
 
     match (user_idx, nearest_idx) {
         (Some(u_idx), Some(n_idx)) => {
-            let (_, u_path, u_text, _) = &rendered[u_idx];
-            let (_, n_path, n_text, _) = &rendered[n_idx];
-            let pair_len = u_text
-                .len()
-                .saturating_add(sep_len)
-                .saturating_add(n_text.len());
+            let u_len = section_lens[u_idx];
+            let n_len = section_lens[n_idx];
+            let pair_len = u_len.saturating_add(sep_len).saturating_add(n_len);
             if pair_len <= remaining {
-                chosen.push((u_idx, u_path.clone(), u_text.clone()));
-                chosen.push((n_idx, n_path.clone(), n_text.clone()));
+                chosen.push((u_idx, u_len));
+                chosen.push((n_idx, n_len));
                 remaining -= pair_len;
-                // Fill remaining budget with nearer ancestors first, trimming
-                // outermost ancestors first.
                 for idx in (first_ancestor_idx..n_idx).rev() {
-                    let (_, path, text, header_len) = &rendered[idx];
-                    let needed = sep_len.saturating_add(text.len());
+                    let needed = sep_len.saturating_add(section_lens[idx]);
                     if needed <= remaining {
-                        chosen.push((idx, path.clone(), text.clone()));
+                        chosen.push((idx, section_lens[idx]));
                         remaining -= needed;
-                    } else if remaining > sep_len.saturating_add(*header_len) {
-                        let slice = floor_utf8_prefix(text, remaining - sep_len);
-                        if !slice.is_empty() {
-                            chosen.push((idx, path.clone(), slice.to_string()));
-                        }
+                    } else if remaining > sep_len.saturating_add(headers[idx].len()) {
+                        chosen.push((idx, remaining - sep_len));
                         break;
                     } else {
                         break;
                     }
                 }
             } else {
-                // User global config and workspace-nearest alone exceed the
-                // budget: drop all other ancestors and split budget without
-                // letting either one completely starve the other.
                 let available = remaining.saturating_sub(sep_len);
                 let half = available / 2;
-                let (u_budget, n_budget) = if u_text.len() <= half {
-                    (u_text.len(), available.saturating_sub(u_text.len()))
-                } else if n_text.len() <= half {
-                    (available.saturating_sub(n_text.len()), n_text.len())
+                let (u_budget, n_budget) = if u_len <= half {
+                    (u_len, available.saturating_sub(u_len))
+                } else if n_len <= half {
+                    (available.saturating_sub(n_len), n_len)
                 } else {
                     (half, available.saturating_sub(half))
                 };
-                let u_slice = floor_utf8_prefix(u_text, u_budget);
-                let n_slice = floor_utf8_prefix(n_text, n_budget);
-                if !u_slice.is_empty() {
-                    chosen.push((u_idx, u_path.clone(), u_slice.to_string()));
+                if u_budget > 0 {
+                    chosen.push((u_idx, u_budget));
                 }
-                if !n_slice.is_empty() {
-                    chosen.push((n_idx, n_path.clone(), n_slice.to_string()));
+                if n_budget > 0 {
+                    chosen.push((n_idx, n_budget));
                 }
             }
         }
         (Some(u_idx), None) => {
-            let (_, u_path, u_text, _) = &rendered[u_idx];
-            let slice = floor_utf8_prefix(u_text, remaining);
-            if !slice.is_empty() {
-                chosen.push((u_idx, u_path.clone(), slice.to_string()));
+            let limit = section_lens[u_idx].min(remaining);
+            if limit > 0 {
+                chosen.push((u_idx, limit));
             }
         }
         (None, Some(n_idx)) => {
             for idx in (0..=n_idx).rev() {
-                let (_, path, text, header_len) = &rendered[idx];
                 let sep = if chosen.is_empty() { 0 } else { sep_len };
-                let needed = sep.saturating_add(text.len());
+                let needed = sep.saturating_add(section_lens[idx]);
                 if needed <= remaining {
-                    chosen.push((idx, path.clone(), text.clone()));
+                    chosen.push((idx, section_lens[idx]));
                     remaining -= needed;
                 } else if chosen.is_empty() {
-                    let slice = floor_utf8_prefix(text, remaining);
-                    if !slice.is_empty() {
-                        chosen.push((idx, path.clone(), slice.to_string()));
+                    if remaining > 0 {
+                        chosen.push((idx, remaining));
                     }
                     break;
-                } else if remaining > sep.saturating_add(*header_len) {
-                    let slice = floor_utf8_prefix(text, remaining - sep);
-                    if !slice.is_empty() {
-                        chosen.push((idx, path.clone(), slice.to_string()));
-                    }
+                } else if remaining > sep.saturating_add(headers[idx].len()) {
+                    chosen.push((idx, remaining - sep));
                     break;
                 } else {
                     break;
@@ -372,13 +548,19 @@ fn render_and_truncate_merged(
 
     // Restore canonical outermost-to-workspace order so workspace-nearest rules
     // stay last (highest recency/precedence).
-    chosen.sort_by_key(|(idx, _, _)| *idx);
-    let files: Vec<PathBuf> = chosen.iter().map(|(_, path, _)| path.clone()).collect();
-    let mut body = chosen
-        .into_iter()
-        .map(|(_, _, text)| text)
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    chosen.sort_by_key(|(idx, _)| *idx);
+    let mut files = Vec::with_capacity(chosen.len());
+    let mut body = String::with_capacity(max_bytes);
+    for (idx, limit) in chosen {
+        let mut piece = String::new();
+        if write_sliced_section(&mut piece, &headers[idx], &entries[idx].contents, limit) {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&piece);
+            files.push(entries[idx].path.clone());
+        }
+    }
     body.push_str(CONTEXT_TRUNCATED_MARKER);
     (body, files, true)
 }
@@ -388,31 +570,44 @@ fn load_merged_ancestors(
     user_config_dir: Option<&Path>,
     file_name: &str,
     include_workspace: bool,
-) -> Vec<(PathBuf, bool)> {
-    let mut paths = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    if let Some(config_dir) = user_config_dir {
-        let user_path = config_dir.join(file_name);
-        if is_regular_file(&user_path) {
-            seen.insert(dedupe_key(&user_path));
-            paths.push((user_path, true));
-        }
+    max_bytes: Option<usize>,
+) -> Vec<LoadedFile> {
+    let mut loaded = Vec::new();
+    let mut seen: HashSet<FileIdentity> = HashSet::new();
+    if let Some(config_dir) = user_config_dir
+        && let Some((path, file, identity)) = open_regular_file_nofollow(config_dir, file_name)
+        && let Some((contents, read_truncated)) = read_bounded_utf8(file, max_bytes)
+    {
+        seen.insert(identity);
+        loaded.push(LoadedFile {
+            path,
+            contents,
+            is_user: true,
+            read_truncated,
+        });
     }
     if include_workspace {
         // Outermost ancestor first so closer, more specific files read last.
         let ancestors: Vec<&Path> = workspace.ancestors().collect();
         for dir in ancestors.into_iter().rev() {
-            let candidate = dir.join(file_name);
-            if !is_regular_file(&candidate) {
+            let Some((path, file, identity)) = open_regular_file_nofollow(dir, file_name) else {
+                continue;
+            };
+            if !seen.insert(identity) {
                 continue;
             }
-            if !seen.insert(dedupe_key(&candidate)) {
+            let Some((contents, read_truncated)) = read_bounded_utf8(file, max_bytes) else {
                 continue;
-            }
-            paths.push((candidate, false));
+            };
+            loaded.push(LoadedFile {
+                path,
+                contents,
+                is_user: false,
+                read_truncated,
+            });
         }
     }
-    paths
+    loaded
 }
 
 fn load_nearest(
@@ -420,17 +615,31 @@ fn load_nearest(
     user_config_dir: Option<&Path>,
     file_name: &str,
     include_workspace: bool,
-) -> Option<PathBuf> {
+    max_bytes: Option<usize>,
+) -> Option<LoadedFile> {
     if include_workspace {
         for dir in workspace.ancestors() {
-            let candidate = dir.join(file_name);
-            if is_regular_file(&candidate) {
-                return Some(candidate);
+            if let Some((path, file, _)) = open_regular_file_nofollow(dir, file_name)
+                && let Some((contents, read_truncated)) = read_bounded_utf8(file, max_bytes)
+            {
+                return Some(LoadedFile {
+                    path,
+                    contents,
+                    is_user: false,
+                    read_truncated,
+                });
             }
         }
     }
-    let fallback = user_config_dir?.join(file_name);
-    is_regular_file(&fallback).then_some(fallback)
+    let config_dir = user_config_dir?;
+    let (path, file, _) = open_regular_file_nofollow(config_dir, file_name)?;
+    let (contents, read_truncated) = read_bounded_utf8(file, max_bytes)?;
+    Some(LoadedFile {
+        path,
+        contents,
+        is_user: true,
+        read_truncated,
+    })
 }
 
 fn load_entry(
@@ -442,18 +651,13 @@ fn load_entry(
     let include_workspace = !entry.require_trust || trust_project;
     match entry.strategy {
         ContextFileStrategy::MergedAncestors => {
-            let paths = load_merged_ancestors(
+            let entries = load_merged_ancestors(
                 workspace,
                 user_config_dir,
                 &entry.file_name,
                 include_workspace,
+                entry.max_bytes,
             );
-            let mut entries = Vec::new();
-            for (path, is_user) in paths {
-                if let Some(contents) = read_regular_file(&path) {
-                    entries.push((path, contents, is_user));
-                }
-            }
             if entries.is_empty() {
                 return None;
             }
@@ -467,19 +671,20 @@ fn load_entry(
             })
         }
         ContextFileStrategy::Nearest => {
-            let path = load_nearest(
+            let loaded = load_nearest(
                 workspace,
                 user_config_dir,
                 &entry.file_name,
                 include_workspace,
+                entry.max_bytes,
             )?;
-            let contents = read_regular_file(&path)?;
-            let (body, truncated) = truncate_body(contents, entry.max_bytes);
+            let (body, truncated) =
+                truncate_body(loaded.contents, entry.max_bytes, loaded.read_truncated);
             Some(LoadedContextSection {
                 id: entry.id.clone(),
                 title: entry.title.clone(),
                 body,
-                files: vec![path],
+                files: vec![loaded.path],
                 truncated,
             })
         }

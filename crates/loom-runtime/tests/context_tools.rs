@@ -800,3 +800,126 @@ async fn runtime_session_wires_soft_limit_and_toolkit_compactability_for_batch_m
         "{first_tool_result}"
     );
 }
+
+#[tokio::test]
+async fn context_read_clamps_unbounded_limit_to_max_page_bytes_for_blob_and_entry() {
+    let session_store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let blob_store: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+    let created = session_store.create().unwrap();
+    let session_id = created.id.clone();
+
+    let large_payload = "é".repeat(32 * 1024); // 64 KiB of 2-byte UTF-8 chars
+    assert_eq!(large_payload.len(), 64 * 1024);
+
+    let entry = session_store
+        .append(
+            &session_id,
+            EntryKind::Message {
+                message: Message::user(large_payload.clone()),
+            },
+        )
+        .unwrap();
+    let stored = blob_store
+        .put(large_payload.as_bytes().to_vec())
+        .await
+        .unwrap();
+
+    let reader = ContextReadTool::new(
+        Arc::clone(&session_store),
+        Arc::new(Mutex::new(session_id)),
+        Some(Arc::clone(&blob_store)),
+    );
+
+    // Blob read with huge limit=1_000_000 MUST clamp to DEFAULT_CONTEXT_READ_PAGE_BYTES (16 KiB).
+    let blob_res = reader
+        .execute(
+            json!({
+                "handle": format!("blob:{}", stored.id),
+                "offset": 0,
+                "limit": 1_000_000
+            }),
+            tool_ctx("context_read"),
+        )
+        .await;
+    assert!(!blob_res.is_error, "{}", text_of(&blob_res.content));
+    let blob_json: Value = serde_json::from_str(&text_of(&blob_res.content)).unwrap();
+    let blob_content = blob_json["content"].as_str().unwrap();
+    assert!(
+        blob_content.len() <= DEFAULT_CONTEXT_READ_PAGE_BYTES,
+        "blob read bypassed 16 KiB page cap: returned {} bytes",
+        blob_content.len()
+    );
+    assert_eq!(blob_json["has_more"], true);
+    let blob_next = blob_json["next_offset"].as_u64().unwrap() as usize;
+    assert!(blob_next > 0 && blob_next <= DEFAULT_CONTEXT_READ_PAGE_BYTES);
+    assert!(large_payload.is_char_boundary(blob_next));
+
+    // Entry read with huge limit=1_000_000 MUST also clamp to DEFAULT_CONTEXT_READ_PAGE_BYTES.
+    let entry_res = reader
+        .execute(
+            json!({
+                "handle": format!("entry:{}", entry.id),
+                "offset": 0,
+                "limit": 1_000_000
+            }),
+            tool_ctx("context_read"),
+        )
+        .await;
+    assert!(!entry_res.is_error, "{}", text_of(&entry_res.content));
+    let entry_json: Value = serde_json::from_str(&text_of(&entry_res.content)).unwrap();
+    let entry_content = entry_json["content"].as_str().unwrap();
+    assert!(
+        entry_content.len() <= DEFAULT_CONTEXT_READ_PAGE_BYTES,
+        "entry read bypassed 16 KiB page cap: returned {} bytes",
+        entry_content.len()
+    );
+    assert_eq!(entry_json["has_more"], true);
+    let entry_next = entry_json["next_offset"].as_u64().unwrap() as usize;
+    assert!(entry_next > 0 && entry_next <= DEFAULT_CONTEXT_READ_PAGE_BYTES);
+    assert!(large_payload.is_char_boundary(entry_next));
+}
+
+#[tokio::test]
+async fn context_search_enforces_token_cap_on_actual_serialized_escape_heavy_json() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let created = store.create().unwrap();
+    let session_id = created.id.clone();
+
+    // Seed 30 entries filled with JSON-escape-heavy characters (`"`, `\`, `\n`, `\t`, Unicode).
+    let escape_heavy = "\"\\\n\t😀".repeat(60);
+    for i in 0..30 {
+        store
+            .append(
+                &session_id,
+                EntryKind::Message {
+                    message: Message::user(format!("escape-needle #{i} {escape_heavy}")),
+                },
+            )
+            .unwrap();
+    }
+
+    let searcher = ContextSearchTool::new(Arc::clone(&store), Arc::new(Mutex::new(session_id)));
+    let res = searcher
+        .execute(
+            json!({
+                "query": "escape-needle",
+                "limit": 30
+            }),
+            tool_ctx("context_search"),
+        )
+        .await;
+    assert!(!res.is_error, "{}", text_of(&res.content));
+    let raw_output = text_of(&res.content);
+    let actual_output_tokens = estimate_content_tokens(&[ContentBlock::text(raw_output.clone())]);
+    assert!(
+        actual_output_tokens <= DEFAULT_HISTORY_SEARCH_MAX_TOKENS,
+        "serialized context_search output estimated {actual_output_tokens} tokens > cap {DEFAULT_HISTORY_SEARCH_MAX_TOKENS}"
+    );
+    let parsed: Value = serde_json::from_str(&raw_output).expect("valid JSON output");
+    let hits = parsed["hits"].as_array().unwrap();
+    assert_eq!(parsed["count"].as_u64().unwrap() as usize, hits.len());
+    assert!(
+        !hits.is_empty(),
+        "must still return matching hits within budget"
+    );
+}

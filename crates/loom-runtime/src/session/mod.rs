@@ -467,11 +467,13 @@ impl RuntimeSession {
             &mut extension_errors,
         )?;
         let agent = Agent::builder(Arc::clone(&provider), resolved.model.clone()).build();
+        let provenance_formatter = Arc::new(Mutex::new(hooks.provenance_formatter.clone()));
         let mut projector = RuntimeRequestProjector::new(
             Arc::clone(&store),
             Arc::clone(&session_id_shared),
             config.media.resolved_max_context_images(),
-        );
+        )
+        .with_shared_provenance_formatter(Arc::clone(&provenance_formatter));
         if let Some(microcompact) = hooks.microcompact_config.clone() {
             projector = projector.with_microcompact_config(microcompact);
         }
@@ -523,7 +525,6 @@ impl RuntimeSession {
             ));
         }
         let s3_budget = Arc::new(Mutex::new(hooks.s3_budget));
-        let provenance_formatter = Arc::new(Mutex::new(hooks.provenance_formatter.clone()));
         let anti_loop = Arc::new(Mutex::new(hooks.anti_loop));
         let permission_broker = hooks.permission_broker.clone();
         let hook_config = hooks;

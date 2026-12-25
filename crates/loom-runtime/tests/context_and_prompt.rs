@@ -315,3 +315,122 @@ fn empty_parts_build_empty_prompt() {
     assert!(prompt.is_empty());
     assert!(prompt.render().is_empty());
 }
+
+#[test]
+fn sparse_huge_context_file_is_bounded_read_and_preserves_workspace_nearest_budget() {
+    let dir = tempdir().unwrap();
+    let outer = dir.path().join("outer");
+    let workspace = outer.join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+
+    // Create a 64 MiB sparse AGENTS.md in the outer ancestor.
+    let sparse_path = outer.join("AGENTS.md");
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&sparse_path).unwrap();
+        f.write_all(b"OUTER_SPARSE_HEAD\n").unwrap();
+        f.set_len(64 * 1024 * 1024).unwrap();
+    }
+    write(&workspace.join("AGENTS.md"), "WORKSPACE_NEAREST_RULE");
+
+    let policy = ContextFilePolicy::new([ContextFileEntry::merged_ancestors(
+        "context",
+        "Context",
+        "AGENTS.md",
+    )
+    .with_max_bytes(DEFAULT_CONTEXT_MAX_BYTES)]);
+    let loaded = load_context_files(&workspace, None, false, &policy);
+    let section = loaded.section("context").expect("context section");
+    assert!(section.truncated);
+    assert!(
+        section.body.len() <= DEFAULT_CONTEXT_MAX_BYTES,
+        "body length {} must be <= 32 KiB",
+        section.body.len()
+    );
+    assert!(section.body.contains("WORKSPACE_NEAREST_RULE"));
+    assert!(section.body.ends_with("\n[context truncated]"));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_intermediate_directory_and_leaf_context_files_are_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    write(&outside.join("SECRET.md"), "OUTSIDE_SECRET");
+
+    // 1. Leaf symlink pointing outside.
+    symlink(outside.join("SECRET.md"), workspace.join("LEAF.md")).unwrap();
+    // 2. Intermediate symlink directory inside multi-segment file_name.
+    symlink(&outside, workspace.join("linked_dir")).unwrap();
+
+    let policy = ContextFilePolicy::new([
+        ContextFileEntry::nearest("leaf", "Leaf", "LEAF.md"),
+        ContextFileEntry::nearest("nested", "Nested", "linked_dir/SECRET.md"),
+        ContextFileEntry::merged_ancestors("nested_merged", "NestedMerged", "linked_dir/SECRET.md"),
+    ]);
+    let loaded = load_context_files(&workspace, None, true, &policy);
+    assert!(
+        loaded.is_empty(),
+        "symlinked leaf and intermediate symlinked dir must be rejected: {:?}",
+        loaded.sections
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_level_relative_context_file_rejects_symlink_at_every_depth_and_deduplicates_inodes() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    let repo = dir.path().join("repo");
+    let workspace = repo.join("sub");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(workspace.join("a/b")).unwrap();
+    fs::create_dir_all(repo.join("a/b")).unwrap();
+    write(&outside.join("AGENTS.md"), "OUTSIDE_SECRET");
+    write(&repo.join("a/b/AGENTS.md"), "REAL_REPO_RULE");
+
+    // 1. Valid multi-level relative path works and deduplicates by inode when
+    //    `user_config_dir` points at the same directory.
+    let valid_policy = ContextFilePolicy::new([ContextFileEntry::merged_ancestors(
+        "nested",
+        "Nested",
+        "a/b/AGENTS.md",
+    )]);
+    let loaded = load_context_files(&workspace, Some(&repo), true, &valid_policy);
+    let section = loaded
+        .section("nested")
+        .expect("real multi-level file loaded");
+    assert_eq!(section.files.len(), 1);
+    assert_eq!(section.body.matches("REAL_REPO_RULE").count(), 1);
+
+    // 2. Replace depth-2 directory (`workspace/a/b`) with symlink -> rejected.
+    fs::remove_dir(workspace.join("a/b")).unwrap();
+    symlink(&outside, workspace.join("a/b")).unwrap();
+    let loaded2 = load_context_files(&workspace, None, true, &valid_policy);
+    let sec2 = loaded2
+        .section("nested")
+        .expect("repo fallback still loads");
+    assert!(!sec2.body.contains("OUTSIDE_SECRET"));
+    assert_eq!(sec2.files, vec![repo.join("a/b/AGENTS.md")]);
+
+    // 3. Replace depth-1 directory (`workspace/a`) with symlink -> rejected.
+    fs::remove_file(workspace.join("a/b")).unwrap();
+    fs::remove_dir(workspace.join("a")).unwrap();
+    let outside_parent = dir.path().join("outside_parent");
+    fs::create_dir_all(outside_parent.join("b")).unwrap();
+    write(&outside_parent.join("b/AGENTS.md"), "OUTSIDE_PARENT_SECRET");
+    symlink(&outside_parent, workspace.join("a")).unwrap();
+    let loaded3 = load_context_files(&workspace, None, true, &valid_policy);
+    let sec3 = loaded3
+        .section("nested")
+        .expect("repo fallback still loads");
+    assert!(!sec3.body.contains("OUTSIDE_PARENT_SECRET"));
+    assert_eq!(sec3.files, vec![repo.join("a/b/AGENTS.md")]);
+}
