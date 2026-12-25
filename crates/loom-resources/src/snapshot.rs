@@ -25,6 +25,7 @@ pub struct ResourceLoadRequest<'a> {
     pub load_skills: bool,
     pub load_prompts: bool,
     pub load_themes: bool,
+    pub strict_manifests: bool,
 }
 
 impl<'a> ResourceLoadRequest<'a> {
@@ -36,6 +37,7 @@ impl<'a> ResourceLoadRequest<'a> {
             load_skills: true,
             load_prompts: true,
             load_themes: true,
+            strict_manifests: false,
         }
     }
 
@@ -56,6 +58,11 @@ impl<'a> ResourceLoadRequest<'a> {
 
     pub fn with_load_themes(mut self, load_themes: bool) -> Self {
         self.load_themes = load_themes;
+        self
+    }
+
+    pub fn with_strict_manifests(mut self, strict_manifests: bool) -> Self {
+        self.strict_manifests = strict_manifests;
         self
     }
 }

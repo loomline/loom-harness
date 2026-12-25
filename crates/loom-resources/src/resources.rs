@@ -7,16 +7,20 @@ use loom_core::LoomError;
 use loom_layout::WorkspaceLayout;
 use serde::{Deserialize, Serialize};
 
-use crate::builder::{DiskSkillNameRule, SkillBuilder};
 use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
 use crate::filter::{ResourceFilterSet, ResourceKind, ResourceScope};
 use crate::frontmatter::parse_markdown;
-pub use crate::model::{ResourceSource, Skill, SkillOrigin, SkillOriginScope};
+use crate::manifest::{ManifestFailurePolicy, resolve_manifests};
+pub use crate::model::{ResourceSource, Skill, SkillOriginScope};
 pub use crate::options::{
     DEFAULT_SKILLS_METADATA_MAX_BYTES, ResourceLoadOptions, SkillDirSpec, SkillsMetadataRender,
 };
 use crate::resolve::{
     resolve_skill_candidates, resolve_template_candidates, resolve_theme_candidates,
+};
+use crate::roots::{
+    DEFAULT_AGENTS_SKILLS_PRECEDENCE, DEFAULT_EXTRA_SKILLS_BASE_PRECEDENCE,
+    DEFAULT_LAYOUT_SKILLS_PRECEDENCE, OrderedSkillRoot, SkillRootSpec, discover_skill_roots,
 };
 use crate::snapshot::ResourceLoadRequest;
 pub(crate) use crate::validate::{
@@ -456,11 +460,12 @@ impl ResourceLoader for DefaultResourceLoader {
                 effective.filters.extended_with(request.filters)
             };
         }
-        Ok(load_resources_with_options(
-            request.layout,
-            request.project_trusted,
-            &effective,
-        ))
+        let policy = if request.strict_manifests {
+            ManifestFailurePolicy::FailReload
+        } else {
+            ManifestFailurePolicy::FailManifest
+        };
+        try_load_resources_with_options(request.layout, request.project_trusted, &effective, policy)
     }
 }
 
@@ -474,25 +479,39 @@ pub fn load_resources(layout: &WorkspaceLayout, project_trusted: bool) -> Resour
 }
 
 /// Discover resources with explicit composable options (optional
-/// `.agents/skills` roots, extra skill directories, trust gating, canonical
-/// root deduplication, filter-before-override, and deterministic diagnostics).
+/// `.agents/skills` roots, extra skill directories, explicit
+/// [`crate::SkillRootSpec`] roots, incremental JSON discovery manifests, trust
+/// gating, canonical root deduplication, filter-before-override, and
+/// deterministic diagnostics).
 ///
-/// Skill precedence (low to high):
-/// 1. builtin extra skill dirs
-/// 2. user `.agents/skills` (when enabled and configured)
-/// 3. user layout skills (`<config_dir>/skills`)
-/// 4. user extra skill dirs (untrusted-ok)
-/// 5. user package extra skill dirs
-/// 6. project `.agents/skills` (when enabled and trusted)
-/// 7. project layout skills (`<state_dir>/skills`, when trusted)
-/// 8. project extra skill dirs (when trusted)
-/// 9. project package extra skill dirs (when trusted)
-/// 10. extension / custom extra skill dirs
+/// Manifest failures are isolated per manifest (equivalent to
+/// [`ManifestFailurePolicy::FailManifest`]). Use
+/// [`try_load_resources_with_options`] or
+/// [`ResourceLoader::load_request`] with `strict_manifests = true` for strict
+/// reload behavior.
 pub fn load_resources_with_options(
     layout: &WorkspaceLayout,
     project_trusted: bool,
     options: &ResourceLoadOptions,
 ) -> ResourceSet {
+    try_load_resources_with_options(
+        layout,
+        project_trusted,
+        options,
+        ManifestFailurePolicy::FailManifest,
+    )
+    .expect("FailManifest policy does not return Err")
+}
+
+/// Fallible resource discovery entry point supporting explicit
+/// [`ManifestFailurePolicy`] (per-manifest startup isolation vs fail-closed
+/// strict reload).
+pub fn try_load_resources_with_options(
+    layout: &WorkspaceLayout,
+    project_trusted: bool,
+    options: &ResourceLoadOptions,
+    manifest_policy: ManifestFailurePolicy,
+) -> Result<ResourceSet, LoomError> {
     let mut skill_candidates = Vec::new();
     let mut template_candidates = Vec::new();
     let mut theme_candidates = Vec::new();
@@ -500,172 +519,92 @@ pub fn load_resources_with_options(
     let mut diagnostics = Vec::new();
 
     if options.load_skills {
-        let mut skill_roots: Vec<SkillDirSpec> = Vec::new();
-        // 1. Builtin extra dirs
-        for spec in &options.extra_skill_dirs {
-            if spec.origin_scope == SkillOriginScope::Builtin {
-                skill_roots.push(spec.clone());
-            }
-        }
-        // 2. User tier: ~/.agents/skills < <config_dir>/skills < user extra dirs
+        let mut ordered_roots: Vec<OrderedSkillRoot> = Vec::new();
+        let mut seq = 0usize;
+        let mut push_root = |spec: SkillRootSpec| {
+            ordered_roots.push(OrderedSkillRoot::standard(spec, seq));
+            seq = seq.saturating_add(1);
+        };
+
+        // Standard layout roots (user and project).
         if options.include_agents_skills
             && let Some(dir) = &options.user_agents_skills_dir
         {
-            skill_roots.push(SkillDirSpec::new(dir.clone(), ResourceSource::User, false));
+            push_root(SkillRootSpec::flat(
+                dir.clone(),
+                SkillOriginScope::User,
+                DEFAULT_AGENTS_SKILLS_PRECEDENCE,
+                false,
+            ));
         }
         if let Some(dir) = layout.user_skills_dir() {
-            skill_roots.push(SkillDirSpec::new(dir, ResourceSource::User, false));
+            push_root(SkillRootSpec::flat(
+                dir,
+                SkillOriginScope::User,
+                DEFAULT_LAYOUT_SKILLS_PRECEDENCE,
+                false,
+            ));
         }
-        for spec in &options.extra_skill_dirs {
-            if spec.origin_scope == SkillOriginScope::User && !spec.requires_trust {
-                skill_roots.push(spec.clone());
-            }
-        }
-        // 3. UserPackage extra dirs
-        for spec in &options.extra_skill_dirs {
-            if spec.origin_scope == SkillOriginScope::UserPackage {
-                skill_roots.push(spec.clone());
-            }
-        }
-        // 4. Project tier: .agents/skills < <state_dir>/skills < project extra dirs
         if options.include_agents_skills {
-            skill_roots.push(SkillDirSpec::new(
+            push_root(SkillRootSpec::flat(
                 layout.workspace_root().join(".agents").join("skills"),
-                ResourceSource::Project,
+                SkillOriginScope::Project,
+                DEFAULT_AGENTS_SKILLS_PRECEDENCE,
                 true,
             ));
         }
-        skill_roots.push(SkillDirSpec::new(
+        push_root(SkillRootSpec::flat(
             layout.skills_dir(),
-            ResourceSource::Project,
+            SkillOriginScope::Project,
+            DEFAULT_LAYOUT_SKILLS_PRECEDENCE,
             true,
         ));
-        for spec in &options.extra_skill_dirs {
-            if spec.origin_scope == SkillOriginScope::Project
-                || (spec.origin_scope == SkillOriginScope::User && spec.requires_trust)
-            {
-                skill_roots.push(spec.clone());
-            }
-        }
-        // 5. ProjectPackage extra dirs
-        for spec in &options.extra_skill_dirs {
-            if spec.origin_scope == SkillOriginScope::ProjectPackage {
-                skill_roots.push(spec.clone());
-            }
-        }
-        // 6. Extension / Custom extra dirs
-        for spec in &options.extra_skill_dirs {
-            if matches!(
+
+        // Legacy `extra_skill_dirs` mapped onto explicit root specs.
+        for (idx, spec) in options.extra_skill_dirs.iter().enumerate() {
+            let precedence = DEFAULT_EXTRA_SKILLS_BASE_PRECEDENCE.saturating_add(idx as u32);
+            push_root(SkillRootSpec::flat(
+                spec.path.clone(),
                 spec.origin_scope,
-                SkillOriginScope::Extension | SkillOriginScope::Custom
-            ) {
-                skill_roots.push(spec.clone());
-            }
+                precedence,
+                spec.requires_trust,
+            ));
         }
 
-        // Trust-gate BEFORE canonicalization and dedup so an untrusted project
-        // root sharing a path with a user root never suppresses the user root.
-        let mut trusted_roots = Vec::with_capacity(skill_roots.len());
-        for spec in skill_roots {
-            if spec.requires_trust && !project_trusted {
-                if fs::symlink_metadata(&spec.path).is_ok() {
-                    diagnostics.push(ResourceDiagnostic::untrusted_skipped(
-                        &spec.path,
-                        format!("skipped untrusted skill directory {}", spec.path.display()),
-                    ));
-                }
-                continue;
-            }
-            trusted_roots.push(spec);
+        // Explicit host-supplied `skill_roots`.
+        for spec in &options.skill_roots {
+            push_root(spec.clone());
         }
 
-        // Reject symlinked roots before loading and deduplicate canonical roots
-        // keeping the highest-precedence spec (iterate highest -> lowest, then
-        // reverse back to ascending load order).
-        enum ResolvedRoot {
-            Directory {
-                canonical_path: PathBuf,
-                origin_scope: SkillOriginScope,
-            },
-            Symlink {
-                path: PathBuf,
-            },
-            Error {
-                path: PathBuf,
-                message: String,
-            },
-        }
+        // Incremental JSON discovery manifests.
+        let resolved_manifests = resolve_manifests(
+            &options.manifests,
+            project_trusted,
+            manifest_policy,
+            &mut seq,
+            &mut errors,
+            &mut diagnostics,
+        )?;
+        ordered_roots.extend(resolved_manifests.roots);
 
-        let mut seen_canonical_roots: HashSet<PathBuf> = HashSet::new();
-        let mut seen_rejected_paths: HashSet<PathBuf> = HashSet::new();
-        let mut resolved_roots: Vec<ResolvedRoot> = Vec::with_capacity(trusted_roots.len());
-        for spec in trusted_roots.into_iter().rev() {
-            match fs::symlink_metadata(&spec.path) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    if seen_rejected_paths.insert(spec.path.clone()) {
-                        resolved_roots.push(ResolvedRoot::Symlink { path: spec.path });
-                    }
-                }
-                Ok(_) => match fs::canonicalize(&spec.path) {
-                    Ok(canonical) => {
-                        if seen_canonical_roots.insert(canonical.clone()) {
-                            resolved_roots.push(ResolvedRoot::Directory {
-                                canonical_path: canonical,
-                                origin_scope: spec.origin_scope,
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        if seen_rejected_paths.insert(spec.path.clone()) {
-                            resolved_roots.push(ResolvedRoot::Error {
-                                path: spec.path,
-                                message: format!("failed to resolve directory: {err}"),
-                            });
-                        }
-                    }
-                },
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    if seen_rejected_paths.insert(spec.path.clone()) {
-                        resolved_roots.push(ResolvedRoot::Error {
-                            path: spec.path,
-                            message: format!("failed to read metadata: {err}"),
-                        });
-                    }
-                }
-            }
-        }
-        resolved_roots.reverse();
+        discover_skill_roots(
+            ordered_roots,
+            project_trusted,
+            &mut skill_candidates,
+            &mut errors,
+            &mut diagnostics,
+        );
 
-        for root in resolved_roots {
-            match root {
-                ResolvedRoot::Directory {
-                    canonical_path,
-                    origin_scope,
-                } => load_skills(
-                    &canonical_path,
-                    origin_scope,
-                    &mut skill_candidates,
-                    &mut errors,
-                    &mut diagnostics,
-                ),
-                ResolvedRoot::Symlink { path } => push_diagnostic_error(
-                    &mut errors,
-                    &mut diagnostics,
-                    Some(ResourceKind::Skill),
-                    None,
-                    path,
-                    "symbolic links are not allowed in resource directories",
-                ),
-                ResolvedRoot::Error { path, message } => push_diagnostic_error(
-                    &mut errors,
-                    &mut diagnostics,
-                    Some(ResourceKind::Skill),
-                    None,
-                    path,
-                    message,
-                ),
-            }
+        // Apply scoped manifest excludes BEFORE precedence override resolution
+        // so excluding a higher-tier skill lets lower-tier skills fall back and
+        // a project manifest can never exclude user/builtin skills.
+        if !resolved_manifests.excluded_by_scope.is_empty() {
+            skill_candidates.retain(|skill| {
+                !resolved_manifests
+                    .excluded_by_scope
+                    .get(&skill.origin.scope)
+                    .is_some_and(|names| names.contains(&skill.name))
+            });
         }
     }
 
@@ -716,17 +655,17 @@ pub fn load_resources_with_options(
     let themes = resolve_theme_candidates(theme_candidates, &options.filters, &mut diagnostics);
 
     sort_diagnostics(&mut diagnostics);
-    ResourceSet {
+    Ok(ResourceSet {
         skills,
         templates,
         themes,
         errors,
         diagnostics,
         metadata_budget_bytes: options.metadata_budget_bytes,
-    }
+    })
 }
 
-fn sorted_entries(
+pub(crate) fn sorted_entries(
     dir: &Path,
     kind: ResourceKind,
     errors: &mut Vec<ResourceError>,
@@ -796,150 +735,6 @@ fn sorted_entries(
 pub(crate) fn is_ignored_skill_subdir(name: &std::ffi::OsStr) -> bool {
     name.to_str()
         .is_some_and(|text| text.starts_with('.') || text.starts_with('_'))
-}
-
-fn load_skills(
-    dir: &Path,
-    origin_scope: SkillOriginScope,
-    skills: &mut Vec<Skill>,
-    errors: &mut Vec<ResourceError>,
-    diagnostics: &mut Vec<ResourceDiagnostic>,
-) {
-    for (entry_name, entry_path) in sorted_entries(dir, ResourceKind::Skill, errors, diagnostics) {
-        if is_ignored_skill_subdir(&entry_name) {
-            continue;
-        }
-        let metadata = match fs::symlink_metadata(&entry_path) {
-            Ok(metadata) => metadata,
-            Err(err) => {
-                push_diagnostic_error(
-                    errors,
-                    diagnostics,
-                    Some(ResourceKind::Skill),
-                    None,
-                    &entry_path,
-                    format!("failed to read metadata: {err}"),
-                );
-                continue;
-            }
-        };
-        if metadata.file_type().is_symlink() {
-            push_diagnostic_error(
-                errors,
-                diagnostics,
-                Some(ResourceKind::Skill),
-                None,
-                &entry_path,
-                "symbolic links are not allowed in resource directories",
-            );
-            continue;
-        }
-        if !metadata.is_dir() {
-            continue;
-        }
-        let path = entry_path.join("SKILL.md");
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // Ordinary directory scans silently skip subdirectories
-                // without `SKILL.md` (helper/empty directories).
-                continue;
-            }
-            Err(err) => {
-                push_diagnostic_error(
-                    errors,
-                    diagnostics,
-                    Some(ResourceKind::Skill),
-                    None,
-                    &path,
-                    format!("failed to read metadata: {err}"),
-                );
-                continue;
-            }
-        };
-        if metadata.file_type().is_symlink() {
-            push_diagnostic_error(
-                errors,
-                diagnostics,
-                Some(ResourceKind::Skill),
-                None,
-                &path,
-                "SKILL.md must not be a symbolic link",
-            );
-            continue;
-        }
-        if !metadata.is_file() {
-            push_diagnostic_error(
-                errors,
-                diagnostics,
-                Some(ResourceKind::Skill),
-                None,
-                &path,
-                "SKILL.md is not a regular file",
-            );
-            continue;
-        }
-        let canonical_path = match fs::canonicalize(&path) {
-            Ok(canonical) => canonical,
-            Err(err) => {
-                push_diagnostic_error(
-                    errors,
-                    diagnostics,
-                    Some(ResourceKind::Skill),
-                    None,
-                    &path,
-                    format!("failed to resolve file path: {err}"),
-                );
-                continue;
-            }
-        };
-        let Some(dir_name) = entry_name.to_str().map(str::to_string) else {
-            push_diagnostic_error(
-                errors,
-                diagnostics,
-                Some(ResourceKind::Skill),
-                None,
-                &canonical_path,
-                "skill directory name is not valid UTF-8",
-            );
-            continue;
-        };
-        let bundle_root = canonical_path.parent().map(Path::to_path_buf);
-        let origin = SkillOrigin::file(origin_scope, canonical_path.clone());
-        match SkillBuilder::from_file(
-            canonical_path,
-            bundle_root,
-            DiskSkillNameRule::DirectoryMatch(dir_name),
-            origin,
-            None,
-        ) {
-            Ok(built) => {
-                skills.push(built.skill);
-                diagnostics.extend(built.warnings);
-            }
-            Err(err) => {
-                if err.is_parse_error {
-                    push_parse_error(
-                        errors,
-                        diagnostics,
-                        ResourceKind::Skill,
-                        err.name,
-                        err.path,
-                        err.message,
-                    );
-                } else {
-                    push_diagnostic_error(
-                        errors,
-                        diagnostics,
-                        Some(ResourceKind::Skill),
-                        err.name,
-                        err.path,
-                        err.message,
-                    );
-                }
-            }
-        }
-    }
 }
 
 fn load_templates(

@@ -1893,6 +1893,7 @@ dependencies = [
  "loom-core",
  "loom-layout",
  "ring",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml_ng",

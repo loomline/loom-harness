@@ -9,10 +9,13 @@ pub mod discovery;
 pub mod filter;
 mod frontmatter;
 mod index;
+mod manifest;
+mod manifest_path;
 mod model;
 mod options;
 mod resolve;
 mod resources;
+mod roots;
 mod snapshot;
 mod tool;
 mod validate;
@@ -54,6 +57,10 @@ pub use filter::{
     scope_for_source, wildcard_match,
 };
 pub use index::{DefaultSkillIndexRenderer, SkillIndexRenderer};
+pub use manifest::{
+    MAX_MANIFEST_ENTRIES, MAX_MANIFEST_FILE_BYTES, MAX_MANIFEST_FILES, MAX_MANIFEST_INHERIT_DEPTH,
+    MAX_MANIFEST_SCAN_DEPTH, ManifestFailurePolicy, ManifestSpec,
+};
 pub use model::{
     FileIntegrity, ResourceSource, Skill, SkillBodyProvider, SkillBodySource, SkillDefinition,
     SkillOrigin, SkillOriginScope, SkillSourceLocation, SkillTrust,
@@ -64,7 +71,13 @@ pub use resolve::{
 pub use resources::{
     DEFAULT_SKILLS_METADATA_MAX_BYTES, DefaultResourceLoader, PromptTemplate, ResourceError,
     ResourceLoadOptions, ResourceLoader, ResourceSet, SkillDirSpec, SkillsMetadataRender, Theme,
-    load_resources, load_resources_with_options,
+    load_resources, load_resources_with_options, try_load_resources_with_options,
+};
+pub use roots::{
+    DEFAULT_AGENTS_SKILLS_PRECEDENCE, DEFAULT_ANCESTOR_BASE_PRECEDENCE,
+    DEFAULT_EXTRA_SKILLS_BASE_PRECEDENCE, DEFAULT_LAYOUT_SKILLS_PRECEDENCE,
+    DEFAULT_MANIFEST_SKILLS_PRECEDENCE, DEFAULT_VERSIONED_CHANNEL, SkillRootLayout, SkillRootSpec,
+    collect_ancestor_skill_roots,
 };
 pub use snapshot::{ResourceLoadRequest, ResourceSnapshot, ResourceSnapshotHandle};
 pub use tool::SkillTool;
