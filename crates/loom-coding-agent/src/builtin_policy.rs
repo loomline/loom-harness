@@ -316,6 +316,13 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
     ),
     entry(
         BuiltinKind::Command,
+        "skills",
+        true,
+        true,
+        "builtin skill inspection and reload command",
+    ),
+    entry(
+        BuiltinKind::Command,
         "tasks",
         true,
         true,

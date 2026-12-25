@@ -264,3 +264,135 @@ fn embedded_session_reload_resources_works_without_extensions() {
     assert!(report.model_index_changed);
     assert!(report.commands_changed);
 }
+
+#[test]
+fn embedded_session_strict_manifest_reload_preserves_previous_snapshot_on_invalid_json() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let config_dir = dir.path().join("config");
+    let versioned_root = dir.path().join("versioned-skills");
+    let manifest_skills_dir = dir.path().join("manifest-skills");
+    let manifest_path = config_dir.join("skills-manifest.json");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+
+    // Versioned skill under `stable` channel alongside an older SemVer dir.
+    write_file(
+        &versioned_root.join("ver-alpha/1.0.0/SKILL.md"),
+        "---\nname: ver-alpha\ndescription: Old version\n---\nOLD BODY\n",
+    );
+    write_file(
+        &versioned_root.join("ver-alpha/stable/SKILL.md"),
+        "---\nname: ver-alpha\ndescription: Stable versioned skill\n---\nSTABLE BODY\n",
+    );
+
+    // Skill exposed via JSON discovery manifest.
+    write_skill(
+        &manifest_skills_dir,
+        "manifest-one",
+        "First manifest skill",
+        "MANIFEST ONE BODY",
+    );
+    write_file(
+        &manifest_path,
+        &serde_json::json!({
+            "entries": [manifest_skills_dir.to_string_lossy().to_string()]
+        })
+        .to_string(),
+    );
+
+    let loader = loom_embed::DefaultResourceLoader::with_options(
+        loom_embed::ResourceLoadOptions::new()
+            .with_skill_root(loom_embed::SkillRootSpec::versioned(
+                &versioned_root,
+                loom_embed::SkillOriginScope::User,
+                1_000,
+                false,
+                "stable",
+            ))
+            .with_manifest(loom_embed::ManifestSpec::user(&manifest_path, 4_000, None)),
+    );
+
+    let config = RuntimeConfig {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        permission_mode: Some("bypass".to_string()),
+        ..RuntimeConfig::default()
+    };
+    let mut embedded = EmbeddingBuilder::new(&workspace)
+        .with_config(config)
+        .with_state_dir_name(".alt-host")
+        .with_config_dir(&config_dir)
+        .with_model_catalog(loom_providers::ModelCatalog::builtin())
+        .with_provider(Arc::new(ScriptedProvider::new(vec![])))
+        .with_resource_loader(Arc::new(loader))
+        .without_extensions()
+        .build_session()
+        .unwrap();
+
+    let initial_snapshot = embedded.session().resource_snapshot();
+    assert_eq!(initial_snapshot.generation, 1);
+    assert_eq!(
+        initial_snapshot
+            .resources
+            .skill("ver-alpha")
+            .expect("versioned skill loaded")
+            .description,
+        "Stable versioned skill"
+    );
+    assert!(initial_snapshot.resources.skill("manifest-one").is_some());
+
+    // Corrupt the JSON discovery manifest and trigger reload: strict reload
+    // must fail closed and retain the entire previous snapshot intact.
+    write_file(&manifest_path, "{ not valid json");
+    let err = embedded
+        .reload_resources()
+        .expect_err("broken discovery manifest must fail strict reload");
+    assert_eq!(err.kind, loom_core::ErrorKind::Config);
+
+    let after_failed = embedded.session().resource_snapshot();
+    assert_eq!(
+        after_failed.generation, 1,
+        "failed strict reload must not bump snapshot generation"
+    );
+    assert_eq!(
+        after_failed, initial_snapshot,
+        "failed strict reload must preserve the entire previous snapshot"
+    );
+
+    // Repair the manifest and add a second skill; reload must now succeed.
+    write_skill(
+        &manifest_skills_dir,
+        "manifest-two",
+        "Second manifest skill",
+        "MANIFEST TWO BODY",
+    );
+    write_file(
+        &manifest_path,
+        &serde_json::json!({
+            "entries": [manifest_skills_dir.to_string_lossy().to_string()]
+        })
+        .to_string(),
+    );
+    let report = embedded
+        .reload_resources()
+        .expect("repaired manifest must reload cleanly");
+    assert_eq!(report.generation, 2);
+    assert_eq!(report.added, vec!["manifest-two"]);
+    assert!(report.removed.is_empty());
+    assert!(embedded.session().resources().skill("ver-alpha").is_some());
+    assert!(
+        embedded
+            .session()
+            .resources()
+            .skill("manifest-one")
+            .is_some()
+    );
+    assert!(
+        embedded
+            .session()
+            .resources()
+            .skill("manifest-two")
+            .is_some()
+    );
+}

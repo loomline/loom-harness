@@ -236,6 +236,7 @@ impl Config {
         subagent::validate_loaded_config_with_factory(&config, factory)?;
         crate::builtin_policy::validate_builtin_policy(&config)?;
         resource_filters(&config)?;
+        config.validate_resources()?;
         try_build_catalog_with_base(&config, factory.builtin_catalog())?;
         Ok(config)
     }
@@ -378,9 +379,37 @@ impl Config {
         }
     }
 
+    /// Whether skills discovery, `SkillTool`, S0 `# Skills`, and `/skill:*`
+    /// commands are enabled (default `true`).
+    pub fn resolved_skills_enabled(&self) -> bool {
+        self.resources.skills_enabled.unwrap_or(true)
+    }
+
     /// Whether `.agents/skills` roots are enabled (default `true` for coding-agent).
     pub fn include_agents_skills(&self) -> bool {
         self.resources.include_agents_skills.unwrap_or(true)
+    }
+
+    /// Whether legacy `.agent/skills` roots are enabled (default `false`).
+    pub fn include_legacy_agent_skills(&self) -> bool {
+        self.resources.include_legacy_agent_skills.unwrap_or(false)
+    }
+
+    /// Whether ancestor-directory skill discovery up to the repository
+    /// boundary is enabled (default `true`).
+    pub fn ancestor_discovery(&self) -> bool {
+        self.resources.ancestor_discovery.unwrap_or(true)
+    }
+
+    /// Effective channel name preferred inside versioned skill directories
+    /// (default `"stable"`).
+    pub fn resolved_versioned_channel(&self) -> &str {
+        self.resources
+            .versioned_channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(loom_resources::DEFAULT_VERSIONED_CHANNEL)
     }
 
     /// Effective byte cap for rendered skill metadata in system prompts.
@@ -394,6 +423,63 @@ impl Config {
         }
     }
 
+    /// Effective per-page byte limit for `SkillTool` body reads
+    /// (default [`loom_resources::DEFAULT_SKILL_BODY_MAX_BYTES`]).
+    pub fn resolved_skill_body_page_bytes(&self) -> usize {
+        self.resources
+            .skill_body_page_bytes
+            .filter(|&limit| limit > 0)
+            .unwrap_or(loom_resources::DEFAULT_SKILL_BODY_MAX_BYTES)
+    }
+
+    /// Effective byte limit for Level 3 skill bundle manifests
+    /// (default [`loom_resources::DEFAULT_SKILL_BUNDLE_MAX_BYTES`]).
+    pub fn resolved_skill_bundle_max_bytes(&self) -> usize {
+        self.resources
+            .skill_bundle_max_bytes
+            .filter(|&limit| limit > 0)
+            .unwrap_or(loom_resources::DEFAULT_SKILL_BUNDLE_MAX_BYTES)
+    }
+
+    /// Validated `[resources] reload_policy` (`"manual"` or `"before_turn"`,
+    /// case-insensitive; default `Manual`).
+    pub fn resolved_reload_policy(&self) -> Result<loom_runtime::ResourceReloadPolicy, LoomError> {
+        resources::parse_reload_policy(self.resources.reload_policy.as_deref())
+    }
+
+    /// Whether the optional background dirty-flag watcher for skill files is
+    /// enabled (user-layer only; default `false`).
+    pub fn skills_watcher_enabled(&self) -> bool {
+        self.resources.watcher_enabled.unwrap_or(false)
+    }
+
+    /// Validate `[resources]` scalar fields (`reload_policy`,
+    /// `versioned_channel`).
+    pub fn validate_resources(&self) -> Result<(), LoomError> {
+        self.resolved_reload_policy()?;
+        resources::validate_versioned_channel(self.resources.versioned_channel.as_deref())?;
+        Ok(())
+    }
+
+    /// Construct [`loom_runtime::SkillsRuntimeConfig`] from `[resources]`.
+    /// Callers loading untrusted/raw configs should validate with
+    /// [`Self::validate_resources`] or [`Self::resolved_reload_policy`] first.
+    pub fn skills_runtime_config(&self) -> loom_runtime::SkillsRuntimeConfig {
+        let base = if self.resolved_skills_enabled() {
+            loom_runtime::SkillsRuntimeConfig::enabled()
+        } else {
+            loom_runtime::SkillsRuntimeConfig::disabled()
+        };
+        let bundle_options = loom_resources::BundleManifestOptions::default()
+            .with_max_bytes(self.resolved_skill_bundle_max_bytes());
+        let reload_policy = self
+            .resolved_reload_policy()
+            .unwrap_or(loom_runtime::ResourceReloadPolicy::Manual);
+        base.with_body_page_bytes(self.resolved_skill_body_page_bytes())
+            .with_bundle_options(bundle_options)
+            .with_reload_policy(reload_policy)
+    }
+
     /// Build [`loom_resources::ResourceLoadOptions`] from `[resources]`.
     /// When `allow_home_lookup` is true, user `~/.agents/skills` and `~/`
     /// expansion are resolved from `$HOME`.
@@ -403,48 +489,12 @@ impl Config {
         config_dir: &Path,
         allow_home_lookup: bool,
     ) -> loom_resources::ResourceLoadOptions {
-        let home = if allow_home_lookup {
-            std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        } else {
-            None
-        };
-        let include_agents = self.include_agents_skills();
-        let mut options = loom_resources::ResourceLoadOptions::new()
-            .with_agents_skills(include_agents)
-            .with_metadata_budget_bytes(self.resolved_skills_metadata_max_bytes());
-        if include_agents && let Some(home_dir) = &home {
-            options = options.with_user_agents_skills_dir(home_dir.join(".agents").join("skills"));
-        }
-        for raw in &self.resources.extra_skill_dirs {
-            let resolved =
-                resources::resolve_user_extra_skill_dir(raw, config_dir, home.as_deref());
-            options = options.with_extra_skill_dir(loom_resources::SkillDirSpec::new(
-                resolved,
-                loom_resources::ResourceSource::User,
-                false,
-            ));
-        }
-        for raw in &self.resources.project_extra_skill_dirs {
-            match resources::resolve_project_extra_skill_dir(raw, workspace) {
-                Ok(resolved) => {
-                    options = options.with_extra_skill_dir(loom_resources::SkillDirSpec::new(
-                        resolved,
-                        loom_resources::ResourceSource::Project,
-                        true,
-                    ));
-                }
-                Err(reason) => {
-                    tracing::warn!(
-                        entry = %raw,
-                        reason,
-                        "ignoring rejected project extra_skill_dirs entry"
-                    );
-                }
-            }
-        }
-        options
+        resources::build_resource_load_options(
+            &self.resources,
+            workspace,
+            config_dir,
+            allow_home_lookup,
+        )
     }
 }
 

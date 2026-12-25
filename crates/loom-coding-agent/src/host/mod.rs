@@ -13,6 +13,8 @@ mod extension_policy;
 mod hooks;
 mod plan;
 mod rebuild;
+mod skills_command;
+mod skills_watcher;
 mod state;
 
 use std::collections::HashSet;
@@ -509,7 +511,7 @@ fn prepare_coding_host(
             resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(
                 Arc::new(base_resources.clone()),
             ),
-            skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+            skills_config: config.skills_runtime_config(),
             skill_allowlist: None,
             skill_tool_excluded: false,
             toolkit: loom_core::Toolkit::new(Vec::new(), Vec::new()),
@@ -675,18 +677,45 @@ fn prepare_coding_host(
 }
 
 fn start_host_session(session: RuntimeSession, state: CodingHostState) -> CodingHostSession {
+    let config = state.config();
+    let skills_watcher = if config.resolved_skills_enabled() && config.skills_watcher_enabled() {
+        let options = state.services().resource_load_options_for_config(&config);
+        let roots = skills_watcher::watched_skill_paths(
+            state.services().layout(),
+            &options,
+            config.trust_project,
+        );
+        let cancel = CancellationToken::new();
+        let watcher = skills_watcher::try_spawn_skills_watcher(
+            roots,
+            session.resources_dirty_handle(),
+            cancel.clone(),
+            skills_watcher::DEFAULT_SKILLS_WATCHER_INTERVAL,
+        );
+        if watcher.is_some() {
+            state.set_skills_watcher_cancel(cancel);
+        }
+        watcher
+    } else {
+        None
+    };
     let recorder = Arc::new(CodingApprovalRecorder::with_shared_path(
         state.user_config_path_shared(),
         state.pending_approval_rules(),
     ));
     let backend = RuntimeSessionBackend::new(session).with_approval_recorder(recorder);
-    CodingHostSession { backend, state }
+    CodingHostSession {
+        backend,
+        state,
+        _skills_watcher: skills_watcher,
+    }
 }
 
 /// Runtime session assembled with coding-agent host state.
 pub struct CodingHostSession {
     backend: RuntimeSessionBackend,
     state: CodingHostState,
+    _skills_watcher: Option<skills_watcher::SkillsWatcherHandle>,
 }
 
 impl CodingHostSession {

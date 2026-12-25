@@ -406,6 +406,7 @@ async fn repl_mode_and_plan_commands() {
         "/thinking [level]",
         "/cost",
         "/ext",
+        "/skills",
     ] {
         assert!(
             usage_text.contains(needle),
@@ -415,7 +416,7 @@ async fn repl_mode_and_plan_commands() {
     assert_eq!(
         handle_command(&mut session, "/bogus").await.unwrap(),
         CommandAction::Output(
-            "unknown command: /bogus; commands: /model /new /sessions /fork /compact /mode /thinking /cost /plan /mcp /init /ext /quit; prompt templates are also available as /<name> [args]"
+            "unknown command: /bogus; commands: /model /new /sessions /fork /compact /mode /thinking /cost /plan /mcp /init /ext /skills /quit; prompt templates are also available as /<name> [args]"
                 .to_string()
         )
     );

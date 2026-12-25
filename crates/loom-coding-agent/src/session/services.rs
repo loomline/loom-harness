@@ -373,18 +373,25 @@ impl SessionServices {
         self.inner.resource_loader()
     }
 
+    pub(crate) fn resource_load_options_for_config(
+        &self,
+        config: &Config,
+    ) -> loom_resources::ResourceLoadOptions {
+        let env_config_dir_override = std::env::var("LOOM_CONFIG_DIR")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty());
+        config.resource_load_options(
+            self.workspace(),
+            self.config_dir(),
+            !self.explicit_config_dir && !env_config_dir_override,
+        )
+    }
+
     pub fn resource_loader_for_config(&self, config: &Config) -> Arc<dyn ResourceLoader> {
         if self.explicit_resource_loader {
             return self.inner.resource_loader();
         }
-        let env_config_dir_override = std::env::var("LOOM_CONFIG_DIR")
-            .ok()
-            .is_some_and(|value| !value.trim().is_empty());
-        let options = config.resource_load_options(
-            self.workspace(),
-            self.config_dir(),
-            !self.explicit_config_dir && !env_config_dir_override,
-        );
+        let options = self.resource_load_options_for_config(config);
         Arc::new(loom_resources::DefaultResourceLoader::with_options(options))
     }
 

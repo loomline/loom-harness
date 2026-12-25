@@ -323,6 +323,10 @@ const SLASH_COMMAND_HELP: &[(&str, &str)] = &[
         "/ext list|search|install|remove|update ...",
         "Manage extension packages",
     ),
+    (
+        "/skills list | show <name> | reload",
+        "List, inspect, or reload skills",
+    ),
     ("/quit", "Exit the REPL"),
 ];
 

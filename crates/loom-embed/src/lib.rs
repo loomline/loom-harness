@@ -65,13 +65,15 @@ pub use loom_resources::{
     BoundedSkillLoadCache, BundleManifestOptions, DEFAULT_MAX_SKILL_FILE_BYTES,
     DEFAULT_SKILL_BODY_MAX_BYTES, DEFAULT_SKILL_BUNDLE_MAX_BYTES,
     DEFAULT_SKILLS_METADATA_MAX_BYTES, DefaultResourceLoader, DefaultSkillIndexRenderer,
-    FileIntegrity, InlineSkillInput, ResourceDiagnostic, ResourceDiagnosticCode,
-    ResourceDiagnosticSeverity, ResourceLoadOptions, ResourceLoadRequest, ResourceLoader,
-    ResourceSet, ResourceSnapshot, ResourceSnapshotHandle, ResourceSource, Skill,
-    SkillBodyProvider, SkillBodyReader, SkillBodySource, SkillBuilder, SkillCacheKey,
-    SkillDefinition, SkillDirSpec, SkillIndexRenderer, SkillLoadCache, SkillOrigin,
-    SkillOriginScope, SkillSourceLocation, SkillTool, SkillTrust, SkillsMetadataRender, Theme,
-    VerifiedSkillBodyReader, load_resources_with_options,
+    FileIntegrity, InlineSkillInput, MAX_MANIFEST_ENTRIES, MAX_MANIFEST_FILE_BYTES,
+    MAX_MANIFEST_FILES, MAX_MANIFEST_INHERIT_DEPTH, MAX_MANIFEST_SCAN_DEPTH, ManifestFailurePolicy,
+    ManifestSpec, ResourceDiagnostic, ResourceDiagnosticCode, ResourceDiagnosticSeverity,
+    ResourceLoadOptions, ResourceLoadRequest, ResourceLoader, ResourceSet, ResourceSnapshot,
+    ResourceSnapshotHandle, ResourceSource, Skill, SkillBodyProvider, SkillBodyReader,
+    SkillBodySource, SkillBuilder, SkillCacheKey, SkillDefinition, SkillDirSpec,
+    SkillIndexRenderer, SkillLoadCache, SkillOrigin, SkillOriginScope, SkillRootLayout,
+    SkillRootSpec, SkillSourceLocation, SkillTool, SkillTrust, SkillsMetadataRender, Theme,
+    VerifiedSkillBodyReader, collect_ancestor_skill_roots, load_resources_with_options,
 };
 #[cfg(feature = "packages")]
 pub use loom_runtime::PackageValidator;

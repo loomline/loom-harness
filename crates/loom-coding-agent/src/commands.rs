@@ -24,6 +24,7 @@ pub(crate) const INIT_DESCRIPTION: &str = "Ask the model to create or update AGE
 pub(crate) const MODE_DESCRIPTION: &str = "Show or set the permission mode";
 pub(crate) const PLAN_DESCRIPTION: &str = "Show the plan or toggle plan mode";
 pub(crate) const EXT_DESCRIPTION: &str = "Manage extension packages";
+pub(crate) const SKILLS_DESCRIPTION: &str = "List, inspect, or reload skills";
 pub(crate) const TASKS_DESCRIPTION: &str = "List or stop background tasks";
 pub(crate) const AGENTS_DESCRIPTION: &str = "Inspect and manage subagents";
 pub(crate) const BOARD_DESCRIPTION: &str = "Inspect and post to collaboration boards";
@@ -83,6 +84,14 @@ fn coding_commands() -> Vec<CodingCommand> {
             description: EXT_DESCRIPTION,
             kind: CommandKind::Extension,
             hint: Some("list|search|install|remove|update ..."),
+            output_action: CommandOutputAction::Display,
+            action: None,
+        },
+        CodingCommand {
+            name: "skills",
+            description: SKILLS_DESCRIPTION,
+            kind: CommandKind::Builtin,
+            hint: Some("list | show <name> | reload"),
             output_action: CommandOutputAction::Display,
             action: None,
         },

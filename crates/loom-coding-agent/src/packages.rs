@@ -126,6 +126,7 @@ fn package_layer_options(
     let mut options = PackageLayerOptions::new(config.trust_project)
         .with_base_resources(base.clone())
         .with_host_capabilities(host_capabilities(base))
+        .with_skills_enabled(config.resolved_skills_enabled())
         .with_extra_package_dirs(extra_package_dirs);
     if let Some(validator) = package_validator() {
         options = options.with_validator(validator);
@@ -418,5 +419,19 @@ mod tests {
         ] {
             assert!(caps.supports(token), "missing capability `{token}`");
         }
+    }
+
+    #[test]
+    fn package_layer_options_forwards_skills_enabled_setting() {
+        let mut config = Config::default();
+        let enabled_opts = package_layer_options(&config, &ResourceSet::default(), Vec::new());
+        assert!(enabled_opts.skills_enabled);
+
+        config.resources.skills_enabled = Some(false);
+        let disabled_opts = package_layer_options(&config, &ResourceSet::default(), Vec::new());
+        assert!(
+            !disabled_opts.skills_enabled,
+            "package_layer_options must forward resources.skills_enabled = false"
+        );
     }
 }

@@ -196,6 +196,7 @@ struct CodingShutdownHook {
 
 impl ShutdownHook for CodingShutdownHook {
     fn shutdown(&self) {
+        self.state.cancel_skills_watcher();
         self.state.subagent().shutdown();
     }
 }
@@ -445,6 +446,8 @@ pub(crate) fn build_runtime_hooks(
     let assembler_config_dir = prompt_config_dir.clone();
     let skills_metadata_max_bytes = config.resolved_skills_metadata_max_bytes();
     let prompt_state = state.clone();
+    config.validate_resources()?;
+    hooks = hooks.with_skills_config(config.skills_runtime_config());
     hooks.skills_metadata_max_bytes = Some(skills_metadata_max_bytes);
     hooks.prompt_assembler = Some(Arc::new(move |context: &PromptContext<'_>| {
         let mut prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_skills_body(

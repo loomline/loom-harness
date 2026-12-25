@@ -365,6 +365,10 @@ pub(crate) fn coding_command_specs(
                     state: state.clone(),
                 }),
             ),
+            "skills" => CommandSpec::handler(
+                descriptor,
+                Arc::new(super::skills_command::SkillsCommandHandler),
+            ),
             "tasks" => CommandSpec::handler(
                 descriptor,
                 Arc::new(TasksCommandHandler {

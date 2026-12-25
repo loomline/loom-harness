@@ -214,7 +214,8 @@ impl RuntimeSession {
 
         let request = ResourceLoadRequest::new(self.services.layout(), self.config.trust_project)
             .with_filters(&self.hook_config.resource_filters)
-            .with_load_skills(self.hook_config.skills_config.enabled);
+            .with_load_skills(self.hook_config.skills_config.enabled)
+            .with_strict_manifests(true);
         let base = self.services.load_base_resources_request(&request)?;
 
         #[cfg(feature = "extensions")]

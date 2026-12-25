@@ -236,7 +236,9 @@ pub async fn handle_command(
                 }
             }
             Err(error) if error.kind == ErrorKind::NotFound => {
-                if loom_runtime::is_reserved_skill_prefix(other) {
+                if loom_runtime::is_reserved_skill_prefix(other)
+                    || session.resolve_command_info(other).is_some()
+                {
                     return Err(error);
                 }
                 CommandAction::Output(format!(

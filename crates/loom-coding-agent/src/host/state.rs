@@ -120,6 +120,7 @@ struct CodingHostInner {
     user_mcp_servers: Mutex<Option<std::collections::BTreeMap<String, loom_mcp::McpServerConfig>>>,
     profile: Mutex<Option<SubagentDefinition>>,
     skills_config: Mutex<loom_runtime::SkillsRuntimeConfig>,
+    skills_watcher_cancel: Mutex<Option<loom_core::CancellationToken>>,
 }
 
 /// Shared coding-agent host state for a [`RuntimeSession`] built by
@@ -131,6 +132,7 @@ pub struct CodingHostState {
 
 impl CodingHostState {
     pub(crate) fn new(init: CodingHostStateInit) -> Self {
+        let initial_skills_config = init.config.skills_runtime_config();
         Self {
             inner: Arc::new(CodingHostInner {
                 workspace: init.workspace,
@@ -164,7 +166,8 @@ impl CodingHostState {
                 mcp_servers_snapshot: Mutex::new(None),
                 user_mcp_servers: Mutex::new(None),
                 profile: Mutex::new(None),
-                skills_config: Mutex::new(loom_runtime::SkillsRuntimeConfig::enabled()),
+                skills_config: Mutex::new(initial_skills_config),
+                skills_watcher_cancel: Mutex::new(None),
             }),
         }
     }
@@ -261,6 +264,30 @@ impl CodingHostState {
             .profile
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = profile;
+    }
+
+    pub(crate) fn set_skills_watcher_cancel(&self, cancel: loom_core::CancellationToken) {
+        if let Some(prev) = self
+            .inner
+            .skills_watcher_cancel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace(cancel)
+        {
+            prev.cancel();
+        }
+    }
+
+    pub(crate) fn cancel_skills_watcher(&self) {
+        if let Some(cancel) = self
+            .inner
+            .skills_watcher_cancel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            cancel.cancel();
+        }
     }
 
     pub(crate) fn set_session_id(&self, session_id: &str) {
