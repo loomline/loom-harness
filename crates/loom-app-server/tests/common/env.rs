@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use loom_app_server::{ApprovalRecorder, BackendFactory, BackendRequest, ServerConfig, serve};
 use loom_core::{AgentInput, LoomError};
-use loom_protocol::results::{CommandInfo, CommandRunResult, ExtensionInfo};
+use loom_protocol::results::{CommandInfo, CommandRunResult, ExtensionInfo, ResourceReloadResult};
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
 use loom_protocol::{ContextUsage, SessionInfo, SessionUsageSummary};
 use loom_session::{FileSessionStore, SessionStore};
@@ -48,6 +48,9 @@ impl TestEnv {
             extensions: Mutex::new((0, Vec::new())),
             extension_reload_result: Mutex::new(false),
             extension_reloads: Mutex::new(0),
+            resource_reload_results: Mutex::new(VecDeque::new()),
+            resource_reloads: Mutex::new(0),
+            session_idle: Mutex::new(true),
             session_info: Mutex::new(None),
             context_window: Mutex::new(None),
             context_usage: Mutex::new(None),
@@ -169,6 +172,22 @@ impl TestEnv {
 
     pub fn extension_reloads(&self) -> usize {
         *self.hooks.extension_reloads.lock().unwrap()
+    }
+
+    pub fn push_resource_reload_result(&self, result: Result<ResourceReloadResult, LoomError>) {
+        self.hooks
+            .resource_reload_results
+            .lock()
+            .unwrap()
+            .push_back(result);
+    }
+
+    pub fn resource_reloads(&self) -> usize {
+        *self.hooks.resource_reloads.lock().unwrap()
+    }
+
+    pub fn set_session_idle(&self, idle: bool) {
+        *self.hooks.session_idle.lock().unwrap() = idle;
     }
 
     pub fn set_session_info(&self, info: Option<SessionInfo>) {

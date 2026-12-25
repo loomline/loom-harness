@@ -334,6 +334,7 @@ fn initialize_workspace_metadata_roundtrip_and_omissions() {
 fn method_names_are_listed_for_feature_detection() {
     assert_eq!(methods::COMMAND_LIST, "command/list");
     assert_eq!(methods::COMMAND_RUN, "command/run");
+    assert_eq!(methods::RESOURCE_RELOAD, "resource/reload");
     assert_eq!(methods::EXTENSION_LIST, "extension/list");
     assert_eq!(methods::EXTENSION_RELOAD, "extension/reload");
     assert_eq!(methods::SESSION_SET_THINKING, "session/set_thinking");
@@ -345,6 +346,7 @@ fn method_names_are_listed_for_feature_detection() {
     for method in [
         methods::COMMAND_LIST,
         methods::COMMAND_RUN,
+        methods::RESOURCE_RELOAD,
         methods::EXTENSION_LIST,
         methods::EXTENSION_RELOAD,
         methods::EXTENSION_UI_RESOLVE,
@@ -367,7 +369,7 @@ fn method_names_are_listed_for_feature_detection() {
             "methods::ALL missing {method}"
         );
     }
-    assert_eq!(methods::ALL.len(), 42);
+    assert_eq!(methods::ALL.len(), 43);
 }
 
 #[test]

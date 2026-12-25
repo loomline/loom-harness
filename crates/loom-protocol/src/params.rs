@@ -274,6 +274,11 @@ pub struct ExtensionReloadParams {
     pub session_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceReloadParams {
+    pub session_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SessionListParams {
     /// When set, return only sessions whose parent matches this session id.

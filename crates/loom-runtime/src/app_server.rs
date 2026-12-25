@@ -15,6 +15,7 @@ use loom_core::{
 use loom_policy::PermissionRule;
 use loom_protocol::results::{
     CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo,
+    ResourceReloadResult,
 };
 use loom_protocol::{
     ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionPlanState, SessionUsageSummary,
@@ -441,6 +442,33 @@ impl SessionBackend for RuntimeSessionBackend {
 
     fn reload_extensions(&mut self) -> bool {
         self.session.reload_extensions()
+    }
+
+    async fn reload_resources(
+        &mut self,
+        _session_id: &str,
+    ) -> Result<ResourceReloadResult, LoomError> {
+        if !self.is_session_idle() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "cannot reload resources while session is busy",
+            ));
+        }
+        let report = self.session.reload_resources()?;
+        Ok(ResourceReloadResult {
+            added: report.added,
+            updated: report.updated,
+            removed: report.removed,
+            invalid: report.invalid,
+            generation: report.generation,
+            diagnostics: report
+                .diagnostics
+                .into_iter()
+                .map(crate::session::extensions::protocol_resource_diagnostic)
+                .collect(),
+            model_index_changed: report.model_index_changed,
+            commands_changed: report.commands_changed,
+        })
     }
 
     fn resource_diagnostics(&self) -> Vec<ResourceDiagnosticInfo> {

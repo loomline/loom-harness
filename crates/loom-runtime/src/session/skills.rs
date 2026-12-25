@@ -17,9 +17,23 @@ use crate::prompt::PromptParts;
 
 use super::RuntimeSession;
 
+/// Policy controlling when [`RuntimeSession`] automatically reloads resources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResourceReloadPolicy {
+    /// Reload resources only when explicitly requested via
+    /// [`RuntimeSession::reload_resources`] or `resource/reload`.
+    #[default]
+    Manual,
+    /// Automatically reload resources at the start of each user turn. Failures
+    /// retain the previous snapshot, record a warning diagnostic, and allow
+    /// the turn to continue.
+    BeforeTurn,
+}
+
 /// Runtime configuration controlling skill discovery, `SkillTool`
 /// auto-registration, S0 `# Skills` prompt injection, body paging and file
-/// size caps, Level 3 bundle manifests, and per-session deduplication.
+/// size caps, Level 3 bundle manifests, per-session deduplication, and
+/// automatic reload policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillsRuntimeConfig {
     pub enabled: bool,
@@ -34,6 +48,7 @@ pub struct SkillsRuntimeConfig {
     pub bundle_options: BundleManifestOptions,
     pub max_file_bytes: usize,
     pub deduplicate: bool,
+    pub reload_policy: ResourceReloadPolicy,
 }
 
 impl Default for SkillsRuntimeConfig {
@@ -54,6 +69,7 @@ impl SkillsRuntimeConfig {
             bundle_options: BundleManifestOptions::default(),
             max_file_bytes: DEFAULT_MAX_SKILL_FILE_BYTES,
             deduplicate: true,
+            reload_policy: ResourceReloadPolicy::Manual,
         }
     }
 
@@ -96,6 +112,11 @@ impl SkillsRuntimeConfig {
 
     pub fn with_auto_inject_prompt(mut self, auto_inject: bool) -> Self {
         self.auto_inject_prompt = auto_inject;
+        self
+    }
+
+    pub fn with_reload_policy(mut self, policy: ResourceReloadPolicy) -> Self {
+        self.reload_policy = policy;
         self
     }
 }

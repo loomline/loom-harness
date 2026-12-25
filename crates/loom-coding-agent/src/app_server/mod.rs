@@ -19,6 +19,7 @@ use loom_core::{
 };
 use loom_protocol::results::{
     CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo,
+    ResourceReloadResult,
 };
 use loom_protocol::subsession::SubsessionDescriptor;
 use loom_protocol::triggers::TriggerGroup;
@@ -422,6 +423,25 @@ impl SessionBackend for CodingSessionBackend {
 
     fn reload_extensions(&mut self) -> bool {
         let result = self.session.runtime_backend_mut().reload_extensions();
+        self.session.sync_config();
+        result
+    }
+
+    async fn reload_resources(
+        &mut self,
+        session_id: &str,
+    ) -> Result<ResourceReloadResult, LoomError> {
+        if !self.is_session_idle() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "cannot reload resources while session is busy",
+            ));
+        }
+        let result = self
+            .session
+            .runtime_backend_mut()
+            .reload_resources(session_id)
+            .await;
         self.session.sync_config();
         result
     }

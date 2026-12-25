@@ -294,6 +294,28 @@ pub struct ExtensionReloadResult {
     pub diagnostics: Vec<ResourceDiagnosticInfo>,
 }
 
+/// Structured result of `resource/reload`, reporting skill catalog diffs,
+/// snapshot generation, diagnostics, and whether the model-visible index or
+/// slash-command catalog changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceReloadResult {
+    #[serde(default)]
+    pub added: Vec<String>,
+    #[serde(default)]
+    pub updated: Vec<String>,
+    #[serde(default)]
+    pub removed: Vec<String>,
+    #[serde(default)]
+    pub invalid: Vec<String>,
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<ResourceDiagnosticInfo>,
+    #[serde(default)]
+    pub model_index_changed: bool,
+    #[serde(default)]
+    pub commands_changed: bool,
+}
+
 /// Generic relationship between one session and another session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRelationship {

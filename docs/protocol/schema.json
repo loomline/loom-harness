@@ -1516,6 +1516,7 @@
         "board/mark_read",
         "command/list",
         "command/run",
+        "resource/reload",
         "extension/list",
         "extension/reload",
         "extension/ui/resolve",
@@ -1554,6 +1555,71 @@
         "severity",
         "path",
         "message"
+      ],
+      "type": "object"
+    },
+    "ResourceReloadParams": {
+      "properties": {
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "ResourceReloadResult": {
+      "properties": {
+        "added": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "commands_changed": {
+          "type": "boolean"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/definitions/ResourceDiagnosticInfo"
+          },
+          "type": "array"
+        },
+        "generation": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "invalid": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "model_index_changed": {
+          "type": "boolean"
+        },
+        "removed": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "updated": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "added",
+        "updated",
+        "removed",
+        "invalid",
+        "generation",
+        "model_index_changed",
+        "commands_changed"
       ],
       "type": "object"
     },
@@ -3139,6 +3205,7 @@
     "board/mark_read",
     "command/list",
     "command/run",
+    "resource/reload",
     "extension/list",
     "extension/reload",
     "extension/ui/resolve",

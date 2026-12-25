@@ -43,6 +43,7 @@ pub const BOARD_MARK_READ: &str = "board/mark_read";
 
 pub const COMMAND_LIST: &str = "command/list";
 pub const COMMAND_RUN: &str = "command/run";
+pub const RESOURCE_RELOAD: &str = "resource/reload";
 pub const EXTENSION_LIST: &str = "extension/list";
 pub const EXTENSION_RELOAD: &str = "extension/reload";
 
@@ -101,6 +102,7 @@ pub const ALL: &[&str] = &[
     BOARD_MARK_READ,
     COMMAND_LIST,
     COMMAND_RUN,
+    RESOURCE_RELOAD,
     EXTENSION_LIST,
     EXTENSION_RELOAD,
     EXTENSION_UI_RESOLVE,

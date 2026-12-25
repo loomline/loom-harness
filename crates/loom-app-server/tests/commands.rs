@@ -1,6 +1,8 @@
 mod common;
 
-use common::{RunBehavior, TestEnv, create_session, prompt_params, spawn_server};
+use common::{
+    RunBehavior, TestEnv, create_session, prompt_params, spawn_server, spawn_server_with,
+};
 use loom_core::{ErrorKind, LoomError};
 use loom_protocol::SessionEvent;
 use loom_protocol::results::{
@@ -540,4 +542,133 @@ async fn command_run_error_still_refreshes_commands_and_emits_commands_changed_w
         .call("command/list", json!({"session_id": session_id}))
         .await;
     assert_eq!(refreshed["commands"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn resource_reload_works_without_extensions_enforces_idle_and_emits_commands_changed() {
+    let env = TestEnv::new(vec![]);
+    let commands = sample_commands();
+    env.set_commands(vec![commands[0].clone()]);
+
+    let mut config = env.server_config();
+    config.capabilities.extensions = false;
+    let (mut client, _handle) = spawn_server_with(&env, config, 64 * 1024);
+    let init = client.initialize().await;
+    let methods: Vec<&str> = init["capabilities"]["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect();
+    assert!(methods.contains(&"resource/reload"));
+    assert!(!methods.contains(&"extension/reload"));
+
+    let session_id = create_session(&mut client).await;
+
+    // Seed initial commands cache.
+    let initial = client
+        .call("command/list", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(initial["commands"].as_array().unwrap().len(), 1);
+
+    // Push a resource reload result that adds a skill and changes commands,
+    // while also setting the backend's commands_changed flag so we verify the
+    // handler unconditionally drains take_commands_changed() without leaving a
+    // stale flag for the next command/turn.
+    env.set_commands(commands.clone());
+    env.set_commands_changed(true);
+    env.push_resource_reload_result(Ok(loom_protocol::ResourceReloadResult {
+        added: vec!["rust-skill".into()],
+        updated: Vec::new(),
+        removed: Vec::new(),
+        invalid: Vec::new(),
+        generation: 2,
+        diagnostics: Vec::new(),
+        model_index_changed: true,
+        commands_changed: true,
+    }));
+
+    let reloaded = client
+        .call("resource/reload", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(reloaded["added"], json!(["rust-skill"]));
+    assert_eq!(reloaded["generation"], 2);
+    assert_eq!(reloaded["model_index_changed"], true);
+    assert_eq!(reloaded["commands_changed"], true);
+    assert_eq!(env.resource_reloads(), 1);
+
+    let event = client.next_event().await;
+    assert_eq!(event.event, SessionEvent::CommandsChanged);
+    assert_eq!(event.seq, 0);
+
+    // Follow-up command/run and turn must NOT emit a duplicate CommandsChanged.
+    let _run = client
+        .call(
+            "command/run",
+            json!({"session_id": session_id, "name": "review", "arguments": ""}),
+        )
+        .await;
+    env.push_behavior(RunBehavior::Script(vec![
+        loom_core::AgentEvent::AgentStart,
+        loom_core::AgentEvent::AgentEnd {
+            reason: loom_core::AgentEndReason::Completed,
+        },
+    ]));
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "after reload", "follow_up"),
+        )
+        .await;
+    let turn_events = client.until_agent_end().await;
+    assert!(
+        !turn_events
+            .iter()
+            .any(|params| matches!(params.event, SessionEvent::CommandsChanged)),
+        "drained backend flag must not emit duplicate CommandsChanged: {turn_events:?}"
+    );
+
+    let refreshed = client
+        .call("command/list", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(refreshed["commands"].as_array().unwrap().len(), 3);
+
+    // Active background work / subagents (backend.is_session_idle() == false)
+    // must reject resource/reload with INVALID_STATE even when no turn is active.
+    env.set_session_idle(false);
+    let bg_busy = client
+        .call_err("resource/reload", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(bg_busy["code"], -32003);
+    assert_eq!(env.resource_reloads(), 1);
+    env.set_session_idle(true);
+
+    // Busy session (active turn) must also reject resource/reload.
+    env.push_behavior(RunBehavior::WaitCancel);
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "wait", "follow_up"),
+        )
+        .await;
+    let _ = client.next_event().await;
+    let busy = client
+        .call_err("resource/reload", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(busy["code"], -32003);
+    assert_eq!(env.resource_reloads(), 1);
+
+    let cancel = client
+        .call("session/cancel", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(cancel["status"], "cancelling");
+    client.until_agent_end().await;
+
+    // Missing session and invalid params fail cleanly.
+    let missing = client
+        .call_err("resource/reload", json!({"session_id": "missing"}))
+        .await;
+    assert_eq!(missing["code"], -32002);
+    let bad = client.call_err("resource/reload", json!({})).await;
+    assert_eq!(bad["code"], -32602);
 }

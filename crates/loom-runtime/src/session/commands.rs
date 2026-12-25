@@ -151,6 +151,12 @@ impl<'a> CommandContext<'a> {
         self.session.try_reload_extensions()
     }
 
+    pub fn reload_resources(
+        &mut self,
+    ) -> Result<super::resources::ResourceReloadReport, LoomError> {
+        self.session.reload_resources()
+    }
+
     pub fn extension_infos(&self) -> (u64, Vec<ExtensionInfo>) {
         self.session.extension_infos()
     }
@@ -358,6 +364,16 @@ impl CommandRegistry {
     /// Pass 2 assigns collision-free aliases in tier order (host `CommandSpec`
     /// aliases first, then skill bare `<name>` aliases).
     pub fn resolve(session: &RuntimeSession) -> ResolvedCommandCatalog {
+        let resources = session.resource_snapshot.resources();
+        Self::resolve_with_resources(session, &resources)
+    }
+
+    /// Resolve all effective commands against an explicit [`ResourceSet`]
+    /// without mutating the live [`ResourceSnapshotHandle`].
+    pub(crate) fn resolve_with_resources(
+        session: &RuntimeSession,
+        resources: &ResourceSet,
+    ) -> ResolvedCommandCatalog {
         let mut commands = Vec::new();
         let mut diagnostics = Vec::new();
         let mut claimed = HashSet::new();
@@ -421,7 +437,6 @@ impl CommandRegistry {
         }
 
         // Pass 1, Tier 5: Prompt templates canonical names.
-        let resources = session.resource_snapshot.resources();
         for template in &resources.templates {
             if claimed.insert(template.name.to_ascii_lowercase()) {
                 commands.push(template_command_info(template));

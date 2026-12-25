@@ -13,23 +13,23 @@ use loom_protocol::params::{
     ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
     AttachmentCommitParams, CommandListParams, CommandRunParams, ExtensionListParams,
     ExtensionReloadParams, FileSearchCancelParams, FileSearchParams, InteractionResolveParams,
-    ModelListParams, PromptContent, SessionCancelParams, SessionCompactParams,
-    SessionContinueParams, SessionCreateParams, SessionDeleteParams, SessionForkParams,
-    SessionHistoryParams, SessionLoadParams, SessionPlanParams, SessionPromptParams,
-    SessionReadParams, SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
-    SessionSetThinkingParams, SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams,
-    SessionUnsubscribeParams, StreamingBehavior,
+    ModelListParams, PromptContent, ResourceReloadParams, SessionCancelParams,
+    SessionCompactParams, SessionContinueParams, SessionCreateParams, SessionDeleteParams,
+    SessionForkParams, SessionHistoryParams, SessionLoadParams, SessionPlanParams,
+    SessionPromptParams, SessionReadParams, SessionSetModelParams, SessionSetNameParams,
+    SessionSetPermissionModeParams, SessionSetThinkingParams, SessionSubscribeParams,
+    SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams, StreamingBehavior,
 };
 use loom_protocol::results::{
     ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult, AttachmentBeginState,
     AttachmentChunkResult, AttachmentCommitResult, CommandListResult, CommandRunResult,
     ExtensionListResult, ExtensionReloadResult, FileSearchCancelResult, FileSearchResult,
-    InteractionResolveResult, ModelListResult, SessionCancelResult, SessionCompactResult,
-    SessionContinueResult, SessionDeleteResult, SessionForkResult, SessionHistoryResult,
-    SessionIdResult, SessionListResult, SessionLoadResult, SessionPlanResult, SessionPromptResult,
-    SessionReadResult, SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
-    SessionSetThinkingResult, SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeResult,
-    SessionUnsubscribeResult,
+    InteractionResolveResult, ModelListResult, ResourceReloadResult, SessionCancelResult,
+    SessionCompactResult, SessionContinueResult, SessionDeleteResult, SessionForkResult,
+    SessionHistoryResult, SessionIdResult, SessionListResult, SessionLoadResult, SessionPlanResult,
+    SessionPromptResult, SessionReadResult, SessionSetModelResult, SessionSetNameResult,
+    SessionSetPermissionModeResult, SessionSetThinkingResult, SessionSubscribeResult,
+    SessionSwitchLeafResult, SessionTreeResult, SessionUnsubscribeResult,
 };
 use loom_protocol::triggers::{TriggerListParams, TriggerListResult};
 use loom_protocol::ui::{ExtensionUiAction, ExtensionUiResolveParams, ExtensionUiResolveResult};
@@ -630,6 +630,19 @@ impl AppClient {
         self.request_typed(
             methods::EXTENSION_RELOAD,
             Some(&ExtensionReloadParams {
+                session_id: session_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn reload_resources(
+        &self,
+        session_id: &str,
+    ) -> Result<ResourceReloadResult, ClientError> {
+        self.request_typed(
+            methods::RESOURCE_RELOAD,
+            Some(&ResourceReloadParams {
                 session_id: session_id.to_string(),
             }),
         )

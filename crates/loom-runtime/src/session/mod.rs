@@ -18,6 +18,7 @@ pub mod mutations;
 pub mod ops;
 pub mod recovery;
 pub mod reload;
+pub mod resources;
 pub mod seams;
 mod selection;
 pub mod skills;
@@ -26,6 +27,7 @@ pub mod turn;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use loom_artifacts::BlobStore;
@@ -80,11 +82,14 @@ pub use hooks::{
 pub use recovery::{
     ContinuationPolicy, ReadSnapshot, RecoveryMode, ResumeReport, SuspensionResumePlan,
 };
+pub use resources::ResourceReloadReport;
 pub use seams::{
     BackgroundInputHook, ExtensionLoadPolicy, ModelConfigValidator, RebuildHook, RebuildView,
     SessionSwitchHook, ShutdownHook, ShutdownHookFn,
 };
-pub use skills::{SkillsRuntimeConfig, build_skill_tool, build_skill_tool_from_handle};
+pub use skills::{
+    ResourceReloadPolicy, SkillsRuntimeConfig, build_skill_tool, build_skill_tool_from_handle,
+};
 pub use steer::{DeliveredSteer, SteerHandle, SteerOrigin, SteerRouter};
 
 /// Point-in-time context usage for the active session path.
@@ -124,6 +129,8 @@ pub struct RuntimeSession {
     pub(crate) session_id: String,
     pub(crate) resources: Arc<ResourceSet>,
     pub(crate) resource_snapshot: ResourceSnapshotHandle,
+    pub(crate) resources_dirty: Arc<AtomicBool>,
+    pub(crate) reload_warning_diagnostics: Vec<loom_resources::ResourceDiagnostic>,
     pub(crate) skill_load_cache: Arc<dyn loom_resources::SkillLoadCache>,
     pub(crate) skill_cache_observer: Arc<skills::SkillCacheInvalidationObserver>,
     pub(crate) skill_index_renderer: Arc<dyn loom_resources::SkillIndexRenderer>,
@@ -527,6 +534,8 @@ impl RuntimeSession {
             session_id,
             resources,
             resource_snapshot,
+            resources_dirty: Arc::new(AtomicBool::new(false)),
+            reload_warning_diagnostics: Vec::new(),
             skill_load_cache,
             skill_cache_observer,
             skill_index_renderer,
@@ -681,6 +690,11 @@ impl RuntimeSession {
 
     /// Whether the session has no active turn, jobs, tasks, or queued extension work.
     pub fn is_session_idle(&self) -> bool {
+        let turn_idle = self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
         #[cfg(feature = "extensions")]
         let ext_idle = self
             .composite_host
@@ -695,7 +709,7 @@ impl RuntimeSession {
             .is_none_or(|registry| registry.active_count(&self.session_id) == 0);
         #[cfg(not(feature = "tasks"))]
         let tasks_idle = true;
-        ext_idle && tasks_idle
+        turn_idle && ext_idle && tasks_idle
     }
 
     /// Turn-boundary model switch slot wired into the underlying agent loop.

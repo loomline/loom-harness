@@ -28,6 +28,26 @@ pub(crate) use super::extensions_load::{
 #[cfg(all(feature = "extensions", feature = "packages"))]
 pub(crate) use super::extensions_load::{discover_package_layer_for, extra_package_dirs};
 
+pub(crate) fn protocol_resource_diagnostic(
+    diag: loom_resources::ResourceDiagnostic,
+) -> loom_protocol::results::ResourceDiagnosticInfo {
+    use loom_protocol::results::{DiagnosticSeverity, ResourceDiagnosticInfo};
+    use loom_resources::ResourceDiagnosticSeverity;
+    ResourceDiagnosticInfo {
+        code: diag.code.as_str().to_string(),
+        severity: match diag.severity {
+            ResourceDiagnosticSeverity::Error => DiagnosticSeverity::Error,
+            ResourceDiagnosticSeverity::Warning => DiagnosticSeverity::Warning,
+            ResourceDiagnosticSeverity::Info => DiagnosticSeverity::Info,
+        },
+        kind: diag.kind.map(|kind| kind.as_str().to_string()),
+        name: diag.name,
+        path: diag.path.display().to_string(),
+        replaced_path: diag.replaced_path.map(|path| path.display().to_string()),
+        message: diag.message,
+    }
+}
+
 #[cfg(feature = "extensions")]
 fn protocol_state_snapshot(
     snapshot: SessionExtensionStateSnapshot,
@@ -239,12 +259,16 @@ impl RuntimeSession {
 
     /// Combined, deduplicated, deterministically sorted resource diagnostics
     /// (discovery diagnostics, unrepresented load errors, metadata truncation
-    /// warnings, and command registration diagnostics).
+    /// warnings, command registration diagnostics, and any before-turn reload
+    /// failure warnings).
     pub fn resource_diagnostics(&self) -> Vec<loom_resources::ResourceDiagnostic> {
         let mut diagnostics = self.resource_snapshot().diagnostics.clone();
         let command_diagnostics = self.command_registry_diagnostics();
-        if !command_diagnostics.is_empty() {
+        let has_extra =
+            !command_diagnostics.is_empty() || !self.reload_warning_diagnostics.is_empty();
+        if has_extra {
             diagnostics.extend(command_diagnostics);
+            diagnostics.extend(self.reload_warning_diagnostics.iter().cloned());
             loom_resources::sort_diagnostics(&mut diagnostics);
             diagnostics.dedup();
         }
@@ -256,23 +280,9 @@ impl RuntimeSession {
     pub fn protocol_resource_diagnostics(
         &self,
     ) -> Vec<loom_protocol::results::ResourceDiagnosticInfo> {
-        use loom_protocol::results::{DiagnosticSeverity, ResourceDiagnosticInfo};
-        use loom_resources::ResourceDiagnosticSeverity;
         self.resource_diagnostics()
             .into_iter()
-            .map(|diag| ResourceDiagnosticInfo {
-                code: diag.code.as_str().to_string(),
-                severity: match diag.severity {
-                    ResourceDiagnosticSeverity::Error => DiagnosticSeverity::Error,
-                    ResourceDiagnosticSeverity::Warning => DiagnosticSeverity::Warning,
-                    ResourceDiagnosticSeverity::Info => DiagnosticSeverity::Info,
-                },
-                kind: diag.kind.map(|kind| kind.as_str().to_string()),
-                name: diag.name,
-                path: diag.path.display().to_string(),
-                replaced_path: diag.replaced_path.map(|path| path.display().to_string()),
-                message: diag.message,
-            })
+            .map(protocol_resource_diagnostic)
             .collect()
     }
 

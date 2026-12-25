@@ -407,6 +407,15 @@ fn builtin_registry() -> HashMap<String, Arc<MethodHandler>> {
     );
     register(
         &mut registry,
+        methods::RESOURCE_RELOAD,
+        |state, request| async move {
+            super::commands::resource_reload(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
+    register(
+        &mut registry,
         methods::EXTENSION_LIST,
         |state, request| async move {
             super::commands::extension_list(&state, &request)

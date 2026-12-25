@@ -283,6 +283,7 @@ impl RuntimeSession {
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         let input: AgentInput = input.into();
+        self.maybe_reload_resources_before_turn();
         if let Some(hook) = &self.hook_config.background_input_hook {
             hook.before_user_turn();
         }

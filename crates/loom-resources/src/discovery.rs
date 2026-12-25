@@ -115,6 +115,32 @@ pub async fn apply_discovery_hooks(
     context: &ResourceDiscoveryContext,
     filter: &ResourceFilterSet,
 ) -> ResourceSet {
+    apply_discovery_hooks_inner(base, hooks, context, filter, false)
+        .await
+        .expect("non-strict discovery hook application never returns Err")
+}
+
+/// Runs `hooks` in order over `base` like [`apply_discovery_hooks`], but
+/// propagates fatal [`ResourceDiscoveryHook::discover`] errors as
+/// `Err(LoomError)` instead of recording them into diagnostics. Individual
+/// malformed contributions inside an `Ok(DiscoveredResources)` response are
+/// still recorded as diagnostics and skipped.
+pub async fn try_apply_discovery_hooks(
+    base: ResourceSet,
+    hooks: &[Arc<dyn ResourceDiscoveryHook>],
+    context: &ResourceDiscoveryContext,
+    filter: &ResourceFilterSet,
+) -> Result<ResourceSet, LoomError> {
+    apply_discovery_hooks_inner(base, hooks, context, filter, true).await
+}
+
+async fn apply_discovery_hooks_inner(
+    base: ResourceSet,
+    hooks: &[Arc<dyn ResourceDiscoveryHook>],
+    context: &ResourceDiscoveryContext,
+    filter: &ResourceFilterSet,
+    fail_on_hook_error: bool,
+) -> Result<ResourceSet, LoomError> {
     let mut skill_candidates = base.skills;
     let mut template_candidates = base.templates;
     let mut theme_candidates = base.themes;
@@ -146,14 +172,19 @@ pub async fn apply_discovery_hooks(
                     &mut diagnostics,
                 );
             }
-            Err(err) => push_diagnostic_error(
-                &mut errors,
-                &mut diagnostics,
-                None,
-                None,
-                context.workspace.clone(),
-                format!("resource discovery hook failed: {err}"),
-            ),
+            Err(err) => {
+                if fail_on_hook_error {
+                    return Err(err);
+                }
+                push_diagnostic_error(
+                    &mut errors,
+                    &mut diagnostics,
+                    None,
+                    None,
+                    context.workspace.clone(),
+                    format!("resource discovery hook failed: {err}"),
+                );
+            }
         }
     }
 
@@ -162,14 +193,14 @@ pub async fn apply_discovery_hooks(
     let themes = resolve_theme_candidates(theme_candidates, filter, &mut diagnostics);
 
     sort_diagnostics(&mut diagnostics);
-    ResourceSet {
+    Ok(ResourceSet {
         skills,
         templates,
         themes,
         errors,
         diagnostics,
         metadata_budget_bytes,
-    }
+    })
 }
 
 fn extension_path() -> PathBuf {
@@ -318,5 +349,103 @@ fn collect_themes(
             path: extension_path(),
             filter_scope: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::ResourceDiagnosticCode;
+    use loom_core::ErrorKind;
+
+    struct FailingHook;
+
+    #[async_trait]
+    impl ResourceDiscoveryHook for FailingHook {
+        fn provider_id(&self) -> Option<&str> {
+            Some("failing-ext")
+        }
+
+        async fn discover(
+            &self,
+            _context: &ResourceDiscoveryContext,
+            _filter: &ResourceFilterSet,
+        ) -> Result<DiscoveredResources, LoomError> {
+            Err(LoomError::new(ErrorKind::Internal, "hook crashed"))
+        }
+    }
+
+    struct MixedSkillHook;
+
+    #[async_trait]
+    impl ResourceDiscoveryHook for MixedSkillHook {
+        fn provider_id(&self) -> Option<&str> {
+            Some("mixed-ext")
+        }
+
+        async fn discover(
+            &self,
+            _context: &ResourceDiscoveryContext,
+            _filter: &ResourceFilterSet,
+        ) -> Result<DiscoveredResources, LoomError> {
+            Ok(DiscoveredResources {
+                skills: vec![
+                    SkillContribution {
+                        name: "good-skill".to_string(),
+                        description: "Valid hook skill".to_string(),
+                        body: "Good body".to_string(),
+                        ..SkillContribution::default()
+                    },
+                    SkillContribution {
+                        name: "bad-skill".to_string(),
+                        description: String::new(),
+                        body: "Missing description".to_string(),
+                        ..SkillContribution::default()
+                    },
+                ],
+                ..DiscoveredResources::default()
+            })
+        }
+    }
+
+    fn test_context() -> ResourceDiscoveryContext {
+        ResourceDiscoveryContext {
+            workspace: PathBuf::from("/workspace"),
+            config_dir: PathBuf::from("/config"),
+            project_trusted: true,
+        }
+    }
+
+    #[test]
+    fn try_apply_discovery_hooks_propagates_fatal_hook_errors() {
+        let hooks: Vec<Arc<dyn ResourceDiscoveryHook>> = vec![Arc::new(FailingHook)];
+        let err = futures::executor::block_on(try_apply_discovery_hooks(
+            ResourceSet::default(),
+            &hooks,
+            &test_context(),
+            &ResourceFilterSet::default(),
+        ))
+        .expect_err("strict hook application must propagate fatal hook Err");
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(err.message.contains("hook crashed"));
+    }
+
+    #[test]
+    fn try_apply_discovery_hooks_records_per_item_invalid_skills_without_failing() {
+        let hooks: Vec<Arc<dyn ResourceDiscoveryHook>> = vec![Arc::new(MixedSkillHook)];
+        let merged = futures::executor::block_on(try_apply_discovery_hooks(
+            ResourceSet::default(),
+            &hooks,
+            &test_context(),
+            &ResourceFilterSet::default(),
+        ))
+        .expect("per-item invalid contributions must not abort reload");
+        assert_eq!(merged.skills.len(), 1);
+        assert_eq!(merged.skills[0].name, "good-skill");
+        assert!(merged.diagnostics.iter().any(|diag| {
+            diag.code == ResourceDiagnosticCode::ParseError
+                && diag.kind == Some(ResourceKind::Skill)
+                && diag.name.as_deref() == Some("bad-skill")
+        }));
     }
 }

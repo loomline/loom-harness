@@ -6,6 +6,7 @@ use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
 use loom_protocol::params::{
     CommandListParams, CommandRunParams, ExtensionListParams, ExtensionReloadParams,
+    ResourceReloadParams,
 };
 use loom_protocol::results::{
     CommandInfo, CommandListResult, CommandRunResult, ExtensionListResult, ExtensionReloadResult,
@@ -321,4 +322,62 @@ pub(super) async fn extension_reload(
         reloaded,
         diagnostics,
     })
+}
+
+pub(super) async fn resource_reload(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: ResourceReloadParams = parse_params(request)?;
+    let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_idle(&runtime, "cannot reload resources while a turn is running").await?;
+    let session_id = runtime.shared.session_id.clone();
+    let mut backend = runtime.backend.lock().await;
+    ensure_idle(&runtime, "cannot reload resources while a turn is running").await?;
+    if !backend.is_session_idle() {
+        return Err(RpcError::invalid_state(
+            "cannot reload resources while session is busy",
+        ));
+    }
+    let result = backend
+        .reload_resources(&session_id)
+        .await
+        .map_err(map_backend_error)?;
+    let diagnostics = backend.resource_diagnostics();
+    let commands = backend_list_commands(backend.as_mut(), &session_id).await;
+    let backend_commands_changed = backend.take_commands_changed();
+    let commands_changed = result.commands_changed || backend_commands_changed;
+    let context_usage = backend.context_usage();
+    let context_window = backend.context_window();
+    let mut info = backend.session_info();
+    apply_context_info(&mut info, context_window, context_usage);
+    drop(backend);
+    {
+        let mut runtime_state = runtime.shared.state.lock().await;
+        runtime_state.commands = Some(commands);
+        runtime_state.resource_diagnostics = Some(diagnostics);
+        if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
+            runtime_state.context_window = context_window;
+            if info.name.is_none() {
+                info.name = runtime_state.info.name.clone();
+            }
+            if info.model.is_none() {
+                info.model = runtime_state.model.clone();
+            }
+            if info.model.is_some() {
+                runtime_state.model = info.model.clone();
+            }
+            runtime
+                .shared
+                .update_info_locked(&mut runtime_state, info)
+                .await;
+            if commands_changed {
+                runtime
+                    .shared
+                    .emit_locked(&mut runtime_state, SessionEvent::CommandsChanged)
+                    .await;
+            }
+        }
+    }
+    to_value(result)
 }

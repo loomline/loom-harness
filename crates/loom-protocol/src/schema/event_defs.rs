@@ -467,4 +467,32 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
             ],
         ),
     );
+    add(
+        "ResourceReloadParams",
+        object(&["session_id"], vec![("session_id", string())]),
+    );
+    add(
+        "ResourceReloadResult",
+        object(
+            &[
+                "added",
+                "updated",
+                "removed",
+                "invalid",
+                "generation",
+                "model_index_changed",
+                "commands_changed",
+            ],
+            vec![
+                ("added", array(string())),
+                ("updated", array(string())),
+                ("removed", array(string())),
+                ("invalid", array(string())),
+                ("generation", non_negative_integer()),
+                ("diagnostics", array(reference("ResourceDiagnosticInfo"))),
+                ("model_index_changed", boolean()),
+                ("commands_changed", boolean()),
+            ],
+        ),
+    );
 }

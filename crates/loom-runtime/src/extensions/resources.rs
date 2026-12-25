@@ -18,12 +18,12 @@ use loom_ext::abi::{
 use loom_resources::{
     DiscoveredResources, PromptTemplate, ResourceDiagnostic, ResourceDiscoveryHook, ResourceError,
     ResourceKind as ResKind, ResourceSource, Skill, SkillBuilder, SkillOrigin, SkillOriginScope,
-    Theme,
+    Theme, apply_discovery_hooks,
 };
 use loom_resources::{
-    ResourceDiscoveryContext, ResourceFilterSet, ResourceSet, apply_discovery_hooks,
-    resolve_skill_candidates, resolve_template_candidates, resolve_theme_candidates,
-    sort_diagnostics,
+    ResourceDiscoveryContext, ResourceFilterSet, ResourceSet, resolve_skill_candidates,
+    resolve_template_candidates, resolve_theme_candidates, sort_diagnostics,
+    try_apply_discovery_hooks,
 };
 
 /// Host callback applied to the merged resource set after filtering (for
@@ -546,6 +546,31 @@ pub async fn merge_resources_with_scope(
     options: ResourceMergeOptions,
     scope: AbiExecutionScope,
 ) -> ResourceSet {
+    merge_resources_with_scope_inner(contributions, options, scope, false)
+        .await
+        .expect("non-strict resource merge never returns Err")
+}
+
+/// Fallible variant of [`merge_resources_with_scope`] that propagates fatal
+/// resource discovery hook errors as `Err(LoomError)` instead of recording
+/// them as diagnostics. Individual invalid resource contributions remain
+/// per-item diagnostics on the candidate [`ResourceSet`].
+#[cfg(feature = "extensions")]
+pub async fn try_merge_resources_with_scope(
+    contributions: Option<&ExtensionContributionSet>,
+    options: ResourceMergeOptions,
+    scope: AbiExecutionScope,
+) -> Result<ResourceSet, loom_core::LoomError> {
+    merge_resources_with_scope_inner(contributions, options, scope, true).await
+}
+
+#[cfg(feature = "extensions")]
+async fn merge_resources_with_scope_inner(
+    contributions: Option<&ExtensionContributionSet>,
+    options: ResourceMergeOptions,
+    scope: AbiExecutionScope,
+    fail_on_hook_error: bool,
+) -> Result<ResourceSet, loom_core::LoomError> {
     let ResourceMergeOptions {
         base_resources,
         package_resources,
@@ -599,7 +624,11 @@ pub async fn merge_resources_with_scope(
                 diagnostics,
                 metadata_budget_bytes,
             };
-            let mut merged = apply_discovery_hooks(combined, &hooks, &context, &filters).await;
+            let mut merged = if fail_on_hook_error {
+                try_apply_discovery_hooks(combined, &hooks, &context, &filters).await?
+            } else {
+                apply_discovery_hooks(combined, &hooks, &context, &filters).await
+            };
             if let Some(hook_diags) = hook_diagnostics {
                 let mut guard = hook_diags.lock().unwrap_or_else(|e| e.into_inner());
                 merged.errors.append(&mut guard.0);
@@ -630,7 +659,7 @@ pub async fn merge_resources_with_scope(
     if let Some(policy) = policy {
         policy(&mut merged);
     }
-    merged
+    Ok(merged)
 }
 
 /// Combines base and package resources, applying filters before override and
@@ -640,6 +669,17 @@ pub async fn merge_resources(
     _contributions: Option<()>,
     options: ResourceMergeOptions,
 ) -> ResourceSet {
+    try_merge_resources(None, options)
+        .await
+        .expect("resource merge without extension hooks never returns Err")
+}
+
+/// Fallible variant of [`merge_resources`] when `extensions` is disabled.
+#[cfg(not(feature = "extensions"))]
+pub async fn try_merge_resources(
+    _contributions: Option<()>,
+    options: ResourceMergeOptions,
+) -> Result<ResourceSet, loom_core::LoomError> {
     let ResourceMergeOptions {
         base_resources,
         package_resources,
@@ -678,7 +718,7 @@ pub async fn merge_resources(
                 diagnostics,
                 metadata_budget_bytes,
             };
-            apply_discovery_hooks(combined, &[], &context, &filters).await
+            try_apply_discovery_hooks(combined, &[], &context, &filters).await?
         }
         None => {
             let skills = resolve_skill_candidates(skill_candidates, &filters, &mut diagnostics);
@@ -702,7 +742,7 @@ pub async fn merge_resources(
     if let Some(policy) = policy {
         policy(&mut merged);
     }
-    merged
+    Ok(merged)
 }
 
 /// Synchronous wrapper around [`merge_resources`] for session assembly.
@@ -728,12 +768,36 @@ pub fn merge_resources_with_scope_blocking(
     })
 }
 
+/// Synchronous wrapper around [`try_merge_resources_with_scope`] for atomic
+/// resource reloads.
+#[cfg(feature = "extensions")]
+pub fn try_merge_resources_with_scope_blocking(
+    contributions: Option<&ExtensionContributionSet>,
+    options: ResourceMergeOptions,
+    scope: AbiExecutionScope,
+) -> Result<ResourceSet, loom_core::LoomError> {
+    let owned = contributions.cloned();
+    super::spec::block_on_runtime(async move {
+        try_merge_resources_with_scope(owned.as_ref(), options, scope).await
+    })
+}
+
 /// Synchronous wrapper around [`merge_resources`] when `extensions` is disabled.
 #[cfg(not(feature = "extensions"))]
 pub fn merge_resources_blocking(
     _contributions: Option<()>,
     options: ResourceMergeOptions,
 ) -> ResourceSet {
+    try_merge_resources_blocking(None, options)
+        .expect("resource merge without extension hooks never returns Err")
+}
+
+/// Synchronous wrapper around [`try_merge_resources`] when `extensions` is disabled.
+#[cfg(not(feature = "extensions"))]
+pub fn try_merge_resources_blocking(
+    _contributions: Option<()>,
+    options: ResourceMergeOptions,
+) -> Result<ResourceSet, loom_core::LoomError> {
     std::thread::scope(|scope| {
         scope
             .spawn(move || {
@@ -741,7 +805,7 @@ pub fn merge_resources_blocking(
                     .enable_all()
                     .build()
                     .expect("resource merge runtime must build");
-                runtime.block_on(merge_resources(None, options))
+                runtime.block_on(try_merge_resources(None, options))
             })
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))

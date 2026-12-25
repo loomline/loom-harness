@@ -216,6 +216,20 @@ pub(crate) struct ResourceMergeInputs<'a> {
 }
 
 pub(crate) fn merge_session_resources(inputs: ResourceMergeInputs<'_>) -> ResourceSet {
+    merge_session_resources_inner(inputs, false)
+        .expect("non-strict session resource merge never returns Err")
+}
+
+pub(crate) fn try_merge_session_resources(
+    inputs: ResourceMergeInputs<'_>,
+) -> Result<ResourceSet, LoomError> {
+    merge_session_resources_inner(inputs, true)
+}
+
+fn merge_session_resources_inner(
+    inputs: ResourceMergeInputs<'_>,
+    strict_hooks: bool,
+) -> Result<ResourceSet, LoomError> {
     let ResourceMergeInputs {
         workspace,
         config,
@@ -235,7 +249,7 @@ pub(crate) fn merge_session_resources(inputs: ResourceMergeInputs<'_>) -> Resour
         || hooks.resource_policy.is_some()
         || !hooks.skills_config.enabled;
     if contributions.is_none() && layer_empty && !has_post_processing {
-        return base;
+        return Ok(base);
     }
     let mut options = ResourceMergeOptions::new(base)
         .with_package_resources(package_resources)
@@ -245,16 +259,82 @@ pub(crate) fn merge_session_resources(inputs: ResourceMergeInputs<'_>) -> Resour
     options.policy = hooks.resource_policy.clone();
     #[cfg(feature = "extensions")]
     {
-        crate::extensions::resources::merge_resources_with_scope_blocking(
-            contributions,
-            options,
-            scope.clone(),
-        )
+        if strict_hooks {
+            crate::extensions::resources::try_merge_resources_with_scope_blocking(
+                contributions,
+                options,
+                scope.clone(),
+            )
+        } else {
+            Ok(
+                crate::extensions::resources::merge_resources_with_scope_blocking(
+                    contributions,
+                    options,
+                    scope.clone(),
+                ),
+            )
+        }
     }
     #[cfg(not(feature = "extensions"))]
     {
-        let _ = (contributions, scope);
-        crate::extensions::merge_resources_blocking(None, options)
+        let _ = (contributions, scope, strict_hooks);
+        crate::extensions::resources::try_merge_resources_blocking(None, options)
+    }
+}
+
+/// Discover lockfile-verified package resources for standalone resource
+/// reloads, respecting `extensions_disabled` and `extensions_host_enabled`.
+pub(crate) fn discover_session_package_resources(
+    services: &crate::services::SessionServices,
+    config: &crate::config::RuntimeConfig,
+    base: &ResourceSet,
+    hooks: &super::RuntimeHooks,
+    extra_capabilities: &[String],
+) -> ResourceSet {
+    #[cfg(not(feature = "packages"))]
+    {
+        let _ = (services, config, base, hooks, extra_capabilities);
+        ResourceSet::default()
+    }
+    #[cfg(feature = "packages")]
+    {
+        #[cfg(not(feature = "extensions"))]
+        let extensions_disabled = true;
+        #[cfg(feature = "extensions")]
+        let extensions_disabled =
+            services.extensions_disabled() || !config.extensions_host_enabled();
+        let capabilities = host_capabilities(
+            config,
+            base,
+            hooks,
+            services.extension_features(),
+            services.custom_permission_modes(),
+            extra_capabilities,
+        );
+        let extra_dirs = if extensions_disabled {
+            extra_resource_package_dirs(hooks)
+        } else {
+            #[cfg(feature = "extensions")]
+            {
+                extra_package_dirs(hooks)
+            }
+            #[cfg(not(feature = "extensions"))]
+            {
+                extra_resource_package_dirs(hooks)
+            }
+        };
+        let layer = discover_package_layer_for(
+            services.layout(),
+            config,
+            base,
+            capabilities,
+            services.package_validator(),
+            extra_dirs,
+            &hooks.resource_filters,
+            hooks.skills_config.enabled,
+            extensions_disabled,
+        );
+        layer.raw_resources
     }
 }
 

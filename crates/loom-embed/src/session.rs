@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use loom_artifacts::BlobStore;
 use loom_core::{AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError};
@@ -10,7 +11,7 @@ use loom_providers::{ModelCatalog, ModelInfo};
 use loom_resources::{
     ResourceSet, ResourceSnapshot, ResourceSnapshotHandle, SkillLoadCache, SkillsMetadataRender,
 };
-use loom_runtime::{Clock, RuntimeConfig, RuntimeSession, SessionServices};
+use loom_runtime::{Clock, ResourceReloadReport, RuntimeConfig, RuntimeSession, SessionServices};
 use loom_session::SessionStore;
 
 /// Upper bound on wake continuation turns driven from one `run_turn` call so
@@ -65,6 +66,18 @@ impl EmbeddedSession {
 
     pub fn swap_resource_snapshot(&mut self, next: Arc<ResourceSnapshot>) -> Arc<ResourceSnapshot> {
         self.session.swap_resource_snapshot(next)
+    }
+
+    pub fn reload_resources(&mut self) -> Result<ResourceReloadReport, LoomError> {
+        self.session.reload_resources()
+    }
+
+    pub fn mark_resources_dirty(&self) {
+        self.session.mark_resources_dirty();
+    }
+
+    pub fn resources_dirty_handle(&self) -> Arc<AtomicBool> {
+        self.session.resources_dirty_handle()
     }
 
     pub fn skill_load_cache(&self) -> &Arc<dyn SkillLoadCache> {

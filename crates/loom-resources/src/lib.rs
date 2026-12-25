@@ -47,6 +47,7 @@ pub use diagnostics::{
 pub use discovery::{
     DiscoveredResources, EXTENSION_VIRTUAL_PATH, PromptContribution, ResourceDiscoveryContext,
     ResourceDiscoveryHook, SkillContribution, ThemeContribution, apply_discovery_hooks,
+    try_apply_discovery_hooks,
 };
 pub use filter::{
     ResourceFilterError, ResourceFilterRule, ResourceFilterSet, ResourceKind, ResourceScope,

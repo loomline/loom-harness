@@ -8,7 +8,7 @@ use loom_core::{
     PermissionBroker, PermissionDecision, PermissionMode, PermissionRequest, StopReason,
     ToolResult, Usage, UserInputBroker,
 };
-use loom_protocol::results::{CommandInfo, CommandRunResult, ExtensionInfo};
+use loom_protocol::results::{CommandInfo, CommandRunResult, ExtensionInfo, ResourceReloadResult};
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
 use loom_protocol::{ContextUsage, SessionInfo, SessionPlanState, SessionUsageSummary};
 use loom_session::{
@@ -60,6 +60,9 @@ pub struct SharedHooks {
     pub extensions: Mutex<(u64, Vec<ExtensionInfo>)>,
     pub extension_reload_result: Mutex<bool>,
     pub extension_reloads: Mutex<usize>,
+    pub resource_reload_results: Mutex<VecDeque<Result<ResourceReloadResult, LoomError>>>,
+    pub resource_reloads: Mutex<usize>,
+    pub session_idle: Mutex<bool>,
     pub session_info: Mutex<Option<SessionInfo>>,
     pub context_window: Mutex<Option<u64>>,
     pub context_usage: Mutex<Option<ContextUsage>>,
@@ -537,9 +540,37 @@ impl SessionBackend for TestBackend {
         Ok(self.hooks.extensions.lock().unwrap().clone())
     }
 
+    fn is_session_idle(&self) -> bool {
+        *self.hooks.session_idle.lock().unwrap()
+    }
+
     fn reload_extensions(&mut self) -> bool {
         *self.hooks.extension_reloads.lock().unwrap() += 1;
         *self.hooks.extension_reload_result.lock().unwrap()
+    }
+
+    async fn reload_resources(
+        &mut self,
+        _session_id: &str,
+    ) -> Result<ResourceReloadResult, LoomError> {
+        *self.hooks.resource_reloads.lock().unwrap() += 1;
+        self.hooks
+            .resource_reload_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                Ok(ResourceReloadResult {
+                    added: Vec::new(),
+                    updated: Vec::new(),
+                    removed: Vec::new(),
+                    invalid: Vec::new(),
+                    generation: 1,
+                    diagnostics: Vec::new(),
+                    model_index_changed: false,
+                    commands_changed: false,
+                })
+            })
     }
 
     fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {

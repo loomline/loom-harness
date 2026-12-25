@@ -498,6 +498,11 @@ impl RequestProjector for RuntimeRequestProjector {
                     epoch_switch_reason = Some(EpochSwitchReason::DurableCompaction);
                 }
 
+                if epoch_switch_reason.is_none() && sys_digest != ledger.system_digest {
+                    ledger.bump_epoch(EpochSwitchReason::SystemPromptChanged);
+                    epoch_switch_reason = Some(EpochSwitchReason::SystemPromptChanged);
+                }
+
                 if epoch_switch_reason.is_none()
                     && ledger.evaluate_catalog_generation(current_catalog_gen)
                 {

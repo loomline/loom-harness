@@ -639,7 +639,30 @@ fn command_descriptor_output_action_fields_match_schema() {
         "ExtensionReloadResult",
         &serde_json::to_value(loom_protocol::ExtensionReloadResult {
             reloaded: true,
+            diagnostics: vec![diag.clone()],
+        })
+        .unwrap(),
+    );
+    validate_definition(
+        &schema,
+        "ResourceReloadParams",
+        &serde_json::to_value(loom_protocol::ResourceReloadParams {
+            session_id: "session-1".into(),
+        })
+        .unwrap(),
+    );
+    validate_definition(
+        &schema,
+        "ResourceReloadResult",
+        &serde_json::to_value(loom_protocol::ResourceReloadResult {
+            added: vec!["alpha".into()],
+            updated: vec!["beta".into()],
+            removed: vec!["gamma".into()],
+            invalid: vec!["broken".into()],
+            generation: 2,
             diagnostics: vec![diag],
+            model_index_changed: true,
+            commands_changed: true,
         })
         .unwrap(),
     );

@@ -11,6 +11,7 @@ use loom_core::{
 use loom_protocol::methods;
 use loom_protocol::results::{
     CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo,
+    ResourceReloadResult,
 };
 use loom_protocol::subsession::SubsessionDescriptor;
 use loom_protocol::triggers::TriggerGroup;
@@ -656,6 +657,19 @@ pub trait SessionBackend: Send {
     /// this before mutating operations such as `command/run`.
     fn reload_extensions(&mut self) -> bool {
         false
+    }
+
+    /// Reload session resources (disk roots, verified packages, and active
+    /// extension resource contributions/hooks) without requiring an extension
+    /// host.
+    async fn reload_resources(
+        &mut self,
+        _session_id: &str,
+    ) -> Result<ResourceReloadResult, LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support resource reload",
+        ))
     }
 
     /// Resource discovery, collision, trust-skip, and metadata truncation
