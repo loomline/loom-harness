@@ -114,6 +114,7 @@ pub fn tool_results(session: &CodingHostSession) -> Vec<(String, bool, String)> 
         .collect()
 }
 
+#[allow(dead_code)]
 pub fn request(
     tool_name: &str,
     arguments: serde_json::Value,

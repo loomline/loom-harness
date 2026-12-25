@@ -9,8 +9,6 @@ use async_trait::async_trait;
 use loom_core::{AgentEndReason, Message, ModelEvent};
 #[cfg(feature = "extensions")]
 use loom_core::{AgentInput, CancellationToken, LoomError};
-#[cfg(feature = "app-server")]
-use loom_embed::RuntimeHooks;
 use loom_embed::{
     EmbeddingBuilder, ErrorKind, ExtensionHostOption, MemoryApiKeyStore, ModelCapabilities,
     ModelCatalog, ModelInfo, RuntimeConfig,
@@ -140,7 +138,6 @@ async fn in_memory_builder_runs_turn_without_state_dir_or_workspace_root() {
         assert!(server_config.workspace.is_none());
         assert!(server_config.ignored_search_names.is_empty());
         assert!(!server_config.capabilities.extensions);
-        assert!(!server_config.capabilities.plan);
     }
 }
 
@@ -161,7 +158,6 @@ fn without_extensions_mirrors_disabled_capabilities_and_state_dir_ignore() {
 
     let server_config = builder.try_server_config().expect("server config");
     assert!(!server_config.capabilities.extensions);
-    assert!(!server_config.capabilities.plan);
     assert!(!server_config.capabilities.ui_descriptors);
     assert!(!server_config.capabilities.ui_rich_documents);
     assert!(!server_config.capabilities.ui_resources);
@@ -182,7 +178,6 @@ fn without_extensions_mirrors_disabled_capabilities_and_state_dir_ignore() {
         .try_server_config()
         .expect("config-disabled server config");
     assert!(!config_disabled.capabilities.extensions);
-    assert!(!config_disabled.capabilities.plan);
     assert!(!config_disabled.capabilities.ui_descriptors);
     assert!(!config_disabled.capabilities.ui_rich_documents);
     assert!(!config_disabled.capabilities.ui_resources);
@@ -208,7 +203,6 @@ fn without_extensions_mirrors_disabled_capabilities_and_state_dir_ignore() {
     );
 
     let custom_caps = loom_embed::BackendCapabilities {
-        plan: true,
         extensions: true,
         ..loom_embed::BackendCapabilities::default()
     };
@@ -217,27 +211,6 @@ fn without_extensions_mirrors_disabled_capabilities_and_state_dir_ignore() {
         .try_server_config()
         .expect("overridden server config");
     assert_eq!(overridden.capabilities, custom_caps);
-}
-
-#[cfg(feature = "app-server")]
-#[test]
-fn plan_capability_enables_when_host_supplies_plan_state() {
-    let dir = tempdir().unwrap();
-    let workspace = dir.path().join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
-
-    let hooks =
-        RuntimeHooks::default().with_plan_state(Arc::new(loom_embed::SimplePlanState::new()));
-    let config = EmbeddingBuilder::new(&workspace)
-        .with_state_dir_name(".state")
-        .with_config(base_config())
-        .with_model_catalog(test_catalog())
-        .with_session_store(Arc::new(MemorySessionStore::new()))
-        .with_blob_store(Arc::new(MemoryBlobStore::new()))
-        .with_hooks(hooks)
-        .try_server_config()
-        .expect("plan server config");
-    assert!(config.capabilities.plan);
 }
 
 #[cfg(feature = "mcp")]

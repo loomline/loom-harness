@@ -25,7 +25,7 @@ pub(crate) fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line
 
 /// Left-aligned footer segments: Vim mode, hint, session label, generic
 /// metadata, extension states, and host footer descriptors. Domain fields such
-/// as model, permission mode, plan, and thinking are host-provided footer
+/// as model, permission mode, and thinking are host-provided footer
 /// descriptors rather than hardcoded frontend state.
 pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'static>> {
     let mut spans = Vec::new();

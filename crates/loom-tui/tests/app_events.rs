@@ -200,7 +200,6 @@ fn state_changed_replaces_info_and_context() {
     info.model = Some("claude-opus".to_string());
     info.permission_mode = Some("bypass".to_string());
     info.thinking_level = Some("high".to_string());
-    info.plan = Some(Default::default());
     info.context = Some(context(500, 2000));
     state.handle_session_event(&event(
         11,

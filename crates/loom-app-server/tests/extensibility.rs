@@ -54,7 +54,6 @@ async fn custom_methods_are_registered_advertised_and_dispatched() {
 async fn capabilities_filter_advertised_methods_and_reject_disabled_ones() {
     let env = TestEnv::new(vec![]);
     let capabilities = BackendCapabilities {
-        plan: false,
         attachments: false,
         steering: false,
         ui_descriptors: false,
@@ -85,7 +84,6 @@ async fn capabilities_filter_advertised_methods_and_reject_disabled_ones() {
         .filter_map(Value::as_str)
         .collect();
     for hidden in [
-        "session/plan",
         "attachment/begin",
         "attachment/chunk",
         "attachment/commit",
@@ -114,10 +112,6 @@ async fn capabilities_filter_advertised_methods_and_reject_disabled_ones() {
         );
     }
 
-    let plan = client
-        .call_err("session/plan", json!({"session_id": "missing"}))
-        .await;
-    assert_eq!(plan["code"], -32601);
     let attachment = client.call_err("attachment/begin", json!({})).await;
     assert_eq!(attachment["code"], -32601);
 
@@ -125,7 +119,6 @@ async fn capabilities_filter_advertised_methods_and_reject_disabled_ones() {
     assert!(created["session_id"].is_string());
     let requests = env.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert!(!requests[0].capabilities.plan);
     assert!(!requests[0].capabilities.attachments);
 }
 

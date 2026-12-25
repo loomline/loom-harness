@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use common::{MemoryBlobStore, TestClient, create_session, prompt_params};
 use loom_app_server::{
-    BackendFactory, BackendRequest, PlanState, ServerConfig, SessionBackend, SteerSink, serve,
+    BackendFactory, BackendRequest, ServerConfig, SessionBackend, SteerSink, serve,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, Message,
@@ -49,7 +49,6 @@ struct ControlBackend {
     shared: Arc<ControlState>,
     model: Option<String>,
     _broker: Option<Arc<dyn PermissionBroker>>,
-    plan: PlanState,
 }
 
 fn assistant_ok() -> Message {
@@ -187,22 +186,6 @@ impl SessionBackend for ControlBackend {
         Ok(())
     }
 
-    async fn plan(&mut self, active: Option<bool>) -> Result<PlanState, LoomError> {
-        match active {
-            Some(true) => {
-                self.plan = PlanState {
-                    active: true,
-                    contents: Some("plan body".to_string()),
-                };
-            }
-            Some(false) => {
-                self.plan = PlanState::default();
-            }
-            None => {}
-        }
-        Ok(self.plan.clone())
-    }
-
     fn models(&self) -> Vec<ModelSummary> {
         self.shared.models.clone()
     }
@@ -267,7 +250,6 @@ impl ControlEnv {
                 shared: factory_shared.clone(),
                 model,
                 _broker: None,
-                plan: PlanState::default(),
             }))
         });
         Self {
@@ -317,7 +299,7 @@ async fn stop_server(client: TestClient, handle: JoinHandle<Result<(), LoomError
 }
 
 #[tokio::test]
-async fn model_permission_plan_and_fork_control_methods() {
+async fn model_permission_and_fork_control_methods() {
     let env = ControlEnv::new();
     let (mut client, _handle) = env.spawn(env.config());
     client.initialize().await;
@@ -374,37 +356,6 @@ async fn model_permission_plan_and_fork_control_methods() {
             "session/set_permission_mode",
             json!({"session_id": "missing", "mode": "default"}),
         )
-        .await;
-    assert_eq!(unknown["code"], -32002);
-
-    let query = client
-        .call("session/plan", json!({"session_id": session_id}))
-        .await;
-    assert_eq!(query["active"], false);
-    assert!(query.get("plan").is_none());
-    let enter = client
-        .call(
-            "session/plan",
-            json!({"session_id": session_id, "active": true}),
-        )
-        .await;
-    assert_eq!(enter["active"], true);
-    assert_eq!(enter["plan"], "plan body");
-    let query = client
-        .call("session/plan", json!({"session_id": session_id}))
-        .await;
-    assert_eq!(query["active"], true);
-    assert_eq!(query["plan"], "plan body");
-    let exit = client
-        .call(
-            "session/plan",
-            json!({"session_id": session_id, "active": false}),
-        )
-        .await;
-    assert_eq!(exit["active"], false);
-    assert!(exit.get("plan").is_none());
-    let unknown = client
-        .call_err("session/plan", json!({"session_id": "missing"}))
         .await;
     assert_eq!(unknown["code"], -32002);
 
@@ -489,10 +440,6 @@ async fn control_methods_refuse_while_turn_is_active() {
             json!({"session_id": session_id, "mode": "default"}),
         ),
         ("session/fork", json!({"session_id": session_id})),
-        (
-            "session/plan",
-            json!({"session_id": session_id, "active": true}),
-        ),
         (
             "session/set_name",
             json!({"session_id": session_id, "name": "mid-turn"}),

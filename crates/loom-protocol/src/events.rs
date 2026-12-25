@@ -121,15 +121,6 @@ pub struct ContextUsage {
     pub context_window: u64,
 }
 
-/// Planning-mode state of a session.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct SessionPlanState {
-    #[serde(default)]
-    pub active: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contents: Option<String>,
-}
-
 /// Model-visible session metadata reported in snapshots and `state_changed`
 /// events. Every field is optional so hosts without coding-agent concepts can
 /// report only the metadata they support; `metadata` carries host-defined
@@ -145,8 +136,6 @@ pub struct SessionInfo {
     pub permission_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<SessionPlanState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

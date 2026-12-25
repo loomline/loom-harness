@@ -9,9 +9,10 @@ use loom_core::CancellationToken;
 use loom_embed::EmbeddingBuilder;
 use loom_ext::abi::{
     ARTIFACTS_READ, ARTIFACTS_WRITE, AbiExecutionScope, AbiManifest, BOARD_READ, BOARD_WRITE,
-    ExtensionContribution, ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter, LifecycleEvent,
-    SERVICE_ARTIFACTS, SERVICE_BOARD, SERVICE_SESSION_CONTROL, SERVICE_SUBAGENT, SERVICE_TIMER,
-    SESSION_CONTROL, SESSION_HANDOFF, SUBAGENT_CONTROL, ServiceCall, ServiceError, TIMER_SCHEDULE,
+    CallLeaseClaims, ExtensionContribution, ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter,
+    LifecycleEvent, SERVICE_ARTIFACTS, SERVICE_BOARD, SERVICE_SESSION_CONTROL, SERVICE_SUBAGENT,
+    SERVICE_TIMER, SESSION_CONTROL, SESSION_HANDOFF, SUBAGENT_CONTROL, ServiceCall, ServiceError,
+    TIMER_SCHEDULE,
 };
 use loom_ext_host::{InMemoryExtensionSource, NativeExtension, StaticRustAdapter};
 use loom_runtime::{RuntimeConfig, RuntimeExtensionController, SubagentControlPort};
@@ -203,73 +204,79 @@ async fn secondary_host_wires_collab_timer_subagent_and_handoff_without_coding_a
     let report = controller.host.load(&source, scope.clone()).await.unwrap();
     let generation = report.generation;
     let router = controller.host.router();
+    let invoke = |service: &str, method: &str, params: Value| {
+        let router = router.clone();
+        let scope = scope.clone();
+        let service = service.to_string();
+        let method = method.to_string();
+        async move {
+            let cancel = CancellationToken::new();
+            let guard = router.leases().mint_guarded(
+                CallLeaseClaims {
+                    extension_id: "collab-ext".to_string(),
+                    generation,
+                    session_id: scope.session_id.clone(),
+                    invocation_id: "test-invoke".to_string(),
+                    operation_id: None,
+                    scope: scope.clone(),
+                },
+                None,
+                cancel.clone(),
+            );
+            router
+                .invoke(
+                    ServiceCall::new(
+                        "collab-ext",
+                        generation,
+                        scope,
+                        cancel,
+                        service,
+                        method,
+                        params,
+                    )
+                    .with_lease(guard.lease().clone()),
+                )
+                .await
+        }
+    };
 
     // Board service round-trip through router.
-    router
-        .invoke(ServiceCall::new(
-            "collab-ext",
-            generation,
-            scope.clone(),
-            CancellationToken::new(),
-            SERVICE_BOARD,
-            "register_group",
-            json!({ "board_id": "b1", "group": "workers", "members": ["w1", "w2"] }),
-        ))
-        .await
-        .unwrap();
-    let posted = router
-        .invoke(ServiceCall::new(
-            "collab-ext",
-            generation,
-            scope.clone(),
-            CancellationToken::new(),
-            SERVICE_BOARD,
-            "post",
-            json!({ "board_id": "b1", "body": "start @workers" }),
-        ))
-        .await
-        .unwrap();
+    invoke(
+        SERVICE_BOARD,
+        "register_group",
+        json!({ "board_id": "b1", "group": "workers", "members": ["w1", "w2"] }),
+    )
+    .await
+    .unwrap();
+    let posted = invoke(
+        SERVICE_BOARD,
+        "post",
+        json!({ "board_id": "b1", "body": "start @workers" }),
+    )
+    .await
+    .unwrap();
     assert_eq!(posted.get("seq").and_then(Value::as_u64), Some(1));
 
     // Milestone artifact service round-trip through router.
-    let put = router
-        .invoke(ServiceCall::new(
-            "collab-ext",
-            generation,
-            scope.clone(),
-            CancellationToken::new(),
-            SERVICE_ARTIFACTS,
-            "put",
-            json!({ "scope_id": "b1", "name": "brief", "kind": "markdown", "content": "goal v1" }),
-        ))
-        .await
-        .unwrap();
+    let put = invoke(
+        SERVICE_ARTIFACTS,
+        "put",
+        json!({ "scope_id": "b1", "name": "brief", "kind": "markdown", "content": "goal v1" }),
+    )
+    .await
+    .unwrap();
     assert_eq!(put.get("version").and_then(Value::as_u64), Some(1));
-    let read = router
-        .invoke(ServiceCall::new(
-            "collab-ext",
-            generation,
-            scope.clone(),
-            CancellationToken::new(),
-            SERVICE_ARTIFACTS,
-            "read",
-            json!({ "scope_id": "b1", "name": "brief" }),
-        ))
-        .await
-        .unwrap();
+    let read = invoke(
+        SERVICE_ARTIFACTS,
+        "read",
+        json!({ "scope_id": "b1", "name": "brief" }),
+    )
+    .await
+    .unwrap();
     assert_eq!(read.get("content").and_then(Value::as_str), Some("goal v1"));
 
     // Subagent service round-trip.
-    let spawned = router
-        .invoke(ServiceCall::new(
-            "collab-ext",
-            generation,
-            scope.clone(),
-            CancellationToken::new(),
-            SERVICE_SUBAGENT,
-            "spawn",
-            json!({ "name": "w1" }),
-        ))
+    let spawned = invoke(SERVICE_SUBAGENT, "spawn", json!({ "name": "w1" }))
         .await
         .unwrap();
     assert_eq!(
@@ -278,36 +285,26 @@ async fn secondary_host_wires_collab_timer_subagent_and_handoff_without_coding_a
     );
 
     // Session handoff service round-trip.
-    let handoff = router
-        .invoke(ServiceCall::new(
-            "collab-ext",
-            generation,
-            scope.clone(),
-            CancellationToken::new(),
-            SERVICE_SESSION_CONTROL,
-            "handoff",
-            json!({ "summary": "next round" }),
-        ))
-        .await
-        .unwrap();
+    let handoff = invoke(
+        SERVICE_SESSION_CONTROL,
+        "handoff",
+        json!({ "summary": "next round" }),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         handoff.get("new_session_id").and_then(Value::as_str),
         Some("successor-1")
     );
 
     // Timer service fires TimerFired lifecycle event into adapter.
-    let _timer = router
-        .invoke(ServiceCall::new(
-            "collab-ext",
-            generation,
-            scope.clone(),
-            CancellationToken::new(),
-            SERVICE_TIMER,
-            "schedule",
-            json!({ "delay_ms": 20, "tag": "silence-check", "payload": { "n": 1 } }),
-        ))
-        .await
-        .unwrap();
+    let _timer = invoke(
+        SERVICE_TIMER,
+        "schedule",
+        json!({ "delay_ms": 20, "tag": "silence-check", "payload": { "n": 1 } }),
+    )
+    .await
+    .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(timer_events.lock().unwrap().clone(), vec!["silence-check"]);
 

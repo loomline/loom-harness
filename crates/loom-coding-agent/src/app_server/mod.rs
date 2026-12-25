@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use loom_app_server::{
-    ApprovalRecorder, BackendFactory, BackendRequest, ModelSwitchHandle, PlanState, SessionBackend,
-    SteerSink, WakeInput,
+    ApprovalRecorder, BackendFactory, BackendRequest, ModelSwitchHandle, SessionBackend, SteerSink,
+    WakeInput,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
@@ -76,9 +76,6 @@ fn host_ui_descriptors(session: &CodingSession) -> Vec<UiDescriptor> {
     }
     if let Some(mode) = info.permission_mode {
         descriptors.push(host_descriptor("permission", mode));
-    }
-    if info.plan.as_ref().is_some_and(|plan| plan.active) {
-        descriptors.push(host_descriptor("plan", "plan".to_string()));
     }
     if let Some(level) = info.thinking_level {
         descriptors.push(host_descriptor("thinking", format!("thinking: {level}")));
@@ -590,12 +587,6 @@ impl SessionBackend for CodingSessionBackend {
         _session_id: &str,
     ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
         Ok(self.session.extension_infos())
-    }
-
-    async fn plan(&mut self, active: Option<bool>) -> Result<PlanState, LoomError> {
-        let result = self.session.runtime_backend_mut().plan(active).await;
-        self.session.sync_config();
-        result
     }
 }
 

@@ -15,7 +15,7 @@ use loom_core::{LoomError, PermissionMode};
 use loom_embed::{
     CommandContext, CommandExecutionOutcome, CommandSpec, DefaultResourceLoader, EmbeddingBuilder,
     ExtensionHostSpec, ResourceLoadOptions, RuntimeCommandHandler, RuntimeConfig, RuntimeHooks,
-    RuntimeSessionBackend, SessionOptions, SimplePlanState, app_server_factory,
+    RuntimeSessionBackend, SessionOptions, app_server_factory,
 };
 use loom_ext::abi::{
     AbiCommand, AbiManifest, CommandContext as AbiCommandContext, CommandOutcome,
@@ -48,11 +48,6 @@ impl RuntimeCommandHandler for MutateSessionHandler {
         args: &str,
     ) -> Result<CommandExecutionOutcome, LoomError> {
         let trimmed = args.trim();
-        if trimmed == "plan" {
-            ctx.set_plan_mode(true)?;
-            ctx.mark_commands_changed();
-            return Ok(CommandExecutionOutcome::new("plan-enabled"));
-        }
         ctx.set_permission_mode(PermissionMode::new(trimmed))?;
         ctx.mark_commands_changed();
         Ok(CommandExecutionOutcome::new(format!("mode-set:{trimmed}")))
@@ -137,13 +132,10 @@ async fn secondary_host_command_registry_enforces_reserved_prefix_and_mutates_vi
         overrides_local: false,
         aliases: Vec::new(),
     };
-    let plan = SimplePlanState::shared();
-    let hooks = RuntimeHooks::new()
-        .with_plan_state(plan.clone())
-        .with_command_spec(CommandSpec::handler(
-            mutate_descriptor,
-            Arc::new(MutateSessionHandler),
-        ));
+    let hooks = RuntimeHooks::new().with_command_spec(CommandSpec::handler(
+        mutate_descriptor,
+        Arc::new(MutateSessionHandler),
+    ));
 
     let config = RuntimeConfig {
         model: Some("test-model".to_string()),
@@ -200,11 +192,6 @@ async fn secondary_host_command_registry_enforces_reserved_prefix_and_mutates_vi
     assert_eq!(backend.session().permission_mode().as_str(), "accept-edits");
     assert!(backend.take_commands_changed());
     assert!(!backend.take_commands_changed());
-
-    let plan_res = backend.run_command("s", "mutate", "plan").await.unwrap();
-    assert_eq!(plan_res.output, "plan-enabled");
-    assert!(backend.session().is_plan_mode());
-    assert!(backend.take_commands_changed());
 }
 
 #[tokio::test]

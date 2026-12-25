@@ -16,11 +16,11 @@ use loom_embed::{
     ModelInfo, RuntimeConfig,
 };
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusEnvelope, COMMAND_REGISTER, EVENT_PUBLISH,
-    EVENT_SUBSCRIBE, ExtensionContribution, ExtensionLoadSpec, ExtensionOrigin, HostCapabilities,
-    HostServiceRouter, LifecycleEvent, SERVICE_BUS, SERVICE_INPUT_ADMISSION,
-    SERVICE_SESSION_CONTROL, SERVICE_UI, ServiceCall, ServiceError, ServiceHandler,
-    SessionStartReason, TOOL_REGISTER,
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusEnvelope, COMMAND_REGISTER,
+    CallLeaseClaims, EVENT_PUBLISH, EVENT_SUBSCRIBE, ExtensionContribution, ExtensionLoadSpec,
+    ExtensionOrigin, HostCapabilities, HostServiceRouter, LifecycleEvent, SERVICE_BUS,
+    SERVICE_INPUT_ADMISSION, SERVICE_SESSION_CONTROL, SERVICE_UI, ServiceCall, ServiceError,
+    ServiceHandler, SessionStartReason, TOOL_REGISTER,
 };
 use loom_ext_host::{
     CompositeExtensionHost, InMemoryExtensionSource, LazyBusService, NativeExtension,
@@ -75,6 +75,7 @@ def invoke_host(method, params):
 
 def handle_tool(req_id, params):
     call_id = params.get("call_id", "")
+    call_lease = params.get("call_lease")
     name = params.get("name", "")
     args = params.get("args") or {}
     if name == "rpc_speak":
@@ -83,6 +84,7 @@ def handle_tool(req_id, params):
             "method": "speak",
             "params": {"text": args.get("text", "")},
             "call_id": call_id,
+            "call_lease": call_lease,
         })
         if "error" in resp:
             err = resp["error"]
@@ -103,6 +105,7 @@ def handle_tool(req_id, params):
             "method": args.get("method", ""),
             "params": args.get("params") or {},
             "call_id": call_id,
+            "call_lease": call_lease,
         })
         if "error" in resp:
             err = resp["error"]
@@ -574,7 +577,6 @@ async fn zero_extension_workspace_less_in_memory_host() {
 
     let server_config = builder.try_server_config().expect("server config");
     assert!(!server_config.capabilities.extensions);
-    assert!(!server_config.capabilities.plan);
     assert!(!server_config.capabilities.ui_descriptors);
     assert!(!server_config.capabilities.ui_rich_documents);
     assert!(!server_config.capabilities.ui_resources);
@@ -633,7 +635,6 @@ async fn non_coding_voice_domain_host_with_custom_mode_service_and_slot() {
         .with_custom_permission_modes(["hands_free"]);
 
     let server_config = builder.try_server_config().expect("server config");
-    assert!(!server_config.capabilities.plan);
     assert!(
         server_config
             .capabilities
@@ -694,7 +695,6 @@ async fn non_coding_voice_domain_host_with_custom_mode_service_and_slot() {
         .await
         .expect("switch backend to hands_free");
     let info = backend.session_info();
-    assert!(info.plan.is_none());
     let serialized = serde_json::to_value(&info).unwrap();
     assert!(serialized.get("plan").is_none(), "{serialized}");
     assert!(serialized.get("plan_mode").is_none(), "{serialized}");
@@ -853,7 +853,7 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
         calls.iter().any(|(ext, generation, sid, text)| {
             ext == "rpc-voice"
                 && *generation == 1
-                && sid == session.session().session_id()
+                && sid == "composite-session"
                 && text == "from-rpc"
         }),
         "{calls:?}"
@@ -862,22 +862,57 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
     // Publish on gen 1 using the committed grants and reload to gen 2;
     // LazyBusService::drain must deliver the gen-1 envelope before gen 2
     // replaces active handlers.
-    router
-        .invoke(ServiceCall {
-            extension_id: "voice-native".to_string(),
-            generation: 1,
-            scope: root_scope.clone(),
-            cancel: CancellationToken::new(),
-            service: SERVICE_BUS.to_string(),
-            method: "publish".to_string(),
-            params: json!({
-                "topic": "voice/state",
-                "payload": { "phase": "pre-reload" }
-            }),
-            lease: None,
-        })
-        .await
-        .expect("publish bus event on gen 1");
+    let invoke_leased = |ext_id: &str,
+                         generation: u64,
+                         scope: AbiExecutionScope,
+                         service: &str,
+                         method: &str,
+                         params: Value| {
+        let router = router.clone();
+        let ext_id = ext_id.to_string();
+        let service = service.to_string();
+        let method = method.to_string();
+        async move {
+            let cancel = CancellationToken::new();
+            let guard = router.leases().mint_guarded(
+                CallLeaseClaims {
+                    extension_id: ext_id.clone(),
+                    generation,
+                    session_id: scope.session_id.clone(),
+                    invocation_id: "test-invoke".to_string(),
+                    operation_id: None,
+                    scope: scope.clone(),
+                },
+                None,
+                cancel.clone(),
+            );
+            router
+                .invoke(ServiceCall {
+                    extension_id: ext_id,
+                    generation,
+                    scope,
+                    cancel,
+                    service,
+                    method,
+                    params,
+                    lease: Some(guard.lease().clone()),
+                })
+                .await
+        }
+    };
+    invoke_leased(
+        "voice-native",
+        1,
+        root_scope.clone(),
+        SERVICE_BUS,
+        "publish",
+        json!({
+            "topic": "voice/state",
+            "payload": { "phase": "pre-reload" }
+        }),
+    )
+    .await
+    .expect("publish bus event on gen 1");
 
     let gen2 = composite
         .reload(&source, root_scope.clone(), SessionStartReason::Reload)
@@ -942,19 +977,16 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
         (SERVICE_UI, "declare_resource", "ui:resource"),
         (SERVICE_BUS, "publish", "event:publish"),
     ] {
-        let err = router
-            .invoke(ServiceCall {
-                extension_id: "rpc-voice".to_string(),
-                generation: 2,
-                scope: child_scope.clone(),
-                cancel: CancellationToken::new(),
-                service: service.to_string(),
-                method: method.to_string(),
-                params: json!({}),
-                lease: None,
-            })
-            .await
-            .expect_err("child scope must be denied");
+        let err = invoke_leased(
+            "rpc-voice",
+            2,
+            child_scope.clone(),
+            service,
+            method,
+            json!({}),
+        )
+        .await
+        .expect_err("child scope must be denied");
         match err {
             ServiceError::ScopeDenied { capability, .. } => {
                 assert_eq!(capability, expected_cap);
@@ -964,19 +996,16 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
     }
 
     // Allowed host capability still succeeds for the child scope.
-    let child_tts = router
-        .invoke(ServiceCall {
-            extension_id: "rpc-voice".to_string(),
-            generation: 2,
-            scope: child_scope,
-            cancel: CancellationToken::new(),
-            service: VOICE_TTS_SERVICE.to_string(),
-            method: "speak".to_string(),
-            params: json!({ "text": "from-child" }),
-            lease: None,
-        })
-        .await
-        .expect("allowed custom service succeeds for child");
+    let child_tts = invoke_leased(
+        "rpc-voice",
+        2,
+        child_scope,
+        VOICE_TTS_SERVICE,
+        "speak",
+        json!({ "text": "from-child" }),
+    )
+    .await
+    .expect("allowed custom service succeeds for child");
     assert_eq!(child_tts["session_id"], json!("child-wt-1"));
 
     composite.shutdown(root_scope).await.expect("shutdown");

@@ -31,17 +31,14 @@ use crate::compaction::CodingCompactionHandler;
 use crate::config::{Config, ResolvedModel};
 use crate::context_files::ContextPromptHook;
 use crate::media::MediaMiddleware;
-use crate::permission::PlanModeState;
-use crate::prompt::PlanPromptHook;
 use crate::tools::{
-    AskUserTool, DEFINE_SUBAGENT_TOOL_NAME, DefineSubagentTool, DelegateTool, EnterPlanModeTool,
-    ExitPlanModeTool, LIST_SUBAGENTS_TOOL_NAME, ListSubagentsTool, SEND_MESSAGE_TOOL_NAME,
-    STOP_SUBAGENT_TOOL_NAME, SendMessageTool, StopSubagentTool, TimeoutTool,
+    AskUserTool, DEFINE_SUBAGENT_TOOL_NAME, DefineSubagentTool, DelegateTool,
+    LIST_SUBAGENTS_TOOL_NAME, ListSubagentsTool, SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME,
+    SendMessageTool, StopSubagentTool, TimeoutTool,
 };
 
 use super::commands::coding_command_specs;
 use super::extension_policy::CodingExtensionLoadPolicy;
-use super::plan::CodingPlanState;
 use super::rebuild::CodingRebuildHook;
 use super::state::{CodingHostState, CodingSessionSwitchHook, UserInputSlot};
 
@@ -286,7 +283,6 @@ fn base_tools(
     delegate_description: Option<String>,
 ) -> Vec<Arc<dyn Tool>> {
     let disabled = config.disabled_builtins();
-    let plan: PlanModeState = state.plan();
     let task_registry = Arc::clone(state.task_registry());
     let session_id_slot = state.session_id_shared();
     let mut tools: Vec<Arc<dyn Tool>> = crate::tools::base_builtin_tools_with_image_config(
@@ -328,12 +324,6 @@ fn base_tools(
         tools.push(Arc::new(
             loom_tasks::TaskListTool::new(task_registry, "").with_session_id_slot(session_id_slot),
         ));
-    }
-    if !disabled.is_tool("enter_plan_mode") {
-        tools.push(Arc::new(EnterPlanModeTool::new(plan.clone())));
-    }
-    if !disabled.is_tool("exit_plan_mode") {
-        tools.push(Arc::new(ExitPlanModeTool::new(plan)));
     }
     if !disabled.is_tool("ask_user") {
         tools.push(Arc::new(AskUserTool::new(Arc::clone(user_input_slot))));
@@ -408,7 +398,6 @@ pub(crate) fn build_runtime_hooks(
     base_resources: &ResourceSet,
 ) -> Result<RuntimeHooks, LoomError> {
     let disabled = config.disabled_builtins();
-    let plan = state.plan();
     let user_input_slot = state.user_input_slot();
     let groups = coding_tool_groups(config);
 
@@ -488,9 +477,6 @@ pub(crate) fn build_runtime_hooks(
                 .with_trust_project(trust_project),
         ));
     }
-    if !disabled.is_hook("plan") {
-        hook_registry.add(Arc::new(PlanPromptHook::new(plan.clone())));
-    }
     hooks.hooks = hook_registry;
 
     let blob_store = state.services().blob_store();
@@ -522,16 +508,6 @@ pub(crate) fn build_runtime_hooks(
         state: state.clone(),
         config_dir: prompt_config_dir.clone(),
     }));
-    hooks.plan_state = Some(Arc::new(CodingPlanState::new(plan.clone())));
-    let scope_plan = plan;
-    hooks = hooks.with_scope_metadata_provider(move || {
-        let mut metadata = std::collections::BTreeMap::new();
-        metadata.insert(
-            "plan_mode".to_string(),
-            serde_json::json!(scope_plan.is_active()),
-        );
-        metadata
-    });
     hooks = hooks
         .with_mcp_command(false)
         .with_command_specs(coding_command_specs(state, &disabled));

@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use common::extension_ui::ExtensionUiCommand;
 use common::{TestEnv, create_session, prompt_params, spawn_server, spawn_server_with};
 use loom_app_server::{
-    BackendCapabilities, BackendFactory, BackendRequest, MethodGate, MethodOutcome, PlanState,
-    ServerConfig, SessionBackend, SteerSink,
+    BackendCapabilities, BackendFactory, BackendRequest, MethodGate, MethodOutcome, ServerConfig,
+    SessionBackend, SteerSink,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError, PermissionBroker,
@@ -69,8 +69,8 @@ async fn custom_method_gates_filter_advertisement_and_dispatch() {
             })))
         })
         .with_gated_method(
-            "custom/planned",
-            MethodGate::predicate(|capabilities| capabilities.plan),
+            "custom/search_gated",
+            MethodGate::predicate(|capabilities| capabilities.files_search),
             |_state, _request| async move { Ok(MethodOutcome::Result(json!({"ok": true}))) },
         );
     let (mut client, _handle) = spawn_server_with(&env, config, 64 * 1024);
@@ -79,7 +79,7 @@ async fn custom_method_gates_filter_advertisement_and_dispatch() {
         .as_array()
         .expect("methods");
     assert!(methods.iter().any(|method| method == "custom/premium"));
-    assert!(methods.iter().any(|method| method == "custom/planned"));
+    assert!(methods.iter().any(|method| method == "custom/search_gated"));
     let echo = client.call("custom/premium", json!({"n": 1})).await;
     assert_eq!(echo, json!({"echo": {"n": 1}}));
 
@@ -91,12 +91,12 @@ async fn custom_method_gates_filter_advertisement_and_dispatch() {
             Ok(MethodOutcome::Result(json!({"ok": true})))
         })
         .with_gated_method(
-            "custom/planned",
-            MethodGate::predicate(|capabilities| capabilities.plan),
+            "custom/search_gated",
+            MethodGate::predicate(|capabilities| capabilities.files_search),
             |_state, _request| async move { Ok(MethodOutcome::Result(json!({"ok": true}))) },
         );
     let disabled = BackendCapabilities {
-        plan: false,
+        files_search: false,
         ..BackendCapabilities::default()
     };
     let config = config.with_capabilities(disabled);
@@ -106,10 +106,10 @@ async fn custom_method_gates_filter_advertisement_and_dispatch() {
         .as_array()
         .expect("methods");
     assert!(!methods.iter().any(|method| method == "custom/premium"));
-    assert!(!methods.iter().any(|method| method == "custom/planned"));
+    assert!(!methods.iter().any(|method| method == "custom/search_gated"));
     let rejected = client.call_err("custom/premium", json!({})).await;
     assert_eq!(rejected["code"], -32601);
-    let rejected = client.call_err("custom/planned", json!({})).await;
+    let rejected = client.call_err("custom/search_gated", json!({})).await;
     assert_eq!(rejected["code"], -32601);
 }
 
@@ -404,10 +404,6 @@ impl SessionBackend for NormalizingBackend {
 
     async fn fork(&mut self, _from_entry_id: Option<String>) -> Result<(), LoomError> {
         Ok(())
-    }
-
-    async fn plan(&mut self, _active: Option<bool>) -> Result<PlanState, LoomError> {
-        Ok(PlanState::default())
     }
 
     fn models(&self) -> Vec<ModelSummary> {

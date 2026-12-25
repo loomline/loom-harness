@@ -147,10 +147,6 @@ impl Modal {
                 collapsed,
                 ..
             } => super::tree::tree_picker_key(tree.as_ref(), selected, collapsed, key, action),
-            Self::PlanView { contents, scroll } => {
-                let lines = filter_line_count(contents.as_deref());
-                scroll_view_key(lines, scroll, action)
-            }
             Self::Info { body, scroll, .. } => {
                 let lines = filter_line_count(Some(body.as_str()));
                 scroll_view_key(lines, scroll, action)

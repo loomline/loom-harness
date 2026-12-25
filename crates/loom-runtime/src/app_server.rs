@@ -5,8 +5,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_app_server::{
     ApprovalRecorder, BackendFactory, BackendRequest, ChildEventSerializer, ExtensionUiBroker,
-    ModelSwitchHandle, ModelSwitchOutcome, PlanState, RememberedApproval, SessionBackend,
-    SteerSink, WakeInput,
+    ModelSwitchHandle, ModelSwitchOutcome, RememberedApproval, SessionBackend, SteerSink,
+    WakeInput,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, InteractionKind,
@@ -18,9 +18,7 @@ use loom_protocol::results::{
     CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo,
     ResourceReloadResult, ThemeDescriptor,
 };
-use loom_protocol::{
-    ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionPlanState, SessionUsageSummary,
-};
+use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
 
 use crate::catalog::{
@@ -595,10 +593,6 @@ impl SessionBackend for RuntimeSessionBackend {
         info.model = Some(self.session.model().to_string());
         info.permission_mode = Some(self.session.permission_mode().as_str().to_string());
         info.thinking_level = self.session.thinking_level().map(str::to_string);
-        info.plan = self.session.plan_state().map(|_| SessionPlanState {
-            active: self.session.is_plan_mode(),
-            contents: self.session.plan_contents(),
-        });
         let diagnostics = self.session.protocol_resource_diagnostics();
         if !diagnostics.is_empty()
             && let Ok(value) = serde_json::to_value(diagnostics)
@@ -825,16 +819,6 @@ impl SessionBackend for RuntimeSessionBackend {
         _session_id: &str,
     ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
         Ok(self.session.extension_infos())
-    }
-
-    async fn plan(&mut self, active: Option<bool>) -> Result<PlanState, LoomError> {
-        if let Some(active) = active {
-            self.session.set_plan_mode(active)?;
-        }
-        Ok(PlanState {
-            active: self.session.is_plan_mode(),
-            contents: self.session.plan_contents(),
-        })
     }
 
     fn is_session_idle(&self) -> bool {

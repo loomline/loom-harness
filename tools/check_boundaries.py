@@ -233,7 +233,19 @@ DUPLICATE_TOKEN_CONST_RE = re.compile(
     r"AUDIO_TOKEN_ESTIMATE|FILE_TOKEN_ESTIMATE|PDF_PAGE_TOKEN_ESTIMATE)\b"
 )
 
-PLAN_MODE_FORBIDDEN_CRATES = frozenset({"loom-ext", "loom-runtime", "loom-ext-host"})
+PLAN_MODE_FORBIDDEN_CRATES = frozenset(
+    {
+        "loom-ext",
+        "loom-runtime",
+        "loom-ext-host",
+        "loom-protocol",
+        "loom-app-server",
+        "loom-app-client",
+        "loom-tui",
+        "loom-embed",
+        "loom-acp",
+    }
+)
 BUILTIN_PREFIX_FORBIDDEN_CRATES = frozenset({"loom-ext", "loom-ext-host"})
 
 RULE_DETAILS = {

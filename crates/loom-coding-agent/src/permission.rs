@@ -262,6 +262,25 @@ impl PlanModeState {
         &self.workspace
     }
 
+    /// Update the plan file path if `raw_path` resolves strictly inside the
+    /// confined plans directory without symlinks.
+    pub(crate) fn set_plan_file_if_confined(&self, raw_path: &str) -> bool {
+        let resolved = resolve_argument_path(&self.workspace, raw_path);
+        if !resolved.starts_with(&self.plan_dir)
+            || path_contains_symlink(&self.workspace, &resolved)
+        {
+            return false;
+        }
+        let mut slot = self
+            .plan_path
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if *slot != resolved.as_path() {
+            *slot = intern_plan_path(resolved);
+        }
+        true
+    }
+
     /// Non-empty plan file contents, or `None` when no plan has been written.
     /// Applies the same path confinement and symlink checks as plan writes,
     /// requires a regular file, and refuses files larger than `PLAN_MAX_BYTES`.

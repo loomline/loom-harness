@@ -174,7 +174,6 @@ pub struct RebuildSnapshot {
     pub rule_tools: Vec<String>,
     pub tool_names: Vec<String>,
     pub system_prompt: String,
-    pub plan_active: bool,
     pub has_extension_controller: bool,
     pub has_composite_host: bool,
     pub skill_names: Vec<String>,
@@ -199,7 +198,6 @@ impl RebuildSnapshot {
                 .map(|tool| tool.name().to_string())
                 .collect(),
             system_prompt: view.system_prompt.render(),
-            plan_active: view.plan_active,
             has_extension_controller: view.extension_controller.is_some(),
             has_composite_host: view.composite_host.is_some(),
             skill_names: view

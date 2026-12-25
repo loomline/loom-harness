@@ -70,7 +70,6 @@ pub(crate) fn host_capabilities(
         .iter()
         .copied()
         .map(String::from)
-        .chain(hooks.plan_state.is_some().then(|| "plan".to_string()))
         .chain(custom_modes.iter().cloned())
         .chain(hooks.custom_permission_modes.iter().cloned());
     #[cfg(feature = "extensions")]

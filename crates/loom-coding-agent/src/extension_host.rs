@@ -38,17 +38,16 @@ impl RuntimeExtensionSource for CodingLuaExtensionSource {
     }
 }
 
-/// Default coding-agent [`ExtensionHostSpec`]: registers the native built-in
-/// adapter and, when `scripting` is enabled, the isolated Lua adapter and
-/// script/package discovery source.
+/// Default coding-agent [`ExtensionHostSpec`]: always enables the native
+/// extension host so builtin extensions (such as Plan Mode) run through the
+/// standard extension ABI even without `scripting`; when `scripting` is
+/// enabled, also registers the isolated Lua adapter and discovery source.
 pub(crate) fn default_extension_host_spec() -> Option<ExtensionHostSpec> {
+    let spec = ExtensionHostSpec::new().with_job_log_namespace("loom:jobs");
     #[cfg(feature = "scripting")]
     {
         Some(
-            ExtensionHostSpec::new()
-                .with_default_runtime("lua")
-                .with_job_log_namespace("loom:jobs")
-                .with_adapter(Arc::new(crate::builtins::coding_builtin_adapter()))
+            spec.with_default_runtime("lua")
                 .with_adapter_factory(|ctx| {
                     Arc::new(
                         loom_script::LuaRuntimeAdapter::new()
@@ -60,6 +59,6 @@ pub(crate) fn default_extension_host_spec() -> Option<ExtensionHostSpec> {
     }
     #[cfg(not(feature = "scripting"))]
     {
-        None
+        Some(spec)
     }
 }

@@ -128,7 +128,6 @@ pub struct RebuildView<'a> {
     pub hooks: &'a HookRegistry,
     pub middlewares: &'a [Arc<dyn Middleware>],
     pub system_prompt: &'a SystemPrompt,
-    pub plan_active: bool,
     #[cfg(feature = "extensions")]
     pub extension_controller: Option<&'a Arc<RuntimeExtensionController>>,
     #[cfg(feature = "extensions")]

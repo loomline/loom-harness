@@ -173,9 +173,6 @@ pub enum Effect {
     /// Set the permission mode. Report as a [`RpcOutcome::Mutation`] labeled
     /// `"set permission mode"`.
     SetPermissionMode(String),
-    /// Toggle plan mode. Report as a [`RpcOutcome::Mutation`] labeled
-    /// `"set plan"`.
-    SetPlan(Option<bool>),
     /// Fork the current session at an entry (or the current leaf). Report
     /// [`RpcOutcome::Fork`].
     Fork(Option<String>),

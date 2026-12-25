@@ -240,16 +240,6 @@ fn session_params_roundtrip() {
             expected_revision: None,
         })
         .unwrap(),
-        serde_json::to_value(SessionPlanParams {
-            session_id: "s1".into(),
-            active: Some(true),
-        })
-        .unwrap(),
-        serde_json::to_value(SessionPlanParams {
-            session_id: "s1".into(),
-            active: None,
-        })
-        .unwrap(),
         serde_json::to_value(SessionSetNameParams {
             session_id: "s1".into(),
             name: "notes".into(),
@@ -352,30 +342,19 @@ fn session_params_roundtrip() {
     assert_eq!(session_list, SessionListParams::default());
     let fork: SessionForkParams = serde_json::from_value(json!({"session_id": "s1"})).unwrap();
     assert_eq!(fork.from_entry_id, None);
-    let plan: SessionPlanParams = serde_json::from_value(json!({"session_id": "s1"})).unwrap();
-    assert_eq!(plan.active, None);
 }
 
 #[test]
-fn session_info_without_plan_or_metadata_roundtrips() {
+fn session_info_without_metadata_roundtrips() {
     let minimal: SessionInfo = serde_json::from_value(json!({})).unwrap();
     assert_eq!(minimal, SessionInfo::default());
-    assert!(minimal.plan.is_none());
     assert!(minimal.metadata.is_empty());
     assert_eq!(serde_json::to_value(&minimal).unwrap(), json!({}));
 
     let value = json!({
-        "plan": {"active": true, "contents": "steps"},
         "metadata": {"app": "assistant", "count": 2}
     });
     let info: SessionInfo = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(
-        info.plan,
-        Some(SessionPlanState {
-            active: true,
-            contents: Some("steps".into()),
-        })
-    );
     assert_eq!(info.metadata["app"], json!("assistant"));
     assert_eq!(serde_json::to_value(&info).unwrap(), value);
 }
@@ -396,10 +375,6 @@ fn results_roundtrip_and_wire_names() {
     info.model = Some("claude".into());
     info.permission_mode = Some("default".into());
     info.thinking_level = Some("high".into());
-    info.plan = Some(SessionPlanState {
-        active: true,
-        contents: Some("plan body".into()),
-    });
     info.context = Some(ContextUsage {
         prompt_tokens: 1200,
         context_window: 200_000,
@@ -604,12 +579,6 @@ fn results_roundtrip_and_wire_names() {
         serde_json::to_value(SessionForkResult {
             session_id: "s1".into(),
             leaf: Some("e1".into()),
-        })
-        .unwrap(),
-        serde_json::to_value(SessionPlanResult {
-            session_id: "s1".into(),
-            active: true,
-            plan: Some("plan body".into()),
         })
         .unwrap(),
         serde_json::to_value(SessionSetNameResult {

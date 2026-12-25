@@ -589,33 +589,7 @@ fn tree_picker_collapse_and_expand_update_rendered_rows() {
 }
 
 #[test]
-fn plan_and_info_modals_snapshot() {
-    let mut plan_lines: Vec<String> = (1..=30)
-        .map(|index| format!("Step {index}: do the thing number {index}"))
-        .collect();
-    plan_lines[6] = "Step 7: this line is deliberately long so that wrapping inside the \
-plan viewer can be observed in the snapshot output across rows"
-        .to_string();
-    let plan = plan_lines.join("\n");
-    let mut plan_state = with_modal(Modal::PlanView {
-        contents: Some(plan),
-        scroll: 5,
-    });
-    let text = render_snapshot(&mut plan_state, 80, 24);
-    assert!(text.contains("Plan"));
-    assert!(text.contains("Step 6:"));
-    assert!(text.contains("Step 7:"));
-    assert!(!text.contains("Step 1:"));
-    assert!(text.contains("↑/↓ PgUp/PgDn scroll · Esc close"));
-    insta::assert_snapshot!("plan_view", text);
-
-    let mut empty_plan = with_modal(Modal::PlanView {
-        contents: None,
-        scroll: 0,
-    });
-    let empty_text = render_snapshot(&mut empty_plan, 60, 10);
-    assert!(empty_text.contains("(no plan yet)"));
-
+fn info_modal_snapshot() {
     let info_body = (1..=20)
         .map(|index| format!("info line {index}"))
         .collect::<Vec<_>>()
@@ -775,14 +749,6 @@ fn tiny_terminals_never_panic_for_any_modal() {
             selected: 0,
             collapsed: Default::default(),
             error: Some("load tree: rpc error (-32000): boom".to_string()),
-        },
-        Modal::PlanView {
-            contents: Some("line one\nline two".to_string()),
-            scroll: 0,
-        },
-        Modal::PlanView {
-            contents: None,
-            scroll: 0,
         },
         Modal::Info {
             title: "Info".to_string(),

@@ -489,7 +489,7 @@ impl AppState {
                         };
                         self.transcript.push_notice(text, NoticeLevel::Dim);
                         // Server commands may mutate session metadata (permission
-                        // mode, plan state, extensions); refresh both the
+                        // mode, extensions); refresh both the
                         // snapshot and command list so the header, palette, and
                         // dispatch table stay current.
                         let mut effects = vec![Effect::RefreshSnapshot];

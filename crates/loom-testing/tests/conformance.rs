@@ -10,11 +10,11 @@ use loom_protocol::{
     ActiveTurn, ClientInfo, ClientUiCapabilities, ContextUsage, ExtensionStateLevel as WireLevel,
     ExtensionStateSnapshot, ExtensionStateStatus as WireStatus, InitializeParams, InitializeResult,
     MessageDelta, PROTOCOL_VERSION, ServerCapabilities, ServerInfo, SessionEvent,
-    SessionEventParams, SessionInfo, SessionPlanState, SessionStatus, SessionUsageSummary,
-    Snapshot, SnapshotMessage, StreamingCapabilities, UiCspPolicy, UiDescriptor, UiDescriptorLevel,
-    UiDescriptorProgress, UiRenderDescriptor, UiRenderKind, UiResourceDeclaration,
-    UiResourcePermission, UiSlot, WorkspaceInfo, methods, parse_client_ui_capabilities,
-    validate_ui_descriptor, validate_ui_render_descriptor, validate_ui_resource_declaration,
+    SessionEventParams, SessionInfo, SessionStatus, SessionUsageSummary, Snapshot, SnapshotMessage,
+    StreamingCapabilities, UiCspPolicy, UiDescriptor, UiDescriptorLevel, UiDescriptorProgress,
+    UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, UiResourcePermission, UiSlot,
+    WorkspaceInfo, methods, parse_client_ui_capabilities, validate_ui_descriptor,
+    validate_ui_render_descriptor, validate_ui_resource_declaration,
 };
 use loom_session::entry::{
     EntryKind, ExtensionStateLevel as SessionStateLevel, ExtensionStateStatus as SessionStateStatus,
@@ -197,10 +197,6 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
             info.model = Some("scripted".to_string());
             info.permission_mode = Some("ask".to_string());
             info.thinking_level = Some("medium".to_string());
-            info.plan = Some(SessionPlanState {
-                active: true,
-                contents: Some("plan".to_string()),
-            });
             info.context = Some(ContextUsage {
                 prompt_tokens: 10,
                 context_window: 1000,

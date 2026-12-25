@@ -83,10 +83,10 @@ pub use loom_runtime::{
     CommandRegistry, CommandSpec, DiagnosticSnapshot, InMemoryObservabilitySink,
     JsonlObservabilitySink, ProviderBuildRequest, ResolvedCommandCatalog, ResourceReloadPolicy,
     ResourceReloadReport, RuntimeCommandHandler, RuntimeConfig, RuntimeHooks, RuntimeSession,
-    SessionEventSink as EventSink, SessionOptions, SessionPaths, SessionPlanState, SessionServices,
-    SimplePlanState, SkillsRuntimeConfig, StatelessCommandAdapter, SystemClock,
-    build_catalog_with_base, build_skill_tool, build_skill_tool_from_handle,
-    is_reserved_skill_prefix, options_api_key_store, validate_providers_with_factory,
+    SessionEventSink as EventSink, SessionOptions, SessionPaths, SessionServices,
+    SkillsRuntimeConfig, StatelessCommandAdapter, SystemClock, build_catalog_with_base,
+    build_skill_tool, build_skill_tool_from_handle, is_reserved_skill_prefix,
+    options_api_key_store, validate_providers_with_factory,
 };
 #[cfg(feature = "extensions")]
 pub use loom_runtime::{

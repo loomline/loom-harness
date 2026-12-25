@@ -22,7 +22,7 @@ use loom_layout::WorkspaceLayout;
 use loom_packages::{LockedPackage, Lockfile, package_tree_digest};
 use loom_runtime::{
     McpServerConfig, McpSettings, RuntimeHooks, RuntimeSession, RuntimeSessionBackend,
-    SessionOptions, SimplePlanState, resolve_definition_model_with_providers,
+    SessionOptions, resolve_definition_model_with_providers,
 };
 use loom_session::SessionStore;
 use loom_testing::ScriptedProvider;
@@ -160,7 +160,7 @@ async fn custom_permission_mode_is_accepted_on_session_and_backend() {
 }
 
 #[test]
-fn plan_state_none_omits_plan_capability_scope_key_and_session_info() {
+fn runtime_omits_plan_capability_and_scope_key_unless_host_supplies_metadata() {
     let env = TestEnv::new();
     let adapter = Arc::new(RecordingAdapter::new(vec![Arc::new(TestExt::new(
         "fake-ext",
@@ -184,65 +184,51 @@ fn plan_state_none_omits_plan_capability_scope_key_and_session_info() {
     let scope = session.main_scope();
     assert!(
         !scope.host_metadata.contains_key("plan_mode"),
-        "scope.host_metadata must omit plan_mode when plan_state is None"
+        "scope.host_metadata must omit plan_mode"
     );
     assert!(
         !source.contexts()[0].host_capabilities.supports("mode:plan"),
-        "capabilities must omit mode:plan when plan_state is None"
-    );
-    let backend = RuntimeSessionBackend::new(session);
-    assert!(
-        backend.session_info().plan.is_none(),
-        "SessionInfo.plan must be None when plan_state is None"
+        "capabilities must omit mode:plan"
     );
 
-    // Configuring plan_state restores mode:plan and SessionInfo.plan, while
     // scope.host stays free of app-specific keys unless the host supplies a
     // ScopeMetadataProvider.
     let adapter2 = Arc::new(RecordingAdapter::new(vec![Arc::new(TestExt::new(
         "fake-ext",
     ))]));
     let source2 = Arc::new(RecordingSource::new(adapter2.specs()));
-    let session_with_plan = RuntimeSession::new(
+    let session_with_meta = RuntimeSession::new(
         env.paths(),
         config,
         resolved,
         Some(empty_provider()),
         env.options()
             .with_extension_host_spec(spec_with(adapter2, source2.clone())),
-        RuntimeHooks::new()
-            .with_plan_state(SimplePlanState::shared())
-            .with_scope_metadata_provider(|| {
-                let mut metadata = BTreeMap::new();
-                metadata.insert("custom_flag".to_string(), json!(true));
-                metadata
-            }),
+        RuntimeHooks::new().with_scope_metadata_provider(|| {
+            let mut metadata = BTreeMap::new();
+            metadata.insert("custom_flag".to_string(), json!(true));
+            metadata
+        }),
     )
     .unwrap();
     assert!(
-        !session_with_plan
+        !session_with_meta
             .main_scope()
             .host_metadata
             .contains_key("plan_mode"),
         "loom-runtime must not hardcode plan_mode into scope.host_metadata"
     );
     assert_eq!(
-        session_with_plan
+        session_with_meta
             .main_scope()
             .host_metadata
             .get("custom_flag"),
         Some(&json!(true))
     );
     assert!(
-        source2.contexts()[0]
+        !source2.contexts()[0]
             .host_capabilities
             .supports("mode:plan")
-    );
-    assert!(
-        RuntimeSessionBackend::new(session_with_plan)
-            .session_info()
-            .plan
-            .is_some()
     );
 }
 

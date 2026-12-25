@@ -36,6 +36,7 @@ def invoke_host(method, params):
 
 def handle_tool(req_id, params):
     call_id = params.get("call_id", "")
+    call_lease = params.get("call_lease")
     name = params.get("name", "")
     args = params.get("args") or {}
     if name == "rpc_speak":
@@ -44,6 +45,7 @@ def handle_tool(req_id, params):
             "method": "speak",
             "params": {"text": args.get("text", "")},
             "call_id": call_id,
+            "call_lease": call_lease,
         })
     elif name == "rpc_call_service":
         resp = invoke_host("service/invoke", {
@@ -51,6 +53,7 @@ def handle_tool(req_id, params):
             "method": args.get("method", ""),
             "params": args.get("params") or {},
             "call_id": call_id,
+            "call_lease": call_lease,
         })
     else:
         send({"jsonrpc": "2.0", "id": req_id, "error": {

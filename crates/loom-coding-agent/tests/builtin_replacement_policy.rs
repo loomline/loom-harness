@@ -224,7 +224,7 @@ fn static_builtin_policy_matches_registered_builtin_tools_commands_and_hooks() {
     let registered_commands: BTreeSet<String> = session
         .command_infos()
         .into_iter()
-        .filter(|command| command.source.as_deref() == Some("builtin"))
+        .filter(|command| command.source.as_deref() == Some("builtin") || command.name == "plan")
         .map(|command| command.name)
         .collect();
     assert_eq!(registered_commands, policy_commands);
@@ -237,9 +237,18 @@ fn static_builtin_policy_matches_registered_builtin_tools_commands_and_hooks() {
     let (_, infos) = session.extension_infos();
     let registered_hooks: BTreeSet<String> = infos
         .into_iter()
-        .filter(|info| info.source.as_deref() == Some("builtin"))
+        .filter(|info| {
+            info.source.as_deref() == Some("builtin")
+                || (info.name == "plan"
+                    && info.capabilities.iter().any(|cap| cap == "hook:register"))
+        })
         .filter(|info| info.capabilities.iter().any(|cap| cap == "hook:register"))
-        .filter_map(|info| info.name.strip_prefix("builtin:").map(str::to_string))
+        .map(|info| {
+            info.name
+                .strip_prefix("builtin:")
+                .unwrap_or(&info.name)
+                .to_string()
+        })
         .collect();
     assert_eq!(registered_hooks, policy_hooks);
 }
@@ -356,7 +365,10 @@ fn disabled_builtins_remove_tools_groups_commands_resources_and_default_subagent
         .iter()
         .find(|group| group.name == "planning")
         .expect("planning group keeps exit_plan_mode");
-    assert_eq!(planning.tools, vec!["exit_plan_mode".to_string()]);
+    assert_eq!(
+        planning.tools,
+        vec!["exit_plan_mode".to_string(), "write_plan".to_string()]
+    );
     assert_eq!(
         session.toolkit().origin_of("read"),
         Some(ToolOrigin::Builtin)

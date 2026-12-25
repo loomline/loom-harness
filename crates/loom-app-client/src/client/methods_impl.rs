@@ -15,10 +15,10 @@ use loom_protocol::params::{
     ExtensionReloadParams, FileSearchCancelParams, FileSearchParams, InteractionResolveParams,
     ModelListParams, PromptContent, ResourceReloadParams, SessionCancelParams,
     SessionCompactParams, SessionContinueParams, SessionCreateParams, SessionDeleteParams,
-    SessionForkParams, SessionHistoryParams, SessionLoadParams, SessionPlanParams,
-    SessionPromptParams, SessionReadParams, SessionSetModelParams, SessionSetNameParams,
-    SessionSetPermissionModeParams, SessionSetThinkingParams, SessionSubscribeParams,
-    SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams, StreamingBehavior,
+    SessionForkParams, SessionHistoryParams, SessionLoadParams, SessionPromptParams,
+    SessionReadParams, SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
+    SessionSetThinkingParams, SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams,
+    SessionUnsubscribeParams, StreamingBehavior,
 };
 use loom_protocol::results::{
     ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult, AttachmentBeginState,
@@ -26,7 +26,7 @@ use loom_protocol::results::{
     ExtensionListResult, ExtensionReloadResult, FileSearchCancelResult, FileSearchResult,
     InteractionResolveResult, ModelListResult, ResourceReloadResult, SessionCancelResult,
     SessionCompactResult, SessionContinueResult, SessionDeleteResult, SessionForkResult,
-    SessionHistoryResult, SessionIdResult, SessionListResult, SessionLoadResult, SessionPlanResult,
+    SessionHistoryResult, SessionIdResult, SessionListResult, SessionLoadResult,
     SessionPromptResult, SessionReadResult, SessionSetModelResult, SessionSetNameResult,
     SessionSetPermissionModeResult, SessionSetThinkingResult, SessionSubscribeResult,
     SessionSwitchLeafResult, SessionTreeResult, SessionUnsubscribeResult,
@@ -386,19 +386,6 @@ impl AppClient {
             expected_revision: None,
         };
         self.request_typed(methods::SESSION_SWITCH_LEAF, Some(&params))
-            .await
-    }
-
-    pub async fn session_plan(
-        &self,
-        session_id: &str,
-        active: Option<bool>,
-    ) -> Result<SessionPlanResult, ClientError> {
-        let params = SessionPlanParams {
-            session_id: session_id.to_string(),
-            active,
-        };
-        self.request_typed(methods::SESSION_PLAN, Some(&params))
             .await
     }
 

@@ -278,7 +278,10 @@ async fn active_plan_mode_injects_read_only_constraint_into_request_context_befo
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
     let system = requests[0].system.as_deref().unwrap();
-    assert!(!system.contains("Plan mode is active"), "{system}");
+    assert!(
+        system.contains("Plan mode is active"),
+        "on_system_prompt injects static plan guidance when active: {system}"
+    );
 
     assert!(plan_context_messages(&requests[0].messages).is_empty());
     let plan_msgs = plan_context_messages(&requests[0].ephemeral_tail);

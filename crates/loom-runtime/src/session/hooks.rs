@@ -6,16 +6,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use loom_compaction::CompactionHandler;
 use loom_core::{
-    ErrorKind, Hook, HookRegistry, LoomError, Middleware, PermissionBroker, PermissionDecision,
-    PermissionMode, PermissionRequest, PromptSection, RequestProjector, Tool, ToolDefinition,
-    ToolGroup,
+    Hook, HookRegistry, LoomError, Middleware, PermissionBroker, PermissionMode, PromptSection,
+    RequestProjector, Tool, ToolDefinition, ToolGroup,
 };
 use loom_protocol::results::CommandInfo;
 use loom_resources::{
@@ -48,14 +46,13 @@ use super::seams::{
 use super::skills::SkillsRuntimeConfig;
 
 /// Host-visible inputs to prompt assembly, evaluated on initial build and on
-/// every agent rebuild (model switch, plan change, extension reload).
+/// every agent rebuild (model switch, extension reload).
 pub struct PromptContext<'a> {
     pub workspace: &'a Path,
     pub config: &'a RuntimeConfig,
     pub resources: &'a ResourceSet,
     pub context: &'a [PromptSection],
     pub tools: &'a [ToolDefinition],
-    pub plan_active: bool,
     pub skills_config: &'a SkillsRuntimeConfig,
     /// Pre-rendered S0 skill metadata index body (`Some(...)` only when skills
     /// are enabled, a `"skill"` tool is registered in the effective toolkit,
@@ -116,72 +113,6 @@ pub type HostUiDescriptorsProvider = Arc<
         + Sync,
 >;
 
-/// Host-owned plan mode state consulted by the permission policy and prompt
-/// assembler.
-pub trait PlanState: Send + Sync {
-    fn is_active(&self) -> bool {
-        false
-    }
-
-    fn set_active(&self, _active: bool) -> Result<(), LoomError> {
-        Err(LoomError::new(
-            ErrorKind::InvalidRequest,
-            "plan mode is read-only for this host",
-        ))
-    }
-
-    /// Host-owned plan contents shown by protocol session info; hosts without
-    /// plan contents return `None`.
-    fn contents(&self) -> Option<String> {
-        None
-    }
-
-    /// Effective permission decision while plan mode is active. Unmatched
-    /// mutating calls are denied; read-only calls and explicit rules keep
-    /// their base decision.
-    fn overlay(
-        &self,
-        request: &PermissionRequest,
-        base: PermissionDecision,
-        base_has_matching_rule: bool,
-    ) -> PermissionDecision {
-        if !self.is_active() || base_has_matching_rule {
-            return base;
-        }
-        if request.is_read_only || request.annotations.read_only_hint {
-            return PermissionDecision::allow();
-        }
-        PermissionDecision::deny("plan mode is read-only")
-    }
-}
-
-/// In-memory [`PlanState`] shared with host commands and tools.
-#[derive(Debug, Default)]
-pub struct SimplePlanState {
-    active: AtomicBool,
-}
-
-impl SimplePlanState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn shared() -> Arc<Self> {
-        Arc::new(Self::new())
-    }
-}
-
-impl PlanState for SimplePlanState {
-    fn is_active(&self) -> bool {
-        self.active.load(Ordering::SeqCst)
-    }
-
-    fn set_active(&self, active: bool) -> Result<(), LoomError> {
-        self.active.store(active, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
 /// Host-provided command handler reachable through
 /// [`RuntimeSession::run_command`](super::RuntimeSession::run_command).
 #[async_trait]
@@ -239,7 +170,6 @@ pub struct RuntimeHooks {
     /// Host-registered custom permission mode names accepted alongside
     /// `PermissionMode::BUILTIN_MODES`.
     pub custom_permission_modes: Vec<String>,
-    pub plan_state: Option<Arc<dyn PlanState>>,
     /// Optional callback supplying host-owned metadata merged into
     /// [`ExecutionScope::host`].
     pub scope_metadata_provider: Option<ScopeMetadataProvider>,
@@ -362,7 +292,6 @@ impl Default for RuntimeHooks {
             provider_policy: None,
             default_permission_mode: Some(PermissionMode::DEFAULT.to_string()),
             custom_permission_modes: Vec::new(),
-            plan_state: None,
             scope_metadata_provider: None,
             host_ui_descriptors: None,
             extension_features: Vec::new(),
@@ -510,11 +439,6 @@ impl RuntimeHooks {
     /// `PermissionMode::BUILTIN_MODES`.
     pub fn with_custom_permission_modes(mut self, modes: Vec<String>) -> Self {
         self.custom_permission_modes = modes;
-        self
-    }
-
-    pub fn with_plan_state(mut self, plan_state: Arc<dyn PlanState>) -> Self {
-        self.plan_state = Some(plan_state);
         self
     }
 

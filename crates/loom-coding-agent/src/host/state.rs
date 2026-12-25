@@ -29,7 +29,6 @@ use crate::builtin_policy::{BuiltinDisableSet, BuiltinKind};
 use crate::config::Config;
 use crate::context_files::ContextPromptHook;
 use crate::permission::{CodingPermissionSnapshot, PlanModeState};
-use crate::prompt::PlanPromptHook;
 use crate::session::SessionServices;
 use crate::session_build::BUILTIN_ORIGINS_TRACKED;
 use crate::subagent::{ProviderResolver, SubagentContext, SubagentHost, SubagentNotifications};
@@ -98,6 +97,7 @@ struct CodingHostInner {
     store: Mutex<Arc<dyn SessionStore>>,
     session_id: Arc<Mutex<String>>,
     plan: PlanModeState,
+    plan_ext_shared: Mutex<Option<crate::builtins::PlanExtShared>>,
     plan_previous_active: Mutex<Option<bool>>,
     budget: Option<Arc<RolloutBudget>>,
     notifications: SubagentNotifications,
@@ -146,6 +146,7 @@ impl CodingHostState {
                 store: Mutex::new(init.store),
                 session_id: Arc::new(Mutex::new(init.session_id)),
                 plan: init.plan,
+                plan_ext_shared: Mutex::new(None),
                 plan_previous_active: Mutex::new(None),
                 budget: init.budget,
                 notifications: init.notifications,
@@ -310,6 +311,22 @@ impl CodingHostState {
         &self.inner.plan
     }
 
+    pub(crate) fn plan_ext_shared(&self) -> Option<crate::builtins::PlanExtShared> {
+        self.inner
+            .plan_ext_shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_plan_ext_shared(&self, shared: Option<crate::builtins::PlanExtShared>) {
+        *self
+            .inner
+            .plan_ext_shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = shared;
+    }
+
     pub fn budget(&self) -> Option<Arc<RolloutBudget>> {
         self.inner.budget.clone()
     }
@@ -445,11 +462,7 @@ impl CodingHostState {
     }
 
     pub(crate) fn builtin_shared_hooks(&self) -> HookRegistry {
-        let mut hooks = HookRegistry::new();
-        if !self.disabled_builtins().is_hook("plan") {
-            hooks.add(Arc::new(PlanPromptHook::new(self.plan())));
-        }
-        hooks
+        HookRegistry::new()
     }
 
     pub(crate) fn set_package_subagents(

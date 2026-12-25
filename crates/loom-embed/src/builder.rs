@@ -416,8 +416,8 @@ impl EmbeddingBuilder {
         self
     }
 
-    /// Injects host seams (tools, prompt assembly, hooks, middleware, plan
-    /// state, command handlers, compaction, permission policy) for sessions
+    /// Injects host seams (tools, prompt assembly, hooks, middleware,
+    /// command handlers, compaction, permission policy) for sessions
     /// built from this builder.
     pub fn with_hooks(mut self, hooks: RuntimeHooks) -> Self {
         self.hooks = hooks;

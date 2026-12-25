@@ -7,11 +7,10 @@ use loom_app_client::{
     AppClient, ClientConfig, ClientEvent, CursorAdvance, EventStream, InteractionKind,
     InteractionResolution, InteractionResolveStatus, MessageDelta, ModelSummary,
     PendingInteractions, PromptContent, SessionCursor, SessionEvent, SessionEventParams,
-    SessionInfo, SessionListEntry, SessionPlanState, SessionStatus, StreamingBehavior,
-    connect_stream, methods,
+    SessionInfo, SessionListEntry, SessionStatus, StreamingBehavior, connect_stream, methods,
 };
 use loom_app_server::{
-    BackendFactory, BackendRequest, PlanState, ServerConfig, SessionBackend, SteerSink, serve,
+    BackendFactory, BackendRequest, ServerConfig, SessionBackend, SteerSink, serve,
 };
 use loom_artifacts::BlobStore;
 use loom_core::{
@@ -68,7 +67,6 @@ struct MiniBackend {
     model: Option<String>,
     thinking_level: Option<String>,
     permission_mode: Option<String>,
-    plan_active: bool,
     broker: Option<Arc<dyn PermissionBroker>>,
     behaviors: Arc<Mutex<VecDeque<Behavior>>>,
 }
@@ -212,16 +210,6 @@ impl SessionBackend for MiniBackend {
         Ok(())
     }
 
-    async fn plan(&mut self, active: Option<bool>) -> Result<PlanState, LoomError> {
-        if let Some(active) = active {
-            self.plan_active = active;
-        }
-        Ok(PlanState {
-            active: self.plan_active,
-            contents: None,
-        })
-    }
-
     fn models(&self) -> Vec<ModelSummary> {
         vec![ModelSummary {
             id: "mini-model".to_string(),
@@ -239,10 +227,6 @@ impl SessionBackend for MiniBackend {
         info.model = self.model.clone();
         info.permission_mode = self.permission_mode.clone();
         info.thinking_level = self.thinking_level.clone();
-        info.plan = Some(SessionPlanState {
-            active: self.plan_active,
-            contents: None,
-        });
         info
     }
 
@@ -279,7 +263,6 @@ impl TestEnv {
                 model: request.model.or_else(|| Some("mini-model".to_string())),
                 thinking_level: None,
                 permission_mode: None,
-                plan_active: false,
                 broker: None,
                 behaviors: factory_behaviors.clone(),
             });

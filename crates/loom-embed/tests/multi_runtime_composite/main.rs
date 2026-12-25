@@ -11,10 +11,10 @@ use std::time::Duration;
 use loom_core::{AgentEndReason, CancellationToken, ContentBlock, Message, ModelEvent};
 use loom_embed::{CompositeExtensionHost, EmbeddingBuilder};
 use loom_ext::abi::{
-    AbiExecutionScope, BusService, COMMAND_REGISTER, CommandContext, EVENT_PUBLISH,
-    EVENT_SUBSCRIBE, HOOK_REGISTER, HostServiceRouter, SERVICE_BUS, SERVICE_INPUT_ADMISSION,
-    SERVICE_SESSION_CONTROL, SERVICE_UI, STATE_WRITE, ServiceCall, ServiceError,
-    SessionStartReason, TOOL_REGISTER, UI_REQUEST,
+    AbiExecutionScope, BusService, COMMAND_REGISTER, CallLeaseClaims, CommandContext,
+    EVENT_PUBLISH, EVENT_SUBSCRIBE, HOOK_REGISTER, HostServiceRouter, PROMPT_MODIFY, SERVICE_BUS,
+    SERVICE_INPUT_ADMISSION, SERVICE_SESSION_CONTROL, SERVICE_UI, STATE_WRITE, ServiceCall,
+    ServiceError, SessionStartReason, TOOL_REGISTER, UI_REQUEST,
 };
 use loom_ext_host::{
     InMemoryExtensionSource, LazyBusService, ScopedServiceRouter, StaticRustAdapter,
@@ -242,22 +242,57 @@ async fn three_runtime_composite_native_lua_hello_and_rpc_with_services_reload_a
     }));
 
     // Publish on gen 1 and reload to gen 2; confirm bus delivery drains to gen 1.
-    router
-        .invoke(ServiceCall {
-            extension_id: "native-voice".to_string(),
-            generation: 1,
-            scope: root_scope.clone(),
-            cancel: CancellationToken::new(),
-            service: SERVICE_BUS.to_string(),
-            method: "publish".to_string(),
-            params: json!({
-                "topic": "voice/state",
-                "payload": { "phase": "drain-check" }
-            }),
-            lease: None,
-        })
-        .await
-        .expect("publish bus event on gen 1");
+    let invoke_leased = |ext_id: &str,
+                         generation: u64,
+                         scope: AbiExecutionScope,
+                         service: &str,
+                         method: &str,
+                         params: serde_json::Value| {
+        let router = router.clone();
+        let ext_id = ext_id.to_string();
+        let service = service.to_string();
+        let method = method.to_string();
+        async move {
+            let cancel = CancellationToken::new();
+            let guard = router.leases().mint_guarded(
+                CallLeaseClaims {
+                    extension_id: ext_id.clone(),
+                    generation,
+                    session_id: scope.session_id.clone(),
+                    invocation_id: "test-invoke".to_string(),
+                    operation_id: None,
+                    scope: scope.clone(),
+                },
+                None,
+                cancel.clone(),
+            );
+            router
+                .invoke(ServiceCall {
+                    extension_id: ext_id,
+                    generation,
+                    scope,
+                    cancel,
+                    service,
+                    method,
+                    params,
+                    lease: Some(guard.lease().clone()),
+                })
+                .await
+        }
+    };
+    invoke_leased(
+        "native-voice",
+        1,
+        root_scope.clone(),
+        SERVICE_BUS,
+        "publish",
+        json!({
+            "topic": "voice/state",
+            "payload": { "phase": "drain-check" }
+        }),
+    )
+    .await
+    .expect("publish bus event on gen 1");
 
     // Drain gen-1 bus deliveries directly so Lua's gen-1 handler state can be
     // inspected before reload replaces the active VM.
@@ -331,19 +366,16 @@ async fn three_runtime_composite_native_lua_hello_and_rpc_with_services_reload_a
         (SERVICE_UI, "declare_resource", "ui:resource"),
         (SERVICE_BUS, "publish", "event:publish"),
     ] {
-        let err = router
-            .invoke(ServiceCall {
-                extension_id: "rpc-voice".to_string(),
-                generation: 2,
-                scope: child_scope.clone(),
-                cancel: CancellationToken::new(),
-                service: service.to_string(),
-                method: method.to_string(),
-                params: json!({}),
-                lease: None,
-            })
-            .await
-            .expect_err("child scope must fail closed");
+        let err = invoke_leased(
+            "rpc-voice",
+            2,
+            child_scope.clone(),
+            service,
+            method,
+            json!({}),
+        )
+        .await
+        .expect_err("child scope must fail closed");
         match err {
             ServiceError::ScopeDenied { capability, .. } => {
                 assert_eq!(capability, expected_cap);
@@ -352,19 +384,16 @@ async fn three_runtime_composite_native_lua_hello_and_rpc_with_services_reload_a
         }
     }
 
-    let child_tts = router
-        .invoke(ServiceCall {
-            extension_id: "rpc-voice".to_string(),
-            generation: 2,
-            scope: child_scope,
-            cancel: CancellationToken::new(),
-            service: VOICE_TTS_SERVICE.to_string(),
-            method: "speak".to_string(),
-            params: json!({ "text": "child-ok" }),
-            lease: None,
-        })
-        .await
-        .expect("allowed custom service succeeds for child scope");
+    let child_tts = invoke_leased(
+        "rpc-voice",
+        2,
+        child_scope,
+        VOICE_TTS_SERVICE,
+        "speak",
+        json!({ "text": "child-ok" }),
+    )
+    .await
+    .expect("allowed custom service succeeds for child scope");
     assert_eq!(child_tts["session_id"], json!("child-wt-1"));
 
     composite.shutdown(root_scope).await.expect("shutdown");
@@ -383,14 +412,14 @@ async fn lua_adapter_isolated_tool_and_hook_in_composite_session() {
     let composite = Arc::new(
         CompositeExtensionHost::builder()
             .with_adapter(lua_adapter)
-            .with_capabilities([TOOL_REGISTER, HOOK_REGISTER])
+            .with_capabilities([TOOL_REGISTER, HOOK_REGISTER, PROMPT_MODIFY])
             .build(),
     );
     let source = InMemoryExtensionSource::new(vec![lua_spec(
         "lua-hook-ext",
         dir.path(),
         LUA_HOOK_SCRIPT,
-        vec![TOOL_REGISTER, HOOK_REGISTER],
+        vec![TOOL_REGISTER, HOOK_REGISTER, PROMPT_MODIFY],
     )]);
     let report = composite
         .load(&source, scope.clone())

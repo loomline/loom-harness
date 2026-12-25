@@ -22,7 +22,6 @@ pub const THINKING_LEVELS: &[&str] = &["off", "low", "medium", "high"];
 
 pub(crate) const INIT_DESCRIPTION: &str = "Ask the model to create or update AGENTS.md";
 pub(crate) const MODE_DESCRIPTION: &str = "Show or set the permission mode";
-pub(crate) const PLAN_DESCRIPTION: &str = "Show the plan or toggle plan mode";
 pub(crate) const EXT_DESCRIPTION: &str = "Manage extension packages";
 pub(crate) const SKILLS_DESCRIPTION: &str = "List, inspect, or reload skills";
 pub(crate) const TASKS_DESCRIPTION: &str = "List or stop background tasks";
@@ -68,14 +67,6 @@ fn coding_commands() -> Vec<CodingCommand> {
             description: MODE_DESCRIPTION,
             kind: CommandKind::Extension,
             hint: Some("[name]"),
-            output_action: CommandOutputAction::Display,
-            action: None,
-        },
-        CodingCommand {
-            name: "plan",
-            description: PLAN_DESCRIPTION,
-            kind: CommandKind::Extension,
-            hint: Some("[on|off]"),
             output_action: CommandOutputAction::Display,
             action: None,
         },

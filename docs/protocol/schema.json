@@ -1500,7 +1500,6 @@
         "session/tree",
         "session/history",
         "session/switch_leaf",
-        "session/plan",
         "session/set_name",
         "session/delete",
         "interaction/resolve",
@@ -2412,9 +2411,6 @@
         "permission_mode": {
           "type": "string"
         },
-        "plan": {
-          "$ref": "#/definitions/SessionPlanState"
-        },
         "thinking_level": {
           "type": "string"
         }
@@ -2480,20 +2476,6 @@
       },
       "required": [
         "snapshot"
-      ],
-      "type": "object"
-    },
-    "SessionPlanState": {
-      "properties": {
-        "active": {
-          "type": "boolean"
-        },
-        "contents": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "active"
       ],
       "type": "object"
     },
@@ -3227,7 +3209,6 @@
     "session/tree",
     "session/history",
     "session/switch_leaf",
-    "session/plan",
     "session/set_name",
     "session/delete",
     "interaction/resolve",

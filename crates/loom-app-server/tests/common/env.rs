@@ -58,8 +58,6 @@ impl TestEnv {
             set_thinking_calls: Mutex::new(Vec::new()),
             set_thinking_error: Mutex::new(None),
             approval_recorder: Mutex::new(None),
-            plan_active: Mutex::new(false),
-            plan_contents: Mutex::new(None),
             switch_leaf_calls: Mutex::new(Vec::new()),
             extension_ui: extension_ui::ExtensionUiHooks::default(),
             ui_state: Mutex::new((Vec::new(), Vec::new())),
@@ -212,11 +210,6 @@ impl TestEnv {
 
     pub fn set_approval_recorder(&self, recorder: Option<Arc<dyn ApprovalRecorder>>) {
         *self.hooks.approval_recorder.lock().unwrap() = recorder;
-    }
-
-    pub fn set_plan(&self, active: bool, contents: Option<&str>) {
-        *self.hooks.plan_active.lock().unwrap() = active;
-        *self.hooks.plan_contents.lock().unwrap() = contents.map(str::to_string);
     }
 
     pub fn set_ui_state(

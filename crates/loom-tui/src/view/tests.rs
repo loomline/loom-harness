@@ -1,6 +1,4 @@
-use loom_app_client::{
-    ContextUsage, SessionInfo, SessionPlanState, SessionStatus, SessionUsageSummary, Snapshot,
-};
+use loom_app_client::{ContextUsage, SessionInfo, SessionStatus, SessionUsageSummary, Snapshot};
 use ratatui::layout::Rect;
 use ratatui::text::Span;
 
@@ -182,10 +180,6 @@ fn footer_line_combines_hint_status_and_activity_within_width() {
     info.model = Some("claude-sonnet".to_string());
     info.permission_mode = Some("default".to_string());
     info.thinking_level = Some("off".to_string());
-    info.plan = Some(SessionPlanState {
-        active: true,
-        contents: None,
-    });
     state.info = info;
     state.set_ui_descriptors(
         &[

@@ -3,11 +3,10 @@ use loom_protocol::{
     ActiveTurn, ClientInfo, ContextUsage, EXTENSION_API_VERSION, ExtensionStateLevel,
     ExtensionStateSnapshot, ExtensionStateStatus, InitializeParams, InitializeResult, MessageDelta,
     PROTOCOL_VERSION, Request, SNAPSHOT_MESSAGE_LIMIT, ServerCapabilities, ServerInfo,
-    SessionEvent, SessionEventParams, SessionInfo, SessionPlanState, SessionStatus,
-    SessionUsageSummary, Snapshot, SnapshotMessage, StreamingCapabilities, UiCspPolicy,
-    UiDescriptor, UiDescriptorLevel, UiDescriptorProgress, UiRenderDescriptor, UiRenderKind,
-    UiResourceDeclaration, UiResourcePermission, UiSlot, WorkspaceInfo, methods, protocol_schema,
-    protocol_schema_json,
+    SessionEvent, SessionEventParams, SessionInfo, SessionStatus, SessionUsageSummary, Snapshot,
+    SnapshotMessage, StreamingCapabilities, UiCspPolicy, UiDescriptor, UiDescriptorLevel,
+    UiDescriptorProgress, UiRenderDescriptor, UiRenderKind, UiResourceDeclaration,
+    UiResourcePermission, UiSlot, WorkspaceInfo, methods, protocol_schema, protocol_schema_json,
 };
 use serde_json::{Value, json};
 
@@ -344,13 +343,11 @@ fn session_info_requires_no_fields_and_allows_metadata() {
     assert_eq!(minimal, json!({}));
     validate_definition(&schema, "SessionInfo", &minimal);
     let with_metadata = json!({
-        "metadata": { "app": "assistant", "step": 2 },
-        "plan": { "active": true, "contents": "steps" }
+        "metadata": { "app": "assistant", "step": 2 }
     });
     validate_definition(&schema, "SessionInfo", &with_metadata);
     let decoded: SessionInfo = serde_json::from_value(with_metadata).unwrap();
     assert_eq!(decoded.metadata["app"], "assistant");
-    assert!(decoded.plan.as_ref().is_some_and(|plan| plan.active));
 }
 
 #[test]
@@ -361,10 +358,6 @@ fn snapshot_sample_matches_definition() {
     info.model = Some("model-a".to_string());
     info.permission_mode = Some("ask".to_string());
     info.thinking_level = Some("high".to_string());
-    info.plan = Some(SessionPlanState {
-        active: true,
-        contents: Some("plan".to_string()),
-    });
     info.context = Some(ContextUsage {
         prompt_tokens: 10,
         context_window: 100,

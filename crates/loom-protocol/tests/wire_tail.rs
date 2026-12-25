@@ -22,7 +22,6 @@ fn new_wire_shapes_roundtrip_and_omit_optional_fields() {
     info.model = Some("claude".into());
     info.permission_mode = Some("default".into());
     info.thinking_level = Some("medium".into());
-    info.plan = Some(SessionPlanState::default());
     info.context = Some(ContextUsage {
         prompt_tokens: 400,
         context_window: 100_000,

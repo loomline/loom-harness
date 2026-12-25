@@ -77,11 +77,10 @@ pub use compaction::{
     RuntimeCompactionHandler, latest_relevant_usage, latest_relevant_usage_and_delta,
     should_compact_for_threshold,
 };
-use hooks::PlanState;
 pub use hooks::{
     BaseToolsProvider, CommandHandler, CommandHandlerFn, HostUiDescriptorsProvider,
-    PlanState as SessionPlanState, PromptAssembler, PromptContext, ProviderPolicy, RuntimeHooks,
-    RuntimeHooks as SessionHooks, ScopeMetadataProvider, SimplePlanState, ToolBuildContext,
+    PromptAssembler, PromptContext, ProviderPolicy, RuntimeHooks, RuntimeHooks as SessionHooks,
+    ScopeMetadataProvider, ToolBuildContext,
 };
 pub use recovery::{
     ContinuationPolicy, ReadSnapshot, RecoveryMode, ResumeReport, SuspensionResumePlan,
@@ -103,14 +102,13 @@ pub struct ContextUsage {
     pub context_window: u64,
 }
 
-/// Model, permission, plan, and context summary for a session.
+/// Model, permission, and context summary for a session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionStatus {
     pub session_id: String,
     pub model: String,
     pub provider: String,
     pub permission_mode: PermissionMode,
-    pub plan_mode: bool,
     pub context_usage: Option<ContextUsage>,
 }
 
@@ -149,7 +147,6 @@ pub struct RuntimeSession {
     pub(crate) permission_mode: PermissionMode,
     pub(crate) permission_rules: Vec<PermissionRule>,
     pub(crate) permission_broker: Option<Arc<dyn PermissionBroker>>,
-    pub(crate) plan_state: Option<Arc<dyn PlanState>>,
     #[cfg(feature = "extensions")]
     pub(crate) extension_controller: Option<Arc<RuntimeExtensionController>>,
     #[cfg(feature = "extensions")]
@@ -526,7 +523,6 @@ impl RuntimeSession {
         let provenance_formatter = Arc::new(Mutex::new(hooks.provenance_formatter.clone()));
         let anti_loop = Arc::new(Mutex::new(hooks.anti_loop));
         let permission_broker = hooks.permission_broker.clone();
-        let plan_state = hooks.plan_state.clone();
         let hook_config = hooks;
         let user_input_slot = services.user_input_slot().unwrap_or_default();
         #[cfg(feature = "tasks")]
@@ -573,7 +569,6 @@ impl RuntimeSession {
             permission_mode,
             permission_rules,
             permission_broker,
-            plan_state,
             #[cfg(feature = "extensions")]
             extension_controller,
             #[cfg(feature = "extensions")]
@@ -688,11 +683,6 @@ impl RuntimeSession {
     /// Subagent definitions discovered from accepted packages and extensions.
     pub fn package_subagents(&self) -> &[loom_subagent::SubagentDefinition] {
         &self.package_subagents
-    }
-
-    /// Host-owned plan state, when configured for this session.
-    pub fn plan_state(&self) -> Option<&Arc<dyn PlanState>> {
-        self.plan_state.as_ref()
     }
 
     /// Attached extension controller, when configured and enabled.
@@ -976,10 +966,6 @@ impl RuntimeSession {
             model: self.resolved.model.clone(),
             provider: self.resolved.provider.clone(),
             permission_mode: self.permission_mode.clone(),
-            plan_mode: self
-                .plan_state
-                .as_ref()
-                .is_some_and(|plan| plan.is_active()),
             context_usage: self.context_usage()?,
         })
     }

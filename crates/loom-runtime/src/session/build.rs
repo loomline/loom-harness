@@ -31,7 +31,7 @@ use crate::tools::{ContextReadTool, ContextSearchTool, ToolOverlayPolicy, overla
 
 use super::RuntimeSession;
 use super::compaction::RuntimeCompactionHandler;
-use super::hooks::{PlanState, PromptContext, RuntimeHooks};
+use super::hooks::{PromptContext, RuntimeHooks};
 use super::seams::RebuildView;
 
 #[derive(Clone, Default)]
@@ -135,24 +135,15 @@ impl Middleware for ModelRequestCaptureMiddleware {
     }
 }
 
-/// Base policy plus optional host overlay plus optional plan mode restriction.
+/// Base policy plus optional host overlay.
 pub(crate) struct RuntimePermissionPolicy {
     base: PolicyEngine,
     overlay: Option<Arc<dyn PermissionOverlay>>,
-    plan: Option<Arc<dyn PlanState>>,
 }
 
 impl RuntimePermissionPolicy {
-    pub(crate) fn new(
-        base: PolicyEngine,
-        overlay: Option<Arc<dyn PermissionOverlay>>,
-        plan: Option<Arc<dyn PlanState>>,
-    ) -> Self {
-        Self {
-            base,
-            overlay,
-            plan,
-        }
+    pub(crate) fn new(base: PolicyEngine, overlay: Option<Arc<dyn PermissionOverlay>>) -> Self {
+        Self { base, overlay }
     }
 }
 
@@ -160,13 +151,9 @@ impl PermissionPolicy for RuntimePermissionPolicy {
     fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
         let base = self.base.evaluate(request);
         let has_rule = self.base.has_matching_rule(request);
-        let decision = match &self.overlay {
+        match &self.overlay {
             Some(overlay) => overlay.overlay(request, base, has_rule),
             None => base,
-        };
-        match &self.plan {
-            Some(plan) => plan.overlay(request, decision, has_rule),
-            None => decision,
         }
     }
 }
@@ -333,7 +320,6 @@ pub(crate) struct PreparedAgentRebuild {
     mw_report_reader: crate::context::projector::MiddlewareReportReader,
     middlewares: Vec<Arc<dyn Middleware>>,
     agent: Agent,
-    plan_active: bool,
 }
 
 #[cfg(all(test, feature = "extensions"))]
@@ -378,11 +364,7 @@ impl RuntimeSession {
         if !self.hook_config.protected_paths.is_empty() {
             engine = engine.with_protected_paths(self.hook_config.protected_paths.iter().cloned());
         }
-        RuntimePermissionPolicy::new(
-            engine,
-            self.hook_config.permission_overlay.clone(),
-            self.plan_state.clone(),
-        )
+        RuntimePermissionPolicy::new(engine, self.hook_config.permission_overlay.clone())
     }
 
     pub(crate) fn refresh_extension_scope(&self) {
@@ -758,10 +740,6 @@ impl RuntimeSession {
             &self.hook_config.context_files,
         );
         let context_sections = loaded_context.prompt_sections();
-        let plan_active = self
-            .plan_state
-            .as_ref()
-            .is_some_and(|plan| plan.is_active());
         let has_skill_tool = toolkit.origin_of("skill").is_some();
         let skills_metadata_body = if self.hook_config.skills_config.enabled && has_skill_tool {
             effective_snapshot.rendered_model_index.body.clone()
@@ -776,7 +754,6 @@ impl RuntimeSession {
                     resources: effective_resources.as_ref(),
                     context: &context_sections,
                     tools: &definitions,
-                    plan_active,
                     skills_config: &self.hook_config.skills_config,
                     skills_metadata_body: skills_metadata_body.as_deref(),
                 };
@@ -904,7 +881,6 @@ impl RuntimeSession {
             hooks: &merged_hooks,
             middlewares: &middlewares,
             system_prompt: &system_prompt,
-            plan_active,
             #[cfg(feature = "extensions")]
             extension_controller: self.extension_controller.as_ref(),
             #[cfg(feature = "extensions")]
@@ -935,7 +911,6 @@ impl RuntimeSession {
             mw_report_reader,
             middlewares,
             agent,
-            plan_active,
         })
     }
 
@@ -1034,7 +1009,6 @@ impl RuntimeSession {
             hooks: &self.hooks,
             middlewares: &self.middlewares,
             system_prompt: &self.system_prompt,
-            plan_active: prepared.plan_active,
             #[cfg(feature = "extensions")]
             extension_controller: self.extension_controller.as_ref(),
             #[cfg(feature = "extensions")]

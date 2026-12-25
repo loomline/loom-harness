@@ -26,8 +26,8 @@ pub use loom_protocol::board::{
 };
 pub use loom_protocol::events::{
     ContextUsage, ExtensionStateLevel, ExtensionStateSnapshot, ExtensionStateStatus, MessageDelta,
-    SessionEvent, SessionEventParams, SessionInfo, SessionPlanState, SessionUsageSummary,
-    ToolUpdate, TruncatedOutput,
+    SessionEvent, SessionEventParams, SessionInfo, SessionUsageSummary, ToolUpdate,
+    TruncatedOutput,
 };
 pub use loom_protocol::params::{
     ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
@@ -39,10 +39,10 @@ pub use loom_protocol::params::{
     PromptContent, ResourceReloadParams, ServerCapabilities, ServerInfo, SessionCancelParams,
     SessionCompactParams, SessionContinueParams, SessionCreateParams, SessionDeleteParams,
     SessionForkParams, SessionHistoryParams, SessionListParams, SessionLoadParams,
-    SessionPlanParams, SessionPromptParams, SessionReadParams, SessionResumeParams,
-    SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
-    SessionSetThinkingParams, SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams,
-    SessionUnsubscribeParams, StreamingBehavior, StreamingCapabilities, WorkspaceInfo,
+    SessionPromptParams, SessionReadParams, SessionResumeParams, SessionSetModelParams,
+    SessionSetNameParams, SessionSetPermissionModeParams, SessionSetThinkingParams,
+    SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams,
+    StreamingBehavior, StreamingCapabilities, WorkspaceInfo,
 };
 pub use loom_protocol::results::{
     ActiveBackgroundWork, ActiveTurn, ArtifactReadResult, AttachmentAbortResult,
@@ -55,11 +55,10 @@ pub use loom_protocol::results::{
     ResourceDiagnosticInfo, ResourceReloadResult, SNAPSHOT_MESSAGE_LIMIT, SessionCancelResult,
     SessionCompactResult, SessionContinueResult, SessionDeleteResult, SessionForkResult,
     SessionHistoryResult, SessionIdResult, SessionListEntry, SessionListResult, SessionLoadResult,
-    SessionPlanResult, SessionPromptResult, SessionReadResult, SessionRelationship,
-    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
-    SessionSetThinkingResult, SessionStatus, SessionSubscribeResult, SessionSwitchLeafResult,
-    SessionTreeNode, SessionTreeResult, SessionUnsubscribeResult, Snapshot, SnapshotMessage,
-    ThemeDescriptor,
+    SessionPromptResult, SessionReadResult, SessionRelationship, SessionSetModelResult,
+    SessionSetNameResult, SessionSetPermissionModeResult, SessionSetThinkingResult, SessionStatus,
+    SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult,
+    SessionUnsubscribeResult, Snapshot, SnapshotMessage, ThemeDescriptor,
 };
 pub use loom_protocol::subsession::{SubsessionDescriptor, SubsessionPhase, SubsessionState};
 pub use loom_protocol::triggers::{

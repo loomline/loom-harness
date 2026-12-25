@@ -97,17 +97,15 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
             "write",
             json!({"path": "notes.txt", "content": "bad"}),
         ),
-        assistant_call(
-            "call_write_draft",
-            "write",
-            json!({"path": ".loom/plans/draft.md", "content": "draft"}),
-        ),
+        assistant_call("call_write_plan", "write_plan", json!({"content": "draft"})),
         assistant_text("entered"),
         assistant_text("continued"),
     ]));
     let mut session =
         CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider.clone())
             .unwrap();
+    let broker = RecordingBroker::new(PermissionDecision::allow());
+    install_broker(&mut session, &broker);
 
     assert_eq!(
         run_turn(&mut session, "plan the feature").await,
@@ -115,10 +113,8 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
     );
     assert!(session.is_plan_mode());
     assert!(!workspace.join("notes.txt").exists());
-    assert_eq!(
-        std::fs::read_to_string(workspace.join(".loom/plans/draft.md")).unwrap(),
-        "draft"
-    );
+    let plan_path = session.plan_path().to_path_buf();
+    assert_eq!(std::fs::read_to_string(&plan_path).unwrap(), "draft");
     let results = tool_results(&session);
     assert_eq!(results.len(), 4);
     assert!(!results[0].1, "{}", results[0].2);
@@ -134,7 +130,7 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
     assert!(
         results[1].2.contains(
             "tool call denied: plan mode is read-only; tool `bash` is unavailable until the plan is approved"
-        ),
+        ) || results[1].2.contains("unknown tool: bash"),
         "{}",
         results[1].2
     );
@@ -142,7 +138,7 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
     assert!(
         results[2].2.contains(
             "tool call denied: plan mode is read-only; only files under .loom/plans may be modified"
-        ),
+        ) || results[2].2.contains("unknown tool: write"),
         "{}",
         results[2].2
     );
@@ -150,7 +146,6 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
 
     // Writing the plan file makes it visible in the next request's S3
     // `request_context` without mutating S0 or appending a new prompt snapshot.
-    let plan_path = session.plan_path().to_path_buf();
     std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
     std::fs::write(&plan_path, "# Planned\n- step one").unwrap();
     assert_eq!(
@@ -184,7 +179,7 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
     let loaded = session.load_session().unwrap();
     let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
     let ids: Vec<&str> = snapshot.sections.iter().map(|s| s.id.as_str()).collect();
-    assert_eq!(ids, vec!["role", "workspace", "guidelines"]);
+    assert_eq!(ids, vec!["role", "workspace", "guidelines", "plan_mode"]);
     assert!(!snapshot.prompt.contains("# Planned\n- step one"));
 }
 
@@ -378,7 +373,7 @@ async fn repl_mode_and_plan_commands() {
     let plan_path = session.plan_path().display().to_string();
     assert_eq!(
         handle_command(&mut session, "/plan").await.unwrap(),
-        CommandAction::Output(format!("no plan yet ({plan_path})"))
+        CommandAction::Output(format!("plan mode: inactive\nno plan yet ({plan_path})"))
     );
 
     assert_eq!(
@@ -396,7 +391,9 @@ async fn repl_mode_and_plan_commands() {
     std::fs::write(&session_plan_path, "# My plan\n- step").unwrap();
     assert_eq!(
         handle_command(&mut session, "/plan").await.unwrap(),
-        CommandAction::Output(format!("plan ({plan_path}):\n# My plan\n- step"))
+        CommandAction::Output(format!(
+            "plan mode: active\nplan ({plan_path}):\n# My plan\n- step"
+        ))
     );
 
     let usage_text = usage();

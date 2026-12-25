@@ -13,7 +13,6 @@ use loom_protocol::results::{CommandInfo, CommandRunResult, ExtensionInfo, Model
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
 use serde_json::{Value, json};
 
-use crate::backend::PlanState;
 use crate::extension_ui::ExtensionUiBroker;
 
 /// Structured reason tag carried in `LoomError.details` when an extension RPC
@@ -115,7 +114,7 @@ pub trait UiFacet: Send {
     }
 }
 
-/// Optional session control facet (model, permission mode, thinking, branching, plan).
+/// Optional session control facet (model, permission mode, thinking, branching).
 #[async_trait]
 pub trait ControlFacet: Send {
     /// Switches the session's active model.
@@ -170,14 +169,6 @@ pub trait ControlFacet: Send {
         Err(LoomError::new(
             ErrorKind::InvalidRequest,
             "backend does not support leaf switching",
-        ))
-    }
-
-    /// Queries or transitions plan mode.
-    async fn plan(&mut self, _active: Option<bool>) -> Result<PlanState, LoomError> {
-        Err(LoomError::new(
-            ErrorKind::InvalidRequest,
-            "backend does not support plan control",
         ))
     }
 

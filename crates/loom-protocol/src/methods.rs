@@ -22,7 +22,6 @@ pub const SESSION_FORK: &str = "session/fork";
 pub const SESSION_TREE: &str = "session/tree";
 pub const SESSION_HISTORY: &str = "session/history";
 pub const SESSION_SWITCH_LEAF: &str = "session/switch_leaf";
-pub const SESSION_PLAN: &str = "session/plan";
 pub const SESSION_SET_NAME: &str = "session/set_name";
 pub const SESSION_DELETE: &str = "session/delete";
 
@@ -86,7 +85,6 @@ pub const ALL: &[&str] = &[
     SESSION_TREE,
     SESSION_HISTORY,
     SESSION_SWITCH_LEAF,
-    SESSION_PLAN,
     SESSION_SET_NAME,
     SESSION_DELETE,
     INTERACTION_RESOLVE,

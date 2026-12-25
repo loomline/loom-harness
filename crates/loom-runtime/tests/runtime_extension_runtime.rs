@@ -69,8 +69,8 @@ impl InputAdmissionPredicate for FlagPredicate {
     ) -> Result<(), InputRefusal> {
         if self.blocked.load(std::sync::atomic::Ordering::SeqCst) {
             Err(InputRefusal::Transient(TransientRefusal::Host {
-                code: "plan_mode".to_string(),
-                message: "plan mode blocks extension input".to_string(),
+                code: "host_blocked".to_string(),
+                message: "host predicate blocks extension input".to_string(),
             }))
         } else {
             Ok(())
@@ -232,8 +232,8 @@ async fn extension_input_admission_enforces_queue_duplicate_and_refusal_rules() 
     assert_eq!(
         plan,
         InputOutcome::Refused(InputRefusal::Transient(TransientRefusal::Host {
-            code: "plan_mode".to_string(),
-            message: "plan mode blocks extension input".to_string(),
+            code: "host_blocked".to_string(),
+            message: "host predicate blocks extension input".to_string(),
         }))
     );
     blocked.store(false, std::sync::atomic::Ordering::SeqCst);

@@ -7,16 +7,14 @@ use loom_app_server::ApprovalRecorder;
 use loom_coding_agent::CodingSession;
 use loom_coding_agent::config;
 use loom_coding_agent::host::{
-    CodingHostAssembly, CodingHostOptions, CodingHostSession, CodingHostState, CodingPlanState,
+    CodingHostAssembly, CodingHostOptions, CodingHostSession, CodingHostState,
 };
-use loom_coding_agent::permission::PlanModeState;
 use loom_core::{
     AgentEndReason, ContentBlock, PendingInteraction, PermissionDecision, PermissionMode,
     PermissionRequest, ToolAnnotations, ToolOrigin,
 };
 use loom_policy::PermissionRule;
 use loom_runtime::McpConfig;
-use loom_runtime::session::SessionPlanState;
 use loom_session::{EntryKind, SubagentNotificationKind};
 use loom_testing::ScriptedProvider;
 use serde_json::json;
@@ -196,13 +194,12 @@ fn prepared_parts_expose_coding_runtime_configuration_and_mcp_paths() {
     );
     assert!(parts.hooks.prompt_assembler.is_some());
     assert!(parts.hooks.compaction_handler.is_some());
-    assert!(parts.hooks.plan_state.is_some());
     assert!(parts.hooks.background_input_hook.is_some());
     assert!(parts.hooks.model_config_validator.is_some());
     assert!(parts.hooks.extension_load_policy.is_some());
     assert!(!parts.hooks.rebuild_hooks.is_empty());
     assert!(parts.hooks.shutdown_hook.is_some());
-    for command in ["init", "mode", "plan", "ext", "mcp", "model", "compact"] {
+    for command in ["init", "mode", "ext", "mcp", "model", "compact"] {
         assert!(
             parts.hooks.command_specs.contains_key(command),
             "missing command spec `{command}`"
@@ -220,7 +217,7 @@ fn prepared_parts_expose_coding_runtime_configuration_and_mcp_paths() {
             "{group_names:?}"
         );
     }
-    assert!(parts.hooks.hooks.len() >= 2);
+    assert!(!parts.hooks.hooks.is_empty());
 
     let session_slot = parts.options.user_input_slot.clone().expect("input slot");
     assert!(Arc::ptr_eq(&session_slot, &parts.state.user_input_slot()));
@@ -295,153 +292,6 @@ fn host_wide_extension_disable_sets_runtime_disable_and_skips_factory() {
     assert!(source.captured().is_empty());
 }
 
-#[test]
-fn plan_adapter_matches_coding_plan_state_rules_and_paths() {
-    let fixture = Fixture::new();
-    let workspace = fixture.workspace.clone();
-    let plan = PlanModeState::new(&workspace, "sess1");
-    assert_eq!(plan.plan_dir(), workspace.join(".loom/plans"));
-    assert_eq!(plan.plan_path(), workspace.join(".loom/plans/sess1.md"));
-    let adapter = CodingPlanState::new(plan.clone());
-
-    let write_outside = request(
-        "write",
-        json!({"path": "notes.txt"}),
-        false,
-        ToolAnnotations::default().with_file_edit_hint(true),
-    );
-    let write_plan = request(
-        "write",
-        json!({"path": ".loom/plans/sess1.md"}),
-        false,
-        ToolAnnotations::default().with_file_edit_hint(true),
-    );
-    let write_missing_path = request(
-        "write",
-        json!({}),
-        false,
-        ToolAnnotations::default().with_file_edit_hint(true),
-    );
-    let exit = request(
-        "exit_plan_mode",
-        json!({"plan": "plan"}),
-        false,
-        ToolAnnotations::default().with_file_edit_hint(true),
-    );
-    let read = request(
-        "read",
-        json!({"path": "notes.txt"}),
-        true,
-        ToolAnnotations {
-            read_only_hint: true,
-            ..ToolAnnotations::default()
-        },
-    );
-    let bash = request(
-        "bash",
-        json!({"command": "echo hi"}),
-        false,
-        ToolAnnotations::default().with_shell_command_arg("command"),
-    );
-
-    assert!(!<CodingPlanState as SessionPlanState>::is_active(&adapter));
-    assert_eq!(
-        <CodingPlanState as SessionPlanState>::overlay(
-            &adapter,
-            &write_outside,
-            PermissionDecision::allow(),
-            false
-        ),
-        PermissionDecision::allow()
-    );
-
-    <CodingPlanState as SessionPlanState>::set_active(&adapter, true).unwrap();
-    assert!(<CodingPlanState as SessionPlanState>::is_active(&adapter));
-    assert_eq!(
-        <CodingPlanState as SessionPlanState>::contents(&adapter),
-        None
-    );
-
-    assert_eq!(
-        <CodingPlanState as SessionPlanState>::overlay(
-            &adapter,
-            &exit,
-            PermissionDecision::allow(),
-            false
-        ),
-        PermissionDecision::ask("approve plan before leaving plan mode")
-    );
-    assert_eq!(
-        <CodingPlanState as SessionPlanState>::overlay(
-            &adapter,
-            &read,
-            PermissionDecision::allow(),
-            false
-        ),
-        PermissionDecision::allow()
-    );
-    assert_eq!(
-        <CodingPlanState as SessionPlanState>::overlay(
-            &adapter,
-            &write_plan,
-            PermissionDecision::allow(),
-            false
-        ),
-        PermissionDecision::allow()
-    );
-    let denied_outside = <CodingPlanState as SessionPlanState>::overlay(
-        &adapter,
-        &write_outside,
-        PermissionDecision::allow(),
-        false,
-    );
-    assert!(matches!(denied_outside, PermissionDecision::Deny { .. }));
-    let denied_missing = <CodingPlanState as SessionPlanState>::overlay(
-        &adapter,
-        &write_missing_path,
-        PermissionDecision::allow(),
-        false,
-    );
-    assert!(matches!(denied_missing, PermissionDecision::Deny { .. }));
-    let denied_bash = <CodingPlanState as SessionPlanState>::overlay(
-        &adapter,
-        &bash,
-        PermissionDecision::allow(),
-        false,
-    );
-    assert!(matches!(denied_bash, PermissionDecision::Deny { .. }));
-
-    // Explicit deny/ask rules keep precedence over plan mode; an explicit
-    // allow rule does not bypass the plan restriction.
-    let explicit_deny = PermissionDecision::deny("blocked");
-    assert_eq!(
-        <CodingPlanState as SessionPlanState>::overlay(
-            &adapter,
-            &bash,
-            explicit_deny.clone(),
-            true
-        ),
-        explicit_deny
-    );
-    let explicit_ask = PermissionDecision::ask("confirm");
-    assert_eq!(
-        <CodingPlanState as SessionPlanState>::overlay(&adapter, &read, explicit_ask.clone(), true),
-        explicit_ask
-    );
-    assert!(matches!(
-        <CodingPlanState as SessionPlanState>::overlay(
-            &adapter,
-            &write_outside,
-            PermissionDecision::allow(),
-            true
-        ),
-        PermissionDecision::Deny { .. }
-    ));
-
-    <CodingPlanState as SessionPlanState>::set_active(&adapter, false).unwrap();
-    assert!(!<CodingPlanState as SessionPlanState>::is_active(&adapter));
-}
-
 #[tokio::test]
 async fn plan_mode_translates_to_state_path_and_denies_mutating_tools() {
     let fixture = Fixture::new();
@@ -470,13 +320,8 @@ async fn plan_mode_translates_to_state_path_and_denies_mutating_tools() {
             .workspace
             .join(format!(".loom/plans/{session_id}.md"))
     );
-    host.session_mut().set_plan_mode(true).unwrap();
-    assert!(host.session().is_plan_mode());
+    host.state().plan().set_active(true);
     assert!(host.state().plan().is_active());
-    assert_eq!(
-        host.session().plan_contents(),
-        host.state().plan().plan_contents()
-    );
 
     host.run_turn(
         "write notes",
@@ -492,12 +337,15 @@ async fn plan_mode_translates_to_state_path_and_denies_mutating_tools() {
         .expect("write result");
     assert!(
         write.1,
-        "plan mode must deny writes outside the plan dir: {write:?}"
+        "plan mode must block writes outside the plan dir: {write:?}"
     );
-    assert!(write.2.contains("plan mode is read-only"), "{write:?}");
+    assert!(
+        write.2.contains("plan mode is read-only") || write.2.contains("unknown tool: write"),
+        "{write:?}"
+    );
     assert!(!fixture.workspace.join("notes.txt").exists());
-    host.session_mut().set_plan_mode(false).unwrap();
-    assert!(!host.session().is_plan_mode());
+    host.state().plan().set_active(false);
+    assert!(!host.state().plan().is_active());
 }
 
 #[tokio::test]
@@ -676,7 +524,7 @@ async fn subagent_background_rebuild_and_shutdown_hooks_are_registered_and_activ
     assert_eq!(state.notifications().pending_wake_count(), 0);
     assert_eq!(state.notifications().consecutive_wake_turns(), 0);
 
-    host.session_mut().set_plan_mode(true).unwrap();
+    host.state().plan().set_active(true);
     let context = state.subagent().snapshot().expect("subagent context");
     assert_eq!(context.session_id, session_id);
     assert!(context.permission_snapshot.is_plan_mode());
@@ -733,7 +581,6 @@ fn custom_extension_host_spec_receives_expected_options() {
         "tool:ask_user",
         "tool:tool_search",
         "mode:bypass",
-        "mode:plan",
     ] {
         assert!(
             ctx.capabilities.supports(token),
@@ -864,7 +711,6 @@ async fn host_wrapper_commands_and_pending_approval_application_before_turn() {
         host.run_command("plan", "on").await.unwrap(),
         "plan mode enabled"
     );
-    assert!(host.is_plan_mode());
     assert!(host.state().plan().is_active());
     assert_eq!(
         host.run_command("mode", "").await.unwrap(),
@@ -874,7 +720,7 @@ async fn host_wrapper_commands_and_pending_approval_application_before_turn() {
         host.run_command("plan", "off").await.unwrap(),
         "plan mode disabled"
     );
-    assert!(!host.is_plan_mode());
+    assert!(!host.state().plan().is_active());
     assert_eq!(
         host.run_command("mode", "bypass").await.unwrap(),
         "permission mode set to bypass"

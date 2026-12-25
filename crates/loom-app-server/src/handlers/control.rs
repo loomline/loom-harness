@@ -1,20 +1,19 @@
 use std::sync::Arc;
 
 use loom_core::{ErrorKind, LoomError};
-use loom_protocol::SessionPlanState;
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
 use loom_protocol::params::{
     DEFAULT_SESSION_HISTORY_LIMIT, MAX_SESSION_HISTORY_LIMIT, ModelListParams, SessionDeleteParams,
-    SessionForkParams, SessionHistoryParams, SessionListParams, SessionPlanParams,
-    SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
-    SessionSetThinkingParams, SessionSwitchLeafParams, SessionTreeParams,
+    SessionForkParams, SessionHistoryParams, SessionListParams, SessionSetModelParams,
+    SessionSetNameParams, SessionSetPermissionModeParams, SessionSetThinkingParams,
+    SessionSwitchLeafParams, SessionTreeParams,
 };
 use loom_protocol::results::{
     ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionHistoryResult,
-    SessionListEntry, SessionListResult, SessionPlanResult, SessionSetModelResult,
-    SessionSetNameResult, SessionSetPermissionModeResult, SessionSetThinkingResult,
-    SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult, SnapshotMessage,
+    SessionListEntry, SessionListResult, SessionSetModelResult, SessionSetNameResult,
+    SessionSetPermissionModeResult, SessionSetThinkingResult, SessionSwitchLeafResult,
+    SessionTreeNode, SessionTreeResult, SnapshotMessage,
 };
 use loom_session::{EntryKind, Session, SessionStore, session_tree as build_session_tree};
 use serde_json::{Value, json};
@@ -668,42 +667,6 @@ pub(super) async fn session_fork(
             .insert(key, value.clone());
     }
     Ok(value)
-}
-
-pub(super) async fn session_plan(
-    state: &Arc<ConnectionState>,
-    request: &Request,
-) -> Result<Value, RpcError> {
-    let params: SessionPlanParams = parse_params(request)?;
-    let runtime = load_or_get(state, &params.session_id).await?;
-    ensure_idle(&runtime, "cannot change plan mode while a turn is running").await?;
-    let mut backend = runtime.backend.lock().await;
-    ensure_idle(&runtime, "cannot change plan mode while a turn is running").await?;
-    let plan = backend
-        .plan(params.active)
-        .await
-        .map_err(map_backend_error)?;
-    let extension_updates = backend.take_extension_state_updates();
-    let ui_updates = backend.take_ui_descriptor_updates();
-    drop(backend);
-    emit_control_updates(&runtime, extension_updates, ui_updates).await;
-    {
-        let mut runtime_state = runtime.shared.state.lock().await;
-        let mut info = runtime_state.info.clone();
-        info.plan = Some(SessionPlanState {
-            active: plan.active,
-            contents: plan.contents.clone(),
-        });
-        runtime
-            .shared
-            .update_info_locked(&mut runtime_state, info)
-            .await;
-    }
-    to_value(SessionPlanResult {
-        session_id: runtime.shared.session_id.clone(),
-        active: plan.active,
-        plan: plan.contents,
-    })
 }
 
 pub(super) async fn session_set_name(

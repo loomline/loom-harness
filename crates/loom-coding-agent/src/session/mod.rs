@@ -397,14 +397,35 @@ impl CodingSession {
     }
 
     pub fn set_plan_mode(&mut self, active: bool) {
-        if let Err(error) = self.host.session_mut().set_plan_mode(active) {
-            tracing::warn!(error = %error, "failed to change plan mode");
+        if let Some(shared) = self.host.state().plan_ext_shared() {
+            let scope = self.host.session().main_scope();
+            shared.plan().set_active(active);
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle)
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                {
+                    tokio::task::block_in_place(|| {
+                        handle.block_on(shared.persist_and_sync_ui(active, &scope));
+                    });
+                }
+                Ok(handle) => {
+                    let shared_clone = shared.clone();
+                    handle.spawn(async move {
+                        shared_clone.persist_and_sync_ui(active, &scope).await;
+                    });
+                }
+                Err(_) => {
+                    futures::executor::block_on(shared.persist_and_sync_ui(active, &scope));
+                }
+            }
+        } else {
+            self.host.state().plan_ref().set_active(active);
         }
         self.sync_config();
     }
 
     pub fn is_plan_mode(&self) -> bool {
-        self.host.session().is_plan_mode()
+        self.host.state().plan_ref().is_active()
     }
 
     pub fn plan_path(&self) -> &Path {
@@ -412,7 +433,7 @@ impl CodingSession {
     }
 
     pub fn plan_contents(&self) -> Option<String> {
-        self.host.session().plan_contents()
+        self.host.state().plan_ref().plan_contents()
     }
 
     pub fn agent(&self) -> Agent {

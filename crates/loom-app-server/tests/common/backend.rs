@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use loom_app_server::{ApprovalRecorder, ExtensionUiBroker, PlanState, SessionBackend, SteerSink};
+use loom_app_server::{ApprovalRecorder, ExtensionUiBroker, SessionBackend, SteerSink};
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, Message,
     PermissionBroker, PermissionDecision, PermissionMode, PermissionRequest, StopReason,
@@ -10,7 +10,7 @@ use loom_core::{
 };
 use loom_protocol::results::{CommandInfo, CommandRunResult, ExtensionInfo, ResourceReloadResult};
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
-use loom_protocol::{ContextUsage, SessionInfo, SessionPlanState, SessionUsageSummary};
+use loom_protocol::{ContextUsage, SessionInfo, SessionUsageSummary};
 use loom_session::{
     EntryKind, FileSessionStore, SessionStore, Summarizer, switch_leaf, switch_leaf_with_summary,
 };
@@ -70,8 +70,6 @@ pub struct SharedHooks {
     pub set_thinking_calls: Mutex<Vec<String>>,
     pub set_thinking_error: Mutex<Option<LoomError>>,
     pub approval_recorder: Mutex<Option<Arc<dyn ApprovalRecorder>>>,
-    pub plan_active: Mutex<bool>,
-    pub plan_contents: Mutex<Option<String>>,
     pub switch_leaf_calls: Mutex<Vec<(String, bool)>>,
     pub extension_ui: extension_ui::ExtensionUiHooks,
     pub ui_state: Mutex<(Vec<UiDescriptor>, Vec<UiRenderDescriptor>)>,
@@ -160,10 +158,6 @@ impl SessionBackend for TestBackend {
         let mut info = SessionInfo::default();
         info.model = self.model.clone();
         info.thinking_level = self.hooks.thinking_level.lock().unwrap().clone();
-        info.plan = Some(SessionPlanState {
-            active: *self.hooks.plan_active.lock().unwrap(),
-            contents: self.hooks.plan_contents.lock().unwrap().clone(),
-        });
         info
     }
 
@@ -245,16 +239,6 @@ impl SessionBackend for TestBackend {
             EntryKind::BranchSummary { summary, .. } => Some(summary),
             _ => None,
         }))
-    }
-
-    async fn plan(&mut self, active: Option<bool>) -> Result<PlanState, LoomError> {
-        if let Some(active) = active {
-            *self.hooks.plan_active.lock().unwrap() = active;
-        }
-        Ok(PlanState {
-            active: *self.hooks.plan_active.lock().unwrap(),
-            contents: self.hooks.plan_contents.lock().unwrap().clone(),
-        })
     }
 
     async fn run_turn(

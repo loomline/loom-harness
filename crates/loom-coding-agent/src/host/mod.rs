@@ -11,7 +11,6 @@ mod approval;
 mod commands;
 mod extension_policy;
 mod hooks;
-mod plan;
 mod rebuild;
 mod skills_command;
 mod skills_watcher;
@@ -41,7 +40,6 @@ use loom_subagent::{RolloutBudget, SubagentDefinition};
 pub use approval::CodingApprovalRecorder;
 pub use extension_policy::CodingExtensionLoadPolicy;
 pub use hooks::CodingSubagentValidator;
-pub use plan::CodingPlanState;
 pub use rebuild::CodingRebuildHook;
 pub use state::CodingHostState;
 
@@ -608,20 +606,32 @@ fn prepare_coding_host(
                 &options.session.extension_host,
                 ExtensionHostOption::Disabled
             );
+        let plan_ext_enabled = !extensions_disabled
+            && config.extension_enabled(
+                crate::builtins::PLAN_EXTENSION_ID,
+                crate::builtins::PLAN_EXTENSION_ID,
+            );
+        let (builtin_adapter, plan_ext) = crate::builtins::coding_builtin_adapter_with_plan(
+            plan_ext_enabled.then(|| (plan_for_ext, disabled.clone())),
+        );
+        if let Some(ext) = &plan_ext {
+            state.set_plan_ext_shared(Some(ext.shared().clone()));
+        }
         let extension_host = if extensions_disabled {
             None
         } else {
+            let builtin_specs = plan_ext
+                .as_ref()
+                .map(|_| builtin_adapter.extension_specs())
+                .unwrap_or_default();
             extension_host_spec.clone().map(|spec| {
-                spec.with_service(Arc::new(
-                    crate::builtins::CodingPlanService::from_plan_mode(plan_for_ext.clone()),
-                ))
-                .with_predicate(Arc::new(
-                    crate::builtins::CodingPlanInputPredicate::from_plan_mode(plan_for_ext),
-                ))
-                .with_capabilities([
-                    crate::builtins::CODING_PLAN_READ_CAP,
-                    crate::builtins::CODING_PLAN_WRITE_CAP,
-                ])
+                let mut spec = spec.with_adapter(Arc::new(builtin_adapter));
+                if !builtin_specs.is_empty() {
+                    spec = spec.with_source(Arc::new(PlanBuiltinSource {
+                        specs: builtin_specs,
+                    }));
+                }
+                spec
             })
         };
         let runtime_options = RuntimeSessionOptions {
@@ -1058,5 +1068,25 @@ impl Deref for CodingHostSession {
 impl DerefMut for CodingHostSession {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.backend.session_mut()
+    }
+}
+
+struct PlanBuiltinSource {
+    specs: Vec<loom_ext::abi::ExtensionLoadSpec>,
+}
+
+#[async_trait::async_trait]
+impl loom_runtime::RuntimeExtensionSource for PlanBuiltinSource {
+    async fn discover(
+        &self,
+        _ctx: &loom_runtime::ExtensionSourceContext,
+    ) -> Result<loom_runtime::ExtensionSourceOutput, LoomError> {
+        let plan_specs = self
+            .specs
+            .iter()
+            .filter(|spec| spec.manifest.id == crate::builtins::PLAN_EXTENSION_ID)
+            .cloned()
+            .collect();
+        Ok(loom_runtime::ExtensionSourceOutput::new(plan_specs))
     }
 }

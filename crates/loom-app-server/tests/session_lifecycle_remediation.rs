@@ -255,16 +255,6 @@ impl SessionBackend for TestBackend {
         Ok(None)
     }
 
-    async fn plan(
-        &mut self,
-        active: Option<bool>,
-    ) -> Result<loom_app_server::PlanState, LoomError> {
-        Ok(loom_app_server::PlanState {
-            active: active.unwrap_or(false),
-            contents: None,
-        })
-    }
-
     async fn run_turn(
         &mut self,
         _input: AgentInput,
@@ -841,10 +831,6 @@ async fn control_handlers_drain_extension_state_and_ui_descriptors() {
             json!({"session_id": session_id, "entry_id": entry_id, "summarize": false}),
         ),
         ("session/fork", json!({"session_id": session_id})),
-        (
-            "session/plan",
-            json!({"session_id": session_id, "active": true}),
-        ),
     ];
 
     for (idx, (method, params)) in cases.into_iter().enumerate() {

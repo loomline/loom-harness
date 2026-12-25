@@ -166,7 +166,6 @@ async fn approved_always_persists_rule_auto_allows_next_write_and_reports_state(
     assert_eq!(info.model.as_deref(), Some("test-model"));
     assert_eq!(info.permission_mode.as_deref(), Some("default"));
     assert_eq!(info.thinking_level, None);
-    assert!(!info.plan.as_ref().expect("plan state").active);
     assert_eq!(info.context, None);
 
     let thinking = client

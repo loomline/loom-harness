@@ -13,8 +13,8 @@ use serde_json::json;
 
 use crate::backend::AcpEventSink;
 use crate::protocol::{
-    AcpEvent, AcpStopReason, PermissionToolCall, PlanEntry, PlanEntryPriority, PlanEntryStatus,
-    RequestPermissionParams, SessionUpdate, ToolCallContent, ToolCallStatus, ToolKind,
+    AcpEvent, AcpStopReason, PermissionToolCall, RequestPermissionParams, SessionUpdate,
+    ToolCallContent, ToolCallStatus, ToolKind,
 };
 
 #[derive(Default)]
@@ -30,7 +30,6 @@ pub(crate) struct EventMapper {
     seen_target_turn: bool,
     turn_end_stop: Option<AcpStopReason>,
     streams: HashMap<String, StreamFlags>,
-    last_plan: Option<String>,
     client: Option<AppClient>,
     allow_always: bool,
 }
@@ -42,7 +41,6 @@ impl EventMapper {
             seen_target_turn: false,
             turn_end_stop: None,
             streams: HashMap::new(),
-            last_plan: None,
             client,
             // Fail closed: keep `allow_always` out of options unless the
             // backend explicitly reports remembered-approval support.
@@ -358,18 +356,7 @@ impl EventMapper {
                 }
                 None
             }
-            SessionEvent::StateChanged { info } => {
-                let current = match info.plan {
-                    Some(plan) if plan.active => plan.contents,
-                    _ => None,
-                };
-                if current != self.last_plan {
-                    let entries = current.as_deref().map(plan_entries).unwrap_or_default();
-                    emit(events, SessionUpdate::Plan { entries });
-                    self.last_plan = current;
-                }
-                None
-            }
+            SessionEvent::StateChanged { .. } => None,
             SessionEvent::Error { error, turn_id } => {
                 if turn_id
                     .as_deref()
@@ -461,19 +448,6 @@ fn agent_end_reason_stop(reason: &AgentEndReason) -> Option<AcpStopReason> {
         AgentEndReason::Error => Some(AcpStopReason::Refusal),
         AgentEndReason::Completed | AgentEndReason::MaxTurns | AgentEndReason::Suspended => None,
     }
-}
-
-fn plan_entries(contents: &str) -> Vec<PlanEntry> {
-    contents
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| PlanEntry {
-            content: line.to_string(),
-            priority: PlanEntryPriority::Medium,
-            status: PlanEntryStatus::Pending,
-        })
-        .collect()
 }
 
 fn ui_document_text(document: &UiDocument) -> String {
@@ -821,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_end_errors_render_fallback_content_and_plan_changes_emit_once() {
+    fn tool_end_errors_render_fallback_content() {
         let (sink, recorded) = recorder();
         let mut mapper = EventMapper::new(None, None);
         mapper.map_event(
@@ -847,51 +821,6 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
-
-        let (sink, recorded) = recorder();
-        let mut mapper = EventMapper::new(None, None);
-        mapper.map_event(
-            event(json!({
-                "type": "state_changed",
-                "info": {"plan": {"active": true, "contents": "step 1\n\nstep 2"}}
-            })),
-            &sink,
-        );
-        // Duplicate state does not emit duplicate plan updates.
-        mapper.map_event(
-            event(json!({
-                "type": "state_changed",
-                "info": {"plan": {"active": true, "contents": "step 1\n\nstep 2"}}
-            })),
-            &sink,
-        );
-        mapper.map_event(
-            event(json!({
-                "type": "state_changed",
-                "info": {"plan": {"active": false}}
-            })),
-            &sink,
-        );
-        assert_eq!(
-            updates(&recorded),
-            vec![
-                SessionUpdate::Plan {
-                    entries: vec![
-                        PlanEntry {
-                            content: "step 1".to_string(),
-                            priority: PlanEntryPriority::Medium,
-                            status: PlanEntryStatus::Pending,
-                        },
-                        PlanEntry {
-                            content: "step 2".to_string(),
-                            priority: PlanEntryPriority::Medium,
-                            status: PlanEntryStatus::Pending,
-                        },
-                    ]
-                },
-                SessionUpdate::Plan { entries: vec![] }
-            ]
-        );
     }
 
     #[test]

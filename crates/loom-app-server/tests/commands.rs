@@ -238,16 +238,6 @@ async fn command_and_extension_mutations_reject_while_compacting() {
     .expect("extension/reload must reject instead of waiting on the compaction lock");
     assert_eq!(busy_reload["code"], -32003);
     assert_eq!(env.extension_reloads(), 0);
-    let busy_plan = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        client.call_err(
-            "session/plan",
-            json!({"session_id": session_id, "active": true}),
-        ),
-    )
-    .await
-    .expect("session/plan must reject instead of waiting on the compaction lock");
-    assert_eq!(busy_plan["code"], -32003);
 
     release.notify_one();
     let compacted = client.wait_response(compact_id).await.unwrap();

@@ -60,7 +60,6 @@ async fn builtin_extensions_metadata_and_mcp_command_are_exposed() {
         builtin_names,
         [
             "builtin:context",
-            "builtin:plan",
             "builtin:ask_user",
             "builtin:delegate",
             "builtin:skill",
@@ -68,6 +67,10 @@ async fn builtin_extensions_metadata_and_mcp_command_are_exposed() {
             "builtin:mcp",
             "builtin:compaction",
         ]
+    );
+    assert!(
+        infos.iter().any(|info| info.name == "plan"),
+        "expected native plan extension in extension infos: {infos:?}"
     );
     for info in infos
         .iter()

@@ -540,13 +540,6 @@ fn fork_picker_handles_empty_choices_and_esc() {
     assert!(state.modals.is_empty());
 }
 
-fn plan_modal(contents: Option<&str>) -> Modal {
-    Modal::PlanView {
-        contents: contents.map(str::to_string),
-        scroll: 0,
-    }
-}
-
 fn info_modal(body: &str) -> Modal {
     Modal::Info {
         title: "Info".to_string(),
@@ -557,19 +550,19 @@ fn info_modal(body: &str) -> Modal {
 
 fn scroll_of(state: &loom_tui::AppState) -> usize {
     match state.modals.top() {
-        Some(Modal::PlanView { scroll, .. }) | Some(Modal::Info { scroll, .. }) => *scroll,
+        Some(Modal::Info { scroll, .. }) => *scroll,
         other => panic!("expected scrollable modal, got {other:?}"),
     }
 }
 
 #[test]
-fn plan_view_scrolls_and_clamps() {
+fn info_scroll_view_clamps_within_bounds() {
     let body: String = (0..25)
         .map(|i| format!("line {i}"))
         .collect::<Vec<_>>()
         .join("\n");
     let mut state = new_state();
-    state.modals.push(plan_modal(Some(&body)));
+    state.modals.push(info_modal(&body));
     press(&mut state, key(KeyCode::Up));
     assert_eq!(scroll_of(&state), 0);
     press(&mut state, key(KeyCode::Down));
@@ -586,17 +579,6 @@ fn plan_view_scrolls_and_clamps() {
     press(&mut state, key(KeyCode::End));
     assert_eq!(scroll_of(&state), 24);
     assert!(press(&mut state, key(KeyCode::Enter)).is_empty());
-    assert!(state.modals.is_empty());
-}
-
-#[test]
-fn plan_view_without_contents_has_zero_max_scroll() {
-    let mut state = new_state();
-    state.modals.push(plan_modal(None));
-    press(&mut state, key(KeyCode::PageDown));
-    press(&mut state, key(KeyCode::End));
-    assert_eq!(scroll_of(&state), 0);
-    press(&mut state, key(KeyCode::Esc));
     assert!(state.modals.is_empty());
 }
 

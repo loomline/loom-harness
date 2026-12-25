@@ -183,6 +183,13 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
     ),
     entry(
         BuiltinKind::Tool,
+        "write_plan",
+        true,
+        true,
+        "builtin plan extension tool",
+    ),
+    entry(
+        BuiltinKind::Tool,
         "ask_user",
         true,
         true,

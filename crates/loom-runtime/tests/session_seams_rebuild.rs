@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use loom_core::{
     LoomError, PermissionBroker, PermissionDecision, PermissionMode, PermissionRequest,
 };
-use loom_runtime::{RuntimeHooks, SimplePlanState};
+use loom_runtime::RuntimeHooks;
 use loom_testing::ScriptedProvider;
 
 use seam_support::{RecordingRebuildHook, RecordingRebuildLog, rule, shared_log};
@@ -29,10 +29,8 @@ fn rebuild_hooks_run_in_registration_order_with_candidate_and_committed_views() 
     let log = shared_log();
     let first = Arc::new(RecordingRebuildHook::new("first", log.clone()));
     let second = Arc::new(RecordingRebuildHook::new("second", log.clone()));
-    let plan = SimplePlanState::shared();
     let hooks = RuntimeHooks::new()
         .with_tool(Arc::new(TestTool::new("base-tool")))
-        .with_plan_state(plan)
         .with_rebuild_hook(first.clone())
         .with_rebuild_hook(second.clone());
     let mut config = custom_provider_config("custom", "anthropic", &["model-a", "model-b"]);
@@ -111,12 +109,6 @@ fn rebuild_hooks_run_in_registration_order_with_candidate_and_committed_views() 
 
     log.lock().unwrap().clear();
     first.clear_views();
-    session.set_plan_mode(true).unwrap();
-    assert!(first.before_views()[0].plan_active);
-    assert!(first.after_views()[0].plan_active);
-
-    log.lock().unwrap().clear();
-    first.clear_views();
     session
         .set_permission_broker(Some(Arc::new(AllowBroker)))
         .unwrap();
@@ -136,13 +128,10 @@ fn rebuild_rejection_rolls_back_mutators_and_skips_after_commit() {
     let env = TestEnv::new();
     let log = shared_log();
     let hook = Arc::new(RecordingRebuildHook::new("guard", log.clone()));
-    let plan = SimplePlanState::shared();
     let mut config = custom_provider_config("custom", "anthropic", &["model-a", "model-b"]);
     config.model = Some("model-a".into());
     config.permission_mode = Some("bypass".into());
-    let hooks = RuntimeHooks::new()
-        .with_plan_state(plan)
-        .with_rebuild_hook(hook.clone());
+    let hooks = RuntimeHooks::new().with_rebuild_hook(hook.clone());
     let mut session = env.start(
         config,
         "model-a",
@@ -176,21 +165,6 @@ fn rebuild_rejection_rolls_back_mutators_and_skips_after_commit() {
         PermissionMode::DEFAULT
     );
     assert!(hook.after_views().is_empty());
-
-    log.lock().unwrap().clear();
-    hook.clear_views();
-    let error = session.set_plan_mode(true).unwrap_err();
-    assert!(error.to_string().contains("candidate rejected"), "{error}");
-    assert!(!session.is_plan_mode());
-    assert!(hook.before_views()[0].plan_active);
-    assert!(hook.after_views().is_empty());
-
-    hook.set_reject(None);
-    session.set_plan_mode(true).unwrap();
-    hook.set_reject(Some("plan rejected"));
-    let error = session.set_plan_mode(false).unwrap_err();
-    assert!(error.to_string().contains("plan rejected"), "{error}");
-    assert!(session.is_plan_mode());
 
     hook.set_reject(None);
     session.set_thinking_level("high").unwrap();

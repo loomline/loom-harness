@@ -111,18 +111,6 @@ impl<'a> CommandContext<'a> {
         self.session.set_permission_mode(mode)
     }
 
-    pub fn is_plan_mode(&self) -> bool {
-        self.session.is_plan_mode()
-    }
-
-    pub fn set_plan_mode(&mut self, active: bool) -> Result<(), LoomError> {
-        self.session.set_plan_mode(active)
-    }
-
-    pub fn plan_contents(&self) -> Option<String> {
-        self.session.plan_contents()
-    }
-
     pub fn model(&self) -> &str {
         self.session.model()
     }

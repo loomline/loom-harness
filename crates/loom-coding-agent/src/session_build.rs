@@ -134,7 +134,7 @@ pub(crate) fn builtin_groups(settings: &config::ToolsSettings) -> Vec<ToolGroup>
         ToolGroup::new(
             "planning",
             "Enter or exit read-only planning mode.",
-            ["enter_plan_mode", "exit_plan_mode"],
+            ["enter_plan_mode", "exit_plan_mode", "write_plan"],
             active("planning"),
         ),
     ]

@@ -225,9 +225,6 @@ fn build_modal(
             error.as_deref(),
             picker_area,
         ),
-        Modal::PlanView { contents, scroll } => {
-            plan_view(contents.as_deref(), *scroll, width, body_cap, theme)
-        }
         Modal::Info {
             title,
             body,
@@ -279,7 +276,6 @@ const HINTS_APPROVAL_CHILD: &str = "y approve · n deny · f feedback · ←/→
 const HINTS_APPROVAL_FEEDBACK: &str = "Enter deny with feedback · Esc back";
 const HINTS_ASK_USER: &str =
     "↑/↓ choose · type for free text · Enter submit · Alt+Enter newline · Esc cancel";
-const HINTS_PLAN: &str = "↑/↓ PgUp/PgDn scroll · Esc close";
 const HINTS_INFO: &str = "↑/↓ PgUp/PgDn scroll · Esc/Enter close";
 const HINTS_CLOSE_TAB: &str = "↑/↓ ←/→ choose · Enter confirm · Esc keep tab open";
 
@@ -674,29 +670,6 @@ fn scrollable_lines(
         }
     }
     out
-}
-
-fn plan_view(
-    contents: Option<&str>,
-    scroll: usize,
-    width: usize,
-    body_cap: usize,
-    theme: &Theme,
-) -> ModalView {
-    let lines = match contents {
-        Some(text) => scrollable_lines(text, scroll, width, body_cap, theme.base),
-        None if body_cap == 0 => Vec::new(),
-        None => vec![line_with_style(
-            truncate_with_ellipsis("(no plan yet)", width),
-            theme.dim,
-        )],
-    };
-    ModalView {
-        title: "Plan".to_string(),
-        lines,
-        hints: HINTS_PLAN,
-        cursor: None,
-    }
 }
 
 fn info_view(

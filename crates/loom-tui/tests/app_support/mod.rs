@@ -5,8 +5,8 @@ use loom_app_client::{
     ActiveTurn, AttachmentRef, ClientError, CommandAction, CommandActionKind, CommandInfo,
     CommandKind, CommandOutputAction, ContextUsage, InteractionKind, LoomError, ModelSummary,
     PendingInteraction, RpcError, ServerCapabilities, SessionEvent, SessionEventParams,
-    SessionInfo, SessionListEntry, SessionPlanState, SessionStatus, SessionUsageSummary, Snapshot,
-    SnapshotMessage, UiDescriptor, UiSlot,
+    SessionInfo, SessionListEntry, SessionStatus, SessionUsageSummary, Snapshot, SnapshotMessage,
+    UiDescriptor, UiSlot,
 };
 use loom_app_client::{ArtifactRef, ContentBlock, Message, Role};
 pub use loom_tui::Effect;
@@ -74,10 +74,6 @@ pub fn snapshot_with(messages: Vec<SnapshotMessage>) -> Snapshot {
             info.model = Some("claude-sonnet".to_string());
             info.permission_mode = Some("default".to_string());
             info.thinking_level = Some("off".to_string());
-            info.plan = Some(SessionPlanState {
-                active: false,
-                contents: None,
-            });
             info.context = Some(ContextUsage {
                 prompt_tokens: 100,
                 context_window: 1000,

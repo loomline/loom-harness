@@ -150,10 +150,6 @@ pub(crate) async fn execute_effect(
                 .await
                 .map(|_| ()),
         },
-        Effect::SetPlan(active) => RpcOutcome::Mutation {
-            label: "set plan",
-            result: client.session_plan(session_id, active).await.map(|_| ()),
-        },
         Effect::Rename {
             session_id: target,
             name,
@@ -393,10 +389,6 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
         },
         Effect::SetPermissionMode(_) => RpcOutcome::Mutation {
             label: "set permission mode",
-            result: Err(error),
-        },
-        Effect::SetPlan(_) => RpcOutcome::Mutation {
-            label: "set plan",
             result: Err(error),
         },
         Effect::Rename { .. } => RpcOutcome::Mutation {

@@ -37,7 +37,9 @@ impl RuntimeCommandHandler for InitCommandHandler {
     }
 }
 
-struct ModeCommandHandler;
+struct ModeCommandHandler {
+    state: CodingHostState,
+}
 
 #[async_trait]
 impl RuntimeCommandHandler for ModeCommandHandler {
@@ -48,7 +50,7 @@ impl RuntimeCommandHandler for ModeCommandHandler {
     ) -> Result<CommandExecutionOutcome, LoomError> {
         let arg = args.trim();
         if arg.is_empty() {
-            let suffix = if ctx.is_plan_mode() {
+            let suffix = if self.state.plan_ref().is_active() {
                 " (plan mode active)"
             } else {
                 ""
@@ -68,46 +70,6 @@ impl RuntimeCommandHandler for ModeCommandHandler {
         Ok(CommandExecutionOutcome::new(format!(
             "permission mode set to {arg}"
         )))
-    }
-}
-
-struct PlanCommandHandler {
-    state: CodingHostState,
-}
-
-#[async_trait]
-impl RuntimeCommandHandler for PlanCommandHandler {
-    async fn handle(
-        &self,
-        ctx: &mut CommandContext<'_>,
-        args: &str,
-    ) -> Result<CommandExecutionOutcome, LoomError> {
-        let output = match args.trim().to_ascii_lowercase().as_str() {
-            "" => {
-                let plan = self.state.plan();
-                match ctx.plan_contents() {
-                    Some(contents) => {
-                        format!("plan ({}):\n{contents}", plan.plan_path().display())
-                    }
-                    None => format!("no plan yet ({})", plan.plan_path().display()),
-                }
-            }
-            "on" => {
-                ctx.set_plan_mode(true)?;
-                "plan mode enabled".to_string()
-            }
-            "off" => {
-                ctx.set_plan_mode(false)?;
-                "plan mode disabled".to_string()
-            }
-            _ => {
-                return Err(LoomError::new(
-                    ErrorKind::InvalidRequest,
-                    "usage: /plan [on|off]",
-                ));
-            }
-        };
-        Ok(CommandExecutionOutcome::new(output))
     }
 }
 
@@ -352,10 +314,9 @@ pub(crate) fn coding_command_specs(
     for descriptor in crate::commands::coding_command_infos(disabled) {
         let spec = match descriptor.name.as_str() {
             "init" => CommandSpec::handler(descriptor, Arc::new(InitCommandHandler)),
-            "mode" => CommandSpec::handler(descriptor, Arc::new(ModeCommandHandler)),
-            "plan" => CommandSpec::handler(
+            "mode" => CommandSpec::handler(
                 descriptor,
-                Arc::new(PlanCommandHandler {
+                Arc::new(ModeCommandHandler {
                     state: state.clone(),
                 }),
             ),

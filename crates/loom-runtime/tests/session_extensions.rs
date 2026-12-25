@@ -11,7 +11,7 @@ use loom_core::{
 };
 use loom_ext::abi::{SERVICE_SESSION_CONTROL, SessionStartReason};
 use loom_ext_host::StaticRustAdapter;
-use loom_runtime::{CommandHandler, RuntimeHooks, SimplePlanState};
+use loom_runtime::{CommandHandler, RuntimeHooks};
 use loom_testing::ScriptedProvider;
 use serde_json::json;
 
@@ -182,19 +182,11 @@ async fn extension_supplies_tools_provider_hooks_commands_and_reload() {
         detail: None,
     }]);
 
-    let plan = SimplePlanState::shared();
-    let scope_plan = plan.clone();
     let hooks = RuntimeHooks::new()
         .with_command_handler("host-cmd", Arc::new(HostCommand))
-        .with_plan_state(plan.clone())
         .with_scope_metadata_provider(move || {
             let mut metadata = std::collections::BTreeMap::new();
-            metadata.insert(
-                "plan_mode".to_string(),
-                json!(loom_runtime::SessionPlanState::is_active(
-                    scope_plan.as_ref()
-                )),
-            );
+            metadata.insert("host_flag".to_string(), json!(true));
             metadata
         });
 
@@ -220,8 +212,8 @@ async fn extension_supplies_tools_provider_hooks_commands_and_reload() {
         Some(&json!("bypass"))
     );
     assert_eq!(
-        initial_scope.host_metadata.get("plan_mode"),
-        Some(&json!(false))
+        initial_scope.host_metadata.get("host_flag"),
+        Some(&json!(true))
     );
 
     let reason = session
@@ -277,11 +269,6 @@ async fn extension_supplies_tools_provider_hooks_commands_and_reload() {
     let error = session.run_command("unknown", "").await.unwrap_err();
     assert!(error.to_string().contains("unknown command"));
 
-    session.set_plan_mode(true).unwrap();
-    assert_eq!(
-        session.main_scope().host_metadata.get("plan_mode"),
-        Some(&json!(true))
-    );
     session
         .set_permission_mode(PermissionMode::new(PermissionMode::ACCEPT_EDITS))
         .unwrap();

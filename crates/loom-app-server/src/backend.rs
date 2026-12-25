@@ -59,14 +59,6 @@ pub trait ModelSwitchHandle: Send + Sync {
     fn request_model_switch(&self, model: &str) -> Result<ModelSwitchOutcome, LoomError>;
 }
 
-/// Result of a plan-mode query or transition. `contents` is the persisted plan
-/// text when one is loaded.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct PlanState {
-    pub active: bool,
-    pub contents: Option<String>,
-}
-
 /// Control surface for injecting steering input into a running turn.
 pub trait SteerSink: Send + Sync {
     /// Enqueue steering input for the active turn. Returns `true` if accepted,
@@ -208,7 +200,6 @@ impl Eq for MethodGate {}
 /// capability.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendCapabilities {
-    pub plan: bool,
     pub commands: bool,
     pub extensions: bool,
     pub files_search: bool,
@@ -241,7 +232,6 @@ pub struct BackendCapabilities {
 impl Default for BackendCapabilities {
     fn default() -> Self {
         Self {
-            plan: true,
             commands: true,
             extensions: true,
             files_search: true,
@@ -332,7 +322,6 @@ impl BackendCapabilities {
     /// enabled.
     pub fn has_capability(&self, name: &str) -> bool {
         match name {
-            "plan" => self.plan,
             "commands" => self.commands,
             "extensions" => self.extensions,
             "files_search" => self.files_search,
@@ -371,7 +360,6 @@ impl BackendCapabilities {
     /// built-in feature switches.
     pub fn supports_method(&self, method: &str) -> bool {
         let enabled = match method {
-            methods::SESSION_PLAN => self.plan,
             methods::COMMAND_LIST | methods::COMMAND_RUN => self.commands,
             methods::EXTENSION_LIST | methods::EXTENSION_RELOAD => self.extensions,
             methods::EXTENSION_UI_RESOLVE => self.extension_ui_enabled(),
@@ -627,15 +615,6 @@ pub trait SessionBackend: Send {
         ))
     }
 
-    /// Query or transition plan mode: `Some(true)` enters, `Some(false)` exits,
-    /// `None` queries.
-    async fn plan(&mut self, _active: Option<bool>) -> Result<PlanState, LoomError> {
-        Err(LoomError::new(
-            ErrorKind::InvalidRequest,
-            "backend does not support plan control",
-        ))
-    }
-
     /// Models selectable through `session/set_model` for this backend.
     fn models(&self) -> Vec<ModelSummary> {
         Vec::new()
@@ -768,7 +747,7 @@ pub trait SessionBackend: Send {
         None
     }
 
-    /// Optional session control facet (model, permission mode, thinking, branching, plan).
+    /// Optional session control facet (model, permission mode, thinking, branching).
     fn control_facet(&self) -> Option<&dyn crate::facets::ControlFacet> {
         None
     }

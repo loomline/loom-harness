@@ -369,7 +369,7 @@ fn method_names_are_listed_for_feature_detection() {
             "methods::ALL missing {method}"
         );
     }
-    assert_eq!(methods::ALL.len(), 43);
+    assert_eq!(methods::ALL.len(), 42);
 }
 
 #[test]

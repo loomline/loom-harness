@@ -9,7 +9,7 @@ use common::{
 };
 use loom_core::{AgentEndReason, AgentEvent, Message, Role, Usage};
 use loom_protocol::results::InteractionResolveStatus;
-use loom_protocol::{ContextUsage, SessionEvent, SessionInfo, SessionPlanState};
+use loom_protocol::{ContextUsage, SessionEvent, SessionInfo};
 use loom_session::{EntryKind, SessionStore};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -52,10 +52,6 @@ async fn snapshot_seeds_info_with_store_name_and_backend_context() {
     info.model = Some("info-model".to_string());
     info.permission_mode = Some("default".to_string());
     info.thinking_level = Some("medium".to_string());
-    info.plan = Some(SessionPlanState {
-        active: true,
-        contents: Some("plan text".to_string()),
-    });
     env.set_session_info(Some(info));
     env.set_context_window(Some(2000));
     env.set_context_usage(Some(ContextUsage {
@@ -92,8 +88,6 @@ async fn snapshot_seeds_info_with_store_name_and_backend_context() {
     assert_eq!(snapshot["info"]["model"], "info-model");
     assert_eq!(snapshot["info"]["permission_mode"], "default");
     assert_eq!(snapshot["info"]["thinking_level"], "medium");
-    assert_eq!(snapshot["info"]["plan"]["active"], true);
-    assert_eq!(snapshot["info"]["plan"]["contents"], "plan text");
     assert_eq!(snapshot["info"]["context"]["prompt_tokens"], 321);
     assert_eq!(snapshot["info"]["context"]["context_window"], 2000);
 
@@ -246,7 +240,6 @@ async fn control_mutations_emit_state_changed_only_when_info_changes() {
     info.model = Some("model-a".to_string());
     info.permission_mode = Some("default".to_string());
     info.thinking_level = Some("low".to_string());
-    info.plan = Some(SessionPlanState::default());
     env.set_session_info(Some(info));
     let (mut client, _handle) = spawn_server(&env);
     client.initialize().await;
@@ -304,27 +297,6 @@ async fn control_mutations_emit_state_changed_only_when_info_changes() {
         )
         .await;
     assert_no_pending_events(&mut client, &session_id).await;
-
-    env.set_plan(false, Some("draft plan"));
-    let plan_result = client
-        .call(
-            "session/plan",
-            json!({"session_id": session_id, "active": true}),
-        )
-        .await;
-    assert_eq!(plan_result["active"], true);
-    assert_eq!(plan_result["plan"], "draft plan");
-    let info = next_state_changed(&mut client).await;
-    let plan = info.plan.as_ref().expect("plan state");
-    assert!(plan.active);
-    assert_eq!(plan.contents.as_deref(), Some("draft plan"));
-    client
-        .call(
-            "session/plan",
-            json!({"session_id": session_id, "active": true}),
-        )
-        .await;
-    assert_no_pending_events(&mut client, &session_id).await;
 }
 
 #[tokio::test]
@@ -341,7 +313,7 @@ async fn turn_end_refresh_emits_state_changed_for_backend_info_changes() {
     let loaded = client
         .call("session/load", json!({"session_id": session_id}))
         .await;
-    assert_eq!(loaded["snapshot"]["info"]["plan"]["active"], false);
+    assert!(loaded["snapshot"]["info"].get("model").is_some());
 
     client
         .call(
@@ -350,19 +322,21 @@ async fn turn_end_refresh_emits_state_changed_for_backend_info_changes() {
         )
         .await;
     started.notified().await;
-    env.set_plan(true, Some("step 1"));
+    let mut updated = SessionInfo::default();
+    updated.model = Some("updated-model".to_string());
+    updated.metadata.insert("step".to_string(), json!("1"));
+    env.set_session_info(Some(updated));
     release.notify_one();
     client.until_agent_end().await;
 
     let info = next_state_changed(&mut client).await;
-    let plan = info.plan.as_ref().expect("plan state");
-    assert!(plan.active);
-    assert_eq!(plan.contents.as_deref(), Some("step 1"));
+    assert_eq!(info.model.as_deref(), Some("updated-model"));
+    assert_eq!(info.metadata.get("step"), Some(&json!("1")));
     let loaded = client
         .call("session/load", json!({"session_id": session_id}))
         .await;
-    assert_eq!(loaded["snapshot"]["info"]["plan"]["active"], true);
-    assert_eq!(loaded["snapshot"]["info"]["plan"]["contents"], "step 1");
+    assert_eq!(loaded["snapshot"]["info"]["model"], "updated-model");
+    assert_eq!(loaded["snapshot"]["info"]["metadata"]["step"], "1");
 }
 
 #[tokio::test]

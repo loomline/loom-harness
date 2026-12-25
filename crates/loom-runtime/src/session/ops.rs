@@ -164,32 +164,6 @@ impl RuntimeSession {
         Ok(())
     }
 
-    pub fn is_plan_mode(&self) -> bool {
-        self.plan_state
-            .as_ref()
-            .is_some_and(|plan| plan.is_active())
-    }
-
-    pub fn set_plan_mode(&mut self, active: bool) -> Result<(), LoomError> {
-        let Some(plan) = self.plan_state.clone() else {
-            if active {
-                return Err(LoomError::new(
-                    ErrorKind::InvalidRequest,
-                    "plan mode is not configured for this session",
-                ));
-            }
-            return Ok(());
-        };
-        let previous = plan.is_active();
-        plan.set_active(active)?;
-        if let Err(error) = self.rebuild_agent() {
-            let _ = plan.set_active(previous);
-            self.refresh_extension_scope();
-            return Err(error);
-        }
-        Ok(())
-    }
-
     /// Re-check extensions, reload bundled resources when the provider reports
     /// a new generation, and rebuild the agent when anything changed. Errors
     /// are swallowed for best-effort callers; use `try_reload_extensions` to

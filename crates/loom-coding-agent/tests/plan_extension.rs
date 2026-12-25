@@ -1,0 +1,438 @@
+//! End-to-end tests proving Plan Mode runs purely as a `NativeExtension` over
+//! public `loom-ext` ABI seams.
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use loom_app_server::ExtensionUiBroker;
+use loom_coding_agent::builtins::{PLAN_FOOTER_DESCRIPTOR_ID, PLAN_MODE_ACTIVE_CODE};
+use loom_coding_agent::config::{self, Config};
+use loom_coding_agent::host::CodingHostSession;
+use loom_core::{
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, Message, ModelEvent,
+    PermissionBroker, PermissionDecision, PermissionRequest,
+};
+use loom_ext::abi::{
+    AbiExecutionScope, InputDelivery, InputRefusal, InputRequest, TransientRefusal,
+};
+use loom_protocol::ui::{ExtensionUiAction, ExtensionUiResponse, UiDocument};
+use loom_testing::ScriptedProvider;
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+fn test_config() -> Config {
+    toml::from_str(
+        r#"
+model = "test-model"
+provider = "openai"
+permission_mode = "bypass"
+
+[[providers.openai.models]]
+id = "test-model"
+api = "openai-responses"
+context_window = 64000
+max_output_tokens = 4096
+"#,
+    )
+    .expect("test config parses")
+}
+
+fn resolved(cfg: &Config) -> loom_runtime::ResolvedModel {
+    let catalog = config::build_catalog(cfg);
+    config::resolve_model_with_env(cfg, &catalog, &|_| None).expect("resolve test model")
+}
+
+fn tool_call(id: &str, name: &str, args: Value) -> Vec<ModelEvent> {
+    vec![ModelEvent::Message(Message::assistant(vec![
+        ContentBlock::tool_call(id, name, args),
+    ]))]
+}
+
+fn text_msg(text: &str) -> Vec<ModelEvent> {
+    vec![ModelEvent::Message(Message::assistant_text(text))]
+}
+
+struct AllowBroker;
+
+#[async_trait]
+impl PermissionBroker for AllowBroker {
+    async fn request_approval(&self, _request: &PermissionRequest) -> PermissionDecision {
+        PermissionDecision::allow()
+    }
+}
+
+struct RecordingUiBroker {
+    shown: Mutex<Vec<UiDocument>>,
+}
+
+impl RecordingUiBroker {
+    fn new() -> Self {
+        Self {
+            shown: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn shown(&self) -> Vec<UiDocument> {
+        self.shown.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ExtensionUiBroker for RecordingUiBroker {
+    async fn show(
+        &self,
+        request: loom_app_server::ExtensionUiRequest,
+    ) -> Result<loom_app_server::ExtensionUiHandle, loom_core::LoomError> {
+        self.shown.lock().unwrap().push(request.document);
+        Ok(loom_app_server::ExtensionUiHandle {
+            request_id: "req-1".to_string(),
+            session_id: request.session_id,
+            extension: request.extension,
+            generation: request.generation,
+        })
+    }
+
+    async fn update(
+        &self,
+        _handle: &loom_app_server::ExtensionUiHandle,
+        _document: UiDocument,
+    ) -> Result<(), loom_core::LoomError> {
+        Ok(())
+    }
+
+    async fn close(
+        &self,
+        _handle: &loom_app_server::ExtensionUiHandle,
+        _reason: Option<String>,
+    ) -> Result<(), loom_core::LoomError> {
+        Ok(())
+    }
+
+    async fn wait(
+        &self,
+        _handle: &loom_app_server::ExtensionUiHandle,
+    ) -> Result<ExtensionUiResponse, loom_core::LoomError> {
+        Ok(ExtensionUiResponse {
+            action: ExtensionUiAction::Cancelled,
+            values: Default::default(),
+        })
+    }
+}
+
+async fn run_turn(session: &mut CodingHostSession, prompt: &str) -> AgentEndReason {
+    session
+        .run_turn(prompt, CancellationToken::new(), &mut |_: &AgentEvent| {})
+        .await
+        .expect("turn runs")
+}
+
+#[tokio::test]
+async fn plan_extension_toggles_via_tools_command_and_rpc_with_ui_modal_and_footer() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let ui_broker = Arc::new(RecordingUiBroker::new());
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call("c1", "enter_plan_mode", json!({})),
+        tool_call(
+            "c2",
+            "write_plan",
+            json!({"content": "# Step Plan\n1. ship"}),
+        ),
+        text_msg("planned"),
+        tool_call(
+            "c3",
+            "exit_plan_mode",
+            json!({"plan": "# Final Plan\n1. ship"}),
+        ),
+        text_msg("done"),
+    ]));
+    let cfg = test_config();
+    let mut host = CodingHostSession::new_with_provider_and_resolved(
+        &workspace,
+        cfg.clone(),
+        resolved(&cfg),
+        provider.clone(),
+    )
+    .unwrap();
+    host.session_mut()
+        .set_permission_broker(Some(Arc::new(AllowBroker)))
+        .unwrap();
+    host.session_mut()
+        .set_extension_ui_broker(Some(ui_broker.clone()));
+
+    // Enter + write_plan via tools.
+    assert_eq!(run_turn(&mut host, "plan").await, AgentEndReason::Completed);
+    assert!(host.state().plan().is_active());
+    assert_eq!(
+        host.state().plan().plan_contents().as_deref(),
+        Some("# Step Plan\n1. ship")
+    );
+
+    // Footer UI descriptor published by PlanExtension via SERVICE_UI.
+    let (descriptors, _) = host.session().ui_descriptor_state();
+    assert!(
+        descriptors.iter().any(|d| d.extension == "plan"
+            && d.id == PLAN_FOOTER_DESCRIPTOR_ID
+            && d.text == "plan"),
+        "expected plan footer descriptor, got: {descriptors:?}"
+    );
+
+    // System prompt includes static plan guidance while active.
+    let active_req = provider.requests().last().unwrap().clone();
+    assert!(
+        active_req
+            .system
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Plan mode is active"),
+        "expected plan_mode section in system prompt"
+    );
+
+    // ext/plan/status reports active and contents.
+    let composite = host
+        .session()
+        .composite_host()
+        .cloned()
+        .expect("composite host");
+    let scope = host.session().main_scope();
+    let status = composite
+        .invoke_extension_rpc(
+            "ext/plan/status",
+            json!({}),
+            scope.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("ext/plan/status");
+    assert_eq!(status["active"], json!(true));
+    assert_eq!(status["contents"], json!("# Step Plan\n1. ship"));
+
+    // ext/plan/view triggers generic UiDocument modal.
+    let view = composite
+        .invoke_extension_rpc(
+            "ext/plan/view",
+            json!({}),
+            scope.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("ext/plan/view");
+    assert_eq!(view["shown"], json!(true));
+    let shown = ui_broker.shown();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].title.as_deref(), Some("Plan"));
+
+    // /plan command reports active state and plan body.
+    let cmd_out = host.run_command("plan", "").await.unwrap();
+    assert!(cmd_out.contains("plan mode: active"), "{cmd_out}");
+    assert!(cmd_out.contains("# Step Plan\n1. ship"), "{cmd_out}");
+
+    // Exit via tool removes footer descriptor and clears prompt section.
+    assert_eq!(run_turn(&mut host, "exit").await, AgentEndReason::Completed);
+    assert!(!host.state().plan().is_active());
+    assert_eq!(
+        host.state().plan().plan_contents().as_deref(),
+        Some("# Final Plan\n1. ship")
+    );
+    let (descriptors, _) = host.session().ui_descriptor_state();
+    assert!(
+        !descriptors
+            .iter()
+            .any(|d| d.extension == "plan" && d.id == PLAN_FOOTER_DESCRIPTOR_ID),
+        "footer descriptor must be removed after exiting plan mode: {descriptors:?}"
+    );
+    let inactive_req = provider.requests().last().unwrap().clone();
+    assert!(
+        !inactive_req
+            .system
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Plan mode is active"),
+        "plan_mode section must be omitted when inactive"
+    );
+
+    // ext/plan/toggle toggles on and off.
+    let toggled_on = composite
+        .invoke_extension_rpc(
+            "ext/plan/toggle",
+            json!({}),
+            scope.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(toggled_on["active"], json!(true));
+    let toggled_off = composite
+        .invoke_extension_rpc(
+            "ext/plan/toggle",
+            json!({ "active": false }),
+            scope,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(toggled_off["active"], json!(false));
+}
+
+#[tokio::test]
+async fn plan_extension_narrows_tool_loadout_and_blocks_mutating_calls() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call("c1", "enter_plan_mode", json!({})),
+        tool_call("c2", "bash", json!({"command": "echo forbidden"})),
+        text_msg("done"),
+    ]));
+    let cfg = test_config();
+    let mut host = CodingHostSession::new_with_provider_and_resolved(
+        &workspace,
+        cfg.clone(),
+        resolved(&cfg),
+        provider.clone(),
+    )
+    .unwrap();
+    assert_eq!(run_turn(&mut host, "go").await, AgentEndReason::Completed);
+
+    let requests = provider.requests();
+    // Second model call runs with plan mode active: bash/write/edit are hidden
+    // by PlanToolLoadoutHook while read and plan tools remain visible.
+    let active_tools: Vec<&str> = requests[1].tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(active_tools.contains(&"read"), "{active_tools:?}");
+    assert!(active_tools.contains(&"write_plan"), "{active_tools:?}");
+    assert!(active_tools.contains(&"exit_plan_mode"), "{active_tools:?}");
+    assert!(!active_tools.contains(&"bash"), "{active_tools:?}");
+    assert!(!active_tools.contains(&"write"), "{active_tools:?}");
+    assert!(!active_tools.contains(&"edit"), "{active_tools:?}");
+}
+
+#[tokio::test]
+async fn plan_extension_defers_extension_input_while_active() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let cfg = test_config();
+    let mut host = CodingHostSession::new_with_provider_and_resolved(
+        &workspace,
+        cfg.clone(),
+        resolved(&cfg),
+        Arc::new(ScriptedProvider::new(vec![])),
+    )
+    .unwrap();
+    host.run_command("plan", "on").await.unwrap();
+    assert!(host.state().plan().is_active());
+
+    let scope = AbiExecutionScope::root(host.session().session_id());
+    let req = InputRequest::new(
+        "background_tick",
+        InputDelivery::StartIfIdle,
+        "idem-ext-plan-1",
+        AgentInput::text("wake"),
+    );
+    let composite = host.session().composite_host().expect("composite host");
+    let contributions = composite.contributions();
+    let predicate = contributions
+        .input_admission_predicates()
+        .next()
+        .expect("plan input admission predicate");
+    let refused = predicate.check(&scope, &req).unwrap_err();
+    assert!(matches!(
+        refused,
+        InputRefusal::Transient(TransientRefusal::Host { ref code, .. })
+            if code == PLAN_MODE_ACTIVE_CODE
+    ));
+
+    host.run_command("plan", "off").await.unwrap();
+    assert!(predicate.check(&scope, &req).is_ok());
+}
+
+#[tokio::test]
+async fn plan_extension_state_survives_session_resume() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let cfg = test_config();
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut host = CodingHostSession::new_with_provider_and_resolved(
+        &workspace,
+        cfg.clone(),
+        resolved(&cfg),
+        provider.clone(),
+    )
+    .unwrap();
+    let session_id = host.session().session_id().to_string();
+    host.run_command("plan", "on").await.unwrap();
+    assert!(host.state().plan().is_active());
+    drop(host);
+
+    let resumed = CodingHostSession::resume_with_resolved_and_options(
+        &workspace,
+        cfg.clone(),
+        &session_id,
+        resolved(&cfg),
+        Some(provider),
+        false,
+        loom_coding_agent::host::CodingHostOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        resumed.state().plan().is_active(),
+        "persisted plan state must be restored on resume"
+    );
+    let (descriptors, _) = resumed.session().ui_descriptor_state();
+    assert!(
+        descriptors
+            .iter()
+            .any(|d| d.extension == "plan" && d.id == PLAN_FOOTER_DESCRIPTOR_ID),
+        "footer descriptor must be restored on resume: {descriptors:?}"
+    );
+}
+
+#[tokio::test]
+async fn disabling_plan_extension_removes_all_tools_commands_hooks_rpc_and_predicates() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let mut cfg = test_config();
+    cfg.extensions
+        .insert("plan".to_string(), json!({ "enabled": false }));
+    let host = CodingHostSession::new_with_provider_and_resolved(
+        &workspace,
+        cfg.clone(),
+        resolved(&cfg),
+        Arc::new(ScriptedProvider::new(vec![])),
+    )
+    .unwrap();
+
+    let tool_names: Vec<&str> = host.session().tools().iter().map(|t| t.name()).collect();
+    for forbidden in ["enter_plan_mode", "exit_plan_mode", "write_plan"] {
+        assert!(!tool_names.contains(&forbidden), "{tool_names:?}");
+    }
+    let command_names: Vec<String> = host.command_infos().into_iter().map(|c| c.name).collect();
+    assert!(
+        !command_names.iter().any(|name| name == "plan"),
+        "{command_names:?}"
+    );
+
+    if let Some(composite) = host.session().composite_host() {
+        let contributions = composite.contributions();
+        assert!(
+            !contributions
+                .rpc_methods()
+                .any(|rpc| rpc.extension_id == "plan")
+        );
+        assert_eq!(contributions.input_admission_predicates().count(), 0);
+        assert!(
+            !contributions
+                .entries
+                .iter()
+                .any(|entry| entry.extension_id == "plan")
+        );
+    }
+}

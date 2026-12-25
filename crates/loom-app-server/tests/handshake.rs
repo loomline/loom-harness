@@ -93,7 +93,6 @@ async fn initialize_handshake_sequence_and_capabilities() {
         "session/tree",
         "session/history",
         "session/switch_leaf",
-        "session/plan",
         "session/set_name",
         "session/delete",
         "interaction/resolve",

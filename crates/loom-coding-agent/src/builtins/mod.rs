@@ -1,18 +1,23 @@
 //! Built-in coding-agent extension metadata and capability tool names.
 //!
-//! Session tools, hooks, middleware, and command handlers are wired directly
-//! through the coding host runtime seams; this module keeps the protocol
-//! metadata for the built-in extension layer and the tool capability list used
-//! for package validation.
+//! Plan Mode is implemented as a genuine native extension in [`plan_ext`]
+//! using only public `loom-ext` ABI seams. Other coding built-in metadata is
+//! kept here for package validation and extension listings.
 
 use loom_protocol::results::ExtensionInfo;
 use loom_resources::ResourceSet;
 
 pub mod abi;
+pub mod plan_ext;
 
-pub use abi::{
-    CODING_PLAN_READ_CAP, CODING_PLAN_SERVICE, CODING_PLAN_WRITE_CAP, CodingBuiltinExtension,
-    CodingPlanInputPredicate, CodingPlanService, PLAN_MODE_ACTIVE_CODE, coding_builtin_adapter,
+pub use abi::{CodingBuiltinExtension, coding_builtin_adapter, coding_builtin_adapter_with_plan};
+pub use plan_ext::{
+    ENTER_PLAN_MODE_TOOL, EXIT_PLAN_MODE_TOOL, PLAN_EXTENSION_ID, PLAN_FOOTER_DESCRIPTOR_ID,
+    PLAN_MODE_ACTIVE_CODE, PLAN_MODE_SECTION_ID, PLAN_MODE_SECTION_TITLE,
+    PLAN_REQUEST_CONTEXT_SOURCE, PLAN_REQUIRED_CAPABILITIES, PLAN_STATE_KEY, PLAN_TOOL_NAMES,
+    PlanAbiCommand, PlanBeforeToolCallHook, PlanExtShared, PlanExtension,
+    PlanInputAdmissionPredicate, PlanRequestContextHook, PlanRpcHandler, PlanSystemPromptHook,
+    PlanToolLoadoutHook, WRITE_PLAN_TOOL, is_plan_tool, plan_ui_document,
 };
 
 pub(crate) const BUILTIN_SOURCE: &str = "builtin";
@@ -39,10 +44,6 @@ fn builtin_info(name: &str, capabilities: &[&str]) -> ExtensionInfo {
 pub(crate) fn builtin_extension_infos() -> Vec<ExtensionInfo> {
     vec![
         builtin_info("context", &[loom_ext::abi::HOOK_REGISTER]),
-        builtin_info(
-            "plan",
-            &[loom_ext::abi::TOOL_REGISTER, loom_ext::abi::HOOK_REGISTER],
-        ),
         builtin_info("ask_user", &[loom_ext::abi::TOOL_REGISTER]),
         builtin_info("delegate", &[loom_ext::abi::TOOL_REGISTER]),
         builtin_info("skill", &[loom_ext::abi::TOOL_REGISTER]),
@@ -70,6 +71,7 @@ pub(crate) fn capability_tool_names(resources: &ResourceSet) -> Vec<String> {
         "grep",
         "enter_plan_mode",
         "exit_plan_mode",
+        "write_plan",
         "ask_user",
         "delegate",
         "send_message",

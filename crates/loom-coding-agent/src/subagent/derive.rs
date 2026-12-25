@@ -36,7 +36,12 @@ use super::skills::{
 use super::{SubagentContext, SubagentHost};
 
 /// Coding-agent-specific interactive or workflow tools excluded from subagents.
-const CODING_SUBAGENT_EXCLUDED_TOOLS: [&str; 3] = ["ask_user", "enter_plan_mode", "exit_plan_mode"];
+const CODING_SUBAGENT_EXCLUDED_TOOLS: [&str; 4] = [
+    "ask_user",
+    "enter_plan_mode",
+    "exit_plan_mode",
+    "write_plan",
+];
 
 const HOST_DELEGATION_TOOL_NAMES: [&str; 5] = [
     DELEGATE_TOOL_NAME,

@@ -158,8 +158,7 @@ async fn command_methods_match_repl_resolution_over_app_server() {
     assert_eq!(mode["argument_hint"], "[name]");
     let plan = entry("plan");
     assert_eq!(plan["kind"], "extension");
-    assert_eq!(plan["source"], "builtin");
-    assert_eq!(plan["argument_hint"], "[on|off]");
+    assert_eq!(plan["argument_hint"], "[status|on|off|view]");
     let ext = entry("ext");
     assert_eq!(ext["kind"], "extension");
     assert_eq!(ext["source"], "builtin");
@@ -222,7 +221,7 @@ async fn command_methods_match_repl_resolution_over_app_server() {
         .await;
     assert_eq!(
         plan_result["output"],
-        format!("no plan yet ({})", plan_path.display())
+        format!("plan mode: inactive\nno plan yet ({})", plan_path.display())
     );
     let plan_result = client
         .call(
@@ -251,7 +250,10 @@ async fn command_methods_match_repl_resolution_over_app_server() {
         .await;
     assert_eq!(
         plan_result["output"],
-        format!("plan ({}):\n# Plan\n- step\n", plan_path.display())
+        format!(
+            "plan mode: active\nplan ({}):\n# Plan\n- step\n",
+            plan_path.display()
+        )
     );
     let plan_result = client
         .call(
@@ -267,7 +269,7 @@ async fn command_methods_match_repl_resolution_over_app_server() {
         )
         .await;
     assert_eq!(invalid_plan["code"], -32602);
-    assert_eq!(invalid_plan["message"], "usage: /plan [on|off]");
+    assert_eq!(invalid_plan["message"], "usage: /plan [status|on|off|view]");
 
     let ext_result = client
         .call(

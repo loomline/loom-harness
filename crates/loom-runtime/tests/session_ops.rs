@@ -213,7 +213,7 @@ async fn manual_compaction_appends_entry_and_honors_cancellation() {
 }
 
 #[tokio::test]
-async fn plan_and_permission_mode_setters_validate() {
+async fn permission_mode_setter_validates() {
     let env = TestEnv::new();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let mut session = env.start(
@@ -222,9 +222,6 @@ async fn plan_and_permission_mode_setters_validate() {
         Some(provider),
         RuntimeHooks::new(),
     );
-    assert!(!session.is_plan_mode());
-    assert!(session.set_plan_mode(true).is_err());
-    assert!(session.set_plan_mode(false).is_ok());
     assert!(
         session
             .set_permission_mode(PermissionMode::new("custom-mode"))

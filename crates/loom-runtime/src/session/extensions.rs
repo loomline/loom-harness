@@ -339,10 +339,6 @@ impl RuntimeSession {
             .collect()
     }
 
-    pub fn plan_contents(&self) -> Option<String> {
-        self.plan_state.as_ref().and_then(|plan| plan.contents())
-    }
-
     pub fn main_scope(&self) -> AbiExecutionScope {
         let metadata = self
             .hook_config

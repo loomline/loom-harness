@@ -64,7 +64,6 @@ impl EmbeddingBuilder {
             capabilities.ui_rich_documents = false;
             capabilities.ui_resources = false;
         }
-        capabilities.plan = self.hooks.plan_state.is_some();
         for mode in &self.custom_permission_modes {
             capabilities = capabilities.with_permission_mode(mode.clone());
         }

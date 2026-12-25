@@ -279,13 +279,6 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
         ),
     );
     add(
-        "SessionPlanState",
-        object(
-            &["active"],
-            vec![("active", boolean()), ("contents", string())],
-        ),
-    );
-    add(
         "SessionInfo",
         object(
             &[],
@@ -294,7 +287,6 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("model", string()),
                 ("permission_mode", string()),
                 ("thinking_level", string()),
-                ("plan", reference("SessionPlanState")),
                 ("context", reference("ContextUsage")),
                 ("metadata", json!({ "type": "object" })),
             ],

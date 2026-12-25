@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use loom_app_server::{BackendRequest, PlanState, SessionBackend};
+use loom_app_server::{BackendRequest, SessionBackend};
 use loom_coding_agent::app_server::app_server_factory;
 use loom_coding_agent::config::{Config, ModelOverride};
 use loom_coding_agent::session::CodingSession;
@@ -246,39 +246,15 @@ async fn backend_fork_summarizes_abandoned_tail_and_handles_current_leaf() {
 }
 
 #[tokio::test]
-async fn backend_plan_queries_and_toggles_plan_mode_with_contents() {
+async fn coding_session_toggles_plan_mode_with_contents() {
     let (_dir, workspace) = make_workspace();
-    let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let mut backend = make_backend(&workspace, provider, None, None);
-
-    assert_eq!(
-        backend.plan(None).await.unwrap(),
-        PlanState {
-            active: false,
-            contents: None,
-        }
-    );
-    assert!(backend.plan(Some(true)).await.unwrap().active);
-    assert!(backend.plan(None).await.unwrap().active);
-
-    let session_id = backend.session_id();
-    let plan_path = workspace
-        .join(".loom")
-        .join("plans")
-        .join(format!("{session_id}.md"));
-    std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
-    std::fs::write(&plan_path, "# plan\nstep").unwrap();
-    let state = backend.plan(None).await.unwrap();
-    assert!(state.active);
-    assert_eq!(state.contents.as_deref(), Some("# plan\nstep"));
-    assert!(!backend.plan(Some(false)).await.unwrap().active);
-
     let mut session = CodingSession::new_with_provider(
         &workspace,
         test_config(None, None),
         Arc::new(ScriptedProvider::new(vec![])),
     )
     .unwrap();
+    assert!(!session.is_plan_mode());
     session.set_plan_mode(true);
     assert!(session.is_plan_mode());
     let direct_plan = session.plan_path().to_path_buf();
@@ -312,7 +288,6 @@ async fn backend_session_info_thinking_and_context_usage() {
     assert_eq!(info.model.as_deref(), Some("test-model"));
     assert_eq!(info.permission_mode.as_deref(), Some("default"));
     assert_eq!(info.thinking_level, None);
-    assert!(!info.plan.as_ref().expect("plan state").active);
     assert_eq!(info.context, None);
 
     backend.set_thinking_level("high").await.unwrap();

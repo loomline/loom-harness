@@ -182,13 +182,6 @@ pub enum Modal {
         /// Load error shown in the dialog while leaving it open.
         error: Option<String>,
     },
-    /// Read-only plan viewer.
-    PlanView {
-        /// Latest plan contents from `SessionPlanState::contents`.
-        contents: Option<String>,
-        /// Top line offset.
-        scroll: usize,
-    },
     /// Scrollable information dialog used for help and usage reports.
     Info {
         /// Dialog title.

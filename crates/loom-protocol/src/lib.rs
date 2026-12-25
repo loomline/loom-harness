@@ -28,8 +28,8 @@ pub use codec::{
 pub use codec::{read_frame, write_frame};
 pub use events::{
     ContextUsage, ExtensionStateLevel, ExtensionStateSnapshot, ExtensionStateStatus, MessageDelta,
-    SessionEvent, SessionEventParams, SessionInfo, SessionPlanState, SessionUsageSummary,
-    ToolUpdate, TruncatedOutput,
+    SessionEvent, SessionEventParams, SessionInfo, SessionUsageSummary, ToolUpdate,
+    TruncatedOutput,
 };
 pub use jsonrpc::{
     Incoming, JSONRPC_VERSION, Notification, Request, RequestId, Response, RpcError,
@@ -45,10 +45,10 @@ pub use params::{
     PromptContent, ResourceReloadParams, ServerCapabilities, ServerInfo, SessionCancelParams,
     SessionCompactParams, SessionContinueParams, SessionCreateParams, SessionDeleteParams,
     SessionForkParams, SessionHistoryParams, SessionListParams, SessionLoadParams,
-    SessionPlanParams, SessionPromptParams, SessionReadParams, SessionResumeParams,
-    SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
-    SessionSetThinkingParams, SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams,
-    SessionUnsubscribeParams, StreamingBehavior, StreamingCapabilities, WorkspaceInfo,
+    SessionPromptParams, SessionReadParams, SessionResumeParams, SessionSetModelParams,
+    SessionSetNameParams, SessionSetPermissionModeParams, SessionSetThinkingParams,
+    SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams,
+    StreamingBehavior, StreamingCapabilities, WorkspaceInfo,
 };
 pub use results::{
     ActiveBackgroundWork, ActiveTurn, ArtifactReadResult, AttachmentAbortResult,
@@ -61,10 +61,10 @@ pub use results::{
     ResourceDiagnosticInfo, ResourceReloadResult, SNAPSHOT_MESSAGE_LIMIT, SessionCancelResult,
     SessionCompactResult, SessionContinueResult, SessionDeleteResult, SessionForkResult,
     SessionHistoryResult, SessionIdResult, SessionListEntry, SessionListResult, SessionLoadResult,
-    SessionPlanResult, SessionPromptResult, SessionReadResult, SessionRelationship,
-    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
-    SessionSetThinkingResult, SessionStatus, SessionSubscribeResult, SessionSwitchLeafResult,
-    SessionTreeNode, SessionTreeResult, SessionUnsubscribeResult, Snapshot, SnapshotMessage,
+    SessionPromptResult, SessionReadResult, SessionRelationship, SessionSetModelResult,
+    SessionSetNameResult, SessionSetPermissionModeResult, SessionSetThinkingResult, SessionStatus,
+    SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult,
+    SessionUnsubscribeResult, Snapshot, SnapshotMessage,
 };
 pub use subsession::{SubsessionDescriptor, SubsessionPhase, SubsessionState};
 pub use triggers::{TriggerGroup, TriggerItem, TriggerKind, TriggerListParams, TriggerListResult};
