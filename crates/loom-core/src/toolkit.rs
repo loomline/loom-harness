@@ -49,20 +49,20 @@ pub struct SearchOutcome {
 /// Shared activation state. Holds only names/groups, never tool or Toolkit
 /// handles, so tool search implementations can hold a `Toolkit` without
 /// forming an `Arc` cycle.
-struct SharedActivation {
-    active_groups: HashSet<String>,
+pub(crate) struct SharedActivation {
+    pub(crate) active_groups: HashSet<String>,
     /// Tools activated individually through `activate_tool`, search, or a
     /// loadout namespace activation.
-    extra_active: HashSet<String>,
+    pub(crate) extra_active: HashSet<String>,
     /// Sticky append-only activation order for prompt-cache prefix stability:
     /// initial active tools are recorded in catalog order, and newly activated
     /// tools are appended to the tail rather than reinserted into earlier
     /// registration slots.
-    activation_order: Vec<String>,
+    pub(crate) activation_order: Vec<String>,
 }
 
 impl SharedActivation {
-    fn record_activated(&mut self, name: &str) {
+    pub(crate) fn record_activated(&mut self, name: &str) {
         if !self
             .activation_order
             .iter()
@@ -75,7 +75,7 @@ impl SharedActivation {
 
 /// Narrow-only policy overlay produced by applying a loadout.
 #[derive(Clone)]
-struct LoadoutOverlay {
+pub(crate) struct LoadoutOverlay {
     ceiling: BTreeSet<String>,
     denied: BTreeSet<String>,
     enabled: BTreeSet<String>,
@@ -99,24 +99,24 @@ fn metadata_lines(groups: &[ToolGroup]) -> String {
 }
 
 #[derive(Clone)]
-struct ToolEntry {
-    tool: Arc<dyn Tool>,
-    origin: ToolOrigin,
+pub(crate) struct ToolEntry {
+    pub(crate) tool: Arc<dyn Tool>,
+    pub(crate) origin: ToolOrigin,
 }
 
 /// Dynamically registered tools and groups shared across derived views
 /// (`with_tool`, `apply_loadout`, `Clone`) so lazy loaders can register groups
 /// mid-turn and have them visible immediately on the next model turn.
-struct DynamicCatalog {
-    entries: Vec<ToolEntry>,
+pub(crate) struct DynamicCatalog {
+    pub(crate) entries: Vec<ToolEntry>,
     /// Maps dynamic tool name to the group that originally registered it, so
     /// re-registering the same group can update its own tools without
     /// clobbering tools registered by another dynamic group.
-    entry_groups: HashMap<String, String>,
-    groups: Vec<ToolGroup>,
+    pub(crate) entry_groups: HashMap<String, String>,
+    pub(crate) groups: Vec<ToolGroup>,
     /// Monotonic generation bumped only when an active tool is removed,
     /// replaced with a changed schema/description/origin, or reordered (C9).
-    catalog_generation: AtomicU64,
+    pub(crate) catalog_generation: AtomicU64,
 }
 
 impl Default for DynamicCatalog {
@@ -130,7 +130,7 @@ impl Default for DynamicCatalog {
     }
 }
 
-type ActiveToolFingerprint = (String, String, serde_json::Value, ToolOrigin);
+pub(crate) type ActiveToolFingerprint = (String, String, serde_json::Value, ToolOrigin);
 
 fn active_group_fingerprints(
     entries: &[ToolEntry],
@@ -205,16 +205,16 @@ fn active_group_member_order(
 pub struct Toolkit {
     /// Immutable base entries for this view so `with_tool` /
     /// `with_replaced_tool` remain pure derivations over sibling views.
-    entries: Vec<ToolEntry>,
+    pub(crate) entries: Vec<ToolEntry>,
     /// Immutable base groups for this view.
-    groups: Vec<ToolGroup>,
-    dynamic: Arc<RwLock<DynamicCatalog>>,
-    shared: Arc<Mutex<SharedActivation>>,
-    overlay: Option<Arc<LoadoutOverlay>>,
+    pub(crate) groups: Vec<ToolGroup>,
+    pub(crate) dynamic: Arc<RwLock<DynamicCatalog>>,
+    pub(crate) shared: Arc<Mutex<SharedActivation>>,
+    pub(crate) overlay: Option<Arc<LoadoutOverlay>>,
     /// View-local generation bump count for pure derivations such as
     /// `with_replaced_tool` that replace an active tool without mutating
     /// sibling views.
-    local_generation_bumps: u64,
+    pub(crate) local_generation_bumps: u64,
 }
 
 impl Toolkit {
@@ -302,7 +302,7 @@ impl Toolkit {
 
     /// Snapshot merged entries and groups, releasing the `dynamic` read lock
     /// before any caller acquires `shared` or runs user callbacks.
-    fn snapshot_catalog(&self) -> (Vec<ToolEntry>, Vec<ToolGroup>) {
+    pub(crate) fn snapshot_catalog(&self) -> (Vec<ToolEntry>, Vec<ToolGroup>) {
         let dynamic = self.dynamic.read().unwrap_or_else(|e| e.into_inner());
         let mut base_names: HashSet<&str> = HashSet::with_capacity(self.entries.len());
         let mut entries = Vec::with_capacity(self.entries.len() + dynamic.entries.len());
@@ -583,7 +583,7 @@ impl Toolkit {
         }
     }
 
-    fn entry_active(
+    pub(crate) fn entry_active(
         groups: &[ToolGroup],
         entry: &ToolEntry,
         shared: &SharedActivation,

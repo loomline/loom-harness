@@ -98,9 +98,6 @@ impl CodingCompactionHandler {
         if entry.is_none() {
             return Ok(None);
         }
-        if cancel.is_cancelled() {
-            return Err(LoomError::cancel());
-        }
         let session = self.store.load(&self.session_id)?;
         Ok(Some(session.project()?))
     }

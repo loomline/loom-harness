@@ -330,3 +330,409 @@ async fn runtime_backend_turn_two_accepts_and_delivers_steer_after_turn_one() {
         vec![ContentBlock::text("turn two steer")]
     );
 }
+
+struct PrefixInputHook;
+
+#[async_trait]
+impl Hook for PrefixInputHook {
+    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+        for block in &mut input.content {
+            if let ContentBlock::Text { text } = block {
+                *text = format!("[tx:{text}]");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn multi_steer_cancel_mid_delivery_requeues_remaining_steer_without_double_transform() {
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant_text("t1"))],
+        vec![ModelEvent::Message(Message::assistant_text("t2"))],
+    ]));
+    let mut config = custom_provider_config("openai", "anthropic", &["model-a"]);
+    config.model = Some("model-a".to_string());
+    config.permission_mode = Some("bypass".to_string());
+    let resolved = env.resolved(&config, "model-a");
+    let mut hooks = RuntimeHooks::new();
+    hooks.hooks.add(Arc::new(PrefixInputHook));
+    let mut session = RuntimeSession::new(
+        env.paths(),
+        config,
+        resolved,
+        Some(provider.clone()),
+        env.options().without_extensions(),
+        hooks,
+    )
+    .unwrap();
+
+    let steer = session.prepare_turn_steering();
+    assert!(steer.steer("first"));
+    assert!(steer.steer("second"));
+
+    let cancel = CancellationToken::new();
+    let cancel_in_cb = cancel.clone();
+    let mut saw_turn_two = false;
+    let reason = session
+        .run_turn("start", cancel, &mut |event| match event {
+            loom_core::AgentEvent::TurnStart { turn: 2 } => saw_turn_two = true,
+            loom_core::AgentEvent::MessageEnd { message }
+                if saw_turn_two && *message == Message::user("[tx:first]") =>
+            {
+                cancel_in_cb.cancel();
+            }
+            _ => {}
+        })
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Cancelled);
+
+    let undelivered = session.drain_undelivered_steers();
+    assert_eq!(
+        undelivered,
+        vec![AgentInput::text("second")],
+        "undelivered second steer must be raw pre-transform input in FIFO order"
+    );
+
+    let projected_after_cancel: Vec<String> = session
+        .project()
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| {
+            m.content
+                .into_iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect();
+    assert_eq!(
+        projected_after_cancel,
+        vec!["[tx:start]", "[tx:first]"],
+        "s1 must be persisted once and s2 must not be persisted before delivery"
+    );
+
+    let next_reason = session
+        .run_turn(
+            undelivered[0].clone(),
+            CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(next_reason, AgentEndReason::Completed);
+
+    let projected_final: Vec<String> = session
+        .project()
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| {
+            m.content
+                .into_iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect();
+    assert_eq!(
+        projected_final,
+        vec!["[tx:start]", "[tx:first]", "[tx:second]"],
+        "re-queued s2 must be transformed once and delivered without duplicating s1"
+    );
+}
+
+struct ClaimOrEmptyAndTransformHook;
+
+#[async_trait]
+impl Hook for ClaimOrEmptyAndTransformHook {
+    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+        let joined = input
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        if joined == "drop-me" {
+            input.content.clear();
+            return Ok(());
+        }
+        for block in &mut input.content {
+            if let ContentBlock::Text { text } = block {
+                *text = format!("tx:{text}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn claim_input(
+        &self,
+        input: &AgentInput,
+    ) -> Result<Option<loom_core::InputClaimed>, LoomError> {
+        let joined = input
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        if joined == "tx:ping" || joined == "tx:claim-user" {
+            return Ok(Some(loom_core::InputClaimed { message: None }));
+        }
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn claimed_and_emptied_steers_prune_router_in_flight_and_preserve_origin_and_pending_flag() {
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant_text("t1"))],
+        vec![ModelEvent::Message(Message::assistant_text("t2"))],
+        vec![ModelEvent::Message(Message::assistant_text("t3"))],
+    ]));
+    let mut config = custom_provider_config("openai", "anthropic", &["model-a"]);
+    config.model = Some("model-a".to_string());
+    config.permission_mode = Some("bypass".to_string());
+    let resolved = env.resolved(&config, "model-a");
+    let mut hooks = RuntimeHooks::new();
+    hooks.hooks.add(Arc::new(ClaimOrEmptyAndTransformHook));
+    let mut session = RuntimeSession::new(
+        env.paths(),
+        config,
+        resolved,
+        Some(provider.clone()),
+        env.options().without_extensions(),
+        hooks,
+    )
+    .unwrap();
+
+    // Case 1: Extension steer "ping" (claimed by claim_input) + emptied steer
+    // "drop-me" followed by a transformed User steer "real-user". The User
+    // steer must NOT be misattributed to the orphaned Extension entry.
+    let steer = session.prepare_turn_steering();
+    assert!(steer.steer_extension("ping"));
+    assert!(steer.steer("drop-me"));
+    assert!(steer.steer("real-user"));
+
+    let reason = session
+        .run_turn("start", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Completed);
+
+    let persisted_users: Vec<String> = session
+        .project()
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| {
+            m.content
+                .into_iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect();
+    assert_eq!(
+        persisted_users,
+        vec!["tx:start", "tx:real-user"],
+        "transformed User steer after claimed Extension steer must persist as User"
+    );
+
+    // Case 2: Claimed User steer clears pending_flag immediately on turn 2
+    // before the model call completes, and a claimed Extension "ping" does NOT
+    // consume a subsequent cancelled User "ping".
+    let pending_flag = Arc::new(AtomicBool::new(false));
+    let router = loom_runtime::session::SteerRouter::new(Some(pending_flag.clone()));
+    let provider2 = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant_text("a1"))],
+        vec![ModelEvent::Message(Message::assistant_text("a2"))],
+    ]));
+    let mut core_hooks = loom_core::HookRegistry::new();
+    core_hooks.add(Arc::new(ClaimOrEmptyAndTransformHook));
+    let agent = loom_core::Agent::builder(provider2, "m")
+        .hooks(core_hooks)
+        .build();
+    let cancel = CancellationToken::new();
+    let (mut run, core_steer) = agent.start(vec![], "go", cancel.clone()).unwrap();
+    router.attach(core_steer);
+    assert!(router.steer_with_origin(
+        AgentInput::text("claim-user"),
+        loom_runtime::session::SteerOrigin::User
+    ));
+    assert!(pending_flag.load(Ordering::SeqCst));
+    let mut saw_t2_assistant_start = false;
+    while let Some(ev) = futures::StreamExt::next(&mut run).await {
+        if matches!(&ev, loom_core::AgentEvent::TurnStart { turn: 2 }) {
+            router.sync_from_core();
+        }
+        if matches!(&ev, loom_core::AgentEvent::MessageStart { message } if message.role == Role::Assistant)
+            && !saw_t2_assistant_start
+        {
+            // Turn 1 assistant start still has pending_flag true; turn 2 clears it.
+            saw_t2_assistant_start = true;
+        } else if matches!(&ev, loom_core::AgentEvent::MessageStart { message } if message.role == Role::Assistant)
+        {
+            router.sync_from_core();
+            assert!(
+                !pending_flag.load(Ordering::SeqCst),
+                "claimed user steer must clear pending_flag before turn 2 model call"
+            );
+        }
+    }
+    router.close_and_stash();
+    assert!(!pending_flag.load(Ordering::SeqCst));
+
+    // Case 3: Claimed Extension steer "ping" followed by a cancelled User steer
+    // with the identical text "ping" must preserve the User steer in
+    // undelivered instead of dropping it against the orphaned Extension entry.
+    struct ClaimFirstPingThenCancelHook {
+        calls: std::sync::atomic::AtomicUsize,
+        cancel: CancellationToken,
+    }
+    #[async_trait]
+    impl Hook for ClaimFirstPingThenCancelHook {
+        async fn claim_input(
+            &self,
+            input: &AgentInput,
+        ) -> Result<Option<loom_core::InputClaimed>, LoomError> {
+            let text = input
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("");
+            if text == "ping" {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Claim the Extension "ping", then cancel before the User "ping".
+                    self.cancel.cancel();
+                    return Ok(Some(loom_core::InputClaimed { message: None }));
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    let router3 = loom_runtime::session::SteerRouter::new(None);
+    let cancel3 = CancellationToken::new();
+    let mut hooks3 = loom_core::HookRegistry::new();
+    hooks3.add(Arc::new(ClaimFirstPingThenCancelHook {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        cancel: cancel3.clone(),
+    }));
+    let provider3 = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant_text("a1"))],
+        vec![ModelEvent::Message(Message::assistant_text("a2"))],
+    ]));
+    let agent3 = loom_core::Agent::builder(provider3, "m")
+        .hooks(hooks3)
+        .build();
+    let (mut run3, core_steer3) = agent3.start(vec![], "go", cancel3).unwrap();
+    router3.attach(core_steer3);
+    assert!(router3.steer_with_origin(
+        AgentInput::text("ping"),
+        loom_runtime::session::SteerOrigin::Extension
+    ));
+    assert!(router3.steer_with_origin(
+        AgentInput::text("ping"),
+        loom_runtime::session::SteerOrigin::User
+    ));
+    while futures::StreamExt::next(&mut run3).await.is_some() {}
+    drop(run3);
+
+    let undelivered3 = router3.close_and_drain_undelivered();
+    assert_eq!(
+        undelivered3,
+        vec![AgentInput::text("ping")],
+        "cancelled User 'ping' after claimed Extension 'ping' must be preserved in undelivered"
+    );
+}
+
+#[tokio::test]
+async fn closing_router_while_steers_are_in_flight_preserves_fifo_arrival_order_and_pending_flag() {
+    let pending_flag = Arc::new(AtomicBool::new(false));
+    let router = loom_runtime::session::SteerRouter::new(Some(pending_flag.clone()));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant_text("t1"))],
+        vec![ModelEvent::Message(Message::assistant_text("t2"))],
+    ]));
+    let agent = loom_core::Agent::builder(provider, "m").build();
+    let (mut run, core_steer) = agent
+        .start(vec![], "start", CancellationToken::new())
+        .unwrap();
+    router.attach(core_steer);
+    assert!(router.steer_with_origin(
+        AgentInput::text("s1"),
+        loom_runtime::session::SteerOrigin::User
+    ));
+    assert!(router.steer_with_origin(
+        AgentInput::text("s2"),
+        loom_runtime::session::SteerOrigin::User
+    ));
+
+    // Step until turn 2 emits MessageStart("s1"), so [s1, s2] are in-flight in
+    // loom-core and not yet acknowledged.
+    let mut saw_t2 = false;
+    while let Some(event) = futures::StreamExt::next(&mut run).await {
+        match event {
+            loom_core::AgentEvent::TurnStart { turn: 2 } => saw_t2 = true,
+            loom_core::AgentEvent::MessageStart { message }
+                if saw_t2 && message == Message::user("s1") =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // Enqueue s3 into core_steer.queue while [s1, s2] are in-flight, then close
+    // the router BEFORE dropping `run`.
+    assert!(router.steer_with_origin(
+        AgentInput::text("s3"),
+        loom_runtime::session::SteerOrigin::User
+    ));
+    router.close_and_stash();
+    assert!(
+        pending_flag.load(Ordering::SeqCst),
+        "pending_flag must stay true while in-flight/stashed user steers exist"
+    );
+
+    // Dropping `run` requeues [s1, s2] into core_steer.
+    drop(run);
+    let drained = router.close_and_drain_undelivered();
+    assert_eq!(
+        drained,
+        vec![
+            AgentInput::text("s1"),
+            AgentInput::text("s2"),
+            AgentInput::text("s3"),
+        ],
+        "earlier in-flight steers must precede later queued steers in exact FIFO order"
+    );
+    assert!(
+        !pending_flag.load(Ordering::SeqCst),
+        "pending_flag must clear after all undelivered steers are drained"
+    );
+}

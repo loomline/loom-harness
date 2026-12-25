@@ -645,3 +645,236 @@ fn tool_search_excludes_overlay_denied_and_hidden_declaration_tools() {
     assert_eq!(outcome.newly_active_tools, vec!["alpha_allowed"]);
     assert_eq!(outcome.total_matches, 1);
 }
+
+#[test]
+fn migrate_state_preserves_activation_order_dynamic_groups_and_monotonic_generation() {
+    let base = || -> Vec<Arc<dyn Tool>> {
+        vec![
+            Arc::new(TestTool::new("base_tool", "base tool")),
+            Arc::new(DeferredTestTool::new("alpha_deferred", "alpha deferred")),
+            Arc::new(DeferredTestTool::new("zeta_deferred", "zeta deferred")),
+            Arc::new(DeferredTestTool::new("mid_deferred", "mid deferred")),
+        ]
+    };
+    let mut previous = Toolkit::new(base(), vec![]);
+    assert_eq!(previous.activate_tool("zeta_deferred"), Ok(true));
+    assert_eq!(previous.activate_tool("alpha_deferred"), Ok(true));
+    let dyn_group = ToolGroup::new("dyn_ops", "dynamic ops", ["dyn_tool"], true);
+    previous.register_dynamic_group(
+        dyn_group,
+        vec![(
+            Arc::new(TestTool::new("dyn_tool", "dynamic tool")),
+            loom_core::ToolOrigin::Builtin,
+        )],
+    );
+    let gen_before = previous.bump_catalog_generation();
+    assert_eq!(gen_before, 2);
+    assert_eq!(
+        definition_names(&previous),
+        vec!["base_tool", "zeta_deferred", "alpha_deferred", "dyn_tool"]
+    );
+
+    let rebuilt = Toolkit::new(base(), vec![]);
+    rebuilt.migrate_state_from(&previous);
+
+    assert_eq!(
+        definition_names(&rebuilt),
+        vec!["base_tool", "zeta_deferred", "alpha_deferred", "dyn_tool"],
+        "sticky activation order and dynamic tools must survive rebuild unchanged"
+    );
+    assert!(
+        rebuilt.groups().iter().any(|g| g.name == "dyn_ops"),
+        "dynamic tool groups must survive rebuild"
+    );
+    assert_eq!(
+        rebuilt.catalog_generation(),
+        gen_before,
+        "identical active tool prefix must not bump catalog_generation"
+    );
+}
+
+#[test]
+fn migrate_state_prunes_removed_and_revoked_tools_and_bumps_generation() {
+    let mut previous = Toolkit::new(
+        vec![
+            Arc::new(TestTool::new("base_tool", "base tool")),
+            Arc::new(DeferredTestTool::new("zeta_deferred", "zeta deferred")),
+            Arc::new(DeferredTestTool::new("alpha_deferred", "alpha deferred")),
+        ],
+        vec![ToolGroup::new("opt_group", "optional", ["opt_tool"], true)],
+    );
+    assert_eq!(previous.activate_tool("zeta_deferred"), Ok(true));
+    assert_eq!(previous.activate_tool("alpha_deferred"), Ok(true));
+    assert_eq!(previous.deactivate_group("opt_group"), Ok(true));
+    previous.register_dynamic_group(
+        ToolGroup::new("dyn_ops", "dynamic ops", ["dyn_keep", "dyn_revoke"], true),
+        vec![
+            (
+                Arc::new(TestTool::new("dyn_keep", "kept dynamic tool")),
+                loom_core::ToolOrigin::Extension("ext-keep".to_string()),
+            ),
+            (
+                Arc::new(TestTool::new("dyn_revoke", "revoked dynamic tool")),
+                loom_core::ToolOrigin::Extension("ext-revoked".to_string()),
+            ),
+        ],
+    );
+    let gen_before = previous.bump_catalog_generation();
+
+    // Rebuild without `zeta_deferred` and with policy denying `dyn_revoke`.
+    let rebuilt = Toolkit::new(
+        vec![
+            Arc::new(TestTool::new("base_tool", "base tool")),
+            Arc::new(DeferredTestTool::new("alpha_deferred", "alpha deferred")),
+        ],
+        vec![ToolGroup::new("opt_group", "optional", ["opt_tool"], true)],
+    );
+    rebuilt.migrate_state_from_filtered(&previous, |name, _origin| name != "dyn_revoke");
+
+    assert_eq!(
+        definition_names(&rebuilt),
+        vec!["base_tool", "alpha_deferred", "dyn_keep"],
+        "removed base tools and revoked dynamic tools must be pruned while preserving order of survivors"
+    );
+    assert!(
+        rebuilt.origin_of("dyn_revoke").is_none(),
+        "revoked dynamic tool must not exist in rebuilt catalog"
+    );
+    assert!(
+        !rebuilt.active_groups().iter().any(|g| g == "opt_group"),
+        "explicitly deactivated default-active group must stay deactivated across rebuild"
+    );
+    assert_eq!(
+        rebuilt.catalog_generation(),
+        gen_before + 1,
+        "pruning active tools must monotonically bump catalog_generation"
+    );
+}
+
+#[test]
+fn migrate_state_prunes_superseded_dynamic_group_entries_when_promoted_to_base_group() {
+    let mut previous = Toolkit::new(
+        vec![Arc::new(TestTool::new("base_tool", "base tool"))],
+        vec![],
+    );
+    // Register an inactive dynamic group containing tool_a and tool_b.
+    previous.register_dynamic_group(
+        ToolGroup::new("ops", "ops group", ["tool_a", "tool_b"], false),
+        vec![
+            (
+                Arc::new(TestTool::new("tool_a", "a")),
+                loom_core::ToolOrigin::Mcp("srv".to_string()),
+            ),
+            (
+                Arc::new(TestTool::new("tool_b", "b")),
+                loom_core::ToolOrigin::Mcp("srv".to_string()),
+            ),
+        ],
+    );
+    assert!(!previous.is_tool_active("tool_b"));
+
+    // Promote "ops" to a base group that now only defines tool_a.
+    let rebuilt_inactive = Toolkit::new(
+        vec![
+            Arc::new(TestTool::new("base_tool", "base tool")),
+            Arc::new(TestTool::new("tool_a", "a")),
+        ],
+        vec![ToolGroup::new("ops", "ops group", ["tool_a"], false)],
+    );
+    rebuilt_inactive.migrate_state_from(&previous);
+    assert!(
+        rebuilt_inactive.origin_of("tool_b").is_none(),
+        "dropped member of superseded dynamic group must not leak into rebuilt catalog"
+    );
+    assert!(
+        !rebuilt_inactive.is_tool_active("tool_b"),
+        "dropped member of superseded dynamic group must not escalate into an active Direct tool"
+    );
+
+    // Also verify generation bumps when the superseded group was active.
+    assert_eq!(previous.activate_group("ops"), Ok(true));
+    assert!(previous.is_tool_active("tool_b"));
+    let gen_before = previous.bump_catalog_generation();
+    let rebuilt_active = Toolkit::new(
+        vec![
+            Arc::new(TestTool::new("base_tool", "base tool")),
+            Arc::new(TestTool::new("tool_a", "a")),
+        ],
+        vec![ToolGroup::new("ops", "ops group", ["tool_a"], false)],
+    );
+    rebuilt_active.migrate_state_from(&previous);
+    assert!(rebuilt_active.origin_of("tool_b").is_none());
+    assert_eq!(
+        rebuilt_active.catalog_generation(),
+        gen_before + 1,
+        "dropping a previously active tool from a promoted base group must bump catalog_generation"
+    );
+}
+
+#[test]
+fn migrate_state_preserves_deactivated_default_group_when_previous_has_no_active_tools() {
+    // Also cover the prev_gen == 1 case (inactive group in previous rebuilt
+    // with default_active = true), which previously hit the early-return guard.
+    let previous_gen1 = Toolkit::new(
+        vec![Arc::new(TestTool::new("only_tool", "only tool"))],
+        vec![ToolGroup::new("solo", "solo group", ["only_tool"], false)],
+    );
+    assert_eq!(previous_gen1.catalog_generation(), 1);
+    assert!(previous_gen1.active_tools().is_empty());
+
+    let rebuilt_gen1 = Toolkit::new(
+        vec![Arc::new(TestTool::new("only_tool", "only tool"))],
+        vec![ToolGroup::new("solo", "solo group", ["only_tool"], true)],
+    );
+    rebuilt_gen1.migrate_state_from(&previous_gen1);
+    assert!(
+        !rebuilt_gen1.active_groups().iter().any(|g| g == "solo"),
+        "inactive known group must stay inactive even when previous had no active tools and gen == 1"
+    );
+    assert!(rebuilt_gen1.active_tools().is_empty());
+
+    let previous = Toolkit::new(
+        vec![Arc::new(TestTool::new("only_tool", "only tool"))],
+        vec![ToolGroup::new("solo", "solo group", ["only_tool"], true)],
+    );
+    assert!(previous.is_tool_active("only_tool"));
+    assert_eq!(previous.deactivate_group("solo"), Ok(true));
+    assert!(previous.active_tools().is_empty());
+
+    let rebuilt = Toolkit::new(
+        vec![Arc::new(TestTool::new("only_tool", "only tool"))],
+        vec![ToolGroup::new("solo", "solo group", ["only_tool"], true)],
+    );
+    rebuilt.migrate_state_from(&previous);
+    assert!(
+        !rebuilt.active_groups().iter().any(|g| g == "solo"),
+        "deactivated default_active group must not resurrect when previous has no active tools"
+    );
+    assert!(rebuilt.active_tools().is_empty());
+}
+
+#[test]
+fn migrate_state_never_decreases_catalog_generation_with_local_bumps() {
+    let previous = Toolkit::new(vec![Arc::new(TestTool::new("alpha", "alpha v1"))], vec![]);
+    assert_eq!(previous.catalog_generation(), 1);
+
+    let base = Toolkit::new(vec![Arc::new(TestTool::new("alpha", "alpha v1"))], vec![]);
+    // Create a derived view with local_generation_bumps = 2 while shared
+    // dynamic.catalog_generation starts at 1 (total = 3).
+    let derived1 = base.with_replaced_tool(Arc::new(TestTool::new("alpha", "alpha v2")));
+    let derived2 = derived1.with_replaced_tool(Arc::new(TestTool::new("alpha", "alpha v3")));
+    let sibling_before = base.catalog_generation();
+    let derived_before = derived2.catalog_generation();
+    assert_eq!(sibling_before, 1);
+    assert_eq!(derived_before, 3);
+
+    derived2.migrate_state_from(&previous);
+    assert!(
+        base.catalog_generation() >= sibling_before,
+        "migrating onto a derived view must never decrease shared catalog_generation below 1"
+    );
+    assert!(
+        derived2.catalog_generation() >= derived_before,
+        "migrating onto a derived view with local bumps must never decrease its catalog_generation"
+    );
+}

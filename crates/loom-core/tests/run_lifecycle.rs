@@ -388,3 +388,40 @@ fn try_steer_with_skips_builder_once_closed() {
     assert_eq!(called, 1, "builder must not run when steering is closed");
     drop(run);
 }
+
+#[test]
+fn dropping_drained_run_handle_does_not_clear_in_flight_for_subsequent_run() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant_text("first"))],
+        vec![ModelEvent::Message(Message::assistant_text("second"))],
+    ]));
+    let agent = Agent::builder(provider, "m").build();
+
+    let (mut run1, _steer1) = agent
+        .start(vec![], "one", CancellationToken::new())
+        .expect("run1 starts");
+    // Drain run1 to None WITHOUT dropping run1 yet.
+    while block_on(run1.next()).is_some() {}
+
+    // Starting run2 succeeds because run1 released in_flight when drained to None.
+    let (run2, _steer2) = agent
+        .start(vec![], "two", CancellationToken::new())
+        .expect("run2 starts while drained run1 is still alive");
+
+    // Dropping the already-drained run1 must NOT clear agent.in_flight for run2!
+    drop(run1);
+
+    let err = agent
+        .start(vec![], "three", CancellationToken::new())
+        .err()
+        .expect("run3 must be rejected while run2 is still active");
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+
+    let events: Vec<AgentEvent> = block_on(run2.collect());
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+}

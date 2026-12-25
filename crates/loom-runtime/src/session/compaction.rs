@@ -293,6 +293,7 @@ impl CompactionHandler for AbiCompactionHandlerAdapter {
         let scope = (self.scope_provider)();
         let session_id = scope.session_id.clone();
         let session = self.store.load(&session_id)?;
+        let expected_leaf = session.leaf.clone();
         let messages = session.project()?;
         let tokens_before = estimate_messages_tokens(&messages);
         let boundary_id = session.current_path()?.last().map(|entry| entry.id.clone());
@@ -302,25 +303,33 @@ impl CompactionHandler for AbiCompactionHandlerAdapter {
             messages,
         };
         let result = self.handler.compact(request, &scope, cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
         let Some(compacted) = result.messages else {
             return Ok(None);
         };
         if let Some(boundary_id) = boundary_id {
-            self.store.append(
-                &session_id,
-                EntryKind::Compaction {
-                    summary: extract_compaction_summary(&compacted),
-                    replaces_up_to: boundary_id,
+            let summary = extract_compaction_summary(&compacted);
+            self.store.append_transaction(&session_id, &mut |latest| {
+                if cancel.is_cancelled() {
+                    return Err(LoomError::cancel());
+                }
+                if latest.leaf != expected_leaf {
+                    return Err(LoomError::session(
+                        "session changed during compaction; retry compaction",
+                    ));
+                }
+                Ok(Some(EntryKind::Compaction {
+                    summary: summary.clone(),
+                    replaces_up_to: boundary_id.clone(),
                     tokens_before: Some(tokens_before),
                     first_kept_entry_id: None,
-                },
-            )?;
+                }))
+            })?;
             if let Some(cache) = &self.skill_load_cache {
                 cache.clear();
             }
-        }
-        if cancel.is_cancelled() {
-            return Err(LoomError::cancel());
         }
         Ok(Some(compacted))
     }
@@ -459,23 +468,11 @@ impl RuntimeCompactionHandler {
         let Some(entry) = entry else {
             return Ok(None);
         };
-        // Clear cached skill reads immediately after the compaction entry is
-        // persisted, before any fallible reload or post-commit cancel check.
+        // Once the compaction entry is committed to the session store, always
+        // complete cache invalidation, re-projection, and completion hooks
+        // cleanly even if cancellation arrived after commit.
         if let Some(cache) = &self.skill_load_cache {
             cache.clear();
-        }
-        if cancel.is_cancelled() {
-            let error = LoomError::cancel();
-            if self.run_before_hook
-                && let Some(hooks) = &self.hooks
-            {
-                let _ = hooks
-                    .emit(&HookEvent::CompactFailed {
-                        error: error.message.clone(),
-                    })
-                    .await;
-            }
-            return Err(error);
         }
         let projected = match self.store.load(&self.session_id).and_then(|s| s.project()) {
             Ok(projected) => projected,
@@ -499,9 +496,7 @@ impl RuntimeCompactionHandler {
                 EntryKind::Compaction { summary, .. } => summary.len(),
                 _ => 0,
             };
-            let _ = hooks
-                .emit_with_cancel(&HookEvent::CompactAfter { summary_len }, cancel)
-                .await;
+            let _ = hooks.emit(&HookEvent::CompactAfter { summary_len }).await;
         }
         Ok(Some(projected))
     }

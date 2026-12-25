@@ -154,3 +154,165 @@ async fn send_message_reports_runtime_steer_and_resume_outcomes() {
     assert!(completed_twice, "resumed child run did not complete");
     assert_eq!(provider.request_count("child-model"), 3);
 }
+
+#[tokio::test]
+async fn subagent_turn_end_and_before_settle_injected_user_messages_persist_without_stealing_steers()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use loom_core::{
+        ContentBlock, ContextItem, ContextTrust, Hook, LoomError, MessageProvenance, Role,
+        TurnControl, TurnEndAction,
+    };
+
+    struct ChildBoundaryInjectHook {
+        turn_end_calls: AtomicUsize,
+        before_settle_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Hook for ChildBoundaryInjectHook {
+        async fn on_turn_end(
+            &self,
+            turn: usize,
+            _continuation_active: bool,
+        ) -> Result<TurnEndAction, LoomError> {
+            if turn == 1 && self.turn_end_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(TurnEndAction {
+                    items: vec![ContextItem::new(
+                        vec![ContentBlock::text("child turn-end note")],
+                        MessageProvenance {
+                            source: "hook:child_turn_end".to_string(),
+                            trust: ContextTrust::Trusted,
+                            kind: "turn_end_injection".to_string(),
+                        },
+                    )],
+                    control: TurnControl::Continue,
+                    reason: None,
+                    entries: Vec::new(),
+                });
+            }
+            Ok(TurnEndAction::default())
+        }
+
+        async fn before_settle(
+            &self,
+            continuation_active: bool,
+        ) -> Result<Option<TurnEndAction>, LoomError> {
+            if !continuation_active && self.before_settle_calls.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                return Ok(Some(TurnEndAction {
+                    items: vec![ContextItem::new(
+                        vec![ContentBlock::text("child before-settle note")],
+                        MessageProvenance {
+                            source: "hook:child_before_settle".to_string(),
+                            trust: ContextTrust::Trusted,
+                            kind: "settle_injection".to_string(),
+                        },
+                    )],
+                    control: TurnControl::ForceContinue,
+                    reason: Some("verify child output".to_string()),
+                    entries: Vec::new(),
+                }));
+            }
+            Ok(None)
+        }
+    }
+
+    let (_dir, ws) = workspace();
+    let mut config = test_config();
+    config.subagent.max_depth = Some(3);
+    add_child_model_definition(
+        &mut config,
+        "worker",
+        "child-model",
+        worker_definition("child-model"),
+    );
+    let provider = Arc::new(RoutingProvider::new());
+    provider.gate_next("child-model");
+    provider.push_text("child-model", "turn 1 reply");
+    provider.push_text("child-model", "turn 2 steered reply");
+    provider.push_text("child-model", "turn 3 settled reply");
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(&ws)));
+    let parent = store.create().unwrap();
+    let mut hooks = HookRegistry::new();
+    hooks.add(Arc::new(ChildBoundaryInjectHook {
+        turn_end_calls: AtomicUsize::new(0),
+        before_settle_calls: AtomicUsize::new(0),
+    }));
+    let context = make_host_context(
+        &ws,
+        store.clone(),
+        provider.clone() as Arc<dyn ModelProvider>,
+        parent.id.clone(),
+        config,
+        hooks,
+    );
+    let host = SubagentHost::new(context).unwrap();
+    let definition = host.resolve_definition("worker").unwrap();
+    let handle = host
+        .delegate_background(
+            ChildSessionSpec::new(parent.id.clone(), ChildSessionMode::Fresh)
+                .with_definition(definition)
+                .with_depth(1),
+            "child task",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let child_id = handle.child_session_id;
+    assert!(
+        wait_until(TIMEOUT, || provider.request_count("child-model") == 1).await,
+        "background child did not start"
+    );
+    // Queue a steer while turn 1 is active; on_turn_end injects a User message
+    // before turn 2 delivers the steer, and before_settle injects after turn 2.
+    assert_eq!(
+        host.send_message(&child_id, "child queued steer").unwrap(),
+        SendMessageOutcome::Sent
+    );
+    provider.release_gate("child-model");
+
+    let completed = wait_until(TIMEOUT, || {
+        status_records(&load_entries(&store, &parent.id))
+            .iter()
+            .any(|record| {
+                record["status"] == "completed"
+                    && record["child_session_id"].as_str() == Some(child_id.as_str())
+            })
+    })
+    .await;
+    assert!(completed, "child run did not complete");
+
+    let child_session = store.load(&child_id).unwrap();
+    let user_texts: Vec<String> = child_session
+        .project()
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| {
+            m.content
+                .into_iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect();
+    assert!(
+        user_texts.iter().any(|t| t == "child turn-end note"),
+        "child on_turn_end injected User message must be persisted: {user_texts:?}"
+    );
+    assert!(
+        user_texts.iter().any(|t| t == "child queued steer"),
+        "child queued steer must not be stolen by on_turn_end injection: {user_texts:?}"
+    );
+    assert!(
+        user_texts.iter().any(|t| t == "child before-settle note"),
+        "child before_settle injected User message must be persisted: {user_texts:?}"
+    );
+}

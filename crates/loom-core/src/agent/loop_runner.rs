@@ -29,6 +29,17 @@ use crate::toolkit::TurnToolkitGuard;
 
 use super::Agent;
 
+/// Ensures any unacknowledged in-flight steers are re-queued to the front of
+/// `SteerHandle` in FIFO order even when the run stream future is dropped
+/// mid-turn or between multi-steer `MessageStart`/`MessageEnd` yields.
+struct InFlightSteerGuard(SteerHandle);
+
+impl Drop for InFlightSteerGuard {
+    fn drop(&mut self) {
+        self.0.close_and_requeue_in_flight();
+    }
+}
+
 pub(super) fn run_agent_loop(
     agent: Agent,
     context: Vec<Message>,
@@ -39,6 +50,7 @@ pub(super) fn run_agent_loop(
     steering: SteerHandle,
 ) -> BoxStream<'static, AgentEvent> {
     Box::pin(async_stream::stream! {
+        let _in_flight_steer_guard = InFlightSteerGuard(steering.clone());
         let Agent {
             mut provider,
             tools,
@@ -152,8 +164,7 @@ pub(super) fn run_agent_loop(
         } else {
             None
         };
-        let mut pending_user_events: Vec<Message> = Vec::new();
-        let mut undelivered_steers: Vec<AgentInput> = Vec::new();
+        let mut pending_user_events: Vec<(u64, Message)> = Vec::new();
 
         let mut turn: usize = 0;
         let mut consecutive_continuations: usize = 0;
@@ -182,9 +193,8 @@ pub(super) fn run_agent_loop(
                 operation_id = inv_ref.operation_id.as_deref().unwrap_or(""),
             );
             if turn > 1 {
-                let drained = steering.drain_all();
-                undelivered_steers.extend(drained.iter().cloned());
-                for mut input in drained {
+                let drained = steering.drain_to_in_flight();
+                for (steer_id, mut input) in drained {
                     if let Err(e) = guard_hook(hooks.transform_input_with_cancel(&mut input, &cancel))
                         .instrument(turn_span.clone())
                         .await
@@ -195,25 +205,30 @@ pub(super) fn run_agent_loop(
                         yield AgentEvent::Error { error: e };
                         break 'run AgentEndReason::Error;
                     }
-                    if !input.is_empty() {
-                        match guard_hook(hooks.claim_input_with_cancel(&input, &cancel))
-                            .instrument(turn_span.clone())
-                            .await
-                        {
-                            Ok(Some(_)) => continue,
-                            Ok(None) => {}
-                            Err(e) => {
-                                if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
-                                    break 'run AgentEndReason::Cancelled;
-                                }
-                                yield AgentEvent::Error { error: e };
-                                break 'run AgentEndReason::Error;
-                            }
-                        }
-                        let message = input.to_user_message();
-                        messages.push(message.clone());
-                        pending_user_events.push(message);
+                    if input.is_empty() {
+                        steering.ack_discarded(steer_id);
+                        continue;
                     }
+                    match guard_hook(hooks.claim_input_with_cancel(&input, &cancel))
+                        .instrument(turn_span.clone())
+                        .await
+                    {
+                        Ok(Some(_)) => {
+                            steering.ack_discarded(steer_id);
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
+                                break 'run AgentEndReason::Cancelled;
+                            }
+                            yield AgentEvent::Error { error: e };
+                            break 'run AgentEndReason::Error;
+                        }
+                    }
+                    let message = input.to_user_message();
+                    messages.push(message.clone());
+                    pending_user_events.push((steer_id, message));
                 }
             }
 
@@ -388,14 +403,21 @@ pub(super) fn run_agent_loop(
                             yield AgentEvent::MessageEnd { message };
                         }
                     } else {
-                        for message in std::mem::take(&mut pending_user_events) {
+                        for (steer_id, message) in std::mem::take(&mut pending_user_events) {
+                            if cancel.is_cancelled() {
+                                break 'run AgentEndReason::Cancelled;
+                            }
                             yield AgentEvent::MessageStart {
                                 message: message.clone(),
                             };
+                            // Acknowledge synchronously before yielding MessageEnd
+                            // so dropping the stream right after MessageStart
+                            // still recovers this steer, while dropping right
+                            // after MessageEnd recovers only later steers.
+                            steering.ack_delivered(steer_id);
                             yield AgentEvent::MessageEnd { message };
                         }
                     }
-                    undelivered_steers.clear();
                     assistant = Some(PartialAssistant::default());
                     yield AgentEvent::MessageStart {
                         message: Message::assistant(Vec::new()),
@@ -453,9 +475,14 @@ pub(super) fn run_agent_loop(
                 let mut overflow_compacted = false;
 
                 'stream: loop {
-                    match next_or_cancel(&mut model_stream, &cancel, stream_owner)
-                        .instrument(model_span.clone())
-                        .await
+                    match next_or_cancel(
+                        &mut model_stream,
+                        &cancel,
+                        stream_owner,
+                        context_replaced_for_reprojection && !saw_assistant_content,
+                    )
+                    .instrument(model_span.clone())
+                    .await
                     {
                         NextEvent::Cancelled => break 'run AgentEndReason::Cancelled,
                         NextEvent::Panicked(error) => {
@@ -850,7 +877,7 @@ pub(super) fn run_agent_loop(
             continue 'run;
         };
 
-        steering.close_and_requeue(std::mem::take(&mut undelivered_steers));
+        steering.close_and_requeue_in_flight();
         if let Some(partial) = assistant.take() {
             let stop_reason = match &end_reason {
                 AgentEndReason::Cancelled => StopReason::Cancelled,

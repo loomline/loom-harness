@@ -389,7 +389,36 @@ pub(crate) async fn next_or_cancel(
     stream: &mut ModelStream,
     cancel: &CancellationToken,
     what: &str,
+    post_commit_compaction: bool,
 ) -> NextEvent {
+    if post_commit_compaction {
+        // Compaction has already committed and yielded `ContextReplaced`;
+        // finish draining post-commit cleanup (such as async `CompactAfter`
+        // hooks) to completion instead of aborting mid-await on cancellation.
+        let next_fut = AssertUnwindSafe(stream.next()).catch_unwind();
+        return match next_fut.await {
+            Ok(Some(event)) => {
+                if !cancel.is_cancelled() {
+                    return NextEvent::Event(event);
+                }
+                match event {
+                    ModelEvent::RetryEnd { .. }
+                    | ModelEvent::CompactionStart { .. }
+                    | ModelEvent::CompactionEnd { .. }
+                    | ModelEvent::ContextReplaced { .. } => NextEvent::Event(event),
+                    _ => NextEvent::Cancelled,
+                }
+            }
+            Ok(None) => {
+                if cancel.is_cancelled() {
+                    NextEvent::Cancelled
+                } else {
+                    NextEvent::Ended
+                }
+            }
+            Err(payload) => NextEvent::Panicked(panic_error(ErrorPhase::Stream, what, payload)),
+        };
+    }
     // When cancellation is already requested, still drain the lifecycle
     // notices a middleware may have queued to explain it (for example
     // `RetryEnd(Cancelled)` after `RetryStart`) so the event stream never
@@ -399,7 +428,9 @@ pub(crate) async fn next_or_cancel(
         futures::pin_mut!(next_fut);
         return match next_fut.now_or_never() {
             Some(Ok(Some(event @ ModelEvent::RetryEnd { .. })))
-            | Some(Ok(Some(event @ ModelEvent::CompactionEnd { .. }))) => NextEvent::Event(event),
+            | Some(Ok(Some(event @ ModelEvent::CompactionStart { .. })))
+            | Some(Ok(Some(event @ ModelEvent::CompactionEnd { .. })))
+            | Some(Ok(Some(event @ ModelEvent::ContextReplaced { .. }))) => NextEvent::Event(event),
             Some(Err(payload)) => {
                 NextEvent::Panicked(panic_error(ErrorPhase::Stream, what, payload))
             }
@@ -417,11 +448,13 @@ pub(crate) async fn next_or_cancel(
                     return NextEvent::Event(event);
                 }
                 match event {
-                    // Keep lifecycle closures balanced when cancellation races
-                    // a terminal notice; the next poll drains or cancels.
-                    ModelEvent::RetryEnd { .. } | ModelEvent::CompactionEnd { .. } => {
-                        NextEvent::Event(event)
-                    }
+                    // Keep lifecycle closures and committed compaction state
+                    // transitions balanced when cancellation races a terminal
+                    // notice; the next poll drains or cancels.
+                    ModelEvent::RetryEnd { .. }
+                    | ModelEvent::CompactionStart { .. }
+                    | ModelEvent::CompactionEnd { .. }
+                    | ModelEvent::ContextReplaced { .. } => NextEvent::Event(event),
                     // Cancellation that arrived while the stream was in flight
                     // wins over the interrupted error, matching `retry.rs`.
                     ModelEvent::Error(_) => NextEvent::Cancelled,

@@ -6,14 +6,13 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, EffectCommitPort,
-    ErrorKind, ExecutionControl, ExecutionTrigger, InvocationContext, InvocationIdentity,
-    LoomError, Message, OperationCommitPort, PendingBoundaryEntry, Role, validate_boundary_entries,
+    ExecutionControl, ExecutionTrigger, InvocationContext, InvocationIdentity, LoomError, Message,
+    OperationCommitPort, PendingBoundaryEntry, Role,
 };
 #[cfg(feature = "extensions")]
 use loom_ext::abi::LifecycleEvent;
 use loom_session::{
-    DurabilityLevel, EntryKind, InvocationEndStatus, Session, record_prompt_snapshot, record_usage,
-    replay_branch_state,
+    DurabilityLevel, EntryKind, record_prompt_snapshot, record_usage, replay_branch_state,
 };
 
 use crate::execution::{
@@ -25,10 +24,23 @@ use super::RuntimeSession;
 use super::build::{select_provider, tool_names_from_definitions};
 use super::selection;
 use super::steer::{SteerHandle, SteerOrigin, SteerRouter};
+use super::turn_helpers::{
+    InvocationStateCleanup, convert_boundary_entries, end_status_for_reason,
+    find_admitted_request_outcome,
+};
 
 enum TurnMode {
     Prompt,
     Wake,
+}
+
+/// Tracks the origin phase of `Role::User` `MessageEnd` events within an active
+/// run so initial prompts, mid-turn steers, and `on_turn_end`/`before_settle`
+/// hook injections are persisted without colliding or duplicating.
+enum UserMessagePhase {
+    InitialPrompt,
+    Steer,
+    HookInjected,
 }
 
 /// Ensures active cancellation token, steering closure, and extension
@@ -115,83 +127,6 @@ impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
         self.finish(false);
     }
-}
-
-fn end_status_for_reason(reason: &AgentEndReason) -> InvocationEndStatus {
-    match reason {
-        AgentEndReason::Completed | AgentEndReason::MaxTurns => InvocationEndStatus::Completed,
-        AgentEndReason::Suspended => InvocationEndStatus::Suspended,
-        AgentEndReason::Cancelled => InvocationEndStatus::Cancelled,
-        AgentEndReason::Error => InvocationEndStatus::Error,
-    }
-}
-
-fn find_admitted_request_outcome(
-    session: &Session,
-    client_request_id: &str,
-) -> Result<Option<AgentEndReason>, LoomError> {
-    let path = session.current_path()?;
-    let mut matched_invocation_id: Option<String> = None;
-    let mut ended_status: Option<InvocationEndStatus> = None;
-    for entry in path {
-        match &entry.kind {
-            EntryKind::InvocationStarted {
-                execution,
-                client_request_id: Some(req_id),
-                ..
-            } if req_id == client_request_id => {
-                matched_invocation_id = Some(execution.invocation_id.clone());
-                ended_status = None;
-            }
-            EntryKind::InvocationEnded { execution, status }
-                if matched_invocation_id.as_deref() == Some(execution.invocation_id.as_str()) =>
-            {
-                ended_status = Some(*status);
-            }
-            _ => {}
-        }
-    }
-    Ok(matched_invocation_id.map(|_| match ended_status {
-        Some(InvocationEndStatus::Suspended) => AgentEndReason::Suspended,
-        Some(InvocationEndStatus::Cancelled) => AgentEndReason::Cancelled,
-        Some(InvocationEndStatus::Error) | Some(InvocationEndStatus::Interrupted) => {
-            AgentEndReason::Error
-        }
-        Some(InvocationEndStatus::Completed) | None => AgentEndReason::Completed,
-    }))
-}
-
-struct InvocationStateCleanup(InvocationStateStore);
-
-impl Drop for InvocationStateCleanup {
-    fn drop(&mut self) {
-        self.0.clear();
-    }
-}
-
-fn convert_boundary_entries(entries: &[PendingBoundaryEntry]) -> Result<Vec<EntryKind>, LoomError> {
-    validate_boundary_entries(entries)
-        .map_err(|msg| LoomError::new(ErrorKind::InvalidRequest, msg))?;
-    Ok(entries
-        .iter()
-        .map(|entry| match entry {
-            PendingBoundaryEntry::Custom { custom_type, data } => EntryKind::Custom {
-                data: data.clone(),
-                namespace: Some(custom_type.clone()),
-            },
-            PendingBoundaryEntry::CustomMessage {
-                custom_type,
-                content,
-                display,
-                details,
-            } => EntryKind::CustomMessage {
-                custom_type: custom_type.clone(),
-                content: content.clone(),
-                display: *display,
-                details: details.clone(),
-            },
-        })
-        .collect())
 }
 
 impl RuntimeSession {
@@ -525,9 +460,9 @@ impl RuntimeSession {
         // durability. Clear the flag on the first assistant `MessageStart` or
         // `TurnEnd` so an empty or emptied initial prompt can never swallow a
         // later steered message.
-        let (agent_input, mut turn1_initial_pending) = match mode {
-            TurnMode::Prompt => (input, true),
-            TurnMode::Wake => (AgentInput::default(), false),
+        let (agent_input, mut user_phase) = match mode {
+            TurnMode::Prompt => (input, UserMessagePhase::InitialPrompt),
+            TurnMode::Wake => (AgentInput::default(), UserMessagePhase::HookInjected),
         };
         let mut invocation_started_committed = false;
         let inv_started_entry = EntryKind::InvocationStarted {
@@ -631,62 +566,105 @@ impl RuntimeSession {
                             ));
                         }
                     }
+                    AgentEvent::TurnStart { turn } if *turn > 1 => {
+                        user_phase = UserMessagePhase::Steer;
+                        steer_router.sync_from_core();
+                    }
                     AgentEvent::MessageStart { message } if message.role == Role::Assistant => {
-                        turn1_initial_pending = false;
+                        user_phase = UserMessagePhase::HookInjected;
+                        steer_router.sync_from_core();
                     }
                     AgentEvent::MessageEnd { message } => {
                         if message.role == Role::User {
-                            // The core agent echoes the post-`transform_input`
-                            // initial prompt on turn 1 and only actually
-                            // delivered steered inputs on later turns.
-                            if turn1_initial_pending {
-                                turn1_initial_pending = false;
-                                if !invocation_started_committed {
-                                    raw_store.commit_batch(
-                                        &session_id,
-                                        lease.as_ref(),
-                                        &branch_id,
-                                        vec![
-                                            inv_started_entry.clone(),
+                            // Turn 1 echoes the post-`transform_input` initial
+                            // prompt; turn > 1 pre-assistant messages are
+                            // delivered steers; post-assistant / post-TurnEnd
+                            // messages are `on_turn_end` / `before_settle` hook
+                            // injections that must be persisted canonically.
+                            match user_phase {
+                                UserMessagePhase::InitialPrompt => {
+                                    user_phase = UserMessagePhase::HookInjected;
+                                    if !invocation_started_committed {
+                                        raw_store.commit_batch(
+                                            &session_id,
+                                            lease.as_ref(),
+                                            &branch_id,
+                                            vec![
+                                                inv_started_entry.clone(),
+                                                EntryKind::Message {
+                                                    message: message.clone(),
+                                                },
+                                            ],
+                                            None,
+                                            None,
+                                            DurabilityLevel::PowerLoss,
+                                        )?;
+                                        invocation_started_committed = true;
+                                    } else {
+                                        store.append(
+                                            &session_id,
                                             EntryKind::Message {
                                                 message: message.clone(),
                                             },
-                                        ],
-                                        None,
-                                        None,
-                                        DurabilityLevel::PowerLoss,
-                                    )?;
-                                    invocation_started_committed = true;
-                                } else {
-                                    store.append(
-                                        &session_id,
-                                        EntryKind::Message {
-                                            message: message.clone(),
-                                        },
-                                    )?;
+                                        )?;
+                                    }
                                 }
-                            } else if let Some(delivered) =
-                                steer_router.consume_delivered_entry(message)
-                            {
-                                #[cfg(feature = "extensions")]
-                                if delivered.origin == SteerOrigin::Extension
-                                    && let Some(controller) = &controller_for_events
-                                {
-                                    let raw_message = delivered.input.to_user_message();
-                                    if !controller
-                                        .admitter
-                                        .consume_steered_message(&session_id, message)
+                                UserMessagePhase::Steer => {
+                                    if let Some(delivered) =
+                                        steer_router.consume_delivered_entry(message)
                                     {
-                                        controller
-                                            .admitter
-                                            .consume_steered_message(&session_id, &raw_message);
+                                        #[cfg(feature = "extensions")]
+                                        if delivered.origin == SteerOrigin::Extension
+                                            && let Some(controller) = &controller_for_events
+                                        {
+                                            let raw_message = delivered.input.to_user_message();
+                                            if !controller
+                                                .admitter
+                                                .consume_steered_message(&session_id, message)
+                                            {
+                                                controller.admitter.consume_steered_message(
+                                                    &session_id,
+                                                    &raw_message,
+                                                );
+                                            }
+                                        }
+                                        if delivered.origin == SteerOrigin::User {
+                                            if let Some(hook) =
+                                                &self.hook_config.background_input_hook
+                                            {
+                                                hook.on_steered(message);
+                                            }
+                                            if !loom_session::is_subagent_notification_message(
+                                                message,
+                                            ) {
+                                                store.append(
+                                                    &session_id,
+                                                    EntryKind::Message {
+                                                        message: message.clone(),
+                                                    },
+                                                )?;
+                                            }
+                                        }
                                     }
                                 }
-                                if delivered.origin == SteerOrigin::User {
-                                    if let Some(hook) = &self.hook_config.background_input_hook {
-                                        hook.on_steered(message);
-                                    }
-                                    if !loom_session::is_subagent_notification_message(message) {
+                                UserMessagePhase::HookInjected => {
+                                    if !invocation_started_committed {
+                                        raw_store.commit_batch(
+                                            &session_id,
+                                            lease.as_ref(),
+                                            &branch_id,
+                                            vec![
+                                                inv_started_entry.clone(),
+                                                EntryKind::Message {
+                                                    message: message.clone(),
+                                                },
+                                            ],
+                                            None,
+                                            None,
+                                            DurabilityLevel::PowerLoss,
+                                        )?;
+                                        invocation_started_committed = true;
+                                    } else {
                                         store.append(
                                             &session_id,
                                             EntryKind::Message {
@@ -738,7 +716,7 @@ impl RuntimeSession {
                         }
                     }
                     AgentEvent::TurnEnd { .. } => {
-                        turn1_initial_pending = false;
+                        user_phase = UserMessagePhase::HookInjected;
                         if !turn_tool_results.is_empty() {
                             let blocks = std::mem::take(&mut turn_tool_results);
                             store.append(

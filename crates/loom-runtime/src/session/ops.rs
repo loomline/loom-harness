@@ -384,6 +384,7 @@ impl RuntimeSession {
             return Ok(None);
         };
         self.skill_load_cache.clear();
+        self.request_projector.sync_session_leaf();
         let summary_len: usize = messages
             .iter()
             .flat_map(|m| &m.content)
@@ -394,11 +395,8 @@ impl RuntimeSession {
             .sum();
         let _ = self
             .hooks
-            .emit_with_cancel(&HookEvent::CompactAfter { summary_len }, &cancel)
+            .emit(&HookEvent::CompactAfter { summary_len })
             .await;
-        if cancel.is_cancelled() {
-            return Err(LoomError::cancel());
-        }
         let latest = self.load_session()?;
         let entry = latest
             .current_path()?

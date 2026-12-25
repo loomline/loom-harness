@@ -276,3 +276,113 @@ async fn fork_with_cancel_aborts_blocking_summarizer() {
     assert!(requests[0].attempt.cancel.is_cancelled());
     assert_eq!(session.load_session().unwrap().leaf, leaf_before);
 }
+
+#[tokio::test]
+async fn coding_compaction_handler_completes_committed_compaction_on_post_commit_cancel() {
+    use loom_coding_agent::compaction::CodingCompactionHandler;
+    use loom_compaction::CompactionHandler;
+    use loom_core::CompactionTrigger;
+    use loom_session::{CompactionConfig, Session, SessionEntry, SessionStore, SessionSummary};
+    use loom_testing::MemorySessionStore;
+
+    struct PostCommitCancelStore {
+        inner: Arc<dyn SessionStore>,
+        armed: Mutex<Option<CancellationToken>>,
+    }
+
+    impl SessionStore for PostCommitCancelStore {
+        fn create(&self) -> Result<Session, LoomError> {
+            self.inner.create()
+        }
+        fn load(&self, id: &str) -> Result<Session, LoomError> {
+            self.inner.load(id)
+        }
+        fn list(&self) -> Result<Vec<SessionSummary>, LoomError> {
+            self.inner.list()
+        }
+        fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+            let entry = self.inner.append(id, kind)?;
+            if matches!(entry.kind, EntryKind::Compaction { .. })
+                && let Some(cancel) = self.armed.lock().unwrap().take()
+            {
+                cancel.cancel();
+            }
+            Ok(entry)
+        }
+        fn append_from(
+            &self,
+            id: &str,
+            parent_id: &loom_session::EntryId,
+            kind: EntryKind,
+        ) -> Result<SessionEntry, LoomError> {
+            self.inner.append_from(id, parent_id, kind)
+        }
+        fn set_leaf(&self, id: &str, leaf: &loom_session::EntryId) -> Result<(), LoomError> {
+            self.inner.set_leaf(id, leaf)
+        }
+        fn fork(&self, id: &str, entry_id: &loom_session::EntryId) -> Result<Session, LoomError> {
+            self.inner.fork(id, entry_id)
+        }
+        fn append_transaction(
+            &self,
+            id: &str,
+            decide: &mut dyn FnMut(&Session) -> Result<Option<EntryKind>, LoomError>,
+        ) -> Result<Option<SessionEntry>, LoomError> {
+            let entry = self.inner.append_transaction(id, decide)?;
+            if let Some(ref committed) = entry
+                && matches!(committed.kind, EntryKind::Compaction { .. })
+                && let Some(cancel) = self.armed.lock().unwrap().take()
+            {
+                cancel.cancel();
+            }
+            Ok(entry)
+        }
+    }
+
+    struct StaticSummarizer;
+    #[async_trait::async_trait]
+    impl Summarizer for StaticSummarizer {
+        async fn summarize(&self, _messages: &[Message]) -> Result<String, LoomError> {
+            Ok("coding summary".to_string())
+        }
+    }
+
+    let base_store = Arc::new(MemorySessionStore::new());
+    let store = Arc::new(PostCommitCancelStore {
+        inner: base_store,
+        armed: Mutex::new(None),
+    });
+    let session = store.create().unwrap();
+    for msg in [
+        Message::user("u1"),
+        Message::assistant_text("a1"),
+        Message::user("u2"),
+        Message::assistant_text("a2"),
+    ] {
+        store
+            .append(&session.id, EntryKind::Message { message: msg })
+            .unwrap();
+    }
+    let mut cfg = CompactionConfig::new(1000);
+    cfg.keep_turns = 1;
+    let handler = CodingCompactionHandler::new(
+        store.clone(),
+        session.id.clone(),
+        cfg,
+        Arc::new(StaticSummarizer),
+    );
+    let cancel = CancellationToken::new();
+    *store.armed.lock().unwrap() = Some(cancel.clone());
+
+    let projected = handler
+        .compact_with_cancel(CompactionTrigger::Manual, &cancel)
+        .await
+        .expect("committed CodingCompactionHandler compaction must return Ok on post-commit cancel")
+        .expect("compacted projection must be returned");
+    assert!(cancel.is_cancelled());
+    assert!(projected.iter().any(|m| {
+        m.content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("coding summary")))
+    }));
+}

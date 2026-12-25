@@ -288,3 +288,285 @@ async fn run_command_expands_skill_with_directory_and_args() {
         "{expanded}"
     );
 }
+
+#[tokio::test]
+async fn post_commit_compaction_cancellation_completes_cleanly_without_compact_failed() {
+    use std::sync::Mutex;
+
+    use loom_compaction::CompactionHandler;
+    use loom_core::{Hook, HookEvent, Message};
+    use loom_resources::{BoundedSkillLoadCache, SkillCacheKey, SkillLoadCache};
+    use loom_runtime::RuntimeCompactionHandler;
+    use loom_session::{
+        CommitReceipt, DurabilityLevel, EntryId, Session, SessionEntry, SessionStore,
+        SessionSummary, WriterLease,
+    };
+
+    struct PostCommitCancelStore {
+        inner: Arc<dyn SessionStore>,
+        cancel_on_compaction_commit: Mutex<Option<CancellationToken>>,
+    }
+
+    impl PostCommitCancelStore {
+        fn new(inner: Arc<dyn SessionStore>) -> Self {
+            Self {
+                inner,
+                cancel_on_compaction_commit: Mutex::new(None),
+            }
+        }
+
+        fn arm(&self, cancel: CancellationToken) {
+            *self.cancel_on_compaction_commit.lock().unwrap() = Some(cancel);
+        }
+
+        fn maybe_fire(&self, kind: &EntryKind) {
+            if matches!(kind, EntryKind::Compaction { .. })
+                && let Some(cancel) = self.cancel_on_compaction_commit.lock().unwrap().take()
+            {
+                cancel.cancel();
+            }
+        }
+    }
+
+    impl SessionStore for PostCommitCancelStore {
+        fn create(&self) -> Result<Session, LoomError> {
+            self.inner.create()
+        }
+        fn load(&self, id: &str) -> Result<Session, LoomError> {
+            self.inner.load(id)
+        }
+        fn list(&self) -> Result<Vec<SessionSummary>, LoomError> {
+            self.inner.list()
+        }
+        fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+            let entry = self.inner.append(id, kind)?;
+            self.maybe_fire(&entry.kind);
+            Ok(entry)
+        }
+        fn append_from(
+            &self,
+            id: &str,
+            parent_id: &EntryId,
+            kind: EntryKind,
+        ) -> Result<SessionEntry, LoomError> {
+            let entry = self.inner.append_from(id, parent_id, kind)?;
+            self.maybe_fire(&entry.kind);
+            Ok(entry)
+        }
+        fn set_leaf(&self, id: &str, leaf: &EntryId) -> Result<(), LoomError> {
+            self.inner.set_leaf(id, leaf)
+        }
+        fn fork(&self, id: &str, entry_id: &EntryId) -> Result<Session, LoomError> {
+            self.inner.fork(id, entry_id)
+        }
+        fn append_transaction(
+            &self,
+            id: &str,
+            build: &mut dyn FnMut(&Session) -> Result<Option<EntryKind>, LoomError>,
+        ) -> Result<Option<SessionEntry>, LoomError> {
+            let entry = self.inner.append_transaction(id, build)?;
+            if let Some(ref committed) = entry {
+                self.maybe_fire(&committed.kind);
+            }
+            Ok(entry)
+        }
+        fn commit_batch(
+            &self,
+            id: &str,
+            lease: Option<&WriterLease>,
+            branch_id: &str,
+            kinds: Vec<EntryKind>,
+            parent_id: Option<&EntryId>,
+            expected_revision: Option<loom_core::CommitSeq>,
+            durability: DurabilityLevel,
+        ) -> Result<CommitReceipt, LoomError> {
+            let receipt = self.inner.commit_batch(
+                id,
+                lease,
+                branch_id,
+                kinds,
+                parent_id,
+                expected_revision,
+                durability,
+            )?;
+            for entry in &receipt.entries {
+                self.maybe_fire(&entry.kind);
+            }
+            Ok(receipt)
+        }
+        fn supports_writer_leases(&self) -> bool {
+            self.inner.supports_writer_leases()
+        }
+        fn acquire_writer(&self, id: &str) -> Result<WriterLease, LoomError> {
+            self.inner.acquire_writer(id)
+        }
+        fn release_writer(&self, lease: &WriterLease) -> Result<(), LoomError> {
+            self.inner.release_writer(lease)
+        }
+        fn delete(&self, id: &str) -> Result<(), LoomError> {
+            self.inner.delete(id)
+        }
+    }
+
+    struct RecordingCompactHook {
+        events: Arc<Mutex<Vec<HookEvent>>>,
+    }
+
+    #[async_trait]
+    impl Hook for RecordingCompactHook {
+        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+            if matches!(
+                event,
+                HookEvent::CompactAfter { .. } | HookEvent::CompactFailed { .. }
+            ) {
+                self.events.lock().unwrap().push(event.clone());
+            }
+            Ok(())
+        }
+    }
+
+    // 1. Direct `RuntimeCompactionHandler` with `run_before_hook = true`.
+    let base_store = Arc::new(loom_testing::MemorySessionStore::new());
+    let wrapped_store = Arc::new(PostCommitCancelStore::new(base_store.clone()));
+    let created = wrapped_store.create().unwrap();
+    for msg in [
+        Message::user("u1"),
+        Message::assistant_text("a1"),
+        Message::user("u2"),
+        Message::assistant_text("a2"),
+    ] {
+        wrapped_store
+            .append(&created.id, EntryKind::Message { message: msg })
+            .unwrap();
+    }
+    let handler_events = Arc::new(Mutex::new(Vec::new()));
+    let mut handler_hooks = loom_core::HookRegistry::new();
+    handler_hooks.add(Arc::new(RecordingCompactHook {
+        events: handler_events.clone(),
+    }));
+    let skill_cache = Arc::new(BoundedSkillLoadCache::new());
+    let cache_key = SkillCacheKey::new("demo", "digest", 0, 1024);
+    skill_cache.record(cache_key.clone());
+    let mut compaction_cfg = loom_session::CompactionConfig::new(1000);
+    compaction_cfg.keep_turns = 1;
+    let handler = RuntimeCompactionHandler::new(
+        wrapped_store.clone(),
+        created.id.clone(),
+        compaction_cfg,
+        Arc::new(StubSummarizer),
+    )
+    .with_hooks(handler_hooks)
+    .with_skill_cache(skill_cache.clone());
+
+    let cancel = CancellationToken::new();
+    wrapped_store.arm(cancel.clone());
+    let projected = handler
+        .compact_with_cancel(CompactionTrigger::Manual, &cancel)
+        .await
+        .expect("post-commit cancellation must complete committed compaction cleanly")
+        .expect("compacted projection must be returned");
+    assert!(cancel.is_cancelled());
+    assert!(
+        !skill_cache.contains(&cache_key),
+        "skill_load_cache must be cleared"
+    );
+    assert!(
+        projected.iter().any(|m| m.content.iter().any(|b| matches!(
+            b,
+            loom_core::ContentBlock::Text { text } if text.contains("compaction summary")
+        ))),
+        "returned projection must include committed compaction summary"
+    );
+    let recorded = handler_events.lock().unwrap().clone();
+    assert!(
+        !recorded
+            .iter()
+            .any(|e| matches!(e, HookEvent::CompactFailed { .. })),
+        "committed compaction must NOT emit CompactFailed: {recorded:?}"
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|e| matches!(e, HookEvent::CompactAfter { .. }))
+            .count(),
+        1,
+        "committed compaction must emit CompactAfter: {recorded:?}"
+    );
+
+    // 2. End-to-end `RuntimeSession::compact_with_cancel`.
+    let env = TestEnv::new();
+    let session_store = Arc::new(PostCommitCancelStore::new(env.store.clone()));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        text_events("first reply"),
+        text_events("second reply"),
+    ]));
+    let session_events = Arc::new(Mutex::new(Vec::new()));
+    let mut hooks = RuntimeHooks::new();
+    hooks.hooks.add(Arc::new(RecordingCompactHook {
+        events: session_events.clone(),
+    }));
+    let session_skill_cache = Arc::new(BoundedSkillLoadCache::new());
+    session_skill_cache.record(cache_key.clone());
+    hooks = hooks.with_skill_load_cache(session_skill_cache.clone());
+    let options = env
+        .options()
+        .without_extensions()
+        .with_session_store(session_store.clone())
+        .with_summarizer(Arc::new(StubSummarizer));
+    let mut config = bypass_config("gpt-4o-mini");
+    config.compaction = Some(CompactionSettings {
+        reserve_ratio: None,
+        keep_turns: Some(1),
+        keep_recent_tokens: None,
+    });
+    let resolved = env.resolved(&config, "gpt-4o-mini");
+    let mut session = loom_runtime::RuntimeSession::new(
+        env.paths(),
+        config,
+        resolved,
+        Some(provider),
+        options,
+        hooks,
+    )
+    .unwrap();
+    for prompt in ["first", "second"] {
+        session
+            .run_turn(prompt, CancellationToken::new(), &mut |_| {})
+            .await
+            .unwrap();
+    }
+    let session_cancel = CancellationToken::new();
+    session_store.arm(session_cancel.clone());
+    let committed_entry = session
+        .compact_with_cancel(true, session_cancel.clone())
+        .await
+        .expect("RuntimeSession::compact_with_cancel must succeed once committed")
+        .expect("committed compaction entry must be returned");
+    assert!(session_cancel.is_cancelled());
+    assert!(matches!(committed_entry.kind, EntryKind::Compaction { .. }));
+    assert!(!session_skill_cache.contains(&cache_key));
+    let session_recorded = session_events.lock().unwrap().clone();
+    assert!(
+        !session_recorded
+            .iter()
+            .any(|e| matches!(e, HookEvent::CompactFailed { .. })),
+        "session compaction must NOT emit CompactFailed after commit: {session_recorded:?}"
+    );
+    assert_eq!(
+        session_recorded
+            .iter()
+            .filter(|e| matches!(e, HookEvent::CompactAfter { .. }))
+            .count(),
+        1,
+        "session compaction must emit CompactAfter after commit: {session_recorded:?}"
+    );
+    let live_projected = session.project().unwrap();
+    assert!(
+        live_projected
+            .iter()
+            .any(|m| m.content.iter().any(|b| matches!(
+                b,
+                loom_core::ContentBlock::Text { text } if text.contains("compaction summary")
+            )))
+    );
+}

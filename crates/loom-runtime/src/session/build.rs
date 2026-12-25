@@ -740,7 +740,43 @@ impl RuntimeSession {
             lazy_loader,
             self.hook_config.tool_search_index.clone(),
         );
-        toolkit.restore_activation(&active_groups, &active_tools);
+        // Preserve sticky activation order, dynamic tool groups/entries, and
+        // monotonic catalog_generation from the previous toolkit while pruning
+        // any dynamic tools that are now disabled or disallowed by policy.
+        let prev_known_groups: std::collections::HashSet<String> = self
+            .toolkit
+            .groups()
+            .into_iter()
+            .map(|group| group.name)
+            .collect();
+        let prev_known_tools: std::collections::HashSet<String> = self
+            .toolkit
+            .all_tools()
+            .into_iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        toolkit.migrate_state_from_filtered(&self.toolkit, |name, origin| {
+            super::tool_control::allow_migrated_dynamic_tool(
+                name,
+                origin,
+                &tool_policy,
+                #[cfg(feature = "mcp")]
+                self.mcp.as_ref(),
+                #[cfg(feature = "extensions")]
+                effective_contributions,
+            )
+        });
+        let unseen_groups: Vec<String> = active_groups
+            .iter()
+            .filter(|group| !prev_known_groups.contains(*group))
+            .cloned()
+            .collect();
+        let unseen_tools: Vec<String> = active_tools
+            .iter()
+            .filter(|tool| !prev_known_tools.contains(*tool))
+            .cloned()
+            .collect();
+        toolkit.restore_activation(&unseen_groups, &unseen_tools);
         let definitions = toolkit.active_definitions();
 
         let loaded_context = load_context_files(

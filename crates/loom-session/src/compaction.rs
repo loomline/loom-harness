@@ -801,6 +801,9 @@ pub async fn compact_session_with_options_and_cancel(
     let replaces_up_to = plan.replaces_up_to;
     let first_kept_entry_id = plan.first_kept_entry_id;
     let entry = store.append_transaction(session_id, &mut |latest| {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
         if latest.leaf != expected_leaf {
             return Err(LoomError::session(
                 "session changed during compaction; retry compaction",

@@ -111,6 +111,28 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   `static_lease_wrappers.rs`, `PartitionedRuntimeAdapter`) and tested with the
   wrapper explicitly enabled.
 
+## Core Loop, Compaction & Toolkit Migration
+
+- **Post-commit compaction cancel parity `[hits: 2]`**:
+  Keep cancellation checks strictly pre-commit (inside `append_transaction` for
+  both `loom-session` and `AbiCompactionHandlerAdapter`, never post-commit in
+  `CodingCompactionHandler` or `RuntimeCompactionHandler`). In `CompactionMiddleware`,
+  yield `CompactionEnd(Compacted)` + `ContextReplaced` synchronously BEFORE
+  `hooks.emit(CompactAfter).await`; drain post-commit cleanup in `RetryMiddleware`
+  and `Agent::next_or_cancel` ONLY while `context_replaced_for_reprojection && !saw_assistant_content`.
+  Always test with genuinely async-yielding (`Poll::Pending`/barrier) `CompactAfter` hooks.
+- **Steer queue correlation & hook-injected user persistence `[hits: 1]`**:
+  `SteerHandle` / `SteerRouter` correlate entries by monotonic `(core_id, seq)`,
+  reconcile `discarded_ids` on claimed/emptied steers, and preserve FIFO `seq`
+  order across close/drop. `RunHandle::shutdown` must be once-only (`shutdown_done`).
+  Keep `UserMessagePhase` (`InitialPrompt`/`Steer`/`HookInjected`) in sync
+  across both `loom-runtime/src/session/turn.rs` and `loom-coding-agent/src/subagent/child.rs`.
+- **`Toolkit::migrate_state_from_filtered` & live origin filtering `[hits: 1]`**:
+  Skip superseded dynamic entries whose owning group is now a base group, drop
+  dynamic groups whose tools were all filtered out, require `prev_known_groups.is_empty()`
+  in the early-return guard, use `fetch_max` on `catalog_generation`, and reject
+  unloaded extension / disabled MCP dynamic origins in `build.rs` (`allow_migrated_dynamic_tool`).
+
 ## Feature Gates & Build Hygiene
 
 - **Feature matrix, file-size & test naming `[hits: 2]`**:

@@ -1,11 +1,11 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::future::Either;
+use futures::{FutureExt, StreamExt};
 
 use crate::error::LoomError;
-use crate::event::{ModelEvent, RetryOutcome};
+use crate::event::{CompactionOutcome, ModelEvent, RetryOutcome};
 use crate::middleware::{Middleware, MiddlewarePoint, ModelCallNext};
 use crate::provider::{ModelRequest, ModelStream};
 
@@ -55,6 +55,42 @@ fn is_metadata(event: &ModelEvent) -> bool {
             | ModelEvent::CompactionEnd { .. }
             | ModelEvent::ContextReplaced { .. }
     )
+}
+
+fn has_committed_compaction(leading: &[ModelEvent]) -> bool {
+    leading.iter().any(|event| {
+        matches!(
+            event,
+            ModelEvent::CompactionEnd {
+                outcome: CompactionOutcome::Compacted,
+                ..
+            } | ModelEvent::ContextReplaced { .. }
+        )
+    })
+}
+
+fn drain_ready_metadata(
+    stream: &mut ModelStream,
+    leading: &mut Vec<ModelEvent>,
+    request: &mut ModelRequest,
+    latest_context_replaced: &mut Option<Vec<crate::message::Message>>,
+    attempt_replaced_context: &mut bool,
+) {
+    loop {
+        let next_fut = stream.next();
+        futures::pin_mut!(next_fut);
+        match next_fut.now_or_never() {
+            Some(Some(event)) if is_metadata(&event) => {
+                if let ModelEvent::ContextReplaced { messages } = &event {
+                    request.messages = messages.clone();
+                    *latest_context_replaced = Some(messages.clone());
+                    *attempt_replaced_context = true;
+                }
+                leading.push(event);
+            }
+            _ => break,
+        }
+    }
 }
 
 /// Random fraction in [0, 1) derived from the clock without a PRNG dependency.
@@ -158,9 +194,37 @@ impl Middleware for RetryMiddleware {
                     // agent updates its working transcript on exit.
                     let mut leading = Vec::new();
                     let mut attempt_replaced_context = false;
+                    let mut flushed_post_commit_leading = false;
                     let first = loop {
+                        if attempt_replaced_context
+                            && cancel.is_cancelled()
+                            && !flushed_post_commit_leading
+                        {
+                            // Compaction already committed and cancellation is
+                            // active: deliver `CompactionStart`/`CompactionEnd`
+                            // /`ContextReplaced` to `Agent` immediately so
+                            // `Agent` enters post-commit drain mode before we
+                            // await any async `CompactAfter` hook on `stream`.
+                            flushed_post_commit_leading = true;
+                            for event in leading.drain(..) {
+                                yield event;
+                            }
+                        }
                         let next_fut = stream.next();
                         futures::pin_mut!(next_fut);
+                        if attempt_replaced_context && flushed_post_commit_leading {
+                            match next_fut.await {
+                                Some(event) if is_metadata(&event) => {
+                                    if let ModelEvent::ContextReplaced { messages } = &event {
+                                        request.messages = messages.clone();
+                                        latest_context_replaced = Some(messages.clone());
+                                    }
+                                    yield event;
+                                }
+                                other => break other,
+                            }
+                            continue;
+                        }
                         let cancel_fut = cancel.cancelled();
                         futures::pin_mut!(cancel_fut);
                         match futures::future::select(next_fut, cancel_fut).await {
@@ -173,7 +237,48 @@ impl Middleware for RetryMiddleware {
                                 leading.push(event);
                             }
                             Either::Left((other, _)) => break other,
-                            Either::Right(_) => {
+                            Either::Right((_, pending_next)) => {
+                                if attempt_replaced_context {
+                                    // Cancellation arrived mid-`CompactAfter`:
+                                    // flush committed compaction notices to
+                                    // `Agent` first while keeping `pending_next`
+                                    // alive, then finish draining `CompactAfter`.
+                                    if !flushed_post_commit_leading {
+                                        flushed_post_commit_leading = true;
+                                        for event in leading.drain(..) {
+                                            yield event;
+                                        }
+                                    }
+                                    match pending_next.await {
+                                        Some(event) if is_metadata(&event) => {
+                                            if let ModelEvent::ContextReplaced { messages } = &event
+                                            {
+                                                request.messages = messages.clone();
+                                                latest_context_replaced = Some(messages.clone());
+                                            }
+                                            yield event;
+                                            continue;
+                                        }
+                                        other => break other,
+                                    }
+                                }
+                                drain_ready_metadata(
+                                    &mut stream,
+                                    &mut leading,
+                                    &mut request,
+                                    &mut latest_context_replaced,
+                                    &mut attempt_replaced_context,
+                                );
+                                if !attempt_replaced_context
+                                    && let Some(messages) = latest_context_replaced.take()
+                                {
+                                    yield ModelEvent::ContextReplaced { messages };
+                                }
+                                if has_committed_compaction(&leading) {
+                                    for event in leading {
+                                        yield event;
+                                    }
+                                }
                                 if attempt > 0 {
                                     yield ModelEvent::RetryEnd {
                                         attempt,
@@ -187,6 +292,16 @@ impl Middleware for RetryMiddleware {
                     };
                     let Some(first) = first else {
                         if cancel.is_cancelled() {
+                            if !attempt_replaced_context
+                                && let Some(messages) = latest_context_replaced.take()
+                            {
+                                yield ModelEvent::ContextReplaced { messages };
+                            }
+                            if has_committed_compaction(&leading) {
+                                for event in leading {
+                                    yield event;
+                                }
+                            }
                             if attempt > 0 {
                                 yield ModelEvent::RetryEnd {
                                     attempt,
@@ -229,8 +344,19 @@ impl Middleware for RetryMiddleware {
                     match first {
                         ModelEvent::Error(err) => {
                             // A cancellation that arrived while the stream was
-                            // in flight wins over the error it interrupted.
+                            // in flight wins over the error it interrupted,
+                            // after flushing any committed compaction notices.
                             if cancel.is_cancelled() {
+                                if !attempt_replaced_context
+                                    && let Some(messages) = latest_context_replaced.take()
+                                {
+                                    yield ModelEvent::ContextReplaced { messages };
+                                }
+                                if has_committed_compaction(&leading) {
+                                    for event in leading {
+                                        yield event;
+                                    }
+                                }
                                 if attempt > 0 {
                                     yield ModelEvent::RetryEnd {
                                         attempt,
@@ -315,8 +441,10 @@ impl Middleware for RetryMiddleware {
                                                 event,
                                                 ModelEvent::RetryEnd { .. }
                                                     | ModelEvent::CompactionEnd { .. }
+                                                    | ModelEvent::ContextReplaced { .. }
                                             ) {
                                                 yield event;
+                                                continue;
                                             }
                                             // For a retried attempt RetryEnd(Succeeded)
                                             // is already emitted, so cancellation only

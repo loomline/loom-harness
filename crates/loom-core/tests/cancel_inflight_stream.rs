@@ -319,3 +319,61 @@ fn retry_forwarding_loop_stops_on_cancel_with_cancelled_error() {
         )
     );
 }
+
+#[test]
+fn cancel_aborts_stalled_stream_after_context_replaced_and_text_delta() {
+    struct ContextReplacedThenStallProvider {
+        started: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    impl ModelProvider for ContextReplacedThenStallProvider {
+        fn name(&self) -> &str {
+            "context-replaced-stall"
+        }
+
+        fn stream(&self, _request: ModelRequest) -> ModelStream {
+            let started = self.started.lock().unwrap().take();
+            Box::pin(async_stream::stream! {
+                yield ModelEvent::ContextReplaced {
+                    messages: vec![Message::user("compacted")],
+                };
+                yield ModelEvent::TextDelta {
+                    index: 0,
+                    delta: "partial".into(),
+                };
+                if let Some(tx) = started {
+                    let _ = tx.send(());
+                }
+                futures::future::pending::<()>().await;
+            })
+        }
+    }
+
+    let (started_tx, started_rx) = oneshot::channel();
+    let provider = Arc::new(ContextReplacedThenStallProvider {
+        started: Mutex::new(Some(started_tx)),
+    });
+    let agent = Agent::builder(provider, "m").build();
+    let cancel = CancellationToken::new();
+    let cancel_for_task = cancel.clone();
+
+    let (run, _steer) = agent.start(vec![], "hi", cancel).unwrap();
+    let events = block_on(async {
+        let collect = run.collect::<Vec<_>>();
+        futures::pin_mut!(collect);
+        let driver = async move {
+            started_rx.await.expect("stream emitted TextDelta");
+            cancel_for_task.cancel();
+            futures_timer::Delay::new(Duration::from_millis(250)).await;
+        };
+        futures::pin_mut!(driver);
+        match futures::future::select(collect, driver).await {
+            futures::future::Either::Left((events, _)) => events,
+            futures::future::Either::Right(_) => {
+                panic!("stalled stream after ContextReplaced + TextDelta ignored cancellation")
+            }
+        }
+    });
+
+    assert_cancelled_without_error(&events);
+}

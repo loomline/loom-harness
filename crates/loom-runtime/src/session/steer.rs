@@ -30,8 +30,16 @@ pub struct DeliveredSteer {
 
 #[derive(Clone, Debug)]
 struct PendingSteerEntry {
+    seq: u64,
+    core_id: Option<u64>,
     input: AgentInput,
     origin: SteerOrigin,
+}
+
+#[derive(Clone, Debug)]
+struct UndeliveredSteerEntry {
+    seq: u64,
+    input: AgentInput,
 }
 
 enum RouterMode {
@@ -43,72 +51,137 @@ enum RouterMode {
     Active(loom_core::SteerHandle),
     /// The active turn has closed steering acceptance. New steers return
     /// `false`; undelivered `User` steers wait in `undelivered` until drained.
-    Closed,
+    /// Retains the closed core handle so any in-flight steers re-queued while
+    /// the run tears down are still collected on subsequent drains.
+    Closed(Option<loom_core::SteerHandle>),
 }
 
 struct SteerRouterState {
     mode: RouterMode,
+    next_seq: u64,
     pre_start: VecDeque<PendingSteerEntry>,
     in_flight: VecDeque<PendingSteerEntry>,
-    undelivered: VecDeque<AgentInput>,
+    undelivered: VecDeque<UndeliveredSteerEntry>,
     pending_flag: Option<Arc<AtomicBool>>,
 }
 
 impl SteerRouterState {
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        seq
+    }
+
+    fn insert_undelivered_ordered(&mut self, seq: u64, input: AgentInput) {
+        let pos = self
+            .undelivered
+            .iter()
+            .position(|existing| existing.seq > seq)
+            .unwrap_or(self.undelivered.len());
+        self.undelivered
+            .insert(pos, UndeliveredSteerEntry { seq, input });
+    }
+
     fn sync_pending_flag(&self) {
         if let Some(flag) = &self.pending_flag {
-            let pending = !self.undelivered.is_empty()
-                || self
+            let active_in_flight_user = match &self.mode {
+                RouterMode::PreStart | RouterMode::Active(_) => self
                     .in_flight
                     .iter()
-                    .any(|entry| entry.origin == SteerOrigin::User);
+                    .any(|entry| entry.origin == SteerOrigin::User),
+                RouterMode::Closed(Some(handle)) => {
+                    handle.has_in_flight()
+                        && self
+                            .in_flight
+                            .iter()
+                            .any(|entry| entry.origin == SteerOrigin::User)
+                }
+                RouterMode::Closed(None) => false,
+            };
+            let pending = !self.undelivered.is_empty() || active_in_flight_user;
             flag.store(pending, Ordering::SeqCst);
         }
     }
 
+    fn reconcile_discarded_for_handle(&mut self, handle: &loom_core::SteerHandle) {
+        let discarded = handle.take_discarded_ids();
+        if discarded.is_empty() {
+            return;
+        }
+        self.in_flight.retain(|entry| {
+            entry
+                .core_id
+                .is_none_or(|core_id| !discarded.contains(&core_id))
+        });
+    }
+
+    fn reconcile_discarded_locked(&mut self) {
+        let handle = match &self.mode {
+            RouterMode::Active(handle) | RouterMode::Closed(Some(handle)) => Some(handle.clone()),
+            RouterMode::PreStart | RouterMode::Closed(None) => None,
+        };
+        if let Some(handle) = handle {
+            self.reconcile_discarded_for_handle(&handle);
+        }
+        self.sync_pending_flag();
+    }
+
+    fn drain_handle_into_undelivered(&mut self, handle: &loom_core::SteerHandle) {
+        self.reconcile_discarded_for_handle(handle);
+        handle.close();
+        let raw_undelivered = handle.drain_undelivered_with_ids();
+        // Match each undelivered input against `in_flight` by exact `core_id`
+        // first (avoiding text collisions across origins), falling back to
+        // text match for inputs pushed outside this router. Insert into
+        // `undelivered` in ascending `seq` order so earlier in-flight steers
+        // always precede later queued steers.
+        for (core_id, input) in raw_undelivered {
+            let pos = self
+                .in_flight
+                .iter()
+                .position(|entry| entry.core_id == Some(core_id))
+                .or_else(|| {
+                    let expected = input.to_user_message();
+                    self.in_flight
+                        .iter()
+                        .position(|entry| entry.input.to_user_message() == expected)
+                });
+            match pos.and_then(|index| self.in_flight.remove(index)) {
+                Some(entry) if entry.origin == SteerOrigin::User => {
+                    self.insert_undelivered_ordered(entry.seq, entry.input);
+                }
+                Some(_) => {}
+                // An input pushed outside the router has no extension entry
+                // backing it; keep it so nothing is lost.
+                None => {
+                    let seq = self.alloc_seq();
+                    self.insert_undelivered_ordered(seq, input);
+                }
+            }
+        }
+    }
+
     fn close_locked(&mut self) {
-        let previous = std::mem::replace(&mut self.mode, RouterMode::Closed);
+        let previous = std::mem::replace(&mut self.mode, RouterMode::Closed(None));
         match previous {
-            RouterMode::Closed => {}
+            RouterMode::Closed(Some(handle)) => {
+                self.drain_handle_into_undelivered(&handle);
+                self.mode = RouterMode::Closed(Some(handle));
+            }
+            RouterMode::Closed(None) => {}
             RouterMode::PreStart => {
-                for entry in self.pre_start.drain(..) {
+                let pre_start: Vec<PendingSteerEntry> = self.pre_start.drain(..).collect();
+                for entry in pre_start {
                     if entry.origin == SteerOrigin::User {
-                        self.undelivered.push_back(entry.input);
+                        self.insert_undelivered_ordered(entry.seq, entry.input);
                     }
                 }
                 self.in_flight.clear();
             }
             RouterMode::Active(handle) => {
-                handle.close();
-                let raw_undelivered = handle.drain_undelivered();
-                // Match each undelivered input against `in_flight` in FIFO
-                // order so `SteerOrigin::Extension` entries are dropped while
-                // `SteerOrigin::User` entries remain drainable.
-                for input in raw_undelivered {
-                    let expected = input.to_user_message();
-                    let pos = if self
-                        .in_flight
-                        .front()
-                        .is_some_and(|entry| entry.input.to_user_message() == expected)
-                    {
-                        Some(0)
-                    } else {
-                        self.in_flight
-                            .iter()
-                            .position(|entry| entry.input.to_user_message() == expected)
-                    };
-                    match pos.and_then(|index| self.in_flight.remove(index)) {
-                        Some(entry) if entry.origin == SteerOrigin::User => {
-                            self.undelivered.push_back(entry.input);
-                        }
-                        Some(_) => {}
-                        // An input pushed outside the router has no extension
-                        // entry backing it; keep it so nothing is lost.
-                        None => self.undelivered.push_back(input),
-                    }
-                }
+                self.drain_handle_into_undelivered(&handle);
                 self.pre_start.clear();
-                self.in_flight.clear();
+                self.mode = RouterMode::Closed(Some(handle));
             }
         }
         self.sync_pending_flag();
@@ -133,6 +206,7 @@ impl SteerRouter {
         Self {
             inner: Arc::new(Mutex::new(SteerRouterState {
                 mode: RouterMode::PreStart,
+                next_seq: 0,
                 pre_start: VecDeque::new(),
                 in_flight: VecDeque::new(),
                 undelivered: VecDeque::new(),
@@ -159,8 +233,9 @@ impl SteerRouter {
     /// it. Steers already buffered in `PreStart` mode are preserved.
     pub fn begin_turn(&self) {
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        if matches!(state.mode, RouterMode::Closed) {
+        if matches!(state.mode, RouterMode::Closed(_)) {
             state.mode = RouterMode::PreStart;
+            state.in_flight.clear();
         }
         state.undelivered.clear();
         state.sync_pending_flag();
@@ -173,20 +248,30 @@ impl SteerRouter {
         let buffered: Vec<PendingSteerEntry> = state.pre_start.drain(..).collect();
         let mut rejected_user = Vec::new();
         for entry in buffered {
-            if !core_steer.steer(entry.input.clone()) {
+            if let Some(core_id) = core_steer.steer_with_id(entry.input.clone()) {
+                if let Some(tracked) = state
+                    .in_flight
+                    .iter_mut()
+                    .find(|item| item.seq == entry.seq)
+                {
+                    tracked.core_id = Some(core_id);
+                }
+            } else {
                 if let Some(pos) = state
                     .in_flight
                     .iter()
-                    .position(|item| item.origin == entry.origin && item.input == entry.input)
+                    .position(|item| item.seq == entry.seq)
                 {
                     state.in_flight.remove(pos);
                 }
                 if entry.origin == SteerOrigin::User {
-                    rejected_user.push(entry.input);
+                    rejected_user.push((entry.seq, entry.input));
                 }
             }
         }
-        state.undelivered.extend(rejected_user);
+        for (seq, input) in rejected_user {
+            state.insert_undelivered_ordered(seq, input);
+        }
         state.mode = RouterMode::Active(core_steer);
         state.sync_pending_flag();
     }
@@ -213,7 +298,10 @@ impl SteerRouter {
         match &state.mode {
             RouterMode::PreStart => {
                 let (input, value) = build()?;
+                let seq = state.alloc_seq();
                 let entry = PendingSteerEntry {
+                    seq,
+                    core_id: None,
                     input: input.clone(),
                     origin,
                 };
@@ -223,21 +311,34 @@ impl SteerRouter {
                 Ok(Some(value))
             }
             RouterMode::Active(handle) => {
-                let Some((input, value)) = handle.try_steer_with(|| {
+                let handle = handle.clone();
+                let Some((core_id, (input, value))) = handle.try_steer_with_id(|| {
                     let (input, value) = build()?;
                     Ok((input.clone(), (input, value)))
                 })?
                 else {
                     return Ok(None);
                 };
-                state
-                    .in_flight
-                    .push_back(PendingSteerEntry { input, origin });
+                let seq = state.alloc_seq();
+                state.in_flight.push_back(PendingSteerEntry {
+                    seq,
+                    core_id: Some(core_id),
+                    input,
+                    origin,
+                });
                 state.sync_pending_flag();
                 Ok(Some(value))
             }
-            RouterMode::Closed => Ok(None),
+            RouterMode::Closed(_) => Ok(None),
         }
+    }
+
+    /// Reconcile any steers claimed or emptied inside `loom-core` without
+    /// emitting `MessageEnd`, pruning them from `in_flight` and updating
+    /// `pending_flag` immediately.
+    pub fn sync_from_core(&self) {
+        let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        state.reconcile_discarded_locked();
     }
 
     /// Returns `true` when this router can currently accept a steer.
@@ -246,7 +347,7 @@ impl SteerRouter {
         match &state.mode {
             RouterMode::PreStart => true,
             RouterMode::Active(handle) => !handle.is_closed(),
-            RouterMode::Closed => false,
+            RouterMode::Closed(_) => false,
         }
     }
 
@@ -257,6 +358,7 @@ impl SteerRouter {
     /// `Hook::transform_input` still resolve in delivery order.
     pub fn consume_delivered_entry(&self, message: &Message) -> Option<DeliveredSteer> {
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        state.reconcile_discarded_locked();
         let pos = if state
             .in_flight
             .front()
@@ -299,7 +401,11 @@ impl SteerRouter {
     pub fn close_and_drain_undelivered(&self) -> Vec<AgentInput> {
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         state.close_locked();
-        let drained = state.undelivered.drain(..).collect();
+        let drained = state
+            .undelivered
+            .drain(..)
+            .map(|entry| entry.input)
+            .collect();
         state.sync_pending_flag();
         drained
     }

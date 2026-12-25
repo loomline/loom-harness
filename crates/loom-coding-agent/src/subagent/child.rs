@@ -51,6 +51,13 @@ enum ChildFinalization {
     Deferred,
 }
 
+#[derive(Clone, Copy)]
+enum ChildUserMessagePhase {
+    InitialPrompt,
+    Steer,
+    HookInjected,
+}
+
 struct RawChildRun {
     last_assistant_text: String,
     end_reason: Option<AgentEndReason>,
@@ -637,30 +644,62 @@ impl SubagentHost {
         let mut last_assistant_text = String::new();
         let mut end_reason: Option<AgentEndReason> = None;
         let mut stream_error: Option<LoomError> = None;
-        let mut expect_initial_echo = !effective_prompt.is_empty();
+        let mut user_phase = if effective_prompt.is_empty() {
+            ChildUserMessagePhase::HookInjected
+        } else {
+            ChildUserMessagePhase::InitialPrompt
+        };
         while let Some(event) = stream.next().await {
             let step: Result<(), LoomError> = notifications.serialize_child_event(|| {
                 let step: Result<(), LoomError> = (|| {
                     match &event {
+                        AgentEvent::TurnStart { turn } if *turn > 1 => {
+                            user_phase = ChildUserMessagePhase::Steer;
+                            steer_router.sync_from_core();
+                        }
+                        AgentEvent::MessageStart { message } if message.role == Role::Assistant => {
+                            user_phase = ChildUserMessagePhase::HookInjected;
+                            steer_router.sync_from_core();
+                        }
                         AgentEvent::MessageEnd { message } => {
                             if message.role == Role::User {
-                                // The host persists the initial prompt itself; later
-                                // user messages are materialized steer input and stay
-                                // only when actually delivered.
-                                if expect_initial_echo {
-                                    expect_initial_echo = false;
-                                } else if let Some(origin) = steer_router.consume_delivered(message)
-                                    && origin == loom_runtime::session::SteerOrigin::User
-                                    && !loom_session::is_subagent_notification_message(message)
-                                {
-                                    append_child_entry(
-                                        store.as_ref(),
-                                        child_session_id,
-                                        &handle_policy,
-                                        EntryKind::Message {
-                                            message: message.clone(),
-                                        },
-                                    )?;
+                                // The host persists the initial prompt itself;
+                                // turn > 1 pre-assistant messages are delivered
+                                // steers; post-assistant / post-TurnEnd messages
+                                // are `on_turn_end` / `before_settle` hook
+                                // injections persisted canonically.
+                                match user_phase {
+                                    ChildUserMessagePhase::InitialPrompt => {
+                                        user_phase = ChildUserMessagePhase::HookInjected;
+                                    }
+                                    ChildUserMessagePhase::Steer => {
+                                        if let Some(origin) =
+                                            steer_router.consume_delivered(message)
+                                            && origin == loom_runtime::session::SteerOrigin::User
+                                            && !loom_session::is_subagent_notification_message(
+                                                message,
+                                            )
+                                        {
+                                            append_child_entry(
+                                                store.as_ref(),
+                                                child_session_id,
+                                                &handle_policy,
+                                                EntryKind::Message {
+                                                    message: message.clone(),
+                                                },
+                                            )?;
+                                        }
+                                    }
+                                    ChildUserMessagePhase::HookInjected => {
+                                        append_child_entry(
+                                            store.as_ref(),
+                                            child_session_id,
+                                            &handle_policy,
+                                            EntryKind::Message {
+                                                message: message.clone(),
+                                            },
+                                        )?;
+                                    }
                                 }
                             } else {
                                 if message.role == Role::Assistant {
@@ -744,6 +783,7 @@ impl SubagentHost {
                             }
                         }
                         AgentEvent::TurnEnd { .. } => {
+                            user_phase = ChildUserMessagePhase::HookInjected;
                             if !tool_results.is_empty() {
                                 let blocks = std::mem::take(&mut tool_results);
                                 append_child_entry(

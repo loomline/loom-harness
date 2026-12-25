@@ -1,13 +1,67 @@
 //! Runtime helpers wiring declarative extension tool groups, prompt sections,
 //! and session-level tool control into `RuntimeSession`.
 
-use loom_core::ToolGroup;
 #[cfg(feature = "extensions")]
 use loom_core::{HookRegistry, Toolkit};
+use loom_core::{ToolGroup, ToolOrigin};
 #[cfg(feature = "extensions")]
 use loom_ext::abi::ExtensionContributionSet;
 
 use crate::prompt::PromptParts;
+
+/// Authorizes migrating a dynamically registered tool across an agent rebuild:
+/// rejects disabled/policy-denied tools, MCP tools whose server is no longer
+/// enabled in `mcp`, and extension tools whose extension is no longer loaded
+/// in `contributions`.
+pub(crate) fn allow_migrated_dynamic_tool(
+    name: &str,
+    origin: &ToolOrigin,
+    policy: &dyn crate::tools::ToolOverlayPolicy,
+    #[cfg(feature = "mcp")] mcp: Option<&crate::mcp::McpManager>,
+    #[cfg(feature = "extensions")] contributions: Option<&ExtensionContributionSet>,
+) -> bool {
+    if policy.is_disabled(name) {
+        return false;
+    }
+    if !origin.is_builtin() && !policy.allow_external(name, origin) {
+        return false;
+    }
+    match origin {
+        ToolOrigin::Mcp(server) => {
+            #[cfg(feature = "mcp")]
+            {
+                mcp.is_some_and(|manager| {
+                    manager
+                        .settings()
+                        .servers
+                        .get(server)
+                        .is_some_and(|cfg| !cfg.disabled)
+                })
+            }
+            #[cfg(not(feature = "mcp"))]
+            {
+                let _ = server;
+                false
+            }
+        }
+        ToolOrigin::Extension(ext_id) => {
+            #[cfg(feature = "extensions")]
+            {
+                contributions.is_some_and(|set| {
+                    set.entries.iter().any(|entry| {
+                        entry.extension_id == *ext_id || entry.origin.to_tool_origin() == *origin
+                    })
+                })
+            }
+            #[cfg(not(feature = "extensions"))]
+            {
+                let _ = ext_id;
+                false
+            }
+        }
+        ToolOrigin::Builtin | ToolOrigin::Package(_) | ToolOrigin::Custom(_) => true,
+    }
+}
 
 /// Appends declarative extension tool groups without overriding host-owned
 /// groups of the same name.

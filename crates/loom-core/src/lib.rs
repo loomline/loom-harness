@@ -32,6 +32,7 @@ mod tool_batch;
 mod tool_exec;
 pub mod tool_validate;
 pub mod toolkit;
+mod toolkit_migrate;
 pub mod toolkit_search;
 
 pub use agent::{

@@ -13,7 +13,13 @@ use crate::event::AgentEvent;
 use crate::message::AgentInput;
 
 struct SteerQueueState {
-    queue: VecDeque<AgentInput>,
+    queue: VecDeque<(u64, AgentInput)>,
+    in_flight: VecDeque<(u64, AgentInput)>,
+    /// Steer IDs acknowledged without emitting `MessageEnd` (claimed by
+    /// `input.claim` or emptied by `transform_input`) so higher layers can
+    /// prune their tracking queues immediately.
+    discarded_ids: Vec<u64>,
+    next_id: u64,
     closed: bool,
 }
 
@@ -33,6 +39,9 @@ impl SteerHandle {
         Self {
             inner: Arc::new(Mutex::new(SteerQueueState {
                 queue: VecDeque::new(),
+                in_flight: VecDeque::new(),
+                discarded_ids: Vec::new(),
+                next_id: 0,
                 closed: false,
             })),
         }
@@ -41,12 +50,20 @@ impl SteerHandle {
     /// Push a steering input if this run is still accepting steers.
     /// Returns `true` if accepted, `false` if steering has closed.
     pub fn steer(&self, input: impl Into<AgentInput>) -> bool {
+        self.steer_with_id(input).is_some()
+    }
+
+    /// Push a steering input and return its monotonic queue ID when accepted,
+    /// or `None` if steering has closed.
+    pub fn steer_with_id(&self, input: impl Into<AgentInput>) -> Option<u64> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
-            return false;
+            return None;
         }
-        state.queue.push_back(input.into());
-        true
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.queue.push_back((id, input.into()));
+        Some(id)
     }
 
     /// Atomically check that steering is still open, invoke `build` while
@@ -57,13 +74,25 @@ impl SteerHandle {
         &self,
         build: impl FnOnce() -> Result<(AgentInput, T), E>,
     ) -> Result<Option<T>, E> {
+        Ok(self.try_steer_with_id(build)?.map(|(_, value)| value))
+    }
+
+    /// Like [`Self::try_steer_with`], also returning the monotonic steer ID
+    /// assigned at enqueue time so callers can correlate delivery, discard,
+    /// and undelivered drain without text matching ambiguity.
+    pub fn try_steer_with_id<T, E>(
+        &self,
+        build: impl FnOnce() -> Result<(AgentInput, T), E>,
+    ) -> Result<Option<(u64, T)>, E> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return Ok(None);
         }
         let (input, value) = build()?;
-        state.queue.push_back(input);
-        Ok(Some(value))
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.queue.push_back((id, input));
+        Ok(Some((id, value)))
     }
 
     /// Close steering acceptance for this run. Idempotent.
@@ -78,15 +107,77 @@ impl SteerHandle {
         state.closed
     }
 
+    /// Returns `true` while any drained steering inputs are still unacknowledged
+    /// in-flight inside the agent loop.
+    pub fn has_in_flight(&self) -> bool {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !state.in_flight.is_empty()
+    }
+
+    /// Drain IDs of steers that were claimed by `input.claim` or emptied by
+    /// `transform_input` without emitting `MessageEnd`.
+    pub fn take_discarded_ids(&self) -> Vec<u64> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut state.discarded_ids)
+    }
+
     /// Drain all accepted-but-undelivered steering inputs in arrival order.
     pub fn drain_undelivered(&self) -> Vec<AgentInput> {
+        self.drain_undelivered_with_ids()
+            .into_iter()
+            .map(|(_, input)| input)
+            .collect()
+    }
+
+    /// Drain all accepted-but-undelivered `(id, input)` steering pairs in
+    /// arrival order.
+    pub fn drain_undelivered_with_ids(&self) -> Vec<(u64, AgentInput)> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.queue.drain(..).collect()
     }
 
-    pub(crate) fn drain_all(&self) -> Vec<AgentInput> {
+    /// Drain all currently queued steering inputs into the tracked in-flight
+    /// list, preserving strict FIFO order and returning `(id, input)` pairs so
+    /// each input can be acknowledged individually once delivered or discarded.
+    pub(crate) fn drain_to_in_flight(&self) -> Vec<(u64, AgentInput)> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        state.queue.drain(..).collect()
+        let mut drained = Vec::with_capacity(state.queue.len());
+        while let Some((id, input)) = state.queue.pop_front() {
+            state.in_flight.push_back((id, input.clone()));
+            drained.push((id, input));
+        }
+        drained
+    }
+
+    fn remove_in_flight_locked(state: &mut SteerQueueState, id: u64) {
+        if state
+            .in_flight
+            .front()
+            .is_some_and(|(front_id, _)| *front_id == id)
+        {
+            state.in_flight.pop_front();
+        } else if let Some(pos) = state
+            .in_flight
+            .iter()
+            .position(|(item_id, _)| *item_id == id)
+        {
+            state.in_flight.remove(pos);
+        }
+    }
+
+    /// Acknowledge that an in-flight steering input has been delivered via
+    /// `MessageEnd` so it will not be re-queued on exit or drop.
+    pub(crate) fn ack_delivered(&self, id: u64) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::remove_in_flight_locked(&mut state, id);
+    }
+
+    /// Acknowledge that an in-flight steering input was claimed or emptied
+    /// without emitting `MessageEnd`, recording its ID for host reconciliation.
+    pub(crate) fn ack_discarded(&self, id: u64) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::remove_in_flight_locked(&mut state, id);
+        state.discarded_ids.push(id);
     }
 
     /// Returns `true` when no steering inputs are currently queued.
@@ -108,14 +199,14 @@ impl SteerHandle {
         }
     }
 
-    /// Atomically close steering and put previously drained-but-undelivered
-    /// inputs back ahead of any later accepted inputs so arrival order is
-    /// preserved for [`SteerHandle::drain_undelivered`].
-    pub(crate) fn close_and_requeue(&self, undelivered: Vec<AgentInput>) {
+    /// Atomically close steering and push any unacknowledged in-flight inputs
+    /// back ahead of later queued inputs so arrival order is preserved for
+    /// [`SteerHandle::drain_undelivered`]. Idempotent.
+    pub(crate) fn close_and_requeue_in_flight(&self) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
-        for input in undelivered.into_iter().rev() {
-            state.queue.push_front(input);
+        while let Some(item) = state.in_flight.pop_back() {
+            state.queue.push_front(item);
         }
     }
 }
@@ -149,6 +240,7 @@ pub struct RunHandle {
     control: Arc<RunControl>,
     steering: SteerHandle,
     in_flight: Arc<AtomicBool>,
+    shutdown_done: bool,
 }
 
 impl RunHandle {
@@ -163,6 +255,7 @@ impl RunHandle {
             control,
             steering,
             in_flight,
+            shutdown_done: false,
         }
     }
 
@@ -191,12 +284,17 @@ impl RunHandle {
     }
 
     fn shutdown(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
         self.control.cancel.cancel();
         self.steering.close();
         // Drop the inner stream before releasing `in_flight` so in-flight tool
         // futures and their drop guards complete synchronously before another
         // run can start on this agent.
         self.stream = None;
+        self.steering.close_and_requeue_in_flight();
         self.in_flight.store(false, Ordering::Release);
     }
 }

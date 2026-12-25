@@ -826,8 +826,9 @@ async fn compaction_events_fire_once_extension_handler_persists_and_cache_clears
     );
     session.shutdown();
 
-    // Extension AbiCompactionHandler persists EntryKind::Compaction on manual
-    // compact() and clears skill_load_cache on post-commit cancel.
+    // Extension AbiCompactionHandler: cancelling before commit aborts without
+    // appending an EntryKind::Compaction, while committed compaction clears
+    // skill_load_cache and returns the committed entry.
     struct CancellingAbiCompaction;
     #[async_trait]
     impl loom_ext::abi::AbiCompactionHandler for CancellingAbiCompaction {
@@ -845,6 +846,7 @@ async fn compaction_events_fire_once_extension_handler_persists_and_cache_clears
     }
     struct AbiCompactExt {
         id: String,
+        handler: Arc<dyn loom_ext::abi::AbiCompactionHandler>,
     }
     #[async_trait]
     impl NativeExtension for AbiCompactExt {
@@ -867,7 +869,7 @@ async fn compaction_events_fire_once_extension_handler_persists_and_cache_clears
             _router: Arc<dyn HostServiceRouter>,
         ) -> Result<ExtensionContribution, LoomError> {
             let mut c = ExtensionContribution::new(self.id(), self.origin());
-            c.compaction_handler = Some(Arc::new(CancellingAbiCompaction));
+            c.compaction_handler = Some(Arc::clone(&self.handler));
             Ok(c)
         }
     }
@@ -877,29 +879,174 @@ async fn compaction_events_fire_once_extension_handler_persists_and_cache_clears
     skill_cache.record(cache_key.clone());
     let mut ext_session = RuntimeSession::new(
         test_paths(&dir),
-        config,
-        resolved,
+        config.clone(),
+        resolved.clone(),
         Some(Arc::new(ScriptedProvider::new(vec![]))),
         SessionOptions::new()
             .with_session_store(store.clone())
             .with_blob_store(blob)
             .with_extension_host_spec(extension_spec_for(Arc::new(AbiCompactExt {
                 id: "abi-compact".to_string(),
+                handler: Arc::new(CancellingAbiCompaction),
             }))),
         RuntimeHooks::new().with_skill_load_cache(skill_cache.clone()),
     )
     .unwrap();
     seed_messages(&ext_session);
-    let cancel_after = CancellationToken::new();
-    let res = ext_session.compact_with_cancel(true, cancel_after).await;
+    let cancel_before_commit = CancellationToken::new();
+    let res = ext_session
+        .compact_with_cancel(true, cancel_before_commit)
+        .await;
     assert_eq!(res.unwrap_err().kind, loom_core::ErrorKind::Cancelled);
     assert!(
-        !skill_cache.contains(&cache_key),
-        "skill_load_cache must be cleared even when cancelled post-commit"
+        skill_cache.contains(&cache_key),
+        "aborted pre-commit compaction must not clear skill_load_cache"
     );
     let persisted = ext_session.load_session().unwrap();
-    assert!(persisted.entries.iter().any(
-        |e| matches!(&e.kind, EntryKind::Compaction { summary, .. } if summary == "ext-summary")
-    ));
+    assert!(
+        !persisted.entries.iter().any(|e| matches!(
+            &e.kind,
+            EntryKind::Compaction { summary, .. } if summary == "ext-summary"
+        )),
+        "pre-commit cancellation must not persist an EntryKind::Compaction entry"
+    );
     ext_session.shutdown();
+
+    // Post-commit cancellation on AbiCompactionHandlerAdapter: once the
+    // EntryKind::Compaction is appended, compaction completes cleanly, clears
+    // skill_load_cache, emits CompactAfter (not CompactFailed), and returns Ok.
+    struct SucceedingAbiCompaction;
+    #[async_trait]
+    impl loom_ext::abi::AbiCompactionHandler for SucceedingAbiCompaction {
+        async fn compact(
+            &self,
+            _request: loom_ext::abi::AbiCompactionRequest,
+            _scope: &AbiExecutionScope,
+            _cancel: &CancellationToken,
+        ) -> Result<loom_ext::abi::AbiCompactionResult, LoomError> {
+            Ok(loom_ext::abi::AbiCompactionResult {
+                messages: Some(vec![Message::user("ext-committed-summary")]),
+            })
+        }
+    }
+    struct PostCommitCancelStore {
+        inner: Arc<dyn loom_session::SessionStore>,
+        armed: Mutex<Option<CancellationToken>>,
+    }
+    impl loom_session::SessionStore for PostCommitCancelStore {
+        fn create(&self) -> Result<loom_session::Session, LoomError> {
+            self.inner.create()
+        }
+        fn load(&self, id: &str) -> Result<loom_session::Session, LoomError> {
+            self.inner.load(id)
+        }
+        fn list(&self) -> Result<Vec<loom_session::SessionSummary>, LoomError> {
+            self.inner.list()
+        }
+        fn append(
+            &self,
+            id: &str,
+            kind: EntryKind,
+        ) -> Result<loom_session::SessionEntry, LoomError> {
+            let entry = self.inner.append(id, kind)?;
+            if matches!(entry.kind, EntryKind::Compaction { .. })
+                && let Some(cancel) = self.armed.lock().unwrap().take()
+            {
+                cancel.cancel();
+            }
+            Ok(entry)
+        }
+        fn append_from(
+            &self,
+            id: &str,
+            parent_id: &loom_session::EntryId,
+            kind: EntryKind,
+        ) -> Result<loom_session::SessionEntry, LoomError> {
+            self.inner.append_from(id, parent_id, kind)
+        }
+        fn set_leaf(&self, id: &str, leaf: &loom_session::EntryId) -> Result<(), LoomError> {
+            self.inner.set_leaf(id, leaf)
+        }
+        fn fork(
+            &self,
+            id: &str,
+            entry_id: &loom_session::EntryId,
+        ) -> Result<loom_session::Session, LoomError> {
+            self.inner.fork(id, entry_id)
+        }
+        fn append_transaction(
+            &self,
+            id: &str,
+            decide: &mut dyn FnMut(&loom_session::Session) -> Result<Option<EntryKind>, LoomError>,
+        ) -> Result<Option<loom_session::SessionEntry>, LoomError> {
+            let entry = self.inner.append_transaction(id, decide)?;
+            if let Some(ref committed) = entry
+                && matches!(committed.kind, EntryKind::Compaction { .. })
+                && let Some(cancel) = self.armed.lock().unwrap().take()
+            {
+                cancel.cancel();
+            }
+            Ok(entry)
+        }
+    }
+
+    let wrapped_store = Arc::new(PostCommitCancelStore {
+        inner: store.clone(),
+        armed: Mutex::new(None),
+    });
+    let committed_cache = Arc::new(loom_resources::BoundedSkillLoadCache::new());
+    committed_cache.record(cache_key.clone());
+    let committed_events = Arc::new(Mutex::new(Vec::new()));
+    let committed_hooks = RuntimeHooks::new()
+        .with_skill_load_cache(committed_cache.clone())
+        .with_hook(Arc::new(RecordingCompactionHook {
+            before_calls: Arc::new(AtomicUsize::new(0)),
+            summary_calls: Arc::new(AtomicUsize::new(0)),
+            deny_before: false,
+            claim_summary: None,
+            events: Arc::clone(&committed_events),
+        }));
+    let mut committed_session = RuntimeSession::new(
+        test_paths(&dir),
+        config,
+        resolved,
+        Some(Arc::new(ScriptedProvider::new(vec![]))),
+        SessionOptions::new()
+            .with_session_store(wrapped_store.clone())
+            .with_blob_store(Arc::new(MemoryBlobStore::new()))
+            .with_extension_host_spec(extension_spec_for(Arc::new(AbiCompactExt {
+                id: "abi-compact-commit".to_string(),
+                handler: Arc::new(SucceedingAbiCompaction),
+            }))),
+        committed_hooks,
+    )
+    .unwrap();
+    seed_messages(&committed_session);
+    let post_cancel = CancellationToken::new();
+    *wrapped_store.armed.lock().unwrap() = Some(post_cancel.clone());
+    let committed = committed_session
+        .compact_with_cancel(true, post_cancel.clone())
+        .await
+        .expect("committed AbiCompactionHandlerAdapter must return Ok on post-commit cancel")
+        .expect("committed compaction entry expected");
+    assert!(post_cancel.is_cancelled());
+    assert!(matches!(
+        &committed.kind,
+        EntryKind::Compaction { summary, .. } if summary == "ext-committed-summary"
+    ));
+    assert!(!committed_cache.contains(&cache_key));
+    let recorded_after = committed_events.lock().unwrap().clone();
+    assert_eq!(
+        recorded_after
+            .iter()
+            .filter(|e| matches!(e, HookEvent::CompactAfter { .. }))
+            .count(),
+        1
+    );
+    assert!(
+        !recorded_after
+            .iter()
+            .any(|e| matches!(e, HookEvent::CompactFailed { .. }))
+    );
+    committed_session.shutdown();
 }

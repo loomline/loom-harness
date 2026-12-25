@@ -217,12 +217,9 @@ where
             }
         };
     let _ = hooks
-        .emit_with_cancel(
-            &HookEvent::CompactAfter {
-                summary_len: summary.len(),
-            },
-            cancel,
-        )
+        .emit(&HookEvent::CompactAfter {
+            summary_len: summary.len(),
+        })
         .await;
     Ok(summary)
 }
@@ -352,30 +349,27 @@ impl Middleware for CompactionMiddleware {
                         // provider overflow path is the safety net.
                         match handler.compact_with_cancel(trigger.clone(), &cancel).await {
                             Ok(Some(messages)) => {
-                                if let Some(ref hooks) = hooks {
-                                    let _ = hooks
-                                        .emit_with_cancel(
-                                            &HookEvent::CompactAfter {
-                                                summary_len: messages_summary_len(&messages),
-                                            },
-                                            &cancel,
-                                        )
-                                        .await;
-                                }
+                                let summary_len = messages_summary_len(&messages);
                                 yield ModelEvent::CompactionEnd {
                                     trigger,
                                     outcome: CompactionOutcome::Compacted,
                                     error: None,
                                 };
+                                // Yield `ContextReplaced` synchronously before
+                                // awaiting async `CompactAfter` hooks so outer
+                                // middleware (`RetryMiddleware`) and `Agent`
+                                // observe the committed compaction and finish
+                                // draining `CompactAfter` even on post-commit
+                                // cancellation.
+                                yield ModelEvent::ContextReplaced { messages };
+                                if let Some(ref hooks) = hooks {
+                                    let _ = hooks
+                                        .emit(&HookEvent::CompactAfter { summary_len })
+                                        .await;
+                                }
                                 if cancel.is_cancelled() {
                                     yield ModelEvent::Error(LoomError::cancel());
-                                    return;
                                 }
-                                // Yield `ContextReplaced` and return cleanly so
-                                // `Agent` re-projects the compacted transcript
-                                // through the full pipeline instead of bypassing
-                                // hooks and outer middleware.
-                                yield ModelEvent::ContextReplaced { messages };
                                 return;
                             }
                             Ok(None) => {
@@ -469,26 +463,22 @@ impl Middleware for CompactionMiddleware {
                             }
                             match handler.compact_with_cancel(trigger.clone(), &cancel).await {
                                 Ok(Some(messages)) => {
-                                    if let Some(ref hooks) = hooks {
-                                        let _ = hooks
-                                            .emit_with_cancel(
-                                                &HookEvent::CompactAfter {
-                                                    summary_len: messages_summary_len(&messages),
-                                                },
-                                                &cancel,
-                                            )
-                                            .await;
-                                    }
+                                    let summary_len = messages_summary_len(&messages);
                                     yield ModelEvent::CompactionEnd {
                                         trigger,
                                         outcome: CompactionOutcome::Compacted,
                                         error: None,
                                     };
+                                    yield ModelEvent::ContextReplaced { messages };
+                                    if let Some(ref hooks) = hooks {
+                                        let _ = hooks
+                                            .emit(&HookEvent::CompactAfter { summary_len })
+                                            .await;
+                                    }
                                     if cancel.is_cancelled() {
                                         yield ModelEvent::Error(LoomError::cancel());
                                         return;
                                     }
-                                    yield ModelEvent::ContextReplaced { messages };
                                 }
                                 Ok(None) => {
                                     yield ModelEvent::CompactionEnd {

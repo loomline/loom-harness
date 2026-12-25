@@ -306,3 +306,216 @@ fn permission_rules_from_config_start_the_session_and_new_rules_add_on_top() -> 
 
 #[allow(dead_code)]
 fn _keep_log_type(_: RecordingRebuildLog) {}
+
+#[tokio::test]
+async fn model_switch_rebuild_preserves_sticky_activation_order_dynamic_groups_and_context_epoch() {
+    use loom_core::{
+        AgentEndReason, CancellationToken, Message, ModelEvent, Tool, ToolContext, ToolExposure,
+        ToolGroup, ToolOrigin, ToolResult,
+    };
+
+    struct DeferredTool {
+        name: String,
+    }
+
+    #[async_trait]
+    impl Tool for DeferredTool {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn description(&self) -> &str {
+            "deferred test tool"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn exposure(&self) -> ToolExposure {
+            ToolExposure::Deferred
+        }
+        async fn execute(&self, _args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
+            ToolResult::text("ok")
+        }
+    }
+
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant_text("turn one"))],
+        vec![ModelEvent::Message(Message::assistant_text("turn two"))],
+    ]));
+    let mut config = custom_provider_config("custom", "anthropic", &["model-a", "model-b"]);
+    config.model = Some("model-a".into());
+    config.permission_mode = Some("bypass".into());
+
+    let hooks = RuntimeHooks::new()
+        .with_tool(Arc::new(TestTool::new("base_tool")))
+        .with_tool(Arc::new(DeferredTool {
+            name: "alpha_deferred".to_string(),
+        }))
+        .with_tool(Arc::new(DeferredTool {
+            name: "zeta_deferred".to_string(),
+        }));
+    let mut session = env.start(config, "model-a", Some(provider.clone()), hooks);
+
+    // Activate deferred tools in non-alphabetical order and register a dynamic
+    // tool group, plus advance catalog_generation above 1 so a reset to 1 is
+    // immediately detectable.
+    assert_eq!(session.toolkit().activate_tool("zeta_deferred"), Ok(true));
+    assert_eq!(session.toolkit().activate_tool("alpha_deferred"), Ok(true));
+    let dyn_group = ToolGroup::new("dyn_ops", "dynamic ops", ["dyn_ping"], true);
+    session.toolkit().register_dynamic_group(
+        dyn_group.clone(),
+        vec![(Arc::new(TestTool::new("dyn_ping")), ToolOrigin::Builtin)],
+    );
+    // Re-register with a changed description to bump catalog_generation > 1.
+    struct DynPingV2;
+    #[async_trait]
+    impl Tool for DynPingV2 {
+        fn name(&self) -> &str {
+            "dyn_ping"
+        }
+        fn description(&self) -> &str {
+            "dynamic ping v2"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(&self, _args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
+            ToolResult::text("pong")
+        }
+    }
+    session
+        .toolkit()
+        .register_dynamic_group(dyn_group, vec![(Arc::new(DynPingV2), ToolOrigin::Builtin)]);
+    let gen_before = session.toolkit().catalog_generation();
+    assert!(
+        gen_before > 1,
+        "test setup expects catalog_generation > 1, got {gen_before}"
+    );
+
+    assert_eq!(
+        session
+            .run_turn("first", CancellationToken::new(), &mut |_| {})
+            .await
+            .unwrap(),
+        AgentEndReason::Completed
+    );
+    let report_before = session.last_context_report().expect("turn 1 report");
+    let tools_before: Vec<String> = provider.requests()[0]
+        .tools
+        .iter()
+        .map(|d| d.name.clone())
+        .collect();
+    let zeta_idx = tools_before
+        .iter()
+        .position(|n| n == "zeta_deferred")
+        .expect("zeta_deferred active");
+    let alpha_idx = tools_before
+        .iter()
+        .position(|n| n == "alpha_deferred")
+        .expect("alpha_deferred active");
+    assert!(zeta_idx < alpha_idx, "expected sticky order before switch");
+    assert!(tools_before.iter().any(|n| n == "dyn_ping"));
+
+    // Switch model (triggers rebuild_agent).
+    session.switch_model("model-b").unwrap();
+
+    assert_eq!(
+        session.toolkit().catalog_generation(),
+        gen_before,
+        "routine model switch rebuild must preserve monotonic catalog_generation"
+    );
+    assert!(
+        session
+            .toolkit()
+            .groups()
+            .iter()
+            .any(|g| g.name == "dyn_ops"),
+        "rebuild must preserve dynamic tool groups"
+    );
+
+    assert_eq!(
+        session
+            .run_turn("second", CancellationToken::new(), &mut |_| {})
+            .await
+            .unwrap(),
+        AgentEndReason::Completed
+    );
+    let report_after = session.last_context_report().expect("turn 2 report");
+    let tools_after: Vec<String> = provider.requests()[1]
+        .tools
+        .iter()
+        .map(|d| d.name.clone())
+        .collect();
+
+    assert_eq!(
+        tools_after, tools_before,
+        "rebuild must preserve sticky activation order and dynamic tools byte-identically"
+    );
+    assert_eq!(
+        report_after.tool_schema_digest, report_before.tool_schema_digest,
+        "tool schema digest must stay unchanged across model switch"
+    );
+    assert_eq!(
+        report_after.context_epoch, report_before.context_epoch,
+        "model switch rebuild with identical tools must not bump context_epoch (reason={:?})",
+        report_after.epoch_switch_reason
+    );
+    assert_eq!(report_after.epoch_switch_reason, None);
+}
+
+#[test]
+fn rebuild_purges_dynamic_tools_and_empty_groups_for_disabled_mcp_and_unloaded_extensions() {
+    use loom_core::{ToolGroup, ToolOrigin};
+
+    let env = TestEnv::new();
+    let config = bypass_config("model-a");
+    let mut session = env.start(
+        config,
+        "model-a",
+        Some(Arc::new(ScriptedProvider::new(Vec::new()))),
+        RuntimeHooks::new().with_tool(Arc::new(TestTool::new("base_tool"))),
+    );
+
+    // Register dynamic groups owned by a non-existent/disabled MCP server and
+    // an unloaded extension (neither is present in the rebuilt session).
+    session.toolkit().register_dynamic_group(
+        ToolGroup::new("mcp:gone_srv", "removed mcp server", ["mcp_orphan"], true),
+        vec![(
+            Arc::new(TestTool::new("mcp_orphan")),
+            ToolOrigin::Mcp("gone_srv".to_string()),
+        )],
+    );
+    session.toolkit().register_dynamic_group(
+        ToolGroup::new("ext:gone_ext", "unloaded extension", ["ext_orphan"], true),
+        vec![(
+            Arc::new(TestTool::new("ext_orphan")),
+            ToolOrigin::Extension("gone_ext".to_string()),
+        )],
+    );
+    let gen_before = session.toolkit().catalog_generation();
+    assert!(session.toolkit().is_tool_active("mcp_orphan"));
+    assert!(session.toolkit().is_tool_active("ext_orphan"));
+
+    session.rebuild_agent().unwrap();
+
+    assert!(
+        session.toolkit().origin_of("mcp_orphan").is_none(),
+        "removed/disabled MCP dynamic tool must be purged on rebuild"
+    );
+    assert!(
+        session.toolkit().origin_of("ext_orphan").is_none(),
+        "unloaded extension dynamic tool must be purged on rebuild"
+    );
+    assert!(
+        !session
+            .toolkit()
+            .groups()
+            .iter()
+            .any(|g| g.name == "mcp:gone_srv" || g.name == "ext:gone_ext"),
+        "dynamic groups whose tools were all pruned must not linger after rebuild"
+    );
+    assert!(
+        session.toolkit().catalog_generation() > gen_before,
+        "purging previously active dynamic tools must bump catalog_generation"
+    );
+}
