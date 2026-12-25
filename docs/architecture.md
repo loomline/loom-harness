@@ -10,7 +10,7 @@ Keep this file current with what actually shipped.
 
 Cross-cutting target architecture, conflict resolutions (C1–C14), and the phased roadmap live in [system-optimization-plan.md](system-optimization-plan.md). Status reflects calibration against `main`:
 
-- [System Optimization Plan](system-optimization-plan.md) — authoritative reconciliation layer and Phase 0–6 roadmap (Phases 0–6 implemented on this branch; 5 items remain Deferred).
+- [System Optimization Plan](system-optimization-plan.md) — authoritative reconciliation layer and cross-cutting architecture roadmap (core tracks implemented; deferred ecosystem items noted).
 - [Execution Context](execution-context.md) — Implemented (`ExecutionRef`, `ExecutionFrame`, `ExecutionControl`, `OperationCommitPort`, `EffectCommitPort`, `SuspensionRequest`).
 - [Session Persistence & Recovery](session-persistence.md) — Implemented (atomic `Commit` envelope, `CommitSeq`, `writer_epoch` fencing, `Model`/`Client`/`Audit` projections, `Read`/`Attach`/`Resume`/`Continue`).
 - [Context Engineering](context-engineering.md) — Implemented (`S0`–`S3` projection, caching, compression, C9 `catalog_generation`).
@@ -19,7 +19,7 @@ Cross-cutting target architecture, conflict resolutions (C1–C14), and the phas
 - [Extension System](extension-system.md) — Implemented (`CallLease`, shared decision schema, atomic reload rollback, catalog-epoch integration; advanced package ecosystem deferred).
 - [Approval & Permission](approval.md) — Implemented (confirmation suspensions, canonical `argument_digest` binding, scoped monotonic grants, `ApprovalAuditEvent`; `AutoReviewer` deferred).
 - [Model & Provider Layer](model-provider.md) — Implemented (three-axis `WireApi`/`ProviderId`/`(api, provider, model_id)` catalog, composable compat, `MediaMiddleware` separation; routing fallback deferred).
-- [Tools, Skills & MCP](tools-skills-mcp.md) — Implemented (`ToolCatalog` `catalog_generation` linked to `ContextEpoch` under C9, credential isolation, refresh retention; MCP 2026-07-28 deferred).
+- [Tools, Skills & MCP](tools-skills-mcp.md) — Implemented (`ToolCatalog` `catalog_generation` linked to `ContextEpoch` under C9, unified skill pipeline with `SkillBuilder`/`ResourceSnapshotHandle`/`BoundedSkillLoadCache`/standalone `reload_resources()`, unified `CommandRegistry`, credential isolation, refresh retention; MCP 2026-07-28 deferred).
 - [Subagent Architecture](subagent.md) — Implemented (`SubagentDefinition` MD/YAML, permit-yielding runtime, `loom-collab`, `WorkflowExecutor`/`LuaWorkflowRunner`, capability-gated board/artifact RPCs, bundled orchestrators in `loom-coding-agent`).
 - [Background Tasks](background-tasks.md) — Implemented (optional `loom-tasks` crate with five-clock state machine, bounded output buffers, `S2` notifications, restart recovery).
 
@@ -72,7 +72,8 @@ crates/                Cargo workspace members (31 crates; edition 2024, resolve
                        ChildExecutionSpec, ScopedHandleReader (`blob:` + `entry:`), ChildReturnEnvelope (6K budget),
                        unified `send_message`, `stop_subagent`, `list_subagents`, `define_subagent`, `before_spawn`/
                        `before_resume` hooks, `subagent.*` lifecycle hooks, restart reconciliation, host derivation
-                       (host.rs), notifications, settings, and language-agnostic WorkflowExecutor trait
+                       (host.rs incl. `ChildDerivationOptions::tool_rewriter`; zero `loom-resources` dependency),
+                       notifications, settings, and language-agnostic WorkflowExecutor trait
   loom-tasks/          Optional generic detached background task registry: five-clock state machine, independent
                        cancellation, bounded head/tail buffers + artifact spill, S2 TaskNotifications, restart recovery,
                        zero shell/coding assumptions
@@ -82,28 +83,34 @@ crates/                Cargo workspace members (31 crates; edition 2024, resolve
                        (descriptors, documents, resources, state status, validation)
   loom-ext/            Pure zero-I/O microkernel extension ABI (abi/: origin, manifest, capability, scope, service,
                        contribution, adapter, policy, runtime_types); re-exported from crate root
-  loom-ext-host/       Optional microkernel extension host: CompositeExtensionHost (3-phase atomic reload),
-                       ScopedServiceRouter, StaticRustAdapter, and lazy zero-OS-thread host services
-                       (admission, bus, cache, jobs, UI)
+  loom-ext-host/       Optional microkernel extension host: CompositeExtensionHost (externalized atomic
+                       PreparedReload via prepare_reload/commit_reload/abort_reload with staged ScopedUiService
+                       isolation), ScopedServiceRouter, StaticRustAdapter, and lazy zero-OS-thread host services
+                       (admission, bus, cache, jobs, UI, timers)
   loom-packages/       Package sources, PackageManager, content-addressed lockfile (digests/dependencies/rollback/local links/provenance),
+                       single-pass `package_tree_manifest` per-file SHA-256 digests, pure resource package recognition,
                        lockfile-driven PackageExtensionSource (loom_ext_host::ExtensionSource), static inspect,
                        optional PackageValidator delegation, consent
   loom-script/         Lua extension adapter on loom-ext: per-extension isolated OS thread + mlua VM
                        (isolated/: LuaRuntimeAdapter), built-in loom.json, hooks/middleware/tools/ecosystem
-                       APIs, plus ephemeral LuaWorkflowRunner (`parallel()`/`pipeline()` backed by
-                       WorkflowExecutor) and lazy workflow discovery, behind `scripting`
+                       APIs (incl. extended skill metadata & `virtual_resources`), plus ephemeral
+                       LuaWorkflowRunner (`parallel()`/`pipeline()` backed by WorkflowExecutor) and lazy
+                       workflow discovery, behind `scripting`
   loom-ext-rpc/        Optional out-of-process JSON-RPC 2.0 extension host and bidirectional RpcRuntimeAdapter
-                       (adapter/; language/fault isolation, not a sandbox; bounded abandoned ids/command
+                       (adapter/; language/fault isolation, not a sandbox; static `AbiInitializeResult.resources`
+                       with bounded `virtual_resources`, `resource_discovery` hook, bounded abandoned ids/command
                        cancellation, capability/version negotiation)
   loom-acp/            Separate ACP adapter boundary over the app-server client (typed cwd, cursor recovery,
                        error/extension-UI mapping, approval-gated allow_always)
   loom-embed/          Harness-only Rust embedding facade over loom-runtime/app-server (EmbeddingBuilder
-                       incl. with_provider_factory, with_subagent_runtime, with_collab, in_memory mode,
-                       EmbeddedSession, app-server composition; feature-gated extensions, packages, mcp,
-                       collab, app-server, scripting; explicit state dir required on workspace builders;
-                       no loom-coding-agent dependency)
-  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 36 built-in methods incl.
-                       `session/read` and `session/continue` plus custom method registry/capability filtering,
+                       incl. with_provider_factory, with_skills_config/without_skills/skill strategy seams,
+                       with_subagent_runtime, with_collab, in_memory mode, EmbeddedSession with reload_resources,
+                       app-server composition; feature-gated extensions, packages, mcp, collab, app-server,
+                       scripting; explicit state dir required on workspace builders; no loom-coding-agent dependency)
+  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 43 built-in methods incl.
+                       `session/read`, `session/continue`, `resource/reload`, `board/*`, `artifact/list`, plus
+                       custom method registry/capability filtering, `CommandInfo.aliases`, `CommandRunResult`
+                       (`output`, `command`, `output_action`), transient `SessionEvent::CommandsChanged`,
                        `CONFLICT = -32009`, `execution`/`frame` on `session/event`, `Snapshot` canonical commit fields +
                        `active_work`, `client_request_id`/`expected_revision`, authoritative `interaction/resolve`,
                        `model/list` `api`/`capabilities`/`pricing`, schema module, `PROTOCOL_VERSION = 1`)
@@ -135,27 +142,36 @@ crates/                Cargo workspace members (31 crates; edition 2024, resolve
                        metadata (names/labels/bookmarks) and ExtensionContent entries, context media budget, prompt snapshots,
                        interactions, usage/totals, microcompact, branch summaries
   loom-coding-agent/   Reference CLI/library (`loom`): host configuration over loom_runtime::RuntimeSession through
-                       src/host/** (config/hooks/commands/extension policy/plan/rebuild/state), built-in base tools
+                       src/host/** (config/resources layer-trust, hooks/commands, `/skills` command, optional
+                       dirty-flag watcher, extension policy/plan/rebuild/state), built-in base tools
                        (read/write/edit/bash/glob/grep), built-in extension metadata, packages/`loom ext`, bundled
                        orchestrator packages (`loom-goal`, `loom-boost`, `loom-swarm`, `loom-teamwork`; default
                        `scripting` feature, individually disableable), `loom agents` CLI, MCP config paths,
-                       subagent worktrees with conflict-safe merge-back, media/approval, TUI frontend (in-process
-                       app server), line REPL, headless --print, --app-server
+                       subagent worktrees with conflict-safe merge-back + isolated child skill caches/worktree
+                       rediscovery/`dependencies.skills`, media/approval, TUI frontend (in-process app server),
+                       line REPL, headless --print, --app-server
   loom-runtime/        Generic host foundations (feature-gated `extensions`, `packages`, `mcp`, `collab`,
                        `app-server`, `tasks`): explicit session paths, injectable services, layered TOML config
                        loader, three-axis model catalog/provider assembly (`ProviderFactory`, `ProviderBuildRequest`,
                        `validate_providers_with_factory`, `SessionOptions::with_provider_factory`),
-                       MediaMiddleware (`Artifact -> Base64`), context engineering (`S0`-`S3`,
-                       C9 `catalog_generation`), atomic commit execution ports, observability sinks & `DiagnosticSnapshot`
-                       (`observability.rs`), permission grants & audit observer, provider-backed summarizer, extension
-                       orchestration, collaboration ABI services (board, milestones, subagent control, handoff),
-                       MCP lifecycle, `tool_search`, host seams, RuntimeSession, and RuntimeSessionBackend
+                       MediaMiddleware (`Artifact -> Base64`), context engineering (`S0`-`S3`, `ContextReportObserver`,
+                       C9 `catalog_generation`), `SkillsRuntimeConfig`, `ResourceReloadPolicy`, standalone
+                       `reload_resources()`, unified `CommandRegistry`, `CacheClearingCompactionHandler`, pure
+                       resource package decoupling, atomic commit execution ports, observability sinks &
+                       `DiagnosticSnapshot` (`observability.rs`), permission grants & audit observer,
+                       provider-backed summarizer, extension orchestration, collaboration ABI services (board,
+                       milestones, subagent control, handoff), MCP lifecycle, `tool_search`, host seams,
+                       RuntimeSession, and RuntimeSessionBackend
   loom-secondary-host/ Offline secondary-host fixture crate: runtime sessions, host seams, fake extension host,
                        goal extension load smoke, manifest boundary assertions (no loom-coding-agent or
                        loom-script dependency; harness-only without scripting feature)
   loom-policy/         Permission rule engine (command/path globs, escape_glob), dangerous-command heuristic, GuardedTool
-  loom-resources/      SKILL.md / prompt / theme discovery with project trust, filters/discovery hooks, ResourceLoader,
-                       template render/render_args, SkillTool, manifest-bundled package resources
+  loom-resources/      Unified `Skill` / `SkillBuilder` / `SkillOriginScope`, explicit `SkillRootSpec` (`Flat` /
+                       `Versioned`) and JSON `ManifestSpec`, 16 KiB fair-degradation `SkillIndexRenderer`,
+                       `VerifiedSkillBodyReader` (1 MiB cap, 24,000 B UTF-8 paging, code-span-aware `args` expansion,
+                       4 KiB bundle manifests), `BoundedSkillLoadCache`, `ResourceSnapshot` /
+                       `ResourceSnapshotHandle` / `ResourceLoadRequest`, prompt / theme discovery with project trust,
+                       `(scope, kind)` filters / discovery hooks, `SkillTool`, package resources with `FileIntegrity`
   loom-mcp/            MCP client (stdio + streamable HTTP, host-parameterized config loader, injectable/fail-closed
                        OAuth token stores incl memory/file, request timeouts, progress, tool adapters)
   loom-evals/          Offline eval scenario runner (`loom-eval` binary) with scripted responses, echo/fail test tools, TOML expectations
@@ -551,7 +567,7 @@ frontends.
   `event:subscribe`, `event:publish`, `session:control`, `cache:read`,
   `cache:write`, `tool:register`, `tool:execute`, `command:register`,
   `provider:register`, `hook:register`, `middleware:register`,
-  `resource:register`, `skill:register`, `template:register`,
+  `resource:register`, `skill:register`, `template:register`, `theme:register`,
   `subagent:register`, `ui:request`, and `ui:resource`; host compatibility
   kinds are added as `mode:*`, `skill:*`, `feature:*`, `tool:*` requirements.
   Capability tokens are authorization, consent, and attribution records, not a
@@ -635,9 +651,14 @@ frontends.
   `CompositeExtensionHost` coordinates one or more async runtime adapters
   (`StaticRustAdapter`, `loom_script::LuaRuntimeAdapter`,
   `loom_ext_rpc::RpcRuntimeAdapter`, or custom host adapters) under one
-  generation clock with 3-phase atomic reload (preview preserving candidate
-  `load_errors` -> shutdown/drain/cancel outgoing generation -> commit new
-  generation and router state before `session_start`). All service calls route
+  generation clock with externalized atomic `PreparedReload`
+  (`prepare_reload` holding `reload_lock`, staging `candidate_host_caps` and
+  `ScopedUiService`, and loading candidate generations once -> caller validates
+  resource merge/provider/agent rebuild -> `commit_reload` quiesces outgoing
+  generation, atomically swaps grants/UI/contributions, and runs
+  `session_start`, or `abort_reload` tears down candidates and drops staged UI
+  so the old generation remains intact and errors propagate via `Result`). All
+  service calls route
   through `loom_ext_host::ScopedServiceRouter`, enforcing generation staleness,
   capability grants, `ScopePolicy`, provenance stamping, and `ui://` ownership
   once. `loom-ext` is pure zero-I/O and never depends on `loom-script`,
@@ -810,16 +831,60 @@ frontends.
   stdout carry the app-server protocol with stderr discarded. It awaits or
   aborts in-process server tasks on exit and kills/waits every spawned child so
   no task or process outlives the frontend.
-- Skills are metadata-first (`SKILL.md` frontmatter, body loaded by the `Skill`
-  tool); injected metadata and tool output include each skill directory with
-  guidance to resolve relative paths against it; project resources under `.loom/` load only when `trust_project` is
-  enabled (trust is monotonic across config layers). Prompt templates support
-  whitespace-split positional `$1`/`${N}`/`${N:-default}` args and run as
-  `/<name> [args]`; `/init` asks the model to create or update workspace
-  `AGENTS.md`. Installed packages may bundle skills/prompts declared in their
-  manifest (`load_package_resources`, rejecting symlinks and path escapes,
-  and failing closed when canonical path confinement cannot resolve the package
-  directory or resource).
+- Skills are unified across disk roots, JSON discovery manifests, installed
+  packages, `StaticRust`, Lua, and RPC through `loom_resources::SkillBuilder`
+  into `Skill` / `SkillDefinition`:
+  - **Discovery and precedence**: `loom-resources` accepts explicit
+    `SkillRootSpec` (`Flat` or `Versioned { channel }` with `"stable"` channel
+    preference, SemVer highest-version selection, and fail-closed broken
+    selection) and incremental JSON `ManifestSpec` (`entries`/`inherits`/
+    `exclude`, max 128 entries, inherit/scan depth 4, cycle/diamond safe;
+    startup `FailManifest` vs reload `FailReload`). Precedence is scoped and
+    layered: `Builtin < User (~/.agents < config_dir < extra < versioned <
+    manifest) < UserPackage < Project ancestors < Project (.agent < .agents <
+    .loom < extra < versioned < manifest) < ProjectPackage < Extension <
+    Custom`. Roots are trust-gated before canonical deduplication (keeping the
+    highest-precedence spec), candidates filter per `(ResourceScope,
+    ResourceKind)` before override resolution so filtered higher-precedence
+    entries fall back cleanly, and pure resource packages (no `entry`/`runtime`)
+    load and reload independently of the extension host with single-pass
+    `package_tree_manifest` per-file SHA-256 `FileIntegrity`.
+  - **Validation and invocation gates**: preserves `license`, `compatibility`
+    (<= 500 chars), `metadata` (scalar coercion, <= 64 entries / 8 KiB),
+    `allowed-tools` (metadata only), bounded `extra` (<= 32 keys / 8 KiB),
+    `disable-model-invocation`, and `disable-slash-command`; normalizes
+    descriptions to a single line in S0 while rejecting control characters.
+  - **Progressive disclosure & cache**: S0 rendering uses a 16 KiB budget
+    (`DEFAULT_SKILLS_METADATA_MAX_BYTES`) with deterministic two-phase fair
+    degradation (`full -> - <name> -> omitted`) and omits `# Skills` whenever
+    `skills_enabled = false` or the `skill` tool is filtered out. `SkillTool`
+    reads via `VerifiedSkillBodyReader` (symlink/confinement/1 MiB file cap/
+    `frontmatter_digest` staleness/package SHA-256 checks), performs
+    code-span-aware single-pass `args` expansion (`$ARGUMENTS`, `$1..$9`,
+    `${N}`, `${N:-default}`, `$$`), paginates at 24,000 B on UTF-8 boundaries,
+    attaches a <= 4 KiB bundle manifest on `offset == 0` (directory skills or
+    inline `virtual_resources`), places the paging footer on the final line to
+    cooperate with `OutputBudgetMiddleware`, and deduplicates through a
+    session-owned `BoundedSkillLoadCache` (256 entries, `refresh` bypass)
+    cleared on effective reloads, durable compaction (`ContextReportObserver` +
+    `CompactionEnd` + `CacheClearingCompactionHandler`), microcompaction,
+    branch/session switches, and fresh per child subagent and `resume_child`.
+  - **Snapshots, reload, and commands**: `ResourceSnapshot` /
+    `ResourceSnapshotHandle` decouples catalog updates from `ContextEpoch`
+    (only `model_index_changed || skill_tool_visibility_changed` triggers
+    `rebuild_agent()`). `RuntimeSession::reload_resources()` and the
+    `resource/reload` RPC work with or without an extension host, enforce
+    session idle (`active_cancel` checked), support `ResourceReloadPolicy::{
+    Manual, BeforeTurn }`, and return `added`/`updated`/`removed`/`invalid`/
+    `generation`/`diagnostics`/`model_index_changed`/`commands_changed`.
+    `CommandRegistry` unifies all command listings and execution (`CommandSpec`,
+    `RuntimeCommandHandler`, `&mut CommandContext`, reserved `skill:` prefix,
+    collision-free aliases, preserved `CommandOutcome.output_mode`);
+    `loom-coding-agent` registers `/skills list | show <name> | reload` and an
+    optional user-layer dirty-flag watcher (`watcher_enabled`). Prompt
+    templates support whitespace-split positional `$1`/`${N}`/`${N:-default}`
+    args and run as `/<name> [args]`; `/init` asks the model to create or
+    update workspace `AGENTS.md`.
 - Context instruction files are loaded by `loom-runtime` using the
   coding-agent policy in `context_files.rs` and assembled into request-time
   prompt sections: `AGENTS.md` from the user resource dir
@@ -969,31 +1034,44 @@ frontends.
   `loom-protocol` depends only on `loom-core` contracts (+ serde/thiserror and
   optional tokio `io`); `loom-app-server` depends on core/protocol/session, not
   on the coding agent.
-- App-server serves the 34 protocol request methods through a connection
+- App-server serves the 43 protocol request methods through a connection
   `MethodHandler` registry (`handlers/registry.rs`), including control (`model/list`,
   `session/list`, `session/set_model`, `session/set_permission_mode`,
   `session/set_thinking`, `session/fork`, `session/tree`,
   `session/history`, `session/switch_leaf`, `session/plan`, `session/set_name`,
-  `session/delete`, `session/unsubscribe`), commands (`command/list`,
-  `command/run`), extensions
-  (`extension/list`, `extension/reload`), workspace file search
-  (`files/search`, `files/search/cancel`), and extension UI resolution
-  (`extension/ui/resolve`). Built-in handlers are registered first and merged
-  with host handlers from `ServerConfig::with_method`; a custom handler with a
-  built-in name replaces the built-in, and handlers return
-  `MethodOutcome::Result(Value)` or `MethodOutcome::Responded` after streaming
-  their own response and notifications. Control and command/extension
-  mutations go through default `SessionBackend` hooks and require an idle
-  session; `command/list`/`extension/list` are read-only and load on demand.
-  `command/list` descriptors carry `name`, `description`, origin hint `kind`
-  (`extension`, `skill`, `template`, `builtin`), optional `source` and
-  `argument_hint`, `output_action` (`display` or `submit_to_model`), optional
-  generic `action` (`pick_model`, `pick_session`, `pick_thinking` with options,
-  `pick_fork`, `pick_tree`, `attach`, `show_usage`, `new_session`,
-  `rename_session`, `compact`), `hidden`, and `overrides_local`; clients branch
-  on `output_action`/`action` rather than `kind`. `command/run` returns text
-  output; `extension/list` returns the generation
-  and extension metadata/errors; `extension/reload` reports `reloaded`.
+  `session/delete`, `session/unsubscribe`, `session/read`, `session/continue`),
+  commands (`command/list`, `command/run`), standalone resources
+  (`resource/reload`, not gated on `BackendCapabilities::extensions`),
+  extensions (`extension/list`, `extension/reload`), capability-gated boards
+  and artifact listing (`board/*`, `artifact/list`), workspace file search
+  (`files/search`, `files/search/cancel`), trigger completion (`trigger/list`),
+  and extension UI resolution (`extension/ui/resolve`). Built-in handlers are
+  registered first and merged with host handlers from
+  `ServerConfig::with_method`; a custom handler with a built-in name replaces
+  the built-in, and handlers return `MethodOutcome::Result(Value)` or
+  `MethodOutcome::Responded` after streaming their own response and
+  notifications. Control, resource, and command/extension mutations go through
+  `SessionBackend` hooks (or `CommandFacet`/`ExtensionFacet`) and require an
+  idle session; `command/list`/`extension/list` are read-only and load on
+  demand. `command/list` returns `{commands, diagnostics}` where descriptors
+  carry `name`, `description`, origin hint `kind` (`extension`, `skill`,
+  `template`, `builtin`), optional `source` and `argument_hint`,
+  `output_action` (`display` or `submit_to_model`), optional generic `action`
+  (`pick_model`, `pick_session`, `pick_thinking` with options, `pick_fork`,
+  `pick_tree`, `attach`, `show_usage`, `new_session`, `rename_session`,
+  `compact`, `inspect_subsessions`, `jump_pending_approval`, `inspect_board`,
+  `inspect_artifacts`), `hidden`, `overrides_local`, and optional `aliases`;
+  clients branch on `output_action`/`action` rather than `kind`, and `loom-tui`
+  suppresses non-overriding server aliases that collide with client-local
+  commands. `command/run` returns `CommandRunResult { output, command?,
+  output_action }`, refreshes cached commands and diagnostics, and emits a
+  transient `SessionEvent::CommandsChanged` when the command catalog changed;
+  `resource/reload` returns `ResourceReloadResult { added, updated, removed,
+  invalid, generation, diagnostics, model_index_changed, commands_changed }`
+  and emits transient `commands_changed` when applicable; `extension/list`
+  returns the generation and extension metadata/errors; `extension/reload`
+  returns `{reloaded, diagnostics}` and surfaces reload errors instead of
+  swallowing them.
   `ServerConfig::with_capabilities(BackendCapabilities)` (defaults enable every
   capability and all four media kinds; `BackendRequest.capabilities` passes the
   connection capabilities to backend factories) selects advertised capabilities
@@ -1401,9 +1479,12 @@ frontends.
   `json` mode, resumes an existing session via `--session`, and exits 0 only on
   `completed` (1 for runtime/config/other end reasons, 2 for CLI usage
   errors); it cannot be combined with `--app-server` or `--resume`. A prompt
-  starting with `/` runs the session command path without calling the model:
-  text output is the command output plus newline, JSON output is one
-  `{"type":"command_result","name","output"}` line.
+  starting with `/` resolves through `CommandRegistry`: `Display` commands
+  print output without calling the model (text output plus newline, or JSON
+  `{"type":"command_result","name","output"}`), while `SubmitToModel` commands
+  (skills, prompt templates, `/init`, `submit_to_model` extension commands)
+  expand and submit to the model (empty `SubmitToModel` output completes
+  without calling the model).
 - Packages are managed from the REPL with
   `/ext list|search|install|remove|update ... [--project]` and from the CLI
   with `loom ext list|search|install|remove|update ... [--project]
@@ -1513,9 +1594,12 @@ frontends.
   app-server hosts from injected services (including the extension host
   choice/factory) without owning contracts; `loom-ext-rpc`
   is a capability-negotiated subset over a same-user subprocess (protocol/API
-  and host capability negotiation, proxied tools and commands with cancellation,
-  bounded abandoned ids, one-way event notifications, hooks reserved/rejected)
-  with language/fault isolation, not semantic parity or a security sandbox;
+  and host capability negotiation, proxied tools, commands, 10 hooks in
+  `SUPPORTED_RPC_HOOKS` including `resource_discovery`, `model_call`/`tool_call`
+  middleware, static `AbiInitializeResult.resources` with aligned skill
+  metadata and bounded `virtual_resources`, custom RPC methods, prioritized
+  `$/cancel` cancellation, bounded abandoned ids, and lifecycle/bus events)
+  with language/fault isolation, not a security sandbox;
   `loom-acp` is a separate adapter boundary with typed `cwd`, cursor recovery,
   error/extension-UI mapping, and approval-gated `allow_always`. Neither is an
   internal protocol or security sandbox.
@@ -1535,7 +1619,14 @@ secrets come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 `top_p`, `stop`, `tool_choice`, `extra`), `thinking`, `prompt_cache`,
 `[models.<id>]`, `[providers.<name>]`, `[permissions]` (user layer only),
 `[retry]`, `[tools]` (`default_timeout_ms`, per-tool `timeouts`,
-`active_groups`), `[media]`, `[subagent]` (`max_concurrent`, `max_turns`, `max_depth`, `timeout_ms`, `default_background`, `max_background_children`, `worktree_cleanup`, `child_session_cleanup`; project layer `trust_project`-gated; schema lives in `loom-subagent::settings`, not `RuntimeConfig`), `[subagent.budget]` (`enabled`, `enforce_limit`, `limit_tokens`, `reminder_at_remaining_tokens`, `sampling_token_weight`, `prefill_token_weight`), `[subagents.<name>]` (definition fields, project layer `trust_project`-gated), `[compaction]`, `[packages]`
+`active_groups`), `[media]`, `[subagent]` (`max_concurrent`, `max_turns`, `max_depth`, `timeout_ms`, `default_background`, `max_background_children`, `worktree_cleanup`, `child_session_cleanup`; project layer `trust_project`-gated; schema lives in `loom-subagent::settings`, not `RuntimeConfig`), `[subagent.budget]` (`enabled`, `enforce_limit`, `limit_tokens`, `reminder_at_remaining_tokens`, `sampling_token_weight`, `prefill_token_weight`), `[subagents.<name>]` (definition fields, project layer `trust_project`-gated), `[compaction]`, `[resources]` (`filters`, monotonic-`false` toggles
+`skills_enabled`, `include_agents_skills`, `include_legacy_agent_skills`,
+`ancestor_discovery`; user-layer-only `repo_boundary`, `versioned_channel`,
+`reload_policy` (`"manual"`/`"before_turn"`), `watcher_enabled`;
+narrowing-only `skills_metadata_max_bytes`, `skill_body_page_bytes`,
+`skill_bundle_max_bytes`; plus `extra_skill_dirs`, `versioned_skill_dirs`, and
+`discovery_manifest`, where project-layer entries require `trust_project` and
+strict repository confinement with no `~` or escaping paths), `[packages]`
 (`registry`, user layer only), `[ui]` (`theme`: `auto`, `dark`, `light`;
 `mode`: `fullscreen`, `inline`, `auto`; `[ui.notifications]` `mode`: `auto`,
 `off`; `condition`: `unfocused`, `always`; `method`: `auto`, `osc777`, `osc9`,
@@ -1729,12 +1820,22 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   runtimes only.
 - Child agents inherit the parent's effective permission snapshot via
   `loom-policy` narrowing (`ask` stays `ask`, plan mode blocks mutations),
-  active tools, middleware stack, and hooks; `delegate`, `send_message`, and
-  `stop_subagent` are removed at `max_depth` (default 1), `ask_user` and plan
-  tools are always removed, and `respond_to_coordinator` is always injected.
-  Children share the workspace unless `worktree: true` creates
-  `.loom/worktrees/<child_session_id>` before metadata; the diff summary uses a
-  temporary index (staging failures surface a warning) and reports
+  active tools, middleware stack, and hooks; `delegate` is removed at
+  `max_depth` (default 10), `ToolScope::Main` and host-excluded tools are
+  removed, `ChildDerivationOptions::tool_rewriter` lets the host rebind
+  built-in `"skill"` tools onto a child-scoped read-only
+  `ResourceSnapshotHandle` and fresh `BoundedSkillLoadCache` (also reset on
+  every `resume_child`, keeping `loom-subagent` zero-dependency on
+  `loom-resources`), and unified `send_message` is always injected last.
+  Whenever `"skill"` is filtered out (or `skills_enabled = false`), `# Skills`
+  is omitted from S0. Worktree children (`worktree: true`,
+  `.loom/worktrees/<child_session_id>`) rediscover `repo_root` independently
+  from `child_workspace` without escaping into the parent workspace (including
+  `self` subagents, which refresh `# Workspace` and `# Skills`).
+  `dependencies.skills` resolves fail-closed, preloads into the initial user
+  message on `!resume` only (24,000 B per skill / 48,000 B total), and narrows
+  both S0 and `SkillTool` to its allowlist when non-empty. The diff summary
+  uses a temporary index (staging failures surface a warning) and reports
   `git diff --stat HEAD` byte-capped at 4 KiB on a char boundary.
   `[subagent] worktree_cleanup` defaults to `keep`, and
   `[subagent] child_session_cleanup` defaults to `keep` (`delete_on_failure`
@@ -1758,10 +1859,10 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   to be registered on the connection first (create/load/subscribe/resume);
   `session/unsubscribe` detaches that registration idempotently and rejects
   active turns/compaction with `-32003`; set_model/set_permission_mode/fork/plan
-  load on demand; mutations (including `command/run` and `extension/reload`)
-  require an idle session, while `command/list`/`extension/list` load on
-  demand. Snapshot `usage` is lifetime branch totals, not the context-window
-  usage used for compaction.
+  load on demand; mutations (including `command/run`, `resource/reload`, and
+  `extension/reload`) require an idle session, while
+  `command/list`/`extension/list` load on demand. Snapshot `usage` is lifetime
+  branch totals, not the context-window usage used for compaction.
 - Headless `--print` approvals fail closed (no interactive broker);
   `--output-format` and `--session` require `--print`; `--print` cannot be
   combined with `--app-server` or `--resume`; `--model` and

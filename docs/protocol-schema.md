@@ -23,7 +23,7 @@ Top-level keys:
 - `protocol_version` (`1`, `PROTOCOL_VERSION`), `extension_api_version`
   (`1`), and `snapshot_message_limit` (`200`, the persisted message cap in
   `Snapshot.messages`).
-- `methods`: the 34 protocol request method names from
+- `methods`: the 43 protocol request method names from
   `loom_protocol::methods::ALL`. The runtime `initialize` result's
   `capabilities.methods` is filtered by host capabilities and can additionally
   list sorted custom methods registered with `ServerConfig::with_method`; the
@@ -48,7 +48,10 @@ capabilities (`InitializeParams`, `InitializeCapabilities`, `ClientInfo`,
 `SessionEventParams`, reason/trigger/outcome enums, `StopReason`,
 `CompactionTrigger`, `CompactionOutcome`, `RetryOutcome`,
 `InteractionResolution`), extension state
-(`ExtensionStateSnapshot`, `ExtensionStateStatus`), and UI contracts
+(`ExtensionStateSnapshot`, `ExtensionStateStatus`), command and resource reload
+contracts (`CommandInfo` including `aliases` and `action`, `CommandRunResult`
+with `command` and `output_action`, `ResourceReloadResult`,
+`ResourceDiagnosticInfo`), and UI contracts
 (`UiDescriptor`, `UiDescriptorProgress`, `UiRenderDescriptor`,
 `UiResourceDeclaration`, `UiCspPolicy`).
 
@@ -66,11 +69,11 @@ capabilities (`InitializeParams`, `InitializeCapabilities`, `ClientInfo`,
   journal covers `after_seq + 1` contiguously through the current durable `seq`,
   the server sets `replayed: true` and sends missed `session/event`
   notifications after the response under the same lock, so live events cannot
-  interleave. Durable `seq` counts persisted events only; transient
-  `tool_update` events carry the current durable `seq` without advancing it
-  and never affect replay coverage. Otherwise the server returns a fresh
-  snapshot with `replayed: false`, and the client adopts the snapshot as
-  authoritative even when `replayed: true`.
+  interleave. Durable `seq` counts persisted events only; transient events (such
+  as `tool_update`, `board_posted`, and `commands_changed`) carry the current
+  durable `seq` without advancing it and never affect replay coverage. Otherwise
+  the server returns a fresh snapshot with `replayed: false`, and the client
+  adopts the snapshot as authoritative even when `replayed: true`.
 - `session/resume` requires both cursor fields and has the same result and
   replay behavior. Pass the `log_epoch` and `seq` from a previous snapshot or a
   durable journal cursor; if replay is impossible the response falls back to a

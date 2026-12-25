@@ -150,13 +150,15 @@ Result:
   accepted `streaming_behavior` values.
 - `methods` enumerates the methods registered on this connection and enabled by
   host capabilities: built-in protocol methods in the
-  `loom_protocol::methods::ALL` order (37 methods, including `session/read`,
+  `loom_protocol::methods::ALL` order (43 methods, including `session/read`,
   `session/continue`, `session/set_thinking`, `session/unsubscribe`,
-  `command/list`, `command/run`, `extension/list`, `extension/reload`,
-  `extension/ui/resolve`, and `trigger/list`; the
-  optional `files/search` and `files/search/cancel` methods appear only when a
-  workspace is configured) followed by sorted custom methods registered with
-  `ServerConfig::with_method`. Custom methods can carry host capability gates
+  `command/list`, `command/run`, `resource/reload`, `extension/list`,
+  `extension/reload`, `extension/ui/resolve`, `board/*`, `artifact/list`, and
+  `trigger/list`; the optional `files/search` and `files/search/cancel` methods
+  appear only when a workspace is configured, and `resource/reload` is always
+  available without requiring `BackendCapabilities::extensions`) followed by
+  sorted custom methods registered with `ServerConfig::with_method`. Custom
+  methods can carry host capability gates
   (`ServerConfig::with_method_capability` / `with_gated_method` or
   `BackendCapabilities::method_gates`); `extension/ui/resolve` requires both
   the `extensions` and `ui_descriptors` host capabilities. A custom handler
@@ -191,8 +193,8 @@ compacting it: `session/create`, `session/load`, `session/subscribe`, or
 connection-scoped registration. `session/set_model`,
 `session/set_permission_mode`, `session/set_thinking`, `session/fork`,
 `session/tree`, `session/history`, `session/switch_leaf`, `session/plan`,
-`command/list`, `command/run`, `extension/list`, and `extension/reload` load the
-session on demand through the backend factory.
+`command/list`, `command/run`, `resource/reload`, `extension/list`, and
+`extension/reload` load the session on demand through the backend factory.
 `session/prompt`, `session/cancel`, and `session/compact` do
 not and return `-32002` for an unregistered session.
 
@@ -593,16 +595,18 @@ With `session_id`, lists the models of that session's backend. Without it, uses
 the host's configured model source (`ServerConfig::with_models`), then the
 first registered runtime's backend, then an empty list.
 
-## Commands and extensions
+## Commands, resources, and extensions
 
-Command discovery and invocation are session-scoped and load the session on
-demand through the backend factory (an unknown session fails with `-32002`).
-`command/list` and `extension/list` are read-only and do not require an idle
-session; `command/run` and `extension/reload` are mutations and require the
-session to be idle (`-32003` while a turn is running). Backends return protocol
-`CommandInfo` and `ExtensionInfo` values through the `SessionBackend` hooks; the
-default hooks return empty listings, treat every command as unknown, and report
-`reloaded: false` for reloads.
+Command discovery, resource reload, and extension listing/reload are
+session-scoped and load the session on demand through the backend factory (an
+unknown session fails with `-32002`). `command/list` and `extension/list` are
+read-only and do not require an idle session; `command/run`, `resource/reload`,
+and `extension/reload` are mutations and require the session to be idle
+(`-32003` while a turn is running). Backends expose these operations through
+`SessionBackend` and its optional `CommandFacet` / `ExtensionFacet`; the
+default hooks return empty listings, treat every command as unknown, return an
+empty `ResourceReloadResult`, and report `reloaded: false` for extension
+reloads.
 
 ### `command/list`
 
@@ -617,11 +621,13 @@ Result:
      "source": "review-ext", "output_action": "display"},
     {"name": "init", "description": "Initialize the workspace", "kind": "template",
      "argument_hint": "$1", "output_action": "submit_to_model"},
-    {"name": "rust-skill", "description": "Rust helper", "kind": "skill",
-     "source": "skills/rust", "output_action": "submit_to_model"},
+    {"name": "skill:rust-skill", "description": "Rust helper", "kind": "skill",
+     "source": "project", "output_action": "submit_to_model",
+     "aliases": ["rust-skill"]},
     {"name": "help", "description": "Built-in", "kind": "builtin",
      "output_action": "display"}
-  ]
+  ],
+  "diagnostics": []
 }
 ```
 
@@ -632,32 +638,102 @@ Result:
 - `description` defaults to the empty string; `source` and `argument_hint` are
   optional and omitted when absent. `hidden: true` hides a descriptor from
   client palettes while keeping it runnable; `overrides_local: true` lets a
-  server descriptor replace a same-named client-local command. Descriptors may
-  carry an optional generic `action: { kind, options? }` where `kind` is
-  `pick_model`, `pick_session`, `pick_thinking` (with `options` such as
-  thinking levels), `pick_fork`, `pick_tree`, `attach`, `show_usage`,
+  server descriptor replace a same-named client-local command.
+- `aliases` (optional array of strings, omitted when empty) carries
+  non-canonical aliases that resolve to the same command when collision-free.
+  For skills, the canonical command name is `skill:<name>`, and `<name>` is
+  attached as an alias (`overrides_local: false`) when it does not collide with
+  another server command or alias. Clients with local slash commands (such as
+  `loom-tui`'s `display`, `keymap`, `vim`, `help`, `quit`) suppress any
+  non-overriding server alias that collides with a local command while keeping
+  the canonical `/skill:<name>` form accessible.
+- `diagnostics` (optional array of `ResourceDiagnosticInfo`, omitted when
+  empty) reports active resource discovery, validation, collision, and index
+  degradation diagnostics.
+- Descriptors may carry an optional generic `action: { kind, options? }` where
+  `kind` is `pick_model`, `pick_session`, `pick_thinking` (with `options` such
+  as thinking levels), `pick_fork`, `pick_tree`, `attach`, `show_usage`,
   `new_session`, `rename_session`, `compact`, `inspect_subsessions`,
   `jump_pending_approval`, `inspect_board`, or `inspect_artifacts`; frontends
   implement only these generic actions and otherwise run the command through
   `command/run`.
-- The coding-agent backend reports its built-in extension-registered commands
-  through the same listing, for example `mcp` with kind `extension` and source
-  `builtin`, and `/agents` with action `inspect_subsessions` (keeping `/tasks`
-  for non-agent background processes); `command/run` executes them through the
-  same path as the REPL.
+- The coding-agent backend reports its built-in and extension-registered
+  commands through the same unified listing — for example `skills`
+  (`/skills list | show <name> | reload`, kind `builtin`, `output_action:
+  "display"`), `mcp` (kind `extension`, source `builtin`), and `/agents` with
+  action `inspect_subsessions` (keeping `/tasks` for non-agent background
+  processes); `command/run` executes them through the same `CommandRegistry`
+  path as the REPL and headless CLI.
 
 ### `command/run`
 
-Params: `{"session_id": "<id>", "name": "<command>", "arguments": "<tail>"}`.
-`arguments` is optional and defaults to the empty string.
+Params: `{"session_id": "<id>", "name": "<command>", "arguments": "<tail>", "client_request_id": "..."}`.
+`arguments` defaults to the empty string; `client_request_id` is optional for
+idempotent replay.
 
-Result: `{"output": "<text>"}`.
+Result:
 
+```json
+{
+  "output": "<text>",
+  "command": {"name": "skill:rust-skill", "description": "Rust helper",
+              "kind": "skill", "output_action": "submit_to_model",
+              "aliases": ["rust-skill"]},
+  "output_action": "submit_to_model"
+}
+```
+
+- `command` is optional (omitted when absent) and carries the canonical
+  `CommandInfo` that resolved the invocation (including when invoked via an
+  alias).
+- `output_action` (`display` or `submit_to_model`, defaulting to `display`) is
+  the effective client action for `output`, incorporating any per-invocation
+  override such as an extension command's `CommandOutcome.output_mode`. When
+  `output_action` is `submit_to_model` and `output` is empty/whitespace,
+  clients complete without submitting an empty prompt to the model.
 - An empty or whitespace-only `name` fails with `-32602`.
-- Unknown commands map the backend's `LoomError` kind `not_found` to `-32002`
-  (with `error.data` carrying the structured error); backend
-  `invalid_request` errors map to `-32602`.
+- Unknown commands and skills with `disable-slash-command: true` map the
+  backend's `LoomError` kind `not_found` to `-32002` (with `error.data`
+  carrying the structured error); backend `invalid_request` errors map to
+  `-32602`.
 - Running a command while a turn is active fails with `-32003`.
+- After `command/run` completes, the server refreshes its cached `commands` and
+  `resource_diagnostics` for the session and emits a transient
+  `commands_changed` session event when the command catalog changed (for
+  example after `/skills reload` or an extension reload command).
+
+### `resource/reload`
+
+Params: `{"session_id": "<id>"}`.
+
+Result:
+
+```json
+{
+  "added": ["new-skill"],
+  "updated": ["rust-skill"],
+  "removed": ["old-skill"],
+  "invalid": ["broken-skill"],
+  "generation": 2,
+  "diagnostics": [],
+  "model_index_changed": true,
+  "commands_changed": true
+}
+```
+
+- Reloads disk roots, discovery manifests, package resources, and active
+  extension resource contributions atomically without restarting the extension
+  host. Unlike `extension/reload`, `resource/reload` is **not** gated on
+  `BackendCapabilities::extensions`, so hosts without an extension runtime can
+  still reload skills, prompt templates, and themes.
+- Requires an idle session (`-32003` while a turn or active work is running);
+  an unknown session fails with `-32002`.
+- On fatal reload failure (for example a broken discovery manifest or failing
+  resource loader), returns a structured JSON-RPC error and retains the full
+  previous `ResourceSnapshot` and generation.
+- On commit, refreshes cached `commands` and `resource_diagnostics` on the
+  connection and emits a transient `commands_changed` `session/event` when
+  `commands_changed` is `true`.
 
 ### `extension/list`
 
@@ -688,32 +764,51 @@ Result:
 
 Params: `{"session_id": "<id>"}`.
 
-Result: `{"reloaded": true}`.
+Result:
 
-- Reloads the session's extension host and bundled package resources after
-  script or installed-package changes. `reloaded` is `true` when a new
-  extension generation was published and `false` when nothing changed.
+```json
+{
+  "reloaded": true,
+  "diagnostics": []
+}
+```
+
+- Atomically prepares and commits a new extension generation together with
+  refreshed package and disk resources. `reloaded` is `true` when a new
+  generation committed and `false` when no extension host is active or nothing
+  changed. `diagnostics` (omitted when empty) carries the active
+  `ResourceDiagnosticInfo` list.
+- Reload failures surface as structured JSON-RPC errors (mapped from
+  `LoomError`) rather than being swallowed as `reloaded: false`; on failure the
+  staged generation is aborted and the previous host, resources, and UI remain
+  intact.
 - Requires an idle session: reloading while a turn is active fails with
   `-32003`. An unknown session fails with `-32002`.
-- `command/run` still reloads extensions before executing a command; clients
-  that list commands or extensions after changing scripts or installed packages
-  call `extension/reload` explicitly, then `command/list` or `extension/list`.
+- Refreshes cached `commands`, `resource_diagnostics`, `extensions`, `models`,
+  and UI resources on commit, and emits a transient `commands_changed` event
+  when the command catalog changed.
 
 ### Extension packages
 
-Installed packages are extension packages laid out as
+Installed packages are directories laid out as
 `<scope_root>/<name>/<version>/manifest.toml`. User packages live under
 `<config_dir>/packages`; project packages live under
 `<workspace>/.loom/packages` and are discovered only when `trust_project` is
 enabled in the user config layer.
 
-- Every installed version directory with a valid `manifest.toml` is loaded as
-  an extension package after the script extension directories, user packages
-  before project packages; later registrations override earlier ones by name.
-- Manifest `skills` and `prompts` paths load into the session resource set as
-  bundled skills and prompt templates. They override same-named disk resources
-  and are refreshed by extension reloads; invalid, missing, or escaping paths
-  are reported as load errors without crashing the session.
+- Packages may be code packages (declaring an extension `entry` or `runtime`)
+  or **pure resource packages** (no `entry` and no `runtime`, declaring only
+  `skills`, `prompts`, `themes`, or `subagents`). Pure resource packages are
+  discovered and reloaded independently of whether the extension host is
+  enabled.
+- Lockfile-verified installed packages (`linked: false`) are hashed in a single
+  pass (`package_tree_manifest`) during discovery, binding per-file SHA-256
+  digests to their skill files and bundle subtrees; `linked: true` development
+  packages and `extra_package_dirs` re-read from disk on demand.
+- Manifest `skills`, `prompts`, and `themes` load into the session resource set
+  with scoped origin (`UserPackage` / `ProjectPackage`) and are refreshed by
+  both `resource/reload` and `extension/reload`; invalid, missing, or escaping
+  paths record structured diagnostics without crashing the session.
 - `[packages] registry = "<locator>"` in the user config layer configures the
   registry used by search/update. Locators may be `https://`/`http://` URLs,
   `file://` paths, `local:` paths, or plain filesystem paths to a local index
@@ -730,15 +825,20 @@ enabled in the user config layer.
 ### Headless command invocation
 
 `loom -p "<text>"` (or `--print`) treats a prompt starting with `/` as a
-session command instead of model input, resolving extension commands, skills,
-and prompt templates through the same session command path as the REPL. No
-model request is made.
+session command resolved through the same `CommandRegistry` path as the REPL
+and app-server.
 
-- `--output-format text` prints the command output followed by a newline.
-- `--output-format json` prints one JSON line:
-  `{"type": "command_result", "name": "<name>", "output": "<text>"}`.
-- Successful commands exit `0`; unknown commands exit `1` with an error on
-  stderr.
+- `Display` commands (such as `/skills list`, `/ext list`, `/mcp`, and display
+  extension commands) print their output without a model request:
+  - `--output-format text` prints the command output followed by a newline.
+  - `--output-format json` prints one JSON line:
+    `{"type": "command_result", "name": "<name>", "output": "<text>"}`.
+- `SubmitToModel` commands (skills, prompt templates, `/init`, and
+  `submit_to_model` extension commands) expand and run a model turn. When a
+  `SubmitToModel` command produces empty/whitespace output, headless completes
+  without calling the model.
+- Successful commands exit `0`; unknown commands (and skills with
+  `disable-slash-command: true`) exit `1` with an error on stderr.
 
 ## Interactions (approvals and user input)
 
@@ -1197,6 +1297,7 @@ Every session event is one notification:
 | `error` | `error`, optional `turn_id` | Runtime error (structured `LoomError`) |
 | `extension_state` | `extension`, `key`, `revision`, `value`, optional `status` | Replayable extension state update |
 | `ui_descriptors` | optional `descriptors`, `render_descriptors` | Full replacement of declarative UI descriptors |
+| `commands_changed` | — | Transient notification indicating the session's slash-command catalog changed (never persisted or replayed); clients refresh `command/list` |
 | `subsession_updated` | `descriptor` | Lifecycle update for one tracked child `SubsessionDescriptor` |
 | `custom` | optional `data` | Opaque host-defined event payload |
 
@@ -1472,10 +1573,13 @@ permission, user-input, and extension UI broker slots, a steering handle,
 `run_turn`, `compact`, and optional control hooks (`session_info`,
 `context_window`, `context_usage`, `set_model`, `set_permission_mode`,
 `set_thinking_level`, `fork`, `switch_leaf`, `plan`, `models`, `usage_summary`,
-`list_commands`, `run_command`, `list_extensions`, `reload_extensions`,
-`approval_recorder`); the default implementations return empty metadata or an
-unsupported-operation error (the default `run_command` returns a `not_found`
-error for every command, `reload_extensions` returns `false`,
+`list_commands`, `run_command` (returning `CommandRunResult`), `reload_resources`,
+`resource_diagnostics`, `take_commands_changed`, `list_extensions`,
+`reload_extensions` / `try_reload_extensions`, `approval_recorder`); the
+default implementations return empty metadata or an unsupported-operation error
+(the default `run_command` returns a `not_found` error for every command,
+`reload_resources` returns an empty `ResourceReloadResult`,
+`reload_extensions` / `try_reload_extensions` return `false`,
 `approval_recorder` returns `None`, which rejects `approved_always`, and
 `set_extension_ui_broker` is a no-op). `ApprovalRecorder::remember_tool_approval`
 persists a remembered approval and returns a `RememberedApproval` matcher.

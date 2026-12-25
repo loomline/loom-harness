@@ -4,7 +4,7 @@
 
 > 配套设计记录：[2026-12-23-context-engineering-system.md](../../.agents/notes/proposed/architecture/2026-12-23-context-engineering-system.md) | 横切规划：[系统优化计划](system-optimization-plan.md)
 >
-> 状态：**基本实现（Mostly Implemented）**（Phase 1–3B 已合入 `main`：`ephemeral_tail`、`S3BudgetGate`、`ContextBudget`、`ResultCompactability`、`ContextHandle`、`context_read`/`context_search`、批次 `microcompact`、`ProvenanceFormatter`、`AntiLoopHook`、`ChildContextManifest`、`ScopedBlobStore`、6,000 字符子 Agent 返回预算、wire 级缓存模拟器及 10 个离线评测场景）。剩余目标项：`S3ContextSource` 外部插件接线、在 `ScopedBlobStore` 之上补充 `entry:` 支持的 `ScopedHandleReader`，以及统一的 `ContextReport` 诊断导出。执行期身份、状态、服务、控制与委派由[执行上下文架构](execution-context.md)单独说明。
+> 状态：**基本实现（Mostly Implemented）**（已合入 `main`：`ephemeral_tail`、`S3BudgetGate`、`ContextBudget`、`ResultCompactability`、`ContextHandle`、`context_read`/`context_search`、批次 `microcompact`、`ProvenanceFormatter`、`AntiLoopHook`、`ContextReportObserver` 与 `SkillLoadCache` 压缩/Epoch 失效联动、`ChildContextManifest`、`ScopedBlobStore`、6,000 字符子 Agent 返回预算、wire 级缓存模拟器及 10 个离线评测场景）。剩余目标项：`S3ContextSource` 外部插件接线、在 `ScopedBlobStore` 之上补充 `entry:` 支持的 `ScopedHandleReader`，以及统一的 `ContextReport` 诊断导出。执行期身份、状态、服务、控制与委派由[执行上下文架构](execution-context.md)单独说明。
 
 现代大语言模型在结构清晰、噪声受控的窗口里表现出色，但在杂乱膨胀的窗口里却异常脆弱。一旦给 Agent 塞进四十轮未经治理的终端输出、被淹没的指令、不断漂移的工具列表和过期提醒，它就会开始重复已经失败的命令、偏离早期约束、丢失报错根因，并在远超任务所需的时间与费用下反复试错。
 
@@ -205,7 +205,7 @@ pub struct ProjectionLedger {
 | 在尾部追加新激活的延迟工具 | **否** | 在 `ContextReport` 中记为预期的工具前缀扩展，而非非预期分叉。 |
 | 持久化压缩（替换 `S1`） | **是** | 新摘要基线与保留后缀替代了原前缀。 |
 | 仅请求态 `microcompact` 修改已发历史 | **是** | 压缩视图冻结进新 Epoch 的 `frozen_overrides`。 |
-| `S0` 系统提示发生变化 | **是** | 缓存前缀根部改变。 |
+| `S0` 系统提示发生变化（含渲染后的 S0 技能索引摘要或可用性变化） | **是** | 缓存前缀根部改变（`SystemPromptChanged`）；仅 slash、仅正文或被预算省略的技能变更只替换 `ResourceSnapshotHandle`，不开启新 Epoch。 |
 | 工具移除、替换或重排（含 `Hook::tool_loadout`） | **是** | 工具 Schema 序列改变（`ToolSchemaChanged` / `SecurityRevocation`）。 |
 | 分支 / 叶子切换（`last_leaf_id` 分叉） | **是** | 当前路径分叉，旧账本立即作废。 |
 | 安全擦除或宿主显式重置 | **是** | 必须建立干净边界。 |
@@ -345,8 +345,8 @@ pub enum ResultCompactability {
 ### 权威指令与资源预算
 
 - **`AGENTS.md` 工作区就近保留（32 KiB）**：在 `DEFAULT_CONTEXT_MAX_BYTES` 上限内，`AGENTS.md` 保持 `require_trust: false`（`SYSTEM.md` 与 `APPEND_SYSTEM.md` 保持 `require_trust: true`）。超出 32 KiB 时优先保留用户全局配置与离工作区最近的文件，从最外层祖先文件开始裁剪，确保含截断标记在内的总字节数严格在预算内。
-- **技能元数据索引（16 KiB）**：`S0` 中的技能元数据索引整项封顶 16 KiB。
-- **`SkillTool` 会话级去重**：`loom-resources` 按 `(skill_name, content_sha256)` 追踪已加载技能；相同摘要的重复加载只返回指向先前加载的简短引用，避免重复注入全文。
+- **技能元数据索引（16 KiB）**：`DefaultSkillIndexRenderer` 通过确定性两阶段公平降级（`full -> - <name> -> omitted`）将 `S0` 技能索引（含指引、条目、换行与 footer）严格封顶在 16 KiB（`DEFAULT_SKILLS_METADATA_MAX_BYTES`），区分 `Some(0)`（空索引 + 诊断）与 `None`（无上限），全内联技能时省略路径指引，并在 `skills_enabled = false` 或 `skill` 工具被过滤时省略 `# Skills`。
+- **`SkillTool` 分页与 `BoundedSkillLoadCache` 去重**：`VerifiedSkillBodyReader` 执行 1 MiB 文件上限、24,000 B UTF-8 安全分页、`offset == 0` 附带 <= 4 KiB bundle 清单，并将分页 footer 固定在最末行以便与 `OutputBudgetMiddleware` 头尾截断协同保留 `blob:<sha256>` 与恢复偏移。`RuntimeSession` 持有默认 256 条上限的 `BoundedSkillLoadCache`，按 `(skill_name, expanded_body_digest, snapped_offset, page_bytes)` 去重（`refresh = true` 绕过）。缓存在模型切换与常规重建时保留，在有效资源重载、持久压缩（`ContextReportObserver`、`AgentEvent::CompactionEnd`、`CacheClearingCompactionHandler`）、`microcompact`、分支/会话切换（`switch_leaf`、`fork`、`switch_session`、`reset_to_new_session`、`shutdown`）以及每次子 Agent 派生与 `resume_child` 时清理或新建。
 
 ---
 
@@ -480,10 +480,10 @@ pub enum ResultCompactability {
 | `loom-artifacts` | `ContextHandle::Artifact`、头尾/错误尾部截断、`OutputBudgetMiddleware`、分页 `BlobStore` 读取器 | 替换 `BlobStore` 后端或置 `output_budget_chars = None` |
 | `loom-session` | 规范条目、`ContextHandle::SessionEntry`、批次 `microcompact`、历史搜索/读取辅助、inclusive 压缩 | 纯库函数，宿主按需调用 |
 | `loom-compaction` | `ContextBudget`、Epoch 感知 Token 估算、`CompactionHandler` / 触发契约 | 替换估算器/处理器或完全禁用压缩中间件 |
-| `loom-runtime` | `ContextEpoch`、`ProjectionLedger`、投影器、`S3BudgetGate`、`ProvenanceFormatter`、防循环贡献器、`context_read` / 延迟 `context_search`、可选 `MediaMiddleware`（仅执行 `Artifact -> Base64` 解引用）、`ContextReport`、`ToolSearchIndex`、`AGENTS.md` 截断、`ProviderSummarizer` | 全部经由 runtime config (`Option<...>`) 开关或注入 |
+| `loom-runtime` | `ContextEpoch`、`ProjectionLedger`、投影器、`ContextReportObserver`、`S3BudgetGate`、`ProvenanceFormatter`、防循环贡献器、`context_read` / 延迟 `context_search`、可选 `MediaMiddleware`（仅执行 `Artifact -> Base64` 解引用）、`ContextReport`、`ToolSearchIndex`、`AGENTS.md` 截断、`ProviderSummarizer`、`CacheClearingCompactionHandler` | 全部经由 runtime config (`Option<...>`) 开关或注入 |
 | `loom-providers` | Anthropic `S2` 锚定 `cache_control`、OpenAI `prompt_cache_key`、`ephemeral_tail` 编码、`Role::Tool` 净化、模型媒体能力与协议限额校验（网络 I/O 前返回 `UnsupportedMedia`） | 按 Provider 配置缓存开关；严格纯 wire |
 | `loom-subagent` | `ChildContextManifest`、结构化返回信封、6,000 字符上限与溢出、`ScopedBlobStore`（已实现，`blob:`）演进至 `ScopedHandleReader`（`blob:` + `entry:`）、延迟工具纪律 | 可配 `return_budget` / `BlobStore`；crate 本身可选 |
-| `loom-resources` | `SkillTool` 会话级 `(skill_name, content_sha256)` 去重 | 可选能力 crate，去重器可配 |
+| `loom-resources` | 16 KiB 公平降级 `SkillIndexRenderer`、校验分页 24,000 B `SkillTool`、4 KiB bundle 清单、`ResourceSnapshotHandle`、`BoundedSkillLoadCache` 去重 | 可选能力 crate；渲染器、读取器、提供者与缓存均可替换或关闭 |
 | `loom-coding-agent` | 参考宿主接线：实时计划摘要置入 `S3`、默认 `output_budget_chars`（24–32 KiB）、给 `bash` 等高噪声工具标注 `ResultCompactability::Compactable` | 仅作参考宿主，不被任何 harness crate 依赖 |
 
 ### 四项刻意的设计取舍

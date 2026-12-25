@@ -2,9 +2,9 @@
 
 [English](../subagent.md) | 中文
 
-> 配套设计记录：[2026-12-23-subagent-system.md](../../.agents/notes/proposed/architecture/2026-12-23-subagent-system.md)
+> 配套设计记录：[2026-12-23-subagent-system.md](../../.agents/notes/proposed/architecture/2026-12-23-subagent-system.md) 与 [2026-12-24-subagent-and-multi-agent-collaboration.md](../../.agents/notes/implemented/architecture/2026-12-24-subagent-and-multi-agent-collaboration.md)
 >
-> 状态：**部分已实现（Partially Implemented）**。`main` 上已落地：`ChildContextManifest`、`ScopedBlobStore`（`blob:` 白名单）、统一 6,000 字符返回预算，以及子代理延迟工具纪律。待落地目标项：`ChildExecutionSpec`、从 `loom-subagent` 移除硬编码工具名、将 `ScopedBlobStore` 演进为 `ScopedHandleReader`（补齐 `entry:` 支持）、位于 `loom-subagent` 的可复用委派工具、`subagent.*` 钩子以及重启对账。
+> 状态：**已实现（Implemented）**。`loom-core` 提供 `ErrorKind::QuotaExhausted` 与轮次边界 `ModelSwitchSlot`。`loom-providers` 将 HTTP 402 与显式配额/额度错误归类为 `ErrorKind::QuotaExhausted`（优先级高于 `Retry-After`）。`loom-subagent` 提供 Markdown + YAML `SubagentDefinition`、带 `agents.json` 清单与依赖 confinement 的发现、单调用户禁用、`ChildContextManifest`、`ScopedHandleReader`、`ChildDerivationOptions::tool_rewriter`（保持 `loom-subagent` 对 `loom-resources` 零依赖）、统一 6,000 字符返回预算、延迟工具纪律、释放许可的前台嵌套（`max_depth = 10`、`max_concurrent = 4`）、统一生命周期状态（`Running`、`Idle`、`Paused { reason: QuotaExhausted }`、`Failed`、`TimedOut`、`Interrupted`、`Killed`）与 `ChildPhase`、`StopMode::{Kill, Interrupt}`、`before_spawn`/`before_resume` 门控 hook、带能力支配/同树约束/仅直接父从错误或中断态恢复的统一 `send_message`（取代 `respond_to_coordinator`）、`NarrowedChildApprovalGuard`、清理 hook、可复用委派工具与语言无关 `WorkflowExecutor` trait。`loom-collab` 提供按作用域隔离的 JSONL `BoardStore`、提及解析、已读游标、审批门控、基于 `BlobStore` 的版本化里程碑产物索引与 `HandoffDescriptor`。`loom-ext-host` 提供惰性零 OS 线程 `LazyTimerService`。`loom-script` 提供瞬态 `LuaWorkflowRunner`（`parallel()`/`pipeline()`）与惰性工作流发现。`loom-protocol`/`loom-app-server`/`loom-app-client`/`loom-acp`/`loom-tui` 提供单所有者交互子会话、`SubsessionDescriptor`、`Killed` 写门控、能力门控的协作板/产物 RPC、审批冒泡、子会话标签页/侧面板/审批角标、统一 `@` 原子、`/agents` 与协作板/产物视图。`loom-coding-agent` 提供内置定义（`general-purpose`、`research`、`self`）、子代理独立 `SkillLoadCache`（含 `resume_child` 重置）、worktree 限制内技能重发现（含 `self`）、fail-closed `dependencies.skills` 预加载与白名单收窄、worktree 生命周期解耦与防冲突回并、默认 `scripting` feature，以及默认启用、可单独禁用的内嵌包（`loom-goal`、`loom-boost`、`loom-swarm`、`loom-teamwork`）。
 >
 > 横切契约、冲突裁决与交付阶段由[系统优化计划](system-optimization-plan.md)统筹。委派组合了[上下文工程架构](context-engineering.md)（§7）、[执行上下文架构](execution-context.md)（§10）、[会话持久化与恢复架构](session-persistence.md)、[审批与权限架构](approval.md)（§7）、[Hooks 架构](hooks.md)（§4）、[中间件架构](middleware.md)（§8.3）与[工具、技能与 MCP 架构](tools-skills-mcp.md)（§6.2）；那些文档拥有通用机制，本文拥有委派专属契约。
 
@@ -79,28 +79,44 @@ manifest 是**模型/任务数据**；执行规格是**权限与执行派生**�
 
 ## 3. 定义、发现与角色
 
-### 3.1 `SubagentDefinition`
+### 3.1 `SubagentDefinition`（Markdown + YAML frontmatter）
 
-定义是对一类 Agent 的静态、可复用描述。它按构造方式就是能力只减不增的。
+定义是对委派子代理或主 Agent profile 的静态、可复用描述。文件采用 Markdown（系统提示正文）+ YAML frontmatter。名称必须匹配小写 `[a-z0-9-]{3,50}`。未知 frontmatter 字段带诊断忽略；已知字段非法时仅对该定义 fail closed，不阻塞会话。
 
 | 字段 | 类型 | 含义 |
 | :--- | :--- | :--- |
-| `name` | 必填字符串 | 稳定标识；非空、无首尾空白、同作用域内唯一 |
-| `description` | 必填字符串 | 供模型决定何时委派；简洁、有区分度 |
-| `prompt` | 可选字符串 | 子代理的稳定系统提示；缺省为通用委派提示 |
-| `model` | 可选不透明字符串 | 宿主解析为 provider/model/参数；harness 从不解析模型 id |
-| `tools` | 可选白名单 | `None` 继承父的有效上限；`Some([])` 非法 |
-| `disallowed_tools` | 列表 | 先于 `tools` 匹配移除；重叠时拒绝优先 |
-| `permission_mode` | 可选 | 只能收窄父的有效快照 |
-| `max_turns` | 可选 | 本地上限；执行规格取与继承值的最小值 |
-| `timeout_ms` | 可选 | 本地期限；执行规格取与继承值的最小值 |
-| `default_background` | 可选 bool | 调用方省略前台/后台时的便捷默认 |
+| `name` | 必填字符串 | 小写 `[a-z0-9-]{3,50}` 标识 |
+| `description` | 可选字符串 | 简洁描述，展示在 `delegate` 与 `loom agents list` |
+| `prompt` | 可选字符串 | 追加在基础系统提示之后的 Markdown 正文（`excludeDefaultComponents = true` 时作为唯一正文） |
+| `model` | 可选不透明字符串 | 宿主解析 `provider/model` 或裸模型 id |
+| `thoughtLevel`（`thought_level`） | 可选字符串 | 针对目标模型的推理能力校验 |
+| `tools` | 可选白名单 | 精确工具名或按原始 `(server_name, remote_name)` 元数据匹配的 `mcp__<server>__<tool>`；`None` 继承 |
+| `disallowedTools`（`disallowed_tools`） | 列表 | 先于 `tools` 匹配移除；重叠时拒绝优先 |
+| `readOnly`（`read_only`） | bool | 按 `read_only_hint` 过滤；未开启 `trust_annotations` 的 MCP 工具被排除 |
+| `permissionMode`（`permission_mode`） | 可选 | 仅收窄；宿主与父级有效快照取交集 |
+| `maxTurns`（`max_turns`） | 可选 | 本地上限（`>= 1`）；执行规格取最小值 |
+| `timeoutMs`（`timeout_ms`） | 可选 | 单次运行期限毫秒数（`0` 禁用超时；默认 `1_800_000`） |
+| `background` | 可选 bool | 委派调用省略该项时的首选后台模式 |
+| `injectContextFiles`（`inject_context_files`） | 可选 bool | 编码 Agent 别名：`injectAgentsMd`。为 `false` 时跳过 `AGENTS.md` 注入 |
+| `mcpServers`（`mcp_servers`） | 映射 | 每 Agent 的 MCP 服务器配置或对父启动快照的引用；项目条目需 `trust_project` 并通过 `loom_mcp::validate_project_override` |
+| `returnBudget`（`return_budget`） | 可选 usize | 仅收窄的返回字符上限（`>= 1`，默认 `6000`） |
+| `enabled` | bool | 默认 `true`；用户层 `enabled = false` 单调生效 |
+| `color` | 可选字符串 | 前端语义主题 token |
+| `excludeDefaultComponents`（`exclude_default_components`） | bool | 省略默认宿主提示样板（`role`/`guidelines`/`workspace`/`skills`/`tool_search`）并抑制 `ContextPromptHook` 样板重注入；绝不关闭安全底线 |
+| `mainAgent`（`main_agent`） | bool | 可作为根会话 profile 选择 |
+| `subagent` | bool | 可通过委派选择（默认 `true`） |
+| `dependencies` | 对象 | `skills`（名称或受限相对/`//` 路径；fail-closed、`!resume` 24,000 B/48,000 B 预加载，非空时同时收窄 S0 与 `SkillTool` 白名单）、`agents`（名称或受限相对/`//` 路径）、`rules`（注入子提示的纯文本片段）、`plugins` 与 `hooks`（仅限已安装包/扩展 ID） |
 
-### 3.2 来源与优先级
+### 3.2 来源、`agents.json`、覆写与内置定义
 
-定义确定性地合并，后来源覆盖前来源：`builtin < extension/package < user config < project config`。宿主可直接添加内置定义。扩展与包通过 `subagent:register` 贡献（`SUBAGENT_DEFINITION_KIND`），接受前会校验；无效条目带诊断被忽略，绝不部分注册。项目层 `[subagent]` 与 `[subagents.<name>]` 配置以及项目提供的扩展定义需要 `trust_project`；包定义同样受包同意与 lockfile 校验约束。项目定义不能获得父本就没有的工具、权限或密钥。
+优先级（高覆盖低）：
+`PersonalCustomization` > `Workspace`（近祖先胜过远祖先）> `Global` > `Plugin` > `BuiltIn`。
 
-harness 只随附一个内置 `default` 定义。领域角色属于参考宿主或扩展：`loom-coding-agent` 可作为内置扩展元数据而非 harness 特例随附 `explorer`（在继承的工具上限内只读调研）与 `worker`（可写实现）。角色配置遵循 Codex 角色的能力只减不增规则：可改提示、模型、推理提示并禁用能力，但绝不能启用权限、审批模式或引入超上限工具。OS/进程隔离是 harness 外部的宿主关注点。
+- 在 `loom-coding-agent` 中，工作区发现扫描 `.agents/agents/<name>.md` 与 `.agents/agents/<name>/agent.md`，并向上沿祖先目录走到检测到的 `.git` 仓库根（止于仓库根）。全局定义位于 `<config_dir>/agents/`。工作区定义需要 `trust_project`。
+- 发现目录内的 `agents.json` 清单支持 `entries`、`inherits`、`exclude`、`include_only`（不支持通配符），以及面向 `personal_customization_dir` 的安全 `{user}` 展开。
+- 用户偏好（`enabled`、`model`、`thoughtLevel`、`background`）配置在 `[subagents.<name>]`。用户层 `enabled = false` 单调生效，项目层覆写或 `agents.json` 无法重新启用。
+- `loom-coding-agent` 的内置定义为 **`general-purpose`**、**`research`**（`read_only = true`、`inject_context_files = false`）与 **`self`**（克隆直接父的收窄提示/模型/思考/工具并去除 `ToolScope::Main` 与宿主排除项，保持 `Fresh` 转录）。不存在隐式 `default` 定义；`delegate` 要求显式提供 `subagent` 名称。
+- `loom-coding-agent` 提供 `loom agents` CLI：`list`、`show <name>`、`validate`（出现错误诊断时非零退出）、`enable <name> [--scope user|project]` 与 `disable <name> [--scope user|project]`。`--scope project` 需要 `trust_project` 且拒绝重新启用被用户层禁用的定义。
 
 description 对父的委派决策而言是常驻上下文。保持每条 description 简短且有区分度；把细节放进只在该 Agent 运行时才加载的 `prompt`。过长的 description 会挤占父的工具 schema 与 prompt cache 前缀。
 
@@ -136,7 +152,11 @@ manifest 以稳定标题（如 `## Task`、`## Authorized Context Handles`、`##
 
 - **作用域句柄读取。** `ScopedBlobStore`（强制执行 `blob:` 白名单）已在 `main` 上实现，目标设计将其演进为同时覆盖 `blob:<sha256>` 与 `entry:<entry_id>` 句柄的 `ScopedHandleReader`。子代理的句柄读取器只允许读取 `context_refs` 列出的句柄以及子会话内自己产生的句柄。未授权的父 `blob:` 或 `entry:` 引用以权限错误 fail-closed。白名单不可传递：即使子代理能读，孙代理也只能看到子代理显式再授予的句柄。
 - **延迟工具纪律。** 子代理只激活定义 `tools` 白名单显式列出的工具或标记 `default_active` 的工具；其余 `ToolExposure::Deferred` 工具在存在 `tool_search` 时留在其后。子代理绝不为激活父的整套延迟目录付出上下文成本。
-- **只读技能目录。** fresh 子代理获得只读 `SkillCatalog`，不继承父会话的技能加载缓存。
+- **只读技能快照、独立加载缓存与 `dependencies.skills`。**
+  `loom-subagent` 对 `loom-resources` 保持零依赖（由 `tools/check_boundaries.py` 中的 `"loom-subagent": {"loom-resources"}` 禁边守卫）。宿主通过 `ChildDerivationOptions::tool_rewriter` 将内置 `"skill"` 工具（保留扩展覆写并重套超时包装）重绑到子级只读 `ResourceSnapshotHandle` 与全新 `BoundedSkillLoadCache`（每次 `resume_child` 同样新建缓存）。
+  - 无论主会话还是子代理，只要 `"skill"` 工具被 `tools`、`disallowed_tools` 或 `skills_enabled = false` 过滤，子级 S0 提示即省略 `# Skills`。
+  - 对于 worktree 子代理，`loom-coding-agent` 基于 `child_workspace` 独立探测 `repo_root`（绝不传入父 `repo_root`，防止从 `.loom/worktrees/<child_id>` 祖先逃逸至父工作区），在 worktree 内按相对仓库子路径做 confinement 映射，仅在 `trust_project` 下重扫 worktree 项目级技能根并叠加父 builtin/user/package/extension 层，同时为 `self` 子代理同步刷新 `# Workspace` 与 `# Skills` 段落。
+  - 配置 `dependencies.skills` 时，每条声明（技能名或受限相对/`//` 仓库路径；`Global` 定义中的 `//` 路径仍受 `trust_project` 门控，定义 provenance 持久化于 `ChildMetadata` 以支持冷恢复）均 **fail-closed** 校验（未知名称、越界路径、被过滤/禁用技能或 `disable-model-invocation: true` 直接令派生失败）。仅在 `!resume` 首次启动时按单项 **24,000 B**、总计 **48,000 B** 预算预加载到子代理首条用户消息。非空 `dependencies.skills` 同时作为子代理技能可见白名单收窄 S0 `# Skills` 与 `SkillTool` 视图，防止探测白名单之外的技能。
 
 ---
 
@@ -223,28 +243,35 @@ pub struct ChildReturnEnvelope {
 
 | 工具 | 行为 |
 | :--- | :--- |
-| `delegate` | 启动子代理：`subagent`、`prompt`/manifest、`context_refs`、`return_budget`、前台或后台。前台阻塞并持有运行许可；后台在准入后带子句柄返回。 |
-| `send_message` | 通过 id 或唯一 `agent_path` 定位子代理。运行中：默认**入队**，在下一个安全边界投递；显式 `steer` 打断在途工作并注入。已结束：冷恢复并开启新轮次。仍在收尾：排队待恢复。 |
+| `delegate` | 启动子代理：必填 `subagent`、`prompt`/manifest、`context_refs`、`return_budget`、前台或后台（参考宿主额外薄包装 `worktree` 选项）。 |
+| `send_message` | 按 id 定位子代理。运行中：默认**入队**，在下一个安全边界投递；显式 `steer: true` 打断在途工作并注入。已结束：冷恢复并开启新轮次。 |
 | `stop_subagent` | 取消目标子代理及其活动后代，各 finalize 一次，并发出 stopped 通知。 |
 | `list_subagents` | 列出当前会话的子代理：id、名称/路径、深度、状态、定义与有界的 diff 摘要，便于模型路由跟进与避免重复工作。 |
+| `define_subagent` | 注册不可变、不持久化、仅收窄能力的会话临时子代理定义。拒绝覆盖既有定义、放宽父权限/工具、`mcpServers`、`dependencies`、`mainAgent = true` 与 `excludeDefaultComponents = true`。 |
 
 默认入队保住在途工作，并让打断成为显式、可审计的选择；当子代理建立在错误假设上时仍然可以 steer。提示词要求模型不要把能自己做的阻塞工作委派出去、优先不相交写集，并通过结束自己的轮次等待结果：后台完成以持久通知到达，在有限唤醒轮次上限（默认 8）下 steer、入队或唤醒父进程。
 
-### 7.2 子侧协调工具
+### 7.2 统一 `send_message` 与混淆代理人防御
 
-不可移除的 `respond_to_coordinator` 工具最后注入每个子代理的工具集；定义过滤器无法移除它。它顺序执行、携带子会话 id、经子作用域返回预算写出，并可将大消息溢出到 `BlobStore` 并留凭据。子代理不能寻址任意会话：消息只投递给持有的父。
+`send_message` 在各处取代了已退役的 `respond_to_coordinator` 工具，并最后注入每个子代理的工具集；定义过滤器无法移除它，`max_depth` 只移除派生工具（`delegate`），绝不移除 `send_message`。
+
+- **默认规则：** 直接 `parent <-> child` 通信始终允许（子代理发往直接父的消息经 `report_to_parent` 路由）。
+- **授权同级通信：** 同会话树内的同级/跨层消息需要显式祖先授权（`grant_peer_messaging`），执行能力支配检查（只读或低权限同级不能唤醒或指挥可写/高权限同级），且拒绝从 `Failed`、`TimedOut`、`Interrupted` 状态恢复同级（仅直接父可从错误/中断态恢复子代理）。
+- **`Killed` 目标：** `ChildState::Killed` 拒绝所有消息、恢复与模型切换，返回 `InvalidRequest`（`details.reason = "session_killed"`）。
+- **未知/跨树目标：** 以 `ErrorKind::Permission` fail-closed。
 
 ### 7.3 工具面派生
 
 子工具是派生的，从不全局配置：
 
 1. 从父的活动与延迟工具注册表连同来源开始。
-2. 移除 `ToolScope::Main` 工具与已有协调工具。
+2. 移除 `ToolScope::Main` 工具与已有 `send_message` 工具。
 3. 先应用定义的 `disallowed_tools`，再应用其 `tools` 白名单（为 `None` 时继承）。
-4. 仅通过 `ToolScope::Main` 与宿主注入的 `excluded_tools` / 策略 hook 移除宿主特定的交互或工作流工具（绝不在 `loom-subagent` 内硬编码编码 Agent 工具名——`ask_user`、`enter_plan_mode`、`exit_plan_mode` 等名称仅是参考宿主配置示例）。`crates/loom-subagent/src/host.rs` 中现有的硬编码排除项计划移除，并由 `tools/check_boundaries.py` 守卫。在 `depth >= max_depth` 时，移除全部委派工具。
-5. 剩余延迟工具继续保持延迟；只激活显式列出或 `default_active` 的工具。
-6. 最后注入 `respond_to_coordinator`。
-7. 若结果集为空，则派生失败。
+4. 仅通过 `ToolScope::Main` 与宿主注入的 `excluded_tools` / 策略 hook 移除宿主特定的交互或工作流工具（绝不在 `loom-subagent` 内硬编码编码 Agent 工具名——`ask_user`、`enter_plan_mode`、`exit_plan_mode` 等名称仅是参考宿主配置示例）。在 `depth >= max_depth` 时，移除除 `send_message` 之外的全部委派工具。
+5. 若宿主安装了 `ChildDerivationOptions::tool_rewriter`，对每个保留的 `(name, origin, tool)` 执行重写——例如让宿主将内置 `"skill"` 工具重绑到子代理自有快照句柄与全新 `SkillLoadCache`，同时保持 `loom-subagent` 对资源系统零感知。
+6. 剩余延迟工具继续保持延迟；只激活显式列出或 `default_active` 的工具。
+7. 最后注入 `send_message`（绑定子代理的真实会话 id）。
+8. 若结果集为空，则派生失败。
 
 父的派生本身经过常规 preflight：参数强制转换与 schema 校验、`before_tool_call`（改写后重新校验）、然后 fail-closed 权限门控，因此 hook 与策略能像任何其他工具调用一样门控委派。子工具调用在子代理收窄后的上下文中运行同一套 preflight。
 
@@ -258,17 +285,30 @@ pub struct ChildReturnEnvelope {
 
 | 设置 | 默认 | 含义 |
 | :--- | :--- | :--- |
-| `max_depth` | 1 | 仅直接子代理；到达上限时移除委派工具。定义与 manifest 不能提高它 |
+| `max_depth` | 10 | 最大委派嵌套深度（硬上限 10）；到达上限时移除委派工具 |
 | `max_concurrent` | 4 | 前台与后台运行共享的子运行许可数 |
 | `max_turns` | 20 | 每个子代理的轮次上限，定义可收窄 |
-| `timeout_ms` | 宿主默认 | 每次运行的期限，定义可收窄 |
+| `timeout_ms` | 1,800,000（30 分钟） | 单次运行期限（`0` 禁用超时），定义可收窄 |
 | `max_background_children` | 64 | 已登记后台子代理数；优先修剪已完成的不可恢复项 |
 | `default_background` | false | 调用方省略标志时是否默认后台 |
+| `return_budget` | 6,000 字符 | 统一返回/通知字符预算 |
 
 根不消耗子许可；许可限制同时执行的子代理数。尚未准入的后台子代理绝不发出 `Started`；准入是发出 `Started` 的时点，后续失败时优雅回滚会调用 `abort_child`。
 
-### 8.2 前台与后台
+### 8.2 前台、后台、状态与生命周期契约
 
+- **生命周期状态与阶段：**
+  - `Running`：正在执行轮次（`ChildPhase::{Starting, Running, Returning}`）。
+  - `Idle`：正常完成；保留转录与 worktree；收到授权消息或用户输入时自动唤醒。
+  - `Paused { reason: PauseReason::QuotaExhausted }`：由 `ErrorKind::QuotaExhausted`（HTTP 402 / 显式配额码，优先级高于 `Retry-After`，且区别于本地 `RolloutBudget` 耗尽）触发；不自动重试，由授权消息或切换模型唤醒。
+  - `Failed`、`TimedOut`、`Interrupted`：保留转录与 worktree，仅可由**直接父**（或用户 UI）恢复。
+  - `Killed`：永久不可唤醒、只读转录；由 `ChildKillCleanupHook` 捕获 diff 摘要并删除隔离 worktree。
+- **无死锁许可让出嵌套：** 前台与后台子代理共享统一注册表与 FIFO 信号量（`max_concurrent = 4`、`max_depth = 10`）。运行中的子代理阻塞等待嵌套前台 `delegate` 时先让出自身许可，返回后再重新获取。
+- **`stop_subagent` 模式：** 支持 `mode = "kill" | "interrupt"`（默认 `"kill"`）。`kill` 取消子树、执行审批与终止清理 hook（捕获 diff 并删除 worktree）并永久进入 `Killed`；`interrupt` 仅取消当前轮次、执行审批清理 hook，并进入可恢复的 `Interrupted` 且保留上下文与 worktree。
+- **Worktree 生命周期与父访问（`loom-coding-agent`）：** `.loom/worktrees/<child_id>` 在 `Idle`、`Paused` 与可恢复错误态保留，仅在永久 `Killed` 时由 `ChildKillCleanupHook` 捕获 diff 并删除。所属父代理可读取受保护路径 `.loom/**` 下的活跃子 worktree（嵌套 `.git`/`.loom` 与逃逸 symlink 仍受保护）；子代理 `Running` 时拒绝父并行写，`Idle` 或 `Interrupted` 时允许。
+- **运行中切换模型：** `ModelSwitchSlot` 对 `Running` 子代理在下一轮次边界平滑应用，对 `Idle`/`Paused`/错误终态立即生效（并唤醒 `Paused(QuotaExhausted)`）。`loom-coding-agent` 的 `on_applied` 持久化 `EntryKind::ModelChange` 并刷新 `MediaMiddleware` 与 `CodingCompactionHandler`。
+- **可选审批冒泡与 `loom-acp`：** 默认维持 `ChildServiceGrants::deny_all()`。宿主开启 `with_approval_broker(true)` 并注入父 `PermissionBroker` 时，`loom-coding-agent` 用 `NarrowedChildApprovalGuard` 包装（锁定 `child_session_id` 并钳制 `approved_always` 不写入全局配置）。`ChildApprovalCleanupHook` 在 `Kill`、`Interrupt`、超时、错误与关闭时清理待决审批。`loom-acp` 通过活跃父 ACP prompt 转发子 `InteractionPending` 而不推进父 `SessionCursor`，并直接针对 `child_session_id` 解析。
+- **`before_spawn` / `before_resume` 门控 hook：** 位于 `SubagentRuntime` 的内置优先、校验代次、感知取消的门控 hook；放宽补丁、错误与 panic 均以 `ErrorKind::Permission` fail-closed。
 - **前台**用于父需要继续所依赖的工作。它校验规格、获取可取消许可、带父的取消与本地超时运行、裁剪并返回信封，并在持有许可时发出终态事件。
 - **后台**用于独立 sidecar（长时间搜索、验证、在隔离工作区中实现）。运行时通过 `TaskSpawner` 派生，在后台注册表中跟踪，并把 `ChildNotification` 投递到父的持久会话日志。后台子代理可被 steer、发消息、停止、列出与恢复；结果以通知到达而不是阻塞父轮次。
 - **恢复、冷重建与重启对账。** 已结束的子代理通过 `resume_child` 以新输入恢复；Schema v2 的一等 `ParentChildRecord` 与子元数据（定义、深度、manifest、工作区状态）让宿主在进程重启后重建子代理。子代理的 manifest 与预算收窄随它持久化，因此恢复的运行不能悄悄放宽上下文、工具或权限。重启时（`Resume load`），宿主将孤儿 `running` 子代理对账为终态 `Interrupted`，并从已提交的用量记录重建共享 `RolloutBudget`（绝不自动执行工具或副作用）。harness 不实现驻留驱逐；宿主可保留活动运行时或按需重载。
@@ -334,15 +374,16 @@ pub struct ChildReturnEnvelope {
 | 层级 / Crate | 拥有职责 | 次级宿主控制 |
 | :--- | :--- | :--- |
 | `loom-core` | `ToolScope::Main`、`ToolExposure`、`ToolAnnotations`、hook/中间件/权限/事件/取消契约、`ToolContext` 执行身份（无子代理类型与 I/O） | 注入 hook、策略、provider、工具包；无需子代理概念 |
-| `loom-subagent` | `SubagentDefinition`、注册表、`ChildContextManifest`、`ChildExecutionSpec`、`ChildReturnEnvelope`、派生、作用域句柄策略、运行时生命周期、通知、返回/rollout 预算、可复用委派工具、生命周期 hook | 注册/重命名/替换工具；替换 launcher/runner/spawner；完全禁用；自定义宿主解析器与工作区策略 |
-| `loom-runtime` | 运行时会话装配、扩展宿主加载、作业/服务作用域、provider 解析、app-server 工厂 | 注入子代理运行时与 launcher/runner；省略委派或运行自定义实现 |
+| `loom-subagent` | `SubagentDefinition`、注册表、`ChildContextManifest`、`ChildExecutionSpec`、`ChildReturnEnvelope`、派生（`ChildDerivationOptions::tool_rewriter`，对 `loom-resources` 零依赖）、作用域句柄策略、运行时生命周期、通知、返回/rollout 预算、可复用委派工具、生命周期 hook、`WorkflowExecutor` trait | 注册/重命名/替换工具；替换 launcher/runner/spawner/workflow executor；完全禁用；自定义宿主解析器与工作区策略 |
+| `loom-collab` *（可选）* | `BoardStore` trait + 文件 JSONL 存储（`<state_dir>/boards/<board_id>.jsonl`）、`@name`/`@group`/`@all` 提及、已读游标、审批门控、基于 `BlobStore` 的版本化里程碑产物索引、`HandoffDescriptor` / `SessionHandoffHandler` | 单 Agent 宿主可完全省略 Cargo feature 或 `with_collab(...)` |
+| `loom-runtime` | 运行时会话装配、扩展宿主加载、作业/服务作用域、协作 ABI 服务（`collab` feature 后）、provider 解析、app-server 工厂 | 注入子代理运行时、协作存储与 launcher/runner；省略委派或运行自定义实现 |
 | `loom-session` | 持久 `SubagentNotification` 条目与 Schema v2 一等 `ParentChildRecord` 记录（原子 `Commit` 信封，取代临时性 `Custom("subagent")`），在 `S2` 投影为合成用户消息 | 选择存储；未使用时省略子代理持久化 |
 | `loom-artifacts` | `BlobStore`、有界产物读取、回执 | 替换 blob 后端；作用域存储适配器 |
-| `loom-ext` / `loom-ext-host` / `loom-script` / `loom-ext-rpc` | 定义贡献、能力/代检查、子执行作用域、作用域作业与 header | 自定义适配器；禁用扩展而不丢失委派不变量 |
+| `loom-ext` / `loom-ext-host` / `loom-script` / `loom-ext-rpc` | 定义贡献、`AbiManifest.workflows`、`subagent.*`/`board.*` 生命周期事件、惰性零 OS 线程 `LazyTimerService`、能力/代检查、子执行作用域、作用域作业与 header、瞬态 `LuaWorkflowRunner`（`parallel()`/`pipeline()`） | 自定义适配器；禁用扩展或工作流而不丢失委派不变量 |
 | `loom-policy` | 规则引擎、收窄、计划覆盖层、审批评估 | 替换策略引擎；提供自定义规则 |
-| `loom-protocol` / `loom-app-server` / `loom-app-client` | 就地清晰修订 `PROTOCOL_VERSION = 1`（真实 `child_session_id` 与通用 `relationship` 字段）、按真实 id 转发子事件、增量活动元数据、待处理交互清理 | 自定义后端；客户端可忽略增量字段 |
-| `loom-tui` | 描述符驱动渲染与通用回退 | 自定义渲染器；不依赖 `loom-core` 或编码 Agent |
-| `loom-coding-agent` | 参考宿主：`[subagents.<name>]` 配置、模型解析、内置领域角色、worktree 隔离与清理、提示词、工具包装 | 永不被 harness 依赖；不改 harness crate 即可移除或替换 |
+| `loom-protocol` / `loom-app-server` / `loom-app-client` / `loom-acp` | `SessionOwnershipRegistry` 中的单所有者交互子会话、`SubsessionDescriptor`、`Killed` 写门控（`-32003`）、`SessionListParams.parent_session_id`、`profile` 创建/分叉、能力门控的协作板/产物 RPC、审批冒泡与 `loom-acp` 父 prompt 转发 | 自定义后端；在 `initialize` 关闭协作能力；客户端可忽略增量字段 |
+| `loom-tui` | 子会话标签页（状态驱动 `read_only`）、只读侧面板与提升快捷键、非阻塞审批角标、`/agents` 弹窗、统一 `@` 原子、全屏选区引用、能力门控的协作板/产物视图 | 自定义渲染器；不依赖 `loom-core` 或编码 Agent |
+| `loom-coding-agent` | 参考宿主：`[subagents.<name>]` 配置、`loom agents` CLI、内置定义（`general-purpose`、`research`、`self`）、子级 `SkillTool` 缓存隔离 + worktree 技能重发现 + `dependencies.skills` 预加载/白名单、worktree 隔离与防冲突回并、默认 `scripting` feature、内嵌编排包（`loom-boost`、`loom-swarm`、`loom-teamwork`） | 永不被 harness 依赖；每个内嵌包均可通过 `[extensions.<name>] enabled = false` 禁用或由已安装包覆盖 |
 | `loom-testing` / `loom-secondary-host` / `loom-evals` | 假 launcher/runner/spawner、manifest 与作用域存储 fixture、次级宿主启用/替换/禁用证明、离线委派场景 | 不依赖 `loom-coding-agent` 的独立验证 |
 
 ---

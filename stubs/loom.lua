@@ -3,7 +3,8 @@
 --
 -- This file only declares types and empty functions for editor completion.
 -- Loading it registers nothing and performs no host calls. The runtime
--- installation lives in crates/loom-script/src/lua_api.rs; see docs/lua-api.md.
+-- installation lives in crates/loom-script/src/isolated/lua_api.rs and
+-- crates/loom-script/src/isolated/lua_resources.rs; see docs/lua-api.md.
 --
 -- Callbacks receive `(args, ctx)` or `(event, ctx)` depending on the hook or
 -- registration point. `ctx.log(message)` / `ctx.log(level, message)` writes to
@@ -54,9 +55,16 @@
 ---@field system_prompt? fun(event: table, ctx: LoomContext): any
 
 ---@class LoomSkillSpec
----@field name string
----@field description? string
----@field instructions string
+---@field name string Skill identifier (1..=64 lowercase ASCII letters, digits, hyphens)
+---@field description string Concise summary (1..=1024 chars; normalized to single line in S0)
+---@field instructions string Markdown skill body
+---@field license? string Optional license identifier
+---@field compatibility? string Optional compatibility note (1..=500 chars)
+---@field metadata? table<string, string|number|boolean> Optional scalar metadata map (max 64 entries / 8 KiB)
+---@field allowed_tools? string|string[] Advisory tool metadata (also accepts `allowed-tools`)
+---@field disable_model_invocation? boolean Omit from S0 index and reject SkillTool calls (also accepts `disable-model-invocation`)
+---@field disable_slash_command? boolean Omit from slash menu and reject slash calls (also accepts `disable-slash-command`)
+---@field virtual_resources? table<string, string> Bounded static read-only bundle entries (max 64 entries / 64 KiB; also accepts `virtual-resources`)
 
 ---@class LoomTemplateSpec
 ---@field name string
@@ -125,8 +133,20 @@
 ---@field key? string Alias for `name`
 ---@field value string Header value
 
+---@class LoomDiscoveredSkillSpec
+---@field name string
+---@field description string
+---@field body string
+---@field license? string
+---@field compatibility? string
+---@field metadata? table<string, string|number|boolean>
+---@field allowed_tools? string|string[]
+---@field disable_model_invocation? boolean
+---@field disable_slash_command? boolean
+---@field virtual_resources? table<string, string>
+
 ---@class LoomResourceDiscoveryReply
----@field skills? {name: string, description?: string, body: string}[]
+---@field skills? LoomDiscoveredSkillSpec[]
 ---@field prompts? {name: string, description?: string, body: string}[]
 ---@field themes? {name: string, description?: string, data: any}[]
 
@@ -413,8 +433,8 @@
 ---@field register_command fun(spec: LoomCommandSpec): nil Requires `command:register`
 ---@field register_provider fun(spec: LoomProviderSpec): nil Requires `provider:register`
 ---@field register_middleware fun(spec: LoomMiddlewareSpec): nil Requires `middleware:register`
----@field register_skill fun(spec: LoomSkillSpec): nil Requires `skill:register`
----@field register_template fun(spec: LoomTemplateSpec): nil Requires `template:register`
+---@field register_skill fun(spec: LoomSkillSpec): nil Requires `skill:register` or `resource:register`
+---@field register_template fun(spec: LoomTemplateSpec): nil Requires `template:register` or `resource:register`
 ---@field register_subagent fun(spec: LoomSubagentSpec): nil Requires `subagent:register`
 ---@field register_slot? fun(slot_name: string, value: any): nil Isolated per-extension VM ABI only: registers a host-defined custom slot payload at load time
 ---@field on fun(event: LoomEventName, callback: fun(event: table, ctx: LoomContext): any): nil Transform events require `hook:register`; notifications require `event:subscribe`

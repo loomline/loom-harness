@@ -6,7 +6,7 @@ English | [中文](zh/tools-skills-mcp.md)
 >
 > Related design records: [Context Engineering System](../.agents/notes/proposed/architecture/2026-12-23-context-engineering-system.md), [Execution Context](../.agents/notes/proposed/architecture/2026-12-23-execution-context.md)
 >
-> Status: **Partially Implemented**. Landed on `main`: `Toolkit`/`ToolLoadout`, `tool_search`, `LazyGroupLoader`, `SkillTool` deduplication, `loom-mcp` client, and `McpManager` lazy connect. Remaining target hardening: catalog generation linked to `ContextEpoch`, call binding to `(catalog_generation, server, tool, client)`, credential layer isolation, and skill body load cap.
+> Status: **Partially Implemented**. Landed on `main`: `Toolkit`/`ToolLoadout`, `tool_search`, `LazyGroupLoader`, unified skill pipeline (`SkillBuilder`, `SkillOriginScope`, `SkillRootSpec` Flat/Versioned, JSON `ManifestSpec`, 16 KiB fair-degradation S0 index, verified 1 MiB / 24,000 B paged body loading, 4 KiB bundle manifests, code-span-aware `args` expansion, `BoundedSkillLoadCache`, `ResourceSnapshotHandle`, standalone `reload_resources()` / `resource/reload`, lockfile per-file SHA-256 integrity, and `SkillsRuntimeConfig` strategy seams), `loom-mcp` client, and `McpManager` lazy connect. Remaining target hardening: tool catalog generation linked to `ContextEpoch`, MCP call binding to `(catalog_generation, server, tool, client)`, and MCP credential layer isolation.
 >
 > Cross-cutting contracts, conflict resolutions, and delivery phases are governed by the [System Optimization Plan](system-optimization-plan.md). For request projection, prefix caching, and `S0`–`S3` segments, see [Context Engineering](context-engineering.md); for execution identity, state, services, and delegation, see [Execution Context](execution-context.md); for atomic commits and recovery, see [Session Persistence](session-persistence.md); for tool confirmation and authorization, see [Approval and Permissions](approval.md).
 
@@ -199,75 +199,128 @@ Key execution contracts:
 
 ### 4.1 Positioning and format
 
-A skill is an **instruction package** for an agent, following the Agent Skills convention: a directory with at least `SKILL.md`, YAML frontmatter, a Markdown body, and optional `scripts/`, `references/`, and `assets/` subdirectories.
+A skill is an **instruction package** for an agent, following the Agent Skills convention: a directory with at least `SKILL.md`, YAML frontmatter, a Markdown body, and optional `references/`, `scripts/`, `assets/`, `examples/`, and `resources/` subdirectories (or a bare `.md` file inside a package manifest with no bundle directory, or an inline/custom provider contribution).
 
-Target `SKILL.md` fields:
+Every skill from every source (disk roots, JSON manifests, installed packages, `StaticRust`, Lua, RPC, and `resource_discovery` hooks) is validated through `loom_resources::SkillBuilder` into the unified `Skill` / `SkillDefinition` model.
+
+`SKILL.md` fields:
 
 | Field | Required | Constraints and semantics |
 | :--- | :---: | :--- |
-| `name` | yes | At most 64 characters, lowercase letters, digits, and hyphens; no leading/trailing hyphen or consecutive `--`; globally unique for lookup and commands |
-| `description` | yes | Non-empty, at most 1024 characters; the primary routing signal describing what and when |
-| `disable-model-invocation` | no | When `true`, hidden from the model skill index and `SkillTool` refuses model-by-name invocation; still callable explicitly via `/skill:<name>` |
-| `allowed-tools` | no | **Parsed as metadata only; never an authorization grant by default.** Hosts that support it may only narrow the tool surface for that invocation, never widen permissions |
-| `license` / `compatibility` / `metadata` | no | Preserved or displayed as-is; unknown fields are tolerated and retained for forward compatibility |
+| `name` | conditional | Defaults to directory name for `Flat` roots, `<package>` directory name for `Versioned` roots (explicit `name` must match the logical directory name), and filename stem for bare `.md` package files (`bundle_root = None`); required for inline skills. At most 64 characters (`MAX_SKILL_NAME_LEN`), lowercase ASCII letters, digits, and hyphens; no leading/trailing hyphen or consecutive `--` |
+| `description` | yes | Non-empty after trim, at most 1024 characters (`MAX_SKILL_DESCRIPTION_LEN`); allows `\n`, `\r`, and `\t` (collapsed to single spaces when rendering S0), rejects other `char::is_control()` and `U+2028`/`U+2029` |
+| `disable-model-invocation` | no | Strict boolean (default `false`). When `true`, omitted from the S0 index and rejected by `SkillTool`; still invocable via `/skill:<name>` |
+| `disable-slash-command` | no | Strict boolean (default `false`). When `true`, omitted from slash command menus and rejected by the command resolver; still visible in S0 and callable via `SkillTool`. Setting both `disable-model-invocation` and `disable-slash-command` leaves no entry point and records a warning diagnostic |
+| `allowed-tools` | no | **Parsed as metadata only; never an authorization grant.** Accepts a whitespace-delimited string or string list; never widens or auto-grants tool permissions |
+| `license` | no | Optional string, preserved and displayed in `/skills show` |
+| `compatibility` | no | Optional string, 1–500 characters (`MAX_SKILL_COMPATIBILITY_LEN`) |
+| `metadata` | no | Optional key-value map; simple YAML scalars (string, number, boolean) are coerced to strings; `null`, nested mappings, and sequences are rejected. Bounded to 64 entries and 8 KiB (`MAX_SKILL_METADATA_ENTRIES` / `MAX_SKILL_METADATA_BYTES`) |
+| unknown fields | no | Retained in bounded `extra` (32 keys / 8 KiB: `MAX_SKILL_EXTRA_KEYS` / `MAX_SKILL_EXTRA_BYTES`) without interpretation |
 
-Additional rules:
+Additional validation and data-contract rules:
 
-- Name/description validation failures produce diagnostics; a missing `description`, malformed frontmatter, or a directory without `SKILL.md` is not loaded. Duplicate names produce deterministic diagnostics and are never silently merged.
-- Symlinks and non-regular files in skill directories follow host resource policy and are rejected (consistent with context instruction files) to prevent escaping trusted roots.
-- Skill bodies are model-visible instructions without permissions; scripts and resource mutations inside skills run through normal tools and permission decisions.
+- Frontmatter reads are capped at 64 KiB (`MAX_SKILL_FRONTMATTER_BYTES`); discovery streams frontmatter and body byte/line counts without retaining bodies in memory. Bodies exceeding 24,000 bytes (`WARN_SKILL_BODY_BYTES`) or 500 lines (`WARN_SKILL_BODY_LINES`) emit warning diagnostics without being rejected.
+- Ordinary scan subdirectories without `SKILL.md` are silently skipped; explicitly declared paths (package manifests or discovery manifests) missing `SKILL.md` record `MissingSkillFile` diagnostics. All validation failures and collisions flow through unified `ResourceDiagnostic` entries.
+- `SkillOrigin` stamps host-owned `SkillOriginScope` (`Builtin`, `User`, `Project`, `UserPackage`, `ProjectPackage`, `Extension`, `Custom`), optional `provider_id`, `SkillTrust`, and diagnostic `SkillSourceLocation`.
+- `SkillBodySource` is one of:
+  - `File { skill_md, bundle_root, frontmatter_digest, integrity }`: read on demand with `frontmatter_digest` staleness checks and optional per-file `FileIntegrity` SHA-256 verification for lockfile-verified packages.
+  - `Inline { body, virtual_resources }`: immutable per extension generation, with bounded static read-only `virtual_resources` (up to 64 entries / 64 KiB: `MAX_VIRTUAL_RESOURCE_ENTRIES` / `MAX_VIRTUAL_RESOURCE_BYTES`).
+  - `Custom(Arc<dyn SkillBodyProvider>)`: secondary-host pluggable provider for remote or non-mounted bodies.
+- Symlinks and non-regular files in skill roots and bundle subtrees are rejected to prevent escaping trusted roots.
+- Skill bodies are model-visible instructions without permissions; scripts and resource mutations run through normal tools and the permission gate.
 
 ### 4.2 Discovery, sources, and trust
 
-`loom-resources` accepts only explicit roots and options and defaults no application paths (`WorkspaceLayout` and the host supply directories). The reference host `loom-coding-agent` uses this default loading order:
+`loom-resources` does not hardcode `.loom` or `.agents/skills` paths; hosts supply explicit `SkillRootSpec` entries (`Flat` or `Versioned { channel }`) and optional incremental JSON `ManifestSpec` files (`entries`, `inherits`, `exclude`; no wildcards; bounded to 128 entries, inherit depth 4, scan depth 4, 256 KiB per file, 64 files, cycle and diamond safe).
 
-1. User layout skills directory (explicitly passed by the host);
-2. User `~/.agents/skills` (when enabled and configured);
-3. User extra skill directories;
-4. Project layout skills directory (requires `trust_project`);
-5. Project `.agents/skills` (requires `trust_project`);
-6. Project extra skill directories (requires `trust_project`);
-7. Extension-sourced extra skill directories.
+Scoped layered precedence (lowest to highest):
 
-Later same-named skills override earlier ones and record an override diagnostic. Extensions and packages contribute `SkillContribution` through `ResourceDiscoveryHook` (virtual path `<extension>`, source extension) or through package manifest `skills` declarations; contributions carry structured fields only, never filesystem handles. The loader deduplicates canonical roots, enforces trust gates, and sorts diagnostics deterministically.
+1. `Builtin`
+2. `User` local: `~/.agents/skills < <config_dir>/skills < user extra dirs < user versioned dirs < user manifest`
+3. `UserPackage` (installed user packages)
+4. `Project` ancestors: outermost repository root walking down toward workspace (`collect_ancestor_skill_roots`); within each ancestor `.agent/skills < .agents/skills < <state_dir>/skills`
+5. `Project` local: `.agent/skills < .agents/skills < <state_dir>/skills < project extra dirs < project versioned dirs < project manifest`
+6. `ProjectPackage` (installed project packages, requires `trust_project`)
+7. `Extension` (`StaticRust`, Lua, RPC static resources and `resource_discovery` hooks)
+8. `Custom`
 
-Trust boundaries:
+Deterministic merge and filter order:
 
-- Project skill roots and project extension/package contributions require project trust; untrusted roots are skipped with `untrusted_skipped` diagnostics.
-- Skill enable/disable configuration is accepted only from the user config layer or session flags; an untrusted project layer cannot silently disable user skills or enable project skills.
-- Extension discovery failures affect only that extension's contributions and emit diagnostics without breaking base resources.
+1. Reject symlink roots.
+2. **Trust-gate before canonical deduplication** (skip roots with `requires_project_trust && !project_trusted` so an untrusted project root pointing at a user directory cannot shadow the user root).
+3. Canonicalize qualified roots and deduplicate by canonical path, **keeping the highest-precedence spec**.
+4. Filter every candidate in its own `(ResourceScope, ResourceKind)` (`ResourceFilterSet::allows`), so `+user:skills/alpha` never drops user prompts/themes and `-package:*` / `-bundled:*` match package and builtin scopes accurately.
+5. Resolve precedence overrides across surviving candidates: when a higher-precedence skill is filtered out, a lower-precedence candidate with the same name falls back cleanly.
+6. Record collision diagnostics carrying winner/loser paths and real `provider_id`s; expose canonical absolute directory paths only for file-backed skills.
+
+Layout and manifest rules:
+
+- **Flat roots** scan one directory level (no unbounded recursion).
+- **Versioned roots** (`<root>/<package>/<version>/SKILL.md`) prefer a non-empty configured channel directory (default `stable/`, rejecting symlinks); otherwise pick the highest valid SemVer subdirectory (stable preferred over prerelease). If the chosen version's `SKILL.md` is broken, that package fails closed rather than silently falling back to an older version.
+- **Discovery manifests** add roots incrementally without replacing standard roots. `~` expansion is allowed only in user manifests; project manifests require `trust_project`, enforce repository confinement on `entries` and `inherits`, and restrict `exclude` to project-scoped candidates. On startup (`ManifestFailurePolicy::FailManifest`), a bad manifest fails closed for that manifest alone; on reload (`ManifestFailurePolicy::FailReload`), a bad manifest fails the candidate reload and preserves the previous snapshot.
+- **Installed packages**: lockfile-verified packages (`linked: false`) are hashed in a single pass (`loom_packages::package_tree_manifest`) during discovery, binding per-file SHA-256 digests into `FileIntegrity`; `linked: true` development packages and `extra_package_dirs` re-read from disk on demand. Pure resource packages (no `entry` and no `runtime`) are discovered and reloaded even when the extension host is disabled.
+
+Trust boundaries and reference-host `[resources]` rules (`loom-coding-agent`):
+
+- `skills_enabled`, `include_agents_skills`, `include_legacy_agent_skills` (default `false`), and `ancestor_discovery` (default `true`) are **monotonic `false`** across user and project layers: once disabled by the user layer (or left at a `false` default), a project overlay cannot enable them.
+- `repo_boundary`, `versioned_channel` (default `"stable"`), `reload_policy` (`"manual"` or `"before_turn"`), and `watcher_enabled` (default `false`) are **user-layer only**; project values are ignored.
+- `skills_metadata_max_bytes` (default `16384`), `skill_body_page_bytes` (default `24000`), and `skill_bundle_max_bytes` (default `4096`) are **narrowing-only** (`min`): a project overlay cannot widen caps or pass `0` to disable limits.
+- Project `extra_skill_dirs`, `versioned_skill_dirs`, and `discovery_manifest` require `trust_project = true`, forbid `~` and absolute paths, and enforce strict repository confinement.
+- Untrusted project extensions cannot contribute resources or run `resource_discovery` hooks. Static and hook-emitted extension resources are gated by granted capabilities (`skill:register`, `template:register`, `theme:register`, or umbrella `resource:register`; hook registration requires `hook:register`).
 
 ### 4.3 Three levels of progressive disclosure
 
 ```mermaid
 flowchart LR
-    L1["Level 1: S0 skill index (name, description, directory)"] --> L2["Level 2: load SKILL.md body on demand"]
-    L2 --> L3["Level 3: access references/, scripts/, assets/ on demand"]
+    L1["Level 1: S0 skill index (16 KiB fair-degradation budget)"] --> L2["Level 2: verified paged SKILL.md body (24,000 B pages + args expansion)"]
+    L2 --> L3["Level 3: bundle manifest (4 KiB on offset=0) & on-demand resources"]
 ```
 
-**Level 1: index in `S0`.** Only non-`disable-model-invocation` skills are listed, one line per skill with name, description, and absolute skill directory, plus guidance to resolve relative paths. Rendering obeys a byte budget (default `DEFAULT_SKILLS_METADATA_MAX_BYTES = 16 KiB`), truncating on whole-entry boundaries with an omission footer and a `/skill:<name>` hint. Ordering is deterministic for prefix-cache stability. Full bodies never enter `S0`.
+**Level 1: index in `S0`.** Only non-`disable-model-invocation` skills are listed when `skills_enabled` is true and the `skill` tool is available in the session's active/deferred tool surface. Rendering obeys a byte budget (default `DEFAULT_SKILLS_METADATA_MAX_BYTES = 16 KiB`), distinguishing `Some(0)` (hard empty index + diagnostic) from `None` (unbounded). If all visible skills are inline/content-only (no local directory), `SKILL_PATH_GUIDANCE` is omitted.
 
-**Level 2: load bodies on demand.** Two paths:
+To keep rendering bounded (including guidance, entries, newlines, and footer) and deterministic without tail-name bias, `DefaultSkillIndexRenderer` applies **two-phase fair degradation**:
 
-1. **Model tool `SkillTool` (name `skill`).** Parameters are `name` and optional `args`; `loom-resources::SkillTool` is read-only and returns the expanded body with directory-resolution guidance. A `disable-model-invocation` skill returns an error pointing to `/skill:<name>`; unknown skills return errors. Successful loads are deduplicated per session by `(skill_name, content_sha256)`: reloading the same body returns a short reference instead of repeating it; reloads or session cleanup reset the cache.
-2. **Explicit command `/skill:<name> [args]`.** The host command injects the body (frontmatter removed) wrapped with the skill name and directory as user input; it works for `disable-model-invocation` skills too. The command appears in command lists (`skill:<name>`) and is registered by the runtime command table or reference host, not through the model tool surface.
+1. Every model-visible skill starts `full` (`- <name>: <normalized_description> (directory: <abs_path>)`, with no directory suffix for inline skills).
+2. While total rendered bytes exceed the budget, downgrade the `full` entry that saves the most bytes to `name-only` (`- <name>`) with ascending-name tie-breaking, recomputing the exact total string length (including footer) after each step.
+3. If still over budget, omit the `name-only` entry that saves the most bytes (ascending-name tie-break) until within budget or empty.
+4. Render surviving entries sorted by name and emit structured truncation/degradation diagnostics.
 
-If a host disables or replaces `SkillTool`, skill bodies remain readable through any read-capable tool using the directory in the index. Host prompt metadata chooses the reader from tool capabilities such as `read_only_hint` and path annotations; it **never hardcodes** `read` or `bash`.
+**Level 2: verified on-demand body loading.** Two paths:
 
-**Level 3: resources on demand.** Files in `references/`, `scripts/`, and `assets/` are read or executed through ordinary tools; the skill directory is passed as an argument and the model uses absolute paths per guidance. Skills provide no implicit execution or auto-loading; all access obeys permission policy.
+1. **Model tool `SkillTool` (name `skill`).** Parameters: `name` (required), `args` (optional), `offset` (optional UTF-8 byte offset into the expanded body), and `refresh` (optional bool to bypass session deduplication). `SkillTool` is read-only and holds a live `ResourceSnapshotHandle` plus a session-owned `SkillLoadCache`. On each file load `VerifiedSkillBodyReader` re-verifies no symlinks, regular file, root confinement, the 1 MiB file size cap (`DEFAULT_MAX_SKILL_FILE_BYTES`), `frontmatter_digest` consistency against the snapshot (returning a structured stale-skill error prompting reload if frontmatter changed), and per-file SHA-256 integrity for lockfile-verified packages.
+   - **Code-span-aware single-pass `args` expansion:** when non-empty `args` are provided, `$ARGUMENTS`, `$1..$9`, `${N}`, `${N:-default}`, and literal `$$` are expanded in a single pass while skipping fenced code blocks (`` ``` `` / `~~~`) and inline backtick code spans; when no placeholder matches outside code spans, `Arguments: <args>` is appended. When `args` is omitted or empty, the body is returned verbatim.
+   - **UTF-8 paging and `OutputBudgetMiddleware` cooperation:** output order is fixed as (1) metadata header (canonical directory for file-backed skills only), (2) current body page (default 24,000 bytes, `DEFAULT_SKILL_BODY_MAX_BYTES`, snapped to UTF-8 boundaries), (3) Level 3 bundle manifest (only when `offset == 0`), and (4) paging footer (`next_offset`, `total_bytes`, short `body_digest`) always on the final line so even an aggressive output-budget head+tail truncation preserves recovery offsets alongside `blob:<sha256>`.
+   - **Deduplication and recovery:** `BoundedSkillLoadCache` (default 256 entries, `DEFAULT_SKILL_CACHE_MAX_ENTRIES`) keys entries by `(skill_name, expanded_body_digest, snapped_offset, page_bytes)` and writes only after a successful read. Different `args` or next-page `offset` values miss cleanly; `refresh: true` forces a fresh read.
+   - A `disable-model-invocation` skill returns an error pointing to `/skill:<name>` (or noting it is unavailable if slash invocation is also disabled).
+2. **Unified slash commands via `CommandRegistry`.**
+   - `/skill:<name> [args]` is the canonical slash command (`skill:` prefix is case-insensitively reserved for skills; extension commands attempting to register `skill:*` are rejected with diagnostics).
+   - When `<name>` does not collide with any builtin, extension, template, or other alias on the server, `/<name>` is attached as a `CommandInfo.aliases` entry with `overrides_local: false` (client frontends such as `loom-tui` suppress non-overriding server aliases that collide with client-local commands while keeping `/skill:<name>` available).
+   - Skills with `disable-slash-command: true` are omitted from command menus and explicitly rejected by the resolver.
+   - The reference host (`loom-coding-agent`) registers `/skills list | show <name> | reload` as a display-only inspection command that reports inventory, origin scope/`provider_id`, S0 degradation status, metadata, diagnostics, and reload diffs without leaking raw skill bodies into model context.
 
-**Budgets and truncation.** The index defaults to 16 KiB; body loads should enforce a single-load cap (for example 8 KiB, truncated safely on UTF-8 boundaries) with a tail warning pointing to resource paths for paged reading. Bodies enter `S2` and participate in normal microcompaction and compression; after compaction they can be recovered via `context_search`.
+If a host disables or replaces `SkillTool`, file-backed skill bodies remain readable through any read-capable tool using the canonical directory in the index. Host prompt metadata never hardcodes `read` or `bash`.
 
-### 4.4 Caching, reloads, and deltas
+**Level 3: bundle manifest and on-demand resources.** When `offset == 0` and a skill has either a `bundle_root` (directory skill) or non-empty `virtual_resources` (inline extension skill), `SkillTool` attaches a bounded manifest (`BundleManifestOptions`: allowed subdirectories `references/`, `scripts/`, `assets/`, `examples/`, `resources/`, default max depth 4, max 256 entries, max 4 KiB text). Symlinks inside bundle subtrees are skipped with warning diagnostics; lockfile-verified packages verify bundle file hashes against `FileIntegrity` before listing. Files are never auto-read or auto-executed; the model reads or runs them through ordinary tools under permission policy. Content-only skills and bare package `.md` skills omit directory and bundle guidance.
 
-The skill index belongs to `S0`. Rediscovery, package installs, or skill config changes during a session alter `S0` and must open a new `ContextEpoch`; a projected skill index is never silently rewritten within the same epoch. Skill bodies enter as `S2` tool results from `SkillTool` or user messages from explicit commands and do not change the tool prefix. Incremental skill delta notices (added/removed) may only appear in a new epoch or as a provenance-labeled `S3` tail note.
+### 4.4 Snapshots, reloads, `ContextEpoch`, and cache invalidation
+
+`ResourceSnapshot` pins `generation`, `resources` (`ResourceSet`), `rendered_model_index`, `model_index_digest`, `has_model_invocable_skills`, `command_generation`, and sorted `diagnostics`, shared via `ResourceSnapshotHandle` across S0 rendering, `SkillTool`, `CommandRegistry`, and `SubagentContext`.
+
+- **Standalone `reload_resources()` and `resource/reload`:** `RuntimeSession::reload_resources() -> Result<ResourceReloadReport, LoomError>` and the `resource/reload` RPC work with or without an extension host. Reload requires an idle session (checking `active_cancel` as well as turn state), builds and validates the full candidate snapshot before atomically swapping `ResourceSnapshotHandle`, and returns `added`, `updated`, `removed`, `invalid`, `generation`, `diagnostics`, `model_index_changed`, and `commands_changed`. Fatal reload errors (such as a broken manifest under `ManifestFailurePolicy::FailReload` or a failing `ResourceLoader`) return `Err(LoomError)` and retain the previous snapshot intact.
+- **`ContextEpoch` discipline:** `rebuild_agent()` runs only when `model_index_changed || skill_tool_visibility_changed`, so only changes to the rendered S0 model index or model-invocable skill availability open a new `SystemPromptChanged` epoch. Body-only edits, slash-only changes, or edits to budget-omitted skills swap the snapshot handle without rebuilding the agent or resetting `DynamicCatalog::catalog_generation`.
+- **Automatic reload policies and watcher:** `ResourceReloadPolicy::Manual` (default) reloads only on explicit calls; `ResourceReloadPolicy::BeforeTurn` checks dirty state / reloads before each turn, retaining the old snapshot with a warning diagnostic and continuing the turn if reload fails. An optional filesystem watcher in `loom-coding-agent` (`watcher_enabled`, user-layer only) only sets an atomic dirty flag on `RuntimeSession` and never mutates session state from background threads.
+- **`SkillLoadCache` invalidation matrix:** the cache lives on `RuntimeSession` (injected into `SkillTool` rather than recreated on every `rebuild_agent`). It is **preserved** across model switches, plan/permission updates, routine agent rebuilds, and no-op or failed reloads. It is **cleared** on:
+  1. effective `reload_resources()` changes;
+  2. durable compaction, microcompaction, branch switch, or security erasure observed by `ContextReportObserver` on `RuntimeRequestProjector`, plus `AgentEvent::CompactionEnd { outcome: Compacted, .. }` and `CacheClearingCompactionHandler`;
+  3. explicit session state changes (`compact_with_options_and_cancel`, `switch_leaf`, `fork`, `switch_session`, `reset_to_new_session`, `shutdown`);
+  4. child subagent derivation and every `resume_child` (each gets a fresh `BoundedSkillLoadCache`).
 
 ### 4.5 Extensions and secondary hosts
 
-- Skill capability lives entirely in `loom-resources` and runtime assembly; `loom-core` does not know skills.
-- Hosts may inject custom `ResourceLoader`s, `ResourceSet`s, extra `SkillDirSpec`s, discovery hooks, and metadata budgets, and may disable or replace `SkillTool` and the `/skill:` command.
-- Optional multi-source skill providers (remote, executor, non-mountable package skills) implement listing and by-name reads through separate adapters without changing the model-visible index format; local file skills remain served by `loom-resources`.
-- Secondary hosts can enable, replace, or disable skill discovery and loading without depending on `loom-coding-agent`.
+- Skill capability lives entirely in `loom-resources` and `loom-runtime`; `loom-core` and `loom-subagent` have zero `loom-resources` dependency (enforced by `tools/check_boundaries.py`).
+- Hosts configure skills via `SkillsRuntimeConfig` (`enabled`, `auto_register_tool`, `auto_inject_prompt`, `body_page_bytes`, `bundle_options`, `max_file_bytes`, `deduplicate`, `reload_policy`) and may replace `ResourceLoader`, `SkillIndexRenderer`, `SkillBodyReader`, `SkillBodyProvider`, and `SkillLoadCache` on `RuntimeSession` or `EmbeddingBuilder`.
+- Disabling skills (`SkillsRuntimeConfig::disabled()` / `EmbeddingBuilder::without_skills()` / `[resources] skills_enabled = false`) short-circuits all five paths for zero skill disk, package, or discovery I/O: skips disk skill roots (`ResourceLoadRequest { load_skills: false, .. }`), skips package skill validation/reads, drops extension `ResourceKind::Skill` contributions, omits `skill:*` / `tool:skill` capability advertising, and omits `SkillTool`, S0 `# Skills`, and `/skill:*` commands.
+- Secondary hosts in `loom-embed` and `loom-secondary-host` prove enable, replace, standalone `reload_resources()` / `resource/reload`, and zero-I/O disable against non-empty disk, package, and extension skill sets without depending on `loom-coding-agent`.
 
 ---
 
@@ -392,7 +445,7 @@ Refresh and reconnect:
 | Source | Segment | Cache semantics on change |
 | :--- | :--- | :--- |
 | Model-visible tool declarations and prompt summaries | `S0` | Tool removal, replacement, or reordering opens a new `ContextEpoch`; deferred activation tail-appends and is reported as an expected extension |
-| Skill metadata index | `S0` | Skill reloads or rediscovery open a new `ContextEpoch` |
+| Skill metadata index | `S0` | Opens a new `ContextEpoch` (`SystemPromptChanged`) only when `model_index_digest` or model-invocable skill availability changes; slash-only, body-only, or omitted-entry updates swap `ResourceSnapshotHandle` without epoch churn |
 | Skill bodies (`SkillTool` or `/skill:`) | `S2` tool result or user message | Pure append, never changes the tool prefix |
 | MCP group descriptions and tool descriptions | `S0` (when tools activate) | First-time activation of deferred tools or MCP server groups strictly **tail-appends** and stays sticky **without opening a new `ContextEpoch`** (logged as an expected tool-prefix extension). Any removal, schema change, replacement, reorder, or security revocation of an active tool (including `tools/list_changed` altering active tools) bumps `catalog_generation` and **opens a new `ContextEpoch`**. Background refreshes of inactive groups do not switch epochs. |
 | MCP tool results and resource reads | `S2`, large outputs become `ContextHandle` | Pure append governed by output budgets and compression |
@@ -406,7 +459,7 @@ Server instructions and skill descriptions are byte-budgeted and provenance-labe
 - Tool-written state and artifact receipts commit through `ExecutionEffects` (see Execution Context); skill bodies and MCP results are result content and never write session state directly.
 - MCP server processes and remote endpoints **do not** receive Loom execution state, services, or call leases in an `ExecutionEnvelope`; only bounded trace metadata explicitly configured by the host is allowed. MCP progress and cancellation remain control paths.
 - Credentials resolve through host brokers or stores and never enter state, logs, traces, or model messages; skill scripts run through ordinary tools under the same credential and approval boundaries.
-- Child agents narrow the tool surface from the parent's effective ceiling: they inherit active tools and deferred discipline but gain no out-of-ceiling tools, credentials, or MCP server authorization; a fresh child session has a read-only `SkillCatalog` without inheriting parent-session load caches. Foreground/background cancellation and derivation follow `ChildExecutionSpec` in Execution Context.
+- Child agents narrow the tool surface from the parent's effective ceiling: they inherit active tools and deferred discipline but gain no out-of-ceiling tools, credentials, or MCP server authorization. Through `ChildDerivationOptions::tool_rewriter`, the host binds each child's `SkillTool` to a read-only `ResourceSnapshotHandle` and a fresh `BoundedSkillLoadCache` (also reset on every `resume_child`), rediscovers worktree-local skills independently without escaping into the parent workspace, omits `# Skills` whenever the `skill` tool is filtered out, and narrows both S0 and `SkillTool` to the `dependencies.skills` allowlist when configured. Foreground/background cancellation and derivation follow `ChildExecutionSpec` in Execution Context.
 
 ---
 
@@ -433,14 +486,15 @@ If the user cancels the operation first, only the MCP request is cancelled and n
 
 ```text
 S0 skill index lists pdf-tools: extract PDF text and forms (directory: /home/u/.loom/skills/pdf-tools)
-  -> the model decides it needs the skill and calls skill(name="pdf-tools")
-  -> SkillTool reads the SKILL.md body with guidance to resolve relative paths against the skill directory
-  -> records (pdf-tools, sha256); the body enters context as an S2 tool result
-  -> the model reads accesses references/ and scripts/ by absolute path via read/bash under permission checks
-  -> the model calls skill(name="pdf-tools") again with unchanged content: only a short "already loaded in this session" reference returns
+  -> the model decides it needs the skill and calls skill(name="pdf-tools", args="invoice.pdf")
+  -> SkillTool verifies the file (no symlinks, <= 1 MiB, matching frontmatter_digest, package SHA-256 if verified)
+  -> expands non-code-span placeholders in a single pass, paginates at 24,000 B (UTF-8 safe), attaches the <= 4 KiB bundle manifest on offset=0, and places the paging footer last
+  -> records (pdf-tools, expanded_body_digest, offset, page_bytes) in BoundedSkillLoadCache; the page enters S2
+  -> the model reads references/ or runs scripts/ via ordinary tools under permission checks (or passes offset=next_offset for further pages)
+  -> a repeat call with identical args and offset returns a short "already loaded" reference unless refresh=true or cache was cleared by compaction/branch/reload
 ```
 
-When the user types `/skill:pdf-tools extract forms`, the host injects the full body wrapped with `<skill>` as user input directly; even if the skill sets `disable-model-invocation`, this explicit path works while the model's `skill` tool call is rejected with a pointer to `/skill:pdf-tools`.
+When the user types `/skill:pdf-tools extract forms` (or the collision-free alias `/pdf-tools extract forms`), `CommandRegistry` expands the body and injects it as a `SubmitToModel` prompt; even if the skill sets `disable-model-invocation: true`, this explicit path works while the model's `skill` tool call is rejected. Conversely, `disable-slash-command: true` omits the slash command and rejects explicit `/skill:` invocation while keeping `SkillTool` available. Users inspect active skills, degradation status, provenance, and reload diffs via `/skills list`, `/skills show <name>`, and `/skills reload` without adding diagnostics to model context.
 
 ### 7.3 Name collisions and replacement
 
@@ -481,14 +535,14 @@ Failure mappings keep existing `LoomError` categories and phase conventions:
 | :--- | :--- | :--- |
 | `loom-core` | `Tool`/`ToolSpec`/`ToolAnnotations`/`ToolOrigin`/`ToolExposure`/`ToolScope`, `Toolkit`/`ToolLoadout`, validation, nested-call contracts, and the tool call pipeline | Inject tools and loadout policy; zero I/O and zero application assumptions |
 | `loom-tools` | Base file, search, and shell tools with replaceable `ShellBackend`/`SearchBackend`, per-file mutation locks, and base groups | Replace backends, choose a subset, or omit entirely |
-| `loom-resources` | `SKILL.md` discovery, frontmatter, `ResourceSet`, `SkillTool`, discovery hooks, options, and diagnostics | Replace loaders/resource sets, add/remove roots, set budgets, disable `SkillTool` |
+| `loom-resources` | `Skill` / `SkillBuilder`, `SkillOriginScope`, `SkillRootSpec` (`Flat` / `Versioned`), JSON `ManifestSpec`, 16 KiB fair-degradation `SkillIndexRenderer`, `VerifiedSkillBodyReader` (1 MiB cap, 24,000 B UTF-8 paging, safe `args` expansion, 4 KiB bundle manifests), `BoundedSkillLoadCache`, `ResourceSnapshotHandle`, `SkillTool`, discovery hooks, and diagnostics | Replace `ResourceLoader`, `SkillIndexRenderer`, `SkillBodyReader`, `SkillBodyProvider`, and `SkillLoadCache`; configure roots/manifests/budgets; disable `SkillTool` |
 | `loom-mcp` | Standalone MCP client: transports, protocol, type mapping, config schema and validation, name sanitization, env references, `OAuthTokenStore` trait | Use directly as a library with custom config and token stores; or disable |
-| `loom-runtime` | Tool overlay policy, tool search and lazy group loading, context recovery tools, MCP manager and refresh listeners, session resource assembly | Custom `ToolOverlayPolicy`/`ToolSearchIndex`/`LazyGroupLoader`, injected MCP config or replaced manager, MCP off |
-| `loom-ext` / `loom-ext-host` | Extension `ToolContribution`, capability and generation gating, resource discovery hook contributions | Custom extension adapters or disable the extension host |
+| `loom-runtime` | Tool overlay policy, tool search and lazy group loading, context recovery tools, MCP manager and refresh listeners, `SkillsRuntimeConfig`, standalone `reload_resources()`, unified `CommandRegistry`, pure resource package loading, and cache invalidation observers | Custom `ToolOverlayPolicy`/`ToolSearchIndex`/`LazyGroupLoader`, custom skill strategies or `SkillsRuntimeConfig::disabled()`, injected MCP config or replaced manager, MCP off |
+| `loom-ext` / `loom-ext-host` | Extension `ToolContribution`, capability and generation gating (`skill:register`/`template:register`/`theme:register`/`resource:register`), atomic `PreparedReload`, resource discovery hook contributions | Custom extension adapters or disable the extension host |
 | `loom-policy` | Permission rule evaluation over host-resolved annotations | Replace policy or rule sources |
 | `loom-session` / `loom-artifacts` / `loom-compaction` | Result persistence, output budgets and `ContextHandle`, recoverable compaction | Replace storage/budget implementations; no tool-name special cases |
-| `loom-protocol` / `loom-app-server` | Command descriptors (`/mcp`, `skill:*`), status and event snapshots; no model tool semantics | Custom backends and capability filtering |
-| `loom-coding-agent` | Reference host defaults: skill directories, `.loom/mcp.json`, base tool set, builtin policy, and `/mcp` wiring | Never a harness dependency |
+| `loom-protocol` / `loom-app-server` | Unified command descriptors (`CommandInfo.aliases`, `CommandRunResult`, transient `commands_changed`), standalone `resource/reload`, status and event snapshots; no model tool semantics | Custom backends and capability filtering |
+| `loom-coding-agent` | Reference host defaults: skill directories, `.loom/mcp.json`, `[resources]` layer-trust rules, `/skills` and `/mcp` commands, optional watcher, base tool set, builtin policy, subagent worktree & `dependencies.skills` wiring | Never a harness dependency |
 | `loom-embed` / `loom-secondary-host` | Prove enable/replace/disable without `loom-coding-agent` | Serve as the secondary-host test matrix |
 
 Every capability remains enable/replace/disable: no MCP config creates no MCP manager; disabling skills skips discovery hooks and `SkillTool`; replacing the tool search index leaves the core loop untouched; custom skill roots and tool overlay policies require no harness crate changes.
@@ -509,7 +563,7 @@ Proceed in this order, each behavior change preceded by a failing regression tes
 Tests stay deterministic and offline using `ScriptedProvider`, memory stores, fake transports, and wiremock:
 
 - **Core contract tests.** Catalog-to-loadout only narrows; `Hidden` tools are never declared or searchable; nested calls obey depth and ceilings; parallel batches commit in source order; rewritten arguments are re-validated.
-- **Skill tests.** Untrusted project roots are skipped with diagnostics; malicious frontmatter and symlinks are rejected; the 16 KiB budget truncates on whole entries with an omission hint; `disable-model-invocation` is explicit-only; identical digests return references; reloads open a new epoch.
+- **Skill tests.** Untrusted project roots, manifests, and extensions are skipped with diagnostics; malformed frontmatter, control characters, and symlinks are rejected; 16 KiB two-phase fair degradation (`full -> - <name> -> omitted`) stays strictly within budget including footer; `disable-model-invocation` × `disable-slash-command` gating holds; 1 MiB file cap, 24,000 B UTF-8 paging, 4 KiB bundle manifests, code-span-aware single-pass `args` expansion, and `BoundedSkillLoadCache` invalidation on compaction/branch/reload work deterministically; standalone `reload_resources()` / `resource/reload` open a new epoch only when rendered model index availability changes; lockfile package tampering fails closed on read.
 - **MCP tests.** Fake servers cover pagination, `list_changed` refreshes, failed refreshes retaining old tools, cancellation propagation, and progress resetting timeouts; name collisions hash and `__` is rejected; `tool_filter` deny precedence; untrusted `readOnlyHint` never auto-allows; missing `${VAR}` errors leak no other values; invalid configs and URLs fail closed; lazy connects do not block ordinary turns and timeouts expose no partial tools.
 - **Runtime and cache tests.** Deferred activation tail-appends and stays sticky; security revocation opens a new epoch; MCP refreshes avoid redeclaring unchanged tools; output budgets produce `blob:` handles recoverable through `context_read`.
 - **Secondary-host tests.** Disabling MCP, replacing the tool search index, injecting skill roots, and custom tool overlay policies all work without `loom-coding-agent`; disabling skills or MCP loads no corresponding tools or hooks.

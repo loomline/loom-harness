@@ -10,9 +10,10 @@ block its actor thread. Only install trusted extension code. The editor stub
 [`stubs/loom.lua`](../stubs/loom.lua) (`---@meta`, LuaLS) loads cleanly in Lua
 5.4, registers nothing at runtime, and mirrors the installed surface.
 
-Runtime code lives in `crates/loom-script/src/lua_api.rs` and its sibling
-modules. This page summarizes the surface and its contracts; the stub records
-exact field shapes.
+Runtime code lives in `crates/loom-script/src/isolated/lua_api.rs`,
+`crates/loom-script/src/isolated/lua_resources.rs`, and sibling modules. This
+page summarizes the surface and its contracts; the stub records exact field
+shapes.
 
 ## Loading and generations
 
@@ -20,10 +21,14 @@ exact field shapes.
   extension directories (or `ExtensionOptions::package_dirs`). Loose top-level
   `*.lua` files are user-trusted single-file extensions.
 - `manifest.toml` declares `name`, `version`, optional `api_version` (host API
-  version is `1`), `entry` (default `main.lua`), optional `runtime` (defaults
-  to `lua`; other runtimes skip Lua entry syntax validation), and `requires`
-  capability tokens. Any unsupported requirement fails closed and records a
-  load error instead of loading the package.
+  version is `1`), `entry` (default `main.lua` for code packages), optional
+  `runtime` (defaults to `lua`; other runtimes skip Lua entry syntax
+  validation), and `requires` capability tokens. Pure resource packages (no
+  `entry` and no `runtime`, declaring only resources or subagents) are skipped
+  by Lua extension discovery and `LuaPackageValidator` so they load through the
+  package resource layer without requiring an extension script. Any unsupported
+  requirement fails closed and records a load error instead of loading the
+  package.
 - Reload builds a complete new generation. Calls and registrations made by an
   older generation fail with `stale extension generation`; old handles stay
   usable only for their generation's in-flight work.
@@ -39,8 +44,8 @@ exact field shapes.
 | `register_command(spec)` | `command:register` | Slash-style command (`name` without `/`, `execute(args, ctx)`) |
 | `register_provider(spec)` | `provider:register` | Provider (`name`, `stream(request, emit)`); `emit` streams events immediately, array returns are accepted when `emit` was not called |
 | `register_middleware(spec)` | `middleware:register` | Interception callbacks for `model_call`, `tool_call`, `compaction`, `system_prompt` (at least one); return `nil` to pass through or a replacement table |
-| `register_skill(spec)` | `skill:register` | Skill (`name`, `description`, `instructions`) |
-| `register_template(spec)` | `template:register` | Prompt template (`name`, `description`, `template`) |
+| `register_skill(spec)` | `skill:register` or `resource:register` | Skill (`name`, `description`, `instructions`, plus optional `license`, `compatibility`, `metadata`, `allowed_tools`/`allowed-tools`, `disable_model_invocation`/`disable-model-invocation`, `disable_slash_command`/`disable-slash-command`, `virtual_resources`/`virtual-resources`); validated through `loom_resources::SkillBuilder` |
+| `register_template(spec)` | `template:register` or `resource:register` | Prompt template (`name`, `description`, `template`) |
 | `register_subagent(spec)` | `subagent:register` | Subagent definition (`name`, `description`, `prompt`, `model`, `tools`, `disallowed_tools`, `permission_mode`, `max_turns`, `timeout_ms`) |
 | `on(event, callback)` | `hook:register` (transforms), `event:subscribe` (notifications) | Register a hook or lifecycle handler, see below |
 | `append_entry{namespace?, data}` | `session:write` | Append an extension entry (`data` required) |
@@ -137,10 +142,20 @@ non-retryable setup error); returning `nil`/`false` continues unless noted.
   string entries; contributions accumulate across hooks. Invalid headers fail
   closed with a non-retryable setup error.
 - `resource_discovery`: event `{type, event, workspace, config_dir,
-  project_trusted}`. Return a table with optional arrays `skills` and
-  `prompts` (entries `{name, description?, body}`; `name`/`body` strings) and
-  `themes` (entries `{name, description?, data}`; `data` required). Invalid
-  entries fail closed.
+  project_trusted}`. Hook registration requires `hook:register`. Return a table
+  with optional arrays `skills` (entries `{name, description, body, license?,
+  compatibility?, metadata?, allowed_tools?, disable_model_invocation?,
+  disable_slash_command?, virtual_resources?}` — kebab-case aliases
+  `allowed-tools`, `disable-model-invocation`, `disable-slash-command`, and
+  `virtual-resources` are also accepted), `prompts` (entries `{name,
+  description?, body}`; `name`/`body` strings), and `themes` (entries `{name,
+  description?, data}`; `data` required). Emitted items are gated per resource
+  kind against the extension's granted capabilities (`skill:register`,
+  `template:register`, `theme:register`, or umbrella `resource:register`),
+  validated through `loom_resources::SkillBuilder` for skills, and ignored for
+  skills when `skills_enabled = false`. Untrusted project extensions cannot
+  contribute resources or run discovery hooks. Malformed hook responses fail
+  closed; invalid individual skill entries record parse diagnostics.
 - `request_context`: event `{type, messages, system_prompt = {sections,
   prompt}, tools, params}`. Return `nil`/`false`, an empty table, an array of
   context items, `{items = [...]}` (or `{items = {}}`), or a single item table
@@ -355,8 +370,9 @@ immediately when finished.
   `state:write`, `turn:request`, `model:call`, `event:subscribe`,
   `event:publish`, `session:control`, `cache:read`, `cache:write`,
   `tool:register`, `tool:execute`, `command:register`, `provider:register`,
-  `hook:register`, `middleware:register`, `resource:register`,
-  `skill:register`, `template:register`, `subagent:register`, `ui:request`,
+  `hook:register`, `middleware:register`, `resource:register` (umbrella for
+  skill, template, and theme registration), `skill:register`,
+  `template:register`, `theme:register`, `subagent:register`, `ui:request`,
   `ui:resource`. Capability tokens are authorization and consent records, not
   a sandbox or confinement boundary; in-process Lua code remains trusted code.
 

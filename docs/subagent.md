@@ -4,7 +4,7 @@ English | [中文](zh/subagent.md)
 
 > Companion design records: [2026-12-23-subagent-system.md](../.agents/notes/proposed/architecture/2026-12-23-subagent-system.md) and [2026-12-24-subagent-and-multi-agent-collaboration.md](../.agents/notes/implemented/architecture/2026-12-24-subagent-and-multi-agent-collaboration.md)
 >
-> Status: **Slices 1–10 Implemented**. `loom-core` ships `ErrorKind::QuotaExhausted` and turn-boundary `ModelSwitchSlot`. `loom-providers` classifies HTTP 402 and explicit quota/credit errors as `ErrorKind::QuotaExhausted` (taking precedence over `Retry-After`). `loom-subagent` ships Markdown + YAML `SubagentDefinition`, discovery with `agents.json` manifests and dependency confinement, monotonic user disable, `ChildContextManifest`, `ScopedHandleReader`, unified 6,000-character return budget, deferred tool discipline, permit-yielding foreground nesting (`max_depth = 10`, `max_concurrent = 4`), unified lifecycle states (`Running`, `Idle`, `Paused { reason: QuotaExhausted }`, `Failed`, `TimedOut`, `Interrupted`, `Killed`) and `ChildPhase`, `StopMode::{Kill, Interrupt}`, `before_spawn`/`before_resume` gate hooks, unified `send_message` (replacing `respond_to_coordinator`) with capability dominance, same-tree confinement, and direct-parent-only resume from error/interrupted states, `NarrowedChildApprovalGuard`, cleanup hooks, reusable delegation tools, and the language-agnostic `WorkflowExecutor` trait. `loom-collab` ships per-scope JSONL `BoardStore` logs, mention parsing, read cursors, approval gates, versioned milestone/progress artifact indexing over `BlobStore`, and `HandoffDescriptor`. `loom-ext-host` adds the lazy zero-OS-thread `LazyTimerService`. `loom-script` ships ephemeral `LuaWorkflowRunner` (`parallel()`/`pipeline()`) and lazy workflow discovery. `loom-protocol`/`loom-app-server`/`loom-app-client`/`loom-acp`/`loom-tui` ship single-owner interactive child sessions, `SubsessionDescriptor`, `Killed` write-gating, capability-gated typed board/artifact RPCs, approval bubbling, subsession tabs/side-panel/approval badge, unified `@` atoms, `/agents`, and board/artifact views. `loom-coding-agent` ships built-ins (`general-purpose`, `research`, `self`), worktree lifecycle decoupling + conflict-safe merge-back, default `scripting` feature, and default-enabled, individually disableable bundled packages (`loom-goal`, `loom-boost`, `loom-swarm`, `loom-teamwork`).
+> Status: **Implemented**. `loom-core` ships `ErrorKind::QuotaExhausted` and turn-boundary `ModelSwitchSlot`. `loom-providers` classifies HTTP 402 and explicit quota/credit errors as `ErrorKind::QuotaExhausted` (taking precedence over `Retry-After`). `loom-subagent` ships Markdown + YAML `SubagentDefinition`, discovery with `agents.json` manifests and dependency confinement, monotonic user disable, `ChildContextManifest`, `ScopedHandleReader`, `ChildDerivationOptions::tool_rewriter` (keeping `loom-subagent` zero-dependency on `loom-resources`), unified 6,000-character return budget, deferred tool discipline, permit-yielding foreground nesting (`max_depth = 10`, `max_concurrent = 4`), unified lifecycle states (`Running`, `Idle`, `Paused { reason: QuotaExhausted }`, `Failed`, `TimedOut`, `Interrupted`, `Killed`) and `ChildPhase`, `StopMode::{Kill, Interrupt}`, `before_spawn`/`before_resume` gate hooks, unified `send_message` (replacing `respond_to_coordinator`) with capability dominance, same-tree confinement, and direct-parent-only resume from error/interrupted states, `NarrowedChildApprovalGuard`, cleanup hooks, reusable delegation tools, and the language-agnostic `WorkflowExecutor` trait. `loom-collab` ships per-scope JSONL `BoardStore` logs, mention parsing, read cursors, approval gates, versioned milestone/progress artifact indexing over `BlobStore`, and `HandoffDescriptor`. `loom-ext-host` adds the lazy zero-OS-thread `LazyTimerService`. `loom-script` ships ephemeral `LuaWorkflowRunner` (`parallel()`/`pipeline()`) and lazy workflow discovery. `loom-protocol`/`loom-app-server`/`loom-app-client`/`loom-acp`/`loom-tui` ship single-owner interactive child sessions, `SubsessionDescriptor`, `Killed` write-gating, capability-gated typed board/artifact RPCs, approval bubbling, subsession tabs/side-panel/approval badge, unified `@` atoms, `/agents`, and board/artifact views. `loom-coding-agent` ships built-ins (`general-purpose`, `research`, `self`), isolated child `SkillLoadCache` (including on `resume_child`), worktree-confined skill rediscovery (including `self`), fail-closed `dependencies.skills` preload and allowlist narrowing, worktree lifecycle decoupling + conflict-safe merge-back, default `scripting` feature, and default-enabled, individually disableable bundled packages (`loom-goal`, `loom-boost`, `loom-swarm`, `loom-teamwork`).
 >
 > Cross-cutting contracts, conflict resolutions, and delivery phases are governed by the [System Optimization Plan](system-optimization-plan.md). Delegation composes [Context Engineering](context-engineering.md) (§7), [Execution Context](execution-context.md) (§10), [Session Persistence](session-persistence.md), [Approval](approval.md) (§7), [Hooks](hooks.md) (§4), [Middleware](middleware.md) (§8.3), and [Tools, Skills, and MCP](tools-skills-mcp.md) (§6.2); those documents own the general mechanisms and this one owns their delegation-specific contract.
 
@@ -195,7 +195,7 @@ blocking the session.
 | `excludeDefaultComponents` (`exclude_default_components`) | bool | Omits default host prompt boilerplate (`role`/`guidelines`/`workspace`/`skills`/`tool_search`) and suppresses `ContextPromptHook` boilerplate re-injection; never disables safety floors |
 | `mainAgent` (`main_agent`) | bool | Selectable as a root session profile |
 | `subagent` | bool | Selectable via delegation (default `true`) |
-| `dependencies` | object | `skills`, `agents` (named or confined relative / `//` paths), `rules` (plain-text fragments injected into child prompt), `plugins` and `hooks` (installed package/extension IDs only) |
+| `dependencies` | object | `skills` (named or confined relative / `//` paths; fail-closed, `!resume` 24,000 B/48,000 B preload, and non-empty allowlist narrowing both S0 and `SkillTool`), `agents` (named or confined relative / `//` paths), `rules` (plain-text fragments injected into child prompt), `plugins` and `hooks` (installed package/extension IDs only) |
 
 ### 3.2 Sources, `agents.json`, overrides, and built-ins
 
@@ -291,8 +291,32 @@ model to pass constraints and completion criteria rather than a bare prompt.
   remaining `ToolExposure::Deferred` tools stay behind `tool_search` when
   present. A child never pays the context cost of activating the parent's
   entire deferred catalog.
-- **Read-only skill catalog.** A fresh child receives a read-only
-  `SkillCatalog`; it does not inherit the parent session's skill load cache.
+- **Read-only skill snapshot, fresh load cache, and `dependencies.skills`.**
+  `loom-subagent` has zero dependency on `loom-resources` (guarded by
+  `"loom-subagent": {"loom-resources"}` in `tools/check_boundaries.py`).
+  Instead, `ChildDerivationOptions::tool_rewriter` lets the host rebind
+  built-in `"skill"` tools (preserving extension overrides and re-wrapping
+  timeouts) onto a child-scoped read-only `ResourceSnapshotHandle` and a fresh
+  `BoundedSkillLoadCache` (also reset on every `resume_child`).
+  - Whenever `"skill"` is excluded by `tools`, `disallowed_tools`, or
+    `skills_enabled = false`, `# Skills` is omitted from the child's S0 prompt.
+  - For worktree children, `loom-coding-agent` probes `repo_root` independently
+    from `child_workspace` (never passing parent `repo_root`, preventing
+    ancestor escape out of `.loom/worktrees/<child_id>`), maps repository
+    subdirectories safely within the worktree, rescans worktree project skill
+    roots under `trust_project`, merges parent builtin/user/package/extension
+    layers, and refreshes `# Workspace` and `# Skills` for `self` subagents.
+  - When `dependencies.skills` is configured, every entry (skill name or
+    confined relative / `//` repo path; `//` paths in `Global` definitions
+    still require `trust_project`, and definition provenance is pinned in
+    `ChildMetadata` for cold resume) is validated **fail-closed** (unknown
+    names, escaping paths, filtered/disabled skills, or
+    `disable-model-invocation: true` fail the spawn). On initial `!resume`
+    launch only, resolved skills are preloaded into the child's initial user
+    message under a **24,000 B** per-skill and **48,000 B** total budget. A
+    non-empty `dependencies.skills` also acts as the child's skill visibility
+    allowlist across both the S0 `# Skills` index and `SkillTool` so the child
+    cannot probe skills outside the allowlist.
 
 ---
 
@@ -486,10 +510,14 @@ Child tools are derived, never globally configured:
    `ask_user`, `enter_plan_mode`, or `exit_plan_mode` are reference-host
    configuration examples only). At `depth >= max_depth`, remove all delegation
    tools **except** `send_message`.
-5. Keep remaining deferred tools deferred; activate only explicitly listed or
+5. Apply host `ChildDerivationOptions::tool_rewriter` (if installed) to each
+   surviving `(name, origin, tool)` pair — for example, letting the host rebind
+   a built-in `"skill"` tool to the child's own snapshot handle and fresh
+   `SkillLoadCache` while keeping `loom-subagent` resource-agnostic.
+6. Keep remaining deferred tools deferred; activate only explicitly listed or
    `default_active` tools.
-6. Inject `send_message` last (bound to the child's real session id).
-7. Fail the spawn if the resulting set is empty.
+7. Inject `send_message` last (bound to the child's real session id).
+8. Fail the spawn if the resulting set is empty.
 
 The parent's spawn itself passes through the normal preflight: argument
 coercion and schema validation, `before_tool_call` (rewrites re-validated),
@@ -520,7 +548,7 @@ executing children. A background child that has not yet been admitted never
 emits `Started`; admission is the point at which `Started` is emitted and
 graceful rollback calls `abort_child` on later failures.
 
-### 8.2 Foreground, background, states, and Slice 2 lifecycle contracts
+### 8.2 Foreground, background, states, and lifecycle contracts
 
 - **Lifecycle states and phases:**
   - `Running`: actively executing a turn (`ChildPhase::{Starting, Running, Returning}`).
@@ -705,7 +733,7 @@ retried on its behalf.
 | Layer / Crate | Owned Responsibility | Secondary-Host Control |
 | :--- | :--- | :--- |
 | `loom-core` | `ToolScope::Main`, `ToolExposure`, `ToolAnnotations`, hook/middleware/permission/event/cancellation contracts, `ToolContext` execution identity (no subagent types or I/O) | Inject hooks, policy, provider, toolkit; no subagent concept required |
-| `loom-subagent` | `SubagentDefinition`, registry, `ChildContextManifest`, `ChildExecutionSpec`, `ChildReturnEnvelope`, derivation, scoped handle policy, runtime lifecycle, notifications, return/rollout budgets, reusable delegation tools, lifecycle hooks, `WorkflowExecutor` trait | Register/rename/replace tools; replace launcher/runner/spawner/workflow executor; disable entirely; custom host resolver and workspace policy |
+| `loom-subagent` | `SubagentDefinition`, registry, `ChildContextManifest`, `ChildExecutionSpec`, `ChildReturnEnvelope`, derivation (`ChildDerivationOptions::tool_rewriter`, zero `loom-resources` dependency), scoped handle policy, runtime lifecycle, notifications, return/rollout budgets, reusable delegation tools, lifecycle hooks, `WorkflowExecutor` trait | Register/rename/replace tools; replace launcher/runner/spawner/workflow executor; disable entirely; custom host resolver and workspace policy |
 | `loom-collab` *(optional)* | `BoardStore` trait + file-backed JSONL store (`<state_dir>/boards/<board_id>.jsonl`), `@name`/`@group`/`@all` mentions, read cursors, approval gates, versioned milestone artifact index over `BlobStore`, `HandoffDescriptor` / `SessionHandoffHandler` | Omit Cargo feature or `with_collab(...)` entirely for single-agent hosts |
 | `loom-runtime` | Runtime session assembly, extension host loading, job/service scopes, collaboration ABI services (behind `collab`), provider resolution, app-server factory | Inject subagent runtime, collaboration stores, and launcher/runner; omit delegation or run a custom implementation |
 | `loom-session` | Durable `SubagentNotification` entries and first-class Schema v2 `ParentChildRecord` records (atomic `Commit` envelope, replacing ad-hoc `Custom("subagent")`), projection to synthetic user messages in `S2` | Choose store; omit subagent persistence if unused |
@@ -714,7 +742,7 @@ retried on its behalf.
 | `loom-policy` | Rule engine, narrowing, plan overlay, approval evaluation | Replace policy engine; provide custom rules |
 | `loom-protocol` / `loom-app-server` / `loom-app-client` / `loom-acp` | Single-owner interactive child sessions in `SessionOwnershipRegistry`, `SubsessionDescriptor`, `Killed` write-gating (`-32003`), `SessionListParams.parent_session_id`, `profile` create/fork, capability-gated typed board/artifact RPCs, approval bubbling + `loom-acp` parent-prompt forwarding | Custom backend; disable collab capabilities in `initialize`; clients ignore additive fields |
 | `loom-tui` | Subsession tabs (`read_only` state-driven), read-only side panel + promote shortcut, non-blocking approval badge, `/agents` modal, unified `@` atoms, Fullscreen selection quoting, capability-gated board/artifact views | Custom renderers; no dependency on `loom-core` or coding agent |
-| `loom-coding-agent` | Reference host: `[subagents.<name>]` config, `loom agents` CLI, built-in definitions (`general-purpose`, `research`, `self`), worktree isolation + conflict-safe merge-back, default `scripting` feature, bundled orchestrator packages (`loom-boost`, `loom-swarm`, `loom-teamwork`) | Never a harness dependency; each bundled package disabled via `[extensions.<name>] enabled = false` or overridden by an installed package |
+| `loom-coding-agent` | Reference host: `[subagents.<name>]` config, `loom agents` CLI, built-in definitions (`general-purpose`, `research`, `self`), child `SkillTool` cache isolation + worktree skill rediscovery + `dependencies.skills` preload/allowlist, worktree isolation + conflict-safe merge-back, default `scripting` feature, bundled orchestrator packages (`loom-boost`, `loom-swarm`, `loom-teamwork`) | Never a harness dependency; each bundled package disabled via `[extensions.<name>] enabled = false` or overridden by an installed package |
 | `loom-testing` / `loom-secondary-host` / `loom-evals` | Fake launcher/runner/spawner, manifest and scoped-store fixtures, secondary-host enable/replace/disable proofs, offline delegation scenarios | Independent verification without `loom-coding-agent` |
 
 ---

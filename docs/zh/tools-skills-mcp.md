@@ -6,7 +6,7 @@
 >
 > 相关设计记录：[上下文工程系统](../../.agents/notes/proposed/architecture/2026-12-23-context-engineering-system.md)、[执行上下文](../../.agents/notes/proposed/architecture/2026-12-23-execution-context.md)
 >
-> 状态：**部分已实现（Partially Implemented）**。`main` 上已落地：`Toolkit`/`ToolLoadout`、`tool_search`、`LazyGroupLoader`、`SkillTool` 去重、`loom-mcp` 客户端与 `McpManager` 惰性连接。待落地加固项：目录代次与 `ContextEpoch` 联动、调用绑定 `(catalog_generation, server, tool, client)`、凭据层隔离，以及技能正文加载上限。
+> 状态：**部分已实现（Partially Implemented）**。`main` 上已落地：`Toolkit`/`ToolLoadout`、`tool_search`、`LazyGroupLoader`、统一技能管线（`SkillBuilder`、`SkillOriginScope`、`SkillRootSpec` Flat/Versioned、JSON `ManifestSpec`、16 KiB 两阶段公平降级 S0 索引、1 MiB / 24,000 B 验证分页正文读取、4 KiB bundle 清单、跳过代码跨度的 `args` 展开、`BoundedSkillLoadCache`、`ResourceSnapshotHandle`、独立 `reload_resources()` / `resource/reload`、lockfile 逐文件 SHA-256 完整性与 `SkillsRuntimeConfig` 策略缝）、`loom-mcp` 客户端与 `McpManager` 惰性连接。待落地加固项：工具目录代次与 `ContextEpoch` 联动、MCP 调用绑定 `(catalog_generation, server, tool, client)`，以及 MCP 凭据层隔离。
 >
 > 横切契约、冲突裁决与交付阶段由[系统优化计划](system-optimization-plan.md)统筹。请求投影、前缀缓存与 `S0`–`S3` 分段见[上下文工程架构](context-engineering.md)；执行身份、状态、服务与委派见[执行上下文架构](execution-context.md)；原子提交与恢复见[会话持久化与恢复架构](session-persistence.md)；工具调用的确认与授权见[审批与权限架构](approval.md)。
 
@@ -199,75 +199,128 @@ flowchart TD
 
 ### 4.1 定位与格式
 
-技能是面向 Agent 的**指令包**，遵循 Agent Skills 约定：一个目录至少包含 `SKILL.md`，文件以 YAML frontmatter 开头，正文为 Markdown，可选 `scripts/`、`references/`、`assets/` 子目录。
+技能是面向 Agent 的**指令包**，遵循 Agent Skills 约定：一个目录至少包含 `SKILL.md`，文件以 YAML frontmatter 开头，正文为 Markdown，可选 `references/`、`scripts/`、`assets/`、`examples/`、`resources/` 子目录（也支持包 manifest 内不带 bundle 目录的裸 `.md` 文件，以及扩展内联或自定义 provider 提供的技能）。
 
-`SKILL.md` 的目标字段：
+所有来源的技能（磁盘根、JSON manifest、已安装包、`StaticRust`、Lua、RPC 与 `resource_discovery` hook）均通过 `loom_resources::SkillBuilder` 统一校验为 `Skill` / `SkillDefinition` 模型。
+
+`SKILL.md` 字段规则：
 
 | 字段 | 必填 | 约束与语义 |
 | :--- | :---: | :--- |
-| `name` | 是 | 最长 64 字符，小写字母、数字与连字符，不能以连字符开头/结尾或包含连续 `--`；名称全局用于查找与命令 |
-| `description` | 是 | 非空，最长 1024 字符；模型路由依据，说明做什么与何时使用 |
-| `disable-model-invocation` | 否 | 为 `true` 时不出现在模型技能索引，且 `SkillTool` 拒绝模型按名调用；仍可由 `/skill:<name>` 显式调用 |
-| `allowed-tools` | 否 | **只解析为元数据，默认不授权。** 宿主若支持，只能用它进一步收窄该次技能调用的工具面，不能扩大权限 |
-| `license` / `compatibility` / `metadata` | 否 | 原样保留或展示；未知字段容忍并保留，向前兼容 |
+| `name` | 条件必填 | `Flat` 目录默认取目录名，`Versioned` 布局默认取 `<package>` 目录名（显式提供时必须与逻辑目录名一致），包内裸 `.md` 默认取文件名 stem（`bundle_root = None`）；内联技能必须显式提供。最长 64 字符（`MAX_SKILL_NAME_LEN`），仅允许小写 ASCII 字母、数字和连字符，不能以连字符开头/结尾或包含连续 `--` |
+| `description` | 是 | trim 后非空，最长 1024 字符（`MAX_SKILL_DESCRIPTION_LEN`）；允许 `\n`、`\r`、`\t`（渲染 S0 时折叠为单空格），拒绝其他 `char::is_control()` 与 `U+2028`/`U+2029` |
+| `disable-model-invocation` | 否 | 严格布尔值（默认 `false`）。为 `true` 时从 S0 索引省略且 `SkillTool` 拒绝调用；仍可通过 `/skill:<name>` 显式调用 |
+| `disable-slash-command` | 否 | 严格布尔值（默认 `false`）。为 `true` 时从 slash 菜单省略且命令解析器拒绝调用；仍在 S0 可见且可由 `SkillTool` 调用。与 `disable-model-invocation` 同时为 `true` 时无任何入口，并记录 warning 诊断 |
+| `allowed-tools` | 否 | **仅解析为元数据，绝不构成能力授权。** 支持空白分隔字符串或字符串列表；不扩大也不自动授予工具权限 |
+| `license` | 否 | 可选字符串，原样保留并在 `/skills show` 中展示 |
+| `compatibility` | 否 | 可选字符串，1–500 字符（`MAX_SKILL_COMPATIBILITY_LEN`） |
+| `metadata` | 否 | 可选键值映射；简单 YAML 标量（字符串、数字、布尔）自动转为字符串；拒绝 `null`、嵌套映射与序列。上限 64 条、总计 8 KiB（`MAX_SKILL_METADATA_ENTRIES` / `MAX_SKILL_METADATA_BYTES`） |
+| 未知字段 | 否 | 有界保留于 `extra`（上限 32 键、总计 8 KiB：`MAX_SKILL_EXTRA_KEYS` / `MAX_SKILL_EXTRA_BYTES`），不做语义解释 |
 
-其他规则：
+补充校验与数据契约：
 
-- 技能名与描述校验失败只产生诊断；缺少 `description`、malformed frontmatter 或无 `SKILL.md` 的目录不加载。同名冲突产生确定性诊断，不静默合并。
-- 技能目录与文件的符号链接、非普通文件按宿主资源策略拒绝（与上下文指令文件一致），防止逃出受信根。
+- Frontmatter 读取上限 64 KiB（`MAX_SKILL_FRONTMATTER_BYTES`）；发现阶段仅流式扫描 frontmatter 与正文字节/行数统计，不驻留正文。正文超过 24,000 字节（`WARN_SKILL_BODY_BYTES`）或 500 行（`WARN_SKILL_BODY_LINES`）时记录 warning 诊断但不拒绝。
+- 普通扫描目录下不含 `SKILL.md` 的子目录静默跳过；显式声明的路径（包 manifest 或 discovery manifest）缺失 `SKILL.md` 时记录 `MissingSkillFile` 诊断。所有校验失败与同名覆盖统一写入 `ResourceDiagnostic`。
+- `SkillOrigin` 由宿主盖章 `SkillOriginScope`（`Builtin`、`User`、`Project`、`UserPackage`、`ProjectPackage`、`Extension`、`Custom`）、可选 `provider_id`、`SkillTrust` 与用于诊断的 `SkillSourceLocation`。
+- `SkillBodySource` 分为三类：
+  - `File { skill_md, bundle_root, frontmatter_digest, integrity }`：按需读取并校验 `frontmatter_digest` 是否陈旧；已验证 lockfile 包附带逐文件 SHA-256 的 `FileIntegrity`。
+  - `Inline { body, virtual_resources }`：随扩展 generation 不可变，可携带静态只读 `virtual_resources`（上限 64 条 / 64 KiB：`MAX_VIRTUAL_RESOURCE_ENTRIES` / `MAX_VIRTUAL_RESOURCE_BYTES`）。
+  - `Custom(Arc<dyn SkillBodyProvider>)`：供二级宿主注入远端或非挂载正文提供者。
+- 技能目录与 bundle 子树中的符号链接与非普通文件一律拒绝，防止逃出受信根。
 - 技能正文是模型可见指令但不携带权限；技能中的脚本与资源修改必须通过常规工具执行并接受权限判定。
 
 ### 4.2 发现、来源与信任
 
-`loom-resources` 只接收显式根与选项，不默认任何应用路径（`WorkspaceLayout` 与宿主提供目录）。参考宿主 `loom-coding-agent` 的默认加载顺序是：
+`loom-resources` 不硬编码 `.loom` 或 `.agents/skills` 路径；宿主显式传入 `SkillRootSpec`（`Flat` 或 `Versioned { channel }`）与可选增量 JSON `ManifestSpec`（支持 `entries`、`inherits`、`exclude`；禁止通配符；上限 128 条目、继承深度 4、目录扫描深度 4、单文件 256 KiB、最多 64 个文件，检测循环并兼容菱形继承）。
 
-1. 用户布局技能目录（由宿主显式传入）；
-2. 用户 `~/.agents/skills`（主机启用且配置时）；
-3. 用户额外技能目录；
-4. 项目布局技能目录（需要 `trust_project`）；
-5. 项目 `.agents/skills`（需要 `trust_project`）；
-6. 项目额外技能目录（需要 `trust_project`）；
-7. 扩展来源的额外技能目录。
+按作用域分层的确定性优先级（从低到高）：
 
-后加载的同名技能覆盖先加载者并记录覆盖诊断。扩展与包通过 `ResourceDiscoveryHook` 贡献 `SkillContribution`（虚拟路径 `<extension>`、来源为扩展）或通过包 manifest 的 `skills` 声明合并；贡献只带结构化字段，不携带文件系统句柄。解析器遵循 canonical 根去重、信任门控与确定性诊断排序。
+1. `Builtin`
+2. `User` 本地：`~/.agents/skills < <config_dir>/skills < user extra dirs < user versioned dirs < user manifest`
+3. `UserPackage`（已安装用户包）
+4. `Project` 祖先目录：从仓库根外层向工作区逐层扫描（`collect_ancestor_skill_roots`）；每层内 `.agent/skills < .agents/skills < <state_dir>/skills`
+5. `Project` 本地：`.agent/skills < .agents/skills < <state_dir>/skills < project extra dirs < project versioned dirs < project manifest`
+6. `ProjectPackage`（已安装项目包，需 `trust_project`）
+7. `Extension`（`StaticRust`、Lua、RPC 静态资源与 `resource_discovery` hook）
+8. `Custom`
 
-信任边界：
+确定性合并与过滤顺序：
 
-- 项目技能根、项目扩展/包贡献都需要项目信任；未受信时整目录跳过并产生 `untrusted_skipped` 诊断。
-- 技能启用/禁用等配置只接受用户配置层或会话标志；不受信项目层不能悄悄禁用用户技能或启用项目技能。
-- 扩展 discovery 失败只影响该扩展贡献并记录诊断，不破坏基础资源。
+1. 拒绝 symlink 根目录。
+2. **先执行 trust-gate 再做 canonical 去重**（跳过 `requires_project_trust && !project_trusted` 的 root，避免不可信项目 root 指向用户目录时在去重阶段吃掉用户 root）。
+3. 对合格 root 做 canonicalize 并按规范路径去重，**保留最高优先级 spec**。
+4. 对每个候选按 `(ResourceScope, ResourceKind)` 过滤（`ResourceFilterSet::allows`），使 `+user:skills/alpha` 不会误杀用户 prompts/themes，同时 `-package:*` / `-bundled:*` 精准命中包与内置作用域。
+5. 对通过过滤的候选按优先级解析覆盖：高优先级同名技能被过滤时，低优先级候选自动回退。
+6. 同名覆盖记录携带胜者/败者路径与真实 `provider_id` 的诊断；仅文件型技能向模型暴露规范绝对目录路径。
+
+布局与 manifest 规则：
+
+- **Flat 布局**默认仅扫描一层子目录，不做无界递归。
+- **Versioned 布局**（`<root>/<package>/<version>/SKILL.md`）优先选择非空的配置通道目录（默认 `stable/`，禁止 symlink）；否则在合法 SemVer 子目录中选择最高版本（正式版优先于 prerelease）。若选中版本的 `SKILL.md` 损坏，该 package fail-closed，不静默回退旧版。
+- **Discovery manifest** 增量补充 roots，不替换标准目录。`~` 展开仅允许用于 user manifest；project manifest 需 `trust_project`，`entries` 与 `inherits` 受仓库边界 confinement 约束，且 `exclude` 仅能排除项目作用域候选。启动阶段（`ManifestFailurePolicy::FailManifest`）坏 manifest 仅令该 manifest fail-closed；reload 阶段（`ManifestFailurePolicy::FailReload`）坏 manifest 令整次候选 reload 失败并保留旧快照。
+- **已安装包**：lockfile 验证的已安装包（`linked: false`）在发现阶段单遍运行 `loom_packages::package_tree_manifest`，将逐文件 SHA-256 绑定至 `FileIntegrity`；`linked: true` 开发包与 `extra_package_dirs` 在调用时重读磁盘。纯资源包（无 `entry` 且无 `runtime`）与扩展宿主解耦，即使禁用扩展宿主也能正常发现与 reload。
+
+信任边界与参考宿主 `[resources]` 层规则（`loom-coding-agent`）：
+
+- `skills_enabled`、`include_agents_skills`、`include_legacy_agent_skills`（默认 `false`）与 `ancestor_discovery`（默认 `true`）跨层为**单调 `false`**：用户层关闭（或保持 `false` 默认值）后，项目层无法重新开启。
+- `repo_boundary`、`versioned_channel`（默认 `"stable"`）、`reload_policy`（`"manual"` 或 `"before_turn"`）与 `watcher_enabled`（默认 `false`）为**仅用户层生效**，项目层配置会被忽略。
+- `skills_metadata_max_bytes`（默认 `16384`）、`skill_body_page_bytes`（默认 `24000`）与 `skill_bundle_max_bytes`（默认 `4096`）为**仅允许收窄（`min`）**：项目层不能放宽上限，也不能传 `0` 关闭限制。
+- 项目级 `extra_skill_dirs`、`versioned_skill_dirs` 与 `discovery_manifest` 要求 `trust_project = true`，禁止 `~` 与绝对路径，并强制仓库 confinement 校验。
+- 不可信项目扩展不得贡献资源或执行 `resource_discovery` hook。静态与 hook 产出的扩展资源均按有效授权门控（`skill:register`、`template:register`、`theme:register` 或总括能力 `resource:register`；hook 注册要求 `hook:register`）。
 
 ### 4.3 渐进披露三层
 
 ```mermaid
 flowchart LR
-    L1["第一层：S0 技能索引（name、description、目录）"] --> L2["第二层：按需读取 SKILL.md 正文"]
-    L2 --> L3["第三层：按需访问 references/、scripts/、assets/"]
+    L1["第一层：S0 技能索引（16 KiB 两阶段公平降级预算）"] --> L2["第二层：校验并分页读取 SKILL.md 正文（24,000 B 分页 + 参数展开）"]
+    L2 --> L3["第三层：bundle 清单（offset=0 附带 4 KiB）与按需访问资源"]
 ```
 
-**第一层：索引进入 `S0`。** 仅列出非 `disable-model-invocation` 技能，每行包含名称、描述与技能目录绝对路径，并附相对路径解析指引。渲染受字节预算约束（默认 `DEFAULT_SKILLS_METADATA_MAX_BYTES = 16 KiB`），按完整条目截断并在末尾给出省略计数与 `/skill:<name>` 提示。顺序确定，保证前缀缓存稳定。完整正文不进入 `S0`。
+**第一层：索引进入 `S0`。** 仅当 `skills_enabled` 为真且 `skill` 工具保留在会话工具面中时，才渲染非 `disable-model-invocation` 技能。渲染遵守字节预算（默认 `DEFAULT_SKILLS_METADATA_MAX_BYTES = 16 KiB`），区分 `Some(0)`（硬上限 0，返回空索引 + 诊断）与 `None`（无上限）。所有可见技能均为内联/纯内容（无本地目录）时省略 `SKILL_PATH_GUIDANCE`。
 
-**第二层：正文按需加载。** 两条路径：
+为保证总长度（含指引、条目、换行与 footer）严格不超预算且无尾部名字偏置，`DefaultSkillIndexRenderer` 采用**两阶段公平降级**：
 
-1. **模型工具 `SkillTool`（名字 `skill`）。** 参数为 `name` 与可选 `args`；`loom-resources` 的 `SkillTool` 只读，返回带技能目录解析指引的展开正文。`disable-model-invocation` 技能返回错误并提示使用 `/skill:<name>`；未知技能返回错误。成功加载按 `(skill_name, content_sha256)` 在会话级去重：相同正文再次加载只返回简短引用，避免重复注入；重载或会话清理时重置缓存。
-2. **显式命令 `/skill:<name> [args]`。** 宿主命令把正文（去掉 frontmatter）包成带技能名与目录的块作为用户输入注入；对 `disable-model-invocation` 技能同样有效。命令出现在命令列表（`skill:<name>`），由运行时命令表或参考宿主注册，不经模型工具面。
+1. 初始全部模型可见技能为 `full`（`- <name>: <normalized_description> (directory: <abs_path>)`，内联技能无 directory 后缀）。
+2. 超限时在所有 `full` 条目中选择降级为 `name-only`（`- <name>`）后净节省字节最多的条目（相同时按名称升序），每步整串重算包含 footer 在内的精确总字节数。
+3. 仍超限时在 `name-only` 条目中选择省略后净节省字节最多的条目（名称升序打破平局），直至满足预算或为空。
+4. 最终按名称升序稳定输出，并记录结构化降级/省略诊断。
 
-若宿主禁用或替换 `SkillTool`，技能正文仍可由任意具备读取能力的只读工具按索引给出的目录读取。宿主提示元数据根据工具的 `read_only_hint`、路径参数注解与能力选择读取方式，**不硬编码 `read` 或 `bash` 名称**。
+**第二层：校验并按需加载正文。** 两条路径：
 
-**第三层：资源按需访问。** `references/`、`scripts/`、`assets/` 通过常规工具读取或执行；技能目录作为参数传递，模型按绝对路径调用工具。技能不提供隐式执行或自动加载，所有访问受权限策略约束。
+1. **模型工具 `SkillTool`（名字 `skill`）。** 参数：`name`（必填）、`args`（可选）、`offset`（可选，展开后正文的 UTF-8 字节偏移）与 `refresh`（可选布尔，绕过会话去重缓存）。`SkillTool` 只读，持有实时 `ResourceSnapshotHandle` 与会话级 `SkillLoadCache`。每次读取文件时，`VerifiedSkillBodyReader` 复核无 symlink、普通文件、根目录 confinement、1 MiB 文件上限（`DEFAULT_MAX_SKILL_FILE_BYTES`）、与快照一致的 `frontmatter_digest`（若 frontmatter 变更则返回要求 reload 的结构化 stale 错误）以及已验证包的逐文件 SHA-256 完整性。
+   - **跳过代码跨度的单遍 `args` 展开：** 传入非空 `args` 时，单遍展开 `$ARGUMENTS`、`$1..$9`、`${N}`、`${N:-default}` 与字面转义 `$$`，同时跳过 fenced code block（`` ``` `` / `~~~`）与行内反引号代码跨度；若非代码区无匹配占位符则末尾追加 `Arguments: <args>`。未传或传空 `args` 时原样返回正文。
+   - **UTF-8 分页与 `OutputBudgetMiddleware` 协同：** 固定输出顺序为：(1) 头部元数据（仅文件型技能附规范目录），(2) 当前正文页（默认 24,000 字节 `DEFAULT_SKILL_BODY_MAX_BYTES`，按 UTF-8 边界对齐），(3) 第三层 bundle 清单（仅 `offset == 0` 附带），(4) 分页 footer（`next_offset`、`total_bytes`、短 `body_digest`）始终位于最末行，确保即便输出预算更紧并触发头尾截断，分页恢复信息与 `blob:<sha256>` 仍保留。
+   - **去重与恢复：** `BoundedSkillLoadCache`（默认 256 条，`DEFAULT_SKILL_CACHE_MAX_ENTRIES`）以 `(skill_name, expanded_body_digest, snapped_offset, page_bytes)` 为键，仅在读取成功后写入。不同 `args` 或下一页 `offset` 正常未命中；`refresh: true` 强制刷新。
+   - 对 `disable-model-invocation` 技能返回错误并提示 `/skill:<name>`（若同时禁用 slash 则提示不可用）。
+2. **统一 `CommandRegistry` slash 命令。**
+   - `/skill:<name> [args]` 为规范形式（`skill:` 前缀大小写不敏感保留给技能，扩展注册此前缀会被丢弃并记录诊断）。
+   - 若 `<name>` 与服务端内置、扩展、模板或其他别名无冲突，自动附加 `/<name>` 至 `CommandInfo.aliases`（`overrides_local: false`；`loom-tui` 等前端会在非覆写别名与客户端本地命令冲突时抑制该别名，保留本地命令与 `/skill:<name>`）。
+   - `disable-slash-command: true` 的技能既不生成命令描述符，也在解析器中显式拒绝。
+   - 参考宿主（`loom-coding-agent`）注册 display 类命令 `/skills list | show <name> | reload`，展示生效列表、来源 scope/`provider_id`、S0 降级状态、元数据、诊断与 reload diff，不把技能正文或诊断注入模型上下文。
 
-**预算与截断。** 索引默认 16 KiB；正文建议设置单次加载上限（如 8 KiB 字符或字节安全截断）并在超限时保留尾部警示，提示按资源路径分段读取。技能正文进入 `S2` 后参与常规 `microcompact`/压缩；压缩后可经 `context_search` 找回。
+若宿主禁用或替换 `SkillTool`，文件型技能正文仍可由任意具备读取能力的工具按索引中的规范目录读取。宿主提示元数据不硬编码 `read` 或 `bash`。
 
-### 4.4 缓存、重载与增量
+**第三层：bundle 清单与按需访问资源。** 当 `offset == 0` 且技能存在 `bundle_root`（目录技能）或非空 `virtual_resources`（内联扩展技能）时，`SkillTool` 附带有界清单（`BundleManifestOptions`：允许子目录 `references/`、`scripts/`、`assets/`、`examples/`、`resources/`，默认最大深度 4、最多 256 项、最多 4 KiB 文本）。遇到 symlink 跳过并记录 warning；已验证 lockfile 包在输出前核对 `FileIntegrity` 中的 bundle 子树哈希。文件不自动读取也不自动执行，均由模型经普通工具与权限策略访问。纯内容技能与包内裸 `.md` 技能省略目录与 bundle 指引。
 
-技能索引属于 `S0`。会话内重新发现、包安装或技能配置变更会改变 `S0`，必须开启新 `ContextEpoch`；不得在同一 Epoch 内静默改写已投射的技能索引。技能正文由 `SkillTool` 产生 `S2` 工具结果或由显式命令产生用户消息，不触发工具前缀变化。技能目录变更的增量提示（新增/移除）只能在新 Epoch 或 `S3` 尾部补充，并携带来源标签。
+### 4.4 快照、重载、`ContextEpoch` 与缓存失效
+
+`ResourceSnapshot` 固定 `generation`、`resources`（`ResourceSet`）、`rendered_model_index`、`model_index_digest`、`has_model_invocable_skills`、`command_generation` 与排序后的 `diagnostics`，通过 `ResourceSnapshotHandle` 共享给 S0 渲染、`SkillTool`、`CommandRegistry` 与 `SubagentContext`。
+
+- **独立 `reload_resources()` 与 `resource/reload`：** `RuntimeSession::reload_resources() -> Result<ResourceReloadReport, LoomError>` 与 `resource/reload` RPC 不依赖扩展宿主（无扩展宿主同样可用）。重载要求会话处于空闲态（同时检查 `active_cancel` 与活跃 turn），完整构建并校验候选快照后原子替换 `ResourceSnapshotHandle`，返回 `added`、`updated`、`removed`、`invalid`、`generation`、`diagnostics`、`model_index_changed` 与 `commands_changed`。致命错误（如 `ManifestFailurePolicy::FailReload` 下的坏 manifest 或 `ResourceLoader` 失败）返回 `Err(LoomError)` 并完整保留旧快照。
+- **`ContextEpoch` 纪律：** 仅当 `model_index_changed || skill_tool_visibility_changed` 时才调用 `rebuild_agent()` 并开启新的 `SystemPromptChanged` epoch；仅正文修改、仅 slash 变更或被预算省略条目的内部变化只原子替换快照句柄，避免无谓重建或重置 `DynamicCatalog::catalog_generation`。
+- **自动重载策略与 watcher：** `ResourceReloadPolicy::Manual`（默认）仅在显式调用时重载；`ResourceReloadPolicy::BeforeTurn` 在每轮开始前检查脏标记/执行重载，若失败则保留旧快照、记录 warning 诊断并继续当前 turn。`loom-coding-agent` 中的可选文件系统 watcher（`watcher_enabled`，仅用户层）只在 `RuntimeSession` 上置原子脏标记，不在后台线程直接修改会话状态。
+- **`SkillLoadCache` 失效矩阵：** 缓存实例由 `RuntimeSession` 持有并注入 `SkillTool`（不会因普通 `rebuild_agent` 被误清）。在模型切换、plan/权限变更、常规重建以及无变化或失败重载期间**保留**；在以下路径**清理**：
+  1. 产生实际变化的 `reload_resources()`；
+  2. `RuntimeRequestProjector` 通过 `ContextReportObserver` 观测到的持久压缩、microcompaction、分支切换或安全擦除，以及 `AgentEvent::CompactionEnd { outcome: Compacted, .. }` 与 `CacheClearingCompactionHandler`；
+  3. 显式会话变更（`compact_with_options_and_cancel`、`switch_leaf`、`fork`、`switch_session`、`reset_to_new_session`、`shutdown`）；
+  4. 子 Agent 派生与每次 `resume_child`（均分配全新的 `BoundedSkillLoadCache`）。
 
 ### 4.5 扩展与二级宿主
 
-- 技能能力完全位于 `loom-resources` 与运行时装配层；`loom-core` 不感知技能。
-- 宿主可注入自定义 `ResourceLoader`、`ResourceSet`、额外 `SkillDirSpec`、发现钩子、技能元数据预算，并可禁用或替换 `SkillTool` 与 `/skill:` 命令。
-- 可选的多来源技能提供者（远程、执行环境、包内不可挂载技能）通过独立适配器实现目录列表与按名读取，不改变模型可见的索引格式；本地文件技能仍由 `loom-resources` 提供。
-- 二级宿主不需要依赖 `loom-coding-agent` 即可启用、替换或关闭技能发现与加载。
+- 技能能力完全位于 `loom-resources` 与 `loom-runtime`；`loom-core` 与 `loom-subagent` 均对 `loom-resources` 零依赖（由 `tools/check_boundaries.py` 强制门禁）。
+- 宿主通过 `SkillsRuntimeConfig`（`enabled`、`auto_register_tool`、`auto_inject_prompt`、`body_page_bytes`、`bundle_options`、`max_file_bytes`、`deduplicate`、`reload_policy`）配置技能，并可在 `RuntimeSession` 或 `EmbeddingBuilder` 上替换 `ResourceLoader`、`SkillIndexRenderer`、`SkillBodyReader`、`SkillBodyProvider` 与 `SkillLoadCache`。
+- 禁用技能（`SkillsRuntimeConfig::disabled()` / `EmbeddingBuilder::without_skills()` / `[resources] skills_enabled = false`）同时短路全部 5 条路径，保证零磁盘/包/发现 I/O：跳过磁盘 skill roots（`ResourceLoadRequest { load_skills: false, .. }`）、跳过包内技能校验与读取、丢弃扩展 `ResourceKind::Skill` 贡献、省略 `skill:*` / `tool:skill` 能力广播，且不注册 `SkillTool`、S0 `# Skills` 与 `/skill:*` 命令。
+- `loom-embed` 与 `loom-secondary-host` 在不依赖 `loom-coding-agent` 的前提下，基于非空磁盘+包+扩展技能集证明启用、策略替换、独立 `reload_resources()` / `resource/reload` 与零 I/O 禁用。
 
 ---
 
@@ -392,7 +445,7 @@ MCP 分为三层，每层只依赖下层接口：
 | 来源 | 进入哪一段 | 变更时的缓存语义 |
 | :--- | :--- | :--- |
 | 模型可见工具声明与提示摘要 | `S0` | 工具移除/替换/重排开启新 `ContextEpoch`；延迟工具激活尾部追加，记录为预期扩展 |
-| 技能元数据索引 | `S0` | 技能重载或重新发现开启新 `ContextEpoch` |
+| 技能元数据索引 | `S0` | 仅当 `model_index_digest` 或模型可调用技能可用性改变时才开启新 `ContextEpoch`（`SystemPromptChanged`）；仅 slash、仅正文或被预算省略条目的更新只替换 `ResourceSnapshotHandle`，不引发 Epoch 抖动 |
 | 技能正文（`SkillTool` 或 `/skill:`） | `S2` 工具结果或用户消息 | 纯追加，不进工具前缀 |
 | MCP 分组描述与工具描述 | `S0`（工具激活时） | 延迟工具或 MCP 服务器分组的首次激活严格**尾部追加**并保持粘性，**不开启新 `ContextEpoch`**（记为预期的工具前缀扩展）。任何活跃工具的移除、Schema 变更、替换、重排或安全撤销（包括 `tools/list_changed` 修改活跃工具）都会递增 `catalog_generation` 并**开启新 `ContextEpoch`**。非活跃分组的后台刷新不切换 Epoch。 |
 | MCP 工具调用结果与资源读取 | `S2`，大输出转 `ContextHandle` | 纯追加，受输出预算与压缩治理 |
@@ -406,7 +459,7 @@ MCP 分为三层，每层只依赖下层接口：
 - 工具写入的状态与产生的 artifact 收据通过 `ExecutionEffects` 提交（见执行上下文架构）；技能正文和 MCP 结果都是结果内容，不直接写会话状态。
 - MCP 服务器进程与远程端点**不会**获得 Loom 的执行状态、服务或 `ExecutionEnvelope` 中的调用租约；只允许宿主显式配置的有界 trace 元数据。MCP 进度与取消是控制路径。
 - 凭据通过宿主 broker 或存储解析，不进入状态、日志、trace 或模型消息；技能脚本经普通工具执行，遵守同样的凭据与审批边界。
-- 子 Agent 的工具面从父级有效上限继续收窄：继承父级激活集与延迟工具纪律，不获得新的上限外工具、凭据或 MCP 服务器授权；新子会话的 `SkillCatalog` 只读且不继承父会话的临时加载缓存。子 Agent 的前台/后台取消与派生规则遵循执行上下文的 `ChildExecutionSpec`。
+- 子 Agent 的工具面从父级有效上限继续收窄：继承父级激活集与延迟工具纪律，不获得新的上限外工具、凭据或 MCP 服务器授权。宿主通过 `ChildDerivationOptions::tool_rewriter` 为每个子 Agent 的 `SkillTool` 绑定只读 `ResourceSnapshotHandle` 与全新的 `BoundedSkillLoadCache`（每次 `resume_child` 同样新建），在 worktree 中独立重发现项目技能而不逃逸至父工作区，当 `skill` 工具被过滤时省略 `# Skills`，并在配置了 `dependencies.skills` 时同步收窄 S0 索引与 `SkillTool` 白名单。子 Agent 的前台/后台取消与派生规则遵循执行上下文的 `ChildExecutionSpec`。
 
 ---
 
@@ -433,14 +486,15 @@ MCP 分为三层，每层只依赖下层接口：
 
 ```text
 S0 技能索引列出 pdf-tools：提取 PDF 文本与表单（directory: /home/u/.loom/skills/pdf-tools）
-  -> 模型判断需要该技能，调用 skill(name="pdf-tools")
-  -> SkillTool 读取 SKILL.md 正文，附带“相对路径相对于技能目录解析”的指引
-  -> 记录 (pdf-tools, sha256)；正文作为 S2 工具结果进入上下文
-  -> 模型用 read/bash 按绝对路径访问 references/ 与 scripts/，每次访问经过权限闸门
-  -> 模型再次调用 skill(name="pdf-tools") 且正文未变：只返回“已在本会话加载”的简短引用
+  -> 模型判断需要该技能，调用 skill(name="pdf-tools", args="invoice.pdf")
+  -> SkillTool 复核文件（无 symlink、<= 1 MiB、frontmatter_digest 一致、已验证包核对 SHA-256）
+  -> 单遍跳过代码跨度展开占位符，按 24,000 B（UTF-8 边界）分页，offset=0 附带 <= 4 KiB bundle 清单，最末行附分页 footer
+  -> 将 (pdf-tools, expanded_body_digest, offset, page_bytes) 写入 BoundedSkillLoadCache；当前页进入 S2
+  -> 模型经普通工具与权限闸门访问 references/ 或执行 scripts/（或传 offset=next_offset 读取下一页）
+  -> 相同 args 与 offset 再次调用时返回简短“已加载”引用，除非传入 refresh=true 或缓存已被压缩/分支切换/重载清理
 ```
 
-用户显式输入 `/skill:pdf-tools extract forms` 时，宿主直接把带 `<skill>` 包装的完整正文作为用户输入注入；即使该技能设置了 `disable-model-invocation`，该显式路径仍然可用，而模型调用 `skill` 工具会被拒绝并提示改用 `/skill:pdf-tools`。
+用户显式输入 `/skill:pdf-tools extract forms`（或无冲突别名 `/pdf-tools extract forms`）时，`CommandRegistry` 展开正文并以 `SubmitToModel` 提交给模型；即使该技能设置了 `disable-model-invocation: true`，该显式路径仍然可用，而模型调用 `skill` 工具会被拒绝。反之，`disable-slash-command: true` 会从命令菜单省略并拒绝显式 slash 调用，同时保留 `SkillTool` 可用。用户可通过 `/skills list`、`/skills show <name>` 与 `/skills reload` 查看生效技能、降级状态、来源与重载 diff，且不将诊断注入模型上下文。
 
 ### 7.3 命名冲突与替换
 
@@ -481,14 +535,14 @@ S0 技能索引列出 pdf-tools：提取 PDF 文本与表单（directory: /home/
 | :--- | :--- | :--- |
 | `loom-core` | `Tool`/`ToolSpec`/`ToolAnnotations`/`ToolOrigin`/`ToolExposure`/`ToolScope`、`Toolkit`/`ToolLoadout`、校验、嵌套调用契约与工具调用管线 | 注入工具与 loadout 策略；零 I/O、零应用假设 |
 | `loom-tools` | 基础文件、搜索与 shell 工具，可替换 `ShellBackend`/`SearchBackend`，同文件写锁与基础分组 | 替换后端、选择工具子集或完全不使用 |
-| `loom-resources` | `SKILL.md` 发现、frontmatter、`ResourceSet`、`SkillTool`、发现钩子、选项与诊断 | 替换加载器/资源集、增删技能根、配置预算、禁用 `SkillTool` |
+| `loom-resources` | `Skill` / `SkillBuilder`、`SkillOriginScope`、`SkillRootSpec`（`Flat` / `Versioned`）、JSON `ManifestSpec`、16 KiB 公平降级 `SkillIndexRenderer`、`VerifiedSkillBodyReader`（1 MiB 上限、24,000 B UTF-8 分页、安全 `args` 展开、4 KiB bundle 清单）、`BoundedSkillLoadCache`、`ResourceSnapshotHandle`、`SkillTool`、发现钩子与诊断 | 替换 `ResourceLoader`、`SkillIndexRenderer`、`SkillBodyReader`、`SkillBodyProvider` 与 `SkillLoadCache`；配置根/manifest/预算；禁用 `SkillTool` |
 | `loom-mcp` | 独立 MCP 客户端：传输、协议、类型映射、配置 schema 与校验、命名清洗、环境引用、OAuth 存储 trait | 直接作为库使用，注入自己的配置与令牌存储；可不启用 |
-| `loom-runtime` | 工具叠加策略、工具搜索与惰性组加载、上下文恢复工具、MCP 管理器与刷新监听、会话资源装配 | 自定义 `ToolOverlayPolicy`/`ToolSearchIndex`/`LazyGroupLoader`、注入 MCP 配置或替换管理器、关闭 MCP |
-| `loom-ext` / `loom-ext-host` | 扩展 `ToolContribution`、能力与 generation 门控、资源发现钩子贡献 | 自定义扩展适配器或禁用扩展宿主 |
+| `loom-runtime` | 工具叠加策略、工具搜索与惰性组加载、上下文恢复工具、MCP 管理器与刷新监听、`SkillsRuntimeConfig`、独立 `reload_resources()`、统一 `CommandRegistry`、纯资源包加载与缓存失效观测器 | 自定义 `ToolOverlayPolicy`/`ToolSearchIndex`/`LazyGroupLoader`、自定义技能策略或 `SkillsRuntimeConfig::disabled()`、注入 MCP 配置或替换管理器、关闭 MCP |
+| `loom-ext` / `loom-ext-host` | 扩展 `ToolContribution`、能力与 generation 门控（`skill:register`/`template:register`/`theme:register`/`resource:register`）、原子 `PreparedReload`、资源发现钩子贡献 | 自定义扩展适配器或禁用扩展宿主 |
 | `loom-policy` | 基于宿主解析注解的权限规则判定 | 替换策略或规则来源 |
 | `loom-session` / `loom-artifacts` / `loom-compaction` | 结果持久化、输出预算与 `ContextHandle`、可恢复压缩 | 替换存储/预算实现；不包含工具名特判 |
-| `loom-protocol` / `loom-app-server` | 命令描述（`/mcp`、`skill:*`）、状态与事件快照；不理解模型工具语义 | 自定义 backend 与能力过滤 |
-| `loom-coding-agent` | 参考宿主默认值：技能目录、`.loom/mcp.json`、基础工具集合、内置扩展策略与 `/mcp` 接线 | 永远不是 harness 依赖 |
+| `loom-protocol` / `loom-app-server` | 统一命令描述（`CommandInfo.aliases`、`CommandRunResult`、transient `commands_changed`）、独立 `resource/reload`、状态与事件快照；不理解模型工具语义 | 自定义 backend 与能力过滤 |
+| `loom-coding-agent` | 参考宿主默认值：技能目录、`.loom/mcp.json`、`[resources]` 层信任规则、`/skills` 与 `/mcp` 命令、可选 watcher、基础工具集合、内置扩展策略、子 Agent worktree 与 `dependencies.skills` 接线 | 永远不是 harness 依赖 |
 | `loom-embed` / `loom-secondary-host` | 证明无 `loom-coding-agent` 时能力可启用、替换与禁用 | 作为二级宿主测试矩阵 |
 
 所有能力保持“可启用、可替换、可关闭”：没有 MCP 配置不创建 MCP 管理器；禁用技能不注册发现钩子与 `SkillTool`；替换工具搜索索引不影响核心循环；自定义技能根与工具叠加策略不需要修改任何 harness crate。
@@ -509,7 +563,7 @@ S0 技能索引列出 pdf-tools：提取 PDF 文本与表单（directory: /home/
 测试保持确定性与离线，使用 `ScriptedProvider`、内存存储、假传输与 wiremock：
 
 - **核心契约测试。** 目录到 loadout 只收窄；`Hidden` 工具不可被模型声明或搜索；嵌套调用受深度与上限约束；并行批次按源顺序提交；改写后参数重新校验。
-- **技能测试。** 非受信项目技能根跳过并诊断；恶意 frontmatter 与符号链接被拒绝；16 KiB 预算在完整条目边界截断并带省略提示；`disable-model-invocation` 只能显式调用；相同摘要重复加载只返回引用；重载开启新 Epoch。
+- **技能测试。** 非受信项目技能根、manifest 与扩展跳过并诊断；malformed frontmatter、控制字符与符号链接被拒绝；16 KiB 两阶段公平降级（`full -> - <name> -> omitted`）含 footer 严格不超限；`disable-model-invocation` × `disable-slash-command` 门控生效；1 MiB 文件上限、24,000 B UTF-8 分页、4 KiB bundle 清单、跳过代码跨度的单遍 `args` 展开，以及压缩/分支切换/重载触发的 `BoundedSkillLoadCache` 清理均确定可测；独立 `reload_resources()` / `resource/reload` 仅在模型可见索引变化时开启新 Epoch；lockfile 包篡改在读取期 fail-closed。
 - **MCP 测试。** 假服务器验证分页、`list_changed` 刷新、刷新失败保留旧工具、取消传播与进度重置超时；命名冲突哈希与 `__` 拒绝；`tool_filter` 拒绝优先；未信任 `readOnlyHint` 不导致自动只读；缺失 `${VAR}` 报错不泄露其他值；非法配置与 URL fail closed；惰性连接不阻塞普通 turn 且超时后不部分暴露工具。
 - **运行时与缓存测试。** 延迟激活只尾部追加且粘性保持；安全撤销开启新 Epoch；MCP 刷新不导致未变化工具的重复声明；输出预算生成 `blob:` 句柄且结果可经 `context_read` 恢复。
 - **二级宿主测试。** 无 `loom-coding-agent` 时禁用 MCP、替换工具搜索索引、注入技能根与自定义工具叠换策略仍可运行；关闭技能或 MCP 后不加载相应工具与钩子。

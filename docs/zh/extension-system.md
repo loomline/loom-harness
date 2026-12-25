@@ -6,7 +6,7 @@
 >
 > 横切计划：[系统优化计划](system-optimization-plan.md) · 持久化：[会话持久化](session-persistence.md)
 >
-> 状态：主体架构已实现，目标契约增量标注。纯 ABI（`loom-ext`）、组合扩展宿主（`loom-ext-host`）、三类运行时适配器（native、Lua、RPC）、声明式包系统（`loom-packages`）与 `loom-runtime` 宿主装配已经落地。per-call lease、共享类型化 hook/middleware wire、数据面能力分级以及目录代次与 `ContextEpoch` 的耦合属于当前路线图（Phase 2–5）。高级包生态特性、MCP 2026-07-28 无状态升级以及 `loom-coding-agent` 内置贡献向 `NativeExtension` 的迁移属于 **Deferred / Future Track**（[系统优化计划 §6](system-optimization-plan.md#6-延后--未来轨道)），各节均标注状态。
+> 状态：主体架构已实现，目标契约增量标注。纯 ABI（`loom-ext`）、带外部化原子 `PreparedReload` 与暂存 `ScopedUiService` 隔离的组合扩展宿主（`loom-ext-host`）、三类运行时适配器（native、Lua、RPC——含静态 RPC `resources` 与 `resource_discovery` hook）、带纯资源包解耦与单遍 `package_tree_manifest` 逐文件 SHA-256 完整性的声明式包系统（`loom-packages`）、统一资源能力/信任门控（`skill:register`/`template:register`/`theme:register`/`resource:register`）以及 `loom-runtime` 宿主装配已经落地。剩余目标增量包括全回调 `call_lease` 贯通、数据面能力强制校验，以及工具目录代次与 `ContextEpoch` 联动。高级包生态特性、MCP 2026-07-28 无状态升级以及 `loom-coding-agent` 内置贡献向 `NativeExtension` 的迁移属于 **Deferred / Future Track**（[系统优化计划 §6](system-optimization-plan.md#6-延后--未来轨道)），各节均标注状态。
 
 一个 agent harness 的可复用性，最终由它的扩展边界决定。如果新能力只能修改核心循环或参考宿主，那么每个未来的应用（语音助手、个人助理、领域服务、后台守护进程）都要复制一份 harness；如果扩展无所不能，宿主又无法推理安全、生命周期与可组合性。
 
@@ -132,7 +132,7 @@ order = 10
 - `config_schema` 闭对象 schema 严格校验，未知键 fail closed；
 - `runtime` 缺失时使用宿主 `default_runtime`，适配器必须在握手时拒绝不匹配的运行时。
 
-> Deferred / Future Track：`depends_on.version_req` 在拓扑排序、解析与更新中的完整 semver 求解延后至 Phase 0–6 之外（[系统优化计划 §6](system-optimization-plan.md#6-延后--未来轨道)）；目前仅校验非空。
+> Deferred / Future Track：`depends_on.version_req` 在拓扑排序、解析与更新中的完整 semver 求解已延后（[系统优化计划 §6](system-optimization-plan.md#6-延后--未来轨道)）；目前仅校验非空。
 
 ### 3.3 贡献模型
 
@@ -143,13 +143,13 @@ order = 10
 | `tools` | `ToolSpec`、执行模式、超时、可读性、annotations、exposure、namespace、loadout 元数据 | 进入工具目录；`read_only` 必须与 `annotations.read_only_hint` 一致；`ToolOrigin` 宿主盖章；per-turn `ToolLoadout` 只能收窄 |
 | `hooks` | 点位、阶段、matcher、超时、一次/作用域 | 进入快照计划（见 [hooks](hooks.md)） |
 | `middlewares` | 命名的环绕扩展 | 进入宿主 slot 内的扩展 band（见 [middleware](middleware.md)） |
-| `commands` | 命令描述符与输出模式（显示/提交给模型/静默） | 进入命令目录与协议描述符 |
+| `commands` | 命令描述符与输出模式（`CommandOutcome.output_mode`：显示/提交给模型/静默） | 进入统一 `CommandRegistry` 与协议描述符（`output_mode` 映射为 `CommandRunResult.output_action`）；保留的 `skill:` 前缀被拒绝并记录诊断 |
 | `providers` | 模型 provider（受运行时支持约束） | 由宿主选择；扩展 provider 优先于内置/配置 provider 的具体策略由宿主决定 |
-| `resources` | skills、prompts、themes 与过滤器 | 与包资源、扩展注册资源、发现钩子结果按确定性顺序合并，冲突产生诊断 |
+| `resources` | 技能（对齐元数据 + 有界 `virtual_resources`）、提示模板、主题 | 受 `skill:register` / `template:register` / `theme:register`（或总括能力 `resource:register`）与项目信任门控；所有技能经 `loom_resources::SkillBuilder` 统一校验；按作用域分层优先级与磁盘/包资源合并并记录冲突诊断 |
 | `subagents` | 子代理定义 | 经 `subagent:register` 能力校验后并入定义来源（builtin < extension/package < user < project） |
 | `rpc_methods` | `ext/<id>/<method>` 自定义方法 | 经 app-server 的 `ExtensionFacet` 暴露；特权动作走权限服务 |
 | `session_mutations` | `session_before_switch|fork|tree` | 否决式、按注册顺序 fail closed |
-| `resource_discovery_hooks` | 动态发现 skills/prompts/templates/themes | 合并进资源层，仍受过滤器与宿主策略约束 |
+| `resource_discovery_hooks` | 动态发现 skills/prompts/templates/themes（支持 native、Lua 与 RPC） | 注册要求 `hook:register`；产出的各项资源按种类复核 `skill:register`/`template:register`/`theme:register`/`resource:register`，技能经 `SkillBuilder` 校验，不可信项目扩展被跳过，`skills_enabled = false` 时丢弃技能 |
 | `ui` | 描述符与 session 作用域 `ui://` 资源声明 | 协议描述符 + 文本回退；`ui://` authority 必须等于扩展 id；关闭/reload 时清理 |
 
 贡献校验在加载时完成：非空的工具/命令/middleware/RPC 名称、工具 `read_only` 一致性、`ui://` 归属、session mutation 的非空声明。缺少能力要求的贡献被拒绝，不会部分生效。
@@ -180,9 +180,9 @@ pub trait RuntimeAdapter: Send + Sync {
 
 `CompositeExtensionHost` 持有唯一的单调递增 generation 时钟。一次加载/重载产生一个**完整且不可变**的 generation：
 
-1. **Stage 与 Preview。** 按 `manifest.runtime` 或 `default_runtime` 划分规格，计算候选能力授予（必需能力必须宿主支持且已同意；可选能力仅在宿主支持且已同意时授予），调用 `adapter.preview`，应用 `ReloadPolicy`（默认允许部分加载并报告错误，严格策略任一错误即失败）。
-2. **Quiesce 旧 generation。** 对旧 generation 的扩展执行 `session_shutdown(Reload)`，排空总线到 barrier，取消旧 generation 的 job，清理瞬时 UI 描述符，关闭适配器。
-3. **Commit 与 Activate。** 先同步 router 的 generation 与 grants，再加载适配器；提交贡献、router grants 与活动快照之后才分发 `session_start`。若候选加载失败，**必须保留旧 generation 继续活跃**，并把候选错误返回给调用方。
+1. **Prepare（`prepare_reload`）。** 持有 `reload_lock` 的 `OwnedMutexGuard`，按 `manifest.runtime` 或 `default_runtime` 划分规格，计算候选能力授予（宿主支持且已同意时包含 `optional_requires`），暂存 `candidate_host_caps`，单次加载候选 generation（消除重复 `preview`），将暂存 UI 写入隔离在 `ScopedUiService`，并应用 `ReloadPolicy`。返回的 `PreparedReload` 携带候选 `&ExtensionContributionSet`，供运行时在修改活跃代次之前只读执行候选 `resource_discovery` hook、合并资源、选择 provider 并校验 agent 重建。
+2. **失败回滚（`abort_reload`）。** 提交前任一步失败（manifest、资源合并、provider 选择或 agent 重建）时，`abort_reload(prepared).await` 彻底终止候选 RPC 子进程与 Lua VM、撤销暂存 grants/leases/jobs/timers 并丢弃暂存 UI（同时由同步 `Drop` 撤销路由授权兜底）。**旧 generation、旧资源、旧 `host_capabilities` 与旧 UI 保持完好**，杜绝 split-brain，错误经 `Result` 向上返回。
+3. **Commit（`commit_reload`）。** 先 quiesce 旧 generation（`session_shutdown(Reload)`、排空总线、取消旧 job、清理旧 UI），再原子切换 router generation/grants、暂存 UI 表、贡献与 `ResourceSnapshotHandle`，执行延后的宿主回调（`on_reloaded`），并在提交完成后才分发 `session_start`。
 
 generation 时钟是唯一的失效判定依据：任何持有旧 generation 的回调、服务调用或 continuation 都以 `stale extension generation` 失败；迟到的总线事件、迟到的 job 结果与旧 UI 描述符不会作用到新 generation。取消与超时按 generation 与调用身份绑定（见 §4）。reload 触发源包括会话方法、`extension/reload`、REPL 边界，以及携带源指纹的 `ExtensionLoadPolicy`。
 
@@ -264,7 +264,7 @@ pub struct ServiceCall {
 
 ### 6.1 Capability 是授权、同意与归因，不是沙箱
 
-能力 token（如 `tool:register`、`session:write`、`session:read`、`state:write`、`turn:request`、`model:call`、`event:subscribe`、`event:publish`、`session:control`、`cache:read`、`cache:write`、`command:register`、`provider:register`、`hook:register`、`middleware:register`、`resource:register`、`skill:register`、`template:register`、`subagent:register`、`ui:request`、`ui:resource`，以及宿主服务能力 `jobs:submit`/`jobs:cancel`/`jobs:read`、`turn:read`、`ui:descriptor`、`bus:drain`）表达三件事：
+能力 token（如 `tool:register`、`session:write`、`session:read`、`state:write`、`turn:request`、`model:call`、`event:subscribe`、`event:publish`、`session:control`、`cache:read`、`cache:write`、`command:register`、`provider:register`、`hook:register`、`middleware:register`、`resource:register`、`skill:register`、`template:register`、`theme:register`、`subagent:register`、`ui:request`、`ui:resource`，以及宿主服务能力 `jobs:submit`/`jobs:cancel`/`jobs:read`、`turn:read`、`ui:descriptor`、`bus:drain`）表达三件事：
 
 - **授权：**服务调用前检查 `required_capability`，缺失以 `ErrorKind::Permission` 拒绝；
 - **同意：**安装或升级时向用户展示新增能力，精确到 token 差集；
@@ -302,33 +302,38 @@ pub struct ServiceCall {
 
 ## 7. 生命周期、重载与故障隔离
 
-### 7.1 三阶段原子 reload
+### 7.1 外部化原子 `PreparedReload`
 
 ```mermaid
 sequenceDiagram
     participant S as RuntimeSession
     participant H as CompositeExtensionHost
     participant O as 旧 generation 适配器
-    participant N as 新 generation 适配器
+    participant N as 候选适配器
     participant R as ScopedServiceRouter
-    S->>H: reload(specs, SessionStartReason::Reload)
-    H->>H: 阶段 1：划分、能力求交、preview
-    H->>O: 阶段 2：session_shutdown(Reload)
-    H->>O: 排空 bus、取消旧 job、清 UI 描述符
-    H->>O: shutdown
-    H->>R: 同步 generation 与 grants
-    H->>N: load_generation_with_scope
-    N-->>H: AdapterGeneration（贡献 + 诊断）
-    H->>H: 提交贡献、grants 与快照
-    H->>N: 分发 session_start
-    H-->>S: 新 generation 活跃
+    S->>H: prepare_reload(specs, candidate_host_caps)
+    H->>N: 单次加载候选 generation + 暂存 grants 与 ScopedUiService
+    H-->>S: PreparedReload（持有 reload_lock 与候选贡献）
+    S->>S: 合并候选资源、校验 provider 与 agent 重建
+    alt 任一校验失败
+        S->>H: abort_reload(prepared)
+        H->>N: 终止候选 VM / RPC 进程组、丢弃暂存 UI
+        H-->>S: Err(LoomError) — 旧 generation 与旧资源完好保留
+    else 校验通过
+        S->>H: commit_reload(prepared)
+        H->>O: session_shutdown(Reload)、排空 bus、取消旧 job、shutdown
+        H->>R: 原子切换 generation、grants 与暂存 UI
+        H->>N: 分发 session_start
+        H-->>S: 新 generation 活跃
+    end
 ```
 
 失败语义：
 
-- 阶段 1 的候选错误按 `ReloadPolicy` 决定整体失败或部分加载，错误进入 `extension_infos` 与诊断，不静默吞掉；
-- 阶段 3 若候选加载失败，旧 generation 必须继续活跃（当前实现会重置为空 generation，属于待修复缺陷）；
-- 旧 generation 的 `session_shutdown` 在仍持锁时执行，新 generation 的 `session_start` 在提交后执行，嵌套回调共享外层 deadline；
+- `prepare_reload` 阶段的候选错误按 `ReloadPolicy` 决定整体失败或部分加载，错误进入 `extension_infos` 与诊断并经 `Result` 向上返回（不再吞为 `reloaded = false`）；
+- 提交前任一步失败（包括候选资源合并、provider 选择或 agent 重建）均调用 `abort_reload(prepared).await` 终止候选进程/VM 并丢弃暂存 UI/grants，**旧 generation、旧资源、`host_capabilities` 与 `package_subagents` 完好保留**；
+- 旧 generation 的 `session_shutdown` 在 `commit_reload` 持锁期间执行，新 generation 的 `session_start` 在提交后执行，嵌套回调共享外层 deadline；
+- 独立资源重载（`RuntimeSession::reload_resources()` 与 `resource/reload` RPC）无需重启扩展宿主，且在无扩展宿主时同样可用；
 - 会话切换/新会话通过 `SessionMutation` 否决式校验后执行 `clear_session` 与 `SessionStart::Switch`；fork 与树导航遵守 mutation hooks 的否决。
 
 ### 7.2 Reload、撤销与目录代次
@@ -397,8 +402,9 @@ sequenceDiagram
 安全与完整性规则：
 
 - 归档限制条目数、解压大小与流式上限，拒绝符号链接/硬链接、`..` 与绝对路径；
-- `validate_package` 拒绝包内任意符号链接，校验 manifest、API 版本、宿主兼容、入口为普通文件与可选摘要、配置 schema 文件、声明的资源文件与能力授予；
-- 资产树以排序后的相对路径与内容哈希计算固定摘要（`loom-package-tree-digest-v1`）；
+- `validate_package` 拒绝包内任意符号链接，校验 manifest、API 版本、宿主兼容、代码包的入口普通文件与可选摘要、配置 schema 文件、声明的资源文件（禁用技能时跳过）与能力授予；
+- 纯资源包（声明 `skills`、`prompts`、`themes` 或 `subagents`，无 `entry` 且无 `runtime`）自动跳过 Lua/RPC 扩展发现与 `LuaPackageValidator`，即使禁用扩展宿主也能正常发现与 reload；
+- `package_tree_manifest(root)` 在单遍遍历中同时计算固定树摘要（`loom-package-tree-digest-v1`）与逐文件小写 SHA-256 映射（`BTreeMap<rel_path, sha256>`，不改变 `LOCKFILE_VERSION = 1`）；已验证 lockfile 包（`linked: false`）将这些逐文件哈希绑定至技能 `FileIntegrity`，在读取与 bundle 列表阶段以 O(文件大小) 复核完整性；
 - 发现阶段只加载 lockfile 中摘要与 manifest 身份都验证通过的条目；被篡改或未锁定的目录跳过并产生诊断；格式错误的 lockfile 对相应作用域失败关闭；
 - provenance 是摘要绑定的结构元数据，不授予能力；签名/证明验证通过可注入的 `ProvenanceVerifier` 完成。
 
@@ -434,9 +440,9 @@ sequenceDiagram
   -> loom-packages 校验 manifest、摘要、config schema 与宿主能力
   -> lockfile 记录 source_origin、能力、摘要、依赖与 provenance
   -> 会话 reload：包发现源产出 ExtensionLoadSpec（Package origin）
-  -> CompositeExtensionHost 阶段 1：RPC 握手，声明贡献，能力求交
-  -> 阶段 2：quiesce 旧 generation
-  -> 阶段 3：提交贡献 + router grants + 快照，随后 session_start
+  -> CompositeExtensionHost prepare_reload：RPC 握手、声明贡献、能力求交与暂存 UI 隔离
+  -> 运行时校验候选资源合并、provider 选择与 agent 重建
+  -> CompositeExtensionHost commit_reload：quiesce 旧 generation、原子提交贡献 + router grants + 快照，随后 session_start
   -> 模型调用 acme.search 工具
   -> preflight：参数校验；PermissionRequest 携带 origin/generation
   -> 规则判定 ask -> 持久化 SuspensionRecord（参数摘要、generation）
@@ -462,15 +468,15 @@ sequenceDiagram
 
 ### 11.1 Native、Lua 与 RPC
 
-- **Native Rust**：编译期 `NativeExtension` 通过 `StaticRustAdapter` 注册，接收类型化 context；加载时校验 manifest、能力、同意与工具只读一致性。内置能力经宿主 `BuiltinPolicy` 参与替换/禁用；将 `loom-coding-agent` 内置贡献体经 `StaticRustAdapter` 迁入 `NativeExtension` 属于 **Deferred / Future Track**（[系统优化计划 §6](system-optimization-plan.md#6-延后--未来轨道)）。
-- **Lua**：每扩展独立 OS 线程 + current-thread Tokio runtime + `LocalSet` + 独立 `mlua::Lua` VM，无共享可变全局；指令计数 hook 执行 deadline/shutdown/cancel；宿主服务桥把调用投递到 actor mailbox 并在剩余 deadline 内等待；入口路径拒绝符号链接与逃逸；`runtime` 必须缺省或为 `lua`，`api_version` 必须精确匹配；发现顺序为用户 `<config_dir>/extensions`、受信项目扩展目录与显式包目录，松散 `.lua` 文件获得宿主全部能力并合成 manifest（仅开发场景）；`depends_on`/`order` 存在时拓扑排序。
-- **RPC**：`manifest.runtime_config` 解析启动规格（命令、参数、环境、cwd、消息/超时/启动/关闭/stderr 上限）；宿主到扩展走 `initialize`（协议版本、扩展 id、generation、能力、config、workspace、scope、preview）与 `tool/call`、`command/call`、`hook/call`、`middleware/model_call`、`rpc/call`、`lifecycle/notify`、`bus/deliver`、`shutdown`；扩展回宿主走 `service/invoke`（宿主忽略插件提供的 scope/identity，从调用表恢复权威值）、`tool/progress`、`log`、`notify`。`initialize` 声明贡献与事件；声明非空贡献时校验能力。不支持的点位在握手时拒绝；支持集合与 Lua/原生对齐（当前仅 8 个 hook、仅 `model_call` middleware、缺 resource/subagent/session-mutation 与 `Block`，属于待补齐缺口）。
+- **Native Rust**：编译期 `NativeExtension` 通过 `StaticRustAdapter` 注册，接收类型化 context；加载时校验 manifest、必需与 `optional_requires` 能力授予、同意、贡献与工具只读一致性。内置能力经宿主 `BuiltinPolicy` 参与替换/禁用；将 `loom-coding-agent` 内置贡献体经 `StaticRustAdapter` 迁入 `NativeExtension` 属于 **Deferred / Future Track**（[系统优化计划 §6](system-optimization-plan.md#6-延后--未来轨道)）。
+- **Lua**：每扩展独立 OS 线程 + current-thread Tokio runtime + `LocalSet` + 独立 `mlua::Lua` VM，无共享可变全局；指令计数 hook 执行 deadline/shutdown/cancel；宿主服务桥把调用投递到 actor mailbox 并在剩余 deadline 内等待；入口路径拒绝符号链接与逃逸；`runtime` 必须缺省或为 `lua`，`api_version` 必须精确匹配；纯资源包（无 `entry` 且无 `runtime`）被 Lua 发现与 `LuaPackageValidator` 跳过；尊重 `optional_requires` 授权；`loom.register_skill` 支持对齐的技能元数据（`license`、`compatibility`、`metadata`、`allowed_tools`、`disable_model_invocation`、`disable_slash_command`、`virtual_resources`）；发现顺序为用户 `<config_dir>/extensions`、受信项目扩展目录与显式包目录，松散 `.lua` 文件获得宿主全部能力并合成 manifest（仅开发场景）；`depends_on`/`order` 存在时拓扑排序。
+- **RPC**：`manifest.runtime_config` 解析启动规格（命令、参数、环境、cwd、消息/超时/启动/关闭/stderr 上限）；宿主到扩展走 `initialize`（协议版本、扩展 id、generation、能力、config、workspace、scope、preview）与 `tool/call`、`command/call`、`hook/call`、`middleware/model_call`、`middleware/tool_call`、`rpc/call`、`lifecycle/notify`、`bus/deliver`、`shutdown`；扩展回宿主走 `service/invoke`（宿主忽略插件提供的 scope/identity，从调用表恢复权威值）、`tool/progress`、`log`、`notify`。`AbiInitializeResult` 声明 tools、commands、hooks（`SUPPORTED_RPC_HOOKS` 共 10 个 hook，含 `resource_discovery`）、middleware（`model_call`、`tool_call`）、静态 `resources`（`RpcResourceSpec`，含对齐技能元数据与上限 64 条 / 64 KiB 的 `virtual_resources`）、自定义 RPC 方法与总线事件；所有非空贡献均执行能力检查（资源要求 `skill:register`/`template:register`/`theme:register` 或 `resource:register`，`resource_discovery` 要求 `hook:register`），不支持的点位在握手时拒绝。
 
 ### 11.2 版本与协议
 
 - `ABI_API_VERSION = 1`、`PROTOCOL_VERSION = 1`、lockfile 版本 1；未发布的线协议变更原地修订，不提升版本；已发布后只做加法（可选字段）。
 - `api_version` 与 `host_compat` 必须在三种适配器上一致执行；当前 native 适配器未校验版本范围，需补齐。
-- 协议层扩展面：`extension/list`、`extension/reload`、`extension/ui/show|update|close|resolve`、动态 `ext/<id>/<method>`、会话作用域的 `ui://` 资源、`SessionEvent::ExtensionState` 与快照重放；方法能力门控由 `BackendCapabilities` 协商。特权扩展方法需要执行身份与权限服务参与，而不是绕过策略。
+- 协议层扩展与资源面：`resource/reload`（不依赖 `BackendCapabilities::extensions`）、`extension/list`、`extension/reload`（返回 `{reloaded, diagnostics}` 并向上暴露错误而非吞掉）、`extension/ui/show|update|close|resolve`、动态 `ext/<id>/<method>`、会话作用域的 `ui://` 资源、`SessionEvent::ExtensionState`、transient `SessionEvent::CommandsChanged` 与快照重放；方法能力门控由 `BackendCapabilities` 协商。特权扩展方法需要执行身份与权限服务参与，而不是绕过策略。
 - 扩展 UUID 与资源清理随会话关闭、reload 或 fork 执行；描述符与资源按会话隔离，跨扩展 `ui://` 写入被拒绝。
 
 ### 11.3 次级宿主与可组合性
@@ -533,10 +539,10 @@ sequenceDiagram
 
 每项行为变更都先加入会失败的回归测试，并附次级宿主证明：
 
-1. **共享决策与能力分级。** 统一 Rust/Lua/RPC 的 hook 与 middleware serde 决策 schema；补齐数据面能力 token 与检查；补齐 RPC 对齐（全部支持点位、`Block`、复数键名、resource/subagent/session-mutation、`cancel_call_id` 与 `$/cancel`）；三种适配器统一执行 `api_version`/`host_compat`。
+1. **共享决策与能力分级。** 统一 Rust/Lua/RPC 的 hook 与 middleware serde 决策 schema；补齐数据面能力 token 与检查；补齐剩余 RPC 对齐项（`subagent`/`session-mutation` 与 `Block`，在已落地的 `resource_discovery` hook、静态 `resources`、`tool_call` middleware 与 `$/cancel` 基础上推进）；三种适配器统一执行 `api_version`/`host_compat`。
 2. **Per-call lease。** 在 `ServiceCall` 与适配器协议中引入不透明 lease 与显式 per-call 视图，替换 Lua `bound_scope`/RPC `active_scope` 与最深调用启发式，移除 root scope 回退。
 3. **目录代次与 `ContextEpoch`。** 在 C9 下，延迟/MCP 工具的首次激活尾部追加而不打开新的 `ContextEpoch`；reload、卸载、MCP 移除与任意活跃工具移除/变更/撤销提升 `catalog_generation` 并打开新 epoch；在途 turn 捕获 generation。
-4. **能力目录、reload 健壮性与 job 持久化。** 把 `bus:drain`、`ui:descriptor`、`turn:read` 与 `jobs:*` 纳入统一能力目录；修正 `loom-subagent` 中的过时能力名；候选加载失败时保留旧 generation；确保扩展 job 使用稳定的 `branch_id` 保证幂等，且绝不吞掉记录写入失败。
+4. **能力目录与 job 持久化。** 把 `bus:drain`、`ui:descriptor`、`turn:read` 与 `jobs:*` 纳入统一能力目录（在已落地的 `theme:register`、`PreparedReload` 回滚与 `extension/reload` 错误暴露基础上推进）；确保扩展 job 使用稳定的 `branch_id` 保证幂等，且绝不吞掉记录写入失败。
 5. **新服务接线。** 接入可选的 `loom-tasks` 任务服务（router + lease + 能力授予）与 `task.*` hooks；扩展 RPC 方法与特权命令走权限服务；Lua `request_context` 暴露 `ContextItem` 元数据；接入 `ChildExecutionSpec` 与返回信封。
 6. **文档与漂移清理。** 更新仍描述微内核前 API 的 `architecture.md`/README 段落，补上或移除不存在的测试引用，校准 proposed/implemented 状态标记。
 
