@@ -129,6 +129,7 @@ fn teamwork_caps() -> BTreeSet<String> {
         COMMAND_REGISTER,
         TOOL_REGISTER,
         HOOK_REGISTER,
+        loom_ext::abi::TOOL_INTERCEPT,
         EVENT_SUBSCRIBE,
         STATE_WRITE,
         SUBAGENT_REGISTER,
@@ -261,6 +262,7 @@ async fn bundled_teamwork_materializes_validates_and_registers_surface() {
             "command:register",
             "tool:register",
             "hook:register",
+            "tool:intercept",
             "event:subscribe",
             "state:write",
             "subagent:register",
@@ -689,6 +691,7 @@ async fn teamwork_two_phase_ownership_milestones_handoff_and_templates() {
         .flat_map(|e| e.hooks.iter())
         .next()
         .expect("before_tool_call hook registered")
+        .hook
         .clone();
 
     let mut worker_b_scope = AbiExecutionScope::root("sess-teamwork-1");
@@ -700,6 +703,7 @@ async fn teamwork_two_phase_ownership_milestones_handoff_and_templates() {
         .flat_map(|e| e.hooks.iter())
         .next()
         .expect("before_tool_call hook registered")
+        .hook
         .clone();
 
     let file_edit = ToolAnnotations {
@@ -937,6 +941,7 @@ async fn teamwork_allows_write_capable_bash_when_enabled() {
         .flat_map(|e| e.hooks.iter())
         .next()
         .unwrap()
+        .hook
         .clone();
 
     let bash_ann = ToolAnnotations {

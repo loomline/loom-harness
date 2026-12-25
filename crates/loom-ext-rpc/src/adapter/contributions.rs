@@ -258,6 +258,7 @@ impl Tool for RpcAbiTool {
 pub(crate) struct RpcAbiCommand {
     transport: RpcAsyncTransport,
     spec: RichCommandSpec,
+    bound_lease: Option<CallLease>,
     next_call_id: AtomicU64,
 }
 
@@ -266,6 +267,16 @@ impl RpcAbiCommand {
         Self {
             transport,
             spec,
+            bound_lease: None,
+            next_call_id: AtomicU64::new(1),
+        }
+    }
+
+    pub(crate) fn with_lease(&self, lease: Option<CallLease>) -> Self {
+        Self {
+            transport: self.transport.clone(),
+            spec: self.spec.clone(),
+            bound_lease: lease,
             next_call_id: AtomicU64::new(1),
         }
     }
@@ -288,7 +299,7 @@ impl AbiCommand for RpcAbiCommand {
             call_id: call_id.clone(),
             command: self.spec.name.clone(),
             args: args.to_string(),
-            call_lease: None,
+            call_lease: self.bound_lease.clone(),
             execution: None,
             scope: ctx.scope,
         };

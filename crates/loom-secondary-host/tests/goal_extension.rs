@@ -309,6 +309,7 @@ impl NativeExtension for GoalExtension {
             requires: vec![
                 TOOL_REGISTER.to_string(),
                 HOOK_REGISTER.to_string(),
+                loom_ext::abi::PROMPT_MODIFY.to_string(),
                 COMMAND_REGISTER.to_string(),
                 STATE_WRITE.to_string(),
                 TURN_REQUEST.to_string(),
@@ -331,7 +332,12 @@ impl NativeExtension for GoalExtension {
         router: Arc<dyn HostServiceRouter>,
     ) -> Result<ExtensionContribution, LoomError> {
         let mut contrib = ExtensionContribution::new(GOAL_EXTENSION_ID, self.origin());
-        contrib.hooks.push(Arc::new(GoalPromptHook));
+        contrib
+            .hooks
+            .push(loom_ext::abi::HookContribution::for_point(
+                loom_core::HookPoint::PromptAssemble,
+                Arc::new(GoalPromptHook),
+            ));
         for kind in [
             GoalToolKind::Create,
             GoalToolKind::Get,

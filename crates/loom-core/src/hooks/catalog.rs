@@ -30,7 +30,7 @@ pub enum HookFailurePolicy {
 }
 
 /// Closed catalog of hook points across the harness lifecycle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum HookPoint {
     #[serde(rename = "input.transform")]
     InputTransform,
@@ -121,6 +121,52 @@ pub enum HookPoint {
 }
 
 impl HookPoint {
+    pub const ALL: &[Self] = &[
+        Self::InputTransform,
+        Self::InputClaim,
+        Self::RunStart,
+        Self::RunBeforeSettle,
+        Self::RunSettled,
+        Self::RunEnd,
+        Self::TurnStart,
+        Self::TurnEnd,
+        Self::PromptAssemble,
+        Self::ContextTransform,
+        Self::ContextInject,
+        Self::ModelConvert,
+        Self::ModelSelect,
+        Self::ModelThinking,
+        Self::ModelHeaders,
+        Self::ModelRequest,
+        Self::ModelResponse,
+        Self::ModelCallStart,
+        Self::ModelCallEnd,
+        Self::ModelAttemptStart,
+        Self::ModelAttemptEnd,
+        Self::ToolLoadout,
+        Self::ToolBefore,
+        Self::ToolAfter,
+        Self::ToolProgress,
+        Self::ToolStart,
+        Self::ToolEnd,
+        Self::CompactBefore,
+        Self::CompactSummary,
+        Self::CompactAfter,
+        Self::CompactFailed,
+        Self::SessionBeforeSwitch,
+        Self::SessionBeforeFork,
+        Self::SessionBeforeTree,
+        Self::SessionStart,
+        Self::SessionShutdown,
+        Self::SubagentSpawned,
+        Self::SubagentProgress,
+        Self::SubagentEnded,
+        Self::TaskSpawned,
+        Self::TaskProgress,
+        Self::TaskEnded,
+        Self::CustomEmit,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InputTransform => "input.transform",

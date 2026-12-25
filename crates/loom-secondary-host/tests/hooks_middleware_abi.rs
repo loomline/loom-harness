@@ -612,3 +612,146 @@ async fn extension_jobs_fail_closed_on_store_errors_and_skip_scans_when_disabled
         RuntimeHooks::default(),
     );
 }
+
+#[tokio::test]
+async fn secondary_host_enforces_hook_points_data_plane_caps_and_single_load_reload() {
+    struct UndeclaredMethodHook {
+        before_tool_calls: AtomicUsize,
+        turn_end_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Hook for UndeclaredMethodHook {
+        async fn before_tool_call(
+            &self,
+            _call: &mut ToolCallPayload,
+        ) -> Result<ToolGate, LoomError> {
+            self.before_tool_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolGate::AbortRun {
+                reason: "must never fire".to_string(),
+            })
+        }
+
+        async fn on_turn_end(
+            &self,
+            _turn: usize,
+            _continuation_active: bool,
+        ) -> Result<TurnEndAction, LoomError> {
+            self.turn_end_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(TurnEndAction::default())
+        }
+    }
+
+    struct HookOnlyExt {
+        id: String,
+        requires: Vec<String>,
+        hook: Arc<UndeclaredMethodHook>,
+        point: HookPoint,
+    }
+
+    #[async_trait]
+    impl NativeExtension for HookOnlyExt {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn origin(&self) -> ExtensionOrigin {
+            ExtensionOrigin::extension(&self.id)
+        }
+
+        fn manifest(&self) -> AbiManifest {
+            AbiManifest {
+                id: self.id.clone(),
+                name: self.id.clone(),
+                version: "1.0.0".to_string(),
+                api_version: ABI_API_VERSION,
+                runtime: Some("native".to_string()),
+                requires: self.requires.clone(),
+                ..AbiManifest::default()
+            }
+        }
+
+        fn build_contributions(
+            &self,
+            _router: Arc<dyn HostServiceRouter>,
+        ) -> Result<ExtensionContribution, LoomError> {
+            let mut c = ExtensionContribution::new(&self.id, self.origin());
+            c.hooks.push(loom_ext::abi::HookContribution::for_point(
+                self.point,
+                self.hook.clone(),
+            ));
+            Ok(c)
+        }
+    }
+
+    let hook = Arc::new(UndeclaredMethodHook {
+        before_tool_calls: AtomicUsize::new(0),
+        turn_end_calls: AtomicUsize::new(0),
+    });
+    let adapter = Arc::new(StaticRustAdapter::new());
+    adapter.register(Arc::new(HookOnlyExt {
+        id: "turn-only".to_string(),
+        requires: vec![loom_ext::abi::HOOK_REGISTER.to_string()],
+        hook: hook.clone(),
+        point: HookPoint::TurnEnd,
+    }));
+    adapter.register(Arc::new(HookOnlyExt {
+        id: "missing-model-req".to_string(),
+        requires: vec![loom_ext::abi::HOOK_REGISTER.to_string()],
+        hook: hook.clone(),
+        point: HookPoint::ModelRequest,
+    }));
+
+    let host = CompositeExtensionHost::builder()
+        .with_adapter(adapter.clone())
+        .with_capabilities([loom_ext::abi::HOOK_REGISTER, loom_ext::abi::MODEL_REQUEST])
+        .build();
+    let source = InMemoryExtensionSource::new(adapter.extension_specs());
+    let report = host
+        .load(&source, AbiExecutionScope::root("sec-dp"))
+        .await
+        .unwrap();
+
+    // `missing-model-req` rejected because it declared ModelRequest without `model:request`.
+    assert!(report.load_errors.iter().any(|e| {
+        e.extension_id == "missing-model-req" && e.message.contains(loom_ext::abi::MODEL_REQUEST)
+    }));
+
+    // `turn-only` loaded and wrapped in FilteredPointHook so undeclared `before_tool_call` is a no-op.
+    let contrib = host
+        .contributions()
+        .hooks()
+        .next()
+        .expect("turn-only hook")
+        .clone();
+    assert_eq!(contrib.registration.point, Some(HookPoint::TurnEnd));
+    let mut payload = ToolCallPayload {
+        call_id: "c1".to_string(),
+        tool_name: "probe".to_string(),
+        arguments: json!({}),
+        cancel: CancellationToken::new(),
+        spec: loom_core::ToolSpec {
+            name: "probe".to_string(),
+            description: String::new(),
+            parameters: json!({ "type": "object" }),
+            timeout: None,
+            execution_mode: loom_core::ExecutionMode::Parallel,
+            exposure: loom_core::ToolExposure::Direct,
+            namespace: None,
+            default_active: true,
+            annotations: loom_core::ToolAnnotations::default(),
+            result_compactability: loom_core::ResultCompactability::Default,
+        },
+        origin: None,
+        namespace: None,
+        exposure: loom_core::ToolExposure::Direct,
+        annotations: loom_core::ToolAnnotations::default(),
+    };
+    assert!(matches!(
+        contrib.hook.before_tool_call(&mut payload).await.unwrap(),
+        ToolGate::Allow
+    ));
+    contrib.hook.on_turn_end(1, false).await.unwrap();
+    assert_eq!(hook.before_tool_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(hook.turn_end_calls.load(Ordering::SeqCst), 1);
+}

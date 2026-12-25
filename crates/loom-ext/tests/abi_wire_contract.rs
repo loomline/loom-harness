@@ -1,12 +1,15 @@
 use loom_core::{
-    CancellationToken, ContentBlock, ErrorKind, ErrorPhase, ExecutionMode, ExecutionRef, Message,
-    ToolAnnotations, ToolCallPayload, ToolExposure, ToolOrigin, ToolResult, ToolSpec,
+    CancellationToken, ContentBlock, ErrorKind, ErrorPhase, ExecutionMode, ExecutionRef, HookPoint,
+    Message, ModelParams, ModelSelectionAction, ToolAnnotations, ToolCallPayload, ToolDescriptor,
+    ToolExposure, ToolLoadout, ToolOrigin, ToolResult, ToolSpec,
 };
 use loom_ext::abi::{
     AbiExecutionScope, AbiExecutionView, CONTEXT_READ, CallLease, CallLeaseClaims,
     HostCapabilities, MODEL_REQUEST, ModelCallDecision, ModelRequestPatch, PROMPT_MODIFY,
-    STANDARD_CAPABILITIES, ServiceCall, ServiceError, TOOL_INTERCEPT, ToolCallDecision, WireError,
-    WireToolCallPayload, WireToolResult,
+    RuntimeSupportMatrix, STANDARD_CAPABILITIES, ServiceCall, ServiceError,
+    SessionMutationDecision, TOOL_INTERCEPT, ToolCallDecision, WireError, WireModelSelectionAction,
+    WireSessionMutationDecision, WireToolCallPayload, WireToolLoadoutPatch, WireToolResult,
+    required_data_plane_capability,
 };
 use serde_json::json;
 
@@ -178,4 +181,135 @@ fn shared_middleware_decisions_and_tool_payload_roundtrip() {
         wire
     );
     let _ = ContentBlock::text("ok");
+}
+
+#[test]
+fn wire_selection_loadout_and_session_mutation_roundtrip_and_convert() {
+    let sel_replace = ModelSelectionAction::Replace {
+        provider: Some("anthropic".to_string()),
+        model: Some("claude-sonnet".to_string()),
+        params: Some(ModelParams::default()),
+    };
+    let wire_sel = WireModelSelectionAction::from_action(&sel_replace);
+    let sel_json = serde_json::to_value(&wire_sel).unwrap();
+    assert_eq!(sel_json["action"], json!("replace"));
+    let decoded_sel: WireModelSelectionAction = serde_json::from_value(sel_json).unwrap();
+    assert_eq!(decoded_sel.into_action(), sel_replace);
+
+    let wire_reject = WireModelSelectionAction::from(ModelSelectionAction::Reject("no".into()));
+    let rej_json = serde_json::to_value(&wire_reject).unwrap();
+    assert_eq!(rej_json["action"], json!("reject"));
+    assert_eq!(
+        ModelSelectionAction::from(
+            serde_json::from_value::<WireModelSelectionAction>(rej_json).unwrap()
+        ),
+        ModelSelectionAction::Reject("no".into())
+    );
+
+    let desc = |name: &str, exposure: ToolExposure, ns: Option<&str>| ToolDescriptor {
+        name: name.to_string(),
+        description: String::new(),
+        namespace: ns.map(str::to_string),
+        exposure,
+        origin: ToolOrigin::Builtin,
+        groups: Vec::new(),
+        default_active: exposure == ToolExposure::Direct,
+        read_only: true,
+        annotations: ToolAnnotations::default(),
+    };
+    let before = ToolLoadout::new(
+        vec![
+            desc("direct_a", ToolExposure::Direct, None),
+            desc("def_b", ToolExposure::Deferred, Some("ns")),
+            desc("direct_c", ToolExposure::Direct, Some("drop")),
+        ],
+        Vec::new(),
+    );
+    let mut after = before.clone();
+    let patch = WireToolLoadoutPatch {
+        enable: vec!["def_b".to_string()],
+        disable: vec!["direct_c".to_string()],
+        allow_only: Some(vec!["direct_a".to_string(), "def_b".to_string()]),
+        deny_namespace: Vec::new(),
+        activate_namespace: Vec::new(),
+    };
+    let patch_json = serde_json::to_value(&patch).unwrap();
+    let decoded_patch: WireToolLoadoutPatch = serde_json::from_value(patch_json).unwrap();
+    decoded_patch.apply_to(&mut after);
+    assert!(after.is_active("direct_a"));
+    assert!(after.is_active("def_b"));
+    assert!(!after.is_available("direct_c"));
+    let diff = WireToolLoadoutPatch::from_loadout_changes(&before, &after);
+    assert_eq!(diff.enable, vec!["def_b".to_string()]);
+    assert_eq!(diff.disable, vec!["direct_c".to_string()]);
+    assert_eq!(
+        diff.allow_only,
+        Some(vec!["def_b".to_string(), "direct_a".to_string()])
+    );
+
+    let veto = SessionMutationDecision::Veto("busy".to_string());
+    let wire_veto = WireSessionMutationDecision::from_decision(&veto);
+    let veto_json = serde_json::to_value(&wire_veto).unwrap();
+    assert_eq!(veto_json["action"], json!("veto"));
+    assert_eq!(
+        serde_json::from_value::<WireSessionMutationDecision>(veto_json)
+            .unwrap()
+            .into_decision(),
+        veto
+    );
+    assert_eq!(
+        WireSessionMutationDecision::from(SessionMutationDecision::Continue).into_decision(),
+        SessionMutationDecision::Continue
+    );
+}
+
+#[test]
+fn data_plane_capability_mapping_and_support_matrix_checks() {
+    assert_eq!(
+        required_data_plane_capability(HookPoint::ContextTransform),
+        Some(CONTEXT_READ)
+    );
+    assert_eq!(
+        required_data_plane_capability(HookPoint::ContextInject),
+        Some(CONTEXT_READ)
+    );
+    assert_eq!(
+        required_data_plane_capability(HookPoint::ModelConvert),
+        Some(CONTEXT_READ)
+    );
+    assert_eq!(
+        required_data_plane_capability(HookPoint::PromptAssemble),
+        Some(PROMPT_MODIFY)
+    );
+    assert_eq!(
+        required_data_plane_capability(HookPoint::ModelRequest),
+        Some(MODEL_REQUEST)
+    );
+    assert_eq!(
+        required_data_plane_capability(HookPoint::ToolBefore),
+        Some(TOOL_INTERCEPT)
+    );
+    assert_eq!(
+        required_data_plane_capability(HookPoint::ToolAfter),
+        Some(TOOL_INTERCEPT)
+    );
+    assert_eq!(
+        required_data_plane_capability(HookPoint::ToolLoadout),
+        Some(TOOL_INTERCEPT)
+    );
+    assert_eq!(required_data_plane_capability(HookPoint::TurnEnd), None);
+    assert_eq!(required_data_plane_capability(HookPoint::RunStart), None);
+
+    let full = RuntimeSupportMatrix::full();
+    assert!(full.supports_hook(HookPoint::ModelRequest));
+    assert!(full.check_capability(MODEL_REQUEST).is_ok());
+
+    let restricted = RuntimeSupportMatrix {
+        supports_providers: false,
+        unsupported_capabilities: [MODEL_REQUEST.to_string()].into_iter().collect(),
+        ..RuntimeSupportMatrix::default()
+    };
+    assert!(restricted.check_capability("provider:register").is_err());
+    assert!(restricted.check_capability(MODEL_REQUEST).is_err());
+    assert!(restricted.check_capability("tool:register").is_ok());
 }

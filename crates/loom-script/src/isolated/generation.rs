@@ -1,5 +1,6 @@
 //! Live generation lifecycle and bus dispatch for [`LuaRuntimeAdapter`](super::LuaRuntimeAdapter).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -80,6 +81,19 @@ impl AdapterGeneration for LuaAdapterGeneration {
         set
     }
 
+    fn with_call_leases(
+        &self,
+        scope: AbiExecutionScope,
+        leases: &BTreeMap<String, CallLease>,
+    ) -> ExtensionContributionSet {
+        let mut set = ExtensionContributionSet::new();
+        for entry in &self.vms {
+            let lease = leases.get(&entry.extension_id).cloned();
+            set.push(entry.build_contribution_with_lease(Some(scope.clone()), lease));
+        }
+        set
+    }
+
     fn take_runtime_errors(&self) -> Vec<ExtensionLoadError> {
         let mut errors = Vec::new();
         for entry in &self.vms {
@@ -99,6 +113,46 @@ impl AdapterGeneration for LuaAdapterGeneration {
         event: LifecycleEvent,
         scope: AbiExecutionScope,
     ) -> Result<(), LoomError> {
+        self.dispatch_lifecycle_inner(event, scope, None).await
+    }
+
+    async fn dispatch_lifecycle_with_leases(
+        &self,
+        event: LifecycleEvent,
+        scope: AbiExecutionScope,
+        leases: &BTreeMap<String, CallLease>,
+    ) -> Result<(), LoomError> {
+        self.dispatch_lifecycle_inner(event, scope, Some(leases))
+            .await
+    }
+
+    async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError> {
+        self.dispatch_bus_inner(envelope, None).await
+    }
+
+    async fn dispatch_bus_with_leases(
+        &self,
+        envelope: BusEnvelope,
+        leases: &BTreeMap<String, CallLease>,
+    ) -> Result<(), LoomError> {
+        self.dispatch_bus_inner(envelope, Some(leases)).await
+    }
+
+    async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
+        for entry in &self.vms {
+            entry.vm.shutdown(grace).await;
+        }
+        Ok(())
+    }
+}
+
+impl LuaAdapterGeneration {
+    async fn dispatch_lifecycle_inner(
+        &self,
+        event: LifecycleEvent,
+        scope: AbiExecutionScope,
+        leases: Option<&BTreeMap<String, CallLease>>,
+    ) -> Result<(), LoomError> {
         let (kind, base_payload) = lifecycle_to_payload(&event);
         let clear_ephemeral = matches!(
             event,
@@ -108,6 +162,7 @@ impl AdapterGeneration for LuaAdapterGeneration {
             }
         );
         for entry in &self.vms {
+            let lease = leases.and_then(|map| map.get(&entry.extension_id).cloned());
             if clear_ephemeral {
                 let _ = entry.vm.clear_ephemeral();
             }
@@ -121,7 +176,10 @@ impl AdapterGeneration for LuaAdapterGeneration {
                     apply_scope_payload(map, &scope);
                 }
                 if kind == IsolatedLifecycleKind::ExtensionInputResult {
-                    if let Err(error) = entry.vm.enqueue_invoke(key.clone(), payload, scope.clone())
+                    if let Err(error) =
+                        entry
+                            .vm
+                            .enqueue_invoke(key.clone(), payload, scope.clone(), lease.clone())
                     {
                         entry
                             .vm
@@ -131,10 +189,11 @@ impl AdapterGeneration for LuaAdapterGeneration {
                 }
                 match entry
                     .vm
-                    .invoke(
+                    .invoke_with_lease(
                         key.clone(),
                         payload,
                         scope.clone(),
+                        lease.clone(),
                         CancellationToken::new(),
                     )
                     .await
@@ -145,6 +204,8 @@ impl AdapterGeneration for LuaAdapterGeneration {
                             &self.vms,
                             self.generation,
                             &scope,
+                            lease.clone(),
+                            leases,
                             reply,
                         )
                         .await
@@ -164,7 +225,11 @@ impl AdapterGeneration for LuaAdapterGeneration {
         Ok(())
     }
 
-    async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError> {
+    async fn dispatch_bus_inner(
+        &self,
+        envelope: BusEnvelope,
+        leases: Option<&BTreeMap<String, CallLease>>,
+    ) -> Result<(), LoomError> {
         let mut payload = Map::new();
         apply_scope_payload(&mut payload, &envelope.scope);
         payload.insert("type".to_string(), json!("bus"));
@@ -174,16 +239,18 @@ impl AdapterGeneration for LuaAdapterGeneration {
         payload.insert("generation".to_string(), json!(envelope.generation));
         let payload = JsonValue::Object(payload);
         for entry in &self.vms {
+            let lease = leases.and_then(|map| map.get(&entry.extension_id).cloned());
             for (topic, key) in &entry.bus {
                 if topic != &envelope.topic {
                     continue;
                 }
                 if let Err(error) = entry
                     .vm
-                    .invoke(
+                    .invoke_with_lease(
                         key.clone(),
                         payload.clone(),
                         envelope.scope.clone(),
+                        lease.clone(),
                         CancellationToken::new(),
                     )
                     .await
@@ -194,13 +261,6 @@ impl AdapterGeneration for LuaAdapterGeneration {
         }
         Ok(())
     }
-
-    async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
-        for entry in &self.vms {
-            entry.vm.shutdown(grace).await;
-        }
-        Ok(())
-    }
 }
 
 async fn forward_settled_continue(
@@ -208,6 +268,8 @@ async fn forward_settled_continue(
     all_vms: &[LoadedVmHandlers],
     generation: u64,
     scope: &AbiExecutionScope,
+    entry_lease: Option<CallLease>,
+    all_leases: Option<&BTreeMap<String, CallLease>>,
     reply: LuaReply,
 ) -> Result<(), String> {
     if reply.is_pass() {
@@ -248,6 +310,7 @@ async fn forward_settled_continue(
         emit_settled_refusal(
             all_vms,
             scope,
+            all_leases,
             "",
             loom_ext::abi::InputRefusal::Terminal(loom_ext::abi::TerminalRefusal::InvalidInput),
         );
@@ -270,7 +333,7 @@ async fn forward_settled_continue(
         service: SERVICE_INPUT_ADMISSION.to_string(),
         method: "request_input".to_string(),
         params: params_value,
-        lease: None,
+        lease: entry_lease,
     };
     match router.invoke(call).await {
         Ok(_) => Ok(()),
@@ -278,6 +341,7 @@ async fn forward_settled_continue(
             emit_settled_refusal(
                 all_vms,
                 scope,
+                all_leases,
                 &key,
                 loom_ext::abi::InputRefusal::Terminal(
                     loom_ext::abi::TerminalRefusal::CapabilityDenied,
@@ -292,6 +356,7 @@ async fn forward_settled_continue(
 fn emit_settled_refusal(
     all_vms: &[LoadedVmHandlers],
     scope: &AbiExecutionScope,
+    leases: Option<&BTreeMap<String, CallLease>>,
     request_id: &str,
     refusal: loom_ext::abi::InputRefusal,
 ) {
@@ -302,6 +367,7 @@ fn emit_settled_refusal(
     };
     let (_, base_payload) = lifecycle_to_payload(&event);
     for vm_entry in all_vms {
+        let lease = leases.and_then(|map| map.get(&vm_entry.extension_id).cloned());
         for (kind, event_name, key) in &vm_entry.lifecycle {
             if *kind != IsolatedLifecycleKind::ExtensionInputResult {
                 continue;
@@ -311,9 +377,10 @@ fn emit_settled_refusal(
                 map.insert("type".to_string(), json!(event_name));
                 apply_scope_payload(map, scope);
             }
-            if let Err(error) = vm_entry
-                .vm
-                .enqueue_invoke(key.clone(), payload, scope.clone())
+            if let Err(error) =
+                vm_entry
+                    .vm
+                    .enqueue_invoke(key.clone(), payload, scope.clone(), lease.clone())
             {
                 vm_entry
                     .vm

@@ -545,7 +545,8 @@ pub(crate) fn derive_child_context_for_run(
         Some(scoped) => {
             let mut extension_hooks = HookRegistry::new();
             for hook in scoped.hooks() {
-                extension_hooks.add(Arc::clone(hook));
+                extension_hooks
+                    .add_with_registration(Arc::clone(&hook.hook), hook.registration.clone());
             }
             let middlewares = scoped
                 .middlewares()

@@ -613,7 +613,8 @@ impl RuntimeSession {
                 external_tools.push((Arc::clone(&tool.tool), tool.to_tool_origin()));
             }
             for hook in contributions.hooks() {
-                merged_hooks.add(Arc::clone(hook));
+                merged_hooks
+                    .add_with_registration(Arc::clone(&hook.hook), hook.registration.clone());
             }
             for middleware in contributions.middlewares() {
                 extension_middlewares.push(MiddlewareLayer::new(

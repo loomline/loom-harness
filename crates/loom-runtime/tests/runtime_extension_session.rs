@@ -576,3 +576,201 @@ fn session_toolkit_injects_tool_search_for_tool_groups() {
             .all(|command| command.kind != CommandKind::Extension)
     );
 }
+
+#[tokio::test]
+async fn hook_contribution_metadata_stage_once_and_point_preserved_through_runtime_session() {
+    use async_trait::async_trait;
+    use loom_core::LoomError;
+
+    struct StageHook {
+        label: &'static str,
+        order: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    #[async_trait]
+    impl loom_core::Hook for StageHook {
+        async fn on_turn_end(
+            &self,
+            _turn: usize,
+            _continuation_active: bool,
+        ) -> Result<loom_core::TurnEndAction, LoomError> {
+            self.order.lock().unwrap().push(self.label);
+            Ok(loom_core::TurnEndAction::default())
+        }
+
+        async fn on_event(&self, _event: &loom_core::HookEvent) -> Result<(), LoomError> {
+            self.order.lock().unwrap().push("unexpected-event");
+            Ok(())
+        }
+    }
+
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let late = loom_ext::abi::HookContribution::new(
+        Arc::new(StageHook {
+            label: "late",
+            order: order.clone(),
+        }),
+        loom_core::HookRegistration::new("late")
+            .with_stage(loom_core::HookRegistration::STAGE_LATE)
+            .with_point(loom_core::HookPoint::TurnEnd),
+        [loom_core::HookPoint::TurnEnd],
+    );
+    let early_once = loom_ext::abi::HookContribution::new(
+        Arc::new(StageHook {
+            label: "early-once",
+            order: order.clone(),
+        }),
+        loom_core::HookRegistration::new("early-once")
+            .with_stage(loom_core::HookRegistration::STAGE_EARLY)
+            .with_once(true)
+            .with_point(loom_core::HookPoint::TurnEnd),
+        [loom_core::HookPoint::TurnEnd],
+    );
+
+    let ext = Arc::new(
+        TestExt::new("meta-ext")
+            .with_hook_contribution(late)
+            .with_hook_contribution(early_once),
+    );
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
+    let env = TestEnv::new();
+    let session = start_with(
+        &env,
+        bypass_config("gpt-4o-mini"),
+        empty_provider(),
+        RuntimeHooks::new(),
+        optioned(&env).with_extension_host_spec(spec_with(adapter, source)),
+    );
+
+    // Non-matching point does not invoke hook or burn `once`.
+    session
+        .hooks()
+        .emit(&loom_core::HookEvent::TurnStart { turn: 1 })
+        .await
+        .unwrap();
+    assert!(order.lock().unwrap().is_empty());
+
+    // First TurnEnd dispatches in `(stage, seq)` order: early-once before late.
+    session.hooks().on_turn_end(1, false).await.unwrap();
+    assert_eq!(*order.lock().unwrap(), vec!["early-once", "late"]);
+
+    // Second TurnEnd skips consumed `early-once` and runs `late` again.
+    order.lock().unwrap().clear();
+    session.hooks().on_turn_end(2, false).await.unwrap();
+    assert_eq!(*order.lock().unwrap(), vec!["late"]);
+}
+
+#[tokio::test]
+async fn backend_call_extension_rpc_enforces_capability_and_mints_lease() {
+    use async_trait::async_trait;
+    use loom_app_server::SessionBackend;
+    use loom_core::LoomError;
+
+    struct EchoLeaseService;
+
+    #[async_trait]
+    impl loom_ext::abi::ServiceHandler for EchoLeaseService {
+        fn service_name(&self) -> &str {
+            "rpc-check"
+        }
+
+        fn required_capability(&self, _method: &str) -> Option<&str> {
+            None
+        }
+
+        async fn invoke(
+            &self,
+            call: loom_ext::abi::ServiceCall,
+        ) -> Result<serde_json::Value, loom_ext::abi::ServiceError> {
+            Ok(json!({
+                "has_lease": call.lease.is_some(),
+                "generation": call.generation,
+                "session_id": call.scope.session_id,
+                "params": call.params,
+            }))
+        }
+    }
+
+    struct RpcExt {
+        manifest: loom_ext::abi::AbiManifest,
+    }
+
+    #[async_trait]
+    impl loom_ext_host::NativeExtension for RpcExt {
+        fn id(&self) -> &str {
+            "rpc-ext"
+        }
+
+        fn origin(&self) -> loom_ext::abi::ExtensionOrigin {
+            loom_ext::abi::ExtensionOrigin::extension("rpc-ext")
+        }
+
+        fn manifest(&self) -> loom_ext::abi::AbiManifest {
+            self.manifest.clone()
+        }
+
+        fn build_contributions(
+            &self,
+            _router: Arc<dyn loom_ext::abi::HostServiceRouter>,
+        ) -> Result<loom_ext::abi::ExtensionContribution, LoomError> {
+            let mut contrib = loom_ext::abi::ExtensionContribution::new(
+                "rpc-ext",
+                loom_ext::abi::ExtensionOrigin::extension("rpc-ext"),
+            );
+            let handler = Arc::new(EchoLeaseService);
+            contrib
+                .rpc_methods
+                .push(loom_ext::abi::RpcMethodContribution::new(
+                    "rpc-ext",
+                    "ping",
+                    Some(loom_ext::abi::HOOK_REGISTER.to_string()),
+                    handler.clone(),
+                ));
+            contrib
+                .rpc_methods
+                .push(loom_ext::abi::RpcMethodContribution::new(
+                    "rpc-ext",
+                    "forbidden",
+                    Some("admin:missing".to_string()),
+                    handler,
+                ));
+            Ok(contrib)
+        }
+    }
+
+    let ext = Arc::new(RpcExt {
+        manifest: extension_support::ext_manifest(
+            "rpc-ext",
+            vec![loom_ext::abi::HOOK_REGISTER.to_string()],
+        ),
+    });
+    let adapter = Arc::new(RecordingAdapter::new(vec![ext]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
+    let env = TestEnv::new();
+    let session = start_with(
+        &env,
+        bypass_config("gpt-4o-mini"),
+        empty_provider(),
+        RuntimeHooks::new(),
+        optioned(&env).with_extension_host_spec(spec_with(adapter, source)),
+    );
+    let expected_session_id = session.session_id().to_string();
+    let mut backend = loom_runtime::RuntimeSessionBackend::new(session);
+
+    let ok = backend
+        .call_extension_rpc("ext/rpc-ext/ping", json!({ "v": 1 }))
+        .await
+        .unwrap();
+    assert_eq!(ok["has_lease"], json!(true));
+    assert_eq!(ok["generation"], json!(1));
+    assert_eq!(ok["session_id"], json!(expected_session_id));
+    assert_eq!(ok["params"], json!({ "v": 1 }));
+
+    let err = backend
+        .call_extension_rpc("ext/rpc-ext/forbidden", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, loom_core::ErrorKind::Permission);
+    assert!(err.message.contains("admin:missing"), "{}", err.message);
+}

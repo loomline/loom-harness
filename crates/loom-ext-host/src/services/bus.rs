@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use loom_core::LoomError;
 use loom_ext::abi::{
-    AbiExecutionScope, BusEnvelope, BusService, EVENT_PUBLISH, ServiceCall, ServiceError,
-    ServiceHandler,
+    AbiExecutionScope, BUS_DRAIN, BusEnvelope, BusService, EVENT_PUBLISH, ServiceCall,
+    ServiceError, ServiceHandler,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -188,7 +188,7 @@ impl ServiceHandler for LazyBusService {
     fn required_capability(&self, method: &str) -> Option<&str> {
         match method {
             "publish" => Some(EVENT_PUBLISH),
-            "drain" => Some("bus:drain"),
+            "drain" => Some(BUS_DRAIN),
             _ => None,
         }
     }

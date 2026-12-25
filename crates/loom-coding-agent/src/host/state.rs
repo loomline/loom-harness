@@ -695,7 +695,7 @@ impl CodingHostState {
                 let contributions = host.contributions();
                 let mut hooks = HookRegistry::new();
                 for hook in contributions.hooks() {
-                    hooks.add(Arc::clone(hook));
+                    hooks.add_with_registration(Arc::clone(&hook.hook), hook.registration.clone());
                 }
                 let middlewares = contributions
                     .middlewares()
@@ -796,7 +796,7 @@ impl CodingHostState {
             Some(contributions) => {
                 let mut hooks = HookRegistry::new();
                 for hook in contributions.hooks() {
-                    hooks.add(Arc::clone(hook));
+                    hooks.add_with_registration(Arc::clone(&hook.hook), hook.registration.clone());
                 }
                 let middlewares = contributions
                     .middlewares()

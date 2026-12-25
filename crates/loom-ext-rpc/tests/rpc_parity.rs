@@ -224,7 +224,7 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     );
 
     // Typed hooks: ToolCallPayload, ToolGate::{Rewrite, AbortRun, Ask, DenyToModel}, ToolResultAction::{Block, Replace}, Verdict, TurnEndAction, tool_loadout.
-    let hook = leased.hooks().next().unwrap().clone();
+    let hook = leased.hooks().next().unwrap().hook.clone();
 
     let mut rewrite_call = make_tool_payload("typed_rewrite");
     let gate = hook.before_tool_call(&mut rewrite_call).await.unwrap();

@@ -206,7 +206,7 @@ loom.register_middleware({
     assert_eq!(router.take(), vec![Some(lease)]);
 
     // Shared serde decisions in hooks.
-    let hook = leased.hooks().next().unwrap().clone();
+    let hook = leased.hooks().next().unwrap().hook.clone();
     assert_eq!(
         hook.before_tool_call(&mut tool_payload("abort_it"))
             .await

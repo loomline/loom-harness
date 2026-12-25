@@ -32,24 +32,25 @@ mod tests;
 
 pub use adapter::{
     AdapterGeneration, AdapterPreview, BusEnvelope, ExtensionLoadError, ExtensionLoadSpec,
-    ExtensionRuntimeInfo, LifecycleEvent, RuntimeAdapter, SessionShutdownReason,
-    SessionStartReason,
+    ExtensionRuntimeInfo, LifecycleEvent, MiddlewareKind, RuntimeAdapter, RuntimeSupportMatrix,
+    SessionShutdownReason, SessionStartReason,
 };
 pub use capability::{
-    ARTIFACTS_READ, ARTIFACTS_WRITE, BOARD_READ, BOARD_WRITE, CACHE_READ, CACHE_WRITE,
+    ARTIFACTS_READ, ARTIFACTS_WRITE, BOARD_READ, BOARD_WRITE, BUS_DRAIN, CACHE_READ, CACHE_WRITE,
     COMMAND_REGISTER, COMPACTION_REGISTER, CONTEXT_READ, CapabilityGrant, CapabilitySet,
-    EVENT_PUBLISH, EVENT_SUBSCRIBE, HOOK_REGISTER, HostCapabilities, MIDDLEWARE_REGISTER,
-    MODEL_CALL, MODEL_REQUEST, PROMPT_MODIFY, PROVIDER_REGISTER, RESOURCE_REGISTER,
-    SESSION_CONTROL, SESSION_HANDOFF, SESSION_READ, SESSION_WRITE, SKILL_REGISTER,
-    STANDARD_CAPABILITIES, STATE_WRITE, SUBAGENT_CONTROL, SUBAGENT_REGISTER, TASKS_READ,
-    TASKS_WRITE, TEMPLATE_REGISTER, THEME_REGISTER, TIMER_SCHEDULE, TOOL_EXECUTE, TOOL_INTERCEPT,
-    TOOL_REGISTER, TURN_REQUEST, UI_REQUEST, UI_RESOURCE,
+    EVENT_PUBLISH, EVENT_SUBSCRIBE, HOOK_REGISTER, HostCapabilities, JOBS_CANCEL, JOBS_READ,
+    JOBS_SUBMIT, MIDDLEWARE_REGISTER, MODEL_CALL, MODEL_REQUEST, PROMPT_MODIFY, PROVIDER_REGISTER,
+    RESOURCE_REGISTER, SESSION_CONTROL, SESSION_HANDOFF, SESSION_READ, SESSION_WRITE,
+    SKILL_REGISTER, STANDARD_CAPABILITIES, STATE_WRITE, SUBAGENT_CONTROL, SUBAGENT_REGISTER,
+    TASKS_READ, TASKS_WRITE, TEMPLATE_REGISTER, THEME_REGISTER, TIMER_SCHEDULE, TOOL_EXECUTE,
+    TOOL_INTERCEPT, TOOL_REGISTER, TURN_READ, TURN_REQUEST, UI_DESCRIPTOR, UI_REQUEST, UI_RESOURCE,
+    required_data_plane_capability,
 };
 pub use contribution::{
     AbiCommand, AbiCompactionHandler, AbiCompactionRequest, AbiCompactionResult,
     AbiResourceDiscoveryHook, AbiSessionMutationHandler, CommandContext, CommandOutcome,
-    CommandOutputMode, ExtensionContribution, ExtensionContributionSet, NamedMiddleware,
-    ProviderContribution, ResourceContribution, ResourceKind, RichCommandSpec,
+    CommandOutputMode, ExtensionContribution, ExtensionContributionSet, HookContribution,
+    NamedMiddleware, ProviderContribution, ResourceContribution, ResourceKind, RichCommandSpec,
     RpcMethodContribution, SessionMutation, SessionMutationDecision, ToolContribution,
     check_session_mutation, validate_tool_read_only_consistency,
 };
@@ -82,5 +83,6 @@ pub use service::{
 pub use wire::{
     InputClaimOutcome, ModelCallDecision, ModelRequestPatch, StreamMode, ToolCallDecision,
     ToolGate, ToolResultAction, TurnControl, TurnEndAction, Verdict, WireError,
-    WireToolCallPayload, WireToolResult, WireToolSpec,
+    WireModelSelectionAction, WireSessionMutationDecision, WireToolCallPayload,
+    WireToolLoadoutPatch, WireToolResult, WireToolSpec,
 };

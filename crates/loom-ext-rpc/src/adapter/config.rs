@@ -163,14 +163,8 @@ pub(crate) fn validate_and_negotiate(
     host_capabilities: &BTreeSet<String>,
 ) -> Result<(RpcLaunchSpec, BTreeSet<String>), LoomError> {
     spec.manifest.validate()?;
-    if spec.manifest.api_version != loom_ext::abi::ABI_API_VERSION {
-        return Err(LoomError::config(format!(
-            "extension `{}` requires ABI api_version {}, host supports {}",
-            spec.id,
-            spec.manifest.api_version,
-            loom_ext::abi::ABI_API_VERSION
-        )));
-    }
+    spec.manifest
+        .check_api_version(loom_ext::abi::ABI_API_VERSION)?;
     if let Some(schema) = &spec.manifest.config_schema {
         validate_config_schema(schema)?;
     }

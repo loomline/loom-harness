@@ -3,14 +3,14 @@
 //! All runtimes emit the same [`ExtensionContribution`] structure regardless of
 //! whether they are native Rust, scripting VMs, or out-of-process RPC plugins.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
-    CancellationToken, CompactionTrigger, Hook, LoomError, Message, Middleware, ModelProvider,
-    Tool, ToolOrigin,
+    CancellationToken, CompactionTrigger, Hook, HookPoint, HookRegistration, LoomError, Message,
+    Middleware, ModelProvider, Tool, ToolOrigin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,6 +47,65 @@ impl ToolContribution {
 
     pub fn to_tool_origin(&self) -> ToolOrigin {
         self.origin.to_tool_origin()
+    }
+}
+
+/// Hook paired with registration metadata and explicitly declared hook points.
+#[derive(Clone)]
+pub struct HookContribution {
+    pub hook: Arc<dyn Hook>,
+    pub registration: HookRegistration,
+    pub points: BTreeSet<HookPoint>,
+}
+
+impl HookContribution {
+    pub fn new(
+        hook: Arc<dyn Hook>,
+        registration: HookRegistration,
+        points: impl IntoIterator<Item = HookPoint>,
+    ) -> Self {
+        Self {
+            hook,
+            registration,
+            points: points.into_iter().collect(),
+        }
+    }
+
+    pub fn for_point(point: HookPoint, hook: Arc<dyn Hook>) -> Self {
+        Self {
+            hook,
+            registration: HookRegistration::default().with_point(point),
+            points: BTreeSet::from([point]),
+        }
+    }
+
+    pub fn for_points(points: impl IntoIterator<Item = HookPoint>, hook: Arc<dyn Hook>) -> Self {
+        let points: BTreeSet<HookPoint> = points.into_iter().collect();
+        let mut registration = HookRegistration::default();
+        if points.len() == 1
+            && let Some(&only) = points.iter().next()
+        {
+            registration.point = Some(only);
+        }
+        Self {
+            hook,
+            registration,
+            points,
+        }
+    }
+
+    pub fn with_registration(mut self, registration: HookRegistration) -> Self {
+        self.registration = registration;
+        self
+    }
+
+    pub fn with_point(mut self, point: HookPoint) -> Self {
+        self.points.insert(point);
+        self
+    }
+
+    pub fn has_point(&self, point: HookPoint) -> bool {
+        self.points.contains(&point)
     }
 }
 
@@ -316,7 +375,7 @@ pub struct ExtensionContribution {
     pub extension_id: String,
     pub origin: ExtensionOrigin,
     pub tools: Vec<ToolContribution>,
-    pub hooks: Vec<Arc<dyn Hook>>,
+    pub hooks: Vec<HookContribution>,
     pub middlewares: Vec<NamedMiddleware>,
     pub commands: Vec<Arc<dyn AbiCommand>>,
     pub providers: Vec<ProviderContribution>,
@@ -432,7 +491,7 @@ impl ExtensionContributionSet {
         self.entries.iter().flat_map(|entry| entry.tools.iter())
     }
 
-    pub fn hooks(&self) -> impl Iterator<Item = &Arc<dyn Hook>> {
+    pub fn hooks(&self) -> impl Iterator<Item = &HookContribution> {
         self.entries.iter().flat_map(|entry| entry.hooks.iter())
     }
 

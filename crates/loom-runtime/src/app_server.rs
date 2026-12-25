@@ -831,33 +831,32 @@ impl SessionBackend for RuntimeSessionBackend {
         let _ = &params;
         #[cfg(feature = "extensions")]
         if let Some(composite) = self.session.composite_host() {
-            let contributions = composite.contributions();
-            if let Some(rpc) = contributions
+            let rpc_meta = composite
+                .contributions()
                 .rpc_methods()
                 .find(|entry| entry.qualified_name() == method)
-            {
-                let generation = composite.current_generation();
+                .map(|entry| (entry.extension_id.clone(), composite.current_generation()));
+            if let Some((extension_id, generation)) = rpc_meta {
                 self.session.authorize_privileged_action(
                     method,
                     &params,
-                    loom_core::ToolOrigin::extension(rpc.extension_id.clone()),
+                    loom_core::ToolOrigin::extension(extension_id),
                     Some(generation),
                 )?;
-                let call = loom_ext::abi::ServiceCall {
-                    extension_id: rpc.extension_id.clone(),
-                    generation,
-                    scope: loom_ext::abi::AbiExecutionScope::root(self.session.session_id()),
-                    cancel: loom_core::CancellationToken::new(),
-                    service: rpc.handler.service_name().to_string(),
-                    method: rpc.method.clone(),
-                    params,
-                    lease: None,
-                };
-                return rpc
-                    .handler
-                    .invoke(call)
+                return composite
+                    .invoke_extension_rpc(
+                        method,
+                        params,
+                        self.session.main_scope(),
+                        loom_core::CancellationToken::new(),
+                    )
                     .await
-                    .map_err(|err| err.to_loom_error());
+                    .map_err(|err| match err {
+                        loom_ext::abi::ServiceError::NotFound(_) => {
+                            loom_app_server::method_not_found_error(method)
+                        }
+                        other => other.to_loom_error(),
+                    });
             }
         }
         Err(loom_app_server::method_not_found_error(method))

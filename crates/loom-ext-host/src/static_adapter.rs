@@ -4,21 +4,22 @@
 //! preview, validation, capability gating, lifecycle, and reload pipeline as
 //! scripting and out-of-process RPC runtimes.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::LoomError;
 use loom_ext::abi::{
-    AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview, BusEnvelope,
-    COMPACTION_REGISTER, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
-    ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter, LifecycleEvent, RESOURCE_REGISTER,
-    ResourceKind, RuntimeAdapter, SKILL_REGISTER, ServiceCall, ServiceError, TEMPLATE_REGISTER,
-    THEME_REGISTER, validate_tool_read_only_consistency,
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview,
+    BusEnvelope, CallLease, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
+    ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter, LifecycleEvent, RuntimeAdapter,
+    RuntimeSupportMatrix, ServiceCall, ServiceError,
 };
 use serde_json::Value;
 use tracing::warn;
+
+use crate::hook_guard::validate_contribution_capabilities;
 
 /// Runtime kind identifier exposed by [`StaticRustAdapter`].
 pub const NATIVE_RUNTIME_KIND: &str = "native";
@@ -93,13 +94,78 @@ impl HostServiceRouter for PreviewServiceRouter {
     }
 }
 
+/// Router wrapper scoped to a single trusted in-process [`NativeExtension`]
+/// that attaches the host-minted [`CallLease`] when the extension omits one.
+///
+/// Never overwrites an explicit lease (so forged or mismatched leases are still
+/// rejected by `ScopedServiceRouter`) and never attaches leases across
+/// mismatched extension ids or generations.
+struct NativeExtensionLeaseRouter {
+    inner: Arc<dyn HostServiceRouter>,
+    extension_id: String,
+    generation: u64,
+    active_lease: Arc<RwLock<Option<CallLease>>>,
+}
+
+#[async_trait]
+impl HostServiceRouter for NativeExtensionLeaseRouter {
+    async fn invoke(&self, mut call: ServiceCall) -> Result<Value, ServiceError> {
+        if call.lease.is_none()
+            && call.extension_id == self.extension_id
+            && call.generation == self.generation
+            && let Some(lease) = self
+                .active_lease
+                .read()
+                .expect("native lease router lock poisoned")
+                .clone()
+        {
+            call.lease = Some(lease);
+        }
+        self.inner.invoke(call).await
+    }
+
+    fn supports_service(&self, service: &str) -> bool {
+        self.inner.supports_service(service)
+    }
+
+    fn service_names(&self) -> Vec<String> {
+        self.inner.service_names()
+    }
+}
+
+struct LoadedNativeExtension {
+    extension: Arc<dyn NativeExtension>,
+    active_lease: Arc<RwLock<Option<CallLease>>>,
+}
+
 /// Active generation produced by [`StaticRustAdapter`].
 pub struct StaticAdapterGeneration {
     generation: u64,
     contributions: ExtensionContributionSet,
     load_errors: Vec<ExtensionLoadError>,
-    extensions: Vec<Arc<dyn NativeExtension>>,
+    extensions: Vec<LoadedNativeExtension>,
     router: Arc<dyn HostServiceRouter>,
+}
+
+impl StaticAdapterGeneration {
+    fn set_leases(&self, leases: &BTreeMap<String, CallLease>) {
+        for entry in &self.extensions {
+            *entry
+                .active_lease
+                .write()
+                .expect("native lease router lock poisoned") =
+                leases.get(entry.extension.id()).cloned();
+        }
+    }
+
+    fn scoped_router(&self, entry: &LoadedNativeExtension) -> Arc<dyn HostServiceRouter> {
+        Arc::new(NativeExtensionLeaseRouter {
+            inner: Arc::clone(&self.router),
+            extension_id: entry.extension.id().to_string(),
+            generation: self.generation,
+            active_lease: Arc::clone(&entry.active_lease),
+        })
+    }
 }
 
 #[async_trait]
@@ -116,23 +182,63 @@ impl AdapterGeneration for StaticAdapterGeneration {
         &self.load_errors
     }
 
+    fn with_call_leases(
+        &self,
+        _scope: AbiExecutionScope,
+        leases: &BTreeMap<String, CallLease>,
+    ) -> ExtensionContributionSet {
+        self.set_leases(leases);
+        self.contributions.clone()
+    }
+
     async fn dispatch_lifecycle(
         &self,
         event: LifecycleEvent,
         scope: AbiExecutionScope,
     ) -> Result<(), LoomError> {
-        for ext in &self.extensions {
-            if let Err(err) = ext
+        for entry in &self.extensions {
+            if let Err(err) = entry
+                .extension
                 .on_lifecycle(
                     event.clone(),
                     scope.clone(),
                     self.generation,
-                    self.router.clone(),
+                    self.scoped_router(entry),
                 )
                 .await
             {
                 warn!(
-                    extension = ext.id(),
+                    extension = entry.extension.id(),
+                    generation = self.generation,
+                    error = %err.message,
+                    "native extension lifecycle handler failed"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn dispatch_lifecycle_with_leases(
+        &self,
+        event: LifecycleEvent,
+        scope: AbiExecutionScope,
+        leases: &BTreeMap<String, CallLease>,
+    ) -> Result<(), LoomError> {
+        for entry in &self.extensions {
+            let lease_slot = Arc::new(RwLock::new(leases.get(entry.extension.id()).cloned()));
+            let router: Arc<dyn HostServiceRouter> = Arc::new(NativeExtensionLeaseRouter {
+                inner: Arc::clone(&self.router),
+                extension_id: entry.extension.id().to_string(),
+                generation: self.generation,
+                active_lease: lease_slot,
+            });
+            if let Err(err) = entry
+                .extension
+                .on_lifecycle(event.clone(), scope.clone(), self.generation, router)
+                .await
+            {
+                warn!(
+                    extension = entry.extension.id(),
                     generation = self.generation,
                     error = %err.message,
                     "native extension lifecycle handler failed"
@@ -143,10 +249,40 @@ impl AdapterGeneration for StaticAdapterGeneration {
     }
 
     async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError> {
-        for ext in &self.extensions {
-            if let Err(err) = ext.on_bus(envelope.clone(), self.router.clone()).await {
+        for entry in &self.extensions {
+            if let Err(err) = entry
+                .extension
+                .on_bus(envelope.clone(), self.scoped_router(entry))
+                .await
+            {
                 warn!(
-                    extension = ext.id(),
+                    extension = entry.extension.id(),
+                    generation = self.generation,
+                    topic = %envelope.topic,
+                    error = %err.message,
+                    "native extension bus handler failed"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn dispatch_bus_with_leases(
+        &self,
+        envelope: BusEnvelope,
+        leases: &BTreeMap<String, CallLease>,
+    ) -> Result<(), LoomError> {
+        for entry in &self.extensions {
+            let lease_slot = Arc::new(RwLock::new(leases.get(entry.extension.id()).cloned()));
+            let router: Arc<dyn HostServiceRouter> = Arc::new(NativeExtensionLeaseRouter {
+                inner: Arc::clone(&self.router),
+                extension_id: entry.extension.id().to_string(),
+                generation: self.generation,
+                active_lease: lease_slot,
+            });
+            if let Err(err) = entry.extension.on_bus(envelope.clone(), router).await {
+                warn!(
+                    extension = entry.extension.id(),
                     generation = self.generation,
                     topic = %envelope.topic,
                     error = %err.message,
@@ -158,10 +294,10 @@ impl AdapterGeneration for StaticAdapterGeneration {
     }
 
     async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
-        for ext in &self.extensions {
-            if let Err(err) = ext.on_shutdown(grace).await {
+        for entry in &self.extensions {
+            if let Err(err) = entry.extension.on_shutdown(grace).await {
                 warn!(
-                    extension = ext.id(),
+                    extension = entry.extension.id(),
                     generation = self.generation,
                     error = %err.message,
                     "native extension shutdown handler failed"
@@ -253,7 +389,8 @@ impl StaticRustAdapter {
         host_capabilities: &BTreeSet<String>,
         generation: u64,
         router: Arc<dyn HostServiceRouter>,
-    ) -> Result<(Arc<dyn NativeExtension>, ExtensionContribution), ExtensionLoadError> {
+        initial_lease: Option<CallLease>,
+    ) -> Result<(LoadedNativeExtension, ExtensionContribution), ExtensionLoadError> {
         let ext = {
             let map = self
                 .extensions
@@ -270,6 +407,13 @@ impl StaticRustAdapter {
         })?;
 
         if let Err(err) = spec.manifest.validate() {
+            return Err(ExtensionLoadError::new(
+                spec.id.clone(),
+                NATIVE_RUNTIME_KIND,
+                err.message,
+            ));
+        }
+        if let Err(err) = spec.manifest.check_api_version(ABI_API_VERSION) {
             return Err(ExtensionLoadError::new(
                 spec.id.clone(),
                 NATIVE_RUNTIME_KIND,
@@ -308,76 +452,35 @@ impl StaticRustAdapter {
             }
         }
 
+        let active_lease = Arc::new(RwLock::new(initial_lease));
+        let wrapped_router: Arc<dyn HostServiceRouter> = Arc::new(NativeExtensionLeaseRouter {
+            inner: router,
+            extension_id: spec.id.clone(),
+            generation,
+            active_lease: Arc::clone(&active_lease),
+        });
         let contribution = ext
-            .build_contributions_for(generation, router)
+            .build_contributions_for(generation, wrapped_router)
             .map_err(|err| {
                 ExtensionLoadError::new(spec.id.clone(), NATIVE_RUNTIME_KIND, err.message)
             })?;
 
-        for tool in &contribution.tools {
-            validate_tool_read_only_consistency(tool.tool.as_ref()).map_err(|err| {
-                ExtensionLoadError::new(spec.id.clone(), NATIVE_RUNTIME_KIND, err.message)
-            })?;
-        }
-        contribution.validate().map_err(|err| {
-            ExtensionLoadError::new(spec.id.clone(), NATIVE_RUNTIME_KIND, err.message)
-        })?;
-        validate_resource_capabilities(&spec.id, &contribution, &grants)?;
-        if contribution.compaction_handler.is_some() && !grants.contains(COMPACTION_REGISTER) {
-            return Err(ExtensionLoadError::new(
-                spec.id.clone(),
-                NATIVE_RUNTIME_KIND,
-                format!("compaction handler requires capability `{COMPACTION_REGISTER}`"),
-            ));
-        }
+        validate_contribution_capabilities(
+            &spec.id,
+            NATIVE_RUNTIME_KIND,
+            &contribution,
+            &grants,
+            &self.support_matrix(),
+        )?;
 
-        Ok((ext, contribution))
+        Ok((
+            LoadedNativeExtension {
+                extension: ext,
+                active_lease,
+            },
+            contribution,
+        ))
     }
-}
-
-fn validate_resource_capabilities(
-    extension_id: &str,
-    contribution: &ExtensionContribution,
-    grants: &BTreeSet<String>,
-) -> Result<(), ExtensionLoadError> {
-    for resource in &contribution.resources {
-        if resource.name.trim().is_empty() {
-            return Err(ExtensionLoadError::new(
-                extension_id,
-                NATIVE_RUNTIME_KIND,
-                format!("extension `{extension_id}` registered a resource with an empty name"),
-            ));
-        }
-        let allowed = match &resource.kind {
-            ResourceKind::Skill => {
-                grants.contains(SKILL_REGISTER) || grants.contains(RESOURCE_REGISTER)
-            }
-            ResourceKind::Prompt => {
-                grants.contains(TEMPLATE_REGISTER) || grants.contains(RESOURCE_REGISTER)
-            }
-            ResourceKind::Theme => {
-                grants.contains(THEME_REGISTER) || grants.contains(RESOURCE_REGISTER)
-            }
-            ResourceKind::Custom(_) => grants.contains(RESOURCE_REGISTER),
-        };
-        if !allowed {
-            let required = match &resource.kind {
-                ResourceKind::Skill => format!("{SKILL_REGISTER}` or `{RESOURCE_REGISTER}"),
-                ResourceKind::Prompt => format!("{TEMPLATE_REGISTER}` or `{RESOURCE_REGISTER}"),
-                ResourceKind::Theme => format!("{THEME_REGISTER}` or `{RESOURCE_REGISTER}"),
-                ResourceKind::Custom(_) => RESOURCE_REGISTER.to_string(),
-            };
-            return Err(ExtensionLoadError::new(
-                extension_id,
-                NATIVE_RUNTIME_KIND,
-                format!(
-                    "resource `{}` requires capability `{required}`",
-                    resource.name
-                ),
-            ));
-        }
-    }
-    Ok(())
 }
 
 impl Default for StaticRustAdapter {
@@ -392,6 +495,10 @@ impl RuntimeAdapter for StaticRustAdapter {
         NATIVE_RUNTIME_KIND
     }
 
+    fn support_matrix(&self) -> RuntimeSupportMatrix {
+        RuntimeSupportMatrix::full()
+    }
+
     async fn preview(
         &self,
         specs: &[ExtensionLoadSpec],
@@ -400,7 +507,7 @@ impl RuntimeAdapter for StaticRustAdapter {
         let router: Arc<dyn HostServiceRouter> = Arc::new(PreviewServiceRouter);
         let mut preview = AdapterPreview::default();
         for spec in specs {
-            match self.build_one(spec, host_capabilities, 0, router.clone()) {
+            match self.build_one(spec, host_capabilities, 0, router.clone(), None) {
                 Ok((_ext, contribution)) => preview.contributions.push(contribution),
                 Err(error) => preview.load_errors.push(error),
             }
@@ -415,12 +522,46 @@ impl RuntimeAdapter for StaticRustAdapter {
         host_capabilities: &BTreeSet<String>,
         router: Arc<dyn HostServiceRouter>,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        self.load_generation_inner(generation, specs, host_capabilities, router, None)
+            .await
+    }
+
+    async fn load_generation_with_leases(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        _scope: &AbiExecutionScope,
+        leases: &BTreeMap<String, CallLease>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        self.load_generation_inner(generation, specs, host_capabilities, router, Some(leases))
+            .await
+    }
+}
+
+impl StaticRustAdapter {
+    async fn load_generation_inner(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        leases: Option<&BTreeMap<String, CallLease>>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         let mut contributions = ExtensionContributionSet::new();
         let mut load_errors = Vec::new();
         let mut loaded = Vec::new();
 
         for spec in specs {
-            match self.build_one(spec, host_capabilities, generation, router.clone()) {
+            let initial_lease = leases.and_then(|map| map.get(&spec.id).cloned());
+            match self.build_one(
+                spec,
+                host_capabilities,
+                generation,
+                router.clone(),
+                initial_lease,
+            ) {
                 Ok((ext, contribution)) => {
                     contributions.push(contribution);
                     loaded.push(ext);

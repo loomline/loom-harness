@@ -12,7 +12,10 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use loom_core::CancellationToken;
-use loom_ext::abi::{AbiExecutionScope, JobService, ServiceCall, ServiceError, ServiceHandler};
+use loom_ext::abi::{
+    AbiExecutionScope, JOBS_CANCEL, JOBS_READ, JOBS_SUBMIT, JobService, ServiceCall, ServiceError,
+    ServiceHandler,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -166,9 +169,9 @@ impl ScopedJobService {
     pub fn new() -> Self {
         Self {
             log_namespace: DEFAULT_JOB_LOG_NAMESPACE.to_string(),
-            submit_capability: "jobs:submit".to_string(),
-            cancel_capability: "jobs:cancel".to_string(),
-            read_capability: "jobs:read".to_string(),
+            submit_capability: JOBS_SUBMIT.to_string(),
+            cancel_capability: JOBS_CANCEL.to_string(),
+            read_capability: JOBS_READ.to_string(),
             next_id: AtomicU64::new(1),
             entries: Arc::new(RwLock::new(HashMap::new())),
             executor: RwLock::new(None),

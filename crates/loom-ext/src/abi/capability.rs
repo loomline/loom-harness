@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use loom_core::{ErrorKind, LoomError};
+use loom_core::{ErrorKind, HookPoint, LoomError};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::abi::manifest::AbiManifest;
@@ -58,6 +58,18 @@ pub const CACHE_READ: &str = "cache:read";
 pub const CACHE_WRITE: &str = "cache:write";
 /// Capability required to publish inter-extension bus events.
 pub const EVENT_PUBLISH: &str = "event:publish";
+/// Capability required to drain pending inter-extension bus deliveries.
+pub const BUS_DRAIN: &str = "bus:drain";
+/// Capability required to submit auxiliary model completion jobs.
+pub const JOBS_SUBMIT: &str = "jobs:submit";
+/// Capability required to cancel auxiliary model completion jobs.
+pub const JOBS_CANCEL: &str = "jobs:cancel";
+/// Capability required to read auxiliary model completion jobs.
+pub const JOBS_READ: &str = "jobs:read";
+/// Capability required to read input admission receipts.
+pub const TURN_READ: &str = "turn:read";
+/// Capability required to register or remove extension UI descriptors.
+pub const UI_DESCRIPTOR: &str = "ui:descriptor";
 /// Data-plane capability covering hooks/middleware that receive session content.
 pub const CONTEXT_READ: &str = "context:read";
 /// Data-plane capability covering prompt assembly and context injection hooks.
@@ -89,6 +101,22 @@ pub const COMPACTION_REGISTER: &str = "compaction:register";
 pub const TASKS_READ: &str = "tasks:read";
 /// Capability required to stop or send input to background tasks.
 pub const TASKS_WRITE: &str = "tasks:write";
+
+/// Returns the data-plane capability required to register a hook on `point`,
+/// or `None` when `HOOK_REGISTER` alone suffices.
+pub const fn required_data_plane_capability(point: HookPoint) -> Option<&'static str> {
+    match point {
+        HookPoint::ContextTransform | HookPoint::ContextInject | HookPoint::ModelConvert => {
+            Some(CONTEXT_READ)
+        }
+        HookPoint::PromptAssemble => Some(PROMPT_MODIFY),
+        HookPoint::ModelRequest => Some(MODEL_REQUEST),
+        HookPoint::ToolBefore | HookPoint::ToolAfter | HookPoint::ToolLoadout => {
+            Some(TOOL_INTERCEPT)
+        }
+        _ => None,
+    }
+}
 
 /// Operation tokens the host supports out of the box. They still must be
 /// listed in a manifest's `requires` to enter that extension's grant.

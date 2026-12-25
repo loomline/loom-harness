@@ -291,7 +291,7 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
     assert_eq!(outcome.output.as_deref(), Some("pong:world"));
 
     // Hook: before_tool_call deny & rewrite, plus on_system_prompt.
-    let hook = contributions.hooks().next().unwrap().clone();
+    let hook = contributions.hooks().next().unwrap().hook.clone();
     let test_spec = |name: &str| ToolSpec {
         name: name.to_string(),
         description: String::new(),

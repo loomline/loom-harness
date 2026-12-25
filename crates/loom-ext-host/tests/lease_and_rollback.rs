@@ -423,7 +423,7 @@ async fn failed_candidate_reload_preserves_old_generation_and_router_grants() {
         host.contributions().custom_slot("marker"),
         vec![&json!({ "gen": 1 })]
     );
-    let out = host
+    let missing_lease = host
         .router()
         .invoke(ServiceCall::new(
             "stable",
@@ -434,6 +434,36 @@ async fn failed_candidate_reload_preserves_old_generation_and_router_grants() {
             "ping",
             json!({}),
         ))
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_lease, ServiceError::LeaseInvalid { .. }));
+
+    let lease_guard = host.router().leases().mint_guarded(
+        CallLeaseClaims {
+            extension_id: "stable".to_string(),
+            generation: 1,
+            session_id: scope.session_id.clone(),
+            invocation_id: "inv-stable".to_string(),
+            operation_id: Some("ping".to_string()),
+            scope: scope.clone(),
+        },
+        None,
+        CancellationToken::new(),
+    );
+    let out = host
+        .router()
+        .invoke(
+            ServiceCall::new(
+                "stable",
+                1,
+                scope.clone(),
+                CancellationToken::new(),
+                "echo_session",
+                "ping",
+                json!({}),
+            )
+            .with_lease(lease_guard.lease().clone()),
+        )
         .await
         .unwrap();
     assert_eq!(out["session_id"], json!("sess-ok"));

@@ -170,7 +170,9 @@ async fn invalid_manifest_and_incompatible_api_version_fail_before_spawn() {
         .unwrap();
     assert_eq!(generation.load_errors().len(), 1);
     assert!(
-        generation.load_errors()[0].message.contains("api_version"),
+        generation.load_errors()[0]
+            .message
+            .contains("requires extension API =2"),
         "{}",
         generation.load_errors()[0].message
     );

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::Either;
+use serde::{Deserialize, Serialize};
 
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
@@ -152,14 +153,16 @@ pub trait Hook: Send + Sync {
 }
 
 /// Registration metadata controlling ordering, one-shot execution, timeout,
-/// and bulk scope revocation.
-#[derive(Debug, Clone)]
+/// point filtering, and bulk scope revocation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookRegistration {
     pub name: String,
     pub stage: i32,
     pub once: bool,
     pub timeout: Option<Duration>,
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<HookPoint>,
 }
 
 impl HookRegistration {
@@ -174,6 +177,7 @@ impl HookRegistration {
             once: false,
             timeout: None,
             scope: None,
+            point: None,
         }
     }
 
@@ -194,6 +198,11 @@ impl HookRegistration {
 
     pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
         self.scope = Some(scope.into());
+        self
+    }
+
+    pub fn with_point(mut self, point: HookPoint) -> Self {
+        self.point = Some(point);
         self
     }
 }
@@ -480,6 +489,10 @@ impl HookRegistry {
         let _ = self.register(hook, HookRegistration::default());
     }
 
+    pub fn add_with_registration(&mut self, hook: Arc<dyn Hook>, registration: HookRegistration) {
+        let _ = self.register(hook, registration);
+    }
+
     pub fn with(mut self, hook: Arc<dyn Hook>) -> Self {
         self.add(hook);
         self
@@ -569,6 +582,13 @@ impl HookRegistry {
 
     pub(super) fn should_dispatch(&self, entry: &RegisteredHook, point: HookPoint) -> bool {
         if entry.is_revoked() {
+            return false;
+        }
+        // Filter by declared point before consuming `once` so non-matching
+        // points never burn a one-shot hook registration.
+        if let Some(expected) = entry.registration.point
+            && expected != point
+        {
             return false;
         }
         if self.inner.lock_audit().is_quarantined(entry.id, point) {

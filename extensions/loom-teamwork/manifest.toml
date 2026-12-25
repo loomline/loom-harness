@@ -18,6 +18,7 @@ requires = [
   "command:register",
   "tool:register",
   "hook:register",
+  "tool:intercept",
   "event:subscribe",
   "state:write",
   "subagent:register",

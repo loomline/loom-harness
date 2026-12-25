@@ -110,6 +110,7 @@ pub async fn run_hook_and_middleware_conformance(
         .hooks()
         .next()
         .unwrap_or_else(|| panic!("{runtime_kind}: expected at least one hook"))
+        .hook
         .clone();
     let mw = contributions
         .middlewares()

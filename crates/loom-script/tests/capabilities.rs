@@ -178,7 +178,7 @@ async fn capabilities_and_discovery_cover_loose_packages_and_failures() {
     );
     assert!(
         generation.load_errors().iter().any(|e| {
-            e.extension_id == "future" && e.message.contains("incompatible api_version 2")
+            e.extension_id == "future" && e.message.contains("requires extension API >=2")
         }),
         "{:?}",
         generation.load_errors()

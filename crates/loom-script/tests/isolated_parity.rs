@@ -331,7 +331,13 @@ end)
         generation.load_errors()
     );
 
-    let hook = generation.contributions().hooks().next().unwrap().clone();
+    let hook = generation
+        .contributions()
+        .hooks()
+        .next()
+        .unwrap()
+        .hook
+        .clone();
 
     let mut input = AgentInput::text("hi");
     hook.transform_input(&mut input).await.unwrap();

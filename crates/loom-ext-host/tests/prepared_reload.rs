@@ -121,9 +121,30 @@ impl RuntimeAdapter for UiWritingAdapter {
         &self,
         generation: u64,
         specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        scope: &AbiExecutionScope,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        let empty = std::collections::BTreeMap::new();
+        self.load_generation_with_leases(
+            generation,
+            specs,
+            host_capabilities,
+            router,
+            scope,
+            &empty,
+        )
+        .await
+    }
+
+    async fn load_generation_with_leases(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
         _host_capabilities: &BTreeSet<String>,
         router: Arc<dyn HostServiceRouter>,
         scope: &AbiExecutionScope,
+        leases: &std::collections::BTreeMap<String, loom_ext::abi::CallLease>,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         let mut contributions = ExtensionContributionSet::new();
         for spec in specs {
@@ -138,7 +159,7 @@ impl RuntimeAdapter for UiWritingAdapter {
                     generation,
                     scope: scope.clone(),
                     cancel: CancellationToken::new(),
-                    lease: None,
+                    lease: leases.get(&spec.id).cloned(),
                 })
                 .await
                 .map_err(|err| LoomError::config(format!("ui write failed: {err}")))?;

@@ -83,7 +83,12 @@ impl NativeExtension for FakeExtension {
             self.origin(),
             Arc::new(HostTool::new("ext-tool", "ext-tool:ok")),
         ));
-        contrib.hooks.push(Arc::new(HostPromptHook));
+        contrib
+            .hooks
+            .push(loom_ext::abi::HookContribution::for_point(
+                loom_core::HookPoint::PromptAssemble,
+                Arc::new(HostPromptHook),
+            ));
         contrib.middlewares.push(NamedMiddleware::new(
             "counting",
             Arc::new(CountingMiddleware {

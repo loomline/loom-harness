@@ -10,13 +10,15 @@ use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::LoomError;
+use loom_core::{CancellationToken, LoomError};
 use loom_ext::abi::{
-    AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope, BusService,
-    ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec, ExtensionRuntimeInfo,
-    LifecycleEvent, RuntimeAdapter, ServiceHandler, SessionMutation, SessionShutdownReason,
-    SessionStartReason, check_session_mutation,
+    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope, BusService,
+    CallLease, CallLeaseClaims, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
+    ExtensionRuntimeInfo, LifecycleEvent, RuntimeAdapter, ServiceCall, ServiceError,
+    ServiceHandler, SessionMutation, SessionShutdownReason, SessionStartReason,
+    check_session_mutation,
 };
+use serde_json::Value;
 use tokio::sync::Mutex;
 use tracing::warn;
 
@@ -104,6 +106,8 @@ pub(crate) struct ActiveGeneration {
     pub(crate) rejected_extension_ids: BTreeSet<String>,
     pub(crate) load_errors: Vec<ExtensionLoadError>,
     pub(crate) extension_infos: Vec<ExtensionRuntimeInfo>,
+    pub(crate) extension_leases: BTreeMap<String, CallLease>,
+    pub(crate) rpc_seq: AtomicU64,
 }
 
 pub(crate) struct PartitionedSpecs {
@@ -122,6 +126,8 @@ impl ActiveGeneration {
             rejected_extension_ids: BTreeSet::new(),
             load_errors: Vec::new(),
             extension_infos: Vec::new(),
+            extension_leases: BTreeMap::new(),
+            rpc_seq: AtomicU64::new(1),
         }
     }
 }
@@ -308,6 +314,7 @@ impl CompositeHostBuilder {
                 },
             ));
         }
+        self.router.set_require_call_leases(true);
         CompositeExtensionHost {
             adapters: self.adapters,
             default_runtime: self.default_runtime,
@@ -393,16 +400,145 @@ impl CompositeExtensionHost {
             .read()
             .expect("composite active lock poisoned")
             .clone();
+        let leases = if current.generation > 0 {
+            self.mint_generation_leases(
+                current.generation,
+                current.effective_grants.keys(),
+                &scope,
+                "scoped_contributions",
+            )
+        } else {
+            BTreeMap::new()
+        };
         let mut combined = ExtensionContributionSet::new();
         for adapter in &current.adapters {
-            combined.merge(adapter.scoped_contributions(scope.clone()));
+            combined.merge(adapter.with_call_leases(scope.clone(), &leases));
         }
         crate::reload::filter_accepted_contributions(
             &mut combined,
             &current.effective_grants,
             &current.rejected_extension_ids,
         );
+        for entry in &mut combined.entries {
+            crate::hook_guard::wrap_contribution_hooks(entry);
+        }
         combined
+    }
+
+    pub(crate) fn mint_generation_leases<'a>(
+        &self,
+        generation: u64,
+        extension_ids: impl IntoIterator<Item = &'a String>,
+        scope: &AbiExecutionScope,
+        operation: &str,
+    ) -> BTreeMap<String, CallLease> {
+        let mut leases = BTreeMap::new();
+        for ext_id in extension_ids {
+            let claims = CallLeaseClaims {
+                extension_id: ext_id.clone(),
+                generation,
+                session_id: scope.session_id.clone(),
+                invocation_id: format!("{operation}:{generation}:{ext_id}"),
+                operation_id: Some(operation.to_string()),
+                scope: scope.clone(),
+            };
+            let lease = self
+                .router
+                .leases()
+                .mint(claims, None, CancellationToken::new());
+            leases.insert(ext_id.clone(), lease);
+        }
+        leases
+    }
+
+    pub(crate) fn mint_guarded_leases<'a>(
+        &self,
+        generation: u64,
+        extension_ids: impl IntoIterator<Item = &'a String>,
+        scope: &AbiExecutionScope,
+        operation: &str,
+    ) -> (
+        Vec<crate::lease::CallLeaseGuard>,
+        BTreeMap<String, CallLease>,
+    ) {
+        let mut guards = Vec::new();
+        let mut leases = BTreeMap::new();
+        for ext_id in extension_ids {
+            let claims = CallLeaseClaims {
+                extension_id: ext_id.clone(),
+                generation,
+                session_id: scope.session_id.clone(),
+                invocation_id: format!("{operation}:{generation}:{ext_id}"),
+                operation_id: Some(operation.to_string()),
+                scope: scope.clone(),
+            };
+            let guard = self
+                .router
+                .leases()
+                .mint_guarded(claims, None, CancellationToken::new());
+            leases.insert(ext_id.clone(), guard.lease().clone());
+            guards.push(guard);
+        }
+        (guards, leases)
+    }
+
+    /// Dispatches a namespaced extension RPC method (`ext/<id>/<method>`) atomically:
+    /// reads `(generation, contribution, effective_grants)` under a single read lock,
+    /// enforces `required_capability`, and mints a short-lived [`CallLease`] bound to
+    /// `(extension_id, generation, scope)` for nested host service callbacks.
+    pub async fn invoke_extension_rpc(
+        &self,
+        method: &str,
+        params: Value,
+        scope: AbiExecutionScope,
+        cancel: CancellationToken,
+    ) -> Result<Value, ServiceError> {
+        let (generation, rpc, invocation_id) = {
+            let current = self.active.read().expect("composite active lock poisoned");
+            let rpc = current
+                .contributions
+                .rpc_methods()
+                .find(|entry| entry.qualified_name() == method)
+                .ok_or_else(|| {
+                    ServiceError::NotFound(format!("unknown extension rpc method `{method}`"))
+                })?;
+            if let Some(required) = &rpc.required_capability {
+                let allowed = current
+                    .effective_grants
+                    .get(&rpc.extension_id)
+                    .is_some_and(|grants| grants.contains(required));
+                if !allowed {
+                    return Err(ServiceError::CapabilityDenied {
+                        capability: required.clone(),
+                    });
+                }
+            }
+            let seq = current.rpc_seq.fetch_add(1, Ordering::Relaxed);
+            (current.generation, rpc.clone(), format!("rpc:{seq}"))
+        };
+        let claims = CallLeaseClaims {
+            extension_id: rpc.extension_id.clone(),
+            generation,
+            session_id: scope.session_id.clone(),
+            invocation_id,
+            operation_id: Some(method.to_string()),
+            scope: scope.clone(),
+        };
+        let lease_guard = self
+            .router
+            .leases()
+            .mint_guarded(claims, None, cancel.clone());
+        let call = ServiceCall {
+            extension_id: rpc.extension_id.clone(),
+            generation,
+            scope,
+            cancel,
+            service: rpc.handler.service_name().to_string(),
+            method: rpc.method.clone(),
+            params,
+            lease: Some(lease_guard.lease().clone()),
+        };
+        rpc.handler.invoke(call).await
     }
 
     pub fn set_active_scope(&self, scope: AbiExecutionScope) {
@@ -540,9 +676,22 @@ impl CompositeExtensionHost {
             .read()
             .expect("composite active lock poisoned")
             .clone();
+        // `ExtensionInputResult` is enqueued asynchronously onto scripting VM
+        // mailboxes and may execute after `dispatch_lifecycle` returns, so use
+        // the generation-scoped lease (still revoked on reload/shutdown).
+        let (_guards, leases) = if matches!(event, LifecycleEvent::ExtensionInputResult { .. }) {
+            (Vec::new(), current.extension_leases.clone())
+        } else {
+            self.mint_guarded_leases(
+                current.generation,
+                current.effective_grants.keys(),
+                &scope,
+                "lifecycle",
+            )
+        };
         for adapter in &current.adapters {
             if let Err(err) = adapter
-                .dispatch_lifecycle(event.clone(), scope.clone())
+                .dispatch_lifecycle_with_leases(event.clone(), scope.clone(), &leases)
                 .await
             {
                 warn!(
@@ -561,8 +710,17 @@ impl CompositeExtensionHost {
             .read()
             .expect("composite active lock poisoned")
             .clone();
+        let (_guards, leases) = self.mint_guarded_leases(
+            current.generation,
+            current.effective_grants.keys(),
+            &envelope.scope,
+            "bus",
+        );
         for adapter in &current.adapters {
-            if let Err(err) = adapter.dispatch_bus(envelope.clone()).await {
+            if let Err(err) = adapter
+                .dispatch_bus_with_leases(envelope.clone(), &leases)
+                .await
+            {
                 warn!(
                     generation = current.generation,
                     topic = %envelope.topic,
@@ -638,9 +796,19 @@ impl CompositeExtensionHost {
         scope: &AbiExecutionScope,
         reason: SessionShutdownReason,
     ) -> Vec<crate::services::JobRecord> {
+        let (_guards, leases) = self.mint_guarded_leases(
+            outgoing.generation,
+            outgoing.effective_grants.keys(),
+            scope,
+            "shutdown",
+        );
         for adapter in &outgoing.adapters {
             if let Err(err) = adapter
-                .dispatch_lifecycle(LifecycleEvent::SessionShutdown { reason }, scope.clone())
+                .dispatch_lifecycle_with_leases(
+                    LifecycleEvent::SessionShutdown { reason },
+                    scope.clone(),
+                    &leases,
+                )
                 .await
             {
                 warn!(
@@ -722,7 +890,16 @@ impl CompositeExtensionHost {
                 ));
                 continue;
             }
-            match self.compute_grants(&spec, &runtime_kind, host_caps) {
+            if let Err(err) = spec.manifest.check_api_version(ABI_API_VERSION) {
+                errors.push(ExtensionLoadError::new(
+                    spec.id.clone(),
+                    runtime_kind,
+                    err.message,
+                ));
+                continue;
+            }
+            let support_matrix = self.adapters[&runtime_kind].support_matrix();
+            match self.compute_grants(&spec, &runtime_kind, host_caps, &support_matrix) {
                 Ok(grants) => {
                     candidate_grants.insert(spec.id.clone(), grants);
                     partitions.entry(runtime_kind).or_default().push(spec);
@@ -743,9 +920,17 @@ impl CompositeExtensionHost {
         spec: &ExtensionLoadSpec,
         runtime_kind: &str,
         host_caps: &BTreeSet<String>,
+        support_matrix: &loom_ext::abi::RuntimeSupportMatrix,
     ) -> Result<BTreeSet<String>, ExtensionLoadError> {
         let mut grants = BTreeSet::new();
         for cap in &spec.manifest.requires {
+            if let Err(reason) = support_matrix.check_capability(cap) {
+                return Err(ExtensionLoadError::new(
+                    spec.id.clone(),
+                    runtime_kind.to_string(),
+                    reason,
+                ));
+            }
             if !host_caps.contains(cap) {
                 return Err(ExtensionLoadError::new(
                     spec.id.clone(),
@@ -765,12 +950,13 @@ impl CompositeExtensionHost {
             grants.insert(cap.clone());
         }
         for cap in &spec.manifest.optional_requires {
+            let runtime_allows = support_matrix.check_capability(cap).is_ok();
             let host_allows = host_caps.contains(cap);
             let consent_allows = spec
                 .consented_capabilities
                 .as_ref()
                 .is_none_or(|consented| consented.contains(cap));
-            if host_allows && consent_allows {
+            if runtime_allows && host_allows && consent_allows {
                 grants.insert(cap.clone());
             }
         }

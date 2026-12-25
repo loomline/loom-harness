@@ -272,6 +272,12 @@ fn plan_loose_script(
     else {
         return Ok(None);
     };
+    let matrix = super::lua_support_matrix();
+    let requires = host_capabilities
+        .iter()
+        .filter(|cap| matrix.check_capability(cap).is_ok())
+        .cloned()
+        .collect();
     let manifest = AbiManifest {
         id: name.clone(),
         name: name.clone(),
@@ -280,7 +286,7 @@ fn plan_loose_script(
         runtime: Some(RUNTIME_KIND.to_string()),
         runtime_config: Value::Object(Map::new()),
         entry: Some(file_name),
-        requires: host_capabilities.to_vec(),
+        requires,
         ..AbiManifest::default()
     };
     Ok(Some(ExtensionLoadSpec {

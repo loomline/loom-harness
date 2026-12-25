@@ -223,9 +223,25 @@ impl NativeExtension for FakeExtension {
                 calls: self.tool_calls.clone(),
             }),
         ));
-        contrib.hooks.push(Arc::new(InjectHook {
-            log: self.hook_log.clone(),
-        }));
+        contrib
+            .hooks
+            .push(loom_ext::abi::HookContribution::for_points(
+                [
+                    loom_core::HookPoint::ToolBefore,
+                    loom_core::HookPoint::RunStart,
+                    loom_core::HookPoint::TurnStart,
+                    loom_core::HookPoint::TurnEnd,
+                    loom_core::HookPoint::RunEnd,
+                    loom_core::HookPoint::RunSettled,
+                    loom_core::HookPoint::ToolStart,
+                    loom_core::HookPoint::ToolEnd,
+                    loom_core::HookPoint::ModelCallStart,
+                    loom_core::HookPoint::ModelCallEnd,
+                ],
+                Arc::new(InjectHook {
+                    log: self.hook_log.clone(),
+                }),
+            ));
         contrib.middlewares.push(NamedMiddleware::new(
             "inject_middleware",
             Arc::new(InjectMiddleware {

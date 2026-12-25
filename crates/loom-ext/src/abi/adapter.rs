@@ -4,21 +4,122 @@
 //! [`RuntimeAdapter`] and emit [`AdapterGeneration`] instances that can run
 //! side-by-side in a composite host orchestrator.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::{AgentEndReason, LoomError, Message};
+use loom_core::{AgentEndReason, HookPoint, LoomError, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::abi::capability::{
+    COMPACTION_REGISTER, PROVIDER_REGISTER, RESOURCE_REGISTER, SKILL_REGISTER, SUBAGENT_REGISTER,
+    TEMPLATE_REGISTER, THEME_REGISTER,
+};
 use crate::abi::contribution::ExtensionContributionSet;
 use crate::abi::manifest::AbiManifest;
 use crate::abi::origin::ExtensionOrigin;
 use crate::abi::scope::{AbiExecutionScope, AbiExecutionView, CallLease};
 use crate::abi::service::{HostServiceRouter, InputOutcome};
+
+/// Kind of middleware around-point supported by a [`RuntimeAdapter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiddlewareKind {
+    ModelCall,
+    ToolCall,
+    Compaction,
+    SystemPrompt,
+}
+
+impl MiddlewareKind {
+    pub const ALL: &[Self] = &[
+        Self::ModelCall,
+        Self::ToolCall,
+        Self::Compaction,
+        Self::SystemPrompt,
+    ];
+}
+
+/// Machine-checkable capability and hook support matrix declared by a [`RuntimeAdapter`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeSupportMatrix {
+    #[serde(default)]
+    pub supported_hooks: BTreeSet<HookPoint>,
+    #[serde(default)]
+    pub supported_middlewares: BTreeSet<MiddlewareKind>,
+    #[serde(default)]
+    pub supports_providers: bool,
+    #[serde(default)]
+    pub supports_resources: bool,
+    #[serde(default)]
+    pub supports_subagents: bool,
+    #[serde(default)]
+    pub supports_session_mutations: bool,
+    #[serde(default)]
+    pub supports_rpc_methods: bool,
+    #[serde(default)]
+    pub supports_compaction_handler: bool,
+    #[serde(default)]
+    pub unsupported_capabilities: BTreeSet<String>,
+}
+
+impl RuntimeSupportMatrix {
+    /// Full support matrix used by native Rust adapters and default test fakes.
+    pub fn full() -> Self {
+        Self {
+            supported_hooks: HookPoint::ALL.iter().copied().collect(),
+            supported_middlewares: MiddlewareKind::ALL.iter().copied().collect(),
+            supports_providers: true,
+            supports_resources: true,
+            supports_subagents: true,
+            supports_session_mutations: true,
+            supports_rpc_methods: true,
+            supports_compaction_handler: true,
+            unsupported_capabilities: BTreeSet::new(),
+        }
+    }
+
+    /// Fails with a descriptive reason if `capability` is unsupported by this matrix.
+    pub fn check_capability(&self, capability: &str) -> Result<(), String> {
+        if self.unsupported_capabilities.contains(capability) {
+            return Err(format!(
+                "capability `{capability}` is not supported by this runtime adapter"
+            ));
+        }
+        match capability {
+            PROVIDER_REGISTER if !self.supports_providers => Err(format!(
+                "capability `{capability}` is not supported by this runtime adapter"
+            )),
+            SUBAGENT_REGISTER if !self.supports_subagents => Err(format!(
+                "capability `{capability}` is not supported by this runtime adapter"
+            )),
+            COMPACTION_REGISTER if !self.supports_compaction_handler => Err(format!(
+                "capability `{capability}` is not supported by this runtime adapter"
+            )),
+            SKILL_REGISTER | TEMPLATE_REGISTER | THEME_REGISTER | RESOURCE_REGISTER
+                if !self.supports_resources =>
+            {
+                Err(format!(
+                    "capability `{capability}` is not supported by this runtime adapter"
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Returns whether `point` is supported by this runtime adapter.
+    pub fn supports_hook(&self, point: HookPoint) -> bool {
+        self.supported_hooks.contains(&point)
+    }
+
+    /// Returns whether `kind` is supported by this runtime adapter.
+    pub fn supports_middleware(&self, kind: MiddlewareKind) -> bool {
+        self.supported_middlewares.contains(&kind)
+    }
+}
 
 /// Input descriptor handed to a [`RuntimeAdapter`] to preview or load one extension.
 #[derive(Debug, Clone, PartialEq)]
@@ -268,6 +369,14 @@ pub trait AdapterGeneration: Send + Sync {
         self.scoped_contributions(scope)
     }
 
+    fn with_call_leases(
+        &self,
+        scope: AbiExecutionScope,
+        _leases: &BTreeMap<String, CallLease>,
+    ) -> ExtensionContributionSet {
+        self.scoped_contributions(scope)
+    }
+
     fn take_runtime_errors(&self) -> Vec<ExtensionLoadError> {
         Vec::new()
     }
@@ -278,7 +387,24 @@ pub trait AdapterGeneration: Send + Sync {
         scope: AbiExecutionScope,
     ) -> Result<(), LoomError>;
 
+    async fn dispatch_lifecycle_with_leases(
+        &self,
+        event: LifecycleEvent,
+        scope: AbiExecutionScope,
+        _leases: &BTreeMap<String, CallLease>,
+    ) -> Result<(), LoomError> {
+        self.dispatch_lifecycle(event, scope).await
+    }
+
     async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError>;
+
+    async fn dispatch_bus_with_leases(
+        &self,
+        envelope: BusEnvelope,
+        _leases: &BTreeMap<String, CallLease>,
+    ) -> Result<(), LoomError> {
+        self.dispatch_bus(envelope).await
+    }
 
     async fn shutdown(&self, grace: Duration) -> Result<(), LoomError>;
 }
@@ -288,6 +414,13 @@ pub trait AdapterGeneration: Send + Sync {
 pub trait RuntimeAdapter: Send + Sync {
     /// Identifier matching `manifest.runtime` (for example `"native"`, `"lua"`, `"rpc"`).
     fn runtime_kind(&self) -> &str;
+
+    /// Declares the hooks, middlewares, capabilities, and features supported by
+    /// this runtime adapter. Hosts validate manifests and contributions against
+    /// this matrix before activating a generation.
+    fn support_matrix(&self) -> RuntimeSupportMatrix {
+        RuntimeSupportMatrix::full()
+    }
 
     /// Side-effect-free inspection returning candidate contributions and load errors.
     async fn preview(
@@ -317,6 +450,21 @@ pub trait RuntimeAdapter: Send + Sync {
         _scope: &AbiExecutionScope,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         self.load_generation(generation, specs, host_capabilities, router)
+            .await
+    }
+
+    /// Loads `specs` with host-minted per-extension setup [`CallLease`] tokens
+    /// valid for the duration of load-time initialization.
+    async fn load_generation_with_leases(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        scope: &AbiExecutionScope,
+        _leases: &BTreeMap<String, CallLease>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        self.load_generation_with_scope(generation, specs, host_capabilities, router, scope)
             .await
     }
 }

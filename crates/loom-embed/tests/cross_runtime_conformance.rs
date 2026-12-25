@@ -11,14 +11,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    ContentBlock, ErrorKind, ErrorPhase, Hook, LoomError, Message, Middleware, ModelCallNext,
-    ModelEvent, ModelRequest, ModelStream, ToolCallContext, ToolCallNext, ToolCallPayload,
-    ToolGate, ToolResult, ToolResultAction, Verdict,
+    ContentBlock, ErrorKind, ErrorPhase, Hook, HookPoint, LoomError, Message, Middleware,
+    ModelCallNext, ModelEvent, ModelRequest, ModelStream, ToolCallContext, ToolCallNext,
+    ToolCallPayload, ToolGate, ToolResult, ToolResultAction, Verdict,
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiManifest, COMMAND_REGISTER, ExtensionContribution, ExtensionLoadSpec,
-    ExtensionOrigin, HOOK_REGISTER, HostServiceRouter, MIDDLEWARE_REGISTER, NamedMiddleware,
-    RuntimeAdapter, ServiceCall, ServiceError, TOOL_REGISTER,
+    ExtensionOrigin, HOOK_REGISTER, HookContribution, HostServiceRouter, MIDDLEWARE_REGISTER,
+    MODEL_REQUEST, NamedMiddleware, RuntimeAdapter, ServiceCall, ServiceError, TOOL_INTERCEPT,
+    TOOL_REGISTER,
 };
 use loom_ext_host::{NativeExtension, StaticRustAdapter};
 use loom_ext_rpc::{RPC_RUNTIME_KIND, RpcRuntimeAdapter};
@@ -31,6 +32,8 @@ const CAPS: &[&str] = &[
     COMMAND_REGISTER,
     HOOK_REGISTER,
     MIDDLEWARE_REGISTER,
+    TOOL_INTERCEPT,
+    MODEL_REQUEST,
 ];
 
 fn caps_set() -> BTreeSet<String> {
@@ -221,7 +224,14 @@ impl NativeExtension for NativeConformanceExt {
         _router: Arc<dyn HostServiceRouter>,
     ) -> Result<ExtensionContribution, LoomError> {
         let mut contribution = ExtensionContribution::new(self.id(), self.origin());
-        contribution.hooks.push(Arc::new(ConformanceHook));
+        contribution.hooks.push(HookContribution::for_points(
+            [
+                HookPoint::ToolBefore,
+                HookPoint::ToolAfter,
+                HookPoint::ModelRequest,
+            ],
+            Arc::new(ConformanceHook),
+        ));
         contribution.middlewares.push(NamedMiddleware::new(
             "conformance-mw",
             Arc::new(ConformanceMiddleware),

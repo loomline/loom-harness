@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use loom_core::LoomError;
 use loom_ext::abi::{
-    AbiExecutionScope, AdapterGeneration, AdapterPreview, COMPACTION_REGISTER,
-    ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec, HostCapabilities,
-    LifecycleEvent, SessionShutdownReason, SessionStartReason,
+    AbiExecutionScope, AdapterGeneration, AdapterPreview, ExtensionContributionSet,
+    ExtensionLoadError, ExtensionLoadSpec, HostCapabilities, LifecycleEvent, SessionShutdownReason,
+    SessionStartReason,
 };
 use tokio::sync::OwnedMutexGuard;
 use tracing::warn;
@@ -27,6 +27,7 @@ use tracing::warn;
 use crate::composite::{
     ActiveGeneration, CompositeExtensionHost, ExtensionSource, ReloadReport, build_extension_infos,
 };
+use crate::hook_guard::{validate_contribution_capabilities, wrap_contribution_hooks};
 use crate::router::ScopedServiceRouter;
 use crate::services::jobs::ScopedJobService;
 use crate::services::timer::LazyTimerService;
@@ -133,6 +134,7 @@ pub struct PreparedReload {
     adapters: Vec<Box<dyn AdapterGeneration>>,
     contributions: ExtensionContributionSet,
     effective_grants: BTreeMap<String, GrantedCapabilities>,
+    extension_leases: BTreeMap<String, loom_ext::abi::CallLease>,
     rejected_extension_ids: BTreeSet<String>,
     preview: AdapterPreview,
     load_errors: Vec<ExtensionLoadError>,
@@ -200,15 +202,34 @@ impl PreparedReload {
 
     /// Scoped candidate contributions bound to `scope`.
     pub fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
+        let mut leases = BTreeMap::new();
+        for ext_id in self.effective_grants.keys() {
+            let claims = loom_ext::abi::CallLeaseClaims {
+                extension_id: ext_id.clone(),
+                generation: self.generation,
+                session_id: scope.session_id.clone(),
+                invocation_id: format!("prepared_scoped:{}:{ext_id}", self.generation),
+                operation_id: Some("prepared_scoped_contributions".to_string()),
+                scope: scope.clone(),
+            };
+            let lease =
+                self.router
+                    .leases()
+                    .mint(claims, None, loom_core::CancellationToken::new());
+            leases.insert(ext_id.clone(), lease);
+        }
         let mut combined = ExtensionContributionSet::new();
         for adapter in &self.adapters {
-            combined.merge(adapter.scoped_contributions(scope.clone()));
+            combined.merge(adapter.with_call_leases(scope.clone(), &leases));
         }
         filter_accepted_contributions(
             &mut combined,
             &self.effective_grants,
             &self.rejected_extension_ids,
         );
+        for entry in &mut combined.entries {
+            wrap_contribution_hooks(entry);
+        }
         combined
     }
 }
@@ -299,7 +320,9 @@ impl CompositeExtensionHost {
     ) -> Result<PreparedReload, LoomError> {
         let reload_guard = self.reload_lock.clone().lock_owned().await;
 
-        // Discover, partition, and preview ONCE while outgoing stays active.
+        // Discover and partition ONCE while outgoing stays active.
+        // Avoid calling `adapter.preview(...)` before `load_generation_with_leases`
+        // so scripting VMs and RPC subprocesses are spawned once per reload.
         let discovered = source.discover().await?;
         let spec_by_id: HashMap<String, ExtensionLoadSpec> = discovered
             .iter()
@@ -312,20 +335,11 @@ impl CompositeExtensionHost {
             None => self.host_capabilities(),
         };
         let partitioned = self.partition_and_validate(discovered, &effective_host_caps);
-        let mut combined_preview = AdapterPreview {
+        let preflight_preview = AdapterPreview {
             contributions: ExtensionContributionSet::new(),
             load_errors: partitioned.errors.clone(),
         };
-        for (runtime_kind, specs) in &partitioned.partitions {
-            let adapter = &self.adapters[runtime_kind];
-            let preview = adapter.preview(specs, &effective_host_caps).await?;
-            combined_preview.contributions.merge(preview.contributions);
-            combined_preview.load_errors.extend(preview.load_errors);
-        }
-        self.reload_policy.validate_preview(&combined_preview)?;
-        if let Some(validator) = preview_validator {
-            validator(&combined_preview)?;
-        }
+        self.reload_policy.validate_preview(&preflight_preview)?;
 
         // Monotonic generation allocation ensures an aborted or dropped
         // candidate generation number is never reused by a later reload.
@@ -356,15 +370,20 @@ impl CompositeExtensionHost {
         let mut new_errors = partitioned.errors;
         let mut adapter_extension_ids: Vec<BTreeSet<String>> =
             Vec::with_capacity(partitioned.partitions.len());
+        let mut entry_runtime_kinds: HashMap<String, String> = HashMap::new();
         for (runtime_kind, specs) in &partitioned.partitions {
             let adapter = &self.adapters[runtime_kind];
+            let spec_ids: Vec<String> = specs.iter().map(|spec| spec.id.clone()).collect();
+            let (_setup_guards, setup_leases) =
+                self.mint_guarded_leases(next_generation, spec_ids.iter(), scope, "load_setup");
             let loaded = match adapter
-                .load_generation_with_scope(
+                .load_generation_with_leases(
                     next_generation,
                     specs,
                     &effective_host_caps,
                     self.router.clone(),
                     scope,
+                    &setup_leases,
                 )
                 .await
             {
@@ -381,7 +400,10 @@ impl CompositeExtensionHost {
                 .contributions()
                 .entries
                 .iter()
-                .map(|entry| entry.extension_id.clone())
+                .map(|entry| {
+                    entry_runtime_kinds.insert(entry.extension_id.clone(), runtime_kind.clone());
+                    entry.extension_id.clone()
+                })
                 .collect();
             new_contributions.merge(loaded.contributions().clone());
             new_errors.extend(loaded.load_errors().iter().cloned());
@@ -389,35 +411,48 @@ impl CompositeExtensionHost {
             staging.adapters.push(loaded);
         }
 
-        // Enforce COMPACTION_REGISTER centrally across all RuntimeAdapters so
-        // non-StaticRustAdapter implementations cannot bypass capability checks.
+        // Enforce all contribution capabilities, data-plane hook capabilities,
+        // and adapter support-matrix rules centrally across all adapters.
         let mut validated_entries = Vec::with_capacity(new_contributions.entries.len());
         let mut rejected_extension_ids = BTreeSet::new();
-        for entry in new_contributions.entries.drain(..) {
-            if entry.compaction_handler.is_some()
-                && !partitioned
-                    .candidate_grants
-                    .get(&entry.extension_id)
-                    .is_some_and(|grants| grants.contains(COMPACTION_REGISTER))
-            {
-                let runtime_kind = spec_by_id
-                    .get(&entry.extension_id)
-                    .and_then(|spec| {
-                        spec.manifest
-                            .runtime
-                            .as_deref()
-                            .or(self.default_runtime.as_deref())
-                    })
-                    .unwrap_or("unknown")
-                    .to_string();
+        for mut entry in new_contributions.entries.drain(..) {
+            let runtime_kind = entry_runtime_kinds
+                .get(&entry.extension_id)
+                .cloned()
+                .or_else(|| {
+                    spec_by_id
+                        .get(&entry.extension_id)
+                        .and_then(|spec| {
+                            spec.manifest
+                                .runtime
+                                .as_deref()
+                                .or(self.default_runtime.as_deref())
+                        })
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "unknown".to_string());
+            let support_matrix = self
+                .adapters
+                .get(&runtime_kind)
+                .map(|adapter| adapter.support_matrix())
+                .unwrap_or_default();
+            let empty_grants = BTreeSet::new();
+            let grants = partitioned
+                .candidate_grants
+                .get(&entry.extension_id)
+                .unwrap_or(&empty_grants);
+            if let Err(err) = validate_contribution_capabilities(
+                &entry.extension_id,
+                &runtime_kind,
+                &entry,
+                grants,
+                &support_matrix,
+            ) {
                 rejected_extension_ids.insert(entry.extension_id.clone());
-                new_errors.push(ExtensionLoadError::new(
-                    entry.extension_id,
-                    runtime_kind,
-                    format!("compaction handler requires capability `{COMPACTION_REGISTER}`"),
-                ));
+                new_errors.push(err);
                 continue;
             }
+            wrap_contribution_hooks(&mut entry);
             validated_entries.push(entry);
         }
         new_contributions.entries = validated_entries;
@@ -427,6 +462,15 @@ impl CompositeExtensionHost {
             load_errors: new_errors.clone(),
         };
         if let Err(err) = self.reload_policy.validate_preview(&candidate_preview) {
+            staging.armed = false;
+            let adapters = std::mem::take(&mut staging.adapters);
+            self.cleanup_failed_candidate(next_generation, &adapters)
+                .await;
+            return Err(err);
+        }
+        if let Some(validator) = preview_validator
+            && let Err(err) = validator(&candidate_preview)
+        {
             staging.armed = false;
             let adapters = std::mem::take(&mut staging.adapters);
             self.cleanup_failed_candidate(next_generation, &adapters)
@@ -469,6 +513,33 @@ impl CompositeExtensionHost {
         let reload_guard = staging.reload_guard.take();
         let new_adapters = std::mem::take(&mut staging.adapters);
 
+        // Mint generation-scoped leases onto staged contributions BEFORE
+        // returning `PreparedReload` so hosts building tools/hooks/middlewares
+        // from `prepared.contributions()` during atomic reload carry valid
+        // leases (automatically revoked on abort/drop/reload/shutdown).
+        let extension_leases = self.mint_generation_leases(
+            next_generation,
+            effective_grants.keys(),
+            scope,
+            "generation",
+        );
+        if !new_adapters.is_empty() && !extension_leases.is_empty() {
+            let mut leased_contributions = ExtensionContributionSet::new();
+            for adapter in &new_adapters {
+                leased_contributions
+                    .merge(adapter.with_call_leases(scope.clone(), &extension_leases));
+            }
+            filter_accepted_contributions(
+                &mut leased_contributions,
+                &effective_grants,
+                &rejected_extension_ids,
+            );
+            for entry in &mut leased_contributions.entries {
+                wrap_contribution_hooks(entry);
+            }
+            new_contributions = leased_contributions;
+        }
+
         Ok(PreparedReload {
             reload_guard,
             generation: next_generation,
@@ -478,8 +549,9 @@ impl CompositeExtensionHost {
             adapters: new_adapters,
             contributions: new_contributions,
             effective_grants,
+            extension_leases,
             rejected_extension_ids,
-            preview: combined_preview,
+            preview: candidate_preview,
             load_errors: new_errors,
             spec_by_id,
             router: self.router.clone(),
@@ -566,15 +638,22 @@ impl CompositeExtensionHost {
             &prepared.load_errors,
         );
 
+        let adapters = std::mem::take(&mut prepared.adapters);
+        let effective_grants = std::mem::take(&mut prepared.effective_grants);
+        let extension_leases = std::mem::take(&mut prepared.extension_leases);
+        let rejected_extension_ids = std::mem::take(&mut prepared.rejected_extension_ids);
+        let contributions = std::mem::take(&mut prepared.contributions);
         let load_errors = std::mem::take(&mut prepared.load_errors);
         let new_active = Arc::new(ActiveGeneration {
             generation: next_generation,
-            adapters: std::mem::take(&mut prepared.adapters),
-            contributions: std::mem::take(&mut prepared.contributions),
-            effective_grants: std::mem::take(&mut prepared.effective_grants),
-            rejected_extension_ids: std::mem::take(&mut prepared.rejected_extension_ids),
+            adapters,
+            contributions,
+            effective_grants,
+            rejected_extension_ids,
             load_errors: load_errors.clone(),
             extension_infos,
+            extension_leases,
+            rpc_seq: std::sync::atomic::AtomicU64::new(1),
         });
 
         // Commit router grants and active snapshot before SessionStart so
@@ -583,14 +662,21 @@ impl CompositeExtensionHost {
             .sync_generation(next_generation, committed_grants);
         *self.active.write().expect("composite active lock poisoned") = new_active.clone();
 
+        let (_start_guards, start_leases) = self.mint_guarded_leases(
+            next_generation,
+            new_active.effective_grants.keys(),
+            &prepared.scope,
+            "session_start",
+        );
         for adapter in &new_active.adapters {
             if let Err(err) = adapter
-                .dispatch_lifecycle(
+                .dispatch_lifecycle_with_leases(
                     LifecycleEvent::SessionStart {
                         reason: prepared.reason,
                         session_id: Some(prepared.scope.session_id.clone()),
                     },
                     prepared.scope.clone(),
+                    &start_leases,
                 )
                 .await
             {

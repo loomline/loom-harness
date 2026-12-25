@@ -6,8 +6,8 @@
 
 use loom_core::{
     ContentBlock, ErrorKind, ErrorPhase, ExecutionMode, LoomError, Message, ModelParams,
-    ToolAnnotations, ToolCallPayload, ToolDefinition, ToolExposure, ToolOrigin, ToolResult,
-    ToolSpec,
+    ModelSelectionAction, ToolAnnotations, ToolCallPayload, ToolDefinition, ToolExposure,
+    ToolLoadout, ToolOrigin, ToolResult, ToolSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,6 +15,8 @@ use serde_json::Value;
 pub use loom_core::{
     InputClaimOutcome, StreamMode, ToolGate, ToolResultAction, TurnControl, TurnEndAction, Verdict,
 };
+
+use crate::abi::contribution::SessionMutationDecision;
 
 /// Typed error payload exchanged over Lua/RPC wire boundaries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,5 +208,183 @@ impl WireToolCallPayload {
             annotations: call.annotations.clone(),
             result,
         }
+    }
+}
+
+/// Shared wire representation of [`ModelSelectionAction`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WireModelSelectionAction {
+    #[default]
+    Continue,
+    Replace {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<ModelParams>,
+    },
+    Reject {
+        reason: String,
+    },
+}
+
+impl WireModelSelectionAction {
+    pub fn from_action(action: &ModelSelectionAction) -> Self {
+        match action {
+            ModelSelectionAction::Continue => Self::Continue,
+            ModelSelectionAction::Replace {
+                provider,
+                model,
+                params,
+            } => Self::Replace {
+                provider: provider.clone(),
+                model: model.clone(),
+                params: params.clone(),
+            },
+            ModelSelectionAction::Reject(reason) => Self::Reject {
+                reason: reason.clone(),
+            },
+        }
+    }
+
+    pub fn into_action(self) -> ModelSelectionAction {
+        match self {
+            Self::Continue => ModelSelectionAction::Continue,
+            Self::Replace {
+                provider,
+                model,
+                params,
+            } => ModelSelectionAction::Replace {
+                provider,
+                model,
+                params,
+            },
+            Self::Reject { reason } => ModelSelectionAction::Reject(reason),
+        }
+    }
+}
+
+impl From<ModelSelectionAction> for WireModelSelectionAction {
+    fn from(action: ModelSelectionAction) -> Self {
+        Self::from_action(&action)
+    }
+}
+
+impl From<WireModelSelectionAction> for ModelSelectionAction {
+    fn from(action: WireModelSelectionAction) -> Self {
+        action.into_action()
+    }
+}
+
+/// Shared wire patch describing narrowing and activation mutations on a [`ToolLoadout`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireToolLoadoutPatch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enable: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disable: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_only: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_namespace: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activate_namespace: Vec<String>,
+}
+
+impl WireToolLoadoutPatch {
+    pub fn is_empty(&self) -> bool {
+        self.enable.is_empty()
+            && self.disable.is_empty()
+            && self.allow_only.is_none()
+            && self.deny_namespace.is_empty()
+            && self.activate_namespace.is_empty()
+    }
+
+    /// Applies narrowing operations before activation to preserve [`ToolLoadout`] monotonicity.
+    pub fn apply_to(&self, loadout: &mut ToolLoadout) {
+        if let Some(names) = &self.allow_only {
+            loadout.allow_only(names);
+        }
+        for ns in &self.deny_namespace {
+            loadout.deny_namespace(ns);
+        }
+        for name in &self.disable {
+            loadout.disable(name);
+        }
+        for ns in &self.activate_namespace {
+            loadout.activate_namespace(ns);
+        }
+        for name in &self.enable {
+            loadout.enable(name);
+        }
+    }
+
+    /// Captures the delta between two [`ToolLoadout`] snapshots as a patch.
+    pub fn from_loadout_changes(before: &ToolLoadout, after: &ToolLoadout) -> Self {
+        let enable = after
+            .enabled()
+            .difference(before.enabled())
+            .cloned()
+            .collect();
+        let disable = after
+            .denied()
+            .difference(before.denied())
+            .cloned()
+            .collect();
+        let allow_only = if after.ceiling() != before.ceiling() {
+            Some(after.ceiling().iter().cloned().collect())
+        } else {
+            None
+        };
+        Self {
+            enable,
+            disable,
+            allow_only,
+            deny_namespace: Vec::new(),
+            activate_namespace: Vec::new(),
+        }
+    }
+}
+
+/// Shared wire representation of [`SessionMutationDecision`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WireSessionMutationDecision {
+    #[default]
+    Continue,
+    Veto {
+        reason: String,
+    },
+}
+
+impl WireSessionMutationDecision {
+    pub fn from_decision(decision: &SessionMutationDecision) -> Self {
+        match decision {
+            SessionMutationDecision::Continue => Self::Continue,
+            SessionMutationDecision::Veto(reason) => Self::Veto {
+                reason: reason.clone(),
+            },
+        }
+    }
+
+    pub fn into_decision(self) -> SessionMutationDecision {
+        match self {
+            Self::Continue => SessionMutationDecision::Continue,
+            Self::Veto { reason } => SessionMutationDecision::Veto(reason),
+        }
+    }
+}
+
+impl From<SessionMutationDecision> for WireSessionMutationDecision {
+    fn from(decision: SessionMutationDecision) -> Self {
+        Self::from_decision(&decision)
+    }
+}
+
+impl From<WireSessionMutationDecision> for SessionMutationDecision {
+    fn from(decision: WireSessionMutationDecision) -> Self {
+        decision.into_decision()
     }
 }

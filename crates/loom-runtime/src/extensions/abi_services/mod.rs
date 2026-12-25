@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use loom_core::NestedToolLimits;
 use loom_ext::abi::{
-    HostCapabilities, InputAdmissionPredicate, MODEL_CALL, RuntimeAdapter, ServiceHandler,
-    UiBrokerBackend,
+    HostCapabilities, InputAdmissionPredicate, JOBS_CANCEL, JOBS_READ, JOBS_SUBMIT, MODEL_CALL,
+    RuntimeAdapter, ServiceHandler, TURN_READ, UI_DESCRIPTOR, UiBrokerBackend,
 };
 use loom_ext_host::{
     CompositeExtensionHost, DefaultInputAdmissionService, ExtensionRuntimeSettings, FsCacheService,
@@ -54,11 +54,11 @@ pub use ui_bridge::RuntimeUiBrokerBridge;
 /// standard `loom-ext-host` services (`jobs:*`, `turn:read`, `ui:descriptor`).
 pub fn default_host_capabilities() -> HostCapabilities {
     HostCapabilities::standard()
-        .with_capability("jobs:submit")
-        .with_capability("jobs:cancel")
-        .with_capability("jobs:read")
-        .with_capability("turn:read")
-        .with_capability("ui:descriptor")
+        .with_capability(JOBS_SUBMIT)
+        .with_capability(JOBS_CANCEL)
+        .with_capability(JOBS_READ)
+        .with_capability(TURN_READ)
+        .with_capability(UI_DESCRIPTOR)
 }
 
 /// High-level controller bundling a [`CompositeExtensionHost`] and all wired

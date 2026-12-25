@@ -212,8 +212,9 @@ fn load_policy_preview_validates_before_swap_and_retries_changed_fingerprints() 
         hooks,
     )
     .unwrap();
-    // Initial `CompositeExtensionHost::load` previews once before swapping gen 1.
-    let initial_previews = adapter.preview_calls();
+    // Initial `CompositeExtensionHost::load` loads once without redundant preview.
+    let initial_loads = adapter.load_calls();
+    assert_eq!(adapter.preview_calls(), 0);
     assert!(policy.previews().is_empty());
     assert_eq!(
         session
@@ -231,7 +232,8 @@ fn load_policy_preview_validates_before_swap_and_retries_changed_fingerprints() 
     policy.set_fingerprint(Some(11));
     let error = session.try_reload_extensions().unwrap_err();
     assert!(error.to_string().contains("preview rejected"), "{error}");
-    assert_eq!(adapter.preview_calls(), initial_previews + 1);
+    assert_eq!(adapter.preview_calls(), 0);
+    assert_eq!(adapter.load_calls(), initial_loads + 1);
     assert_eq!(policy.previews(), vec![(1, 0)]);
     assert_eq!(
         session
@@ -245,7 +247,8 @@ fn load_policy_preview_validates_before_swap_and_retries_changed_fingerprints() 
 
     policy.set_preview_error(None);
     assert!(session.try_reload_extensions().unwrap());
-    assert_eq!(adapter.preview_calls(), initial_previews + 2);
+    assert_eq!(adapter.preview_calls(), 0);
+    assert_eq!(adapter.load_calls(), initial_loads + 2);
     assert_eq!(
         session
             .resources()
@@ -257,10 +260,11 @@ fn load_policy_preview_validates_before_swap_and_retries_changed_fingerprints() 
     );
     assert_eq!(policy.reload_events().last().unwrap(), "on_reloaded:true");
 
-    let preview_calls = adapter.preview_calls();
+    let load_calls = adapter.load_calls();
     let events = policy.reload_events().len();
     assert!(!session.try_reload_extensions().unwrap());
-    assert_eq!(adapter.preview_calls(), preview_calls);
+    assert_eq!(adapter.preview_calls(), 0);
+    assert_eq!(adapter.load_calls(), load_calls);
     assert_eq!(policy.reload_events().len(), events);
 
     let ext3 = Arc::new(TestExt::new("fake-ext").with_skill("ext-skill", "v3", "Version three."));
@@ -268,7 +272,8 @@ fn load_policy_preview_validates_before_swap_and_retries_changed_fingerprints() 
     source.set_specs(adapter.specs());
     policy.set_fingerprint(None);
     assert!(session.try_reload_extensions().unwrap());
-    assert_eq!(adapter.preview_calls(), preview_calls + 1);
+    assert_eq!(adapter.preview_calls(), 0);
+    assert_eq!(adapter.load_calls(), load_calls + 1);
     assert_eq!(policy.previews().len(), 3);
     assert_eq!(
         session
@@ -402,7 +407,7 @@ async fn reload_rebuild_rejection_rolls_back_resources_and_provider_then_retries
     assert_eq!(run_turn_text(&mut session).await, "one");
     assert_eq!(provider1.requests(), 1);
 
-    let preview_calls = adapter.preview_calls();
+    let load_calls = adapter.load_calls();
     hook.clear_views();
     hook.set_reject(Some("reload rejected"));
     adapter.set_extensions(vec![ext_with_provider(
@@ -414,7 +419,8 @@ async fn reload_rebuild_rejection_rolls_back_resources_and_provider_then_retries
     policy.set_fingerprint(Some(2));
     let error = session.try_reload_extensions().unwrap_err();
     assert!(error.to_string().contains("reload rejected"), "{error}");
-    assert!(adapter.preview_calls() > preview_calls);
+    assert_eq!(adapter.preview_calls(), 0);
+    assert!(adapter.load_calls() > load_calls);
     assert_eq!(hook.before_views().len(), 1);
     assert!(hook.after_views().is_empty());
     assert_eq!(
@@ -430,11 +436,12 @@ async fn reload_rebuild_rejection_rolls_back_resources_and_provider_then_retries
     assert_eq!(provider1.requests(), 2);
     assert_eq!(provider2.requests(), 0);
 
-    let after_reject = adapter.preview_calls();
+    let after_reject = adapter.load_calls();
     hook.set_reject(None);
     hook.clear_views();
     assert!(session.try_reload_extensions().unwrap());
-    assert!(adapter.preview_calls() > after_reject);
+    assert_eq!(adapter.preview_calls(), 0);
+    assert!(adapter.load_calls() > after_reject);
     assert_eq!(hook.before_views().len(), 1);
     assert_eq!(hook.after_views().len(), 1);
     assert_eq!(

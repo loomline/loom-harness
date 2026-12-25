@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_ext::abi::{
     AbiExecutionScope, InputAdmissionPredicate, InputAdmissionService, InputOutcome, InputReceipt,
-    InputRequest, ServiceCall, ServiceError, ServiceHandler,
+    InputRequest, ServiceCall, ServiceError, ServiceHandler, TURN_READ, TURN_REQUEST,
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -309,8 +309,8 @@ impl ServiceHandler for DefaultInputAdmissionService {
 
     fn required_capability(&self, method: &str) -> Option<&str> {
         match method {
-            "request_input" => Some("turn:request"),
-            "receipt" => Some("turn:read"),
+            "request_input" => Some(TURN_REQUEST),
+            "receipt" => Some(TURN_READ),
             _ => None,
         }
     }

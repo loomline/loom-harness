@@ -50,6 +50,7 @@ enum VmCommand {
         source: String,
         script: String,
         scope: AbiExecutionScope,
+        call_lease: Option<CallLease>,
         cancel: CancellationToken,
         cancel_flag: Arc<AtomicBool>,
         reply: oneshot::Sender<ScriptLoadOutcome>,
@@ -284,6 +285,7 @@ impl IsolatedVm {
         source: String,
         script: String,
         scope: AbiExecutionScope,
+        call_lease: Option<CallLease>,
         cancel: CancellationToken,
     ) -> Result<ScriptLoadOutcome, String> {
         let cancel_flag = Arc::new(AtomicBool::new(cancel.is_cancelled()));
@@ -293,6 +295,7 @@ impl IsolatedVm {
             source,
             script,
             scope,
+            call_lease,
             cancel: cancel.clone(),
             cancel_flag: Arc::clone(&cancel_flag),
             reply: tx,
@@ -304,17 +307,6 @@ impl IsolatedVm {
             });
         cancel_guard.disarm();
         outcome
-    }
-
-    pub(crate) async fn invoke(
-        &self,
-        callback_key: String,
-        payload: JsonValue,
-        scope: AbiExecutionScope,
-        cancel: CancellationToken,
-    ) -> Result<LuaReply, String> {
-        self.invoke_with_lease(callback_key, payload, scope, None, cancel)
-            .await
     }
 
     pub(crate) async fn invoke_with_lease(
@@ -358,13 +350,14 @@ impl IsolatedVm {
         callback_key: String,
         payload: JsonValue,
         scope: AbiExecutionScope,
+        call_lease: Option<CallLease>,
     ) -> Result<(), String> {
         let (tx, _rx) = oneshot::channel();
         self.send(VmCommand::Invoke {
             callback_key,
             payload,
             scope,
-            call_lease: None,
+            call_lease,
             cancel: CancellationToken::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             reply: tx,
@@ -530,6 +523,7 @@ fn dispatch_vm_command(
             source,
             script,
             scope,
+            call_lease,
             cancel,
             cancel_flag,
             reply,
@@ -543,6 +537,7 @@ fn dispatch_vm_command(
                 source,
                 script,
                 scope,
+                call_lease,
                 cancel,
                 cancel_flag,
             );
@@ -880,6 +875,7 @@ fn execute_script_on_vm(
     source: String,
     script: String,
     scope: AbiExecutionScope,
+    call_lease: Option<CallLease>,
     cancel: CancellationToken,
     cancel_flag: Arc<AtomicBool>,
 ) -> ScriptLoadOutcome {
@@ -900,7 +896,7 @@ fn execute_script_on_vm(
             updates: None,
             deadline: Some(at),
             call_id: None,
-            call_lease: None,
+            call_lease,
         });
     }
     *active_cancel.borrow_mut() = Some(cancel_flag);

@@ -528,6 +528,7 @@ async fn goal_request_context_emits_s3_priority_and_dedupe_metadata() {
     let caps: BTreeSet<String> = [
         EVENT_SUBSCRIBE,
         HOOK_REGISTER,
+        loom_ext::abi::CONTEXT_READ,
         TOOL_REGISTER,
         COMMAND_REGISTER,
         SESSION_WRITE,
@@ -580,6 +581,7 @@ async fn goal_request_context_emits_s3_priority_and_dedupe_metadata() {
         .hooks()
         .next()
         .expect("loom-goal hook")
+        .hook
         .clone();
     let prompt = SystemPrompt {
         sections: vec![PromptSection::new("base", "Base", "system")],

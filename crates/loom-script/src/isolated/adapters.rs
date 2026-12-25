@@ -567,14 +567,21 @@ pub(crate) struct IsolatedCommand {
     vm: IsolatedVm,
     spec: RichCommandSpec,
     callback_key: String,
+    bound_lease: Option<CallLease>,
 }
 
 impl IsolatedCommand {
-    pub(crate) fn new(vm: IsolatedVm, spec: RichCommandSpec, callback_key: String) -> Self {
+    pub(crate) fn new(
+        vm: IsolatedVm,
+        spec: RichCommandSpec,
+        callback_key: String,
+        bound_lease: Option<CallLease>,
+    ) -> Self {
         Self {
             vm,
             spec,
             callback_key,
+            bound_lease,
         }
     }
 }
@@ -592,7 +599,7 @@ impl AbiCommand for IsolatedCommand {
                 self.callback_key.clone(),
                 args.to_string(),
                 ctx.scope,
-                None,
+                self.bound_lease.clone(),
                 ctx.cancel,
             )
             .await

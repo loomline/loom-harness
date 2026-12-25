@@ -390,7 +390,8 @@ impl RuntimeSession {
         #[cfg(feature = "extensions")]
         if let Some(host) = &composite_host {
             for hook in host.contributions().hooks() {
-                selection_hooks.add(Arc::clone(hook));
+                selection_hooks
+                    .add_with_registration(Arc::clone(&hook.hook), hook.registration.clone());
             }
         }
         let api_key_store = services.api_key_store();

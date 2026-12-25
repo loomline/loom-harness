@@ -17,18 +17,19 @@ mod lua_resources;
 mod stream;
 mod vm;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::{CancellationToken, LoomError};
+use loom_core::{CancellationToken, HookPoint, LoomError};
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, CallLease,
-    CapabilityGrant, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
-    ExtensionLoadSpec, ExtensionOrigin, HostCapabilities, HostServiceRouter, NamedMiddleware,
-    ProviderContribution, ResourceContribution, RuntimeAdapter, ServiceCall, ServiceError,
+    ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, COMPACTION_REGISTER,
+    CallLease, CapabilityGrant, ExtensionContribution, ExtensionContributionSet,
+    ExtensionLoadError, ExtensionLoadSpec, ExtensionOrigin, HookContribution, HostCapabilities,
+    HostServiceRouter, MiddlewareKind, NamedMiddleware, ProviderContribution, ResourceContribution,
+    RichCommandSpec, RuntimeAdapter, RuntimeSupportMatrix, ServiceCall, ServiceError,
     ToolContribution,
 };
 use serde_json::Value as JsonValue;
@@ -40,7 +41,7 @@ use crate::isolated::adapters::{
 };
 use crate::isolated::hooks::{IsolatedHook, IsolatedHookEntry};
 use crate::isolated::lua_api::{
-    IsolatedLifecycleKind, IsolatedMiddlewarePoint, IsolatedRegistration,
+    IsolatedHookKind, IsolatedLifecycleKind, IsolatedMiddlewarePoint, IsolatedRegistration,
     IsolatedSessionMutationKind, IsolatedToolSpec,
 };
 use crate::isolated::vm::IsolatedVm;
@@ -100,6 +101,24 @@ enum RetainedItem {
     },
 }
 
+fn isolated_hook_point(kind: IsolatedHookKind) -> HookPoint {
+    match kind {
+        IsolatedHookKind::TransformInput => HookPoint::InputTransform,
+        IsolatedHookKind::TransformContext => HookPoint::ContextTransform,
+        IsolatedHookKind::ConvertToLlm => HookPoint::ModelConvert,
+        IsolatedHookKind::BeforeProviderRequest => HookPoint::ModelRequest,
+        IsolatedHookKind::AfterProviderResponse => HookPoint::ModelResponse,
+        IsolatedHookKind::BeforeToolCall => HookPoint::ToolBefore,
+        IsolatedHookKind::AfterToolCall => HookPoint::ToolAfter,
+        IsolatedHookKind::OnSystemPrompt => HookPoint::PromptAssemble,
+        IsolatedHookKind::RequestContext => HookPoint::ContextInject,
+        IsolatedHookKind::ToolLoadout => HookPoint::ToolLoadout,
+        IsolatedHookKind::ModelSelect => HookPoint::ModelSelect,
+        IsolatedHookKind::ThinkingSelect => HookPoint::ModelThinking,
+        IsolatedHookKind::ProviderHeaders => HookPoint::ModelHeaders,
+    }
+}
+
 pub(super) struct LoadedVmHandlers {
     pub(super) extension_id: String,
     origin: ExtensionOrigin,
@@ -107,7 +126,7 @@ pub(super) struct LoadedVmHandlers {
     pub(super) lifecycle: Vec<(IsolatedLifecycleKind, String, String)>,
     pub(super) bus: Vec<(String, String)>,
     retained: Vec<RetainedItem>,
-    static_commands: Vec<Arc<dyn loom_ext::abi::AbiCommand>>,
+    static_commands: Vec<(RichCommandSpec, String)>,
     static_resources: Vec<ResourceContribution>,
     static_subagents: Vec<JsonValue>,
     static_custom_slots: Vec<(String, JsonValue)>,
@@ -207,14 +226,32 @@ impl LoadedVmHandlers {
             }
         }
         if !hooks.is_empty() {
-            contribution.hooks.push(Arc::new(IsolatedHook::new(
-                self.vm.clone(),
-                hooks,
-                bound_scope,
-                bound_lease,
-            )));
+            let points: BTreeSet<HookPoint> = hooks
+                .iter()
+                .map(|entry| isolated_hook_point(entry.kind))
+                .collect();
+            contribution.hooks.push(HookContribution::for_points(
+                points,
+                Arc::new(IsolatedHook::new(
+                    self.vm.clone(),
+                    hooks,
+                    bound_scope,
+                    bound_lease.clone(),
+                )),
+            ));
         }
-        contribution.commands = self.static_commands.clone();
+        contribution.commands = self
+            .static_commands
+            .iter()
+            .map(|(spec, callback_key)| {
+                Arc::new(IsolatedCommand::new(
+                    self.vm.clone(),
+                    spec.clone(),
+                    callback_key.clone(),
+                    bound_lease.clone(),
+                )) as Arc<dyn loom_ext::abi::AbiCommand>
+            })
+            .collect();
         contribution.resources = self.static_resources.clone();
         contribution.subagents = self.static_subagents.clone();
         for (slot, value) in &self.static_custom_slots {
@@ -262,6 +299,7 @@ impl LuaRuntimeAdapter {
         host_capabilities: &BTreeSet<String>,
         router: Arc<dyn HostServiceRouter>,
         load_scope: Option<&AbiExecutionScope>,
+        setup_lease: Option<CallLease>,
     ) -> Result<(ExtensionContribution, LoadedVmHandlers), ExtensionLoadError> {
         if let Some(runtime) = spec.manifest.runtime.as_deref()
             && runtime != RUNTIME_KIND
@@ -272,15 +310,8 @@ impl LuaRuntimeAdapter {
                 format!("unsupported runtime `{runtime}` for lua adapter"),
             ));
         }
-        if spec.manifest.api_version != ABI_API_VERSION {
-            return Err(ExtensionLoadError::new(
-                &spec.id,
-                RUNTIME_KIND,
-                format!(
-                    "incompatible api_version {}: expected {ABI_API_VERSION}",
-                    spec.manifest.api_version
-                ),
-            ));
+        if let Err(err) = spec.manifest.check_api_version(ABI_API_VERSION) {
+            return Err(ExtensionLoadError::new(&spec.id, RUNTIME_KIND, err.message));
         }
         for req in &spec.manifest.requires {
             if !host_capabilities.contains(req) {
@@ -351,7 +382,13 @@ impl LuaRuntimeAdapter {
             },
         };
         let outcome = vm
-            .execute_script(entry_path, script, scope, CancellationToken::new())
+            .execute_script(
+                entry_path,
+                script,
+                scope,
+                setup_lease,
+                CancellationToken::new(),
+            )
             .await
             .map_err(|msg| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, msg))?;
 
@@ -363,7 +400,7 @@ impl LuaRuntimeAdapter {
         let mut retained = Vec::new();
         let mut lifecycle = Vec::new();
         let mut bus = Vec::new();
-        let mut static_commands: Vec<Arc<dyn loom_ext::abi::AbiCommand>> = Vec::new();
+        let mut static_commands: Vec<(RichCommandSpec, String)> = Vec::new();
         let mut static_resources = Vec::new();
         let mut static_subagents = Vec::new();
         let mut static_custom_slots = Vec::new();
@@ -435,11 +472,7 @@ impl LuaRuntimeAdapter {
                     spec: cmd_spec,
                     callback_key,
                 } => {
-                    static_commands.push(Arc::new(IsolatedCommand::new(
-                        vm.clone(),
-                        cmd_spec,
-                        callback_key,
-                    )));
+                    static_commands.push((cmd_spec, callback_key));
                 }
                 IsolatedRegistration::Resource {
                     kind,
@@ -490,10 +523,44 @@ impl LuaRuntimeAdapter {
     }
 }
 
+pub(crate) fn lua_support_matrix() -> RuntimeSupportMatrix {
+    RuntimeSupportMatrix {
+        supported_hooks: [
+            HookPoint::InputTransform,
+            HookPoint::ContextTransform,
+            HookPoint::ModelConvert,
+            HookPoint::ModelRequest,
+            HookPoint::ModelResponse,
+            HookPoint::ToolBefore,
+            HookPoint::ToolAfter,
+            HookPoint::PromptAssemble,
+            HookPoint::ContextInject,
+            HookPoint::ToolLoadout,
+            HookPoint::ModelSelect,
+            HookPoint::ModelThinking,
+            HookPoint::ModelHeaders,
+        ]
+        .into_iter()
+        .collect(),
+        supported_middlewares: MiddlewareKind::ALL.iter().copied().collect(),
+        supports_providers: true,
+        supports_resources: true,
+        supports_subagents: true,
+        supports_session_mutations: true,
+        supports_rpc_methods: false,
+        supports_compaction_handler: false,
+        unsupported_capabilities: [COMPACTION_REGISTER.to_string()].into_iter().collect(),
+    }
+}
+
 #[async_trait]
 impl RuntimeAdapter for LuaRuntimeAdapter {
     fn runtime_kind(&self) -> &str {
         RUNTIME_KIND
+    }
+
+    fn support_matrix(&self) -> RuntimeSupportMatrix {
+        lua_support_matrix()
     }
 
     async fn preview(
@@ -505,7 +572,7 @@ impl RuntimeAdapter for LuaRuntimeAdapter {
         let mut preview = AdapterPreview::default();
         for spec in specs {
             match self
-                .load_one(0, spec, host_capabilities, Arc::clone(&router), None)
+                .load_one(0, spec, host_capabilities, Arc::clone(&router), None, None)
                 .await
             {
                 Ok((contribution, _vm)) => {
@@ -526,7 +593,7 @@ impl RuntimeAdapter for LuaRuntimeAdapter {
         host_capabilities: &BTreeSet<String>,
         router: Arc<dyn HostServiceRouter>,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_generation_inner(generation, specs, host_capabilities, router, None)
+        self.load_generation_inner(generation, specs, host_capabilities, router, None, None)
             .await
     }
 
@@ -538,8 +605,35 @@ impl RuntimeAdapter for LuaRuntimeAdapter {
         router: Arc<dyn HostServiceRouter>,
         scope: &AbiExecutionScope,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
-        self.load_generation_inner(generation, specs, host_capabilities, router, Some(scope))
-            .await
+        self.load_generation_inner(
+            generation,
+            specs,
+            host_capabilities,
+            router,
+            Some(scope),
+            None,
+        )
+        .await
+    }
+
+    async fn load_generation_with_leases(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        scope: &AbiExecutionScope,
+        leases: &BTreeMap<String, CallLease>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        self.load_generation_inner(
+            generation,
+            specs,
+            host_capabilities,
+            router,
+            Some(scope),
+            Some(leases),
+        )
+        .await
     }
 }
 
@@ -551,11 +645,13 @@ impl LuaRuntimeAdapter {
         host_capabilities: &BTreeSet<String>,
         router: Arc<dyn HostServiceRouter>,
         load_scope: Option<&AbiExecutionScope>,
+        setup_leases: Option<&BTreeMap<String, CallLease>>,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         let mut contributions = ExtensionContributionSet::new();
         let mut load_errors = Vec::new();
         let mut vms = Vec::new();
         for spec in specs {
+            let setup_lease = setup_leases.and_then(|map| map.get(&spec.id).cloned());
             match self
                 .load_one(
                     generation,
@@ -563,6 +659,7 @@ impl LuaRuntimeAdapter {
                     host_capabilities,
                     Arc::clone(&router),
                     load_scope,
+                    setup_lease,
                 )
                 .await
             {

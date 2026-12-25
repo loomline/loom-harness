@@ -241,13 +241,35 @@ impl RuntimeAdapter for ReloadTestAdapter {
         &self,
         generation: u64,
         specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        scope: &AbiExecutionScope,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        let empty = std::collections::BTreeMap::new();
+        self.load_generation_with_leases(
+            generation,
+            specs,
+            host_capabilities,
+            router,
+            scope,
+            &empty,
+        )
+        .await
+    }
+
+    async fn load_generation_with_leases(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
         _host_capabilities: &BTreeSet<String>,
         router: Arc<dyn HostServiceRouter>,
         scope: &AbiExecutionScope,
+        leases: &std::collections::BTreeMap<String, loom_ext::abi::CallLease>,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         let v = self.version.lock().unwrap().clone();
         let mut contributions = ExtensionContributionSet::new();
         for spec in specs {
+            let lease = leases.get(&spec.id).cloned();
             let descriptor = UiDescriptor {
                 id: "status-bar".to_string(),
                 extension: spec.id.clone(),
@@ -269,7 +291,7 @@ impl RuntimeAdapter for ReloadTestAdapter {
                     generation,
                     scope: scope.clone(),
                     cancel: CancellationToken::new(),
-                    lease: None,
+                    lease: lease.clone(),
                 })
                 .await
                 .map_err(|err| LoomError::config(format!("ui write failed: {err}")))?;
@@ -291,7 +313,7 @@ impl RuntimeAdapter for ReloadTestAdapter {
                     generation,
                     scope: scope.clone(),
                     cancel: CancellationToken::new(),
-                    lease: None,
+                    lease,
                 })
                 .await
                 .map_err(|err| LoomError::config(format!("ui resource write failed: {err}")))?;
@@ -441,6 +463,7 @@ async fn failed_extension_reload_preserves_host_generation_capabilities_resource
             runtime: Some("fake-atomic".to_string()),
             requires: vec![
                 SKILL_REGISTER.to_string(),
+                loom_ext::abi::SUBAGENT_REGISTER.to_string(),
                 UI_REQUEST.to_string(),
                 loom_ext::abi::UI_RESOURCE.to_string(),
             ],
@@ -613,13 +636,13 @@ async fn failed_extension_reload_preserves_host_generation_capabilities_resource
     );
     let mut session = backend.into_session();
 
-    // 5. Clear failure -> commit succeeds atomically with single preview per reload.
+    // 5. Clear failure -> commit succeeds atomically without redundant preview.
     // Four prior rejected reloads consumed generations 2..=5 and never leaked staged ui:// resources to the broker.
     assert!(declared_ui_resources.lock().unwrap().is_empty());
     *rebuild_err.lock().unwrap() = None;
     let previews_before = preview_calls.load(Ordering::SeqCst);
     assert!(session.try_reload_extensions().unwrap());
-    assert_eq!(preview_calls.load(Ordering::SeqCst), previews_before + 1);
+    assert_eq!(preview_calls.load(Ordering::SeqCst), previews_before);
     assert_eq!(host.current_generation(), 6);
     assert!(host.host_capabilities().contains("skill:disk-next"));
     assert!(session.resources().skill("disk-next").is_some());
@@ -896,11 +919,12 @@ async fn capability_gating_blocks_unauthorized_static_and_hook_skills_and_stamps
         ),
         "expected warning diagnostic for hook skill without capability: {diagnostics:?}"
     );
+    let load_errors = session.composite_host().unwrap().load_errors();
     assert!(
-        diagnostics
-            .iter()
-            .any(|d| d.message.contains("smuggled-skill") && d.message.contains("skill:register")),
-        "expected warning diagnostic for unchecked adapter skill without capability: {diagnostics:?}"
+        load_errors.iter().any(|e| {
+            e.extension_id == "ext-unchecked-no-cap" && e.message.contains("skill:register")
+        }),
+        "expected central host capability rejection for unchecked adapter skill without capability: {load_errors:?}"
     );
 
     // Standalone reload_resources preserves the exact same capability gating.
