@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+
+use crate::hooks::redact_response_headers;
 use crate::retry_after::parse_retry_after;
 use futures::future::Either;
 use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
@@ -32,9 +35,14 @@ pub fn http_status_of(error: &LoomError) -> Option<u16> {
         .and_then(|value| u16::try_from(value).ok())
 }
 
+pub(crate) struct HttpErrorMeta {
+    pub(crate) status: u16,
+    pub(crate) headers: BTreeMap<String, String>,
+}
+
 pub(crate) enum SendOutcome {
     Response(reqwest::Response),
-    Error(LoomError),
+    Error(LoomError, Option<HttpErrorMeta>),
     Cancelled,
 }
 
@@ -60,6 +68,8 @@ where
             if status.is_success() {
                 return SendOutcome::Response(response);
             }
+            let status_code = status.as_u16();
+            let redacted_headers = redact_response_headers(response.headers());
             let retry_after = response
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
@@ -70,14 +80,15 @@ where
                 Ok(Err(_)) => String::new(),
                 Err(()) => return SendOutcome::Cancelled,
             };
-            SendOutcome::Error(classify_http_error(
-                label,
-                status,
-                retry_after.as_deref(),
-                &body,
-            ))
+            SendOutcome::Error(
+                classify_http_error(label, status, retry_after.as_deref(), &body),
+                Some(HttpErrorMeta {
+                    status: status_code,
+                    headers: redacted_headers,
+                }),
+            )
         }
-        Err(error) => SendOutcome::Error(classify_transport_error(label, &error)),
+        Err(error) => SendOutcome::Error(classify_transport_error(label, &error), None),
     }
 }
 

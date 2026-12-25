@@ -11,6 +11,7 @@ pub mod hooks;
 pub mod images;
 pub mod openai;
 pub mod retry_after;
+pub mod routing;
 pub mod selection;
 pub mod spec;
 pub mod sse;
@@ -40,7 +41,10 @@ pub use catalog::{
 };
 pub use errors::{HTTP_STATUS_DETAIL_KEY, attach_http_status, http_status_of};
 pub use factory::{ProviderFactory, WireAdapter};
-pub use hooks::{ProviderRequestContext, RequestHeaderHook, StaticHeaderHook};
+pub use hooks::{
+    ProviderHttpResponseObservation, ProviderRequestContext, ProviderResponseObserver,
+    RequestHeaderHook, StaticHeaderHook, redact_response_headers,
+};
 pub use images::{
     ANTHROPIC_MAX_IMAGE_BYTES, ANTHROPIC_MEDIA_LIMITS, MediaLimits, OPENAI_MAX_IMAGE_BYTES,
     OPENAI_MEDIA_LIMITS, validate_request_images, validate_request_media,
@@ -55,6 +59,10 @@ pub use openai::responses::{
     build_openai_responses_request_with_capabilities,
 };
 pub use retry_after::{parse_http_date, parse_retry_after};
+pub use routing::{
+    RoutingModelProvider, VirtualModelRouteDecision, VirtualModelRouter, VirtualModelStateStore,
+    conservative_virtual_model_info,
+};
 pub use selection::{
     ModelSelection, ModelSelectionDecision, ModelSelectionHook, ModelSelectionHookChain,
     run_model_selection_hooks, validate_model_selection,

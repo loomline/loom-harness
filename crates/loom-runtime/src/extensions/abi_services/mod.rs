@@ -6,6 +6,7 @@ pub mod artifacts;
 #[cfg(feature = "collab")]
 pub mod board;
 pub mod jobs;
+pub mod model_control;
 pub mod nested_tool;
 pub mod session_control;
 pub mod session_log;
@@ -39,6 +40,10 @@ pub use board::RuntimeBoardService;
 pub use jobs::{
     JOB_RECORD_KIND, ModelRuntimeContext, RuntimeJobExecutor, UsageObserver,
     build_model_complete_sink, recover_abandoned_jobs,
+};
+pub use model_control::{
+    ModelControlRequest, ModelControlSnapshot, QueuedModelControlRequest,
+    RuntimeModelControlService,
 };
 pub use nested_tool::RuntimeNestedToolService;
 pub use session_control::{
@@ -78,6 +83,7 @@ pub struct RuntimeExtensionController {
     pub ui: Arc<ScopedUiService>,
     pub session_log: Arc<RuntimeSessionLogService>,
     pub session_control: Arc<RuntimeSessionControlService>,
+    pub model_control: Arc<RuntimeModelControlService>,
     pub nested_tool: Arc<RuntimeNestedToolService>,
     pub subagent: Arc<RuntimeSubagentService>,
     pub tool_registry: Arc<SessionToolRegistry>,
@@ -115,6 +121,7 @@ impl RuntimeExtensionController {
         self.session_control.clear_active_cancel(session_id);
         self.session_control
             .clear_control_requests_for_session(session_id);
+        self.model_control.clear_session(session_id);
         self.session_log.clear_state_updates_for_session(session_id);
         self.timer.cancel_session(session_id);
         self.tool_registry.clear_session(session_id);
@@ -142,8 +149,10 @@ pub struct RuntimeExtensionControllerBuilder {
     handoff_callback: Option<SessionHandoffCallback>,
     enable_tool_catalog: bool,
     enable_tool_control: bool,
+    enable_model_control: bool,
     tool_catalog_override: Option<Arc<dyn ServiceHandler>>,
     tool_control_override: Option<Arc<dyn ServiceHandler>>,
+    model_control_override: Option<Arc<dyn ServiceHandler>>,
     #[cfg(feature = "collab")]
     board: Option<Arc<loom_collab::SharedBoardService>>,
     #[cfg(feature = "collab")]
@@ -173,8 +182,10 @@ impl RuntimeExtensionControllerBuilder {
             handoff_callback: None,
             enable_tool_catalog: true,
             enable_tool_control: true,
+            enable_model_control: true,
             tool_catalog_override: None,
             tool_control_override: None,
+            model_control_override: None,
             #[cfg(feature = "collab")]
             board: None,
             #[cfg(feature = "collab")]
@@ -286,6 +297,16 @@ impl RuntimeExtensionControllerBuilder {
         self
     }
 
+    pub fn without_model_control(mut self) -> Self {
+        self.enable_model_control = false;
+        self
+    }
+
+    pub fn with_model_control_service(mut self, handler: Arc<dyn ServiceHandler>) -> Self {
+        self.model_control_override = Some(handler);
+        self
+    }
+
     #[cfg(feature = "collab")]
     pub fn with_board(mut self, board: Arc<loom_collab::SharedBoardService>) -> Self {
         self.board = Some(board);
@@ -344,6 +365,9 @@ impl RuntimeExtensionControllerBuilder {
         if let Some(callback) = self.handoff_callback {
             session_control.set_handoff_callback(Some(callback));
         }
+        let model_control = Arc::new(RuntimeModelControlService::with_store(Arc::clone(
+            &self.store,
+        )));
         let nested_tool = Arc::new(RuntimeNestedToolService::with_limits(
             self.nested_tool_limits,
         ));
@@ -404,6 +428,12 @@ impl RuntimeExtensionControllerBuilder {
             });
             host_builder = host_builder.with_service(handler);
         }
+        if self.enable_model_control {
+            let handler = self
+                .model_control_override
+                .unwrap_or_else(|| Arc::clone(&model_control) as Arc<dyn ServiceHandler>);
+            host_builder = host_builder.with_service(handler);
+        }
 
         #[cfg(feature = "collab")]
         if let Some(board) = &board {
@@ -446,6 +476,7 @@ impl RuntimeExtensionControllerBuilder {
             ui,
             session_log,
             session_control,
+            model_control,
             nested_tool,
             subagent,
             tool_registry,

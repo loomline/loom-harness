@@ -34,6 +34,7 @@ pub const SERVICE_ARTIFACTS: &str = "artifacts";
 pub const SERVICE_TASKS: &str = "tasks";
 pub const SERVICE_TOOL_CATALOG: &str = "tool_catalog";
 pub const SERVICE_TOOL_CONTROL: &str = "tool_control";
+pub const SERVICE_MODEL_CONTROL: &str = "model_control";
 
 /// Structured invocation routed from an extension to a host service.
 #[derive(Debug, Clone)]

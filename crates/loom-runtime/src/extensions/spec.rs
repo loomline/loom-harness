@@ -168,6 +168,8 @@ pub struct ExtensionHostSpec {
     pub handoff_callback: Option<SessionHandoffCallback>,
     pub disable_tool_catalog: bool,
     pub disable_tool_control: bool,
+    pub disable_model_control: bool,
+    pub model_control_override: Option<Arc<dyn ServiceHandler>>,
     pub disable_extension_tool_groups: bool,
     pub disable_extension_prompt_sections: bool,
     #[cfg(feature = "collab")]
@@ -277,6 +279,16 @@ impl ExtensionHostSpec {
 
     pub fn without_tool_control(mut self) -> Self {
         self.disable_tool_control = true;
+        self
+    }
+
+    pub fn without_model_control(mut self) -> Self {
+        self.disable_model_control = true;
+        self
+    }
+
+    pub fn with_model_control_service(mut self, handler: Arc<dyn ServiceHandler>) -> Self {
+        self.model_control_override = Some(handler);
         self
     }
 

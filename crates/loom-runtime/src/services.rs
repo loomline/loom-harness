@@ -25,7 +25,8 @@ use loom_mcp::OAuthTokenStore;
 #[cfg(feature = "packages")]
 use loom_packages::PackageValidator;
 use loom_providers::{
-    ApiKeyStore, EnvApiKeyStore, ModelCatalog, ProviderFactory, RequestHeaderHook,
+    ApiKeyStore, EnvApiKeyStore, ModelCatalog, ProviderFactory, ProviderResponseObserver,
+    RequestHeaderHook,
 };
 use loom_resources::{DefaultResourceLoader, ResourceLoader, ResourceSet};
 use loom_session::{FileSessionStore, SessionStore, Summarizer};
@@ -123,6 +124,9 @@ pub struct SessionOptions {
     /// Optional observer notified with a [`crate::ContextReport`] on every
     /// projected model request.
     pub context_report_observer: Option<Arc<dyn ContextReportObserver>>,
+    /// Optional fail-open observer notified with normalized HTTP response
+    /// metadata after each provider request.
+    pub response_observer: Option<Arc<dyn ProviderResponseObserver>>,
     /// Optional metadata-only observer notified with [`ApprovalAuditEvent`]s.
     pub approval_audit_observer: Option<Arc<dyn ApprovalAuditObserver>>,
     /// Optional unified metadata-only [`ObservabilitySink`].
@@ -179,6 +183,7 @@ impl Default for SessionOptions {
             resource_loader: None,
             event_sink: None,
             context_report_observer: None,
+            response_observer: None,
             approval_audit_observer: None,
             observability_sink: None,
             grant_store: None,
@@ -303,6 +308,19 @@ impl SessionOptions {
         observer: Arc<dyn ContextReportObserver>,
     ) -> Self {
         self.context_report_observer = Some(observer);
+        self
+    }
+
+    /// Install or replace the fail-open [`ProviderResponseObserver`] attached
+    /// to constructed HTTP providers.
+    pub fn with_response_observer(mut self, observer: Arc<dyn ProviderResponseObserver>) -> Self {
+        self.response_observer = Some(observer);
+        self
+    }
+
+    /// Disable provider HTTP response observation for this session.
+    pub fn without_response_observer(mut self) -> Self {
+        self.response_observer = None;
         self
     }
 
@@ -491,6 +509,7 @@ pub struct SessionServices {
     resource_loader: Arc<dyn ResourceLoader>,
     event_sink: Option<Arc<dyn SessionEventSink>>,
     context_report_observer: Option<Arc<dyn ContextReportObserver>>,
+    response_observer: Option<Arc<dyn ProviderResponseObserver>>,
     approval_audit_observer: Option<Arc<dyn ApprovalAuditObserver>>,
     observability_sink: ObservabilitySinkSlot,
     grant_store: Option<Arc<dyn GrantStore>>,
@@ -568,6 +587,7 @@ impl SessionServices {
                 .unwrap_or_else(|| Arc::new(DefaultResourceLoader::new())),
             event_sink: options.event_sink,
             context_report_observer: options.context_report_observer,
+            response_observer: options.response_observer,
             approval_audit_observer: options.approval_audit_observer,
             observability_sink: Arc::new(Mutex::new(options.observability_sink)),
             grant_store: options.grant_store,
@@ -786,6 +806,10 @@ impl SessionServices {
 
     pub fn context_report_observer(&self) -> Option<Arc<dyn ContextReportObserver>> {
         self.context_report_observer.clone()
+    }
+
+    pub fn response_observer(&self) -> Option<Arc<dyn ProviderResponseObserver>> {
+        self.response_observer.clone()
     }
 
     pub fn approval_audit_observer(&self) -> Option<Arc<dyn ApprovalAuditObserver>> {

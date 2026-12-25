@@ -11,7 +11,8 @@ use std::sync::Arc;
 use loom_core::{LoomError, ModelProvider, ProviderHeaderContext};
 use loom_providers::{
     ApiKeyStore, EnvApiKeyStore, OpenAiChatCompat, ProviderAuthSpec, ProviderConfig,
-    ProviderFactory, ProviderRequestContext, ProviderSpec, RequestHeaderHook, WireApi,
+    ProviderFactory, ProviderRequestContext, ProviderResponseObserver, ProviderSpec,
+    RequestHeaderHook, WireApi,
 };
 
 use crate::catalog::ResolvedModel;
@@ -85,6 +86,8 @@ pub struct ProviderBuildRequest<'a> {
     compat: Option<OpenAiChatCompat>,
     /// Optional provider factory overriding [`ProviderFactory::builtin`].
     factory: Option<Arc<ProviderFactory>>,
+    /// Optional fail-open HTTP response observers attached to built providers.
+    response_observers: Vec<Arc<dyn ProviderResponseObserver>>,
 }
 
 impl<'a> ProviderBuildRequest<'a> {
@@ -98,6 +101,7 @@ impl<'a> ProviderBuildRequest<'a> {
             base_url_env_key: None,
             compat: None,
             factory: None,
+            response_observers: Vec::new(),
         }
     }
 
@@ -111,6 +115,7 @@ impl<'a> ProviderBuildRequest<'a> {
             base_url_env_key: None,
             compat: None,
             factory: None,
+            response_observers: Vec::new(),
         }
     }
 
@@ -124,6 +129,7 @@ impl<'a> ProviderBuildRequest<'a> {
             base_url_env_key: None,
             compat: None,
             factory: None,
+            response_observers: Vec::new(),
         }
     }
 
@@ -137,6 +143,7 @@ impl<'a> ProviderBuildRequest<'a> {
             base_url_env_key: None,
             compat: None,
             factory: None,
+            response_observers: Vec::new(),
         }
     }
 
@@ -173,6 +180,23 @@ impl<'a> ProviderBuildRequest<'a> {
     pub fn with_factory_opt(mut self, factory: Option<Arc<ProviderFactory>>) -> Self {
         self.factory = factory;
         self
+    }
+
+    pub fn with_response_observer(mut self, observer: Arc<dyn ProviderResponseObserver>) -> Self {
+        self.response_observers.push(observer);
+        self
+    }
+
+    pub fn with_response_observers(
+        mut self,
+        observers: impl IntoIterator<Item = Arc<dyn ProviderResponseObserver>>,
+    ) -> Self {
+        self.response_observers.extend(observers);
+        self
+    }
+
+    pub fn response_observers(&self) -> &[Arc<dyn ProviderResponseObserver>] {
+        &self.response_observers
     }
 
     pub fn base_url_env_key(&self) -> Option<&'a str> {
@@ -337,6 +361,9 @@ pub fn build_provider(
     }
     if let Some(hook) = header_hook {
         spec = spec.with_header_hook(hook);
+    }
+    if !request.response_observers.is_empty() {
+        spec = spec.with_response_observers(request.response_observers.iter().cloned());
     }
     factory.build(&spec)
 }

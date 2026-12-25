@@ -281,10 +281,18 @@ pub(crate) fn select_provider_with_contributions(
     }
     let keys = services.api_key_store();
     let header_hook = services.header_hook();
+    let mut response_observers = Vec::new();
+    if let Some(observer) = services.response_observer() {
+        response_observers.push(observer);
+    }
+    if let Some(observer) = &hooks.response_observer {
+        response_observers.push(Arc::clone(observer));
+    }
     let request = ProviderBuildRequest::from_keys(keys.as_ref())
         .with_header_hook(Some(header_hook))
         .with_base_url_env_key_opt(hooks.env_keys.as_ref().map(|keys| keys.base_url.as_str()))
-        .with_factory(services.provider_factory());
+        .with_factory(services.provider_factory())
+        .with_response_observers(response_observers);
     crate::provider::build_provider(config, resolved, request)
 }
 

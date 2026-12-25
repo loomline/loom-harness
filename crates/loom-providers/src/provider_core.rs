@@ -7,7 +7,7 @@ use loom_core::LoomError;
 
 use crate::auth::{AuthProvider, AuthStyle, ProviderAuth};
 use crate::catalog::{ModelCapabilities, ModelCatalog, WireApi};
-use crate::hooks::RequestHeaderHook;
+use crate::hooks::{ProviderResponseObserver, RequestHeaderHook};
 use crate::images::MediaLimits;
 use crate::spec::{ProviderAuthSpec, ProviderSpec};
 use crate::transport::SseTransportConfig;
@@ -24,6 +24,7 @@ pub(crate) struct ProviderCore {
     catalog: Option<ModelCatalog>,
     stream_idle_timeout: Option<Duration>,
     header_hooks: Vec<Arc<dyn RequestHeaderHook>>,
+    response_observers: Vec<Arc<dyn ProviderResponseObserver>>,
 }
 
 impl ProviderCore {
@@ -42,6 +43,7 @@ impl ProviderCore {
             catalog: None,
             stream_idle_timeout: None,
             header_hooks: Vec::new(),
+            response_observers: Vec::new(),
         }
     }
 
@@ -89,6 +91,7 @@ impl ProviderCore {
             catalog: spec.catalog.clone(),
             stream_idle_timeout: spec.stream_idle_timeout,
             header_hooks: spec.header_hooks.clone(),
+            response_observers: spec.response_observers.clone(),
         })
     }
 
@@ -185,6 +188,22 @@ impl ProviderCore {
         self
     }
 
+    pub(crate) fn with_response_observer(
+        mut self,
+        observer: Arc<dyn ProviderResponseObserver>,
+    ) -> Self {
+        self.response_observers.push(observer);
+        self
+    }
+
+    pub(crate) fn with_response_observers(
+        mut self,
+        observers: impl IntoIterator<Item = Arc<dyn ProviderResponseObserver>>,
+    ) -> Self {
+        self.response_observers.extend(observers);
+        self
+    }
+
     pub(crate) fn effective_capabilities(
         &self,
         api: &WireApi,
@@ -220,6 +239,7 @@ impl ProviderCore {
             extra_headers: self.extra_headers.clone(),
             default_headers,
             header_hooks: self.header_hooks.clone(),
+            response_observers: self.response_observers.clone(),
             client: self.client.clone(),
             media_limits,
             capabilities: self.effective_capabilities(api, model),

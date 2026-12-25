@@ -624,6 +624,12 @@ pub(crate) fn load_session_extensions(
             if spec.disable_tool_control {
                 builder = builder.without_tool_control();
             }
+            if spec.disable_model_control {
+                builder = builder.without_model_control();
+            }
+            if let Some(handler) = &spec.model_control_override {
+                builder = builder.with_model_control_service(Arc::clone(handler));
+            }
             #[cfg(feature = "collab")]
             if let Some(board) = &spec.board {
                 builder = builder.with_board(Arc::clone(board));

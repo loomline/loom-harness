@@ -8,7 +8,7 @@ use super::stream::AnthropicState;
 use super::{ANTHROPIC_VERSION, DEFAULT_BASE_URL, DEFAULT_PROVIDER_NAME};
 use crate::auth::{AuthProvider, AuthStyle, ProviderAuth};
 use crate::catalog::{ModelCapabilities, ModelCatalog, WireApi};
-use crate::hooks::RequestHeaderHook;
+use crate::hooks::{ProviderResponseObserver, RequestHeaderHook};
 use crate::images::ANTHROPIC_MEDIA_LIMITS;
 use crate::provider_core::ProviderCore;
 use crate::transport::stream_sse;
@@ -127,6 +127,19 @@ impl AnthropicMessagesProvider {
         hooks: impl IntoIterator<Item = Arc<dyn RequestHeaderHook>>,
     ) -> Self {
         self.core = self.core.with_header_hooks(hooks);
+        self
+    }
+
+    pub fn with_response_observer(mut self, observer: Arc<dyn ProviderResponseObserver>) -> Self {
+        self.core = self.core.with_response_observer(observer);
+        self
+    }
+
+    pub fn with_response_observers(
+        mut self,
+        observers: impl IntoIterator<Item = Arc<dyn ProviderResponseObserver>>,
+    ) -> Self {
+        self.core = self.core.with_response_observers(observers);
         self
     }
 }

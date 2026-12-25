@@ -77,9 +77,10 @@ pub use extensions::RuntimeUiBrokerBridge;
 #[cfg(feature = "extensions")]
 pub use extensions::{
     CompositeRuntimeSource, ExtensionAdapterFactory, ExtensionHostSpec, ExtensionSourceContext,
-    ExtensionSourceOutput, InMemoryRuntimeSource, JOB_RECORD_KIND, ModelRuntimeContext,
-    QueuedControlRequest, RuntimeExtensionController, RuntimeExtensionControllerBuilder,
-    RuntimeExtensionSource, RuntimeInputAdmitter, RuntimeJobExecutor, RuntimeNestedToolService,
+    ExtensionSourceOutput, InMemoryRuntimeSource, JOB_RECORD_KIND, ModelControlRequest,
+    ModelControlSnapshot, ModelRuntimeContext, QueuedControlRequest, QueuedModelControlRequest,
+    RuntimeExtensionController, RuntimeExtensionControllerBuilder, RuntimeExtensionSource,
+    RuntimeInputAdmitter, RuntimeJobExecutor, RuntimeModelControlService, RuntimeNestedToolService,
     RuntimeSessionControlService, RuntimeSessionLogService, RuntimeSubagentService,
     SessionHandoffCallback, SubagentControlPort, UsageObserver, abi_services,
     build_model_complete_sink, default_host_capabilities, recover_abandoned_jobs,

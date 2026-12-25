@@ -559,6 +559,16 @@ impl RuntimeSession {
                 controller
                     .nested_tool
                     .register_agent(&self.session_id, self.agent.clone());
+                controller.model_control.update_snapshot(
+                    &self.session_id,
+                    crate::extensions::ModelControlSnapshot {
+                        model: self.resolved.model.clone(),
+                        provider: self.resolved.provider.clone(),
+                        thinking_level: self.config.thinking.clone(),
+                        context_window: self.resolved.info.effective.context_window as u64,
+                        catalog: self.catalog.clone(),
+                    },
+                );
                 super::tool_control::sync_tool_control_toolkit(
                     Some(controller),
                     &self.session_id,
@@ -636,6 +646,28 @@ impl RuntimeSession {
                 }
                 self.apply_extension_control_request(item.extension_id, item.request)
                     .await?;
+            }
+            let model_requests = controller.model_control.take_requests();
+            for item in model_requests {
+                let current_generation = controller.host.current_generation();
+                if item.generation != current_generation || item.session_id != self.session_id {
+                    tracing::debug!(
+                        extension = %item.extension_id,
+                        generation = item.generation,
+                        current_generation,
+                        session_id = %item.session_id,
+                        "dropping stale extension model control request"
+                    );
+                    continue;
+                }
+                match item.request {
+                    crate::extensions::ModelControlRequest::SetModel { model } => {
+                        self.switch_model(&model)?;
+                    }
+                    crate::extensions::ModelControlRequest::SetThinkingLevel { thinking_level } => {
+                        self.set_thinking_level(&thinking_level)?;
+                    }
+                }
             }
         }
         Ok(())

@@ -1,16 +1,23 @@
 //! Shared SSE streaming execution pipeline for HTTP provider adapters.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use loom_core::{CancellationToken, ErrorKind, LoomError, ModelEvent, ModelRequest, ModelStream};
+use loom_core::{
+    CancellationToken, ErrorKind, LoomError, ModelEvent, ModelRequest, ModelStream, Usage,
+};
 use serde_json::Value;
 use tracing::Instrument;
 
 use crate::auth::{AuthStyle, RequestParts, apply_headers, ensure_header, set_header};
 use crate::catalog::{ModelCapabilities, validate_request_capabilities};
 use crate::errors::{SendOutcome, classify_stream_read_error, http_status_of, send_once};
-use crate::hooks::{RequestHeaderHook, apply_header_hooks};
+use crate::hooks::{
+    ProviderHttpResponseObservation, ProviderResponseObserver, RequestHeaderHook,
+    apply_header_hooks, notify_response_observers, redact_response_headers,
+    truncate_observation_summary,
+};
 use crate::images::{MediaLimits, validate_request_media};
 use crate::shared::{
     NextOutcome, next_stream_or_cancel_with_timeout, race_cancel, stream_idle_timeout_error,
@@ -36,6 +43,7 @@ pub(crate) struct SseTransportConfig {
     pub extra_headers: Vec<(String, String)>,
     pub default_headers: Vec<(&'static str, &'static str)>,
     pub header_hooks: Vec<Arc<dyn RequestHeaderHook>>,
+    pub response_observers: Vec<Arc<dyn ProviderResponseObserver>>,
     pub client: reqwest::Client,
     pub media_limits: MediaLimits,
     pub capabilities: Option<ModelCapabilities>,
@@ -112,6 +120,111 @@ async fn maybe_refresh_on_401_for_spec(
     }
 }
 
+fn elapsed_ms(started_at: Instant) -> u64 {
+    u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+struct ResponseObservationTracker {
+    provider: String,
+    model: String,
+    status: u16,
+    headers: BTreeMap<String, String>,
+    observers: Vec<Arc<dyn ProviderResponseObserver>>,
+    started_at: Instant,
+    ttft_ms: Option<u64>,
+    usage: Option<Usage>,
+    error_summary: Option<String>,
+    emitted: bool,
+}
+
+impl ResponseObservationTracker {
+    fn new(
+        provider: String,
+        model: String,
+        status: u16,
+        headers: BTreeMap<String, String>,
+        observers: Vec<Arc<dyn ProviderResponseObserver>>,
+        started_at: Instant,
+    ) -> Self {
+        Self {
+            provider,
+            model,
+            status,
+            headers,
+            observers,
+            started_at,
+            ttft_ms: None,
+            usage: None,
+            error_summary: None,
+            emitted: false,
+        }
+    }
+
+    fn record_event(&mut self, event: &ModelEvent) {
+        match event {
+            ModelEvent::TextDelta { .. }
+            | ModelEvent::ThinkingDelta { .. }
+            | ModelEvent::ToolCallStart { .. }
+            | ModelEvent::ToolCallArgsDelta { .. }
+            | ModelEvent::BlockEnd { .. } => {
+                if self.ttft_ms.is_none() {
+                    self.ttft_ms = Some(elapsed_ms(self.started_at));
+                }
+            }
+            ModelEvent::Message(message) => {
+                if self.ttft_ms.is_none() {
+                    self.ttft_ms = Some(elapsed_ms(self.started_at));
+                }
+                if message.usage.is_some() {
+                    self.usage = message.usage;
+                }
+                // Core Agent stops polling immediately after ModelEvent::Message.
+                self.emit_once();
+            }
+            ModelEvent::Error(error) => {
+                if self.error_summary.is_none() {
+                    self.error_summary = Some(truncate_observation_summary(&error.message));
+                }
+                self.emit_once();
+            }
+            _ => {}
+        }
+    }
+
+    fn set_error(&mut self, message: &str) {
+        if self.error_summary.is_none() {
+            self.error_summary = Some(truncate_observation_summary(message));
+        }
+    }
+
+    fn emit_once(&mut self) {
+        if self.emitted {
+            return;
+        }
+        self.emitted = true;
+        if self.observers.is_empty() {
+            return;
+        }
+        let observation = ProviderHttpResponseObservation {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            status: self.status,
+            headers: self.headers.clone(),
+            ttft_ms: self.ttft_ms,
+            latency_ms: elapsed_ms(self.started_at),
+            usage: self.usage,
+            error_summary: self.error_summary.clone(),
+        };
+        notify_response_observers(&self.observers, &observation);
+    }
+}
+
+impl Drop for ResponseObservationTracker {
+    fn drop(&mut self) {
+        self.emit_once();
+    }
+}
+
 /// Execute a single streaming SSE POST request with validation, header hooks,
 /// one-shot 401 refresh signaling, idle timeout, and cancellation handling.
 pub(crate) fn stream_sse<B, D, M>(
@@ -183,6 +296,7 @@ where
         }
 
         // One attempt only: retries are owned by the core RetryMiddleware.
+        let started_at = Instant::now();
         let outcome = send_once(config.error_label, &cancel, || {
             apply_headers(config.client.post(&config.url), &headers).body(body_text.clone())
         })
@@ -191,7 +305,20 @@ where
 
         let response = match outcome {
             SendOutcome::Cancelled => return,
-            SendOutcome::Error(error) => {
+            SendOutcome::Error(error, http_meta) => {
+                if let Some(meta) = http_meta {
+                    let observation = ProviderHttpResponseObservation {
+                        provider: config.provider_name.clone(),
+                        model: request.model.clone(),
+                        status: meta.status,
+                        headers: meta.headers,
+                        ttft_ms: None,
+                        latency_ms: elapsed_ms(started_at),
+                        usage: None,
+                        error_summary: Some(truncate_observation_summary(&error.message)),
+                    };
+                    notify_response_observers(&config.response_observers, &observation);
+                }
                 if let Some(status) = http_status_of(&error) {
                     request_span.record("status", status);
                 }
@@ -219,6 +346,14 @@ where
             }
         };
 
+        let mut observer_state = ResponseObservationTracker::new(
+            config.provider_name.clone(),
+            request.model.clone(),
+            response.status().as_u16(),
+            redact_response_headers(response.headers()),
+            config.response_observers.clone(),
+            started_at,
+        );
         let mut state = make_decoder(&request);
         let mut decoder = SseDecoder::new();
         let byte_stream = response.bytes_stream();
@@ -240,7 +375,10 @@ where
                     break 'read;
                 }
                 NextOutcome::TimedOut => {
-                    yield ModelEvent::Error(stream_idle_timeout_error());
+                    let error = stream_idle_timeout_error();
+                    observer_state.set_error(&error.message);
+                    observer_state.emit_once();
+                    yield ModelEvent::Error(error);
                     terminated = true;
                     break 'read;
                 }
@@ -248,9 +386,11 @@ where
                     for payload in decoder.finish() {
                         let (events, done) = state.handle_payload(&payload);
                         for event in events {
+                            observer_state.record_event(&event);
                             yield event;
                         }
                         if done {
+                            observer_state.emit_once();
                             terminated = true;
                             break 'read;
                         }
@@ -261,9 +401,11 @@ where
                     for payload in decoder.push(&bytes) {
                         let (events, done) = state.handle_payload(&payload);
                         for event in events {
+                            observer_state.record_event(&event);
                             yield event;
                         }
                         if done {
+                            observer_state.emit_once();
                             terminated = true;
                             break 'read;
                         }
@@ -271,6 +413,8 @@ where
                 }
                 NextOutcome::Item(Err(error)) => {
                     let error = classify_stream_read_error(config.error_label, &error);
+                    observer_state.set_error(&error.message);
+                    observer_state.emit_once();
                     {
                         let _enter = request_span.enter();
                         tracing::debug!(error = %error, "provider stream read failed");
@@ -283,7 +427,12 @@ where
         }
 
         if !cancelled && !terminated {
-            yield ModelEvent::Error(state.missing_termination());
+            let error = state.missing_termination();
+            observer_state.set_error(&error.message);
+            observer_state.emit_once();
+            yield ModelEvent::Error(error);
+        } else {
+            observer_state.emit_once();
         }
     })
 }
@@ -371,6 +520,7 @@ mod tests {
             header_hooks: vec![Arc::new(
                 StaticHeaderHook::new(Vec::new()).with_header("x-hook", "applied"),
             )],
+            response_observers: Vec::new(),
             client: reqwest::Client::new(),
             media_limits: OPENAI_MEDIA_LIMITS,
             capabilities: None,

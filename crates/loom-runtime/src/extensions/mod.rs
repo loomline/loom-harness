@@ -18,14 +18,15 @@ pub mod spec;
 pub use abi_services::RuntimeUiBrokerBridge;
 #[cfg(feature = "extensions")]
 pub use abi_services::{
-    JOB_RECORD_KIND, ModelRuntimeContext, QueuedControlRequest, RuntimeExtensionController,
+    JOB_RECORD_KIND, ModelControlRequest, ModelControlSnapshot, ModelRuntimeContext,
+    QueuedControlRequest, QueuedModelControlRequest, RuntimeExtensionController,
     RuntimeExtensionControllerBuilder, RuntimeInputAdmitter, RuntimeJobExecutor,
-    RuntimeNestedToolService, RuntimeSessionControlService, RuntimeSessionLogService,
-    RuntimeSubagentService, RuntimeToolCatalogService, RuntimeToolControlService,
-    SessionHandoffCallback, SessionToolRegistry, SubagentControlPort, TOOL_CONTROL_METADATA_KEY,
-    TOOL_CONTROL_METADATA_NAMESPACE, ToolControlState, UsageObserver, build_model_complete_sink,
-    default_host_capabilities, persist_tool_control, read_persisted_tool_control,
-    recover_abandoned_jobs, scope_turn_callback,
+    RuntimeModelControlService, RuntimeNestedToolService, RuntimeSessionControlService,
+    RuntimeSessionLogService, RuntimeSubagentService, RuntimeToolCatalogService,
+    RuntimeToolControlService, SessionHandoffCallback, SessionToolRegistry, SubagentControlPort,
+    TOOL_CONTROL_METADATA_KEY, TOOL_CONTROL_METADATA_NAMESPACE, ToolControlState, UsageObserver,
+    build_model_complete_sink, default_host_capabilities, persist_tool_control,
+    read_persisted_tool_control, recover_abandoned_jobs, scope_turn_callback,
 };
 #[cfg(all(feature = "extensions", feature = "collab"))]
 pub use abi_services::{RuntimeBoardService, RuntimeMilestoneArtifactsService};

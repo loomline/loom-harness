@@ -243,6 +243,9 @@ pub struct RuntimeHooks {
     /// Optional observer notified with a [`crate::ContextReport`] on every
     /// model request projected by the default runtime projector.
     pub context_report_observer: Option<Arc<dyn ContextReportObserver>>,
+    /// Optional fail-open observer notified with normalized HTTP response
+    /// metadata after each provider request.
+    pub response_observer: Option<Arc<dyn loom_providers::ProviderResponseObserver>>,
     /// Ephemeral S3 tail budget policy applied before provider requests.
     /// Defaults to [`S3BudgetConfig::default`] (2,000 total tokens, 600
     /// retrieval tokens, enabled).
@@ -319,6 +322,7 @@ impl Default for RuntimeHooks {
             session_switch_hook: None,
             request_projector: None,
             context_report_observer: None,
+            response_observer: None,
             s3_budget: S3BudgetConfig::default(),
             provenance_formatter: Some(Arc::new(DefaultProvenanceFormatter)),
             anti_loop: AntiLoopConfig::default(),
@@ -667,6 +671,22 @@ impl RuntimeHooks {
         observer: Arc<dyn ContextReportObserver>,
     ) -> Self {
         self.context_report_observer = Some(observer);
+        self
+    }
+
+    /// Install or replace the fail-open [`loom_providers::ProviderResponseObserver`]
+    /// attached to constructed HTTP providers.
+    pub fn with_response_observer(
+        mut self,
+        observer: Arc<dyn loom_providers::ProviderResponseObserver>,
+    ) -> Self {
+        self.response_observer = Some(observer);
+        self
+    }
+
+    /// Disable hook-level provider HTTP response observation.
+    pub fn without_response_observer(mut self) -> Self {
+        self.response_observer = None;
         self
     }
 

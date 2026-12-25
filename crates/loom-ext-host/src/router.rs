@@ -9,10 +9,11 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use loom_ext::abi::{
     ARTIFACTS_READ, ARTIFACTS_WRITE, AbiExecutionScope, AgentKind, BOARD_READ, BOARD_WRITE,
-    HostServiceRouter, SERVICE_ARTIFACTS, SERVICE_BOARD, SERVICE_SESSION_CONTROL, SERVICE_SUBAGENT,
-    SERVICE_TASKS, SERVICE_TIMER, SERVICE_TOOL_CATALOG, SERVICE_TOOL_CONTROL, SESSION_HANDOFF,
-    SUBAGENT_CONTROL, ScopePolicy, ServiceCall, ServiceError, ServiceHandler, TASKS_READ,
-    TASKS_WRITE, TIMER_SCHEDULE, TOOLS_CONTROL, TOOLS_READ,
+    HostServiceRouter, MODEL_CONTROL, MODEL_READ, SERVICE_ARTIFACTS, SERVICE_BOARD,
+    SERVICE_MODEL_CONTROL, SERVICE_SESSION_CONTROL, SERVICE_SUBAGENT, SERVICE_TASKS, SERVICE_TIMER,
+    SERVICE_TOOL_CATALOG, SERVICE_TOOL_CONTROL, SESSION_HANDOFF, SUBAGENT_CONTROL, ScopePolicy,
+    ServiceCall, ServiceError, ServiceHandler, TASKS_READ, TASKS_WRITE, TIMER_SCHEDULE,
+    TOOLS_CONTROL, TOOLS_READ,
 };
 use loom_ui_contract::parse_ui_resource_uri;
 use serde_json::{Map, Value};
@@ -250,6 +251,8 @@ fn canonical_required_capability(service: &str, method: &str) -> Option<&'static
         (SERVICE_SESSION_CONTROL, "handoff") => Some(SESSION_HANDOFF),
         (SERVICE_TOOL_CATALOG, _) => Some(TOOLS_READ),
         (SERVICE_TOOL_CONTROL, _) => Some(TOOLS_CONTROL),
+        (SERVICE_MODEL_CONTROL, "set_model" | "set_thinking_level") => Some(MODEL_CONTROL),
+        (SERVICE_MODEL_CONTROL, _) => Some(MODEL_READ),
         _ => None,
     }
 }
@@ -437,6 +440,72 @@ mod tests {
                 invoke("read-write", method).await.unwrap()["method"],
                 method
             );
+        }
+    }
+
+    struct UncheckedModelControlService;
+
+    #[async_trait]
+    impl ServiceHandler for UncheckedModelControlService {
+        fn service_name(&self) -> &str {
+            SERVICE_MODEL_CONTROL
+        }
+
+        fn required_capability(&self, _method: &str) -> Option<&str> {
+            None
+        }
+
+        async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+            Ok(json!({ "method": call.method }))
+        }
+    }
+
+    #[tokio::test]
+    async fn router_enforces_canonical_model_control_capabilities_even_when_handler_omits_them() {
+        let router = ScopedServiceRouter::new();
+        router.register_service(Arc::new(UncheckedModelControlService));
+        let mut grants = HashMap::new();
+        grants.insert("no-cap".to_string(), BTreeSet::new());
+        grants.insert(
+            "read-only".to_string(),
+            BTreeSet::from([MODEL_READ.to_string()]),
+        );
+        grants.insert(
+            "control".to_string(),
+            BTreeSet::from([MODEL_READ.to_string(), MODEL_CONTROL.to_string()]),
+        );
+        router.sync_generation(1, grants);
+
+        let invoke = |ext: &str, method: &str| {
+            router.invoke(ServiceCall::new(
+                ext,
+                1,
+                AbiExecutionScope::root("s1"),
+                CancellationToken::new(),
+                SERVICE_MODEL_CONTROL,
+                method,
+                json!({}),
+            ))
+        };
+
+        for method in [
+            "get_model",
+            "get_thinking_level",
+            "get_context_usage",
+            "list_models",
+        ] {
+            assert!(matches!(
+                invoke("no-cap", method).await.unwrap_err(),
+                ServiceError::CapabilityDenied { capability } if capability == MODEL_READ
+            ));
+            assert_eq!(invoke("read-only", method).await.unwrap()["method"], method);
+        }
+        for method in ["set_model", "set_thinking_level"] {
+            assert!(matches!(
+                invoke("read-only", method).await.unwrap_err(),
+                ServiceError::CapabilityDenied { capability } if capability == MODEL_CONTROL
+            ));
+            assert_eq!(invoke("control", method).await.unwrap()["method"], method);
         }
     }
 }

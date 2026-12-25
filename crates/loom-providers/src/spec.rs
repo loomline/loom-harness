@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::auth::{AuthProvider, ProviderAuth};
 use crate::catalog::{ModelCapabilities, ModelCatalog, WireApi};
-use crate::hooks::RequestHeaderHook;
+use crate::hooks::{ProviderResponseObserver, RequestHeaderHook};
 use crate::openai::chat::OpenAiChatCompat;
 
 /// Option key controlling Anthropic-style ephemeral prompt caching breakpoints.
@@ -126,6 +126,7 @@ pub struct ProviderSpec {
     pub catalog: Option<ModelCatalog>,
     pub stream_idle_timeout: Option<Duration>,
     pub header_hooks: Vec<Arc<dyn RequestHeaderHook>>,
+    pub response_observers: Vec<Arc<dyn ProviderResponseObserver>>,
 }
 
 impl ProviderSpec {
@@ -139,6 +140,7 @@ impl ProviderSpec {
             catalog: None,
             stream_idle_timeout: None,
             header_hooks: Vec::new(),
+            response_observers: Vec::new(),
         }
     }
 
@@ -195,6 +197,19 @@ impl ProviderSpec {
         hooks: impl IntoIterator<Item = Arc<dyn RequestHeaderHook>>,
     ) -> Self {
         self.header_hooks.extend(hooks);
+        self
+    }
+
+    pub fn with_response_observer(mut self, observer: Arc<dyn ProviderResponseObserver>) -> Self {
+        self.response_observers.push(observer);
+        self
+    }
+
+    pub fn with_response_observers(
+        mut self,
+        observers: impl IntoIterator<Item = Arc<dyn ProviderResponseObserver>>,
+    ) -> Self {
+        self.response_observers.extend(observers);
         self
     }
 }

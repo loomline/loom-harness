@@ -9,7 +9,7 @@ use super::request::build_openai_chat_request_for_provider;
 use super::stream::OpenAiState;
 use crate::auth::{AuthProvider, AuthStyle, ProviderAuth};
 use crate::catalog::{ModelCapabilities, ModelCatalog, WireApi};
-use crate::hooks::RequestHeaderHook;
+use crate::hooks::{ProviderResponseObserver, RequestHeaderHook};
 use crate::images::OPENAI_MEDIA_LIMITS;
 use crate::openai::DEFAULT_BASE_URL;
 use crate::provider_core::ProviderCore;
@@ -129,6 +129,19 @@ impl OpenAiChatProvider {
         hooks: impl IntoIterator<Item = Arc<dyn RequestHeaderHook>>,
     ) -> Self {
         self.core = self.core.with_header_hooks(hooks);
+        self
+    }
+
+    pub fn with_response_observer(mut self, observer: Arc<dyn ProviderResponseObserver>) -> Self {
+        self.core = self.core.with_response_observer(observer);
+        self
+    }
+
+    pub fn with_response_observers(
+        mut self,
+        observers: impl IntoIterator<Item = Arc<dyn ProviderResponseObserver>>,
+    ) -> Self {
+        self.core = self.core.with_response_observers(observers);
         self
     }
 }

@@ -9,8 +9,9 @@ use loom_compaction::CompactionHandler;
 use loom_core::{CancellationToken, CompactionTrigger, LoomError, Message, ModelEvent};
 use loom_ext::abi::{
     AbiCompactionHandler, AbiCompactionRequest, AbiCompactionResult, AbiExecutionScope,
-    COMPACTION_REGISTER, ExtensionContribution, ExtensionOrigin, HostServiceRouter, SERVICE_TASKS,
-    ServiceCall, ServiceError, TASKS_READ, parse_abi_manifest_toml,
+    COMPACTION_REGISTER, CallLeaseClaims, ExtensionContribution, ExtensionOrigin,
+    HostServiceRouter, SERVICE_TASKS, ServiceCall, ServiceError, TASKS_READ,
+    parse_abi_manifest_toml,
 };
 use loom_ext_host::static_adapter::NATIVE_RUNTIME_KIND;
 use loom_ext_host::{NativeExtension, StaticRustAdapter};
@@ -291,17 +292,34 @@ async fn secondary_host_can_enable_or_disable_tasks_service() {
     );
     let host = enabled.composite_host().unwrap().clone();
     assert!(host.router().supports_service(SERVICE_TASKS));
+    let scope = AbiExecutionScope::root(enabled.session_id());
+    let cancel = CancellationToken::new();
+    let guard = host.router().leases().mint_guarded(
+        CallLeaseClaims {
+            extension_id: "secondary-tasks-ext".to_string(),
+            generation: host.current_generation(),
+            session_id: scope.session_id.clone(),
+            invocation_id: "test-tasks".to_string(),
+            operation_id: None,
+            scope: scope.clone(),
+        },
+        None,
+        cancel.clone(),
+    );
     let listed = host
         .router()
-        .invoke(ServiceCall::new(
-            "secondary-tasks-ext",
-            host.current_generation(),
-            AbiExecutionScope::root(enabled.session_id()),
-            CancellationToken::new(),
-            SERVICE_TASKS,
-            "list",
-            json!({}),
-        ))
+        .invoke(
+            ServiceCall::new(
+                "secondary-tasks-ext",
+                host.current_generation(),
+                scope,
+                cancel,
+                SERVICE_TASKS,
+                "list",
+                json!({}),
+            )
+            .with_lease(guard.lease().clone()),
+        )
         .await
         .unwrap();
     assert_eq!(listed["tasks"], json!([]));
@@ -317,17 +335,34 @@ async fn secondary_host_can_enable_or_disable_tasks_service() {
     );
     let host = disabled.composite_host().unwrap().clone();
     assert!(!host.router().supports_service(SERVICE_TASKS));
+    let scope = AbiExecutionScope::root(disabled.session_id());
+    let cancel = CancellationToken::new();
+    let guard = host.router().leases().mint_guarded(
+        CallLeaseClaims {
+            extension_id: "secondary-tasks-ext".to_string(),
+            generation: host.current_generation(),
+            session_id: scope.session_id.clone(),
+            invocation_id: "test-tasks-disabled".to_string(),
+            operation_id: None,
+            scope: scope.clone(),
+        },
+        None,
+        cancel.clone(),
+    );
     let err = host
         .router()
-        .invoke(ServiceCall::new(
-            "secondary-tasks-ext",
-            host.current_generation(),
-            AbiExecutionScope::root(disabled.session_id()),
-            CancellationToken::new(),
-            SERVICE_TASKS,
-            "list",
-            json!({}),
-        ))
+        .invoke(
+            ServiceCall::new(
+                "secondary-tasks-ext",
+                host.current_generation(),
+                scope,
+                cancel,
+                SERVICE_TASKS,
+                "list",
+                json!({}),
+            )
+            .with_lease(guard.lease().clone()),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, ServiceError::ServiceUnavailable { .. }));

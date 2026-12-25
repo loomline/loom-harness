@@ -105,6 +105,10 @@ pub const TASKS_WRITE: &str = "tasks:write";
 pub const TOOLS_READ: &str = "tools:read";
 /// Capability required to narrow or tune session tool declarations.
 pub const TOOLS_CONTROL: &str = "tools:control";
+/// Capability required to inspect active model, thinking level, context usage, and catalog.
+pub const MODEL_READ: &str = "model:read";
+/// Capability required to switch the active model or thinking level.
+pub const MODEL_CONTROL: &str = "model:control";
 /// Capability required to contribute declarative input admission predicates.
 pub const INPUT_ADMIT: &str = "input:admit";
 
@@ -168,6 +172,8 @@ pub const STANDARD_CAPABILITIES: &[&str] = &[
     TASKS_WRITE,
     TOOLS_READ,
     TOOLS_CONTROL,
+    MODEL_READ,
+    MODEL_CONTROL,
     INPUT_ADMIT,
 ];
 

@@ -14,11 +14,11 @@ use loom_core::{
     ModelEvent, ModelParams, Tool, ToolContext, ToolResult, Usage,
 };
 use loom_ext::abi::{
-    AbiExecutionScope, AbiManifest, ExtensionContribution, ExtensionLoadSpec, ExtensionOrigin,
-    HostServiceRouter, InputAdmissionPredicate, InputDelivery, InputOutcome, InputRefusal,
-    InputRequest, InputVisibility, LifecycleEvent, SERVICE_INPUT_ADMISSION, SERVICE_JOBS,
-    SERVICE_NESTED_TOOL, SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG, SERVICE_UI, ServiceCall,
-    ServiceError, TerminalRefusal, TransientRefusal,
+    AbiExecutionScope, AbiManifest, CallLeaseClaims, ExtensionContribution, ExtensionLoadSpec,
+    ExtensionOrigin, HostServiceRouter, InputAdmissionPredicate, InputDelivery, InputOutcome,
+    InputRefusal, InputRequest, InputVisibility, LifecycleEvent, SERVICE_INPUT_ADMISSION,
+    SERVICE_JOBS, SERVICE_NESTED_TOOL, SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG, SERVICE_UI,
+    ServiceCall, ServiceError, TerminalRefusal, TransientRefusal,
 };
 use loom_ext_host::{
     ExtensionRuntimeSettings, InMemoryExtensionSource, NativeExtension, SessionControlRequest,
@@ -195,19 +195,27 @@ async fn call_service(
     method: &str,
     params: Value,
 ) -> Result<Value, ServiceError> {
+    let cancel = CancellationToken::new();
+    let claims = CallLeaseClaims {
+        extension_id: EXT_ID.to_string(),
+        generation,
+        session_id: scope.session_id.clone(),
+        invocation_id: "test-call".to_string(),
+        operation_id: None,
+        scope: scope.clone(),
+    };
+    let guard = controller
+        .host
+        .router()
+        .leases()
+        .mint_guarded(claims, None, cancel.clone());
     controller
         .host
         .router()
-        .invoke(ServiceCall {
-            extension_id: EXT_ID.to_string(),
-            generation,
-            scope,
-            cancel: CancellationToken::new(),
-            service: service.to_string(),
-            method: method.to_string(),
-            params,
-            lease: None,
-        })
+        .invoke(
+            ServiceCall::new(EXT_ID, generation, scope, cancel, service, method, params)
+                .with_lease(guard.lease().clone()),
+        )
         .await
 }
 
