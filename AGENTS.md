@@ -62,6 +62,7 @@ Do not destroy work outside your own changes.
 - Before reporting a change as done, re-read the final diff (or every changed file) top to bottom as a stranger would. Passing tests and checks are necessary, not sufficient.
 - Before finishing any feature or fix, verify and state: (1) owning layer and why it is not a plugin/host concern, (2) how an external secondary host enables, replaces, or disables it without `loom-coding-agent`, and (3) confirmation that no coding-agent or single-app assumptions leaked into harness crates.
 - Do not run `gh pr checkout`, `git switch`, or otherwise move the worktree to a PR branch unless the user explicitly asks. Use `gh pr view`, `gh pr diff`, `gh api`, and `git show <ref>:<path>` to read a PR without changing branches.
+- Before non-trivial changes or fixes, read `.agents/review-rubric.md` (and relevant `review-lessons` playbooks when available) to avoid recurring pitfalls; after an adversarial review remediation reaches `VERDICT: CLEAN`, deduplicate and merge newly verified P0/P1/P2 invariants into `.agents/review-rubric.md` (keeping it concise and under 200 lines).
 - Prompt templates for issue analysis, PR review, and wrap-up live in `.agents/commands/` (`/issue-analyze`, `/pr-review`, `/wrap-up`).
 
 ## Repository layout
