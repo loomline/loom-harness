@@ -557,6 +557,7 @@ function loom.register_template(spec) end
 function loom.register_subagent(spec) end
 function loom.register_tool_group(spec) end
 function loom.register_prompt_section(spec) end
+function loom.register_mcp_server(name, config) end
 function loom.register_rpc_method(spec_or_name, handler, opts) end
 function loom.on(event, callback, opts) end
 function loom.append_entry(spec) end

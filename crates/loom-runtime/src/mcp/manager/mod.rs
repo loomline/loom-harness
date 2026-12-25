@@ -13,7 +13,7 @@ use loom_providers::ApiKeyStore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
-use super::config::{McpConfig, McpSettings};
+use super::config::{McpConfig, McpServerConfig, McpSettings};
 use super::connect::{RawDiscovered, ServerSetup};
 use super::diff::ResolvedServerEntry;
 use super::lazy::{McpLazyLoader, McpLazyState};
@@ -51,6 +51,8 @@ pub struct McpManager {
     workspace_root: Option<PathBuf>,
     api_key_store: Option<Arc<dyn ApiKeyStore>>,
     connect_policy: McpConnectPolicy,
+    base_settings: McpSettings,
+    extension_servers: BTreeMap<String, McpServerConfig>,
     settings: McpSettings,
     resolved_entries: BTreeMap<String, ResolvedServerEntry>,
     raw_discovered: BTreeMap<String, RawDiscovered>,
@@ -130,7 +132,8 @@ impl McpManager {
         config: McpConfig,
         options: McpManagerOptions,
     ) -> Result<Self, LoomError> {
-        let settings = config.load()?;
+        let base_settings = config.load()?;
+        let effective = base_settings.clone();
         let (refresh_tx, refresh_rx) = unbounded_channel();
         let mut manager = Self {
             config,
@@ -143,6 +146,8 @@ impl McpManager {
             workspace_root: options.workspace_root,
             api_key_store: options.api_key_store,
             connect_policy: options.connect_policy,
+            base_settings,
+            extension_servers: BTreeMap::new(),
             settings: McpSettings::default(),
             resolved_entries: BTreeMap::new(),
             raw_discovered: BTreeMap::new(),
@@ -163,7 +168,7 @@ impl McpManager {
             groups: Vec::new(),
             lazy_state: Arc::new(McpLazyState::new()),
         };
-        let _ = manager.replace_settings(settings);
+        let _ = manager.replace_settings(effective);
         Ok(manager)
     }
 
@@ -224,6 +229,14 @@ impl McpManager {
 
     pub fn settings(&self) -> &McpSettings {
         &self.settings
+    }
+
+    pub fn base_settings(&self) -> &McpSettings {
+        &self.base_settings
+    }
+
+    pub fn extension_servers(&self) -> &BTreeMap<String, McpServerConfig> {
+        &self.extension_servers
     }
 
     pub fn tools(&self) -> &[Arc<dyn Tool>] {

@@ -38,9 +38,9 @@ pub use protocol::{
     AbiToolCallParams, HookCallParams, HookDecisionResponse, MAX_RPC_VIRTUAL_RESOURCE_BYTES,
     MAX_RPC_VIRTUAL_RESOURCE_ENTRIES, MiddlewareCompactionParams, MiddlewareDescriptor,
     MiddlewareModelCallParams, MiddlewareModelCallResponse, MiddlewareSystemPromptParams,
-    MiddlewareToolCallParams, RpcHookDescriptor, RpcMethodDescriptor, RpcProviderDescriptor,
-    RpcResourceKind, RpcResourceSpec, SUPPORTED_RPC_HOOKS, SUPPORTED_RPC_MIDDLEWARE_POINTS,
-    ServiceInvokeParams,
+    MiddlewareToolCallParams, RpcHookDescriptor, RpcMcpServerSpec, RpcMethodDescriptor,
+    RpcProviderDescriptor, RpcResourceKind, RpcResourceSpec, SUPPORTED_RPC_HOOKS,
+    SUPPORTED_RPC_MIDDLEWARE_POINTS, ServiceInvokeParams,
 };
 
 use config::validate_and_negotiate;
@@ -242,6 +242,7 @@ impl RpcAdapterGeneration {
             }
             contribution.tool_groups = ext.base_contribution.tool_groups.clone();
             contribution.prompt_sections = ext.base_contribution.prompt_sections.clone();
+            contribution.mcp_servers = ext.base_contribution.mcp_servers.clone();
             for (registration, points, hook) in &ext.hooks {
                 contribution.hooks.push(HookContribution::new(
                     Arc::new(hook.with_scope_and_lease(scope.clone(), lease.clone())),
@@ -532,6 +533,11 @@ fn build_contribution(
     }
     contribution.tool_groups = init.tool_groups;
     contribution.prompt_sections = init.prompt_sections;
+    contribution.mcp_servers = init
+        .mcp_servers
+        .into_iter()
+        .map(RpcMcpServerSpec::into_contribution)
+        .collect();
     contribution.subagents = init.subagents;
     let session_mutation = if !init.session_mutations.is_empty() {
         let handler = Arc::new(RpcAbiSessionMutationHandler::new(transport.clone(), None));
@@ -620,6 +626,7 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
             supports_session_mutations: true,
             supports_rpc_methods: true,
             supports_compaction_handler: true,
+            supports_mcp_servers: true,
             unsupported_capabilities: BTreeSet::new(),
         }
     }

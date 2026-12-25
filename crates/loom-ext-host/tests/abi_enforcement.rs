@@ -607,3 +607,69 @@ async fn invoke_extension_rpc_enforces_capability_and_mints_revocable_lease() {
         .unwrap_err();
     assert!(matches!(missing, ServiceError::LeaseInvalid { .. }));
 }
+
+#[tokio::test]
+async fn mcp_server_contribution_requires_mcp_register_capability() {
+    let mut denied_manifest = AbiManifest::minimal("mcp-denied", "1.0.0");
+    denied_manifest.runtime = Some("native".to_string());
+    let mut allowed_manifest = AbiManifest::minimal("mcp-allowed", "1.0.0");
+    allowed_manifest.runtime = Some("native".to_string());
+    allowed_manifest.requires = vec![loom_ext::abi::MCP_REGISTER.to_string()];
+
+    let adapter = Arc::new(StaticRustAdapter::new());
+    adapter.register(Arc::new(NativeExt {
+        id: "mcp-denied".to_string(),
+        manifest: denied_manifest.clone(),
+        build: Box::new(|_| {
+            let mut c =
+                ExtensionContribution::new("mcp-denied", ExtensionOrigin::extension("mcp-denied"));
+            c.mcp_servers
+                .push(loom_ext::abi::McpServerContribution::new(
+                    "srv",
+                    json!({ "command": "echo" }),
+                ));
+            c
+        }),
+    }));
+    adapter.register(Arc::new(NativeExt {
+        id: "mcp-allowed".to_string(),
+        manifest: allowed_manifest.clone(),
+        build: Box::new(|_| {
+            let mut c = ExtensionContribution::new(
+                "mcp-allowed",
+                ExtensionOrigin::extension("mcp-allowed"),
+            );
+            c.mcp_servers
+                .push(loom_ext::abi::McpServerContribution::new(
+                    "srv",
+                    json!({ "command": "echo" }),
+                ));
+            c
+        }),
+    }));
+
+    let host = CompositeExtensionHost::builder()
+        .with_adapter(adapter)
+        .with_capability(loom_ext::abi::MCP_REGISTER)
+        .build();
+    let source = InMemoryExtensionSource::new(vec![
+        spec_from_manifest("mcp-denied", denied_manifest),
+        spec_from_manifest("mcp-allowed", allowed_manifest),
+    ]);
+    let report = host
+        .load(&source, AbiExecutionScope::root("s-mcp"))
+        .await
+        .unwrap();
+    assert!(
+        report.load_errors.iter().any(|e| {
+            e.extension_id == "mcp-denied" && e.message.contains(loom_ext::abi::MCP_REGISTER)
+        }),
+        "{:?}",
+        report.load_errors
+    );
+    let contributions = host.contributions();
+    let entries: Vec<_> = contributions.mcp_servers().collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, "mcp-allowed");
+    assert_eq!(entries[0].2.name, "srv");
+}

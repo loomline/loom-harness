@@ -626,6 +626,7 @@ async fn rpc_supports_providers_subagents_session_mutations_compaction_and_hook_
     assert!(matrix.supports_session_mutations);
     assert!(matrix.supports_compaction_handler);
     assert!(matrix.supports_rpc_methods);
+    assert!(matrix.supports_mcp_servers);
     assert!(matrix.unsupported_capabilities.is_empty());
 
     let generation = adapter
@@ -709,4 +710,113 @@ async fn rpc_supports_providers_subagents_session_mutations_compaction_and_hook_
     assert_eq!(compacted.messages.unwrap().len(), 1);
 
     generation.shutdown(Duration::from_secs(1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn rpc_initialize_mcp_servers_requires_mcp_register_and_populates_contributions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("rpc_mcp_ext.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    if msg.get("method") == "initialize":
+        result = {
+            "mcp_servers": [
+                {"name": "extsrv", "config": {"command": "echo", "args": ["ok"]}}
+            ]
+        }
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+        sys.stdout.flush()
+    elif msg.get("method") == "shutdown":
+        if mid is not None:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+            sys.stdout.flush()
+        break
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let make_spec = |id: &str, requires: Vec<String>| {
+        let mut manifest = AbiManifest::minimal(id, "1.0.0");
+        manifest.runtime = Some("rpc".to_string());
+        manifest.requires = requires;
+        manifest.runtime_config = json!({
+            "command": ["python3", script.to_string_lossy()],
+        });
+        ExtensionLoadSpec {
+            id: id.to_string(),
+            origin: ExtensionOrigin::extension(id),
+            manifest,
+            root_dir: Some(dir.path().to_path_buf()),
+            config: json!({}),
+            consented_capabilities: None,
+        }
+    };
+
+    let adapter = RpcRuntimeAdapter::new();
+    let router: Arc<dyn HostServiceRouter> = Arc::new(LeaseCheckingRouter {
+        expected_lease: CallLease::new("tok"),
+        authoritative_scope: AbiExecutionScope::root("mcp-sess"),
+    });
+
+    // Missing `mcp:register` fails initialize validation.
+    let denied = adapter
+        .load_generation(
+            1,
+            &[make_spec("rpc-mcp-denied", vec![])],
+            &caps(&[loom_ext::abi::MCP_REGISTER]),
+            router.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        denied
+            .load_errors()
+            .iter()
+            .any(|e| e.extension_id == "rpc-mcp-denied"
+                && e.message.contains(loom_ext::abi::MCP_REGISTER)),
+        "{:?}",
+        denied.load_errors()
+    );
+    denied.shutdown(Duration::from_secs(1)).await.unwrap();
+
+    // Granted `mcp:register` populates `contribution.mcp_servers`.
+    let allowed = adapter
+        .load_generation(
+            2,
+            &[make_spec(
+                "rpc-mcp-allowed",
+                vec![loom_ext::abi::MCP_REGISTER.to_string()],
+            )],
+            &caps(&[loom_ext::abi::MCP_REGISTER]),
+            router,
+        )
+        .await
+        .unwrap();
+    assert!(
+        allowed.load_errors().is_empty(),
+        "{:?}",
+        allowed.load_errors()
+    );
+    let entries: Vec<_> = allowed.contributions().mcp_servers().collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, "rpc-mcp-allowed");
+    assert_eq!(entries[0].2.name, "extsrv");
+    assert_eq!(
+        entries[0].2.config,
+        json!({ "command": "echo", "args": ["ok"] })
+    );
+    allowed.shutdown(Duration::from_secs(1)).await.unwrap();
 }

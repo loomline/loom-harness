@@ -252,6 +252,7 @@ pub(crate) enum IsolatedRegistration {
     Subagent(JsonValue),
     ToolGroup(loom_ext::abi::ToolGroupContribution),
     PromptSection(loom_ext::abi::PromptSectionContribution),
+    McpServer(loom_ext::abi::McpServerContribution),
     RpcMethod {
         method: String,
         required_capability: Option<String>,

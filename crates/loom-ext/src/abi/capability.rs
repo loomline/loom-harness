@@ -111,6 +111,12 @@ pub const MODEL_READ: &str = "model:read";
 pub const MODEL_CONTROL: &str = "model:control";
 /// Capability required to contribute declarative input admission predicates.
 pub const INPUT_ADMIT: &str = "input:admit";
+/// Capability required to contribute declarative MCP server definitions.
+///
+/// Intentionally excluded from [`STANDARD_CAPABILITIES`] because stdio MCP
+/// servers spawn subprocesses; hosts must grant it explicitly and package
+/// install/upgrade consent treats it as a privileged grant.
+pub const MCP_REGISTER: &str = "mcp:register";
 
 /// Returns the data-plane capability required to register a hook on `point`,
 /// or `None` when `HOOK_REGISTER` alone suffices.

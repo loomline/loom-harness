@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use loom_core::HookRegistration;
 use loom_ext::abi::{
-    PROMPT_MODIFY, PromptSectionContribution, RESOURCE_REGISTER, ResourceKind, SKILL_REGISTER,
-    SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER, ToolGroupContribution,
+    MCP_REGISTER, McpServerContribution, PROMPT_MODIFY, PromptSectionContribution,
+    RESOURCE_REGISTER, ResourceKind, SKILL_REGISTER, SUBAGENT_REGISTER, TEMPLATE_REGISTER,
+    TOOL_REGISTER, ToolGroupContribution,
 };
 use loom_subagent::decode_subagent_definition;
 use mlua::{Lua, Result as LuaResult, Table, Value};
@@ -304,6 +305,47 @@ pub(crate) fn install_slot_and_resources(
             st.borrow_mut()
                 .registrations
                 .push(IsolatedRegistration::PromptSection(section));
+            Ok(())
+        })?,
+    )?;
+
+    let st = Rc::clone(state);
+    loom.set(
+        "register_mcp_server",
+        lua.create_function(move |_, (name, config): (Value, Value)| {
+            st.borrow()
+                .begin_registration("loom.register_mcp_server", MCP_REGISTER)?;
+            let name = match name {
+                Value::String(s) => s.to_string_lossy(),
+                other => {
+                    return Err(reg_err(format!(
+                        "loom.register_mcp_server: `name` must be a string, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            if name.trim().is_empty() {
+                return Err(reg_err(
+                    "loom.register_mcp_server: `name` must not be empty",
+                ));
+            }
+            let config = match config {
+                value @ Value::Table(_) => lua_to_json(value)
+                    .map_err(|e| reg_err(format!("loom.register_mcp_server `{name}`: {e}")))?,
+                other => {
+                    return Err(reg_err(format!(
+                        "loom.register_mcp_server `{name}`: `config` must be a table, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            let entry = McpServerContribution::new(name, config);
+            entry
+                .validate()
+                .map_err(|e| reg_err(format!("loom.register_mcp_server: {}", e.message)))?;
+            st.borrow_mut()
+                .registrations
+                .push(IsolatedRegistration::McpServer(entry));
             Ok(())
         })?,
     )?;

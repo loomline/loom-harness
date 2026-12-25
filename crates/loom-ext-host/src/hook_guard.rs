@@ -13,10 +13,10 @@ use loom_core::{
 };
 use loom_ext::abi::{
     COMMAND_REGISTER, COMPACTION_REGISTER, ExtensionContribution, ExtensionLoadError,
-    HOOK_REGISTER, INPUT_ADMIT, MIDDLEWARE_REGISTER, PROMPT_MODIFY, PROVIDER_REGISTER,
-    RESOURCE_REGISTER, ResourceKind, RuntimeSupportMatrix, SKILL_REGISTER, SUBAGENT_REGISTER,
-    TEMPLATE_REGISTER, THEME_REGISTER, TOOL_REGISTER, required_data_plane_capability,
-    validate_tool_read_only_consistency,
+    HOOK_REGISTER, INPUT_ADMIT, MCP_REGISTER, MIDDLEWARE_REGISTER, PROMPT_MODIFY,
+    PROVIDER_REGISTER, RESOURCE_REGISTER, ResourceKind, RuntimeSupportMatrix, SKILL_REGISTER,
+    SUBAGENT_REGISTER, TEMPLATE_REGISTER, THEME_REGISTER, TOOL_REGISTER,
+    required_data_plane_capability, validate_tool_read_only_consistency,
 };
 
 /// Decorator that forwards only [`HookPoint`] methods explicitly declared by
@@ -261,6 +261,13 @@ pub fn validate_contribution_capabilities(
             extension_id,
             runtime_kind,
             format!("prompt section registration requires capability `{PROMPT_MODIFY}`"),
+        ));
+    }
+    if !contribution.mcp_servers.is_empty() && !grants.contains(MCP_REGISTER) {
+        return Err(ExtensionLoadError::new(
+            extension_id,
+            runtime_kind,
+            format!("MCP server registration requires capability `{MCP_REGISTER}`"),
         ));
     }
     if !contribution.input_admission_predicates.is_empty() && !grants.contains(INPUT_ADMIT) {

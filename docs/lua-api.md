@@ -49,6 +49,7 @@ shapes.
 | `register_subagent(spec)` | `subagent:register` | Subagent definition (`name`, `description`, `prompt`, `model`, `tools`, `disallowed_tools`, `permission_mode`, `max_turns`, `timeout_ms`) |
 | `register_tool_group(spec)` | `tool:register` | Declarative tool group (`name`, `description?`, `tools?`, `default_active?`) |
 | `register_prompt_section(spec)` | `prompt:modify` | Declarative system prompt section (`id`, `title?`, `content`, `priority?`, `cacheable?`) |
+| `register_mcp_server(name, config)` | `mcp:register` | Declarative MCP server entry (`name`, JSON-object `config`); requires explicit host grant and excludes credentials/env expansions |
 | `register_rpc_method(spec_or_name, handler?, opts?)` | (optional `required_capability` at call time) | Expose namespaced extension RPC method `ext/<id>/<method>` (`name`/`method`, `required_capability?`, `handler`/`execute`) |
 | `on(event, callback, opts?)` | `hook:register` (transforms), `event:subscribe` (notifications) | Register a hook or lifecycle handler with optional `{name?, stage?, once?, timeout_ms?}`, see below |
 | `append_entry{namespace?, data}` | `session:write` | Append an extension entry (`data` required) |

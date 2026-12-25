@@ -172,6 +172,7 @@ pub struct ExtensionHostSpec {
     pub model_control_override: Option<Arc<dyn ServiceHandler>>,
     pub disable_extension_tool_groups: bool,
     pub disable_extension_prompt_sections: bool,
+    pub disable_extension_mcp_servers: bool,
     #[cfg(feature = "collab")]
     pub board: Option<Arc<loom_collab::SharedBoardService>>,
     #[cfg(feature = "collab")]
@@ -299,6 +300,11 @@ impl ExtensionHostSpec {
 
     pub fn without_extension_prompt_sections(mut self) -> Self {
         self.disable_extension_prompt_sections = true;
+        self
+    }
+
+    pub fn without_extension_mcp_servers(mut self) -> Self {
+        self.disable_extension_mcp_servers = true;
         self
     }
 

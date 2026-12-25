@@ -246,6 +246,11 @@ async fn runtime_registrations_require_operation_capability_tokens() {
             "subagent:register",
             "loom.register_subagent{ name = \"s\" }\n",
         ),
+        (
+            "no_mcp_server",
+            "mcp:register",
+            "loom.register_mcp_server(\"srv\", { command = \"echo\" })\n",
+        ),
     ];
     for (dir_name, _, source) in ops {
         write_package(
@@ -286,6 +291,7 @@ async fn runtime_registrations_require_operation_capability_tokens() {
     assert_eq!(contrib.middlewares().count(), 0);
     assert_eq!(contrib.resources().count(), 0);
     assert_eq!(contrib.subagents().count(), 0);
+    assert_eq!(contrib.mcp_servers().count(), 0);
 
     let errors = generation.load_errors();
     for (dir_name, token, _) in ops {
@@ -297,6 +303,72 @@ async fn runtime_registrations_require_operation_capability_tokens() {
             "missing `{expected}` for {dir_name} in {errors:?}"
         );
     }
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn register_mcp_server_succeeds_with_explicit_grant_and_rejects_bad_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path();
+    write_package(
+        workspace,
+        "mcp_ok",
+        &manifest(
+            "mcp_ok",
+            "0.1.0",
+            "requires = [\"mcp:register\"]\nentry = \"main.lua\"\n",
+        ),
+        "loom.register_mcp_server(\"alpha\", { command = \"echo\", args = { \"hi\" } })\n",
+    );
+    write_package(
+        workspace,
+        "mcp_bad_cfg",
+        &manifest(
+            "mcp_bad_cfg",
+            "0.1.0",
+            "requires = [\"mcp:register\"]\nentry = \"main.lua\"\n",
+        ),
+        "loom.register_mcp_server(\"beta\", { \"not\", \"an\", \"object\" })\n",
+    );
+
+    let mut caps = standard_caps();
+    caps.insert(loom_ext::abi::MCP_REGISTER.to_string());
+    let cap_list: Vec<String> = caps.iter().cloned().collect();
+    let discovered = discover_lua_specs(
+        &WorkspaceLayout::new(workspace, ".loom"),
+        true,
+        None,
+        &[],
+        &cap_list,
+        &BTreeMap::new(),
+    );
+    assert!(discovered.load_errors.is_empty());
+
+    let adapter = LuaRuntimeAdapter::new();
+    let router: Arc<dyn HostServiceRouter> = Arc::new(NoopRouter);
+    let generation = adapter
+        .load_generation(1, &discovered.specs, &caps, router)
+        .await
+        .unwrap();
+    let entries: Vec<_> = generation.contributions().mcp_servers().collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, "mcp_ok");
+    assert_eq!(entries[0].2.name, "alpha");
+    assert_eq!(
+        entries[0].2.config,
+        serde_json::json!({ "command": "echo", "args": ["hi"] })
+    );
+    assert!(
+        generation
+            .load_errors()
+            .iter()
+            .any(|e| e.extension_id == "mcp_bad_cfg" && e.message.contains("JSON object")),
+        "{:?}",
+        generation.load_errors()
+    );
     generation
         .shutdown(Duration::from_millis(200))
         .await

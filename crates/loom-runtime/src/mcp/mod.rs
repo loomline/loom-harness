@@ -22,6 +22,8 @@ mod config;
 mod connect;
 mod diff;
 mod expose;
+#[cfg(feature = "extensions")]
+pub(crate) mod extensions;
 mod lazy;
 mod listener;
 mod manager;

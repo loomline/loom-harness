@@ -5,8 +5,9 @@ use loom_core::{
 };
 use loom_ext::abi::{
     AbiExecutionScope, AbiExecutionView, CONTEXT_READ, CallLease, CallLeaseClaims,
-    HostCapabilities, MODEL_REQUEST, ModelCallDecision, ModelRequestPatch, PROMPT_MODIFY,
-    RuntimeSupportMatrix, STANDARD_CAPABILITIES, ServiceCall, ServiceError,
+    ExtensionContribution, ExtensionContributionSet, ExtensionOrigin, HostCapabilities,
+    MCP_REGISTER, MODEL_REQUEST, McpServerContribution, ModelCallDecision, ModelRequestPatch,
+    PROMPT_MODIFY, RuntimeSupportMatrix, STANDARD_CAPABILITIES, ServiceCall, ServiceError,
     SessionMutationDecision, TOOL_INTERCEPT, ToolCallDecision, WireError, WireModelSelectionAction,
     WireSessionMutationDecision, WireToolCallPayload, WireToolLoadoutPatch, WireToolResult,
     required_data_plane_capability,
@@ -323,5 +324,47 @@ fn data_plane_capability_mapping_and_support_matrix_checks() {
     };
     assert!(restricted.check_capability("provider:register").is_err());
     assert!(restricted.check_capability(MODEL_REQUEST).is_err());
+    assert!(restricted.check_capability(MCP_REGISTER).is_err());
     assert!(restricted.check_capability("tool:register").is_ok());
+}
+
+#[test]
+fn mcp_register_excluded_from_defaults_and_contribution_validates() {
+    assert!(!STANDARD_CAPABILITIES.contains(&MCP_REGISTER));
+    let host = HostCapabilities::standard();
+    assert!(!host.supports(MCP_REGISTER));
+    assert!(host.with_capability(MCP_REGISTER).supports(MCP_REGISTER));
+    assert!(
+        RuntimeSupportMatrix::full()
+            .check_capability(MCP_REGISTER)
+            .is_ok()
+    );
+
+    let valid = McpServerContribution::new("demo", json!({ "command": "echo" }));
+    valid.validate().unwrap();
+    let roundtrip: McpServerContribution =
+        serde_json::from_value(serde_json::to_value(&valid).unwrap()).unwrap();
+    assert_eq!(roundtrip, valid);
+
+    assert!(
+        McpServerContribution::new("   ", json!({ "command": "echo" }))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        McpServerContribution::new("demo", json!(["not-an-object"]))
+            .validate()
+            .is_err()
+    );
+
+    let mut contrib = ExtensionContribution::new("ext-mcp", ExtensionOrigin::extension("ext-mcp"));
+    contrib.mcp_servers.push(valid.clone());
+    contrib.validate().unwrap();
+    let mut set = ExtensionContributionSet::new();
+    set.push(contrib);
+    let entries: Vec<_> = set.mcp_servers().collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, "ext-mcp");
+    assert_eq!(entries[0].1, &ExtensionOrigin::extension("ext-mcp"));
+    assert_eq!(entries[0].2, &valid);
 }

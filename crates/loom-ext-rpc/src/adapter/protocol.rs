@@ -6,9 +6,9 @@ use std::time::Duration;
 use loom_core::{ErrorKind, ErrorPhase, HookRegistration, LoomError};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiExecutionView, COMMAND_REGISTER, COMPACTION_REGISTER,
-    CallLease, CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER, MIDDLEWARE_REGISTER,
-    PROMPT_MODIFY, PROVIDER_REGISTER, PromptSectionContribution, RichCommandSpec,
-    SUBAGENT_REGISTER, ServiceError, TOOL_REGISTER, ToolGroupContribution,
+    CallLease, CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER, MCP_REGISTER,
+    MIDDLEWARE_REGISTER, PROMPT_MODIFY, PROVIDER_REGISTER, PromptSectionContribution,
+    RichCommandSpec, SUBAGENT_REGISTER, ServiceError, TOOL_REGISTER, ToolGroupContribution,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -265,6 +265,32 @@ impl RpcMethodDescriptor {
     }
 }
 
+/// Declarative MCP server specification advertised by an RPC extension in `initialize`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcMcpServerSpec {
+    pub name: String,
+    pub config: Value,
+}
+
+impl RpcMcpServerSpec {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("mcp_server descriptor `name` must not be empty".to_string());
+        }
+        if !self.config.is_object() {
+            return Err(format!(
+                "mcp_server `{}` `config` must be a JSON object",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_contribution(self) -> loom_ext::abi::McpServerContribution {
+        loom_ext::abi::McpServerContribution::new(self.name, self.config)
+    }
+}
+
 /// Result returned by a plugin from the ABI `initialize` request.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -272,6 +298,7 @@ pub struct AbiInitializeResult {
     pub tools: Vec<ToolDescriptor>,
     pub tool_groups: Vec<ToolGroupContribution>,
     pub prompt_sections: Vec<PromptSectionContribution>,
+    pub mcp_servers: Vec<RpcMcpServerSpec>,
     pub commands: Vec<AbiCommandDescriptor>,
     pub events: Vec<String>,
     pub hooks: Vec<RpcHookDescriptor>,
@@ -403,6 +430,14 @@ impl AbiInitializeResult {
                     "prompt section descriptor `id` must not be empty".to_string(),
                 ));
             }
+        }
+        if !self.mcp_servers.is_empty() && !granted.contains(MCP_REGISTER) {
+            return Err(missing_cap(extension_id, MCP_REGISTER));
+        }
+        for server in &self.mcp_servers {
+            server
+                .validate()
+                .map_err(|msg| invalid_init(extension_id, msg))?;
         }
         if !self.commands.is_empty() && !granted.contains(COMMAND_REGISTER) {
             return Err(missing_cap(extension_id, COMMAND_REGISTER));

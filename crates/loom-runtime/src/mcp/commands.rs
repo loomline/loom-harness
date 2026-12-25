@@ -203,6 +203,16 @@ impl McpManager {
         if !self.settings().servers.contains_key(name) {
             return Err(config_error(format!("unknown MCP server: {name}")));
         }
+        if !self.base_settings().servers.contains_key(name)
+            && self.extension_servers().contains_key(name)
+        {
+            return Ok(McpCommandOutcome {
+                output: format!(
+                    "MCP server `{name}` is contributed by an extension, not in user config; nothing removed"
+                ),
+                changed: false,
+            });
+        }
         let Some(path) = self.user_config_path().map(Path::to_path_buf) else {
             return Ok(McpCommandOutcome {
                 output: format!(

@@ -415,6 +415,41 @@ impl PromptSectionContribution {
     }
 }
 
+/// Declarative MCP server configuration contributed by an extension.
+///
+/// Stored as a generic JSON object so `loom-ext` stays independent of
+/// `loom-mcp`. Hosts parse and validate `config` before connecting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpServerContribution {
+    pub name: String,
+    pub config: Value,
+}
+
+impl McpServerContribution {
+    pub fn new(name: impl Into<String>, config: Value) -> Self {
+        Self {
+            name: name.into(),
+            config,
+        }
+    }
+
+    /// Validates that `name` is non-blank and `config` is a JSON object.
+    pub fn validate(&self) -> Result<(), LoomError> {
+        if self.name.trim().is_empty() {
+            return Err(LoomError::config(
+                "MCP server contribution `name` must not be empty",
+            ));
+        }
+        if !self.config.is_object() {
+            return Err(LoomError::config(format!(
+                "MCP server contribution `{}` `config` must be a JSON object",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Contributions registered by a single extension instance.
 #[derive(Clone)]
 pub struct ExtensionContribution {
@@ -423,6 +458,7 @@ pub struct ExtensionContribution {
     pub tools: Vec<ToolContribution>,
     pub tool_groups: Vec<ToolGroupContribution>,
     pub prompt_sections: Vec<PromptSectionContribution>,
+    pub mcp_servers: Vec<McpServerContribution>,
     pub input_admission_predicates: Vec<Arc<dyn InputAdmissionPredicate>>,
     pub hooks: Vec<HookContribution>,
     pub middlewares: Vec<NamedMiddleware>,
@@ -445,6 +481,7 @@ impl ExtensionContribution {
             tools: Vec::new(),
             tool_groups: Vec::new(),
             prompt_sections: Vec::new(),
+            mcp_servers: Vec::new(),
             input_admission_predicates: Vec::new(),
             hooks: Vec::new(),
             middlewares: Vec::new(),
@@ -488,6 +525,14 @@ impl ExtensionContribution {
                     self.extension_id
                 )));
             }
+        }
+        for server in &self.mcp_servers {
+            server.validate().map_err(|err| {
+                LoomError::config(format!(
+                    "extension `{}`: {}",
+                    self.extension_id, err.message
+                ))
+            })?;
         }
         for middleware in &self.middlewares {
             if middleware.id.trim().is_empty() {
@@ -569,6 +614,17 @@ impl ExtensionContributionSet {
         self.entries
             .iter()
             .flat_map(|entry| entry.prompt_sections.iter())
+    }
+
+    pub fn mcp_servers(
+        &self,
+    ) -> impl Iterator<Item = (&str, &ExtensionOrigin, &McpServerContribution)> {
+        self.entries.iter().flat_map(|entry| {
+            entry
+                .mcp_servers
+                .iter()
+                .map(move |server| (entry.extension_id.as_str(), &entry.origin, server))
+        })
     }
 
     pub fn input_admission_predicates(

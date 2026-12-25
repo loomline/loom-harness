@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::abi::capability::{
-    COMPACTION_REGISTER, PROVIDER_REGISTER, RESOURCE_REGISTER, SKILL_REGISTER, SUBAGENT_REGISTER,
-    TEMPLATE_REGISTER, THEME_REGISTER,
+    COMPACTION_REGISTER, MCP_REGISTER, PROVIDER_REGISTER, RESOURCE_REGISTER, SKILL_REGISTER,
+    SUBAGENT_REGISTER, TEMPLATE_REGISTER, THEME_REGISTER,
 };
 use crate::abi::contribution::ExtensionContributionSet;
 use crate::abi::manifest::AbiManifest;
@@ -63,6 +63,8 @@ pub struct RuntimeSupportMatrix {
     #[serde(default)]
     pub supports_compaction_handler: bool,
     #[serde(default)]
+    pub supports_mcp_servers: bool,
+    #[serde(default)]
     pub unsupported_capabilities: BTreeSet<String>,
 }
 
@@ -78,6 +80,7 @@ impl RuntimeSupportMatrix {
             supports_session_mutations: true,
             supports_rpc_methods: true,
             supports_compaction_handler: true,
+            supports_mcp_servers: true,
             unsupported_capabilities: BTreeSet::new(),
         }
     }
@@ -97,6 +100,9 @@ impl RuntimeSupportMatrix {
                 "capability `{capability}` is not supported by this runtime adapter"
             )),
             COMPACTION_REGISTER if !self.supports_compaction_handler => Err(format!(
+                "capability `{capability}` is not supported by this runtime adapter"
+            )),
+            MCP_REGISTER if !self.supports_mcp_servers => Err(format!(
                 "capability `{capability}` is not supported by this runtime adapter"
             )),
             SKILL_REGISTER | TEMPLATE_REGISTER | THEME_REGISTER | RESOURCE_REGISTER

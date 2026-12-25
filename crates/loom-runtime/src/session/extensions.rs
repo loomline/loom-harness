@@ -916,6 +916,12 @@ impl RuntimeSession {
         {
             let _ = self.raw_store.release_writer(&lease);
         }
+        #[cfg(feature = "mcp")]
+        if let Some(mcp) = &mut self.mcp
+            && mcp.shutdown_extension_servers()
+        {
+            let _ = self.rebuild_agent();
+        }
         #[cfg(feature = "extensions")]
         {
             if let Some(controller) = &self.extension_controller {

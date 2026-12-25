@@ -5,6 +5,7 @@
 //! `loom_mcp`; the runtime adds explicit-path editing for `/mcp add|remove|
 //! disable|enable` and a checked file token store wrapper.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,6 +16,34 @@ use serde_json::{Map, Value};
 pub use loom_mcp::{
     McpServerConfig, McpSettings, load_mcp_file, validate_server_config, validate_server_names,
 };
+
+/// Merges base (user/host) MCP settings with validated extension-contributed
+/// servers. Base entries always take precedence on exact name or sanitized
+/// namespace collision so extensions can never shadow or redirect user config.
+pub(crate) fn merge_base_and_extension_servers(
+    base: &McpSettings,
+    extension_servers: &BTreeMap<String, McpServerConfig>,
+) -> McpSettings {
+    if extension_servers.is_empty() {
+        return base.clone();
+    }
+    let mut servers = base.servers.clone();
+    let base_namespaces: BTreeSet<String> = base
+        .servers
+        .keys()
+        .map(|name| loom_mcp::mcp_namespace(name))
+        .collect();
+    for (name, config) in extension_servers {
+        if base.servers.contains_key(name) {
+            continue;
+        }
+        if base_namespaces.contains(&loom_mcp::mcp_namespace(name)) {
+            continue;
+        }
+        servers.insert(name.clone(), config.clone());
+    }
+    McpSettings { servers }
+}
 
 const AUTH_FILE_NAME: &str = "mcp-auth.json";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);

@@ -625,3 +625,71 @@ async fn install_over_older_directory_without_lockfile_requires_consent() {
         "the superseded version directory is kept for rollback"
     );
 }
+
+#[tokio::test]
+async fn update_adding_mcp_register_requires_explicit_host_support_and_consent() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("source/mcp_pkg");
+    write_package(&source, "mcp_pkg", "1.0.0", &["tool:register"]);
+    let layout = WorkspaceLayout::new(temp.path().join("workspace"), ".loom")
+        .with_config_dir(temp.path().join("config"));
+    let mut config = PackageConfig::from_layout(&layout).unwrap();
+    let default_manager = PackageManager::new(config.clone());
+    default_manager
+        .install(
+            PackageScope::User,
+            &local_spec(&source),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+
+    // Upgrading to require `mcp:register` fails closed on default host capabilities.
+    write_package(
+        &source,
+        "mcp_pkg",
+        "1.1.0",
+        &["tool:register", loom_ext::abi::MCP_REGISTER],
+    );
+    let unsupported = default_manager
+        .update(PackageScope::User, Some("mcp_pkg"), &Consent::accept_all())
+        .await
+        .unwrap_err();
+    assert!(
+        unsupported
+            .to_string()
+            .contains(loom_ext::abi::MCP_REGISTER),
+        "{unsupported}"
+    );
+
+    // Even when the host opts in to `mcp:register`, upgrading requires explicit consent.
+    config.host_capabilities = config
+        .host_capabilities
+        .with_capability(loom_ext::abi::MCP_REGISTER);
+    let opt_in_manager = PackageManager::new(config);
+    let consent_err = opt_in_manager
+        .update(PackageScope::User, Some("mcp_pkg"), &Consent::new())
+        .await
+        .unwrap_err();
+    match consent_err {
+        PackageError::ConsentRequired { added } => {
+            assert_eq!(added, vec![loom_ext::abi::MCP_REGISTER.to_string()]);
+        }
+        other => panic!("expected ConsentRequired, got {other:?}"),
+    }
+
+    let updated = opt_in_manager
+        .update(
+            PackageScope::User,
+            Some("mcp_pkg"),
+            &Consent::new().approve([loom_ext::abi::MCP_REGISTER]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated[0].version, "1.1.0");
+    assert!(
+        updated[0]
+            .capabilities
+            .contains(&loom_ext::abi::MCP_REGISTER.to_string())
+    );
+}

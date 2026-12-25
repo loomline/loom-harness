@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use loom_core::LoomError;
 use loom_mcp::McpClient;
 
-use super::super::config::{McpConfig, McpServerConfig, McpSettings, config_error};
+use super::super::config::{
+    McpConfig, McpServerConfig, McpSettings, config_error, merge_base_and_extension_servers,
+};
 use super::super::connect::{RawDiscovered, ServerSetup, build_discovered};
 use super::super::diff::{
     DiffAction, ResolvedServerEntry, classify_existing, resolve_server_entry,
@@ -121,7 +123,7 @@ impl McpManager {
         }
     }
 
-    fn teardown_single_server(&mut self, name: &str) {
+    fn disconnect_single_server(&mut self, name: &str) {
         self.bump_server_generation(name);
         if let Some(handle) = self.pending.remove(name) {
             handle.abort();
@@ -133,12 +135,16 @@ impl McpManager {
             close_clients_detached(std::iter::once(client));
         }
         self.raw_discovered.remove(name);
-        self.resolved_entries.remove(name);
         self.server_tools.remove(name);
         self.server_groups.remove(name);
         self.last_errors.remove(name);
         self.reconnect_attempts.remove(name);
         self.next_reconnect_at.remove(name);
+    }
+
+    fn teardown_single_server(&mut self, name: &str) {
+        self.disconnect_single_server(name);
+        self.resolved_entries.remove(name);
     }
 
     /// Tear down all in-flight and established MCP connections, clear
@@ -297,6 +303,61 @@ impl McpManager {
         previously_connected_changed
     }
 
+    /// Replaces the active extension-contributed server layer and diff-merges
+    /// it beneath `base_settings` (user/host config always takes precedence).
+    pub fn set_extension_servers(
+        &mut self,
+        servers: BTreeMap<String, McpServerConfig>,
+    ) -> Vec<String> {
+        self.extension_servers = servers;
+        let effective =
+            merge_base_and_extension_servers(&self.base_settings, &self.extension_servers);
+        self.replace_settings(effective)
+    }
+
+    /// Tears down live connections for extension-owned MCP servers (leaving
+    /// user/host-configured servers untouched) and resets their state to
+    /// initial so the next session reconnects cleanly on demand.
+    ///
+    /// Returns `true` when any exposed tool or group changed.
+    pub fn shutdown_extension_servers(&mut self) -> bool {
+        let base_namespaces: std::collections::BTreeSet<String> = self
+            .base_settings
+            .servers
+            .keys()
+            .map(|name| loom_mcp::mcp_namespace(name))
+            .collect();
+        let ext_names: Vec<String> = self
+            .extension_servers
+            .keys()
+            .filter(|name| {
+                !self.base_settings.servers.contains_key(*name)
+                    && !base_namespaces.contains(&loom_mcp::mcp_namespace(name))
+            })
+            .cloned()
+            .collect();
+        if ext_names.is_empty() {
+            return false;
+        }
+        self.lazy_state.bump_generation();
+        let initial = self.initial_state();
+        let mut had_surface = false;
+        for name in ext_names {
+            if self.server_tools.contains_key(&name)
+                || self.server_groups.contains_key(&name)
+                || self.clients.contains_key(&name)
+                || self.pending.contains_key(&name)
+            {
+                had_surface = true;
+            }
+            self.disconnect_single_server(&name);
+            self.state.insert(name, initial.clone());
+        }
+        let changed = self.rebuild_exposed_tools();
+        self.sync_lazy_state();
+        had_surface || changed
+    }
+
     /// Replace the user config file path and diff-reload settings from disk.
     pub fn set_user_config_path(&mut self, path: Option<PathBuf>) -> Result<(), LoomError> {
         if !matches!(self.config, McpConfig::Paths { .. }) {
@@ -305,9 +366,12 @@ impl McpManager {
             ));
         }
         let next_config = self.config.with_user_config_path(path);
-        let settings = next_config.load()?;
+        let base_settings = next_config.load()?;
         self.config = next_config;
-        let _ = self.replace_settings(settings);
+        self.base_settings = base_settings;
+        let effective =
+            merge_base_and_extension_servers(&self.base_settings, &self.extension_servers);
+        let _ = self.replace_settings(effective);
         Ok(())
     }
 
@@ -534,7 +598,10 @@ impl McpManager {
                 "MCP settings are injected; config files cannot be reloaded",
             ));
         }
-        let settings = self.config.load()?;
-        Ok(self.replace_settings(settings))
+        let base_settings = self.config.load()?;
+        self.base_settings = base_settings;
+        let effective =
+            merge_base_and_extension_servers(&self.base_settings, &self.extension_servers);
+        Ok(self.replace_settings(effective))
     }
 }

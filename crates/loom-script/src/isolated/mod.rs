@@ -122,6 +122,7 @@ pub(super) struct LoadedVmHandlers {
     static_subagents: Vec<JsonValue>,
     static_tool_groups: Vec<loom_ext::abi::ToolGroupContribution>,
     static_prompt_sections: Vec<loom_ext::abi::PromptSectionContribution>,
+    static_mcp_servers: Vec<loom_ext::abi::McpServerContribution>,
     static_custom_slots: Vec<(String, JsonValue)>,
     allow_prompt_modify: bool,
 }
@@ -268,6 +269,7 @@ impl LoadedVmHandlers {
         contribution.subagents = self.static_subagents.clone();
         contribution.tool_groups = self.static_tool_groups.clone();
         contribution.prompt_sections = self.static_prompt_sections.clone();
+        contribution.mcp_servers = self.static_mcp_servers.clone();
         for (slot, value) in &self.static_custom_slots {
             contribution.push_custom_slot(slot.clone(), value.clone());
         }
@@ -420,6 +422,7 @@ impl LuaRuntimeAdapter {
         let mut static_subagents = Vec::new();
         let mut static_tool_groups = Vec::new();
         let mut static_prompt_sections = Vec::new();
+        let mut static_mcp_servers = Vec::new();
         let mut static_custom_slots = Vec::new();
 
         for reg in outcome.registrations {
@@ -516,6 +519,9 @@ impl LuaRuntimeAdapter {
                 IsolatedRegistration::PromptSection(section) => {
                     static_prompt_sections.push(section);
                 }
+                IsolatedRegistration::McpServer(server) => {
+                    static_mcp_servers.push(server);
+                }
                 IsolatedRegistration::RpcMethod {
                     method,
                     required_capability,
@@ -545,6 +551,7 @@ impl LuaRuntimeAdapter {
             static_subagents,
             static_tool_groups,
             static_prompt_sections,
+            static_mcp_servers,
             static_custom_slots,
             allow_prompt_modify,
         };
@@ -599,6 +606,7 @@ pub(crate) fn lua_support_matrix() -> RuntimeSupportMatrix {
         supports_session_mutations: true,
         supports_rpc_methods: true,
         supports_compaction_handler: false,
+        supports_mcp_servers: true,
         unsupported_capabilities: [COMPACTION_REGISTER.to_string()].into_iter().collect(),
     }
 }

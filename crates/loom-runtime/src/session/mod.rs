@@ -354,7 +354,8 @@ impl RuntimeSession {
         })?;
         let resources = loaded.resources;
         let package_subagents = loaded.subagents;
-        let extension_errors = loaded.extension_errors;
+        #[cfg_attr(not(all(feature = "mcp", feature = "extensions")), allow(unused_mut))]
+        let mut extension_errors = loaded.extension_errors;
         #[cfg(feature = "extensions")]
         let (extension_controller, composite_host, extension_spec, owns_extension_host) = (
             loaded.controller,
@@ -450,19 +451,16 @@ impl RuntimeSession {
             )?,
         };
         #[cfg(feature = "mcp")]
-        let mcp = match services.mcp_config().filter(|config| config.has_sources()) {
-            Some(config) => Some(McpManager::new_with_options(
-                config.clone(),
-                crate::mcp::McpManagerOptions {
-                    oauth_store: services.mcp_oauth_store(),
-                    workspace_root: (!workspace.as_os_str().is_empty()).then(|| workspace.clone()),
-                    api_key_store: Some(services.api_key_store()),
-                    connect_policy: services.mcp_connect_policy(),
-                    ..crate::mcp::McpManagerOptions::default()
-                },
-            )?),
-            None => None,
-        };
+        let mcp = Self::build_initial_mcp(
+            &services,
+            &workspace,
+            &config,
+            #[cfg(feature = "extensions")]
+            composite_host.as_ref(),
+            #[cfg(feature = "extensions")]
+            extension_spec.as_ref(),
+            &mut extension_errors,
+        )?;
         let agent = Agent::builder(Arc::clone(&provider), resolved.model.clone()).build();
         let mut projector = RuntimeRequestProjector::new(
             Arc::clone(&store),

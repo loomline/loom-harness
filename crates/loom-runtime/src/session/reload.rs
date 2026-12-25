@@ -69,9 +69,121 @@ struct PreparedSessionCommit {
     next_subagents: Vec<SubagentDefinition>,
     prepared_agent: PreparedAgentRebuild,
     resources_changed: bool,
+    #[cfg(feature = "mcp")]
+    mcp_changed: bool,
+    #[cfg(feature = "mcp")]
+    extension_mcp_servers: BTreeMap<String, loom_mcp::McpServerConfig>,
+    #[cfg(feature = "mcp")]
+    extension_mcp_diagnostics: Vec<String>,
 }
 
 impl RuntimeSession {
+    #[cfg(feature = "mcp")]
+    pub(crate) fn build_initial_mcp(
+        services: &crate::services::SessionServices,
+        workspace: &std::path::Path,
+        config: &crate::config::RuntimeConfig,
+        #[cfg(feature = "extensions")] composite_host: Option<
+            &Arc<loom_ext_host::CompositeExtensionHost>,
+        >,
+        #[cfg(feature = "extensions")] extension_spec: Option<
+            &crate::extensions::ExtensionHostSpec,
+        >,
+        extension_errors: &mut Vec<String>,
+    ) -> Result<Option<crate::mcp::McpManager>, LoomError> {
+        #[cfg(feature = "extensions")]
+        let extension_mcp_servers = {
+            let disable = extension_spec.is_some_and(|spec| spec.disable_extension_mcp_servers);
+            match composite_host {
+                Some(host) => {
+                    let collected = crate::mcp::extensions::collect_extension_mcp_servers(
+                        &host.contributions(),
+                        Some(&host.effective_grants()),
+                        config.trust_project,
+                        disable,
+                    )?;
+                    extension_errors.extend(collected.diagnostics);
+                    collected.servers
+                }
+                None => BTreeMap::new(),
+            }
+        };
+        #[cfg(not(feature = "extensions"))]
+        let _ = extension_errors;
+
+        let base_config = services
+            .mcp_config()
+            .filter(|cfg| cfg.has_sources())
+            .cloned();
+        #[cfg(feature = "extensions")]
+        let has_ext_servers = !extension_mcp_servers.is_empty();
+        #[cfg(not(feature = "extensions"))]
+        let has_ext_servers = false;
+
+        if base_config.is_none() && !has_ext_servers {
+            return Ok(None);
+        }
+        let effective_config = base_config.unwrap_or_else(|| {
+            services
+                .mcp_config()
+                .cloned()
+                .unwrap_or_else(|| crate::mcp::McpConfig::paths(None, None, config.trust_project))
+        });
+        #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
+        let mut manager = crate::mcp::McpManager::new_with_options(
+            effective_config,
+            crate::mcp::McpManagerOptions {
+                oauth_store: services.mcp_oauth_store(),
+                workspace_root: (!workspace.as_os_str().is_empty())
+                    .then(|| workspace.to_path_buf()),
+                api_key_store: Some(services.api_key_store()),
+                connect_policy: services.mcp_connect_policy(),
+                ..crate::mcp::McpManagerOptions::default()
+            },
+        )?;
+        #[cfg(feature = "extensions")]
+        if has_ext_servers {
+            let _ = manager.set_extension_servers(extension_mcp_servers);
+        }
+        Ok(Some(manager))
+    }
+
+    #[cfg(all(feature = "mcp", feature = "extensions"))]
+    fn apply_extension_mcp_servers(
+        &mut self,
+        servers: BTreeMap<String, loom_mcp::McpServerConfig>,
+    ) -> Result<(), LoomError> {
+        if let Some(mcp) = &mut self.mcp {
+            let _ = mcp.set_extension_servers(servers);
+            if mcp.extension_servers().is_empty() && !mcp.config().has_sources() {
+                mcp.shutdown();
+                self.mcp = None;
+            }
+            return Ok(());
+        }
+        if servers.is_empty() {
+            return Ok(());
+        }
+        let effective_config =
+            self.services.mcp_config().cloned().unwrap_or_else(|| {
+                crate::mcp::McpConfig::paths(None, None, self.config.trust_project)
+            });
+        let mut manager = crate::mcp::McpManager::new_with_options(
+            effective_config,
+            crate::mcp::McpManagerOptions {
+                oauth_store: self.services.mcp_oauth_store(),
+                workspace_root: (!self.workspace.as_os_str().is_empty())
+                    .then(|| self.workspace.clone()),
+                api_key_store: Some(self.services.api_key_store()),
+                connect_policy: self.services.mcp_connect_policy(),
+                ..crate::mcp::McpManagerOptions::default()
+            },
+        )?;
+        let _ = manager.set_extension_servers(servers);
+        self.mcp = Some(manager);
+        Ok(())
+    }
+
     #[cfg(feature = "extensions")]
     fn session_reload_inputs(
         &self,
@@ -232,7 +344,40 @@ impl RuntimeSession {
         let current_snapshot = self.resource_snapshot.current();
         let resources_changed = merged != *current_snapshot.resources;
         let subagents_changed = next_subagents != self.package_subagents;
-        if !reloaded && !resources_changed && !subagents_changed && !catalog_changed {
+        #[cfg(feature = "mcp")]
+        let (mcp_changed, extension_mcp_servers, extension_mcp_diagnostics) = {
+            let disable = self
+                .extension_spec
+                .as_ref()
+                .is_some_and(|spec| spec.disable_extension_mcp_servers);
+            let collected = crate::mcp::extensions::collect_extension_mcp_servers(
+                candidate_contributions,
+                Some(candidate_grants),
+                self.config.trust_project,
+                disable,
+            )?;
+            let changed = match &self.mcp {
+                Some(mcp) => mcp.extension_servers() != &collected.servers,
+                None => !collected.servers.is_empty(),
+            };
+            if self.mcp.is_none()
+                && !collected.servers.is_empty()
+                && let Some(cfg) = self.services.mcp_config()
+            {
+                let _ = cfg.load()?;
+            }
+            (changed, collected.servers, collected.diagnostics)
+        };
+        #[cfg(feature = "mcp")]
+        let mcp_unchanged = !mcp_changed;
+        #[cfg(not(feature = "mcp"))]
+        let mcp_unchanged = true;
+        if !reloaded
+            && !resources_changed
+            && !subagents_changed
+            && !catalog_changed
+            && mcp_unchanged
+        {
             return Ok(None);
         }
 
@@ -287,6 +432,12 @@ impl RuntimeSession {
             next_subagents,
             prepared_agent,
             resources_changed,
+            #[cfg(feature = "mcp")]
+            mcp_changed,
+            #[cfg(feature = "mcp")]
+            extension_mcp_servers,
+            #[cfg(feature = "mcp")]
+            extension_mcp_diagnostics,
         }))
     }
 
@@ -444,6 +595,15 @@ impl RuntimeSession {
                 policy.on_committed(Some(&committed));
             }
             self.commit_agent_rebuild(commit.prepared_agent);
+            #[cfg(feature = "mcp")]
+            {
+                self.extension_errors
+                    .extend(commit.extension_mcp_diagnostics);
+                if commit.mcp_changed {
+                    self.apply_extension_mcp_servers(commit.extension_mcp_servers)?;
+                    self.rebuild_agent()?;
+                }
+            }
             if commit.resources_changed {
                 self.skill_load_cache.clear();
             }
