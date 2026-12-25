@@ -165,7 +165,7 @@ async fn rpc_tool_returns_structured_suspend_and_forwards_resume_context() {
             checkpoint,
             ..
         } => {
-            assert_eq!(interaction_id, "rpc-ix-alpha");
+            assert_eq!(interaction_id, "suspend:rpc-suspend-ext:op-rpc:1:call-rpc");
             assert_eq!(tool_call_id, "call-rpc");
             assert_eq!(operation_id, "op-rpc");
             assert_eq!(attempt, 1);
@@ -183,10 +183,10 @@ async fn rpc_tool_returns_structured_suspend_and_forwards_resume_context() {
     }
 
     let resume = ToolResumeContext {
-        suspension_id: "rpc-ix-alpha".to_string(),
+        suspension_id: "suspend:rpc-suspend-ext:op-rpc:1:call-rpc".to_string(),
         attempt: 2,
         resolutions: vec![SuspensionResolutionEntry {
-            interaction_id: "rpc-ix-alpha".to_string(),
+            interaction_id: "suspend:rpc-suspend-ext:op-rpc:1:call-rpc".to_string(),
             resolution: InteractionResolution::answered("vault-tok"),
         }],
         checkpoint: Some(json!({"phase": "auth", "target": "alpha"})),

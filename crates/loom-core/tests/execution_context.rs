@@ -862,3 +862,56 @@ fn start_with_resume_delivers_resume_context_and_attempt_to_tool() {
         assert_eq!(*seen.lock().unwrap(), Some((4, Some(resume))));
     });
 }
+
+#[test]
+fn execute_resumed_tool_commits_cancelled_outcome_when_cancelled() {
+    use loom_core::{
+        ExecutionRef, InteractionResolution, ResumedToolOutcome, SuspensionResolutionEntry,
+        ToolResumeContext,
+    };
+
+    futures::executor::block_on(async {
+        let port = Arc::new(RecordingCommitPort::new(false));
+        let tool = Arc::new(FnTool {
+            name: "resumable",
+            run: Arc::new(|_, _| ToolResult::text("should not complete")),
+        });
+        let (provider, _) = RecordingProvider::new(vec![]);
+        let agent = Agent::builder(Arc::new(provider), "m")
+            .tool(tool)
+            .operation_commit_port(port.clone())
+            .build();
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let exec = ExecutionRef::new("s1", "a1", "inv-1").for_operation("op-1");
+        let resume = ToolResumeContext {
+            suspension_id: "ix-1".to_string(),
+            attempt: 2,
+            resolutions: vec![SuspensionResolutionEntry {
+                interaction_id: "ix-1".to_string(),
+                resolution: InteractionResolution::approved(),
+            }],
+            checkpoint: None,
+        };
+        let outcome = agent
+            .execute_resumed_tool(
+                "call-cancel".to_string(),
+                "resumable".to_string(),
+                json!({}),
+                exec,
+                resume,
+                cancel,
+                None,
+            )
+            .await
+            .expect("cancelled resumed tool returns Ok(Cancelled)");
+        assert!(matches!(outcome, ResumedToolOutcome::Cancelled));
+
+        let outcomes = port.outcomes.lock().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].tool_call_id, "call-cancel");
+        assert_eq!(outcomes[0].status, OperationOutcomeStatus::Cancelled);
+        assert_eq!(outcomes[0].error_kind, Some(ErrorKind::Cancelled));
+    });
+}

@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use crate::abi::scope::{AbiExecutionScope, validate_capability_token};
 
-/// Reserved built-in lifecycle and adapter event names that custom points may
-/// never collide with.
+/// Reserved built-in lifecycle, hook, and adapter event names that custom
+/// points may never collide with.
 pub const RESERVED_BUILTIN_EVENT_NAMES: &[&str] = &[
     "session_start",
     "session_shutdown",
@@ -28,6 +28,7 @@ pub const RESERVED_BUILTIN_EVENT_NAMES: &[&str] = &[
     "model_call_end",
     "tool_call_start",
     "tool_call_end",
+    "system_prompt",
     "system_prompt_assembled",
     "agent_settled",
     "extension_input_result",
@@ -35,6 +36,31 @@ pub const RESERVED_BUILTIN_EVENT_NAMES: &[&str] = &[
     "subagent_spawned",
     "subagent_progress",
     "subagent_ended",
+    "board_posted",
+    "timer_fired",
+    "task_spawned",
+    "task_progress",
+    "task_ended",
+    "custom",
+    "transform_input",
+    "claim_input",
+    "transform_context",
+    "request_context",
+    "convert_to_llm",
+    "before_provider_request",
+    "after_provider_response",
+    "before_tool_call",
+    "after_tool_call",
+    "on_turn_end",
+    "before_settle",
+    "compact_before",
+    "compact_summary",
+    "on_system_prompt",
+    "tool_loadout",
+    "model_select",
+    "thinking_select",
+    "provider_headers",
+    "on_event",
     "resource_discovery",
     "session_before_switch",
     "session_before_fork",

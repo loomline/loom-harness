@@ -591,7 +591,23 @@ impl Agent {
         )
         .await
         {
-            ToolOutcome::Cancelled => Ok(ResumedToolOutcome::Cancelled),
+            ToolOutcome::Cancelled => {
+                if let Some(port) = &self.operation_commit {
+                    port.commit_outcome(OperationOutcomeRecord {
+                        execution,
+                        tool_call_id: call_id,
+                        tool_name,
+                        attempt,
+                        status: OperationOutcomeStatus::Cancelled,
+                        result: None,
+                        error_kind: Some(ErrorKind::Cancelled),
+                        artifacts: Vec::new(),
+                        suspension: None,
+                    })
+                    .await?;
+                }
+                Ok(ResumedToolOutcome::Cancelled)
+            }
             ToolOutcome::Done { result, effects } => {
                 let effects = *effects;
                 let suspended_req = effects.suspension.clone();

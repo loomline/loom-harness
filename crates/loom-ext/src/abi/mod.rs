@@ -92,9 +92,10 @@ pub use service::{
     UiBrokerBackend, UiService,
 };
 pub use wire::{
-    InputClaimOutcome, MAX_BOUNDARY_ENTRIES_PER_BATCH, MAX_BOUNDARY_ENTRY_BYTES, ModelCallDecision,
-    ModelRequestPatch, PendingBoundaryEntry, StreamMode, ToolCallDecision, ToolGate,
-    ToolResultAction, TurnControl, TurnEndAction, Verdict, WireError, WireModelSelectionAction,
-    WireSessionMutationDecision, WireToolCallPayload, WireToolLoadoutPatch, WireToolResult,
-    WireToolSpec, parse_tool_suspend_payload, validate_boundary_entries,
+    InputClaimOutcome, MAX_BOUNDARY_ENTRIES_PER_BATCH, MAX_BOUNDARY_ENTRY_BYTES,
+    MAX_SUSPEND_CHECKPOINT_BYTES, ModelCallDecision, ModelRequestPatch, PendingBoundaryEntry,
+    StreamMode, ToolCallDecision, ToolGate, ToolResultAction, TurnControl, TurnEndAction, Verdict,
+    WireError, WireModelSelectionAction, WireSessionMutationDecision, WireToolCallPayload,
+    WireToolLoadoutPatch, WireToolResult, WireToolSpec, parse_tool_suspend_payload,
+    validate_boundary_entries,
 };

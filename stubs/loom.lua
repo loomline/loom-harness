@@ -53,6 +53,8 @@
 ---@field action? string
 ---@field hidden? boolean
 ---@field overrides_local? boolean
+---@field has_completions? boolean
+---@field keybinding_hint? string|{chord: string, description?: string}
 ---@field execute fun(args: string, ctx: LoomContext): any
 ---@field complete? fun(event: {command: string, prefix: string}, ctx: LoomContext): (string|LoomCommandCompletionItem)[]|nil
 
@@ -447,6 +449,9 @@
 ---| "subagent_ended"
 ---| "board_posted"
 ---| "timer_fired"
+---| "task_spawned"
+---| "task_progress"
+---| "task_ended"
 ---| "transform_input"
 ---| "claim_input"
 ---| "context"

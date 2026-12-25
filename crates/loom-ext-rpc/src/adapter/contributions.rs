@@ -235,12 +235,12 @@ impl Tool for RpcAbiTool {
                             self.transport.generation(),
                         ) {
                             Ok(req) => req,
-                            Err(msg) => {
-                                return ToolResult::error_kind(
-                                    ErrorKind::ToolError,
+                            Err(err) => {
+                                return ToolResult::with_error(
+                                    err.clone(),
                                     format!(
-                                        "extension tool `{}` returned an invalid suspend payload: {msg}",
-                                        self.name
+                                        "extension tool `{}` returned an invalid suspend payload: {}",
+                                        self.name, err.message
                                     ),
                                 );
                             }
@@ -454,6 +454,7 @@ pub(crate) struct RpcAbiServiceHandler {
     method: String,
     required_capability: Option<String>,
     transport: RpcAsyncTransport,
+    next_call_id: AtomicU64,
 }
 
 impl RpcAbiServiceHandler {
@@ -468,6 +469,7 @@ impl RpcAbiServiceHandler {
             method,
             required_capability,
             transport,
+            next_call_id: AtomicU64::new(1),
         }
     }
 }
@@ -483,12 +485,17 @@ impl ServiceHandler for RpcAbiServiceHandler {
     }
 
     async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
-        let _guard = self
-            .transport
-            .enter_call_scope(&format!("rpc-method-{}", self.method), &call.scope);
+        let call_id = format!(
+            "rpc-method-{}-{}",
+            self.method,
+            self.next_call_id.fetch_add(1, Ordering::SeqCst)
+        );
+        let _guard = self.transport.enter_call_scope(&call_id, &call.scope);
         let params = json!({
+            "call_id": call_id,
             "method": self.method,
             "params": call.params,
+            "call_lease": call.lease,
             "scope": call.scope,
         });
         self.transport
@@ -497,7 +504,7 @@ impl ServiceHandler for RpcAbiServiceHandler {
                 params,
                 self.transport.request_timeout(),
                 Some(&call.cancel),
-                None,
+                Some(&call_id),
             )
             .await
             .map_err(|error| ServiceError::Internal(error.message))

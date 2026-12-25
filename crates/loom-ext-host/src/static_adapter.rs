@@ -20,6 +20,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::hook_guard::validate_contribution_capabilities;
+use crate::static_lease_wrappers::{current_scoped_native_lease, wrap_contributions_with_leases};
 
 /// Runtime kind identifier exposed by [`StaticRustAdapter`].
 pub const NATIVE_RUNTIME_KIND: &str = "native";
@@ -113,13 +114,17 @@ impl HostServiceRouter for NativeExtensionLeaseRouter {
         if call.lease.is_none()
             && call.extension_id == self.extension_id
             && call.generation == self.generation
-            && let Some(lease) = self
+        {
+            if let Some(scoped) = current_scoped_native_lease(self.generation, &self.extension_id) {
+                call.lease = scoped;
+            } else if let Some(lease) = self
                 .active_lease
                 .read()
                 .expect("native lease router lock poisoned")
                 .clone()
-        {
-            call.lease = Some(lease);
+            {
+                call.lease = Some(lease);
+            }
         }
         self.inner.invoke(call).await
     }
@@ -187,8 +192,11 @@ impl AdapterGeneration for StaticAdapterGeneration {
         _scope: AbiExecutionScope,
         leases: &BTreeMap<String, CallLease>,
     ) -> ExtensionContributionSet {
+        wrap_contributions_with_leases(&self.contributions, self.generation, leases)
+    }
+
+    fn set_generation_leases(&self, leases: &BTreeMap<String, CallLease>) {
         self.set_leases(leases);
-        self.contributions.clone()
     }
 
     async fn dispatch_lifecycle(

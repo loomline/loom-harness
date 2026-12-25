@@ -1,10 +1,9 @@
 //! Parsing and payload-formatting helpers for [`super::hooks::IsolatedHook`].
 
 use loom_core::{
-    AgentInput, ContentBlock, ContextItem, ContextTrust, ErrorKind, ErrorPhase, LoomError, Message,
-    MessageProvenance, ModelParams, ModelSelectionAction, ModelSelectionContext, ThinkingConfig,
-    ToolAnnotations, ToolCallPayload, ToolExposure, ToolGate, ToolLoadout, ToolResult,
-    ToolResultAction, ToolSpec,
+    AgentInput, ContentBlock, ContextItem, ContextTrust, LoomError, Message, MessageProvenance,
+    ModelParams, ModelSelectionAction, ModelSelectionContext, ThinkingConfig, ToolAnnotations,
+    ToolCallPayload, ToolExposure, ToolGate, ToolLoadout, ToolResult, ToolResultAction, ToolSpec,
 };
 use serde_json::{Map, Value as JsonValue, json};
 
@@ -548,7 +547,7 @@ pub(crate) fn apply_model_selection_reply(
                 ));
             }
         };
-        return Err(reject_selection_error(reason));
+        return Ok(ModelSelectionAction::Reject(reason.to_string()));
     }
     if let Some(JsonValue::String(provider)) = map.get("provider") {
         if provider.trim().is_empty() {
@@ -578,15 +577,6 @@ pub(crate) fn apply_model_selection_reply(
         selection.params.thinking = Some(parse_thinking(hook, entry, thinking_val)?);
     }
     Ok(ModelSelectionAction::Continue)
-}
-
-fn reject_selection_error(reason: &str) -> LoomError {
-    LoomError::new(
-        ErrorKind::InvalidRequest,
-        format!("model selection rejected: {reason}"),
-    )
-    .with_retryable(false)
-    .with_phase(ErrorPhase::Setup)
 }
 
 fn parse_thinking(
@@ -779,8 +769,11 @@ pub(crate) fn loadout_event(entry: &IsolatedHookEntry, loadout: &ToolLoadout) ->
         "type": entry.event_name,
         "descriptors": descriptors,
         "active": loadout.active_tools(),
+        "active_tools": loadout.active_tools(),
         "user_visible": loadout.user_visible_tools(),
         "ceiling": loadout.ceiling().iter().cloned().collect::<Vec<_>>(),
+        "denied": loadout.denied().iter().cloned().collect::<Vec<_>>(),
+        "enabled": loadout.enabled().iter().cloned().collect::<Vec<_>>(),
         "hidden_declarations": loadout.hidden_declarations().iter().cloned().collect::<Vec<_>>(),
         "description_overrides": loadout.description_overrides(),
         "groups": groups,
@@ -904,5 +897,50 @@ mod tests {
                 "expected dedupe_key error for {invalid_key}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn loadout_event_includes_active_tools_denied_and_enabled() {
+        use loom_core::{ToolDescriptor, ToolOrigin};
+
+        let mut loadout = ToolLoadout::new(
+            vec![
+                ToolDescriptor {
+                    name: "alpha".to_string(),
+                    description: String::new(),
+                    namespace: None,
+                    exposure: ToolExposure::Direct,
+                    origin: ToolOrigin::Builtin,
+                    groups: Vec::new(),
+                    default_active: true,
+                    read_only: true,
+                    annotations: ToolAnnotations::default(),
+                },
+                ToolDescriptor {
+                    name: "beta".to_string(),
+                    description: String::new(),
+                    namespace: None,
+                    exposure: ToolExposure::Deferred,
+                    origin: ToolOrigin::Builtin,
+                    groups: Vec::new(),
+                    default_active: false,
+                    read_only: true,
+                    annotations: ToolAnnotations::default(),
+                },
+            ],
+            Vec::new(),
+        );
+        loadout.enable("beta");
+        loadout.disable("alpha");
+        let entry = IsolatedHookEntry {
+            kind: crate::isolated::lua_api::IsolatedHookKind::ToolLoadout,
+            event_name: "tool_loadout".to_string(),
+            callback_key: "k".to_string(),
+            registration: loom_core::HookRegistration::new("k"),
+        };
+        let payload = loadout_event(&entry, &loadout);
+        assert_eq!(payload["active_tools"], payload["active"]);
+        assert_eq!(payload["enabled"], json!(["beta"]));
+        assert_eq!(payload["denied"], json!(["alpha"]));
     }
 }

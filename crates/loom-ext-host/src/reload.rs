@@ -340,6 +340,11 @@ impl CompositeExtensionHost {
             load_errors: partitioned.errors.clone(),
         };
         self.reload_policy.validate_preview(&preflight_preview)?;
+        if preflight_preview.has_errors()
+            && let Some(validator) = preview_validator
+        {
+            validator(&preflight_preview)?;
+        }
 
         // Monotonic generation allocation ensures an aborted or dropped
         // candidate generation number is never reused by a later reload.
@@ -389,10 +394,10 @@ impl CompositeExtensionHost {
             {
                 Ok(loaded) => loaded,
                 Err(err) => {
-                    staging.armed = false;
-                    let adapters = std::mem::take(&mut staging.adapters);
-                    self.cleanup_failed_candidate(next_generation, &adapters)
+                    self.cleanup_failed_candidate(next_generation, &staging.adapters)
                         .await;
+                    staging.adapters.clear();
+                    staging.armed = false;
                     return Err(err);
                 }
             };
@@ -474,19 +479,19 @@ impl CompositeExtensionHost {
             load_errors: new_errors.clone(),
         };
         if let Err(err) = self.reload_policy.validate_preview(&candidate_preview) {
-            staging.armed = false;
-            let adapters = std::mem::take(&mut staging.adapters);
-            self.cleanup_failed_candidate(next_generation, &adapters)
+            self.cleanup_failed_candidate(next_generation, &staging.adapters)
                 .await;
+            staging.adapters.clear();
+            staging.armed = false;
             return Err(err);
         }
         if let Some(validator) = preview_validator
             && let Err(err) = validator(&candidate_preview)
         {
-            staging.armed = false;
-            let adapters = std::mem::take(&mut staging.adapters);
-            self.cleanup_failed_candidate(next_generation, &adapters)
+            self.cleanup_failed_candidate(next_generation, &staging.adapters)
                 .await;
+            staging.adapters.clear();
+            staging.armed = false;
             return Err(err);
         }
 
@@ -535,6 +540,9 @@ impl CompositeExtensionHost {
             scope,
             "generation",
         );
+        for adapter in &new_adapters {
+            adapter.set_generation_leases(&extension_leases);
+        }
         if !new_adapters.is_empty() && !extension_leases.is_empty() {
             let mut leased_contributions = ExtensionContributionSet::new();
             for adapter in &new_adapters {
@@ -607,7 +615,6 @@ impl CompositeExtensionHost {
         &self,
         mut prepared: PreparedReload,
     ) -> Result<ReloadReport, LoomError> {
-        prepared.armed = false;
         let outgoing = self
             .active
             .read()
@@ -628,6 +635,10 @@ impl CompositeExtensionHost {
         if let Some(ui) = &self.ui {
             ui.commit_generation_with_broker(next_generation).await;
         }
+        // Keep `prepared` armed across all async quiesce/UI awaits above so
+        // mid-await cancellation triggers `Drop` rollback. Only disarm at the
+        // synchronous commit point below.
+        prepared.armed = false;
         if let Some(caps) = prepared.candidate_host_capabilities.take() {
             self.set_host_capabilities(caps);
         }
@@ -726,9 +737,9 @@ impl CompositeExtensionHost {
     /// staged router grants and call leases, cancels candidate jobs/timers, and
     /// discards staged UI state without mutating the live generation.
     pub async fn abort_reload(&self, mut prepared: PreparedReload) {
-        prepared.armed = false;
-        let adapters = std::mem::take(&mut prepared.adapters);
-        self.cleanup_failed_candidate(prepared.generation, &adapters)
+        self.cleanup_failed_candidate(prepared.generation, &prepared.adapters)
             .await;
+        prepared.adapters.clear();
+        prepared.armed = false;
     }
 }

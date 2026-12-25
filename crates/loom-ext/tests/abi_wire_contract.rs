@@ -291,6 +291,26 @@ fn data_plane_capability_mapping_and_support_matrix_checks() {
         Some(CONTEXT_READ)
     );
     assert_eq!(
+        required_data_plane_capability(HookPoint::ModelResponse),
+        Some(CONTEXT_READ)
+    );
+    assert_eq!(
+        required_data_plane_capability(HookPoint::CompactBefore),
+        Some(CONTEXT_READ)
+    );
+    assert_eq!(
+        required_data_plane_capability(HookPoint::CompactSummary),
+        Some(CONTEXT_READ)
+    );
+    assert_eq!(
+        required_data_plane_capability(HookPoint::InputTransform),
+        Some(CONTEXT_READ)
+    );
+    assert_eq!(
+        required_data_plane_capability(HookPoint::InputClaim),
+        Some(CONTEXT_READ)
+    );
+    assert_eq!(
         required_data_plane_capability(HookPoint::PromptAssemble),
         Some(PROMPT_MODIFY)
     );
@@ -367,4 +387,77 @@ fn mcp_register_excluded_from_defaults_and_contribution_validates() {
     assert_eq!(entries[0].0, "ext-mcp");
     assert_eq!(entries[0].1, &ExtensionOrigin::extension("ext-mcp"));
     assert_eq!(entries[0].2, &valid);
+}
+
+#[test]
+fn parse_tool_suspend_payload_host_derives_interaction_id_and_bounds_checkpoint() {
+    use loom_ext::abi::{MAX_SUSPEND_CHECKPOINT_BYTES, parse_tool_suspend_payload};
+
+    let req = parse_tool_suspend_payload(
+        &json!({
+            "kind": "confirmation",
+            "interaction_id": "forged-collision-id",
+            "reason": "approve?",
+            "checkpoint": { "step": 1 }
+        }),
+        "call-1",
+        "my_tool",
+        "op-9",
+        2,
+        "sha256:abc",
+        "ext.a",
+        7,
+    )
+    .expect("valid suspend payload");
+    assert_eq!(req.interaction_id(), "suspend:ext.a:op-9:2:call-1");
+    assert_ne!(req.interaction_id(), "forged-collision-id");
+
+    let oversized = "x".repeat(MAX_SUSPEND_CHECKPOINT_BYTES + 1);
+    let err = parse_tool_suspend_payload(
+        &json!({
+            "kind": "user_input",
+            "prompt": "ok?",
+            "checkpoint": { "blob": oversized }
+        }),
+        "call-1",
+        "my_tool",
+        "op-9",
+        2,
+        "sha256:abc",
+        "ext.a",
+        7,
+    )
+    .expect_err("oversized checkpoint must be rejected");
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+}
+
+#[test]
+fn reserved_point_names_reject_lifecycle_and_hook_collisions() {
+    use loom_ext::abi::{CustomPointDescriptor, CustomPointKind, is_reserved_point_name};
+
+    for reserved in [
+        "board_posted",
+        "timer_fired",
+        "task_ended",
+        "custom",
+        "before_tool_call",
+        "system_prompt",
+    ] {
+        assert!(
+            is_reserved_point_name(reserved),
+            "{reserved} must be reserved"
+        );
+        let desc = CustomPointDescriptor {
+            point: reserved.to_string(),
+            kind: CustomPointKind::Notify,
+            input_schema: None,
+            output_schema: None,
+            required_capability: None,
+            default_timeout_ms: None,
+        };
+        assert!(
+            desc.validate().is_err(),
+            "{reserved} must fail CustomPointDescriptor::validate"
+        );
+    }
 }

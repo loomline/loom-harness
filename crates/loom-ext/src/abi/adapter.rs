@@ -386,6 +386,13 @@ pub trait AdapterGeneration: Send + Sync {
         self.scoped_contributions(scope)
     }
 
+    /// Installs long-lived generation-scoped leases on adapters that keep a
+    /// shared per-extension router handle across calls.
+    ///
+    /// Invoked once when finalizing a generation; never called for per-scope or
+    /// custom-point dispatch.
+    fn set_generation_leases(&self, _leases: &BTreeMap<String, CallLease>) {}
+
     fn take_runtime_errors(&self) -> Vec<ExtensionLoadError> {
         Vec::new()
     }

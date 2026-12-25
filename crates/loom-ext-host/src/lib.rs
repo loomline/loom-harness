@@ -13,6 +13,7 @@ pub mod reload;
 pub mod router;
 pub mod services;
 pub mod static_adapter;
+mod static_lease_wrappers;
 
 pub use composite::{
     AllowAllReloadPolicy, CompositeExtensionHost, CompositeHostBuilder, ExtensionSource,

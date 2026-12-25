@@ -24,7 +24,9 @@ use crate::isolated::bridge::{
     install_bus, install_cache, install_ephemeral, install_jobs, install_model_complete,
     install_session_helpers, install_ui,
 };
-use crate::isolated::lua_resources::{install_slot_and_resources, parse_hook_options};
+use crate::isolated::lua_resources::{
+    install_slot_and_resources, parse_hook_options, parse_keybinding_hint,
+};
 use crate::isolated::vm::ActiveVmCall;
 use crate::json_api::install_json;
 use crate::tool_meta::{
@@ -135,6 +137,9 @@ pub(crate) enum IsolatedLifecycleKind {
     SubagentEnded,
     BoardPosted,
     TimerFired,
+    TaskSpawned,
+    TaskProgress,
+    TaskEnded,
     Custom,
 }
 
@@ -162,6 +167,9 @@ impl IsolatedLifecycleKind {
             "subagent_ended" => Some(Self::SubagentEnded),
             "board_posted" => Some(Self::BoardPosted),
             "timer_fired" => Some(Self::TimerFired),
+            "task_spawned" => Some(Self::TaskSpawned),
+            "task_progress" => Some(Self::TaskProgress),
+            "task_ended" => Some(Self::TaskEnded),
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -880,7 +888,7 @@ fn install_command_registration(
                 hidden: optional_bool(&table, "hidden", &context)?,
                 overrides_local: optional_bool(&table, "overrides_local", &context)?,
                 has_completions,
-                keybinding_hint: None,
+                keybinding_hint: parse_keybinding_hint(&table, &context)?,
             };
             let execute = required_function(&table, "execute", &context)?;
             let callback_key = st.borrow_mut().next_key("command", &name);

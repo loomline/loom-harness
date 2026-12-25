@@ -498,7 +498,8 @@ fn build_contribution(
             has_resource_discovery = true;
             continue;
         }
-        let points = hook_points_for_name(&hook_name);
+        let points =
+            hook_points_for_name(&hook_name, granted.contains(loom_ext::abi::PROMPT_MODIFY));
         let mut registration = descriptor.to_registration(&spec.id, index);
         if let Some(primary) = primary_hook_point_for_name(&hook_name) {
             registration.point = Some(primary);
@@ -651,7 +652,7 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
     fn support_matrix(&self) -> RuntimeSupportMatrix {
         let mut supported_hooks = BTreeSet::new();
         for name in SUPPORTED_RPC_HOOKS {
-            supported_hooks.extend(hook_points_for_name(name));
+            supported_hooks.extend(hook_points_for_name(name, true));
         }
         RuntimeSupportMatrix {
             supported_hooks,

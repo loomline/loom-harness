@@ -192,8 +192,11 @@ pub struct AbiCommandDescriptor {
 
 impl AbiCommandDescriptor {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.name.trim().is_empty() {
-            return Err("command descriptor `name` must not be empty".to_string());
+        if self.name.trim().is_empty() || self.name.starts_with('/') {
+            return Err(format!(
+                "command descriptor `name` `{}` must be non-empty without a leading `/`",
+                self.name
+            ));
         }
         Ok(())
     }
@@ -264,8 +267,11 @@ pub struct RpcMethodDescriptor {
 
 impl RpcMethodDescriptor {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.method.trim().is_empty() {
-            return Err("rpc_method descriptor `method` must not be empty".to_string());
+        if self.method.trim().is_empty() || self.method.contains('/') {
+            return Err(format!(
+                "rpc_method descriptor `method` `{}` must be non-empty and must not contain `/`",
+                self.method
+            ));
         }
         Ok(())
     }
@@ -370,13 +376,14 @@ impl RpcCustomPointDescriptor {
             Self::Object {
                 point,
                 name,
+                handler_id,
                 stage,
                 once,
                 timeout_ms,
-                ..
             } => loom_core::HookRegistration {
-                name: name
+                name: handler_id
                     .clone()
+                    .or_else(|| name.clone())
                     .unwrap_or_else(|| format!("{extension_id}:custom_point:{point}:{index}")),
                 stage: stage.unwrap_or(0),
                 once: *once,
@@ -790,4 +797,51 @@ pub struct MiddlewareSystemPromptParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<AbiExecutionView>,
     pub scope: AbiExecutionScope,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_method_and_command_validation_reject_slashes_and_custom_point_honors_handler_id() {
+        let bad_method = RpcMethodDescriptor {
+            method: "a/b".to_string(),
+            required_capability: None,
+        };
+        assert!(bad_method.validate().is_err());
+
+        let good_method = RpcMethodDescriptor {
+            method: "ping".to_string(),
+            required_capability: None,
+        };
+        assert!(good_method.validate().is_ok());
+
+        let bad_cmd = AbiCommandDescriptor {
+            name: "/help".to_string(),
+            description: None,
+            argument_hint: None,
+            output_mode: CommandOutputMode::Display,
+            action: None,
+            hidden: false,
+            overrides_local: false,
+            has_completions: false,
+            keybinding_hint: None,
+        };
+        assert!(bad_cmd.validate().is_err());
+
+        let desc = RpcCustomPointDescriptor::Object {
+            point: "voice.admit".to_string(),
+            name: Some("fallback-name".to_string()),
+            handler_id: Some("custom-handler-id".to_string()),
+            stage: Some(5),
+            once: true,
+            timeout_ms: Some(120),
+        };
+        let reg = desc.to_registration("ext-a", 0);
+        assert_eq!(reg.name, "custom-handler-id");
+        assert_eq!(reg.stage, 5);
+        assert!(reg.once);
+        assert_eq!(reg.timeout, Some(Duration::from_millis(120)));
+    }
 }

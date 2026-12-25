@@ -152,7 +152,17 @@ impl Tool for IsolatedTool {
                     self.vm.generation(),
                 ) {
                     Ok(req) => req,
-                    Err(msg) => return self.failure("returned an invalid suspend payload", msg),
+                    Err(err) => {
+                        self.vm
+                            .record_error(format!("tool:{}: {}", self.spec.name, err.message));
+                        return ToolResult::with_error(
+                            err.clone(),
+                            format!(
+                                "extension tool `{}` returned an invalid suspend payload: {}",
+                                self.spec.name, err.message
+                            ),
+                        );
+                    }
                 };
                 if let Err(err) = ctx.request_suspension(request) {
                     return self.failure("cannot suspend", err.message);

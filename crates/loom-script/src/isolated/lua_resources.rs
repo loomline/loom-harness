@@ -353,6 +353,51 @@ pub(crate) fn install_slot_and_resources(
     Ok(())
 }
 
+/// Parses optional `keybinding_hint` (`string` or `{ chord, description? }`)
+/// for `loom.register_command`.
+pub(crate) fn parse_keybinding_hint(
+    table: &Table,
+    context: &str,
+) -> LuaResult<Option<loom_ext::KeybindingHint>> {
+    match field(table, "keybinding_hint") {
+        Value::Nil => Ok(None),
+        Value::String(s) => {
+            let chord = s.to_string_lossy();
+            let trimmed = chord.trim();
+            if trimmed.is_empty() {
+                return Err(reg_err(format!(
+                    "{context}: `keybinding_hint` must not be empty"
+                )));
+            }
+            Ok(Some(loom_ext::KeybindingHint {
+                chord: trimmed.to_string(),
+                description: None,
+            }))
+        }
+        Value::Table(hint) => {
+            let chord = required_string(&hint, "chord", &format!("{context}.keybinding_hint"))?;
+            let trimmed = chord.trim();
+            if trimmed.is_empty() {
+                return Err(reg_err(format!(
+                    "{context}: `keybinding_hint.chord` must not be empty"
+                )));
+            }
+            let description =
+                optional_string(&hint, "description", &format!("{context}.keybinding_hint"))?
+                    .map(|d| d.trim().to_string())
+                    .filter(|d| !d.is_empty());
+            Ok(Some(loom_ext::KeybindingHint {
+                chord: trimmed.to_string(),
+                description,
+            }))
+        }
+        other => Err(reg_err(format!(
+            "{context}: `keybinding_hint` must be a string or table, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
 /// Parses optional 3rd argument `opts` table for `loom.on(event, fn, opts)`.
 pub(crate) fn parse_hook_options(
     event_name: &str,

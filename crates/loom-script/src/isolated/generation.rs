@@ -588,25 +588,16 @@ fn lifecycle_to_payload(event: &LifecycleEvent) -> (IsolatedLifecycleKind, JsonV
             }),
         ),
         LifecycleEvent::TaskSpawned { task_id } => (
-            IsolatedLifecycleKind::Custom,
-            json!({
-                "name": "task_spawned",
-                "payload": { "task_id": task_id },
-            }),
+            IsolatedLifecycleKind::TaskSpawned,
+            json!({ "task_id": task_id }),
         ),
         LifecycleEvent::TaskProgress { task_id, detail } => (
-            IsolatedLifecycleKind::Custom,
-            json!({
-                "name": "task_progress",
-                "payload": { "task_id": task_id, "detail": detail },
-            }),
+            IsolatedLifecycleKind::TaskProgress,
+            json!({ "task_id": task_id, "detail": detail }),
         ),
         LifecycleEvent::TaskEnded { task_id, status } => (
-            IsolatedLifecycleKind::Custom,
-            json!({
-                "name": "task_ended",
-                "payload": { "task_id": task_id, "status": status },
-            }),
+            IsolatedLifecycleKind::TaskEnded,
+            json!({ "task_id": task_id, "status": status }),
         ),
         LifecycleEvent::Custom { name, payload } => (
             IsolatedLifecycleKind::Custom,

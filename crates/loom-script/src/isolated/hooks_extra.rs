@@ -117,6 +117,9 @@ pub(crate) fn parse_turn_end_reply(
         ));
     };
     if let JsonValue::Object(map) = &mut json {
+        if entry.kind == IsolatedHookKind::BeforeSettle && map.is_empty() {
+            return Ok(None);
+        }
         if matches!(map.get("items"), Some(JsonValue::Object(empty)) if empty.is_empty()) {
             map.insert("items".to_string(), JsonValue::Array(Vec::new()));
         }

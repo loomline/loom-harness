@@ -174,7 +174,7 @@ loom.register_tool({
             checkpoint,
             ..
         } => {
-            assert_eq!(interaction_id, "lua-ix-1");
+            assert_eq!(interaction_id, "suspend:wizard-ext:op-1:1:call-lua");
             assert_eq!(tool_call_id, "call-lua");
             assert_eq!(operation_id, "op-1");
             assert_eq!(attempt, 1);
@@ -190,10 +190,10 @@ loom.register_tool({
 
     // Re-enter with resume context and verify Lua receives checkpoint + resolutions.
     let resume = ToolResumeContext {
-        suspension_id: "lua-ix-1".to_string(),
+        suspension_id: "suspend:wizard-ext:op-1:1:call-lua".to_string(),
         attempt: 2,
         resolutions: vec![SuspensionResolutionEntry {
-            interaction_id: "lua-ix-1".to_string(),
+            interaction_id: "suspend:wizard-ext:op-1:1:call-lua".to_string(),
             resolution: InteractionResolution::answered("staging"),
         }],
         checkpoint: Some(json!({"step": 1, "env": "staging"})),
@@ -221,7 +221,7 @@ loom.register_tool({
     let res2 = tool.execute(args, tool_ctx2).await;
     assert!(!res2.is_error, "{res2:?}");
     let out = res2.structured_output.expect("structured output");
-    assert_eq!(out["suspension_id"], "lua-ix-1");
+    assert_eq!(out["suspension_id"], "suspend:wizard-ext:op-1:1:call-lua");
     assert_eq!(out["attempt"], 2);
     assert_eq!(out["checkpoint"], json!({"step": 1, "env": "staging"}));
     assert_eq!(out["resolutions"][0]["resolution"]["answer"], "staging");

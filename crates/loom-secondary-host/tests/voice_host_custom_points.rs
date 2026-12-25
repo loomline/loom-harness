@@ -751,3 +751,121 @@ async fn voice_host_enforces_timeout_and_cancellation() {
         .expect_err("cancelled token must fail closed");
     assert_eq!(cancel_err.kind, ErrorKind::Cancelled);
 }
+
+#[tokio::test]
+async fn voice_host_does_not_burn_once_handler_on_timeout_or_error_and_cancels_child_token() {
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let captured_cancel = Arc::new(Mutex::new(None::<CancellationToken>));
+    let attempt_cb = Arc::clone(&attempt);
+    let captured_cancel_cb = Arc::clone(&captured_cancel);
+
+    let native = Arc::new(StaticRustAdapter::new());
+    native.register(Arc::new(VoiceNativeExtension {
+        id: "flaky-once".to_string(),
+        caps: vec![HOOK_REGISTER],
+        custom_points: vec![CustomPointContribution::new(
+            "voice.flaky",
+            HookRegistration {
+                name: "flaky-once".to_string(),
+                stage: 0,
+                once: true,
+                timeout: Some(Duration::from_millis(25)),
+                scope: None,
+                point: None,
+            },
+            Arc::new(ClosureHandler(move |_, _, cancel: CancellationToken| {
+                let n = attempt_cb.fetch_add(1, Ordering::SeqCst);
+                let slot = Arc::clone(&captured_cancel_cb);
+                async move {
+                    match n {
+                        0 => {
+                            *slot.lock().expect("captured cancel lock") = Some(cancel);
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            Ok(json!({ "action": "continue" }))
+                        }
+                        1 => Err(LoomError::new(ErrorKind::Internal, "transient failure")),
+                        _ => Ok(json!({ "action": "continue" })),
+                    }
+                }
+            })),
+        )],
+    }));
+
+    let host = CompositeExtensionHost::builder()
+        .with_adapter(native)
+        .with_capabilities([HOOK_REGISTER])
+        .with_custom_point(CustomPointDescriptor {
+            point: "voice.flaky".to_string(),
+            kind: CustomPointKind::GateFailClosed,
+            input_schema: None,
+            output_schema: None,
+            required_capability: None,
+            default_timeout_ms: None,
+        })
+        .unwrap()
+        .build();
+    let source = InMemoryExtensionSource::new(vec![ExtensionLoadSpec {
+        id: "flaky-once".to_string(),
+        origin: ExtensionOrigin::extension("flaky-once"),
+        manifest: manifest("flaky-once", "native", &[HOOK_REGISTER]),
+        root_dir: None,
+        config: json!({}),
+        consented_capabilities: None,
+    }]);
+    let scope = voice_scope("voice-once-retry");
+    host.load(&source, scope.clone()).await.unwrap();
+
+    // Attempt 0: times out and cancels child token; `once` must NOT be burned.
+    let err1 = host
+        .dispatch_custom_point(
+            "voice.flaky",
+            json!({}),
+            scope.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("first call must time out");
+    assert_eq!(err1.kind, ErrorKind::Timeout);
+    assert!(
+        captured_cancel
+            .lock()
+            .expect("captured cancel lock")
+            .as_ref()
+            .expect("cancel token captured")
+            .is_cancelled(),
+        "timed-out handler's child CancellationToken must be cancelled"
+    );
+
+    // Attempt 1: returns error; `once` must STILL not be burned.
+    let err2 = host
+        .dispatch_custom_point(
+            "voice.flaky",
+            json!({}),
+            scope.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("second call must fail");
+    assert_eq!(err2.kind, ErrorKind::Internal);
+
+    // Attempt 2: succeeds and NOW burns `once`.
+    let ok = host
+        .dispatch_custom_point(
+            "voice.flaky",
+            json!({}),
+            scope.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("third call must succeed");
+    assert_eq!(ok, CustomPointOutcome::Allowed);
+    assert_eq!(attempt.load(Ordering::SeqCst), 3);
+
+    // Attempt 3: skipped because `once` was burned after success.
+    let skipped = host
+        .dispatch_custom_point("voice.flaky", json!({}), scope, CancellationToken::new())
+        .await
+        .expect("fourth call must skip already-fired once handler");
+    assert_eq!(skipped, CustomPointOutcome::Allowed);
+    assert_eq!(attempt.load(Ordering::SeqCst), 3);
+}

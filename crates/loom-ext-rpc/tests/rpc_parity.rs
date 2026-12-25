@@ -820,3 +820,181 @@ for line in sys.stdin:
     );
     allowed.shutdown(Duration::from_secs(1)).await.unwrap();
 }
+
+#[tokio::test]
+async fn rpc_service_call_forwards_unique_call_id_and_lease_and_empty_before_settle_returns_none() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("rpc_parity_extra.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        result = {
+            "rpc_methods": [{"method": "echo_meta"}],
+            "hooks": ["before_settle", "on_event"]
+        }
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+        sys.stdout.flush()
+    elif method == "rpc/call":
+        out = {
+            "call_id": params.get("call_id"),
+            "call_lease": params.get("call_lease"),
+            "method": params.get("method"),
+        }
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": out}) + "\n")
+        sys.stdout.flush()
+    elif method == "hook/call":
+        hook = params.get("hook")
+        out = {} if hook == "before_settle" else None
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": out}) + "\n")
+        sys.stdout.flush()
+    elif method == "shutdown":
+        if mid is not None:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+            sys.stdout.flush()
+        break
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let make_spec = |id: &str, requires: Vec<String>| {
+        let mut manifest = AbiManifest::minimal(id, "1.0.0");
+        manifest.runtime = Some("rpc".to_string());
+        manifest.requires = requires;
+        manifest.runtime_config = json!({
+            "command": ["python3", script.to_string_lossy()],
+        });
+        ExtensionLoadSpec {
+            id: id.to_string(),
+            origin: ExtensionOrigin::extension(id),
+            manifest,
+            root_dir: Some(dir.path().to_path_buf()),
+            config: json!({}),
+            consented_capabilities: None,
+        }
+    };
+
+    let adapter = RpcRuntimeAdapter::new();
+    let router: Arc<dyn HostServiceRouter> = Arc::new(LeaseCheckingRouter {
+        expected_lease: CallLease::new("tok"),
+        authoritative_scope: AbiExecutionScope::root("parity-sess"),
+    });
+
+    // Without prompt:modify, on_event must NOT subscribe to PromptAssemble.
+    let gen_no_prompt = adapter
+        .load_generation(
+            1,
+            &[make_spec(
+                "rpc-no-prompt",
+                vec![loom_ext::abi::HOOK_REGISTER.to_string()],
+            )],
+            &caps(&[loom_ext::abi::HOOK_REGISTER]),
+            router.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(gen_no_prompt.load_errors().is_empty());
+    let on_event_no_prompt = gen_no_prompt
+        .contributions()
+        .hooks()
+        .find(|h| h.registration.name.contains("on_event"))
+        .expect("on_event hook");
+    assert!(!on_event_no_prompt.has_point(loom_core::HookPoint::PromptAssemble));
+
+    let bs_hook = gen_no_prompt
+        .contributions()
+        .hooks()
+        .find(|h| h.has_point(loom_core::HookPoint::RunBeforeSettle))
+        .expect("before_settle hook");
+    assert!(
+        bs_hook.hook.before_settle(false).await.unwrap().is_none(),
+        "empty {{}} from before_settle must return None"
+    );
+
+    let rpc = gen_no_prompt
+        .contributions()
+        .rpc_methods()
+        .next()
+        .expect("rpc method");
+    let first = rpc
+        .handler
+        .invoke(
+            loom_ext::abi::ServiceCall::new(
+                "rpc-no-prompt",
+                1,
+                AbiExecutionScope::root("parity-sess"),
+                CancellationToken::new(),
+                "rpc-no-prompt",
+                "echo_meta",
+                json!({}),
+            )
+            .with_lease(CallLease::new("lease-1")),
+        )
+        .await
+        .unwrap();
+    let second = rpc
+        .handler
+        .invoke(
+            loom_ext::abi::ServiceCall::new(
+                "rpc-no-prompt",
+                1,
+                AbiExecutionScope::root("parity-sess"),
+                CancellationToken::new(),
+                "rpc-no-prompt",
+                "echo_meta",
+                json!({}),
+            )
+            .with_lease(CallLease::new("lease-2")),
+        )
+        .await
+        .unwrap();
+    assert_ne!(first["call_id"], second["call_id"]);
+    assert_eq!(first["call_lease"], json!("lease-1"));
+    assert_eq!(second["call_lease"], json!("lease-2"));
+    gen_no_prompt
+        .shutdown(Duration::from_secs(1))
+        .await
+        .unwrap();
+
+    // With prompt:modify, on_event MUST subscribe to PromptAssemble.
+    let gen_with_prompt = adapter
+        .load_generation(
+            2,
+            &[make_spec(
+                "rpc-with-prompt",
+                vec![
+                    loom_ext::abi::HOOK_REGISTER.to_string(),
+                    loom_ext::abi::PROMPT_MODIFY.to_string(),
+                ],
+            )],
+            &caps(&[loom_ext::abi::HOOK_REGISTER, loom_ext::abi::PROMPT_MODIFY]),
+            router,
+        )
+        .await
+        .unwrap();
+    assert!(gen_with_prompt.load_errors().is_empty());
+    let on_event_with_prompt = gen_with_prompt
+        .contributions()
+        .hooks()
+        .find(|h| h.registration.name.contains("on_event"))
+        .expect("on_event hook");
+    assert!(on_event_with_prompt.has_point(loom_core::HookPoint::PromptAssemble));
+    gen_with_prompt
+        .shutdown(Duration::from_secs(1))
+        .await
+        .unwrap();
+}

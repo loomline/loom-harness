@@ -122,9 +122,14 @@ pub const MCP_REGISTER: &str = "mcp:register";
 /// or `None` when `HOOK_REGISTER` alone suffices.
 pub const fn required_data_plane_capability(point: HookPoint) -> Option<&'static str> {
     match point {
-        HookPoint::ContextTransform | HookPoint::ContextInject | HookPoint::ModelConvert => {
-            Some(CONTEXT_READ)
-        }
+        HookPoint::ContextTransform
+        | HookPoint::ContextInject
+        | HookPoint::ModelConvert
+        | HookPoint::ModelResponse
+        | HookPoint::CompactBefore
+        | HookPoint::CompactSummary
+        | HookPoint::InputTransform
+        | HookPoint::InputClaim => Some(CONTEXT_READ),
         HookPoint::PromptAssemble => Some(PROMPT_MODIFY),
         HookPoint::ModelRequest => Some(MODEL_REQUEST),
         HookPoint::ToolBefore | HookPoint::ToolAfter | HookPoint::ToolLoadout => {

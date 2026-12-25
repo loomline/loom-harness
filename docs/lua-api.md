@@ -41,7 +41,7 @@ shapes.
 | Function | Capability | Purpose |
 | --- | --- | --- |
 | `register_tool(spec)` | `tool:register` | Register a tool (`name`, `description`, `schema`/`parameters`, `execute(args, ctx)`); metadata fields: `execution_mode` (`parallel` default, mutating tools must declare `sequential`), `timeout_ms`, `read_only` (must match `annotations.read_only_hint` when both are specified), `scope` (`all`/`main`), `exposure` (`direct`/`deferred`/`hidden`/`model_only`), `namespace`, `default_active`, `annotations` (`read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`, `file_edit_hint`, `shell_command_arg`, `path_arg`) |
-| `register_command(spec)` | `command:register` | Slash-style command (`name` without `/`, `execute(args, ctx)`, optional `complete({command, prefix}, ctx)` returning strings or `{ id?, label, insert_text?, description?, disambiguator? }` tables) |
+| `register_command(spec)` | `command:register` | Slash-style command (`name` without `/`, `execute(args, ctx)`, optional `keybinding_hint` as a chord string or `{ chord, description? }`, optional `complete({command, prefix}, ctx)` returning strings or `{ id?, label, insert_text?, description?, disambiguator? }` tables) |
 | `register_provider(spec)` | `provider:register` | Provider (`name`, `stream(request, emit)`); `emit` streams events immediately, array returns are accepted when `emit` was not called |
 | `register_middleware(spec)` | `middleware:register` | Interception callbacks for `model_call`, `tool_call`, `compaction`, `system_prompt` (at least one); return `nil` to pass through or a replacement table |
 | `register_skill(spec)` | `skill:register` or `resource:register` | Skill (`name`, `description`, `instructions`, plus optional `license`, `compatibility`, `metadata`, `allowed_tools`/`allowed-tools`, `disable_model_invocation`/`disable-model-invocation`, `disable_slash_command`/`disable-slash-command`, `virtual_resources`/`virtual-resources`); validated through `loom_resources::SkillBuilder` |
@@ -126,7 +126,7 @@ continuation replies), `turn_start`, `turn_end`, `model_call_start`,
 `model_call_end`, `tool_call_start`, `tool_call_end`, `system_prompt` /
 `system_prompt_assembled`, `custom`, `extension_input_result`,
 `model_complete`, `subagent_spawned`, `subagent_progress`, `subagent_ended`,
-`board_posted`, `timer_fired`.
+`board_posted`, `timer_fired`, `task_spawned`, `task_progress`, `task_ended`.
 
 Callbacks receive `(event, ctx)`, run in registration order on the current
 context, and returning `nil`/`false` passes through. `ctx.log(...)` writes to

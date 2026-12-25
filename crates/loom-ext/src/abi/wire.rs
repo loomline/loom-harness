@@ -418,15 +418,19 @@ impl From<WireSessionMutationDecision> for SessionMutationDecision {
     }
 }
 
+/// Maximum serialized JSON byte size permitted for a tool suspension `checkpoint`.
+pub const MAX_SUSPEND_CHECKPOINT_BYTES: usize = 64 * 1024;
+
 /// Parses a structured `{ suspend = { ... } }` tool return payload into a
 /// stamped [`loom_core::SuspensionRequest`].
 ///
 /// Accepts either shorthand `kind` (`"confirmation"`, `"credential"`,
 /// `"user_input"`) or full `type` (`"confirmation_required"`,
-/// `"credential_required"`, `"user_input"`). Always stamps the host's
-/// authoritative `call_id`, `operation_id`, `attempt`, `extension_id`,
-/// `extension_generation`, and canonical `argument_digest` so plugins cannot
-/// spoof provenance or target another tool call.
+/// `"credential_required"`, `"user_input"`). Always host-derives
+/// `interaction_id` and stamps the host's authoritative `call_id`,
+/// `operation_id`, `attempt`, `extension_id`, `extension_generation`, and
+/// canonical `argument_digest` so plugins cannot spoof provenance or collide
+/// with another tool call's suspension.
 #[allow(clippy::too_many_arguments)]
 pub fn parse_tool_suspend_payload(
     payload: &serde_json::Value,
@@ -437,26 +441,32 @@ pub fn parse_tool_suspend_payload(
     argument_digest: &str,
     extension_id: &str,
     extension_generation: u64,
-) -> Result<loom_core::SuspensionRequest, String> {
+) -> Result<loom_core::SuspensionRequest, LoomError> {
+    let invalid = |msg: String| LoomError::new(ErrorKind::InvalidRequest, msg);
     let obj = payload
         .as_object()
-        .ok_or_else(|| "suspend payload must be an object".to_string())?;
+        .ok_or_else(|| invalid("suspend payload must be an object".to_string()))?;
     let raw_kind = obj
         .get("type")
         .or_else(|| obj.get("kind"))
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "suspend payload requires string `kind` or `type`".to_string())?;
-    let interaction_id = obj
-        .get("interaction_id")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("susp-{extension_id}-{operation_id}-{attempt}"));
+        .ok_or_else(|| invalid("suspend payload requires string `kind` or `type`".to_string()))?;
+    let interaction_id = format!("suspend:{extension_id}:{operation_id}:{attempt}:{call_id}");
     let remaining_timeout_ms = obj
         .get("remaining_timeout_ms")
         .and_then(serde_json::Value::as_u64);
     let checkpoint = obj.get("checkpoint").filter(|v| !v.is_null()).cloned();
-    let string_vec = |key: &str| -> Result<Vec<String>, String> {
+    if let Some(cp) = &checkpoint {
+        let byte_len = serde_json::to_vec(cp)
+            .map_err(|err| invalid(format!("failed to serialize suspend checkpoint: {err}")))?
+            .len();
+        if byte_len > MAX_SUSPEND_CHECKPOINT_BYTES {
+            return Err(invalid(format!(
+                "suspend checkpoint exceeds maximum size of {MAX_SUSPEND_CHECKPOINT_BYTES} bytes (got {byte_len})"
+            )));
+        }
+    }
+    let string_vec = |key: &str| -> Result<Vec<String>, LoomError> {
         match obj.get(key) {
             None | Some(serde_json::Value::Null) => Ok(Vec::new()),
             Some(serde_json::Value::Array(items)) => items
@@ -464,12 +474,14 @@ pub fn parse_tool_suspend_payload(
                 .map(|v| {
                     v.as_str()
                         .map(str::to_string)
-                        .ok_or_else(|| format!("suspend `{key}` entries must be strings"))
+                        .ok_or_else(|| invalid(format!("suspend `{key}` entries must be strings")))
                 })
                 .collect(),
             // Lua encodes empty tables as `{}`; treat empty object as `[]`.
             Some(serde_json::Value::Object(map)) if map.is_empty() => Ok(Vec::new()),
-            Some(_) => Err(format!("suspend `{key}` must be an array of strings")),
+            Some(_) => Err(invalid(format!(
+                "suspend `{key}` must be an array of strings"
+            ))),
         }
     };
     let req = match raw_kind {
@@ -480,7 +492,7 @@ pub fn parse_tool_suspend_payload(
                 .and_then(serde_json::Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
-                    "confirmation suspend requires non-empty string `reason`".to_string()
+                    invalid("confirmation suspend requires non-empty string `reason`".to_string())
                 })?
                 .to_string();
             loom_core::SuspensionRequest::ConfirmationRequired {
@@ -505,7 +517,7 @@ pub fn parse_tool_suspend_payload(
                 .and_then(serde_json::Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
-                    "credential suspend requires non-empty string `audience`".to_string()
+                    invalid("credential suspend requires non-empty string `audience`".to_string())
                 })?
                 .to_string();
             let reason = obj
@@ -513,7 +525,9 @@ pub fn parse_tool_suspend_payload(
                 .or_else(|| obj.get("prompt"))
                 .and_then(serde_json::Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "credential suspend requires non-empty string `reason`".to_string())?
+                .ok_or_else(|| {
+                    invalid("credential suspend requires non-empty string `reason`".to_string())
+                })?
                 .to_string();
             loom_core::SuspensionRequest::CredentialRequired {
                 interaction_id,
@@ -536,7 +550,9 @@ pub fn parse_tool_suspend_payload(
                 .or_else(|| obj.get("reason"))
                 .and_then(serde_json::Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "user_input suspend requires non-empty string `prompt`".to_string())?
+                .ok_or_else(|| {
+                    invalid("user_input suspend requires non-empty string `prompt`".to_string())
+                })?
                 .to_string();
             loom_core::SuspensionRequest::UserInput {
                 interaction_id,
@@ -553,9 +569,9 @@ pub fn parse_tool_suspend_payload(
             }
         }
         other => {
-            return Err(format!(
+            return Err(invalid(format!(
                 "unsupported suspend kind `{other}` (expected confirmation, credential, or user_input)"
-            ));
+            )));
         }
     };
     Ok(req)

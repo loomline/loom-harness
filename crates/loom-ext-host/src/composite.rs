@@ -536,6 +536,9 @@ impl CompositeExtensionHost {
             let seq = current.rpc_seq.fetch_add(1, Ordering::Relaxed);
             (current.generation, rpc.clone(), format!("rpc:{seq}"))
         };
+        if let Some(required) = &rpc.required_capability {
+            self.router.check_scope_policy(&scope, required)?;
+        }
         let claims = CallLeaseClaims {
             extension_id: rpc.extension_id.clone(),
             generation,

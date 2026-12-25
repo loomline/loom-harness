@@ -146,6 +146,31 @@ impl ScopedServiceRouter {
             .is_some_and(|grants| grants.contains(capability))
     }
 
+    /// Checks whether `scope`'s [`ScopePolicy`] permits `capability`.
+    pub fn check_scope_policy(
+        &self,
+        scope: &AbiExecutionScope,
+        capability: &str,
+    ) -> Result<(), ServiceError> {
+        let policy = {
+            let resolver = self
+                .scope_policy_resolver
+                .read()
+                .expect("router resolver lock poisoned");
+            (resolver)(scope)
+        };
+        if !policy.is_allowed(capability) {
+            return Err(ServiceError::ScopeDenied {
+                capability: capability.to_string(),
+                reason: format!(
+                    "scope {:?} denies capability `{capability}`",
+                    scope.agent_kind
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Authoritative provenance stamping for content/input writes.
     fn stamp_provenance(call: &mut ServiceCall) -> Result<(), ServiceError> {
         let needs_stamp = (call.service == loom_ext::abi::SERVICE_SESSION_LOG
@@ -325,22 +350,7 @@ impl HostServiceRouter for ScopedServiceRouter {
                         capability: cap.to_string(),
                     });
                 }
-                let policy = {
-                    let resolver = self
-                        .scope_policy_resolver
-                        .read()
-                        .expect("router resolver lock poisoned");
-                    (resolver)(&call.scope)
-                };
-                if !policy.is_allowed(cap) {
-                    return Err(ServiceError::ScopeDenied {
-                        capability: cap.to_string(),
-                        reason: format!(
-                            "scope {:?} denies capability `{cap}`",
-                            call.scope.agent_kind
-                        ),
-                    });
-                }
+                self.check_scope_policy(&call.scope, cap)?;
             }
             handler
         };

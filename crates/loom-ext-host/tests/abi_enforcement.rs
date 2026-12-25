@@ -673,3 +673,74 @@ async fn mcp_server_contribution_requires_mcp_register_capability() {
     assert_eq!(entries[0].0, "mcp-allowed");
     assert_eq!(entries[0].2.name, "srv");
 }
+
+#[tokio::test]
+async fn invoke_extension_rpc_enforces_scope_policy_for_subagent_scope() {
+    let echo = Arc::new(EchoService {
+        seen_leases: Mutex::new(Vec::new()),
+    });
+    let adapter = Arc::new(StaticRustAdapter::new());
+
+    let mut manifest = AbiManifest::minimal("ext-rpc", "1.0.0");
+    manifest.runtime = Some("native".to_string());
+    manifest.requires = vec!["echo:call".to_string()];
+    adapter.register(Arc::new(NativeExt {
+        id: "ext-rpc".to_string(),
+        manifest: manifest.clone(),
+        build: Box::new(|router| {
+            let mut contrib =
+                ExtensionContribution::new("ext-rpc", ExtensionOrigin::extension("ext-rpc"));
+            let handler = Arc::new(NestedRpcHandler { router });
+            contrib.rpc_methods.push(RpcMethodContribution::new(
+                "ext-rpc",
+                "restricted",
+                Some("echo:call".to_string()),
+                handler,
+            ));
+            contrib
+        }),
+    }));
+
+    let router = Arc::new(loom_ext_host::ScopedServiceRouter::new());
+    router.set_scope_policy_resolver(Arc::new(|scope| match scope.agent_kind {
+        loom_ext::abi::AgentKind::Root => loom_ext::abi::ScopePolicy::root_unrestricted(),
+        _ => loom_ext::abi::ScopePolicy::subagent_default().deny("echo:call"),
+    }));
+    let host = CompositeExtensionHost::builder()
+        .with_adapter(adapter)
+        .with_router(router)
+        .with_service(echo)
+        .with_capability("echo:call")
+        .build();
+
+    let source = InMemoryExtensionSource::new(vec![spec_from_manifest("ext-rpc", manifest)]);
+    host.load(&source, AbiExecutionScope::root("s-rpc"))
+        .await
+        .unwrap();
+
+    let root_scope = AbiExecutionScope::root("s-rpc");
+    let denied = host
+        .invoke_extension_rpc(
+            "ext/ext-rpc/restricted",
+            json!({}),
+            AbiExecutionScope::child(&root_scope, "s-child"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        denied,
+        ServiceError::ScopeDenied { capability, .. } if capability == "echo:call"
+    ));
+
+    let ok = host
+        .invoke_extension_rpc(
+            "ext/ext-rpc/restricted",
+            json!({ "ok": 1 }),
+            AbiExecutionScope::root("s-rpc"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok, json!({ "ok": true, "params": { "ok": 1 } }));
+}

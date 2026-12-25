@@ -184,28 +184,38 @@ async fn invoke_with_guards(
         ));
     }
     let call_cancel = cancel.child_token();
+    let handler_cancel = call_cancel.clone();
     let fut = CURRENT_CUSTOM_POINT_LEASE.scope(lease, async move {
-        handler.invoke(payload, scope, call_cancel).await
+        handler.invoke(payload, scope, handler_cancel).await
     });
     match timeout {
         Some(duration) => tokio::select! {
-            _ = cancel.cancelled() => Err(LoomError::new(
-                ErrorKind::Cancelled,
-                "custom point dispatch cancelled",
-            )),
+            _ = cancel.cancelled() => {
+                call_cancel.cancel();
+                Err(LoomError::new(
+                    ErrorKind::Cancelled,
+                    "custom point dispatch cancelled",
+                ))
+            }
             timed = tokio::time::timeout(duration, fut) => match timed {
                 Ok(result) => result,
-                Err(_) => Err(LoomError::new(
-                    ErrorKind::Timeout,
-                    format!("custom point handler timed out after {} ms", duration.as_millis()),
-                )),
+                Err(_) => {
+                    call_cancel.cancel();
+                    Err(LoomError::new(
+                        ErrorKind::Timeout,
+                        format!("custom point handler timed out after {} ms", duration.as_millis()),
+                    ))
+                }
             }
         },
         None => tokio::select! {
-            _ = cancel.cancelled() => Err(LoomError::new(
-                ErrorKind::Cancelled,
-                "custom point dispatch cancelled",
-            )),
+            _ = cancel.cancelled() => {
+                call_cancel.cancel();
+                Err(LoomError::new(
+                    ErrorKind::Cancelled,
+                    "custom point dispatch cancelled",
+                ))
+            }
             result = fut => result,
         },
     }
@@ -350,16 +360,18 @@ impl CompositeExtensionHost {
             .map(Duration::from_millis);
 
         for (sub_idx, ext_id, sub) in subs {
-            if sub.registration.once {
-                let key = (ext_id.clone(), point.to_string(), sub_idx);
-                let inserted = current
+            let once_key = sub
+                .registration
+                .once
+                .then(|| (ext_id.clone(), point.to_string(), sub_idx));
+            if let Some(key) = &once_key
+                && current
                     .fired_once_custom_points
                     .lock()
                     .expect("fired_once_custom_points lock poisoned")
-                    .insert(key);
-                if !inserted {
-                    continue;
-                }
+                    .contains(key)
+            {
+                continue;
             }
 
             if let Some(required) = &compiled.descriptor.required_capability {
@@ -399,7 +411,15 @@ impl CompositeExtensionHost {
             match compiled.descriptor.kind {
                 CustomPointKind::GateFailClosed => {
                     let value = result?;
-                    match parse_gate_verdict(point, &ext_id, value)? {
+                    let verdict = parse_gate_verdict(point, &ext_id, value)?;
+                    if let Some(key) = once_key {
+                        current
+                            .fired_once_custom_points
+                            .lock()
+                            .expect("fired_once_custom_points lock poisoned")
+                            .insert(key);
+                    }
+                    match verdict {
                         Verdict::Continue => {}
                         Verdict::Deny { reason } | Verdict::Ask { reason } => {
                             drop(lease_guards);
@@ -410,10 +430,26 @@ impl CompositeExtensionHost {
                 CustomPointKind::TransformFailClosed => {
                     let next = result?;
                     compiled.validate_output(&next)?;
+                    if let Some(key) = once_key {
+                        current
+                            .fired_once_custom_points
+                            .lock()
+                            .expect("fired_once_custom_points lock poisoned")
+                            .insert(key);
+                    }
                     payload = next;
                 }
-                CustomPointKind::Notify => {
-                    if let Err(err) = result {
+                CustomPointKind::Notify => match result {
+                    Ok(_) => {
+                        if let Some(key) = once_key {
+                            current
+                                .fired_once_custom_points
+                                .lock()
+                                .expect("fired_once_custom_points lock poisoned")
+                                .insert(key);
+                        }
+                    }
+                    Err(err) => {
                         warn!(
                             point,
                             extension_id = %ext_id,
@@ -421,7 +457,7 @@ impl CompositeExtensionHost {
                             "custom point notify handler failed"
                         );
                     }
-                }
+                },
             }
         }
 
