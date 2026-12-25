@@ -140,7 +140,7 @@ services resolve through `loom-runtime` defaults against the explicit paths.
 | `with_config(RuntimeConfig)` | Full runtime config value | `RuntimeConfig::default()` (requires a configured model) |
 | `with_state_dir_name(name)` | Project state directory name under the workspace | Required; no default (path and session APIs return `ErrorKind::Config` when unset or blank) |
 | `with_config_dir(Path)` | Explicit user config/resource/package/MCP/extension root used by the workspace layout | None; user-scope paths are disabled instead of guessing `$HOME` |
-| `with_hooks(RuntimeHooks)` | Host seams: tools/groups/base-tools provider, tool policy, prompt parts/assembler, context-file policy, hooks/middleware, permission overlay/broker, plan state, command handlers, compaction opt-in/handler, extension provider/host/features/package dirs/resource filters/policy, env keys, background-input hook, model/config validator, extension load policy/preview, rebuild/session-switch/shutdown hooks, capability tools, summarizer budget | `RuntimeHooks::default()` (empty host seams; automatic session compaction is off) |
+| `with_hooks(RuntimeHooks)` | Host seams: tools/groups/base-tools provider, tool policy, prompt parts/assembler, context-file policy, hooks/middleware, permission overlay/broker, command handlers, compaction opt-in/handler, extension provider/host/features/package dirs/resource filters/policy, env keys, background-input hook, model/config validator, extension load policy/preview, rebuild/session-switch/shutdown hooks, capability tools, summarizer budget | `RuntimeHooks::default()` (empty host seams; automatic session compaction is off) |
 | `with_provider(Arc<dyn ModelProvider>)` | Model provider override | Built from `RuntimeConfig` providers and the injected API key store |
 | `with_provider_factory(Arc<ProviderFactory>)` | Wire-adapter factory used for provider construction, validation, and default builtin catalog | `ProviderFactory::builtin()` |
 | `with_model_catalog(ModelCatalog)` | Base model catalog before `RuntimeConfig` provider models, `models` overrides, and virtual models | `provider_factory.builtin_catalog()` (`ModelCatalog::builtin()` when no custom factory is set) |
@@ -171,7 +171,7 @@ services resolve through `loom-runtime` defaults against the explicit paths.
 | `with_server_info(name, version)` | `initialize` server info (`app-server` feature) | `loom-app-server` defaults |
 | `with_workspace_info(WorkspaceInfo)` | `initialize` workspace metadata | Workspace path and basename |
 | `with_extension_ui_timeout(Duration)` | App-server UI wait timeout (`app-server` feature) | `DEFAULT_EXTENSION_UI_TIMEOUT` |
-| `with_server_capabilities(BackendCapabilities)` | Overrides `BackendCapabilities` advertised by `initialize` and method gating (`app-server` feature) | Derived from extension state, `plan_state`, and custom permission modes |
+| `with_server_capabilities(BackendCapabilities)` | Overrides `BackendCapabilities` advertised by `initialize` and method gating (`app-server` feature) | Derived from extension state and custom permission modes |
 | `with_server_config_hook(ServerConfigHook)` | Post-build hook (`Arc<dyn Fn(ServerConfig) -> ServerConfig + Send + Sync>`) to customize `ServerConfig`, register custom RPC methods, or extend ignored search names (`app-server` feature) | None |
 
 ### Compaction
@@ -330,11 +330,11 @@ calls closed with a `Config` error.
   `without_extensions()`, `RuntimeConfig::extensions_host_enabled() == false`,
   or the `extensions` feature being off, the derived capabilities clear
   `extensions`, `ui_descriptors`, `ui_rich_documents`, and `ui_resources`.
-  `plan` is set from `hooks.plan_state.is_some()`, and custom permission modes
-  from both the builder and `RuntimeHooks` are included. It fails closed with
-  `ErrorKind::Config` when no state dir name was supplied on workspace-backed
-  builders; catalog errors yield an empty model list. `try_server_config()`
-  has the same checks and surfaces catalog errors eagerly.
+  Custom permission modes from both the builder and `RuntimeHooks` are included
+  (Plan Mode is a coding-agent extension outside harness crates). It fails
+  closed with `ErrorKind::Config` when no state dir name was supplied on
+  workspace-backed builders; catalog errors yield an empty model list.
+  `try_server_config()` has the same checks and surfaces catalog errors eagerly.
 - `session_factory() -> Result<BackendFactory, LoomError>` fails closed on a
   missing state dir name and otherwise calls
   `loom_runtime::app_server_factory` with the builder's explicit

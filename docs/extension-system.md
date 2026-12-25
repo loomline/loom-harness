@@ -6,7 +6,7 @@ English | [中文](zh/extension-system.md)
 >
 > Cross-cutting plan: [System Optimization Plan](system-optimization-plan.md) · Persistence: [Session Persistence](session-persistence.md)
 >
-> Status: the main architecture is implemented; target-contract increments are marked. The pure ABI (`loom-ext`), the composite extension host (`loom-ext-host`) with externalized atomic `PreparedReload` and staged `ScopedUiService` isolation, the three runtime adapters (native, Lua, RPC — including static RPC `resources` and `resource_discovery` hooks), the declarative package system (`loom-packages`) with pure resource package decoupling and single-pass `package_tree_manifest` per-file SHA-256 integrity, uniform resource capability/trust gating (`skill:register`/`template:register`/`theme:register`/`resource:register`), and `loom-runtime` host assembly have landed. Remaining target increments include full `call_lease` adoption across every callback, data-plane capability enforcement, and tool catalog generation coupled to `ContextEpoch`. Advanced package ecosystem features, the MCP 2026-07-28 stateless upgrade, and `loom-coding-agent` built-in migration to `NativeExtension` are **Deferred / Future Track** ([System Optimization Plan §6](system-optimization-plan.md#6-deferred--future-track)); each section notes its status.
+> Status: the microkernel extension architecture and completion contracts are implemented. The pure ABI (`loom-ext`), the composite extension host (`loom-ext-host`) with single-load three-phase atomic reload (`PreparedReload`, `StagingRollbackGuard`, synchronous in-memory commit before broker notifications) and production `CallLease` enforcement, the three runtime adapters (native, Lua, RPC — with shared `loom_ext::abi::wire` decision contracts, `RuntimeSupportMatrix` fail-at-load validation, `api_version_range` checks, `tool_groups`, `prompt_sections`, `mcp_servers`, `custom_points`, `command/complete`, and structured `{ suspend = ... }` tool suspension), the declarative package system (`loom-packages`) with pure resource package decoupling and single-pass `package_tree_manifest` per-file SHA-256 integrity, all 16 standard host services, persistent tool suspension resume, declarative settle boundary (`Hook::before_settle` + `PendingBoundaryEntry` + cross-wake budget), host-registered custom points, and `loom-runtime` host assembly have landed. Advanced package ecosystem features, the MCP 2026-07-28 stateless upgrade, and `loom-coding-agent` built-in migration to `NativeExtension` remain **Deferred / Future Track** ([System Optimization Plan §6](system-optimization-plan.md#6-deferred--future-track)); each section notes its status.
 
 The reusability of an agent harness is ultimately decided by its extension boundary. If new capabilities can only be added by modifying the core loop or the reference host, every future application (voice assistant, personal assistant, domain service, background daemon) has to fork the harness; if extensions can do anything, hosts cannot reason about security, lifecycle, or composability.
 
@@ -44,7 +44,7 @@ The extension system solves these six classes through a unified ABI, a composite
 
 ### Relationship to existing extension seams
 
-This document describes a merged view of the existing implementation and the target contract, not a second parallel mechanism:
+This document describes the implemented extension architecture, not a second parallel mechanism:
 
 - `loom-ext` ([`crates/loom-ext/src/abi`](../crates/loom-ext/src/abi)) currently provides pure zero-I/O contracts for manifest, capability, scope, contribution, adapter, service, and policy.
 - `loom-ext-host` ([`crates/loom-ext-host/src`](../crates/loom-ext-host/src)) provides the three-phase atomic reload of `CompositeExtensionHost`, `ScopedServiceRouter`, `StaticRustAdapter`, and the standard host services.
@@ -62,7 +62,7 @@ Only by distinguishing four kinds of interaction does the extension system avoid
 | Plane | Contents | Rules | Model visibility |
 | :--- | :--- | :--- | :--- |
 | **Contribution plane** | tools, hooks, middlewares, commands, providers, resources (skills/prompts/themes), subagents, RPC methods, session mutations, resource discovery hooks, UI descriptors/resources | Enters the catalog and catalog generation; `ToolOrigin`, provenance, and `ui://` authority are stamped by the host | Explicit projection only |
-| **Service plane** | `session_log`, `session_control`, `input_admission`, `jobs`, `bus`, `cache`, `nested_tool`, `ui`, `tasks` | Every callback carries a call lease; `ScopedServiceRouter` checks generation, cancellation, capability, scope, and ownership in order | Never enters automatically |
+| **Service plane** | `session_log`, `session_control`, `input_admission`, `nested_tool`, `ui`, `bus`, `cache`, `jobs`, `subagent`, `timer`, `board`, `artifacts`, `tasks`, `tool_catalog`, `tool_control`, `model_control` | Calls carry a host-minted `CallLease` (enforced in production by `CompositeHostBuilder`); `ScopedServiceRouter` checks generation, cancellation, lease, service availability, capability, scope policy, provenance, and `ui://` ownership in order | Never enters automatically |
 | **Control plane** | extension identity, generation, reload, cancellation, deadline, scope, discovered source | Immutable generation; atomic swap-in; anything stale fails closed | Never enters |
 | **Distribution plane** | manifest, package, digest, lockfile, consent, dependencies, provenance, registry/marketplace | Declarative; no code execution at install time; consent by exact capability diff | Never enters |
 
@@ -141,48 +141,87 @@ One successful load produces a single `ExtensionContribution` set consumed unifo
 | Contribution slot | Contents | Host handling |
 | :--- | :--- | :--- |
 | `tools` | `ToolSpec`, execution mode, timeout, readability, annotations, exposure, namespace, loadout metadata | Enters the tool catalog; `read_only` must match `annotations.read_only_hint`; `ToolOrigin` is host-stamped; per-turn `ToolLoadout` can only narrow |
-| `hooks` | point, stage, matcher, timeout, once/scope | Enters the snapshot plan (see [hooks](hooks.md)) |
-| `middlewares` | named around-advice extensions | Enters the extension band within host slots (see [middleware](middleware.md)) |
-| `commands` | command descriptors and output mode (`CommandOutcome.output_mode`: display / submit to model / silent) | Enters unified `CommandRegistry` and protocol descriptors (`output_mode` maps into `CommandRunResult.output_action`); reserved `skill:` prefix is rejected with a diagnostic |
-| `providers` | model providers (subject to runtime support constraints) | Chosen by the host; the policy for extension providers taking precedence over built-in/configured providers is decided by the host |
-| `resources` | skills (aligned metadata + bounded `virtual_resources`), prompts, themes | Gated by `skill:register` / `template:register` / `theme:register` (or umbrella `resource:register`) and project trust; all skills validated through `loom_resources::SkillBuilder`; merged with disk and package resources in scoped precedence order with collision diagnostics |
+| `tool_groups` | `ToolGroupContribution` (`name`, `description`, `tools`, `default_active`) | Gated by `tool:register`; merged into session tool groups for progressive activation |
+| `prompt_sections` | `PromptSectionContribution` (`id`, `title`, `content`, `priority`, `cacheable`) | Gated by `prompt:modify`; merged into system prompt assembly |
+| `mcp_servers` | `McpServerContribution` (`name`, `config` JSON object) | Explicit opt-in `mcp:register` (omitted from `STANDARD_CAPABILITIES`); untrusted project extensions skipped; credential headers/`env_allowlist`/`${VAR}` expansions rejected via `validate_project_override`; `trust_annotations = false` unconditionally forced; duplicate/namespace collisions fail closed |
+| `input_admission_predicates` | `Arc<dyn InputAdmissionPredicate>` | Gated by `input:admit`; atomically installed into `DefaultInputAdmissionService` on commit |
+| `hooks` | `HookContribution { hook, registration, points }` where `HookRegistration` has `{ name, stage, once, timeout, scope, point }` (no `matcher` field) | Gated by `hook:register` plus data-plane capabilities; wrapped in `FilteredPointHook` so undeclared points are no-ops |
+| `middlewares` | named around-advice extensions (`model_call`, `tool_call`, `compaction`, `system_prompt`) | Gated by `middleware:register`; validated against adapter `RuntimeSupportMatrix` |
+| `commands` | `RichCommandSpec` (`name`, `description`, `argument_hint`, `output_mode`, `action`, `hidden`, `overrides_local`, `has_completions`, `keybinding_hint`) | Enters unified `CommandRegistry` and protocol descriptors (`output_mode` maps into `CommandRunResult.output_action`); dynamic completions served via `AbiCommand::complete` / `command/complete`; advisory `KeybindingHint` never overrides user/reserved bindings; reserved `skill:` prefix is rejected with a diagnostic |
+| `providers` | model providers (subject to runtime support constraints) | Gated by `provider:register`; chosen by the host; extension-provider precedence over built-in/configured providers is decided by the host |
+| `resources` | skills (aligned metadata + bounded `virtual_resources`), prompts, themes (`ThemeDescriptor`), and `ResourceKind::Custom(String)` (`ResourceSet.custom` with `ResourceFilterSet` support) | Gated by `skill:register` / `template:register` / `theme:register` (or umbrella `resource:register`; custom kinds require `resource:register`) and project trust; skills validated through `loom_resources::SkillBuilder`; merged with disk and package resources in scoped precedence order with collision diagnostics |
 | `subagents` | subagent definitions | Merged into definition sources after `subagent:register` capability check (builtin < extension/package < user < project) |
-| `rpc_methods` | `ext/<id>/<method>` custom methods | Exposed through app-server's `ExtensionFacet`; privileged actions go through the permission service |
+| `rpc_methods` | `ext/<id>/<method>` custom methods | Dispatched atomically via `CompositeExtensionHost::invoke_extension_rpc` (single read lock for generation, contribution, and `effective_grants`, plus `required_capability`, `ScopePolicy`, and guarded `CallLease`) |
 | `session_mutations` | `session_before_switch\|fork\|tree` | Vetoable, fail closed in registration order |
 | `resource_discovery_hooks` | dynamic discovery of skills/prompts/templates/themes (supported on native, Lua, and RPC) | Registration requires `hook:register`; emitted items are checked per kind against `skill:register`/`template:register`/`theme:register`/`resource:register`, validated through `SkillBuilder`, skipped for untrusted project extensions, and dropped for skills when `skills_enabled = false` |
-| `ui` | descriptors and session-scoped `ui://` resource declarations | Protocol descriptors + text fallback; `ui://` authority must equal the extension id; cleaned up on close/reload |
+| `compaction_handler` | `AbiCompactionHandler` (request/result messages, trigger, instructions) | Gated by `compaction:register`; supported by native and RPC adapters (Lua `support_matrix()` sets `supports_compaction_handler = false` and rejects `compaction:register` at load) |
+| `custom_points` | `CustomPointContribution` targeting host-registered `CustomPointDescriptor` | Gated by `hook:register` plus descriptor `required_capability`; validated against `RESERVED_BUILTIN_EVENT_NAMES`, host registry, and JSON Schemas; dispatched via `CompositeExtensionHost::dispatch_custom_point` |
+| `ui` | descriptors (incl. `UiRenderSlots`) and session-scoped `ui://` resource declarations | Protocol descriptors + text fallback; `ui://` authority must equal the extension id; cleaned up on close/reload |
 
 Contribution validation happens at load time: non-empty tool/command/middleware/RPC names, tool `read_only` consistency, `ui://` ownership, non-empty session mutation declarations. Contributions missing a required capability are rejected and never partially take effect.
 
 ### 3.4 Unified adapter contract
 
-All runtimes implement the same async `RuntimeAdapter`:
+All runtimes implement the same `#[async_trait]` `RuntimeAdapter`:
 
 ```rust
+#[async_trait]
 pub trait RuntimeAdapter: Send + Sync {
     fn runtime_kind(&self) -> &str;
-    fn preview(&self, spec: &ExtensionLoadSpec) -> Result<AdapterPreview, ExtensionLoadError>;
-    fn load_generation(&self, spec: &ExtensionLoadSpec) -> Result<Box<dyn AdapterGeneration>, ExtensionLoadError>;
-    fn load_generation_with_scope(
+
+    fn support_matrix(&self) -> RuntimeSupportMatrix {
+        RuntimeSupportMatrix::full()
+    }
+
+    async fn preview(
         &self,
-        spec: &ExtensionLoadSpec,
-        scope: AbiExecutionScope,
-    ) -> Result<Box<dyn AdapterGeneration>, ExtensionLoadError>;
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+    ) -> Result<AdapterPreview, LoomError>;
+
+    async fn load_generation(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError>;
+
+    async fn load_generation_with_scope(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        _scope: &AbiExecutionScope,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError>;
+
+    async fn load_generation_with_leases(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        scope: &AbiExecutionScope,
+        _leases: &BTreeMap<String, CallLease>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError>;
 }
 ```
 
+- `support_matrix()` returns a machine-checkable `RuntimeSupportMatrix` (`supported_hooks`, `supported_middlewares`, feature booleans for providers/resources/subagents/session_mutations/rpc_methods/compaction_handler/mcp_servers/custom_points, and `unsupported_capabilities`). `CompositeExtensionHost` checks both capabilities and contributed hooks/middlewares/custom points against this matrix before committing a generation, failing at load for unsupported items.
 - `preview` must be **lazy**: it does not run lifecycle callbacks, produces no side effects, and the service router is deny-all; it only returns candidate contributions and load diagnostics.
-- `AdapterGeneration` carries `generation`, `contributions`, `load_errors`, the active scope, `take_runtime_errors`, `dispatch_lifecycle`, `dispatch_bus`, and `shutdown`.
-- Lifecycle events cover session start/shutdown/resume/fork/tree navigation, agent and turn, model, tool, `SystemPromptAssembled`, `AgentSettled`, `ExtensionInputResult`, `ModelComplete`, and `Custom`.
-- The three adapters share one capability model, scope semantics, and steady-state self-checks; unsupported contributions/points are rejected at handshake, never silently downgraded.
+- `AdapterGeneration` carries `generation`, `contributions`, `load_errors`, `set_active_scope` / `set_active_view`, `scoped_contributions`, `with_call_lease` / `with_call_leases`, `set_generation_leases`, `take_runtime_errors`, `dispatch_lifecycle` / `dispatch_lifecycle_with_leases`, `dispatch_bus` / `dispatch_bus_with_leases`, and `shutdown`.
+- Lifecycle events cover session start/shutdown/fork/tree navigation, agent and turn, model, tool, `SystemPromptAssembled`, `AgentSettled`, `ExtensionInputResult`, `ModelComplete`, `SubagentSpawned`/`SubagentProgress`/`SubagentEnded`, `BoardPosted`, `TimerFired`, `TaskSpawned`/`TaskProgress`/`TaskEnded`, and `Custom`.
+- `CompositeExtensionHost::partition_and_validate` calls `AbiManifest::check_api_version(ABI_API_VERSION)` (using `api_version_range` when declared) uniformly across all three adapters before invoking `load_generation_with_leases`.
+- The three adapters share one capability model, scope semantics, and `loom_ext::abi::wire` decision contracts; unsupported contributions/points are rejected at load/handshake, never silently downgraded.
 
 ### 3.5 Generation
 
 `CompositeExtensionHost` holds the single monotonically increasing generation clock. One load/reload produces one **complete and immutable** generation:
 
-1. **Prepare (`prepare_reload`).** Acquires `OwnedMutexGuard` over `reload_lock`, partitions specs by `manifest.runtime` or `default_runtime`, computes candidate capability grants (including `optional_requires` when host-supported and consented), stages `candidate_host_caps`, loads the candidate generation once (without double-running `preview`), isolates staged UI writes in `ScopedUiService`, and applies `ReloadPolicy`. Returns a `PreparedReload` carrying the candidate `&ExtensionContributionSet` so the runtime can run candidate `resource_discovery` hooks read-only, merge resources, select providers, and validate agent rebuild before touching the live generation.
-2. **Abort on failure (`abort_reload`).** If any step before commit fails (manifest, resource merge, provider selection, or agent rebuild), `abort_reload(prepared).await` tears down candidate RPC child processes and Lua VMs, revokes staged grants/leases/jobs/timers, and drops staged UI entries (with a synchronous `Drop` backstop revoking router grants). The **old generation, old resources, old `host_capabilities`, and old UI stay active** without split-brain, and the error propagates via `Result`.
-3. **Commit (`commit_reload`).** Quiesces the old generation (`session_shutdown(Reload)`, bus drain, old job cancellation, old UI cleanup), atomically swaps router generation/grants, staged UI tables, contributions, and `ResourceSnapshotHandle`, applies deferred host hooks (`on_reloaded`), and dispatches `session_start` only after commit completes.
+1. **Prepare (`prepare_reload` / `prepare_reload_inner`).** Acquires `OwnedMutexGuard` over `reload_lock`, discovers and partitions specs **once** by `manifest.runtime` or `default_runtime` (no double `preview + load`), validates `manifest.validate()`, `manifest.check_api_version(ABI_API_VERSION)`, and `RuntimeSupportMatrix`, computes candidate capability grants (including `optional_requires` when runtime-supported, host-supported, and consented), stages `candidate_host_caps`, isolates staged UI writes in `ScopedUiService`, loads the candidate generation once via `load_generation_with_leases`, validates contributions centrally (`validate_contribution_capabilities` + `validate_custom_point_registry`), wraps hooks in `FilteredPointHook`, mints generation-scoped leases via `set_generation_leases` / `with_call_leases`, and applies `ReloadPolicy`. Returns a `PreparedReload` carrying candidate `&ExtensionContributionSet` so the runtime can run candidate `resource_discovery` hooks read-only, merge resources, select providers, call pre-commit `on_reloaded`, and validate agent rebuild before touching the live generation.
+2. **Abort on failure (`abort_reload`).** If any step before commit fails (manifest, resource merge, provider selection, `on_reloaded`, or agent rebuild), `abort_reload(prepared).await` tears down candidate RPC child processes and Lua VMs, revokes staged grants/leases/jobs/timers, and drops staged UI entries. Both `StagingRollbackGuard` (during `prepare_reload_inner` awaits) and `PreparedReload::drop` provide a synchronous `Drop` backstop revoking router grants/leases, cancelling candidate timers, discarding staged UI, and spawning async adapter teardown while keeping the reload lock held. The **old generation, old resources, old `host_capabilities`, and old UI stay active** without split-brain, and the error propagates via `Result`.
+3. **Commit (`commit_reload`).** Quiesces the old generation (`session_shutdown(Reload)`, bus drain, old job cancellation, old timer cancellation, old UI cleanup, adapter shutdown) and revokes old leases, then performs a **synchronous atomic in-memory commit** with zero `.await` points across: UI store commit (`commit_generation_store`), host capabilities swap, `admission.set_extension_predicates(...)`, `router.sync_generation(...)`, and `active` snapshot swap. Only after the in-memory commit completes does it run async broker UI notifications (`apply_broker_plan`), `session_start`, and cancelled-job notifications. In `loom-runtime`, pre-commit `on_reloaded` must avoid mutating live host state; post-commit host mutations run in `on_committed`.
 
 The generation clock is the sole invalidation criterion: any callback, service call, or continuation holding an old generation fails with `stale extension generation`; late bus events, late job results, and old UI descriptors do not affect the new generation. Cancellation and timeouts are bound to generation and call identity (see §4). Reload is triggered by session methods, `extension/reload`, REPL boundaries, and `ExtensionLoadPolicy` carrying source fingerprints.
 
@@ -199,27 +238,29 @@ Model calls two tools in parallel
   -> after tool A requests approval and resumes, the old callback may still write the session with a stale scope
 ```
 
-The target contract matches the [execution context architecture](execution-context.md):
+The execution contract matches the [execution context architecture](execution-context.md):
 
 - Every tool, hook, middleware, command, and lifecycle callback gets an **explicit per-call ABI view** and a unique call identity; the identity includes `session_id`, `branch_id`, `agent_id`, `invocation_id`, and at operation level also `operation_id` and `parent_operation_id`.
-- Extension calls into host services must carry an opaque **`call_lease`**. The host generates an unpredictable token bound to `(extension_id, generation, session_id, invocation_id, operation_id)` and accepts it only from that extension until expiry, cancellation, or teardown. The host uses it to recover the authoritative invocation/operation, then runs generation, capability, scope, cancellation, and deadline checks.
-- Plugin self-reported session IDs, extension identity, permission claims, or scopes are always ignored; unknown, mismatched, or expired leases fail closed.
-- Remove the shared mutable `active_scope`, the "deepest active call" heuristic, and the `AbiExecutionScope::root(...)` fallback. All extension calls of a subagent use the real child `session_id`; the root relationship is expressed only through lineage fields and never overrides the executing session identity.
+- Extension calls into host services carry an opaque **`CallLease`**, enabled unconditionally in production by `CompositeHostBuilder::build()` (`router.set_require_call_leases(true)`). The host mints an unpredictable token bound to `(extension_id, generation, session_id, invocation_id, operation_id, scope)` and accepts it only from that extension until expiry, cancellation, or revocation. `ScopedServiceRouter` validates the lease and overwrites `call.scope` with the lease's authoritative scope.
+- `StaticRustAdapter` isolates concurrent native calls using task-local lease scoping (`static_lease_wrappers.rs` / `SCOPED_NATIVE_LEASES`) so concurrent scopes and custom-point dispatches never mutate or clobber a generation's long-lived `active_lease`.
+- Plugin self-reported session IDs, extension identity, permission claims, or scopes are always ignored; unknown, mismatched, or expired leases fail closed with `ServiceError::LeaseInvalid` (`ErrorKind::Permission`, `details.code = "context_lease_expired"`).
+- Subagent extension calls use the real child `session_id`; the root relationship is expressed only through lineage fields and never overrides the executing session identity.
 - `cancel` and remaining `deadline` propagate across Lua/RPC and never create a new root across an adapter boundary; extension callbacks cannot bypass the caller's cancellation budget.
 
 ```rust
 pub struct ServiceCall {
-    pub extension_id: ExtensionId,
+    pub extension_id: String,
     pub generation: u64,
-    pub lease: CallLease, // opaque; bound to extension/generation/session/invocation/operation
+    pub scope: AbiExecutionScope,
+    pub cancel: CancellationToken,
     pub service: String,
     pub method: String,
-    pub params: serde_json::Value,
-    pub cancel: CancellationToken,
+    pub params: Value,
+    pub lease: Option<CallLease>, // required in production via router.set_require_call_leases(true)
 }
 ```
 
-`ScopedServiceRouter` is the sole gate, executing in fixed order: generation match (`StaleGeneration`) → cancellation check → service exists → extension capability grant and `required_capability` (`CapabilityDenied`) → scope policy (`ScopeDenied`) → stamp authoritative identity and provenance (`source = extension:<id>`, `trust = untrusted`) → `ui://` ownership check. For write-like calls such as `session_log.append_content` and `input_admission.request_input`, the host overrides the source information passed by the plugin instead of trusting it.
+`ScopedServiceRouter` is the sole gate, executing in fixed order: generation match against active or staged generation (`StaleGeneration`) → cancellation check (`Cancelled`) → `CallLease` validation and authoritative scope override (`LeaseInvalid`) → service exists (`ServiceUnavailable`) → canonical capability requirement (`canonical_required_capability`) or handler `required_capability`, checked against extension grants (`CapabilityDenied`) and `ScopePolicy` (`ScopeDenied`) → authoritative provenance stamping (`source = extension:<id>`, `trust = untrusted`) → `ui://` ownership check (`OwnershipViolation`). For write-like calls such as `session_log.append_content` and `input_admission.request_input`, the host overrides provenance fields instead of trusting plugin payloads.
 
 ---
 
@@ -230,31 +271,34 @@ Interception capability is defined by the [hooks system](hooks.md) and the [midd
 ### 5.1 Hooks
 
 - Five dispatch semantics are declared by the point, not chosen at registration: `Notify` fails open (record and swallow); `Transform`/`Gate`/`Claim` fail closed by default, with explicit `FailOpen` liveness/fallback boundary exceptions (`turn.end`, `run.before_settle`, `compact.summary`) declared by point contract and eligible for strike-count quarantine. `Around` (middleware) always fails closed.
-- The point catalog is closed, grouped by input/run boundary, turn and model, tool, compaction, session/subagent/tasks/custom, and streaming; additions include `model.attempt_start` / `model.attempt_end` (`loom-core`, `Notify`), `task.spawned` / `task.progress` / `task.ended` (optional `loom-tasks`, `Notify`, symmetric with `subagent.*`, zero cost when disabled), `turn.end`, `run.before_settle`/`run.settled`, `input.claim`, `compact.before|summary|after|failed`, `tool.progress`, `subagent.*`, and `custom.emit`.
-- Registration carries the `{name, point, stage, matcher, timeout, once, scope}` descriptor; matchers are evaluated by the host (a non-match is not forwarded across Lua/RPC); registrations form a snapshot plan swapped atomically with the generation; per-item and per-scope revocation are supported.
-- Each dispatch has two deadlines, per-handler and shared; cancellation propagates end to end, and RPC always sends `$/cancel` when abandoning a call.
+- The point catalog (`HookPoint`) is closed, grouped by input/run boundary, turn and model, tool, compaction, session/subagent/tasks/custom, and streaming (`model.attempt_start` / `model.attempt_end`, `task.spawned` / `task.progress` / `task.ended`, `turn.end`, `run.before_settle`/`run.settled`, `input.claim`, `compact.before|summary|after|failed`, `tool.progress`, `subagent.*`, `custom.emit`).
+- Per-handler registration uses `HookContribution { hook, registration, points }` where `HookRegistration` carries `{ name, stage, once, timeout, scope, point }` — there is **no `matcher` field**. `FilteredPointHook` wraps every contributed hook at load time so undeclared points are no-ops and cannot execute outside the extension's validated data-plane capabilities.
+- **Declarative settle boundary:** `Hook::before_settle(continuation_active)` returns `Result<Option<TurnEndAction>, LoomError>`. Any `TurnControl::ForceContinue` requires a mandatory non-empty trimmed `reason` (`TurnEndAction::validate_before_settle`). Settle and turn-end hooks may emit an atomic batch of `PendingBoundaryEntry` (`Custom` or `CustomMessage`, validated before persistence via `validate_boundary_entries`; capped at `MAX_BOUNDARY_ENTRIES_PER_BATCH = 32` entries and `MAX_BOUNDARY_ENTRY_BYTES = 64 KiB` per entry). Cross-wake continuation loops are bounded by `max_settled_wake_continuations` (`DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS = 4`; `0` disables wake continuations).
+- **Host-registered custom points:** secondary hosts keep `HookPoint` closed while registering typed extension points via `CustomPointDescriptor` (`point`, `kind`: `GateFailClosed | TransformFailClosed | Notify`, optional `input_schema`/`output_schema` compiled via JSON Schema, optional `required_capability`, optional `default_timeout_ms`). Names colliding with `HookPoint::ALL` or `RESERVED_BUILTIN_EVENT_NAMES` are rejected at registration. `CompositeExtensionHost::dispatch_custom_point` validates schemas, enforces `once`, timeout, cancellation, and per-call `CallLease` isolation, and fails closed for gates/transforms while logging and swallowing `Notify` errors.
+- Each dispatch has per-handler and shared deadlines; cancellation propagates end to end, and RPC always sends `$/cancel` when abandoning a call.
 - Quarantine applies to `Notify` and the explicitly declared `FailOpen` boundary points (`turn.end`, `run.before_settle`, `compact.summary`); `Gate` and other fail-closed points never quarantine, and malformed returns on fail-closed points are hook errors.
 
 ### 5.2 Middleware
 
-- The around-point catalog is closed to `model_call`, `tool_call`, `compaction`, and `system_prompt`; extension wire channels (Lua/RPC) can register only `model_call`/`tool_call` with `max_next_calls = 1`. Wire `tool_call` middleware is strictly pre-call (`Proceed | ShortCircuit | Error`) and cannot rewrite approved tool arguments or mutate returned tool results; post-execution tool result rewriting belongs to `tool.after` (in-process Rust host middleware such as `OutputBudgetMiddleware` may still wrap `ToolResult`). Streaming mode is explicit (`passthrough`/`requires_complete_response`; `wrap_stream` is Rust-host-only).
-- Around-advice on `system_prompt` and `compaction` is reserved for Rust host middleware; the host owns slot order (`model_call`: `Media -> Retry -> Compaction -> Budget -> Extension`; `tool_call`: `OutputBudget -> Retry? -> Extension`; `compaction`: `Retry -> Extension`), and extensions only enter extension slots/bands, totally ordered by `(slot, stage, registration_seq)` with stable registration order.
+- The around-point catalog (`MiddlewareKind::ALL`) is `model_call`, `tool_call`, `compaction`, and `system_prompt`. All three runtime adapters (Native, Lua, and RPC) declare support for all 4 middleware points (`SUPPORTED_RPC_MIDDLEWARE_POINTS`).
+- Wire `tool_call` middleware (`ToolCallDecision`) is strictly pre-call (`Proceed | ShortCircuit | Error`) and cannot rewrite approved tool arguments or mutate returned tool results; post-execution tool result rewriting belongs to `tool.after` (in-process Rust host middleware such as `OutputBudgetMiddleware` may still wrap `ToolResult`). Streaming mode is explicit (`passthrough`/`requires_complete_response`; `wrap_stream` is Rust-host-only).
+- The host owns slot order (`model_call`: `Media -> Retry -> Compaction -> Budget -> Extension`; `tool_call`: `OutputBudget -> Retry? -> Extension`; `compaction`: `Retry -> Extension`), and extensions only enter extension slots/bands, totally ordered by `(slot, stage, registration_seq)` with stable registration order.
 - `MiddlewareContext` is a lightweight read-only view pointing to the active Execution Context (`ExecutionRef` / `ExecutionControl` / `ModelAttemptContext`) plus point metadata and `Next` call budget — never duplicating `cancel`, `deadline`, or `attempt`. Adopted-attempt commit semantics and abandoned-attempt accounting are explicit; execution identity cannot be rewritten; failures all fail closed; a `MiddlewareReport` is produced.
 
 ### 5.3 One wire schema shared by three runtimes
 
-Decision enums and payload types are serde contracts shared verbatim by the three adapters: `ToolGate`, `ToolResultAction`, `TurnEndAction`, `Verdict`, etc. produce byte-identical decisions across all runtimes. RPC declares only the points and middleware points it supports and rejects unsupported ones at handshake; Lua and RPC cancellation are both bound to the call id; Lua middleware must not rewrite tool arguments, and RPC closes existing drift such as `Block` and plural key names. The wire channel uses strict single-document JSON; non-conforming output is an error and is never auto-promoted to context.
+`loom_ext::abi::wire` defines the serde decision and payload contracts shared verbatim by Native, Lua, and RPC: `WireError`, `WireToolResult`, `ModelRequestPatch`, `ModelCallDecision`, `ToolCallDecision`, `WireToolSpec`, `WireToolCallPayload`, `WireModelSelectionAction`, `WireToolLoadoutPatch`, `WireSessionMutationDecision`, `ToolGate`, `ToolResultAction`, `TurnControl`, `TurnEndAction`, `Verdict`, `InputClaimOutcome`, `PendingBoundaryEntry`, and `parse_tool_suspend_payload`. Unsupported hooks, middleware points, or capabilities are rejected at load/handshake via `RuntimeSupportMatrix`. The wire channel uses strict single-document JSON; non-conforming output is an error and is never auto-promoted to context.
 
 ### 5.4 Capability tiers
 
-Data-plane capabilities overlay `hook:register` / `middleware:register` (target contract):
+Data-plane capabilities overlay `hook:register` and are enforced at load time by `validate_contribution_capabilities` via `required_data_plane_capability(point)`:
 
 | Capability | Coverage |
 | :--- | :--- |
-| `context:read` | Points receiving session content: `context.*`, `model.*`, `turn.end`, `compact.*` |
-| `prompt:modify` | `prompt.assemble`, `context.inject` |
-| `model:request` | `model.request`, not granted by default (including embedded extensions) |
-| `tool:intercept` | `tool.before`, `tool.after` (does not require `context:read`) |
+| `context:read` | `context.transform`, `context.inject`, `model.convert`, `model.response`, `compact.before`, `compact.summary`, `input.transform`, `input.claim` |
+| `prompt:modify` | `prompt.assemble` and declarative `prompt_sections` contributions |
+| `model:request` | `model.request` — **explicit opt-in**, omitted from `STANDARD_CAPABILITIES` (never granted by default, including embedded extensions) |
+| `tool:intercept` | `tool.before`, `tool.after`, `tool.loadout` (does not require `context:read`) |
 
 Project-layer extensions also carry a definition hash computed over script contents and registration arguments; a changed hash re-triggers trust review, unreviewed definitions are skipped, and the rule applies equally to interactive and headless modes, layered on top of `trust_project`.
 
@@ -264,7 +308,7 @@ Project-layer extensions also carry a definition hash computed over script conte
 
 ### 6.1 Capability is authorization, consent, and attribution — not a sandbox
 
-Capability tokens (such as `tool:register`, `session:write`, `session:read`, `state:write`, `turn:request`, `model:call`, `event:subscribe`, `event:publish`, `session:control`, `cache:read`, `cache:write`, `command:register`, `provider:register`, `hook:register`, `middleware:register`, `resource:register`, `skill:register`, `template:register`, `theme:register`, `subagent:register`, `ui:request`, `ui:resource`, plus host service capabilities `jobs:submit`/`jobs:cancel`/`jobs:read`, `turn:read`, `ui:descriptor`, `bus:drain`) express three things:
+Capability tokens (`tool:register`, `tool:execute`, `tools:read`, `tools:control`, `session:write`, `session:read`, `state:write`, `session:control`, `session:handoff`, `turn:request`, `turn:read`, `model:call`, `model:read`, `model:control`, `event:subscribe`, `event:publish`, `bus:drain`, `cache:read`, `cache:write`, `command:register`, `provider:register`, `hook:register`, `middleware:register`, `compaction:register`, `resource:register`, `skill:register`, `template:register`, `theme:register`, `subagent:register`, `subagent:control`, `board:read`, `board:write`, `timer:schedule`, `artifacts:read`, `artifacts:write`, `tasks:read`, `tasks:write`, `input:admit`, `ui:request`, `ui:resource`, `ui:descriptor`, `jobs:submit`/`jobs:cancel`/`jobs:read`, data-plane `context:read`, `prompt:modify`, `tool:intercept`, and **explicit opt-in** `model:request` and `mcp:register`, both excluded from `STANDARD_CAPABILITIES`) express three things:
 
 - **Authorization:** check `required_capability` before a service call; missing it rejects with `ErrorKind::Permission`;
 - **Consent:** show newly added capabilities to the user at install or upgrade time, precise to the token diff;
@@ -290,8 +334,8 @@ It does **not** provide process isolation, nor does it limit what trusted code c
 ### 6.3 Approval integration
 
 - `PermissionRequest` carries extension identity, `extension_generation`, and `ToolOrigin`; approval binds the canonical argument digest after all argument rewrites and re-validation.
-- A hook-returned `Ask` is a confirmation suspension (`SuspensionRequest::ConfirmationRequired`), not a synchronous broker wait; on resume, generation, policy, argument digest, and one-time grant are re-checked.
-- Non-tool privileged actions (extension RPC methods, privileged commands, MCP configuration changes) go through the same permission service rather than bypassing policy.
+- Persistent tool suspension supports all three `SuspensionRequest` kinds (`confirmation_required`, `credential_required`, `user_input`) with a host-derived `interaction_id` (`suspend:<extension_id>:<operation_id>:<attempt>:<call_id>`), optional bounded `checkpoint` (`MAX_SUSPEND_CHECKPOINT_BYTES = 64 KiB`), and `ToolResumeContext` on re-entry. Lua and RPC tools trigger suspension by returning a structured `{ suspend = { ... } }` payload validated by `loom_ext::abi::wire::parse_tool_suspend_payload`. On resume, generation, policy, argument digest, and one-time grant are re-checked for all three kinds.
+- Non-tool privileged actions (extension RPC methods via `invoke_extension_rpc`, privileged commands, MCP configuration changes) enforce capability and scope checks or route through the permission service rather than bypassing policy.
 - Execution identity and provenance are host-stamped; model parameters, extension payloads, and client metadata cannot elevate identity or permissions.
 
 ### 6.4 Disable switch
@@ -359,14 +403,21 @@ Failure semantics:
 | Service | Owner | Capabilities | Semantics |
 | :--- | :--- | :--- | :--- |
 | `session_log` | `loom-runtime` | `session:read`, `session:write`, `state:write` | Append `Custom` entries under `extension:<id>:<namespace>`, append content with provenance, read/write extension state snapshots and bookmarks, read messages and session metadata; writes are host-stamped |
-| `session_control` | `loom-runtime` | `session:control` | Controlled operations (compact/fork/switch/navigate_tree/rename/reload/shutdown) are queued and applied after re-checking extension generation; `is_idle`/`wait_for_idle` have reentrancy protection |
-| `input_admission` | `loom-runtime` | `turn:request`, `turn:read` | Persist `ExtensionInput` (untrusted provenance) before delivery; admission gates include empty input, idempotency, shutdown/interrupt, background work, pending user input, consecutive extension turn cap, wake-queue cap, and active-turn preemptibility; idempotent receipts cache terminal states only |
-| `jobs` | `loom-runtime` | `jobs:submit`/`jobs:cancel`/`jobs:read` (remappable by the host) | Tool-less model completions, timeout, cancellation, usage accounting; durable records (started/completed/failed/cancelled) under namespaces such as `loom:jobs` committed via the canonical session log (`session-persistence.md`) with a **stable `branch_id`** for idempotency and **never swallowing record write failures**; cancelled on reload/fork; abandoned active records marked `cancelled(reason=resumed)` on resume |
-| `bus` | `loom-ext-host` | `event:publish`, `event:subscribe`, `bus:drain` | Ordered, best-effort, non-durable; lazy single task, bounded FIFO capacity; `drain(generation, timeout)` acts as the reload barrier |
-| `cache` | `loom-ext-host` | `cache:read`, `cache:write` | In-memory or `<state_dir>/cache/extensions` file cache; keys include the extension id; writes are bounded |
+| `session_control` | `loom-runtime` | `session:control`, `session:handoff` (`handoff` method) | Controlled operations (compact/fork/switch/navigate_tree/rename/reload/shutdown/handoff) are queued and applied after re-checking extension generation; `is_idle`/`wait_for_idle` have reentrancy protection |
+| `input_admission` | `loom-ext-host` | `turn:request`, `turn:read` (`receipt`) | Persist `ExtensionInput` (untrusted provenance) before delivery; admission gates plus extension-contributed `InputAdmissionPredicate`s; idempotent receipts cache terminal states only |
 | `nested_tool` | `loom-runtime` | `tool:execute` | Nested tool depth and the app registry are authoritatively maintained by the host; forged ancestor call ids are rejected; bounded records and cancellation |
-| `ui` | `loom-runtime` | `ui:request`, `ui:resource` | Descriptors and `ui://` resources validated against the proposed snapshot; per-session state; stale-generation cleanup; broker forwarding |
-| `tasks` (target) | `loom-tasks` | Host-granted task capabilities | Long-running background tasks accessed via router + lease; task notifications are untrusted and budgeted; the extension `JobService` stays separate and invisible to the model |
+| `ui` | `loom-ext-host` | `ui:request`, `ui:resource` | Descriptors (incl. `UiRenderSlots`) and `ui://` resources validated against the proposed snapshot; per-session state; stale-generation cleanup; broker forwarding |
+| `bus` | `loom-ext-host` | `event:publish`, `bus:drain` | Ordered, best-effort, non-durable; lazy single task, bounded FIFO capacity; `drain(generation, timeout)` acts as the reload barrier |
+| `cache` | `loom-ext-host` | `cache:read`, `cache:write` | In-memory or `<state_dir>/cache/extensions` file cache; keys include the extension id; writes are bounded |
+| `jobs` | `loom-ext-host` | `jobs:submit`/`jobs:cancel`/`jobs:read` (remappable by the host) | Tool-less model completions, timeout, cancellation, usage accounting; durable records (started/completed/failed/cancelled) committed via the canonical session log with a stable `branch_id` for idempotency and never swallowing record write failures; cancelled on reload/fork |
+| `subagent` | `loom-runtime` | `subagent:control` | Bounded subagent lifecycle control (`spawn`, `stop`, `list`, etc.) behind `ScopedServiceRouter` |
+| `timer` | `loom-ext-host` | `timer:schedule` | Lazy host timers scoped by generation; outgoing-generation timers are cancelled automatically during quiesce |
+| `board` | `loom-runtime` (`collab` feature) | `board:read`, `board:write` | Shared collaboration boards; omitted when the `collab` feature is disabled |
+| `artifacts` | `loom-runtime` (`collab` feature) | `artifacts:read`, `artifacts:write` | Named milestone artifacts; omitted when the `collab` feature is disabled |
+| `tasks` | `loom-runtime` | `tasks:read`, `tasks:write` | Long-running background task inspection (`list`, etc.) and control (`stop`, `cancel`, `send_input`) accessed via router + lease; separate from extension `JobService` |
+| `tool_catalog` | `loom-runtime` | `tools:read` | Inspect active tool catalog, metadata, and effective loadout for the session |
+| `tool_control` | `loom-runtime` | `tools:control` | Narrow or tune session tool declarations (`get_state`, hide declarations, description overrides) |
+| `model_control` | `loom-runtime` | `model:read`, `model:control` | Inspect active model, thinking level, context usage, and catalog (`get_model`, `get_thinking_level`, `get_context_usage`, `list_models`) and switch model/thinking level (`set_model`, `set_thinking_level`) |
 
 `ExtensionHostSpec` decides adapters, default runtime, custom sources, custom services, job log namespace, reload policy, and additional capabilities; `RuntimeExtensionController` assembles the services above into `ScopedServiceRouter`. A custom host may inject only some services; calls to missing services fail closed deterministically.
 
@@ -383,7 +434,7 @@ Extension state is namespaced; `StateSnapshot` updates are synchronized to front
 ### 8.3 Intersections with context engineering, background tasks, tools/skills/MCP, and subagents
 
 - **Context engineering** ([context-engineering](context-engineering.md)): extension `request_context` enters the `ephemeral_tail` of `S3`, bounded by `S3BudgetGate`; `ContextItem` carries `priority`, `dedupe_key`, and `estimated_tokens` (to be added on the Lua side); extension-contributed content is always wrapped with `untrusted` provenance through `ProvenanceFormatter`; large content travels as `ContextHandle` via `context_read`/`context_search`; child sides restrict readable handles with `ScopedHandleReader` (evolving from `ScopedBlobStore` on `main`); first-time deferred/MCP activation tail-appends without opening a new `ContextEpoch`, while extension reload or active tool removal/change/revocation opens a new `ContextEpoch`.
-- **Background tasks** ([background-tasks](background-tasks.md)): a dedicated optional `loom-tasks` crate is added, not owned by `loom-ext-host` or `loom-subagent`; the extension `JobService` serves extension callbacks only and is not exposed to the model; extensions needing long tasks access the task service through capability grants and leases; task lifecycle hooks (`task.spawned` / `task.progress` / `task.ended`) are `Notify` only and zero-cost when disabled; persisted `TaskNotification` entries stay in `S2` (6,000-char return budget + `BlobStore` spill + `untrusted` provenance + excluded from microcompact batch eviction), while live running-task status summaries use the ephemeral 600-token `S3` external sub-budget.
+- **Background tasks** ([background-tasks](background-tasks.md)): the `tasks` ABI host service lives in `loom-runtime` (`tasks:read` / `tasks:write`), not owned by `loom-ext-host` or `loom-subagent`; the extension `JobService` serves extension callbacks only and is not exposed to the model; extensions needing long tasks access the `tasks` service through capability grants and leases; task lifecycle hooks (`task.spawned` / `task.progress` / `task.ended`) are `Notify` only and zero-cost when disabled.
 - **Tools, skills, and MCP** ([tools-skills-mcp](tools-skills-mcp.md)): the tool catalog is the source of truth; per-turn `ToolLoadout` only narrows or activates; extension/package tools are just one catalog source; `ToolOrigin` is host-stamped; same-name replacement/disabling is governed by `ToolOverlayPolicy`; skills are instructions, not permissions, and never grant capabilities; third-party descriptions and instructions are untrusted and truncated; MCP annotations such as `readOnlyHint` are trusted only when configuration marks trust; MCP prompts/sampling/elicitation can enter only through explicitly integrated extensions that use approval/suspension. Upgrading `loom-mcp` to the **MCP 2026-07-28 stateless protocol** (`server/discover`, MRTR, `subscriptions/listen`, `ttlMs`/`cacheScope`) is **Deferred / Future Track** ([System Optimization Plan §6](system-optimization-plan.md#6-deferred--future-track)).
 - **Subagents** ([subagent](subagent.md)): definition sources merge as `builtin < extension/package < user < project`, with project/package definitions subject to trust and consent; child extension calls use the real child session id, and child scopes deny by default; delegation hands off explicitly through `ChildContextManifest`, `ChildExecutionSpec`, and `ChildReturnEnvelope`; parent cancellation links foreground child operations, background child work binds to session/host lifetime; the disable switch still takes precedence.
 
@@ -468,15 +519,15 @@ Extension acme.search reloads
 
 ### 11.1 Native, Lua, and RPC
 
-- **Native Rust**: compile-time `NativeExtension`s register through `StaticRustAdapter` and receive typed contexts; loading validates manifest, required and `optional_requires` capability grants, consent, contributions, and tool read-only consistency. Built-in capabilities join replacement/disabling through host `BuiltinPolicy`; migrating `loom-coding-agent`'s built-in contribution bodies across `StaticRustAdapter` into `NativeExtension` is **Deferred / Future Track** ([System Optimization Plan §6](system-optimization-plan.md#6-deferred--future-track)).
-- **Lua**: a dedicated OS thread + current-thread Tokio runtime + `LocalSet` + isolated `mlua::Lua` VM per extension, with no shared mutable globals; an instruction-count hook enforces deadline/shutdown/cancel; the host service bridge posts calls to the actor mailbox and waits within the remaining deadline; entry paths reject symlinks and escapes; `runtime` must be absent or `lua`, and `api_version` must match exactly; pure resource packages (no `entry` and no `runtime`) are skipped by Lua discovery and `LuaPackageValidator`; `optional_requires` grants are respected; `loom.register_skill` supports aligned skill metadata (`license`, `compatibility`, `metadata`, `allowed_tools`, `disable_model_invocation`, `disable_slash_command`, `virtual_resources`); discovery order is user `<config_dir>/extensions`, trusted project extension directory, and explicit package directories; loose `.lua` files receive all host capabilities and synthesize a manifest (development only); when `depends_on`/`order` are present, topological sorting applies.
-- **RPC**: `manifest.runtime_config` parses the launch spec (command, args, env, cwd, message/timeout/startup/shutdown/stderr limits); host-to-extension is `initialize` (protocol version, extension id, generation, capabilities, config, workspace, scope, preview) plus `tool/call`, `command/call`, `hook/call`, `middleware/model_call`, `middleware/tool_call`, `rpc/call`, `lifecycle/notify`, `bus/deliver`, `shutdown`; extension-to-host is `service/invoke` (the host ignores plugin-supplied scope/identity and recovers authoritative values from the call table), `tool/progress`, `log`, `notify`. `AbiInitializeResult` declares tools, commands, hooks (`SUPPORTED_RPC_HOOKS`: 10 hooks including `resource_discovery`), middleware (`model_call`, `tool_call`), static `resources` (`RpcResourceSpec` with aligned skill metadata and bounded `virtual_resources` up to 64 entries / 64 KiB), custom RPC methods, and bus events; every non-empty contribution is capability-checked (`skill:register`/`template:register`/`theme:register` or `resource:register` for resources, `hook:register` for `resource_discovery`), and unsupported points are rejected at handshake.
+- **Native Rust**: compile-time `NativeExtension`s register through `StaticRustAdapter` (`support_matrix() = RuntimeSupportMatrix::full()`) and receive typed contexts; concurrent calls isolate per-call leases via task-local wrappers (`static_lease_wrappers.rs`). Loading validates manifest, `api_version_range`, required and `optional_requires` capability grants, consent, contributions, data-plane hook capabilities, and tool read-only consistency. Built-in capabilities join replacement/disabling through host `BuiltinPolicy`; migrating `loom-coding-agent`'s remaining built-in contribution bodies across `StaticRustAdapter` into `NativeExtension` is **Deferred / Future Track** ([System Optimization Plan §6](system-optimization-plan.md#6-deferred--future-track)). Note: Plan Mode already runs as a pure `NativeExtension` in `loom-coding-agent/src/builtins/plan_ext/`.
+- **Lua**: a dedicated OS thread + current-thread Tokio runtime + `LocalSet` + isolated `mlua::Lua` VM per extension, with no shared mutable globals; an instruction-count hook enforces deadline/shutdown/cancel; the host service bridge posts calls to the actor mailbox and waits within the remaining deadline; entry paths reject symlinks and escapes; `runtime` must be absent or `lua`, and `api_version` is validated via `AbiManifest::check_api_version`. `LuaRuntimeAdapter::support_matrix()` enables all 4 middleware kinds (`model_call`, `tool_call`, `compaction`, `system_prompt`), full hooks (`InputTransform`, `InputClaim`, `ContextTransform`, `ModelConvert`, `ModelRequest`, `ModelResponse`, `ToolBefore`, `ToolAfter`, `TurnEnd`, `RunBeforeSettle`, `CompactBefore`, `CompactSummary`, `PromptAssemble`, `ContextInject`, `ToolLoadout`, `ModelSelect`, `ModelThinking`, `ModelHeaders`, plus all `Notify` points), `tool_groups`, `prompt_sections`, `mcp_servers`, `custom_points`, `providers`, `resources`, `subagents`, `session_mutations`, `rpc_methods`, `command/complete`, and structured `{ suspend = ... }` returns, while setting `supports_compaction_handler: false` and rejecting `compaction:register` at load. Pure resource packages (no `entry` and no `runtime`) are skipped by Lua discovery and `LuaPackageValidator`; `optional_requires` grants are respected; `loom.register_skill` supports aligned skill metadata (`license`, `compatibility`, `metadata`, `allowed_tools`, `disable_model_invocation`, `disable_slash_command`, `virtual_resources`).
+- **RPC**: `manifest.runtime_config` parses the launch spec (command, args, env, cwd, message/timeout/startup/shutdown/stderr limits); host-to-extension is `initialize` (protocol version, extension id, generation, capabilities, config, workspace, scope, preview) plus `tool/call`, `command/call`, `hook/call`, `middleware/*`, `rpc/call`, `lifecycle/notify`, `bus/deliver`, `shutdown`; extension-to-host is `service/invoke` (the host ignores plugin-supplied scope/identity and recovers authoritative values from the `CallLease`), `tool/progress`, `log`, `notify`. `AbiInitializeResult` declares tools, `tool_groups`, `prompt_sections`, `mcp_servers`, commands (with completion support), hooks (`SUPPORTED_RPC_HOOKS`: 20 hooks including `resource_discovery`, `claim_input`, `before_settle`, `compact_before`, `compact_summary`, `tool_loadout`, `on_system_prompt`, `model_select`, `thinking_select`, `provider_headers`), all 4 middleware points (`SUPPORTED_RPC_MIDDLEWARE_POINTS`: `model_call`, `tool_call`, `compaction`, `system_prompt`), `compaction_handler`, `custom_points`, static `resources` (`RpcResourceSpec` with aligned skill metadata and bounded `virtual_resources` up to 64 entries / 64 KiB), `subagents`, `session_mutations`, custom RPC methods, and bus events; every non-empty contribution is capability-checked against `RuntimeSupportMatrix` and effective grants, and unsupported points are rejected at load/handshake.
 
 ### 11.2 Versions and protocol
 
 - `ABI_API_VERSION = 1`, `PROTOCOL_VERSION = 1`, lockfile version 1; unreleased wire changes are amended in place without bumping the version; after release only additive changes (optional fields).
-- `api_version` and `host_compat` must be enforced consistently on all three adapters; the native adapter currently does not check version ranges and needs the fix.
-- Protocol-level extension and resource surface: `resource/reload` (independent of `BackendCapabilities::extensions`), `extension/list`, `extension/reload` (returns `{reloaded, diagnostics}` and surfaces errors rather than swallowing them), `extension/ui/show|update|close|resolve`, dynamic `ext/<id>/<method>`, session-scoped `ui://` resources, `SessionEvent::ExtensionState`, transient `SessionEvent::CommandsChanged`, and snapshot replay; method capability gating is negotiated by `BackendCapabilities`. Privileged extension methods require execution identity and the permission service rather than bypassing policy.
+- `api_version` (`api_version_range`) and `host_compat` are enforced uniformly across all three adapters in `CompositeExtensionHost::partition_and_validate` (`AbiManifest::check_api_version(ABI_API_VERSION)`).
+- Protocol-level extension and resource surface: `resource/reload` (independent of `BackendCapabilities::extensions`), `command/complete` (`CommandCompleteParams` / `CommandCompleteResult`, `CommandInfo.has_completions`, `CommandInfo.keybinding_hint`), `extension/list`, `extension/reload` (returns `{reloaded, diagnostics}` and surfaces errors rather than swallowing them), `extension/ui/show|update|close|resolve`, `ThemeDescriptor` (`Snapshot.themes`, transient `SessionEvent::ThemesChanged`), `UiRenderSlots`, `Snapshot.pending_ui_prompt_count` / transient `SessionEvent::UiPromptStateChanged`, durable `SuspensionRecord` surfacing in `Snapshot.pending_interactions` (resumed via `interaction/resolve`), dynamic `ext/<id>/<method>`, session-scoped `ui://` resources, `SessionEvent::ExtensionState`, transient `SessionEvent::CommandsChanged`, and snapshot replay; method capability gating is negotiated by `BackendCapabilities`. Privileged extension methods require execution identity and capability/scope checks via `invoke_extension_rpc`.
 - Extension UUIDs and resource cleanup run on session close, reload, or fork; descriptors and resources are per-session isolated, and cross-extension `ui://` writes are rejected.
 
 ### 11.3 Secondary hosts and composability
@@ -535,16 +586,15 @@ Error mapping follows the domain-agnostic `LoomError` convention:
 
 ---
 
-## 14. Implementation Order and Verification Strategy
+## 14. Implementation Status and Verification Strategy
 
-Each behavior change first adds a regression test that fails without it, plus a secondary-host proof:
+The core microkernel extension completion contracts have landed with regression tests and secondary-host proofs:
 
-1. **Shared decisions and capability tiers.** Unify the hook and middleware serde decision schema across Rust/Lua/RPC; add data-plane capability tokens and checks; finish remaining RPC parity (`subagent`/`session-mutation` and `Block`, building on landed `resource_discovery` hook, static `resources`, `tool_call` middleware, and `$/cancel`); enforce `api_version`/`host_compat` on all three adapters.
-2. **Per-call leases.** Introduce an opaque lease and explicit per-call view into `ServiceCall` and adapter protocols; replace Lua `bound_scope`/RPC `active_scope` and the deepest-call heuristic; remove the root scope fallback.
-3. **Catalog generation and `ContextEpoch`.** Under C9, first-time deferred/MCP tool activation tail-appends without opening a new `ContextEpoch`; reload, uninstall, MCP removal, and any active tool removal/change/revocation bump `catalog_generation` and open a new epoch. In-flight turns capture the generation.
-4. **Capability catalog and job persistence.** Bring `bus:drain`, `ui:descriptor`, `turn:read`, and `jobs:*` into the unified capability catalog (building on landed `theme:register`, `PreparedReload` rollback, and `extension/reload` error propagation); ensure extension jobs use a stable `branch_id` for idempotency and never swallow record write failures.
-5. **New service wiring.** Wire the optional `loom-tasks` task service (router + lease + capability grants) and `task.*` hooks; route extension RPC methods and privileged commands through the permission service; expose `ContextItem` metadata from Lua `request_context`; wire `ChildExecutionSpec` and the return envelope.
-6. **Documentation and drift cleanup.** Update `architecture.md`/README passages still describing pre-microkernel APIs, add or remove references to nonexistent tests, and calibrate proposed/implemented status markers.
+1. **Shared decisions, support matrix, and capability tiers (landed).** `loom_ext::abi::wire` decision contracts are shared across Rust/Lua/RPC; data-plane capabilities (`context:read`, `prompt:modify`, opt-in `model:request`, `tool:intercept`) and opt-in `mcp:register` are enforced at load time; `RuntimeSupportMatrix` rejects unsupported hooks/middlewares/capabilities before activation; `AbiManifest::check_api_version` runs uniformly across all three adapters.
+2. **Per-call leases and task-local isolation (landed).** `CompositeHostBuilder::build()` enables `router.set_require_call_leases(true)` unconditionally; `ServiceCall` carries `lease: Option<CallLease>`; `StaticRustAdapter` isolates concurrent native calls via task-local lease wrappers (`static_lease_wrappers.rs`).
+3. **Single-load 3-phase atomic reload and catalog generation (landed).** `prepare_reload_inner` loads candidates once without double `preview + load`; `commit_reload` performs a synchronous atomic in-memory commit before broker notifications and `SessionStart`; `on_reloaded` runs pre-commit and `on_committed` post-commit; reload/revocation bumps `catalog_generation` and opens a new `ContextEpoch`.
+4. **3-runtime parity and 16 standard host services (landed).** Native, Lua, and RPC share hooks, all 4 middleware points, `ext/<id>/<method>` atomic dispatch, `tool_groups`, `prompt_sections`, `mcp_servers`, `custom_points`, `command/complete`, and structured `{ suspend = ... }` tool suspension. Standard services cover `session_log`, `session_control` (incl. `handoff`), `input_admission`, `nested_tool`, `ui`, `bus`, `cache`, `jobs`, `subagent`, `timer`, `board`, `artifacts`, `tasks`, `tool_catalog`, `tool_control`, and `model_control`.
+5. **Persistent suspension, settle boundary, custom points, and resources (landed).** `ToolResumeContext` + bounded 64 KiB `checkpoint` + host-derived `interaction_id`; `Hook::before_settle` + mandatory `reason` on `ForceContinue` + atomic `PendingBoundaryEntry` batch + cross-wake `max_settled_wake_continuations` budget; `CustomPointDescriptor` + `RESERVED_BUILTIN_EVENT_NAMES` + JSON Schema validation + `dispatch_custom_point`; `ThemeDescriptor` and `ResourceKind::Custom` (`ResourceSet.custom` with `ResourceFilterSet`).
 
 **Deferred / Future Track** ([System Optimization Plan §6](system-optimization-plan.md#6-deferred--future-track)):
 
@@ -571,7 +621,7 @@ Each behavior change first adds a regression test that fails without it, plus a 
 3. **Lua runs in-process and trusted; RPC is an optional out-of-process boundary.** Keeps the scripting developer experience and low latency; does not wrap RPC as a security sandbox and does not reimplement a Claude Code-style shell hook runtime.
 4. **Declarative packages with no install-time code.** Gives up install-script convenience in exchange for static validation, rollback, and exact consent; build steps stay in the package author's external release pipeline.
 5. **Immutable generations + three-phase atomic reload, instead of in-place hot replacement.** Old callbacks and in-flight turns may fail rather than observe mixed state, in exchange for reasoning-friendly invalidation semantics and deterministic bus drain.
-6. **Closed decision catalog + typed serde enums + host-evaluated matchers.** Rejects arbitrary expression languages and exit-code protocols in exchange for cross-runtime consistency, testability, and no fail-open interception.
+6. **Closed decision catalog + typed serde enums + explicit point declarations.** Rejects arbitrary expression languages and exit-code protocols in exchange for cross-runtime consistency, testability, and no fail-open interception (`HookContribution` + `FilteredPointHook`; no `matcher` field).
 7. **The host owns builtin policy, slot order, and the capability catalog.** Extensions cannot override host execution order or trust decisions; built-in capabilities join replacement/disabling through the same ABI, but replacement rules are declared by the host.
 8. **Portable package formats as an import layer, not a second runtime *(Deferred / Future Track)*.** When added later, Agent Plugins/Agent Skills/MCP imports normalize onto this repository's manifest, resource, and contribution model rather than adding a second runtime.
 9. **Explicit per-call identity and leases, not ambient scope.** Higher signing and passing cost, but attribution never drifts under concurrency, subagents, reload, and restart.

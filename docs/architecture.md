@@ -80,13 +80,14 @@ crates/                Cargo workspace members (31 crates; edition 2024, resolve
   loom-testing/        ScriptedProvider, MemorySessionStore, MemoryBlobStore, MockUiBroker fixtures, wire cache simulator,
                        and shared SessionStore + extension conformance suites
   loom-ui-contract/    Pure zero-I/O UI contracts shared across extensions, wire protocol, and frontends
-                       (descriptors, documents, resources, state status, validation)
+                       (descriptors incl. `UiRenderSlots`, advisory `KeybindingHint`, documents, resources, state status, validation)
   loom-ext/            Pure zero-I/O microkernel extension ABI (abi/: origin, manifest, capability, scope, service,
-                       contribution, adapter, policy, runtime_types); re-exported from crate root
-  loom-ext-host/       Optional microkernel extension host: CompositeExtensionHost (externalized atomic
+                       contribution, adapter, policy, runtime_types, wire, custom_points); re-exported from crate root
+  loom-ext-host/       Optional microkernel extension host: CompositeExtensionHost (single-load atomic
                        PreparedReload via prepare_reload/commit_reload/abort_reload with staged ScopedUiService
-                       isolation), ScopedServiceRouter, StaticRustAdapter, and lazy zero-OS-thread host services
-                       (admission, bus, cache, jobs, UI, timers)
+                       isolation, `dispatch_custom_point`, atomic `invoke_extension_rpc`), ScopedServiceRouter
+                       (production `CallLease` enforcement), StaticRustAdapter (task-local lease wrappers), and
+                       lazy zero-OS-thread host services (admission, bus, cache, jobs, UI, timers)
   loom-packages/       Package sources, PackageManager, content-addressed lockfile (digests/dependencies/rollback/local links/provenance),
                        single-pass `package_tree_manifest` per-file SHA-256 digests, pure resource package recognition,
                        lockfile-driven PackageExtensionSource (loom_ext_host::ExtensionSource), static inspect,
@@ -108,11 +109,15 @@ crates/                Cargo workspace members (31 crates; edition 2024, resolve
                        app-server composition; feature-gated extensions, packages, mcp, collab, app-server,
                        scripting; explicit state dir required on workspace builders; no loom-coding-agent dependency)
   loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 43 built-in methods incl.
-                       `session/read`, `session/continue`, `resource/reload`, `board/*`, `artifact/list`, plus
-                       custom method registry/capability filtering, `CommandInfo.aliases`, `CommandRunResult`
-                       (`output`, `command`, `output_action`), transient `SessionEvent::CommandsChanged`,
-                       `CONFLICT = -32009`, `execution`/`frame` on `session/event`, `Snapshot` canonical commit fields +
-                       `active_work`, `client_request_id`/`expected_revision`, authoritative `interaction/resolve`,
+                       `session/read`, `session/continue`, `command/complete`, `resource/reload`, `board/*`,
+                       `artifact/list`, plus custom method registry/capability filtering; `session/plan` and
+                       `SessionInfo.plan` removed; `CommandInfo.aliases`, `has_completions`, `keybinding_hint`
+                       (`KeybindingHint`), `CommandCompleteParams`/`CommandCompleteResult`, `CommandRunResult`
+                       (`output`, `command`, `output_action`), `ThemeDescriptor`, `Snapshot.themes`,
+                       `Snapshot.pending_ui_prompt_count`, `UiRenderSlots`, transient `SessionEvent::CommandsChanged`,
+                       `ThemesChanged`, `UiPromptStateChanged`, `CONFLICT = -32009`, `execution`/`frame` on
+                       `session/event`, `Snapshot` canonical commit fields + `active_work`,
+                       `client_request_id`/`expected_revision`, authoritative `interaction/resolve`,
                        `model/list` `api`/`capabilities`/`pricing`, schema module, `PROTOCOL_VERSION = 1`)
   loom-app-server/     App-server host library (SessionOwnershipRegistry for single-writer multi-client fan-out,
                        MethodHandler registry and capability negotiation/filtering, dispatch, runtime snapshots,
@@ -123,13 +128,17 @@ crates/                Cargo workspace members (31 crates; edition 2024, resolve
   loom-tui/            Generic terminal frontend over the app-server protocol: terminal engine/drawing, input and keymap,
                        descriptor-driven server commands and generic UI actions, metadata/descriptor footer/status slots,
                        pluggable tool and transcript item renderers (`ToolRendererRegistry`, `TranscriptItemRendererRegistry`),
-                       theme, width/wrapping, editor/composer, markdown and syntax highlighting, diff and tool renderers,
+                       theme, width/wrapping, editor/composer, markdown (`MarkdownTransform` /
+                       `MarkdownTransformPipeline` display-only transforms) and syntax highlighting, diff and tool
+                       renderers (`UiRenderSlots`, advisory `KeybindingHint`),
                        transcript cells and search, fullscreen selection/select-mode/OSC 52 copy, mouse settings, lazy history
                        backfill, view/footer/modals, app state/effects/modal keys, async runner (depends only on
                        loom-protocol/loom-app-client, never loom-core)
                        (lib.rs, term.rs, input.rs, theme.rs, frame.rs, width.rs, editor.rs, markdown.rs, highlight.rs,
                        diff.rs, tool.rs, slash.rs, search.rs, selection.rs, mouse.rs, app/, view/, transcript/, run/)
-  loom-providers/      Provider factory & wire adapters (`spec.rs`, `factory.rs`, `transport.rs`, `provider_core.rs`,
+  loom-providers/      Provider factory & wire adapters (`spec.rs`, `factory.rs`, `routing.rs` incl.
+                       `RoutingModelProvider` and `VirtualModelRouter`, `hooks.rs` incl. `ProviderResponseObserver`,
+                       `transport.rs`, `provider_core.rs`,
                        `catalog/{mod,overlay}.rs`, `anthropic/{adapter,count_tokens,mod,models,provider,request,stream}.rs`,
                        `openai/{mod,models}.rs`, `openai/chat/{adapter,compat,mod,provider,request,stream}.rs`,
                        `openai/responses/{adapter,mod,provider,request,stream/{mod,events}}.rs`):
@@ -171,7 +180,8 @@ crates/                Cargo workspace members (31 crates; edition 2024, resolve
                        `VerifiedSkillBodyReader` (1 MiB cap, 24,000 B UTF-8 paging, code-span-aware `args` expansion,
                        4 KiB bundle manifests), `BoundedSkillLoadCache`, `ResourceSnapshot` /
                        `ResourceSnapshotHandle` / `ResourceLoadRequest`, prompt / theme discovery with project trust,
-                       `(scope, kind)` filters / discovery hooks, `SkillTool`, package resources with `FileIntegrity`
+                       `ResourceKind::Custom` / `ResourceSet.custom`, `(scope, kind)` filters (`ResourceFilterSet`) /
+                       discovery hooks, `SkillTool`, package resources with `FileIntegrity`
   loom-mcp/            MCP client (stdio + streamable HTTP, host-parameterized config loader, injectable/fail-closed
                        OAuth token stores incl memory/file, request timeouts, progress, tool adapters)
   loom-evals/          Offline eval scenario runner (`loom-eval` binary) with scripted responses, echo/fail test tools, TOML expectations
@@ -608,10 +618,11 @@ frontends.
   jobs with cancellation, generation/session/branch binding, session usage and
   rollout-budget accounting, and `model_complete` events. `ExecutionScope`
   carries generic `host` key/value metadata (`host_value`/`host_str`/
-  `host_bool`/`insert_host`/`with_host`); the coding agent supplies
-  `permission_mode` and `plan_mode`, and host-specific admission refusals use
-  `InputRefusal::Host { code, message }` (plan admission uses
-  `code: "plan_mode"`). Main/child agents get
+  `host_bool`/`insert_host`/`with_host`); the coding agent's Plan Mode pure
+  extension (`crates/loom-coding-agent/src/builtins/plan_ext/`) contributes
+  input admission predicates refusing extension inputs with
+  `InputRefusal::Host { code: "plan_mode_active", message }` while active.
+  Main/child agents get
   scoped extension adapters (main-scope tools hidden from children; child usage
   attributable). `extensions/loom-goal/` is the bundled default-enabled goal
   plugin (state machine, verifier, continuation, budget, blocker audit, `/goal`
@@ -1038,10 +1049,10 @@ frontends.
   `MethodHandler` registry (`handlers/registry.rs`), including control (`model/list`,
   `session/list`, `session/set_model`, `session/set_permission_mode`,
   `session/set_thinking`, `session/fork`, `session/tree`,
-  `session/history`, `session/switch_leaf`, `session/plan`, `session/set_name`,
+  `session/history`, `session/switch_leaf`, `session/set_name`,
   `session/delete`, `session/unsubscribe`, `session/read`, `session/continue`),
-  commands (`command/list`, `command/run`), standalone resources
-  (`resource/reload`, not gated on `BackendCapabilities::extensions`),
+  commands (`command/list`, `command/run`, `command/complete`), standalone
+  resources (`resource/reload`, not gated on `BackendCapabilities::extensions`),
   extensions (`extension/list`, `extension/reload`), capability-gated boards
   and artifact listing (`board/*`, `artifact/list`), workspace file search
   (`files/search`, `files/search/cancel`), trigger completion (`trigger/list`),
@@ -1060,12 +1071,16 @@ frontends.
   (`pick_model`, `pick_session`, `pick_thinking` with options, `pick_fork`,
   `pick_tree`, `attach`, `show_usage`, `new_session`, `rename_session`,
   `compact`, `inspect_subsessions`, `jump_pending_approval`, `inspect_board`,
-  `inspect_artifacts`), `hidden`, `overrides_local`, and optional `aliases`;
+  `inspect_artifacts`), `hidden`, `overrides_local`, optional `aliases`,
+  `has_completions`, and optional `keybinding_hint` (`KeybindingHint`, advisory
+  only);
   clients branch on `output_action`/`action` rather than `kind`, and `loom-tui`
   suppresses non-overriding server aliases that collide with client-local
   commands. `command/run` returns `CommandRunResult { output, command?,
   output_action }`, refreshes cached commands and diagnostics, and emits a
   transient `SessionEvent::CommandsChanged` when the command catalog changed;
+  `command/complete` returns `CommandCompleteResult { items, truncated }`
+  (reusing `TriggerItem`, lock-free of active turns);
   `resource/reload` returns `ResourceReloadResult { added, updated, removed,
   invalid, generation, diagnostics, model_index_changed, commands_changed }`
   and emits transient `commands_changed` when applicable; `extension/list`
@@ -1093,11 +1108,16 @@ frontends.
   `session/create` and `session/load` accept optional `cwd` (passed to the
   backend factory as `BackendRequest.cwd`).
   Snapshots carry `info: SessionInfo` (`#[non_exhaustive]`, every field
-  optional: name, model, permission mode, thinking level, optional `plan:
-  SessionPlanState { active, contents? }`, optional context usage, and
-  `metadata: BTreeMap<String, Value>` host-defined values; absent or empty
-  fields are omitted) and `messages: Vec<SnapshotMessage { entry_id?, message
-  }>` capped to the
+  optional: name, model, permission mode, thinking level, optional context
+  usage, and `metadata: BTreeMap<String, Value>` host-defined values; absent or
+  empty fields are omitted; `session/plan` and `SessionInfo.plan` /
+  `SessionPlanState` have been removed). Snapshots also carry `themes`
+  (`Vec<ThemeDescriptor>`, updated via transient `SessionEvent::ThemesChanged`)
+  and `pending_ui_prompt_count` (updated via transient
+  `SessionEvent::UiPromptStateChanged`), and `pending_interactions` surfaces
+  durable `EntryKind::SuspensionRecord` entries for resumption via
+  `interaction/resolve`. `messages: Vec<SnapshotMessage { entry_id?, message
+  }>` is capped to the
   newest `SNAPSHOT_MESSAGE_LIMIT` (200) persisted projected messages plus
   pending synthesized messages without `entry_id`, `history_cursor` naming the
   oldest included persisted message when older ones exist, plus
@@ -1511,10 +1531,16 @@ frontends.
   queue (default 1024) shared by responses and notifications; the session event
   producer holds its state lock across the awaited enqueue, and the turn task
   stops polling the agent future while awaiting enqueue space.
-- Plan mode is a coding-agent capability built from
-  `CodingPermissionPolicy`, `enter_plan_mode`/`exit_plan_mode`, and a persisted
-  `.loom/plans/` file, wired through `RuntimeHooks` plan state and tools. PA
-  contracts and `loom-pa` are not part of this
+- Plan mode is a pure coding-agent `NativeExtension`
+  (`crates/loom-coding-agent/src/builtins/plan_ext/`) built exclusively on
+  public `loom-ext` ABI seams: tools (`enter_plan_mode`, `exit_plan_mode`,
+  `write_plan`), hooks (`tool_loadout`, `before_tool_call`, `on_system_prompt`,
+  `request_context`), input admission predicate (`plan_mode_active`),
+  persistence via `SERVICE_SESSION_LOG` (`ExtensionState`), `SERVICE_UI` footer
+  descriptor (`UiDescriptor`) + `UiDocument` modal, `/plan` slash command, and
+  `ext/plan/{status,toggle,view}` RPC methods. There is zero plan coupling in
+  harness crates (`session/plan`, `SessionInfo.plan`, and `RuntimeHooks::plan_state`
+  were removed). PA contracts and `loom-pa` are not part of this
   workspace; personal assistants are a separate project that consumes the
   harness crates.
 
@@ -1858,7 +1884,7 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
 - `session/prompt`, `session/cancel`, and `session/compact` require the session
   to be registered on the connection first (create/load/subscribe/resume);
   `session/unsubscribe` detaches that registration idempotently and rejects
-  active turns/compaction with `-32003`; set_model/set_permission_mode/fork/plan
+  active turns/compaction with `-32003`; set_model/set_permission_mode/fork
   load on demand; mutations (including `command/run`, `resource/reload`, and
   `extension/reload`) require an idle session, while
   `command/list`/`extension/list` load on demand. Snapshot `usage` is lifetime
@@ -1919,8 +1945,10 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `with_config_dir` to attach the user resource root.
 - SessionInfo and app-server capabilities: `SessionInfo` is `#[non_exhaustive]`
   with every field optional (`name`, `model`, `permission_mode`,
-  `thinking_level`, `plan`, `context`, host `metadata`); absent/empty fields
-  are omitted and clients must tolerate unknown fields. `initialize`
+  `thinking_level`, `context`, host `metadata`); absent/empty fields
+  are omitted and clients must tolerate unknown fields. `session/plan` and
+  `SessionInfo.plan` are removed (Plan Mode uses `ext/plan/*`, `ExtensionState`,
+  `UiDocument`, and `UiDescriptor`). `initialize`
   `capabilities.methods` reflects registered handlers filtered by
   `BackendCapabilities` (built-ins in `methods::ALL` order plus sorted custom
   methods filtered by host method gates/capabilities); `permission_modes`

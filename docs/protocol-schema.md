@@ -42,18 +42,20 @@ capabilities (`InitializeParams`, `InitializeCapabilities`, `ClientInfo`,
 `InitializeResult`, `ServerCapabilities`, `ServerInfo`,
 `ClientUiCapabilities`, `WorkspaceInfo`), snapshots and session info
 (`SessionLoadResult`, `SessionSubscribeResult`, `Snapshot`, `SnapshotMessage`,
-`ActiveTurn`, `SessionInfo`, `SessionPlanState`, `SessionUsageSummary`,
+`ActiveTurn`, `SessionInfo`, `SessionUsageSummary`, `ThemeDescriptor`,
 `Usage`, `ContextUsage`), transcript and events (`Message`, `Role`,
 `MessageDelta`, `ToolUpdate`, `TruncatedOutput`, `SessionEvent`,
 `SessionEventParams`, reason/trigger/outcome enums, `StopReason`,
 `CompactionTrigger`, `CompactionOutcome`, `RetryOutcome`,
 `InteractionResolution`), extension state
 (`ExtensionStateSnapshot`, `ExtensionStateStatus`), command and resource reload
-contracts (`CommandInfo` including `aliases` and `action`, `CommandRunResult`
-with `command` and `output_action`, `ResourceReloadResult`,
+contracts (`CommandInfo` including `aliases`, `action`, `has_completions`, and
+`keybinding_hint`, `KeybindingHint`, `CommandCompleteParams`,
+`CommandCompleteResult` reusing `TriggerItem`, `CommandRunResult` with
+`command` and `output_action`, `ResourceReloadResult`,
 `ResourceDiagnosticInfo`), and UI contracts
-(`UiDescriptor`, `UiDescriptorProgress`, `UiRenderDescriptor`,
-`UiResourceDeclaration`, `UiCspPolicy`).
+(`UiDescriptor`, `UiDescriptorProgress`, `UiRenderDescriptor` including
+optional `UiRenderSlots`, `UiResourceDeclaration`, `UiCspPolicy`).
 
 ## Snapshot and replay semantics
 
@@ -71,7 +73,8 @@ with `command` and `output_action`, `ResourceReloadResult`,
   notifications after the response under the same lock, so live events cannot
   interleave. Durable `seq` counts persisted events only; transient events (such
   as `tool_update`, `board_posted`, and `commands_changed`) carry the current
-  durable `seq` without advancing it and never affect replay coverage. Otherwise
+  durable `seq` without advancing it and never affect replay coverage (including
+  `themes_changed` and `ui_prompt_state_changed`). Otherwise
   the server returns a fresh snapshot with `replayed: false`, and the client
   adopts the snapshot as authoritative even when `replayed: true`.
 - `session/resume` requires both cursor fields and has the same result and
@@ -86,19 +89,25 @@ with `command` and `output_action`, `ResourceReloadResult`,
   entry id of the oldest included persisted message when older pages exist;
   pass it as `session/history` `before_entry_id` to backfill.
 - `Snapshot.active_turn` is present only while a turn runs.
-  `Snapshot.pending_interactions` lists unresolved persisted interactions for
-  `interaction/resolve`.
+  `Snapshot.pending_interactions` lists unresolved persisted interactions
+  (including durable `EntryKind::SuspensionRecord` tool suspensions) for
+  `interaction/resolve`. `Snapshot.pending_ui_prompt_count` reports the active
+  extension UI prompt wait count (live updates arrive via transient
+  `ui_prompt_state_changed`).
 - `Snapshot.extension_states` contains the latest state per
   `(extension, key)` folded along the active branch.
-  `Snapshot.ui_descriptors`, `Snapshot.ui_render_descriptors`, and
-  `Snapshot.ui_resources` describe connection-visible extension UI and are
-  filtered to the client's negotiated capabilities.
+  `Snapshot.ui_descriptors`, `Snapshot.ui_render_descriptors` (supporting
+  optional `UiRenderSlots`), and `Snapshot.ui_resources` describe
+  connection-visible extension UI and are filtered to the client's negotiated
+  capabilities. `Snapshot.themes` lists active `ThemeDescriptor` entries (live
+  updates arrive via transient `themes_changed`).
 - `SessionInfo` is `#[non_exhaustive]` with every field optional:
-  `name`, `model`, `permission_mode`, `thinking_level`, optional
-  `plan: {active, contents?}`, optional `context`, and `metadata` (host-defined
-  JSON object omitted when empty). Hosts without coding-agent concepts can
-  report only supported fields, and clients must tolerate unknown or absent
-  fields.
+  `name`, `model`, `permission_mode`, `thinking_level`, optional `context`, and
+  `metadata` (host-defined JSON object omitted when empty). `session/plan` and
+  `SessionInfo.plan` / `SessionPlanState` have been removed; Plan Mode runs as a
+  pure extension over `ext/plan/*`, `ExtensionState`, `UiDocument`, and
+  `UiDescriptor`. Hosts without coding-agent concepts can report only supported
+  fields, and clients must tolerate unknown or absent fields.
 
 ## Client capability negotiation
 

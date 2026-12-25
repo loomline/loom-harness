@@ -152,11 +152,15 @@ Result:
   host capabilities: built-in protocol methods in the
   `loom_protocol::methods::ALL` order (43 methods, including `session/read`,
   `session/continue`, `session/set_thinking`, `session/unsubscribe`,
-  `command/list`, `command/run`, `resource/reload`, `extension/list`,
-  `extension/reload`, `extension/ui/resolve`, `board/*`, `artifact/list`, and
-  `trigger/list`; the optional `files/search` and `files/search/cancel` methods
-  appear only when a workspace is configured, and `resource/reload` is always
-  available without requiring `BackendCapabilities::extensions`) followed by
+  `command/list`, `command/run`, `command/complete`, `resource/reload`,
+  `extension/list`, `extension/reload`, `extension/ui/resolve`, `board/*`,
+  `artifact/list`, and `trigger/list`; the optional `files/search` and
+  `files/search/cancel` methods appear only when a workspace is configured, and
+  `resource/reload` is always available without requiring
+  `BackendCapabilities::extensions`). `session/plan` and `SessionInfo.plan` have
+  been removed — Plan Mode is implemented as a pure extension using
+  `ext/plan/*`, `ExtensionState`, `UiDocument`, and `UiDescriptor`. Built-ins
+  are followed by
   sorted custom methods registered with `ServerConfig::with_method`. Custom
   methods can carry host capability gates
   (`ServerConfig::with_method_capability` / `with_gated_method` or
@@ -192,9 +196,10 @@ compacting it: `session/create`, `session/load`, `session/subscribe`, or
 `session/resume` register it, and `session/unsubscribe` removes that
 connection-scoped registration. `session/set_model`,
 `session/set_permission_mode`, `session/set_thinking`, `session/fork`,
-`session/tree`, `session/history`, `session/switch_leaf`, `session/plan`,
-`command/list`, `command/run`, `resource/reload`, `extension/list`, and
-`extension/reload` load the session on demand through the backend factory.
+`session/tree`, `session/history`, `session/switch_leaf`,
+`command/list`, `command/run`, `command/complete`, `resource/reload`,
+`extension/list`, and `extension/reload` load the session on demand through the
+backend factory.
 `session/prompt`, `session/cancel`, and `session/compact` do
 not and return `-32002` for an unregistered session.
 
@@ -549,14 +554,6 @@ abandoned branch when it has content, and returns its text in `summary`; with
 entries and empty ids fail with `-32602`, and an unknown session fails with
 `-32002`.
 
-### `session/plan`
-
-Params: `{"session_id": "<id>", "active": true|false}` (`active` optional).
-
-Without `active`, queries the plan state. With `active`, enters or exits plan
-mode. Result: `{"session_id": "<id>", "active": true|false, "plan": "optional
-plan text"}`.
-
 ### `session/set_name`
 
 Params: `{"session_id": "<id>", "name": "<name>"}`. Rejects an empty name.
@@ -639,6 +636,12 @@ Result:
   optional and omitted when absent. `hidden: true` hides a descriptor from
   client palettes while keeping it runnable; `overrides_local: true` lets a
   server descriptor replace a same-named client-local command.
+- `has_completions` (boolean, omitted when `false`) advertises that the command
+  supplies dynamic argument completions via `command/complete`.
+- `keybinding_hint` (optional `KeybindingHint { chord, description? }`, omitted
+  when absent) carries an advisory chord hint; clients treat it strictly as a
+  secondary hint so user-configured and reserved/built-in bindings always take
+  precedence.
 - `aliases` (optional array of strings, omitted when empty) carries
   non-canonical aliases that resolve to the same command when collision-free.
   For skills, the canonical command name is `skill:<name>`, and `<name>` is
@@ -701,6 +704,29 @@ Result:
   `resource_diagnostics` for the session and emits a transient
   `commands_changed` session event when the command catalog changed (for
   example after `/skills reload` or an extension reload command).
+
+### `command/complete`
+
+Params (`CommandCompleteParams`):
+`{"session_id": "<id>", "command": "<name>", "prefix": "<prefix>", "limit": 20}`
+(`prefix` defaults to `""`; `limit` is optional).
+
+Result (`CommandCompleteResult`):
+
+```json
+{
+  "items": [
+    {"id": "item-1", "label": "target", "insert_text": "target", "description": "optional"}
+  ],
+  "truncated": false
+}
+```
+
+- `items` reuses `TriggerItem`. Completions are lock-free of active turns so
+  clients can query argument completions while prompting or idle.
+- Dispatched through the backend's `CommandFacet` / extension
+  `AbiCommand::complete` and bounded to at most `MAX_COMMAND_COMPLETION_ITEMS`
+  (50) items and `MAX_COMMAND_COMPLETION_TEXT_BYTES` (256) bytes per field.
 
 ### `resource/reload`
 
@@ -1298,6 +1324,8 @@ Every session event is one notification:
 | `extension_state` | `extension`, `key`, `revision`, `value`, optional `status` | Replayable extension state update |
 | `ui_descriptors` | optional `descriptors`, `render_descriptors` | Full replacement of declarative UI descriptors |
 | `commands_changed` | — | Transient notification indicating the session's slash-command catalog changed (never persisted or replayed); clients refresh `command/list` |
+| `themes_changed` | optional `themes` (`Vec<ThemeDescriptor>`) | Transient notification emitted when the session's available UI themes change (never persisted or replayed) |
+| `ui_prompt_state_changed` | `active_count`, `depth`, `waiting_for_input` | Transient notification carrying the authoritative active extension UI prompt wait state (never persisted or replayed) |
 | `subsession_updated` | `descriptor` | Lifecycle update for one tracked child `SubsessionDescriptor` |
 | `custom` | optional `data` | Opaque host-defined event payload |
 
@@ -1363,7 +1391,6 @@ not leak into the next turn.
     "model": "claude-sonnet-4-5",
     "permission_mode": "default",
     "thinking_level": "medium",
-    "plan": {"active": false},
     "context": {"prompt_tokens": 1200, "context_window": 200000},
     "metadata": {"custom_key": "value"}
   },
@@ -1372,6 +1399,8 @@ not leak into the next turn.
   ],
   "history_cursor": "<entry id>",
   "pending_interactions": [],
+  "pending_ui_prompt_count": 0,
+  "themes": [],
   "usage": {
     "input_tokens": 1200,
     "output_tokens": 300,
@@ -1383,13 +1412,14 @@ not leak into the next turn.
 ```
 
 - `info: SessionInfo` is `#[non_exhaustive]` and every field is optional:
-  optional `name`, `model`, `permission_mode`, `thinking_level`, `plan:
-  {active, contents?}`, `context: {prompt_tokens, context_window}`, and
-  `metadata` (a host-defined JSON object of session metadata). Absent fields
-  and empty `metadata` are omitted, so hosts without coding-agent concepts can
-  report only the metadata they support; clients must tolerate absent and
-  unknown fields. `model` is no longer a top-level snapshot field; read it
-  from `info.model`.
+  optional `name`, `model`, `permission_mode`, `thinking_level`, `context:
+  {prompt_tokens, context_window}`, and `metadata` (a host-defined JSON object
+  of session metadata). Absent fields and empty `metadata` are omitted, so hosts
+  without coding-agent concepts can report only the metadata they support;
+  clients must tolerate absent and unknown fields. `SessionInfo.plan` and
+  `SessionPlanState` have been removed (Plan Mode uses `ext/plan/*`,
+  `ExtensionState`, `UiDocument`, and `UiDescriptor`). `model` is no longer a
+  top-level snapshot field; read it from `info.model`.
 - `messages` is the newest page of the projected model-visible transcript
   (compaction applied, never containing `System` messages), each item as
   `{entry_id?: string, message}`. Persisted projected messages are capped to the
@@ -1423,8 +1453,19 @@ not leak into the next turn.
   `pause_reason`, `phase` (`starting`, `running`, `returning`, `finished`),
   optional `started_at_ms`, `ended_at_ms`, `duration_ms`, `model`, `color`,
   `tool_use_id`, `pending_approvals`, and `interactive`.
-- `pending_interactions` lists persisted unresolved interactions, which must be
-  resolved with `interaction/resolve`.
+- `pending_interactions` lists persisted unresolved interactions — including
+  durable tool suspensions recorded as `EntryKind::SuspensionRecord` — which
+  must be resolved (and, for durable suspensions, resumed) with
+  `interaction/resolve`.
+- `pending_ui_prompt_count` reports the current number of active extension UI
+  prompts waiting on client input for the session; live changes arrive via the
+  transient `ui_prompt_state_changed` event.
+- `themes` lists the session's active `ThemeDescriptor { name, description?,
+  data }` entries (empty when omitted); live updates arrive via the transient
+  `themes_changed` event.
+- `ui_render_descriptors` entries may carry optional `slots: UiRenderSlots {
+  header?, summary?, body?, detail? }` overrides merged over default frontend
+  renderer chrome.
 - `context` (`ContextUsage`: `prompt_tokens`, `context_window`) reports the
   latest context-window usage from the backend's latest usage record. It
   appears in `info.context` and on `message_end` (assistant), `turn_end`, and
@@ -1440,7 +1481,7 @@ not leak into the next turn.
 `state_changed` carries a fresh `SessionInfo` and is emitted only when visible
 metadata changes on control calls and lifecycle refreshes: `session/set_model`,
 `session/set_permission_mode`, `session/set_thinking`, `session/fork`,
-`session/switch_leaf`, `session/plan`, `session/set_name`, and the runtime
+`session/switch_leaf`, `session/set_name`, and the runtime
 refresh after a turn or successful manual compaction. Clients apply it as a
 replacement for their
 stored `info`; context updates folded in from turn events may arrive without a

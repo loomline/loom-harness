@@ -6,7 +6,7 @@
 >
 > 横切计划：[系统优化计划](system-optimization-plan.md) · 持久化：[会话持久化](session-persistence.md)
 >
-> 状态：主体架构已实现，目标契约增量标注。纯 ABI（`loom-ext`）、带外部化原子 `PreparedReload` 与暂存 `ScopedUiService` 隔离的组合扩展宿主（`loom-ext-host`）、三类运行时适配器（native、Lua、RPC——含静态 RPC `resources` 与 `resource_discovery` hook）、带纯资源包解耦与单遍 `package_tree_manifest` 逐文件 SHA-256 完整性的声明式包系统（`loom-packages`）、统一资源能力/信任门控（`skill:register`/`template:register`/`theme:register`/`resource:register`）以及 `loom-runtime` 宿主装配已经落地。剩余目标增量包括全回调 `call_lease` 贯通、数据面能力强制校验，以及工具目录代次与 `ContextEpoch` 联动。高级包生态特性、MCP 2026-07-28 无状态升级以及 `loom-coding-agent` 内置贡献向 `NativeExtension` 的迁移属于 **Deferred / Future Track**（[系统优化计划 §6](system-optimization-plan.md#6-延后--未来轨道)），各节均标注状态。
+> 状态：微内核扩展架构与补全契约已落地。纯 ABI（`loom-ext`）、带单次加载三阶段原子 reload（`PreparedReload`、`StagingRollbackGuard`、先同步原子内存提交再发异步 broker 通知）与生产环境 `CallLease` 强制校验的组合扩展宿主（`loom-ext-host`）、三类运行时适配器（native、Lua、RPC——共享 `loom_ext::abi::wire` 决策契约、`RuntimeSupportMatrix` 加载期失败检查、`api_version_range` 校验、`tool_groups`、`prompt_sections`、`mcp_servers`、`custom_points`、`command/complete` 以及结构化 `{ suspend = ... }` 工具挂起）、带纯资源包解耦与单遍 `package_tree_manifest` 逐文件 SHA-256 完整性的声明式包系统（`loom-packages`）、全部 16 个标准宿主服务、持久工具挂起恢复、声明式 settle 边界（`Hook::before_settle` + `PendingBoundaryEntry` + 跨唤醒预算）、宿主注册自定义点位以及 `loom-runtime` 宿主装配均已落地。高级包生态特性、MCP 2026-07-28 无状态升级以及 `loom-coding-agent` 剩余内置贡献向 `NativeExtension` 的迁移仍属于 **Deferred / Future Track**（[系统优化计划 §6](system-optimization-plan.md#6-延后--未来轨道)），各节均标注状态。
 
 一个 agent harness 的可复用性，最终由它的扩展边界决定。如果新能力只能修改核心循环或参考宿主，那么每个未来的应用（语音助手、个人助理、领域服务、后台守护进程）都要复制一份 harness；如果扩展无所不能，宿主又无法推理安全、生命周期与可组合性。
 
@@ -44,7 +44,7 @@
 
 ### 与现有扩展缝的关系
 
-本文描述的是已有实现与目标契约的合并视图，不是另建一套并行机制：
+本文描述的是已实现的扩展架构，不是另建一套并行机制：
 
 - `loom-ext`（[`crates/loom-ext/src/abi`](../../crates/loom-ext/src/abi)）当前提供 manifest、capability、scope、contribution、adapter、service、policy 的纯零 I/O 契约。
 - `loom-ext-host`（[`crates/loom-ext-host/src`](../../crates/loom-ext-host/src)）提供 `CompositeExtensionHost` 三阶段原子 reload、`ScopedServiceRouter`、`StaticRustAdapter` 与标准宿主服务。
@@ -62,7 +62,7 @@
 | 平面 | 内容 | 规则 | 模型可见性 |
 | :--- | :--- | :--- | :--- |
 | **贡献面** | tools、hooks、middlewares、commands、providers、resources（skills/prompts/themes）、subagents、RPC 方法、session mutations、resource discovery hooks、UI descriptors/resources | 进入目录与目录 generation；`ToolOrigin`、provenance、`ui://` 权威由宿主盖章 | 仅通过显式投影 |
-| **服务面** | `session_log`、`session_control`、`input_admission`、`jobs`、`bus`、`cache`、`nested_tool`、`ui`、`tasks` | 每次回调带 call lease；`ScopedServiceRouter` 依次检查 generation、取消、能力、scope、所有权 | 绝不自动进入 |
+| **服务面** | `session_log`、`session_control`、`input_admission`、`nested_tool`、`ui`、`bus`、`cache`、`jobs`、`subagent`、`timer`、`board`、`artifacts`、`tasks`、`tool_catalog`、`tool_control`、`model_control` | 调用携带宿主签发的 `CallLease`（生产环境由 `CompositeHostBuilder` 强制启用）；`ScopedServiceRouter` 依次检查 generation、取消、lease、服务可用性、能力、scope 策略、provenance 与 `ui://` 所有权 | 绝不自动进入 |
 | **控制面** | 扩展 identity、generation、reload、取消、deadline、scope、discovered source | 不可变 generation；原子换入；stale 一律 fail closed | 绝不进入 |
 | **分发面** | manifest、package、摘要、lockfile、consent、依赖、provenance、registry/marketplace | 声明式；安装期不执行代码；精确能力差集同意 | 绝不进入 |
 
@@ -141,48 +141,87 @@ order = 10
 | 贡献槽 | 内容 | 宿主处理 |
 | :--- | :--- | :--- |
 | `tools` | `ToolSpec`、执行模式、超时、可读性、annotations、exposure、namespace、loadout 元数据 | 进入工具目录；`read_only` 必须与 `annotations.read_only_hint` 一致；`ToolOrigin` 宿主盖章；per-turn `ToolLoadout` 只能收窄 |
-| `hooks` | 点位、阶段、matcher、超时、一次/作用域 | 进入快照计划（见 [hooks](hooks.md)） |
-| `middlewares` | 命名的环绕扩展 | 进入宿主 slot 内的扩展 band（见 [middleware](middleware.md)） |
-| `commands` | 命令描述符与输出模式（`CommandOutcome.output_mode`：显示/提交给模型/静默） | 进入统一 `CommandRegistry` 与协议描述符（`output_mode` 映射为 `CommandRunResult.output_action`）；保留的 `skill:` 前缀被拒绝并记录诊断 |
-| `providers` | 模型 provider（受运行时支持约束） | 由宿主选择；扩展 provider 优先于内置/配置 provider 的具体策略由宿主决定 |
-| `resources` | 技能（对齐元数据 + 有界 `virtual_resources`）、提示模板、主题 | 受 `skill:register` / `template:register` / `theme:register`（或总括能力 `resource:register`）与项目信任门控；所有技能经 `loom_resources::SkillBuilder` 统一校验；按作用域分层优先级与磁盘/包资源合并并记录冲突诊断 |
+| `tool_groups` | `ToolGroupContribution`（`name`、`description`、`tools`、`default_active`） | 受 `tool:register` 门控；并入会话工具分组以支持按需激活 |
+| `prompt_sections` | `PromptSectionContribution`（`id`、`title`、`content`、`priority`、`cacheable`） | 受 `prompt:modify` 门控；并入系统提示词装配 |
+| `mcp_servers` | `McpServerContribution`（`name`、`config` JSON 对象） | 显式 opt-in 能力 `mcp:register`（不含于 `STANDARD_CAPABILITIES`）；跳过不可信项目扩展；经 `validate_project_override` 拒绝凭据头/`env_allowlist`/`${VAR}` 展开；无条件强制 `trust_annotations = false`；重名/命名空间冲突 fail closed |
+| `input_admission_predicates` | `Arc<dyn InputAdmissionPredicate>` | 受 `input:admit` 门控；提交时原子安装到 `DefaultInputAdmissionService` |
+| `hooks` | `HookContribution { hook, registration, points }`，其中 `HookRegistration` 含 `{ name, stage, once, timeout, scope, point }`（**无 `matcher` 字段**） | 受 `hook:register` 与数据面能力门控；加载时包裹 `FilteredPointHook` 使未声明点位成为空操作 |
+| `middlewares` | 命名的环绕扩展（`model_call`、`tool_call`、`compaction`、`system_prompt`） | 受 `middleware:register` 门控；按适配器 `RuntimeSupportMatrix` 校验 |
+| `commands` | `RichCommandSpec`（`name`、`description`、`argument_hint`、`output_mode`、`action`、`hidden`、`overrides_local`、`has_completions`、`keybinding_hint`） | 进入统一 `CommandRegistry` 与协议描述符（`output_mode` 映射为 `CommandRunResult.output_action`）；动态补全由 `AbiCommand::complete` / `command/complete` 提供；建议性 `KeybindingHint` 不覆盖用户/保留键位；保留的 `skill:` 前缀被拒绝并记录诊断 |
+| `providers` | 模型 provider（受运行时支持约束） | 受 `provider:register` 门控；由宿主选择；扩展 provider 优先于内置/配置 provider 的具体策略由宿主决定 |
+| `resources` | 技能（对齐元数据 + 有界 `virtual_resources`）、提示模板、主题（`ThemeDescriptor`）以及 `ResourceKind::Custom(String)`（`ResourceSet.custom`，支持 `ResourceFilterSet`） | 受 `skill:register` / `template:register` / `theme:register`（或总括能力 `resource:register`；自定义种类要求 `resource:register`）与项目信任门控；技能经 `loom_resources::SkillBuilder` 统一校验；按作用域分层优先级与磁盘/包资源合并并记录冲突诊断 |
 | `subagents` | 子代理定义 | 经 `subagent:register` 能力校验后并入定义来源（builtin < extension/package < user < project） |
-| `rpc_methods` | `ext/<id>/<method>` 自定义方法 | 经 app-server 的 `ExtensionFacet` 暴露；特权动作走权限服务 |
-| `session_mutations` | `session_before_switch|fork|tree` | 否决式、按注册顺序 fail closed |
+| `rpc_methods` | `ext/<id>/<method>` 自定义方法 | 经 `CompositeExtensionHost::invoke_extension_rpc` 原子分发（单次读锁读取 generation、贡献与 `effective_grants`，并校验 `required_capability`、`ScopePolicy` 与受守卫的 `CallLease`） |
+| `session_mutations` | `session_before_switch\|fork\|tree` | 否决式、按注册顺序 fail closed |
 | `resource_discovery_hooks` | 动态发现 skills/prompts/templates/themes（支持 native、Lua 与 RPC） | 注册要求 `hook:register`；产出的各项资源按种类复核 `skill:register`/`template:register`/`theme:register`/`resource:register`，技能经 `SkillBuilder` 校验，不可信项目扩展被跳过，`skills_enabled = false` 时丢弃技能 |
-| `ui` | 描述符与 session 作用域 `ui://` 资源声明 | 协议描述符 + 文本回退；`ui://` authority 必须等于扩展 id；关闭/reload 时清理 |
+| `compaction_handler` | `AbiCompactionHandler`（请求/结果消息、trigger、instructions） | 受 `compaction:register` 门控；native 与 RPC 适配器支持（Lua `support_matrix()` 设为 `supports_compaction_handler = false` 并在加载时拒绝 `compaction:register`） |
+| `custom_points` | 针对宿主注册 `CustomPointDescriptor` 的 `CustomPointContribution` | 受 `hook:register` 及描述符 `required_capability` 门控；校验 `RESERVED_BUILTIN_EVENT_NAMES`、宿主注册表与 JSON Schema；经 `CompositeExtensionHost::dispatch_custom_point` 分发 |
+| `ui` | 描述符（含 `UiRenderSlots`）与 session 作用域 `ui://` 资源声明 | 协议描述符 + 文本回退；`ui://` authority 必须等于扩展 id；关闭/reload 时清理 |
 
 贡献校验在加载时完成：非空的工具/命令/middleware/RPC 名称、工具 `read_only` 一致性、`ui://` 归属、session mutation 的非空声明。缺少能力要求的贡献被拒绝，不会部分生效。
 
 ### 3.4 统一适配器契约
 
-所有运行时实现同一个异步 `RuntimeAdapter`：
+所有运行时实现同一个 `#[async_trait]` `RuntimeAdapter`：
 
 ```rust
+#[async_trait]
 pub trait RuntimeAdapter: Send + Sync {
     fn runtime_kind(&self) -> &str;
-    fn preview(&self, spec: &ExtensionLoadSpec) -> Result<AdapterPreview, ExtensionLoadError>;
-    fn load_generation(&self, spec: &ExtensionLoadSpec) -> Result<Box<dyn AdapterGeneration>, ExtensionLoadError>;
-    fn load_generation_with_scope(
+
+    fn support_matrix(&self) -> RuntimeSupportMatrix {
+        RuntimeSupportMatrix::full()
+    }
+
+    async fn preview(
         &self,
-        spec: &ExtensionLoadSpec,
-        scope: AbiExecutionScope,
-    ) -> Result<Box<dyn AdapterGeneration>, ExtensionLoadError>;
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+    ) -> Result<AdapterPreview, LoomError>;
+
+    async fn load_generation(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError>;
+
+    async fn load_generation_with_scope(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        _scope: &AbiExecutionScope,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError>;
+
+    async fn load_generation_with_leases(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        scope: &AbiExecutionScope,
+        _leases: &BTreeMap<String, CallLease>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError>;
 }
 ```
 
+- `support_matrix()` 返回机器可校验的 `RuntimeSupportMatrix`（`supported_hooks`、`supported_middlewares`、providers/resources/subagents/session_mutations/rpc_methods/compaction_handler/mcp_servers/custom_points 布尔标记与 `unsupported_capabilities`）。`CompositeExtensionHost` 在提交 generation 前按此矩阵校验能力、hook、middleware 与自定义点位，不支持项在加载期 fail closed。
 - `preview` 必须**惰性**：不调用生命周期、不产生副作用，服务路由是 deny-all；它只返回候选贡献与加载诊断。
-- `AdapterGeneration` 携带 `generation`、`contributions`、`load_errors`、活动 scope、`take_runtime_errors`、`dispatch_lifecycle`、`dispatch_bus` 与 `shutdown`。
-- 生命周期事件覆盖会话开始/关闭/恢复/fork/树导航、Agent 与 turn、模型、工具、`SystemPromptAssembled`、`AgentSettled`、`ExtensionInputResult`、`ModelComplete` 与 `Custom`。
-- 三种适配器共享同一能力模型、scope 语义与稳态自检；不支持的贡献/点位在握手时拒绝，不静默降级。
+- `AdapterGeneration` 携带 `generation`、`contributions`、`load_errors`、`set_active_scope` / `set_active_view`、`scoped_contributions`、`with_call_lease` / `with_call_leases`、`set_generation_leases`、`take_runtime_errors`、`dispatch_lifecycle` / `dispatch_lifecycle_with_leases`、`dispatch_bus` / `dispatch_bus_with_leases` 与 `shutdown`。
+- 生命周期事件覆盖会话开始/关闭/fork/树导航、Agent 与 turn、模型、工具、`SystemPromptAssembled`、`AgentSettled`、`ExtensionInputResult`、`ModelComplete`、`SubagentSpawned`/`SubagentProgress`/`SubagentEnded`、`BoardPosted`、`TimerFired`、`TaskSpawned`/`TaskProgress`/`TaskEnded` 与 `Custom`。
+- `CompositeExtensionHost::partition_and_validate` 在调用 `load_generation_with_leases` 之前对全部三种适配器统一执行 `AbiManifest::check_api_version(ABI_API_VERSION)`（声明时使用 `api_version_range`）。
+- 三种适配器共享同一能力模型、scope 语义与 `loom_ext::abi::wire` 决策契约；不支持的贡献/点位在加载/握手时拒绝，不静默降级。
 
 ### 3.5 世代（generation）
 
 `CompositeExtensionHost` 持有唯一的单调递增 generation 时钟。一次加载/重载产生一个**完整且不可变**的 generation：
 
-1. **Prepare（`prepare_reload`）。** 持有 `reload_lock` 的 `OwnedMutexGuard`，按 `manifest.runtime` 或 `default_runtime` 划分规格，计算候选能力授予（宿主支持且已同意时包含 `optional_requires`），暂存 `candidate_host_caps`，单次加载候选 generation（消除重复 `preview`），将暂存 UI 写入隔离在 `ScopedUiService`，并应用 `ReloadPolicy`。返回的 `PreparedReload` 携带候选 `&ExtensionContributionSet`，供运行时在修改活跃代次之前只读执行候选 `resource_discovery` hook、合并资源、选择 provider 并校验 agent 重建。
-2. **失败回滚（`abort_reload`）。** 提交前任一步失败（manifest、资源合并、provider 选择或 agent 重建）时，`abort_reload(prepared).await` 彻底终止候选 RPC 子进程与 Lua VM、撤销暂存 grants/leases/jobs/timers 并丢弃暂存 UI（同时由同步 `Drop` 撤销路由授权兜底）。**旧 generation、旧资源、旧 `host_capabilities` 与旧 UI 保持完好**，杜绝 split-brain，错误经 `Result` 向上返回。
-3. **Commit（`commit_reload`）。** 先 quiesce 旧 generation（`session_shutdown(Reload)`、排空总线、取消旧 job、清理旧 UI），再原子切换 router generation/grants、暂存 UI 表、贡献与 `ResourceSnapshotHandle`，执行延后的宿主回调（`on_reloaded`），并在提交完成后才分发 `session_start`。
+1. **Prepare（`prepare_reload` / `prepare_reload_inner`）。** 持有 `reload_lock` 的 `OwnedMutexGuard`，按 `manifest.runtime` 或 `default_runtime` **单次**发现与划分规格（消除重复 `preview + load`），校验 `manifest.validate()`、`manifest.check_api_version(ABI_API_VERSION)` 与 `RuntimeSupportMatrix`，计算候选能力授予（运行时与宿主均支持且已同意时包含 `optional_requires`），暂存 `candidate_host_caps` 与 `ScopedUiService`，经 `load_generation_with_leases` 单次加载候选 generation，集中执行贡献能力校验（`validate_contribution_capabilities` + `validate_custom_point_registry`）、包裹 `FilteredPointHook`、经 `set_generation_leases` / `with_call_leases` 签发代次级 lease，并应用 `ReloadPolicy`。返回的 `PreparedReload` 携带候选 `&ExtensionContributionSet`，供运行时在修改活跃代次之前只读执行候选 `resource_discovery` hook、合并资源、选择 provider、调用提交前 `on_reloaded` 并校验 agent 重建。
+2. **失败回滚（`abort_reload`）。** 提交前任一步失败（manifest、资源合并、provider 选择、`on_reloaded` 或 agent 重建）时，`abort_reload(prepared).await` 彻底终止候选 RPC 子进程与 Lua VM、撤销暂存 grants/leases/jobs/timers 并丢弃暂存 UI。`StagingRollbackGuard`（覆盖 `prepare_reload_inner` 期间的 await）与 `PreparedReload::drop` 均提供同步 `Drop` 兜底：撤销路由授权与 lease、取消候选定时器、丢弃暂存 UI，并在保持 reload 锁的同时异步关闭候选适配器。**旧 generation、旧资源、旧 `host_capabilities` 与旧 UI 保持完好**，杜绝 split-brain，错误经 `Result` 向上返回。
+3. **Commit（`commit_reload`）。** 先 quiesce 旧 generation（`session_shutdown(Reload)`、排空总线、取消旧 job 与旧定时器、清理旧 UI、关闭旧适配器）并撤销旧 lease，然后执行**零 `.await` 点的同步原子内存提交**：UI store 提交（`commit_generation_store`）、host capabilities 切换、`admission.set_extension_predicates(...)`、`router.sync_generation(...)` 与 `active` 快照切换。仅在内存提交完成后才执行异步 broker UI 通知（`apply_broker_plan`）、`session_start` 与已取消 job 通知。在 `loom-runtime` 中，提交前的 `on_reloaded` 不得修改实时宿主状态；提交后宿主状态更新统一在 `on_committed` 中执行。
 
 generation 时钟是唯一的失效判定依据：任何持有旧 generation 的回调、服务调用或 continuation 都以 `stale extension generation` 失败；迟到的总线事件、迟到的 job 结果与旧 UI 描述符不会作用到新 generation。取消与超时按 generation 与调用身份绑定（见 §4）。reload 触发源包括会话方法、`extension/reload`、REPL 边界，以及携带源指纹的 `ExtensionLoadPolicy`。
 
@@ -199,27 +238,29 @@ generation 时钟是唯一的失效判定依据：任何持有旧 generation 的
   -> 工具 A 申请审批并恢复后，旧回调仍可能拿着过期 scope 写会话
 ```
 
-目标契约与[执行上下文架构](execution-context.md)一致：
+执行契约与[执行上下文架构](execution-context.md)一致：
 
 - 每个 tool、hook、middleware、command 与 lifecycle 回调获得**显式的 per-call ABI 视图**与唯一 call identity；身份包含 `session_id`、`branch_id`、`agent_id`、`invocation_id`，操作级还包含 `operation_id` 与 `parent_operation_id`。
-- 扩展调用宿主服务时必须携带不透明 **`call_lease`**。宿主生成不可预测的 token，绑定 `(extension_id, generation, session_id, invocation_id, operation_id)`，在过期、取消或 teardown 前只接受该扩展使用。宿主据此恢复权威 invocation/operation，再执行 generation、能力、scope、取消与 deadline 检查。
-- 插件自报的 session ID、扩展 identity、权限声明或 scope 一律忽略；未知、不匹配或过期 lease fail closed。
-- 移除共享可变的 `active_scope`、"当前最深调用"启发式与 `AbiExecutionScope::root(...)` 回退。子 Agent 的所有扩展调用使用真实子 `session_id`，root 关系只通过 lineage 字段表达，不覆盖正在执行的会话身份。
+- 扩展调用宿主服务时携带不透明 **`CallLease`**，生产环境由 `CompositeHostBuilder::build()` 无条件启用（`router.set_require_call_leases(true)`）。宿主签发不可预测的 token，绑定 `(extension_id, generation, session_id, invocation_id, operation_id, scope)`，在过期、取消或撤销前只接受该扩展使用。`ScopedServiceRouter` 校验 lease 并以其中的权威 scope 覆盖 `call.scope`。
+- `StaticRustAdapter` 通过 task-local lease 作用域包装器（`static_lease_wrappers.rs` / `SCOPED_NATIVE_LEASES`）隔离并发原生调用，确保并发 scope 与自定义点位分发不会篡改或覆盖代次的长生命周期 `active_lease`。
+- 插件自报的 session ID、扩展 identity、权限声明或 scope 一律忽略；未知、不匹配或过期 lease 以 `ServiceError::LeaseInvalid`（`ErrorKind::Permission`，`details.code = "context_lease_expired"`）fail closed。
+- 子 Agent 的所有扩展调用使用真实子 `session_id`，root 关系只通过 lineage 字段表达，不覆盖正在执行的会话身份。
 - `cancel` 与剩余 `deadline` 跨 Lua/RPC 传播，不因适配器边界创建新 root；扩展回调不能绕过调用者的取消预算。
 
 ```rust
 pub struct ServiceCall {
-    pub extension_id: ExtensionId,
+    pub extension_id: String,
     pub generation: u64,
-    pub lease: CallLease, // 不透明；绑定 extension/generation/session/invocation/operation
+    pub scope: AbiExecutionScope,
+    pub cancel: CancellationToken,
     pub service: String,
     pub method: String,
-    pub params: serde_json::Value,
-    pub cancel: CancellationToken,
+    pub params: Value,
+    pub lease: Option<CallLease>, // 生产环境通过 router.set_require_call_leases(true) 强制要求
 }
 ```
 
-`ScopedServiceRouter` 是唯一门控点，按固定顺序执行：generation 匹配（`StaleGeneration`）→ 取消检查 → 服务存在 → 扩展 capability grant 与 `required_capability`（`CapabilityDenied`）→ scope 策略（`ScopeDenied`）→ 权威身份与 provenance 盖章（`source = extension:<id>`，`trust = untrusted`）→ `ui://` 所有权检查。对 `session_log.append_content` 与 `input_admission.request_input` 等写入类调用，宿主覆盖插件传入的来源信息，而不是信任它。
+`ScopedServiceRouter` 是唯一门控点，按固定顺序执行：匹配活跃或暂存 generation（`StaleGeneration`）→ 取消检查（`Cancelled`）→ `CallLease` 校验与权威 scope 覆盖（`LeaseInvalid`）→ 服务存在（`ServiceUnavailable`）→ 权威能力要求（`canonical_required_capability`）或 handler 的 `required_capability`，依次校验扩展授权（`CapabilityDenied`）与 `ScopePolicy`（`ScopeDenied`）→ 权威 provenance 盖章（`source = extension:<id>`，`trust = untrusted`）→ `ui://` 所有权检查（`OwnershipViolation`）。对 `session_log.append_content` 与 `input_admission.request_input` 等写入类调用，宿主覆盖插件传入的来源信息，而不是信任它。
 
 ---
 
@@ -230,31 +271,34 @@ pub struct ServiceCall {
 ### 5.1 Hooks
 
 - 五种 dispatch 语义由点位声明，不由注册时选择：`Notify` fail-open（记录并吞掉）；`Transform`/`Gate`/`Claim` 默认 fail-closed，按点契约显式声明的活性/回退边界例外（`turn.end`、`run.before_settle`、`compact.summary`）除外，这些例外可纳入连续失败熔断（quarantine）。`Around`（middleware）始终 fail-closed。
-- 点位目录闭合，按输入/运行边界、turn 与模型、工具、压缩、会话/子代理/任务/自定义、流式分组；新增 `model.attempt_start` / `model.attempt_end`（`loom-core`、`Notify`）、`task.spawned` / `task.progress` / `task.ended`（可选 `loom-tasks`、`Notify`，与 `subagent.*` 对称，禁用时零开销）、`turn.end`、`run.before_settle`/`run.settled`、`input.claim`、`compact.before|summary|after|failed`、`tool.progress`、`subagent.*` 与 `custom.emit`。
-- 注册携带 `{name, point, stage, matcher, timeout, once, scope}` 描述符；matcher 由宿主求值（不命中不跨 Lua/RPC）；注册形成快照计划，随 generation 原子替换；支持按项与按 scope 撤销。
+- 点位目录（`HookPoint`）闭合，按输入/运行边界、turn 与模型、工具、压缩、会话/子代理/任务/自定义、流式分组（`model.attempt_start` / `model.attempt_end`、`task.spawned` / `task.progress` / `task.ended`、`turn.end`、`run.before_settle`/`run.settled`、`input.claim`、`compact.before|summary|after|failed`、`tool.progress`、`subagent.*` 与 `custom.emit`）。
+- 单个 handler 使用 `HookContribution { hook, registration, points }` 注册，其中 `HookRegistration` 包含 `{ name, stage, once, timeout, scope, point }`——**没有 `matcher` 字段**。`FilteredPointHook` 在加载时包裹每个贡献的 hook，未声明的点位成为空操作，确保扩展无法在已声明点位与已校验数据面能力之外执行代码。
+- **声明式 settle 边界：**`Hook::before_settle(continuation_active)` 返回 `Result<Option<TurnEndAction>, LoomError>`。任何 `TurnControl::ForceContinue` 均必须携带非空（trim 后）`reason`（`TurnEndAction::validate_before_settle`）。settle 与 turn-end hook 可发出原子批次 `PendingBoundaryEntry`（`Custom` 或 `CustomMessage`，持久化前经 `validate_boundary_entries` 校验，单批上限 `MAX_BOUNDARY_ENTRIES_PER_BATCH = 32` 条、单条上限 `MAX_BOUNDARY_ENTRY_BYTES = 64 KiB`）。跨唤醒连续续跑受 `max_settled_wake_continuations` 限制（`DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS = 4`；设为 `0` 禁用唤醒续跑）。
+- **宿主注册自定义点位：**次级宿主保持 `HookPoint` 闭合，同时经 `CustomPointDescriptor`（`point`、`kind`：`GateFailClosed | TransformFailClosed | Notify`、可选 JSON Schema `input_schema`/`output_schema`、可选 `required_capability`、可选 `default_timeout_ms`）注册强类型扩展点。与 `HookPoint::ALL` 或 `RESERVED_BUILTIN_EVENT_NAMES` 冲突的名称在注册时拒绝。`CompositeExtensionHost::dispatch_custom_point` 校验 schema、执行 `once`/超时/取消与 per-call `CallLease` 隔离，Gate/Transform fail closed，`Notify` 记录并吞掉错误。
 - 每次分发有 per-handler 与共享两重 deadline；取消端到端贯通，RPC 在放弃调用时始终发送 `$/cancel`。
 - 熔断（quarantine）适用于 `Notify` 与显式声明为 `FailOpen` 的边界点（`turn.end`、`run.before_settle`、`compact.summary`）；`Gate` 与其他 fail-closed 点位永不熔断，fail-closed 点位上的畸形返回是 hook 错误。
 
 ### 5.2 Middleware
 
-- 环绕点位闭合为 `model_call`、`tool_call`、`compaction`、`system_prompt`；扩展 wire 通道（Lua/RPC）只能注册 `model_call`/`tool_call`，且 `max_next_calls = 1`。wire 上的 `tool_call` middleware 严格仅限调用前（`Proceed | ShortCircuit | Error`），不能改写已批准的工具参数或变异返回的工具结果；执行后的工具结果改写归属于 `tool.after`（进程内 Rust 宿主 middleware 如 `OutputBudgetMiddleware` 仍可包装 `ToolResult`）。流式模式显式（`passthrough`/`requires_complete_response`；`wrap_stream` 仅 Rust 宿主）。
-- `system_prompt` 与 `compaction` 的环绕保留给 Rust 宿主 middleware；宿主拥有 slot 顺序（`model_call`：`Media -> Retry -> Compaction -> Budget -> Extension`；`tool_call`：`OutputBudget -> Retry? -> Extension`；`compaction`：`Retry -> Extension`），扩展只进入扩展 slot/band，按 `(slot, stage, registration_seq)` 全序且注册顺序稳定。
+- 环绕点位目录（`MiddlewareKind::ALL`）为 `model_call`、`tool_call`、`compaction`、`system_prompt`。三种运行时适配器（Native、Lua 与 RPC）均声明支持全部 4 个 middleware 点位（`SUPPORTED_RPC_MIDDLEWARE_POINTS`）。
+- wire 上的 `tool_call` middleware（`ToolCallDecision`）严格仅限调用前（`Proceed | ShortCircuit | Error`），不能改写已批准的工具参数或变异返回的工具结果；执行后的工具结果改写归属于 `tool.after`（进程内 Rust 宿主 middleware 如 `OutputBudgetMiddleware` 仍可包装 `ToolResult`）。流式模式显式（`passthrough`/`requires_complete_response`；`wrap_stream` 仅 Rust 宿主）。
+- 宿主拥有 slot 顺序（`model_call`：`Media -> Retry -> Compaction -> Budget -> Extension`；`tool_call`：`OutputBudget -> Retry? -> Extension`；`compaction`：`Retry -> Extension`），扩展只进入扩展 slot/band，按 `(slot, stage, registration_seq)` 全序且注册顺序稳定。
 - `MiddlewareContext` 是指向活跃执行上下文（`ExecutionRef` / `ExecutionControl` / `ModelAttemptContext`）的轻量只读视图，附带点位元数据与 `Next` 调用预算——绝不复制 `cancel`、`deadline` 或 `attempt`。adopted-attempt 提交语义与 abandoned-attempt 记账明确；不允许改写执行身份；失败全部 fail-closed；产出 `MiddlewareReport`。
 
 ### 5.3 三种运行时共享一套 wire schema
 
-决策枚举与载荷类型是三个适配器逐字共享的 serde 契约：`ToolGate`、`ToolResultAction`、`TurnEndAction`、`Verdict` 等在所有运行时上产生逐字节一致的决策。RPC 只声明自己支持的点位与 middleware 点，握手时拒绝未支持项；Lua 与 RPC 的取消都绑定调用 id；Lua 中间件不得改写工具参数，RPC 补齐 `Block` 与复数键名等现有漂移。wire 通道采用严格单文档 JSON，不合规输出是错误，不自动提升为上下文。
+`loom_ext::abi::wire` 定义了由 Native、Lua 与 RPC 逐字共享的 serde 决策与载荷契约：`WireError`、`WireToolResult`、`ModelRequestPatch`、`ModelCallDecision`、`ToolCallDecision`、`WireToolSpec`、`WireToolCallPayload`、`WireModelSelectionAction`、`WireToolLoadoutPatch`、`WireSessionMutationDecision`、`ToolGate`、`ToolResultAction`、`TurnControl`、`TurnEndAction`、`Verdict`、`InputClaimOutcome`、`PendingBoundaryEntry` 与 `parse_tool_suspend_payload`。不支持的 hook、middleware 点位或能力在加载/握手时经 `RuntimeSupportMatrix` 拒绝。wire 通道采用严格单文档 JSON，不合规输出是错误，不自动提升为上下文。
 
 ### 5.4 能力分级
 
-在 `hook:register` / `middleware:register` 之上叠加数据面能力（目标契约）：
+在 `hook:register` 之上叠加数据面能力，加载时由 `validate_contribution_capabilities` 通过 `required_data_plane_capability(point)` 强制校验：
 
 | 能力 | 覆盖 |
 | :--- | :--- |
-| `context:read` | 接收会话内容的点：`context.*`、`model.*`、`turn.end`、`compact.*` |
-| `prompt:modify` | `prompt.assemble`、`context.inject` |
-| `model:request` | `model.request`，默认不授予（包括内嵌扩展） |
-| `tool:intercept` | `tool.before`、`tool.after`（不要求 `context:read`） |
+| `context:read` | `context.transform`、`context.inject`、`model.convert`、`model.response`、`compact.before`、`compact.summary`、`input.transform`、`input.claim` |
+| `prompt:modify` | `prompt.assemble` 与声明式 `prompt_sections` 贡献 |
+| `model:request` | `model.request`——**显式 opt-in**，不含于 `STANDARD_CAPABILITIES`（默认不授予，包括内嵌扩展） |
+| `tool:intercept` | `tool.before`、`tool.after`、`tool.loadout`（不要求 `context:read`） |
 
 项目层扩展还携带对脚本内容与注册参数计算的定义哈希；哈希变化重新触发信任审查，未审查的定义被跳过，交互与 headless 同等适用，并叠加在 `trust_project` 之上。
 
@@ -264,7 +308,7 @@ pub struct ServiceCall {
 
 ### 6.1 Capability 是授权、同意与归因，不是沙箱
 
-能力 token（如 `tool:register`、`session:write`、`session:read`、`state:write`、`turn:request`、`model:call`、`event:subscribe`、`event:publish`、`session:control`、`cache:read`、`cache:write`、`command:register`、`provider:register`、`hook:register`、`middleware:register`、`resource:register`、`skill:register`、`template:register`、`theme:register`、`subagent:register`、`ui:request`、`ui:resource`，以及宿主服务能力 `jobs:submit`/`jobs:cancel`/`jobs:read`、`turn:read`、`ui:descriptor`、`bus:drain`）表达三件事：
+能力 token（`tool:register`、`tool:execute`、`tools:read`、`tools:control`、`session:write`、`session:read`、`state:write`、`session:control`、`session:handoff`、`turn:request`、`turn:read`、`model:call`、`model:read`、`model:control`、`event:subscribe`、`event:publish`、`bus:drain`、`cache:read`、`cache:write`、`command:register`、`provider:register`、`hook:register`、`middleware:register`、`compaction:register`、`resource:register`、`skill:register`、`template:register`、`theme:register`、`subagent:register`、`subagent:control`、`board:read`、`board:write`、`timer:schedule`、`artifacts:read`、`artifacts:write`、`tasks:read`、`tasks:write`、`input:admit`、`ui:request`、`ui:resource`、`ui:descriptor`、`jobs:submit`/`jobs:cancel`/`jobs:read`、数据面 `context:read`、`prompt:modify`、`tool:intercept`，以及**显式 opt-in** 且不含于 `STANDARD_CAPABILITIES` 的 `model:request` 与 `mcp:register`）表达三件事：
 
 - **授权：**服务调用前检查 `required_capability`，缺失以 `ErrorKind::Permission` 拒绝；
 - **同意：**安装或升级时向用户展示新增能力，精确到 token 差集；
@@ -290,8 +334,8 @@ pub struct ServiceCall {
 ### 6.3 审批联动
 
 - `PermissionRequest` 携带扩展 identity、`extension_generation` 与 `ToolOrigin`；审批绑定所有参数改写与重新校验之后的规范参数摘要。
-- Hook 返回的 `Ask` 是确认挂起（`SuspensionRequest::ConfirmationRequired`），不是同步等待 broker；恢复时重新检查 generation、策略、参数摘要与一次性 grant。
-- 非工具特权动作（扩展 RPC 方法、特权命令、MCP 配置变更）通过同一权限服务，而不是绕过策略。
+- 持久工具挂起支持全部三种 `SuspensionRequest` 类型（`confirmation_required`、`credential_required`、`user_input`），使用宿主派生的 `interaction_id`（`suspend:<extension_id>:<operation_id>:<attempt>:<call_id>`）、可选有界 `checkpoint`（`MAX_SUSPEND_CHECKPOINT_BYTES = 64 KiB`）以及重入时的 `ToolResumeContext`。Lua 与 RPC 工具通过返回结构化 `{ suspend = { ... } }` 载荷触发挂起，并由 `loom_ext::abi::wire::parse_tool_suspend_payload` 校验。恢复时，三种类型都会重新校验 generation、策略、参数摘要与一次性授权。
+- 非工具特权动作（经 `invoke_extension_rpc` 分发的扩展 RPC 方法、特权命令、MCP 配置变更）通过能力与作用域校验或权限服务，而不是绕过策略。
 - 执行身份与来源由宿主盖章；模型参数、扩展载荷与客户端元数据不能提升身份或权限。
 
 ### 6.4 禁用开关
@@ -359,14 +403,21 @@ sequenceDiagram
 | 服务 | 归属 | 能力 | 语义 |
 | :--- | :--- | :--- | :--- |
 | `session_log` | `loom-runtime` | `session:read`、`session:write`、`state:write` | 以 `extension:<id>:<namespace>` 追加 `Custom` 条目、追加带 provenance 的内容、读写扩展状态快照、书签、读取消息与会话元数据；写入由宿主盖章 |
-| `session_control` | `loom-runtime` | `session:control` | 受控操作（compact/fork/switch/navigate_tree/rename/reload/shutdown）入队，重新校验扩展 generation 后应用；`is_idle`/`wait_for_idle` 带重入保护 |
-| `input_admission` | `loom-runtime` | `turn:request`、`turn:read` | 先持久化 `ExtensionInput`（untrusted provenance）再投递；准入闸门包括空输入、幂等、关闭/中断、后台工作、待处理用户输入、连续扩展 turn 上限、唤醒队列上限、活跃 turn 可抢占性；幂等 receipt 只缓存终态 |
-| `jobs` | `loom-runtime` | `jobs:submit`/`jobs:cancel`/`jobs:read`（可由宿主重映射） | 无工具模型补全、超时、取消、用量记账；`loom:jobs` 等命名空间下的 durable 记录（started/completed/failed/cancelled）经规范会话日志（`session-persistence.md`）提交，以**稳定的 `branch_id`** 保证幂等，且**绝不吞掉记录写入失败**；reload/fork 时取消；恢复时把被舍弃的活跃记录标为 `cancelled(reason=resumed)` |
-| `bus` | `loom-ext-host` | `event:publish`、`event:subscribe`、`bus:drain` | 有序、尽力而为、非持久；惰性单任务，FIFO 容量有界；`drain(generation, timeout)` 作为 reload barrier |
-| `cache` | `loom-ext-host` | `cache:read`、`cache:write` | 内存或 `<state_dir>/cache/extensions` 文件缓存，键含扩展 id，写入有界 |
+| `session_control` | `loom-runtime` | `session:control`、`session:handoff`（`handoff` 方法） | 受控操作（compact/fork/switch/navigate_tree/rename/reload/shutdown/handoff）入队，重新校验扩展 generation 后应用；`is_idle`/`wait_for_idle` 带重入保护 |
+| `input_admission` | `loom-ext-host` | `turn:request`、`turn:read`（`receipt`） | 先持久化 `ExtensionInput`（untrusted provenance）再投递；准入闸门及扩展贡献的 `InputAdmissionPredicate`；幂等 receipt 只缓存终态 |
 | `nested_tool` | `loom-runtime` | `tool:execute` | 嵌套工具深度与应用注册表由宿主权威维护；拒绝伪造祖先 call id；有界记录与取消 |
-| `ui` | `loom-runtime` | `ui:request`、`ui:resource` | 描述符与 `ui://` 资源按提案快照校验；每会话状态；generation 过期清理；broker 转发 |
-| `tasks`（目标） | `loom-tasks` | 宿主授予的任务能力 | 长时间后台任务经由 router + lease 访问；任务通知不可信、预算化；扩展 `JobService` 保持独立且不对模型可见 |
+| `ui` | `loom-ext-host` | `ui:request`、`ui:resource` | 描述符（含 `UiRenderSlots`）与 `ui://` 资源按提案快照校验；每会话状态；generation 过期清理；broker 转发 |
+| `bus` | `loom-ext-host` | `event:publish`、`bus:drain` | 有序、尽力而为、非持久；惰性单任务，FIFO 容量有界；`drain(generation, timeout)` 作为 reload barrier |
+| `cache` | `loom-ext-host` | `cache:read`、`cache:write` | 内存或 `<state_dir>/cache/extensions` 文件缓存，键含扩展 id，写入有界 |
+| `jobs` | `loom-ext-host` | `jobs:submit`/`jobs:cancel`/`jobs:read`（可由宿主重映射） | 无工具模型补全、超时、取消、用量记账；durable 记录（started/completed/failed/cancelled）经规范会话日志提交，以稳定 `branch_id` 保证幂等，且绝不吞掉记录写入失败；reload/fork 时取消 |
+| `subagent` | `loom-runtime` | `subagent:control` | 经 `ScopedServiceRouter` 门控的有界子代理生命周期控制（`spawn`、`stop`、`list` 等） |
+| `timer` | `loom-ext-host` | `timer:schedule` | 按 generation 隔离的惰性宿主定时器；旧代次定时器在 quiesce 时自动取消 |
+| `board` | `loom-runtime`（`collab` feature） | `board:read`、`board:write` | 共享协作看板；关闭 `collab` feature 时不装配 |
+| `artifacts` | `loom-runtime`（`collab` feature） | `artifacts:read`、`artifacts:write` | 命名里程碑产物；关闭 `collab` feature 时不装配 |
+| `tasks` | `loom-runtime` | `tasks:read`、`tasks:write` | 经 router + lease 访问的长期后台任务查询（`list` 等）与控制（`stop`、`cancel`、`send_input`）；与扩展 `JobService` 保持独立 |
+| `tool_catalog` | `loom-runtime` | `tools:read` | 检查会话的活跃工具目录、元数据与生效 loadout |
+| `tool_control` | `loom-runtime` | `tools:control` | 收窄或调优会话工具声明（`get_state`、隐藏声明、描述覆盖） |
+| `model_control` | `loom-runtime` | `model:read`、`model:control` | 查询当前模型、thinking 等级、上下文用量与模型目录（`get_model`、`get_thinking_level`、`get_context_usage`、`list_models`），以及切换模型/thinking 等级（`set_model`、`set_thinking_level`） |
 
 `ExtensionHostSpec` 决定适配器、默认运行时、自定义源、自定义服务、job 日志命名空间、reload 策略与附加能力；`RuntimeExtensionController` 把上述服务装配进 `ScopedServiceRouter`。自定义宿主可以只注入部分服务，缺失的服务调用确定性 fail closed。
 
@@ -383,7 +434,7 @@ sequenceDiagram
 ### 8.3 与上下文工程、后台任务、工具/技能/MCP、子代理的交点
 
 - **上下文工程**（[context-engineering](context-engineering.md)）：扩展 `request_context` 进入 `S3` 的 `ephemeral_tail`，受 `S3BudgetGate` 约束；`ContextItem` 携带 `priority`、`dedupe_key`、`estimated_tokens`（Lua 侧需补齐这些字段）；扩展贡献内容一律以 `untrusted` provenance 经 `ProvenanceFormatter` 转义包裹；大内容通过 `ContextHandle` 与 `context_read`/`context_search` 传递；子侧由 `ScopedHandleReader`（由 `main` 上的 `ScopedBlobStore` 演进而来）限制可读 handle；延迟/MCP 工具的首次激活尾部追加而不打开新的 `ContextEpoch`，而扩展 reload 或活跃工具移除/变更/撤销会打开新的 `ContextEpoch`。
-- **后台任务**（[background-tasks](background-tasks.md)）：新增独立的可选 `loom-tasks` crate，不属于 `loom-ext-host` 或 `loom-subagent`；扩展的 `JobService` 仅服务扩展回调且不对模型暴露；需要长任务的扩展通过能力授予与 lease 访问 task 服务；任务生命周期 hook（`task.spawned` / `task.progress` / `task.ended`）仅 `Notify`，禁用时零开销；持久化的 `TaskNotification` 条目留在 `S2`（6,000 字符返回预算 + `BlobStore` 溢出 + `untrusted` provenance + 排除在 microcompact 批量逐出之外），而实时运行中任务状态摘要使用临时的 600-token `S3` 外部子预算。
+- **后台任务**（[background-tasks](background-tasks.md)）：`tasks` ABI 宿主服务位于 `loom-runtime`（`tasks:read` / `tasks:write`），不属于 `loom-ext-host` 或 `loom-subagent`；扩展的 `JobService` 仅服务扩展回调且不对模型暴露；需要长任务的扩展通过能力授予与 lease 访问 `tasks` 服务；任务生命周期 hook（`task.spawned` / `task.progress` / `task.ended`）仅 `Notify`，禁用时零开销。
 - **工具、技能与 MCP**（[tools-skills-mcp](tools-skills-mcp.md)）：工具目录是真相，per-turn `ToolLoadout` 只收窄或激活；扩展/包工具只是目录的一类来源；`ToolOrigin` 宿主盖章；同名替换/禁用受 `ToolOverlayPolicy` 约束；技能是指示而非权限，从不授予能力；第三方描述与说明按不可信截断；MCP `readOnlyHint` 等注解只有配置信任标注时才可采信；MCP prompts/sampling/elicitation 只能由显式集成审批/挂起的扩展进入。将 `loom-mcp` 升级至 **MCP 2026-07-28 无状态协议**（`server/discover`、MRTR、`subscriptions/listen`、`ttlMs`/`cacheScope`）属于 **Deferred / Future Track**（[系统优化计划 §6](system-optimization-plan.md#6-延后--未来轨道)）。
 - **子代理**（[subagent](subagent.md)）：定义来源按 `builtin < extension/package < user < project` 合并，项目/包定义受信任与同意约束；子扩展调用使用真实子会话 id，子 scope 默认拒绝；委派通过 `ChildContextManifest`、`ChildExecutionSpec` 与 `ChildReturnEnvelope` 显式交接；父级取消链接前台子操作，后台子工作绑定 session/host 生命周期；禁用开关仍优先。
 
@@ -468,15 +519,15 @@ sequenceDiagram
 
 ### 11.1 Native、Lua 与 RPC
 
-- **Native Rust**：编译期 `NativeExtension` 通过 `StaticRustAdapter` 注册，接收类型化 context；加载时校验 manifest、必需与 `optional_requires` 能力授予、同意、贡献与工具只读一致性。内置能力经宿主 `BuiltinPolicy` 参与替换/禁用；将 `loom-coding-agent` 内置贡献体经 `StaticRustAdapter` 迁入 `NativeExtension` 属于 **Deferred / Future Track**（[系统优化计划 §6](system-optimization-plan.md#6-延后--未来轨道)）。
-- **Lua**：每扩展独立 OS 线程 + current-thread Tokio runtime + `LocalSet` + 独立 `mlua::Lua` VM，无共享可变全局；指令计数 hook 执行 deadline/shutdown/cancel；宿主服务桥把调用投递到 actor mailbox 并在剩余 deadline 内等待；入口路径拒绝符号链接与逃逸；`runtime` 必须缺省或为 `lua`，`api_version` 必须精确匹配；纯资源包（无 `entry` 且无 `runtime`）被 Lua 发现与 `LuaPackageValidator` 跳过；尊重 `optional_requires` 授权；`loom.register_skill` 支持对齐的技能元数据（`license`、`compatibility`、`metadata`、`allowed_tools`、`disable_model_invocation`、`disable_slash_command`、`virtual_resources`）；发现顺序为用户 `<config_dir>/extensions`、受信项目扩展目录与显式包目录，松散 `.lua` 文件获得宿主全部能力并合成 manifest（仅开发场景）；`depends_on`/`order` 存在时拓扑排序。
-- **RPC**：`manifest.runtime_config` 解析启动规格（命令、参数、环境、cwd、消息/超时/启动/关闭/stderr 上限）；宿主到扩展走 `initialize`（协议版本、扩展 id、generation、能力、config、workspace、scope、preview）与 `tool/call`、`command/call`、`hook/call`、`middleware/model_call`、`middleware/tool_call`、`rpc/call`、`lifecycle/notify`、`bus/deliver`、`shutdown`；扩展回宿主走 `service/invoke`（宿主忽略插件提供的 scope/identity，从调用表恢复权威值）、`tool/progress`、`log`、`notify`。`AbiInitializeResult` 声明 tools、commands、hooks（`SUPPORTED_RPC_HOOKS` 共 10 个 hook，含 `resource_discovery`）、middleware（`model_call`、`tool_call`）、静态 `resources`（`RpcResourceSpec`，含对齐技能元数据与上限 64 条 / 64 KiB 的 `virtual_resources`）、自定义 RPC 方法与总线事件；所有非空贡献均执行能力检查（资源要求 `skill:register`/`template:register`/`theme:register` 或 `resource:register`，`resource_discovery` 要求 `hook:register`），不支持的点位在握手时拒绝。
+- **Native Rust**：编译期 `NativeExtension` 通过 `StaticRustAdapter`（`support_matrix() = RuntimeSupportMatrix::full()`）注册，接收类型化 context；并发调用通过 task-local 包装器（`static_lease_wrappers.rs`）隔离 per-call lease。加载时校验 manifest、`api_version_range`、必需与 `optional_requires` 能力授予、同意、贡献、数据面 hook 能力与工具只读一致性。内置能力经宿主 `BuiltinPolicy` 参与替换/禁用；将 `loom-coding-agent` 剩余内置贡献体经 `StaticRustAdapter` 迁入 `NativeExtension` 属于 **Deferred / Future Track**（[系统优化计划 §6](system-optimization-plan.md#6-延后--未来轨道)）。注：Plan Mode 已作为纯 `NativeExtension` 位于 `loom-coding-agent/src/builtins/plan_ext/`。
+- **Lua**：每扩展独立 OS 线程 + current-thread Tokio runtime + `LocalSet` + 独立 `mlua::Lua` VM，无共享可变全局；指令计数 hook 执行 deadline/shutdown/cancel；宿主服务桥把调用投递到 actor mailbox 并在剩余 deadline 内等待；入口路径拒绝符号链接与逃逸；`runtime` 必须缺省或为 `lua`，`api_version` 经 `AbiManifest::check_api_version` 校验。`LuaRuntimeAdapter::support_matrix()` 启用全部 4 个 middleware 点位（`model_call`、`tool_call`、`compaction`、`system_prompt`）、完整 hooks（`InputTransform`、`InputClaim`、`ContextTransform`、`ModelConvert`、`ModelRequest`、`ModelResponse`、`ToolBefore`、`ToolAfter`、`TurnEnd`、`RunBeforeSettle`、`CompactBefore`、`CompactSummary`、`PromptAssemble`、`ContextInject`、`ToolLoadout`、`ModelSelect`、`ModelThinking`、`ModelHeaders` 及所有 `Notify` 点位）、`tool_groups`、`prompt_sections`、`mcp_servers`、`custom_points`、`providers`、`resources`、`subagents`、`session_mutations`、`rpc_methods`、`command/complete` 与结构化 `{ suspend = ... }` 返回，同时设置 `supports_compaction_handler: false` 并在加载时拒绝 `compaction:register`。纯资源包（无 `entry` 且无 `runtime`）被 Lua 发现与 `LuaPackageValidator` 跳过；尊重 `optional_requires` 授权；`loom.register_skill` 支持对齐的技能元数据（`license`、`compatibility`、`metadata`、`allowed_tools`、`disable_model_invocation`、`disable_slash_command`、`virtual_resources`）。
+- **RPC**：`manifest.runtime_config` 解析启动规格（命令、参数、环境、cwd、消息/超时/启动/关闭/stderr 上限）；宿主到扩展走 `initialize`（协议版本、扩展 id、generation、能力、config、workspace、scope、preview）与 `tool/call`、`command/call`、`hook/call`、`middleware/*`、`rpc/call`、`lifecycle/notify`、`bus/deliver`、`shutdown`；扩展回宿主走 `service/invoke`（宿主忽略插件提供的 scope/identity，从 `CallLease` 恢复权威值）、`tool/progress`、`log`、`notify`。`AbiInitializeResult` 声明 tools、`tool_groups`、`prompt_sections`、`mcp_servers`、commands（含补全支持）、hooks（`SUPPORTED_RPC_HOOKS` 共 20 个 hook，含 `resource_discovery`、`claim_input`、`before_settle`、`compact_before`、`compact_summary`、`tool_loadout`、`on_system_prompt`、`model_select`、`thinking_select`、`provider_headers`）、全部 4 个 middleware 点位（`SUPPORTED_RPC_MIDDLEWARE_POINTS`：`model_call`、`tool_call`、`compaction`、`system_prompt`）、`compaction_handler`、`custom_points`、静态 `resources`（`RpcResourceSpec`，含对齐技能元数据与上限 64 条 / 64 KiB 的 `virtual_resources`）、`subagents`、`session_mutations`、自定义 RPC 方法与总线事件；所有非空贡献均按 `RuntimeSupportMatrix` 与有效授权执行能力检查，不支持的点位在加载/握手时拒绝。
 
 ### 11.2 版本与协议
 
 - `ABI_API_VERSION = 1`、`PROTOCOL_VERSION = 1`、lockfile 版本 1；未发布的线协议变更原地修订，不提升版本；已发布后只做加法（可选字段）。
-- `api_version` 与 `host_compat` 必须在三种适配器上一致执行；当前 native 适配器未校验版本范围，需补齐。
-- 协议层扩展与资源面：`resource/reload`（不依赖 `BackendCapabilities::extensions`）、`extension/list`、`extension/reload`（返回 `{reloaded, diagnostics}` 并向上暴露错误而非吞掉）、`extension/ui/show|update|close|resolve`、动态 `ext/<id>/<method>`、会话作用域的 `ui://` 资源、`SessionEvent::ExtensionState`、transient `SessionEvent::CommandsChanged` 与快照重放；方法能力门控由 `BackendCapabilities` 协商。特权扩展方法需要执行身份与权限服务参与，而不是绕过策略。
+- `api_version`（`api_version_range`）与 `host_compat` 由 `CompositeExtensionHost::partition_and_validate` 在三种适配器上统一执行（`AbiManifest::check_api_version(ABI_API_VERSION)`）。
+- 协议层扩展与资源面：`resource/reload`（不依赖 `BackendCapabilities::extensions`）、`command/complete`（`CommandCompleteParams` / `CommandCompleteResult`、`CommandInfo.has_completions`、`CommandInfo.keybinding_hint`）、`extension/list`、`extension/reload`（返回 `{reloaded, diagnostics}` 并向上暴露错误而非吞掉）、`extension/ui/show|update|close|resolve`、`ThemeDescriptor`（`Snapshot.themes`、transient `SessionEvent::ThemesChanged`）、`UiRenderSlots`、`Snapshot.pending_ui_prompt_count` / transient `SessionEvent::UiPromptStateChanged`、持久化 `SuspensionRecord` 暴露于 `Snapshot.pending_interactions`（经 `interaction/resolve` 恢复）、动态 `ext/<id>/<method>`、会话作用域的 `ui://` 资源、`SessionEvent::ExtensionState`、transient `SessionEvent::CommandsChanged` 与快照重放；方法能力门控由 `BackendCapabilities` 协商。特权扩展方法经 `invoke_extension_rpc` 执行身份、能力与作用域校验。
 - 扩展 UUID 与资源清理随会话关闭、reload 或 fork 执行；描述符与资源按会话隔离，跨扩展 `ui://` 写入被拒绝。
 
 ### 11.3 次级宿主与可组合性
@@ -535,16 +586,15 @@ sequenceDiagram
 
 ---
 
-## 14. 实施顺序与验证策略
+## 14. 实施状态与验证策略
 
-每项行为变更都先加入会失败的回归测试，并附次级宿主证明：
+微内核扩展补全的核心契约已全部落地，并配有回归测试与次级宿主证明：
 
-1. **共享决策与能力分级。** 统一 Rust/Lua/RPC 的 hook 与 middleware serde 决策 schema；补齐数据面能力 token 与检查；补齐剩余 RPC 对齐项（`subagent`/`session-mutation` 与 `Block`，在已落地的 `resource_discovery` hook、静态 `resources`、`tool_call` middleware 与 `$/cancel` 基础上推进）；三种适配器统一执行 `api_version`/`host_compat`。
-2. **Per-call lease。** 在 `ServiceCall` 与适配器协议中引入不透明 lease 与显式 per-call 视图，替换 Lua `bound_scope`/RPC `active_scope` 与最深调用启发式，移除 root scope 回退。
-3. **目录代次与 `ContextEpoch`。** 在 C9 下，延迟/MCP 工具的首次激活尾部追加而不打开新的 `ContextEpoch`；reload、卸载、MCP 移除与任意活跃工具移除/变更/撤销提升 `catalog_generation` 并打开新 epoch；在途 turn 捕获 generation。
-4. **能力目录与 job 持久化。** 把 `bus:drain`、`ui:descriptor`、`turn:read` 与 `jobs:*` 纳入统一能力目录（在已落地的 `theme:register`、`PreparedReload` 回滚与 `extension/reload` 错误暴露基础上推进）；确保扩展 job 使用稳定的 `branch_id` 保证幂等，且绝不吞掉记录写入失败。
-5. **新服务接线。** 接入可选的 `loom-tasks` 任务服务（router + lease + 能力授予）与 `task.*` hooks；扩展 RPC 方法与特权命令走权限服务；Lua `request_context` 暴露 `ContextItem` 元数据；接入 `ChildExecutionSpec` 与返回信封。
-6. **文档与漂移清理。** 更新仍描述微内核前 API 的 `architecture.md`/README 段落，补上或移除不存在的测试引用，校准 proposed/implemented 状态标记。
+1. **共享决策、支持矩阵与能力分级（已落地）。** `loom_ext::abi::wire` 决策契约在 Rust/Lua/RPC 间共享；数据面能力（`context:read`、`prompt:modify`、opt-in `model:request`、`tool:intercept`）与 opt-in `mcp:register` 在加载期强制校验；`RuntimeSupportMatrix` 在激活前拒绝不支持的 hook/middleware/能力；`AbiManifest::check_api_version` 在全部三种适配器上统一执行。
+2. **Per-call lease 与 task-local 隔离（已落地）。** `CompositeHostBuilder::build()` 无条件启用 `router.set_require_call_leases(true)`；`ServiceCall` 携带 `lease: Option<CallLease>`；`StaticRustAdapter` 通过 task-local lease 包装器（`static_lease_wrappers.rs`）隔离并发原生调用。
+3. **单次加载三阶段原子 reload 与目录代次（已落地）。** `prepare_reload_inner` 单次加载候选而不重复 `preview + load`；`commit_reload` 先执行同步原子内存提交再发异步 broker 通知与 `SessionStart`；`on_reloaded` 在提交前调用、`on_committed` 在提交后调用；reload/撤销提升 `catalog_generation` 并打开新 `ContextEpoch`。
+4. **三运行时对齐与 16 个标准宿主服务（已落地）。** Native、Lua 与 RPC 共享 hooks、全部 4 个 middleware 点位、`ext/<id>/<method>` 原子分发、`tool_groups`、`prompt_sections`、`mcp_servers`、`custom_points`、`command/complete` 以及结构化 `{ suspend = ... }` 工具挂起。标准服务涵盖 `session_log`、`session_control`（含 `handoff`）、`input_admission`、`nested_tool`、`ui`、`bus`、`cache`、`jobs`、`subagent`、`timer`、`board`、`artifacts`、`tasks`、`tool_catalog`、`tool_control` 与 `model_control`。
+5. **持久挂起、settle 边界、自定义点位与资源（已落地）。** `ToolResumeContext` + 64 KiB 有界 `checkpoint` + 宿主派生 `interaction_id`；`Hook::before_settle` + `ForceContinue` 强制 `reason` + 原子 `PendingBoundaryEntry` 批次 + 跨唤醒 `max_settled_wake_continuations` 预算；`CustomPointDescriptor` + `RESERVED_BUILTIN_EVENT_NAMES` + JSON Schema 校验 + `dispatch_custom_point`；`ThemeDescriptor` 与 `ResourceKind::Custom`（`ResourceSet.custom`，支持 `ResourceFilterSet`）。
 
 **Deferred / Future Track**（[系统优化计划 §6](system-optimization-plan.md#6-延后--未来轨道)）：
 
@@ -571,7 +621,7 @@ sequenceDiagram
 3. **Lua 进程内受信，RPC 作为可选进程外边界。** 保留脚本开发体验与低延迟；不把 RPC 包装成安全沙箱，也不重复实现 Claude Code 式 shell hook 运行时。
 4. **声明式包，无安装期代码。** 放弃安装脚本的便利，换取可静态校验、可回滚、可精确同意；构建步骤留给包作者的外部发布流程。
 5. **不可变 generation + 三阶段原子 reload，而不是原地热替换。** 旧回调与在途 turn 可能失败而不是看到混合状态，换来可推理的失效语义与确定性 bus drain。
-6. **闭合决策目录 + 类型化 serde 枚举 + 宿主求值 matcher。** 拒绝任意表达式语言与退出码协议，换取跨运行时一致、可测试且不 fail-open 的拦截。
+6. **闭合决策目录 + 类型化 serde 枚举 + 显式点位声明。** 拒绝任意表达式语言与退出码协议，换取跨运行时一致、可测试且不 fail-open 的拦截（`HookContribution` + `FilteredPointHook`；无 `matcher` 字段）。
 7. **宿主拥有 builtin 策略、slot 顺序与能力目录。** 扩展不能覆盖宿主的执行顺序与信任决策；内置能力通过同一 ABI 参与替换/禁用，但替换规则由宿主声明。
 8. **可移植包格式作为导入层，而不是第二套运行时 *（Deferred / Future Track）*。** 后续加入时，Agent Plugins/Agent Skills/MCP 导入统一归一到本仓库的 manifest、资源与贡献模型，而不新增第二套运行时。
 9. **显式 per-call 身份与 lease，而不是 ambient scope。** 签名与传递成本更高，但并发、子代理、重载与重启下的归因不会漂移。
