@@ -506,6 +506,16 @@ pub const SNAPSHOT_MESSAGE_LIMIT: usize = 200;
 /// newest page of the projected client transcript (bounded to
 /// [`SNAPSHOT_MESSAGE_LIMIT`] persisted messages plus pending synthesized user
 /// messages); pending interactions must be resolved via `interaction/resolve`.
+/// UI theme metadata and semantic palette payload advertised by a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeDescriptor {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub session_id: String,
@@ -562,6 +572,9 @@ pub struct Snapshot {
     /// Optional rich resource declarations when the client supports them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_resources: Vec<crate::ui_descriptors::UiResourceDeclaration>,
+    /// Available UI themes advertised by the session host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub themes: Vec<ThemeDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

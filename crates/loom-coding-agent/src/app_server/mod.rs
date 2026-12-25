@@ -19,7 +19,7 @@ use loom_core::{
 };
 use loom_protocol::results::{
     CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo,
-    ResourceReloadResult,
+    ResourceReloadResult, ThemeDescriptor,
 };
 use loom_protocol::subsession::SubsessionDescriptor;
 use loom_protocol::triggers::TriggerGroup;
@@ -253,6 +253,10 @@ impl SessionBackend for CodingSessionBackend {
 
     fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
         self.session.runtime_backend().ui_resources()
+    }
+
+    fn themes(&self) -> Vec<ThemeDescriptor> {
+        self.session.runtime_backend().themes()
     }
 
     async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {

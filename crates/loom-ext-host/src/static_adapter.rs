@@ -12,10 +12,10 @@ use async_trait::async_trait;
 use loom_core::LoomError;
 use loom_ext::abi::{
     AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview, BusEnvelope,
-    ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
-    ExtensionOrigin, HostServiceRouter, LifecycleEvent, RESOURCE_REGISTER, ResourceKind,
-    RuntimeAdapter, SKILL_REGISTER, ServiceCall, ServiceError, TEMPLATE_REGISTER, THEME_REGISTER,
-    validate_tool_read_only_consistency,
+    COMPACTION_REGISTER, ExtensionContribution, ExtensionContributionSet, ExtensionLoadError,
+    ExtensionLoadSpec, ExtensionOrigin, HostServiceRouter, LifecycleEvent, RESOURCE_REGISTER,
+    ResourceKind, RuntimeAdapter, SKILL_REGISTER, ServiceCall, ServiceError, TEMPLATE_REGISTER,
+    THEME_REGISTER, validate_tool_read_only_consistency,
 };
 use serde_json::Value;
 use tracing::warn;
@@ -323,6 +323,13 @@ impl StaticRustAdapter {
             ExtensionLoadError::new(spec.id.clone(), NATIVE_RUNTIME_KIND, err.message)
         })?;
         validate_resource_capabilities(&spec.id, &contribution, &grants)?;
+        if contribution.compaction_handler.is_some() && !grants.contains(COMPACTION_REGISTER) {
+            return Err(ExtensionLoadError::new(
+                spec.id.clone(),
+                NATIVE_RUNTIME_KIND,
+                format!("compaction handler requires capability `{COMPACTION_REGISTER}`"),
+            ));
+        }
 
         Ok((ext, contribution))
     }

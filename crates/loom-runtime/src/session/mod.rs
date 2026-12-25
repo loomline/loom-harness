@@ -20,7 +20,7 @@ pub mod recovery;
 pub mod reload;
 pub mod resources;
 pub mod seams;
-mod selection;
+pub(crate) mod selection;
 pub mod skills;
 pub mod steer;
 pub mod turn;
@@ -61,7 +61,10 @@ use crate::mcp::{McpManager, McpServerStatus};
 use crate::paths::SessionPaths;
 use crate::services::{SessionOptions, SessionServices};
 
-use build::{PromptCapture, session_scope, tool_names_from_definitions};
+use build::{
+    PromptCapture, collect_custom_permission_modes, is_allowed_permission_mode, session_scope,
+    tool_names_from_definitions,
+};
 
 pub use activation::{TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE};
 pub use commands::{
@@ -152,7 +155,12 @@ pub struct RuntimeSession {
     pub(crate) composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
     #[cfg(feature = "extensions")]
     pub(crate) extension_spec: Option<ExtensionHostSpec>,
+    #[cfg(feature = "extensions")]
+    pub(crate) owns_extension_host: bool,
     pub(crate) session_id_shared: Arc<Mutex<String>>,
+    pub(crate) live_state: extensions::LiveSessionState,
+    #[cfg(all(feature = "extensions", feature = "tasks"))]
+    pub(crate) task_observer_guard: Option<loom_tasks::TaskObserverGuard>,
     #[cfg(feature = "app-server")]
     pub(crate) extension_ui_slot: ExtensionUiSlot,
     pub(crate) user_input_slot: Arc<Mutex<Option<Arc<dyn loom_core::UserInputBroker>>>>,
@@ -338,17 +346,24 @@ impl RuntimeSession {
             extension_ui_slot: &extension_ui_slot,
             resources,
             scope: initial_scope.clone(),
+            #[cfg(feature = "extensions")]
+            start_reason: if initial_entries {
+                loom_ext::abi::SessionStartReason::Initial
+            } else {
+                loom_ext::abi::SessionStartReason::Resume
+            },
             hooks: &hooks,
         })?;
         let resources = loaded.resources;
         let package_subagents = loaded.subagents;
         let extension_errors = loaded.extension_errors;
         #[cfg(feature = "extensions")]
-        let extension_controller = loaded.controller;
-        #[cfg(feature = "extensions")]
-        let composite_host = loaded.composite_host;
-        #[cfg(feature = "extensions")]
-        let extension_spec = loaded.spec;
+        let (extension_controller, composite_host, extension_spec, owns_extension_host) = (
+            loaded.controller,
+            loaded.composite_host,
+            loaded.spec,
+            loaded.owns_extension_host,
+        );
         #[cfg(feature = "extensions")]
         let mut catalog = catalog;
         #[cfg(feature = "extensions")]
@@ -519,6 +534,12 @@ impl RuntimeSession {
         if let Some(controller) = &extension_controller {
             steer_router.set_pending_flag(Some(controller.admitter.local_user_pending_flag()));
         }
+        let live_state = extensions::LiveSessionState::new(
+            &config,
+            &resolved,
+            &permission_mode,
+            &HookRegistry::new(),
+        );
         let mut session = Self {
             workspace,
             config,
@@ -557,7 +578,12 @@ impl RuntimeSession {
             composite_host,
             #[cfg(feature = "extensions")]
             extension_spec,
+            #[cfg(feature = "extensions")]
+            owns_extension_host,
             session_id_shared,
+            live_state,
+            #[cfg(all(feature = "extensions", feature = "tasks"))]
+            task_observer_guard: None,
             #[cfg(feature = "app-server")]
             extension_ui_slot,
             user_input_slot,
@@ -598,6 +624,8 @@ impl RuntimeSession {
             session.activated_tools = tools;
         }
         session.rebuild_agent()?;
+        #[cfg(all(feature = "extensions", feature = "tasks"))]
+        session.install_task_lifecycle_bridge();
         session.last_command_list = session.command_infos();
         if initial_entries {
             let definitions = session.toolkit.active_definitions();
@@ -977,14 +1005,10 @@ impl RuntimeSession {
         if let Some(registry) = &self.task_registry {
             registry.shutdown_session(&self.session_id);
         }
+        #[cfg(all(feature = "extensions", feature = "tasks"))]
+        self.task_observer_guard.take();
         #[cfg(feature = "extensions")]
-        if let Some(controller) = &self.extension_controller {
-            let session_id = self.session_id.clone();
-            let controller = Arc::clone(controller);
-            crate::extensions::spec::block_on_runtime(async move {
-                controller.clear_session(&session_id).await;
-            });
-        }
+        self.shutdown_extensions();
         if let Some(hook) = &self.hook_config.background_input_hook {
             hook.shutdown();
         }
@@ -1008,30 +1032,6 @@ type PreparedConstruction = (
     Vec<PermissionRule>,
     ModelCatalog,
 );
-
-pub(crate) fn collect_custom_permission_modes(
-    services: &SessionServices,
-    hooks: &RuntimeHooks,
-) -> Vec<String> {
-    let mut modes = Vec::new();
-    for mode in services
-        .custom_permission_modes()
-        .iter()
-        .chain(hooks.custom_permission_modes.iter())
-    {
-        let trimmed = mode.trim();
-        if !trimmed.is_empty() && !modes.iter().any(|existing: &String| existing == trimmed) {
-            modes.push(trimmed.to_string());
-        }
-    }
-    modes
-}
-
-pub(crate) fn is_allowed_permission_mode(mode: &str, custom_modes: &[String]) -> bool {
-    let trimmed = mode.trim();
-    PermissionMode::BUILTIN_MODES.contains(&trimmed)
-        || custom_modes.iter().any(|custom| custom.trim() == trimmed)
-}
 
 pub(crate) fn prepare_construction(
     config: &RuntimeConfig,

@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
+use loom_app_client::ThemeDescriptor;
 use ratatui::style::{Color, Modifier, Style};
+use serde_json::Value;
 
 /// How the theme should be chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -212,6 +214,203 @@ impl Theme {
             },
         }
     }
+
+    /// Overlay semantic colors from a theme descriptor's JSON payload onto
+    /// `fallback` (or `base`: `"dark"`/`"light"` when specified), ignoring
+    /// missing or malformed fields gracefully.
+    pub fn from_descriptor_data(data: &Value, fallback: Self) -> Self {
+        let mut theme = match data
+            .get("base")
+            .and_then(Value::as_str)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("dark") => Self::dark(),
+            Some("light") => Self::light(),
+            _ => fallback,
+        };
+        let Some(obj) = data.as_object() else {
+            return theme;
+        };
+        let nested = obj.get("colors").and_then(Value::as_object);
+        let lookup = |keys: &[&str]| -> Option<Color> {
+            for key in keys {
+                if let Some(color) = obj.get(*key).and_then(Value::as_str).and_then(parse_color) {
+                    return Some(color);
+                }
+                if let Some(color) = nested
+                    .and_then(|map| map.get(*key))
+                    .and_then(Value::as_str)
+                    .and_then(parse_color)
+                {
+                    return Some(color);
+                }
+            }
+            None
+        };
+
+        if let Some(c) = lookup(&["fg", "foreground"]) {
+            theme.base = theme.base.fg(c);
+        }
+        if let Some(c) = lookup(&["bg", "background"]) {
+            theme.base = theme.base.bg(c);
+        }
+        if let Some(c) = lookup(&["surface"]) {
+            theme.code_block = theme.code_block.bg(c);
+            theme.code_inline = theme.code_inline.bg(c);
+            theme.selection = theme.selection.bg(c);
+        }
+        if let Some(c) = lookup(&["muted", "dim"]) {
+            theme.dim = theme.dim.fg(c);
+        }
+        if let Some(c) = lookup(&["accent"]) {
+            theme.accent = theme.accent.fg(c);
+        }
+        if let Some(c) = lookup(&["user"]) {
+            theme.user = theme.user.fg(c);
+        }
+        if let Some(c) = lookup(&["assistant"]) {
+            theme.assistant = theme.assistant.fg(c);
+        }
+        if let Some(c) = lookup(&["thinking"]) {
+            theme.thinking = theme.thinking.fg(c);
+        }
+        if let Some(c) = lookup(&["tool"]) {
+            theme.tool = theme.tool.fg(c);
+        }
+        if let Some(c) = lookup(&["success"]) {
+            theme.success = theme.success.fg(c);
+            theme.tool_diff_add = theme.tool_diff_add.fg(c);
+        }
+        if let Some(c) = lookup(&["warning"]) {
+            theme.warning = theme.warning.fg(c);
+        }
+        if let Some(c) = lookup(&["error"]) {
+            theme.error = theme.error.fg(c);
+            theme.tool_diff_del = theme.tool_diff_del.fg(c);
+        }
+        if let Some(c) = lookup(&["border"]) {
+            theme.border = theme.border.fg(c);
+        }
+        if let Some(c) = lookup(&["selection"]) {
+            theme.selection = theme.selection.fg(c);
+        }
+        if let Some(c) = lookup(&["selection_bg"]) {
+            theme.selection = theme.selection.bg(c);
+        }
+        if let Some(c) = lookup(&["footer"]) {
+            theme.footer = theme.footer.fg(c);
+        }
+        if let Some(c) = lookup(&["status"]) {
+            theme.status = theme.status.fg(c);
+        }
+        if let Some(c) = lookup(&["code_block"]) {
+            theme.code_block = theme.code_block.fg(c);
+        }
+        if let Some(c) = lookup(&["code_block_bg"]) {
+            theme.code_block = theme.code_block.bg(c);
+        }
+        if let Some(c) = lookup(&["code_inline"]) {
+            theme.code_inline = theme.code_inline.fg(c);
+        }
+        if let Some(c) = lookup(&["code_inline_bg"]) {
+            theme.code_inline = theme.code_inline.bg(c);
+        }
+        if let Some(c) = lookup(&["link"]) {
+            theme.link = theme.link.fg(c);
+        }
+        if let Some(c) = lookup(&["tool_diff_add"]) {
+            theme.tool_diff_add = theme.tool_diff_add.fg(c);
+        }
+        if let Some(c) = lookup(&["tool_diff_add_bg"]) {
+            theme.tool_diff_add = theme.tool_diff_add.bg(c);
+        }
+        if let Some(c) = lookup(&["tool_diff_del"]) {
+            theme.tool_diff_del = theme.tool_diff_del.fg(c);
+        }
+        if let Some(c) = lookup(&["tool_diff_del_bg"]) {
+            theme.tool_diff_del = theme.tool_diff_del.bg(c);
+        }
+        theme
+    }
+}
+
+/// Parse a hex (`#rgb`, `#rrggbb`) or named ANSI color string.
+pub fn parse_color(value: &str) -> Option<Color> {
+    let trimmed = value.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
+        return match hex.len() {
+            3 => {
+                let mut digits = hex.bytes();
+                let expand = |b: u8| -> Option<u8> {
+                    let nibble = char::from(b).to_digit(16)? as u8;
+                    Some(nibble * 17)
+                };
+                let r = expand(digits.next()?)?;
+                let g = expand(digits.next()?)?;
+                let b = expand(digits.next()?)?;
+                Some(Color::Rgb(r, g, b))
+            }
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(Color::Rgb(r, g, b))
+            }
+            _ => None,
+        };
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "black" => Some(Color::Black),
+        "red" => Some(Color::Red),
+        "green" => Some(Color::Green),
+        "yellow" => Some(Color::Yellow),
+        "blue" => Some(Color::Blue),
+        "magenta" | "purple" => Some(Color::Magenta),
+        "cyan" => Some(Color::Cyan),
+        "gray" | "grey" => Some(Color::Gray),
+        "dark_gray" | "darkgray" | "dark_grey" | "darkgrey" => Some(Color::DarkGray),
+        "light_red" | "lightred" => Some(Color::LightRed),
+        "light_green" | "lightgreen" => Some(Color::LightGreen),
+        "light_yellow" | "lightyellow" => Some(Color::LightYellow),
+        "light_blue" | "lightblue" => Some(Color::LightBlue),
+        "light_magenta" | "lightmagenta" => Some(Color::LightMagenta),
+        "light_cyan" | "lightcyan" => Some(Color::LightCyan),
+        "white" => Some(Color::White),
+        "reset" => Some(Color::Reset),
+        other => other
+            .strip_prefix("ansi:")
+            .and_then(|num| num.parse::<u8>().ok())
+            .map(Color::Indexed),
+    }
+}
+
+/// Resolve a configured theme name against advertised [`ThemeDescriptor`]
+/// entries, preferring an exact match before falling back to an ASCII
+/// case-insensitive match, or returning `fallback` when absent or unmatched.
+pub fn resolve_theme_descriptor(
+    name: Option<&str>,
+    descriptors: &[ThemeDescriptor],
+    fallback: Theme,
+) -> Theme {
+    let Some(target) = name.map(str::trim).filter(|value| !value.is_empty()) else {
+        return fallback;
+    };
+    let Some(descriptor) = descriptors
+        .iter()
+        .find(|candidate| candidate.name == target)
+        .or_else(|| {
+            descriptors
+                .iter()
+                .find(|candidate| candidate.name.eq_ignore_ascii_case(target))
+        })
+    else {
+        return fallback;
+    };
+    Theme::from_descriptor_data(&descriptor.data, fallback)
 }
 
 /// Detect the terminal background from environment variables.

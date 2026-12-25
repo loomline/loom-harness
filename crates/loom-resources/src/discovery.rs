@@ -144,6 +144,7 @@ async fn apply_discovery_hooks_inner(
     let mut skill_candidates = base.skills;
     let mut template_candidates = base.templates;
     let mut theme_candidates = base.themes;
+    let custom = base.custom;
     let mut errors = base.errors;
     let mut diagnostics = base.diagnostics;
     let metadata_budget_bytes = base.metadata_budget_bytes;
@@ -197,6 +198,7 @@ async fn apply_discovery_hooks_inner(
         skills,
         templates,
         themes,
+        custom,
         errors,
         diagnostics,
         metadata_budget_bytes,

@@ -9,6 +9,7 @@
 pub mod backend;
 pub mod buffer;
 pub mod notifications;
+pub mod observers;
 pub mod reconciliation;
 pub mod registry;
 pub mod tools;
@@ -22,10 +23,11 @@ pub use buffer::{
     TaskOutputRead, spill_notification_output, truncate_notification_text,
 };
 pub use notifications::{TaskNotifications, TaskWakeInput};
+pub use observers::TaskObserverGuard;
 pub use reconciliation::{
     TASK_RECORD_METADATA_NAMESPACE, persist_task_record, reconcile_orphan_running_tasks,
 };
-pub use registry::TaskRegistry;
+pub use registry::{MAX_TASK_READ_WAIT_MS, TaskRegistry};
 pub use tools::{
     TASK_INPUT_TOOL_NAME, TASK_LIST_TOOL_NAME, TASK_OUTPUT_TOOL_NAME, TASK_STOP_TOOL_NAME,
     TaskInputTool, TaskListTool, TaskOutputTool, TaskStopTool,

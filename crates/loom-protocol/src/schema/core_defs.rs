@@ -754,6 +754,17 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
         ),
     );
     add(
+        "ThemeDescriptor",
+        object(
+            &["name"],
+            vec![
+                ("name", string()),
+                ("description", string()),
+                ("data", any()),
+            ],
+        ),
+    );
+    add(
         "Snapshot",
         object(
             &[
@@ -800,6 +811,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                     array(reference("UiRenderDescriptor")),
                 ),
                 ("ui_resources", array(reference("UiResourceDeclaration"))),
+                ("themes", array(reference("ThemeDescriptor"))),
             ],
         ),
     );

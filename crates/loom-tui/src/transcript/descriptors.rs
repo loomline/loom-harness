@@ -7,7 +7,7 @@ use loom_protocol::ui_descriptors::{UiRenderDescriptor, UiRenderKind};
 
 use super::{CellKind, Transcript};
 
-type RenderDescriptorMap = BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>;
+pub(super) type RenderDescriptorMap = BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>;
 
 /// Build a rendered cell when an extension message matches a render descriptor.
 ///
@@ -53,11 +53,19 @@ pub(super) fn message_cell_kind(
 }
 
 /// Prefer the first tool render descriptor whose custom type matches the tool name.
-pub(super) fn tool_render_text(name: &str, descriptors: &RenderDescriptorMap) -> Option<String> {
+pub(super) fn tool_render_descriptor<'a>(
+    name: &str,
+    descriptors: &'a RenderDescriptorMap,
+) -> Option<&'a UiRenderDescriptor> {
     descriptors
         .iter()
         .find(|((_, kind, custom_type), _)| *kind == UiRenderKind::Tool && custom_type == name)
-        .map(|(_, descriptor)| descriptor.fallback_text.clone())
+        .map(|(_, descriptor)| descriptor)
+}
+
+/// Prefer the first tool render descriptor's fallback text matching the tool name.
+pub(super) fn tool_render_text(name: &str, descriptors: &RenderDescriptorMap) -> Option<String> {
+    tool_render_descriptor(name, descriptors).map(|descriptor| descriptor.fallback_text.clone())
 }
 
 /// Build the plain-text fallback cell for a render descriptor.
@@ -78,7 +86,7 @@ pub(super) fn set_render_descriptors(
     transcript: &mut Transcript,
     descriptors: RenderDescriptorMap,
 ) {
-    transcript.render_descriptors = descriptors;
+    let previous = std::mem::replace(&mut transcript.render_descriptors, descriptors);
     let descriptors = std::mem::take(&mut transcript.render_descriptors);
     for cell in &mut transcript.cells {
         match &mut cell.kind {
@@ -110,8 +118,11 @@ pub(super) fn set_render_descriptors(
             CellKind::Tool {
                 name, render_text, ..
             } => {
-                let next = tool_render_text(name, &descriptors);
-                if *render_text != next {
+                let prev_desc = tool_render_descriptor(name, &previous);
+                let next_desc = tool_render_descriptor(name, &descriptors);
+                let next = next_desc.map(|descriptor| descriptor.fallback_text.clone());
+                let meta_changed = prev_desc != next_desc;
+                if *render_text != next || meta_changed {
                     *render_text = next;
                     cell.invalidate();
                 }

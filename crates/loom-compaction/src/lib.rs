@@ -166,6 +166,30 @@ pub async fn run_compact_before(
 
 /// Resolve a compaction summary through `compact.summary` (`Claim`, `FailOpen`,
 /// quarantine-eligible), falling back to `default_summarizer` when no hook
+/// claims it or when a hook fails/times out, without emitting `compact.after`
+/// or `compact.failed` notifications.
+///
+/// Callers that already emit `compact.after` / `compact.failed` around the
+/// full commit boundary (such as [`CompactionMiddleware`] or manual session
+/// compaction) use this helper so notifications fire exactly once.
+pub async fn resolve_compact_summary_with_fallback<F, Fut>(
+    hooks: &HookRegistry,
+    messages: &[Message],
+    cancel: &CancellationToken,
+    default_summarizer: F,
+) -> Result<String, LoomError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<String, LoomError>>,
+{
+    match hooks.compact_summary_with_cancel(messages, cancel).await? {
+        Some(claimed) => Ok(claimed),
+        None => default_summarizer().await,
+    }
+}
+
+/// Resolve a compaction summary through `compact.summary` (`Claim`, `FailOpen`,
+/// quarantine-eligible), falling back to `default_summarizer` when no hook
 /// claims it or when a hook fails/times out. Emits `compact.after` or
 /// `compact.failed` notifications.
 pub async fn run_compact_summary_with_fallback<F, Fut>(
@@ -178,23 +202,20 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<String, LoomError>>,
 {
-    let summary = match hooks.compact_summary_with_cancel(messages, cancel).await? {
-        Some(claimed) => claimed,
-        None => match default_summarizer().await {
+    let summary =
+        match resolve_compact_summary_with_fallback(hooks, messages, cancel, default_summarizer)
+            .await
+        {
             Ok(text) => text,
             Err(error) => {
                 let _ = hooks
-                    .emit_with_cancel(
-                        &HookEvent::CompactFailed {
-                            error: error.message.clone(),
-                        },
-                        cancel,
-                    )
+                    .emit(&HookEvent::CompactFailed {
+                        error: error.message.clone(),
+                    })
                     .await;
                 return Err(error);
             }
-        },
-    };
+        };
     let _ = hooks
         .emit_with_cancel(
             &HookEvent::CompactAfter {
@@ -301,12 +322,9 @@ impl Middleware for CompactionMiddleware {
                                 let cancelled =
                                     cancel.is_cancelled() || e.kind == ErrorKind::Cancelled;
                                 let _ = hooks
-                                    .emit_with_cancel(
-                                        &HookEvent::CompactFailed {
-                                            error: e.message.clone(),
-                                        },
-                                        &cancel,
-                                    )
+                                    .emit(&HookEvent::CompactFailed {
+                                        error: e.message.clone(),
+                                    })
                                     .await;
                                 yield ModelEvent::CompactionEnd {
                                     trigger: trigger.clone(),
@@ -372,12 +390,9 @@ impl Middleware for CompactionMiddleware {
                                     cancel.is_cancelled() || e.kind == ErrorKind::Cancelled;
                                 if let Some(ref hooks) = hooks {
                                     let _ = hooks
-                                        .emit_with_cancel(
-                                            &HookEvent::CompactFailed {
-                                                error: e.message.clone(),
-                                            },
-                                            &cancel,
-                                        )
+                                        .emit(&HookEvent::CompactFailed {
+                                            error: e.message.clone(),
+                                        })
                                         .await;
                                 }
                                 yield ModelEvent::CompactionEnd {
@@ -419,12 +434,9 @@ impl Middleware for CompactionMiddleware {
                                         let cancelled = cancel.is_cancelled()
                                             || e.kind == ErrorKind::Cancelled;
                                         let _ = hooks
-                                            .emit_with_cancel(
-                                                &HookEvent::CompactFailed {
-                                                    error: e.message.clone(),
-                                                },
-                                                &cancel,
-                                            )
+                                            .emit(&HookEvent::CompactFailed {
+                                                error: e.message.clone(),
+                                            })
                                             .await;
                                         yield ModelEvent::CompactionEnd {
                                             trigger,
@@ -495,12 +507,9 @@ impl Middleware for CompactionMiddleware {
                                         || e.kind == ErrorKind::Cancelled;
                                     if let Some(ref hooks) = hooks {
                                         let _ = hooks
-                                            .emit_with_cancel(
-                                                &HookEvent::CompactFailed {
-                                                    error: e.message.clone(),
-                                                },
-                                                &cancel,
-                                            )
+                                            .emit(&HookEvent::CompactFailed {
+                                                error: e.message.clone(),
+                                            })
                                             .await;
                                     }
                                     yield ModelEvent::CompactionEnd {

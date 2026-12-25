@@ -259,6 +259,7 @@ fn kind_sort_key(kind: Option<ResourceKind>) -> u8 {
         Some(ResourceKind::Skill) => 1,
         Some(ResourceKind::Prompt) => 2,
         Some(ResourceKind::Theme) => 3,
+        Some(ResourceKind::Custom) => 4,
     }
 }
 

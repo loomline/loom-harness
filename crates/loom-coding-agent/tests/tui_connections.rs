@@ -291,3 +291,23 @@ async fn multi_local_connections_have_distinct_identities_and_start_targets() {
     drop(connections);
     opened.finish().await.expect("finish");
 }
+
+#[test]
+fn resolve_tui_settings_distinguishes_builtin_modes_from_custom_theme_names() {
+    let default_settings = resolve_tui_settings(&Config::default()).unwrap();
+    assert_eq!(default_settings.theme_mode, loom_tui::ThemeMode::Auto);
+    assert_eq!(default_settings.theme_name, None);
+
+    let light_cfg: Config = toml::from_str("[ui]\ntheme = \"  Light \"\n").unwrap();
+    let light_settings = resolve_tui_settings(&light_cfg).unwrap();
+    assert_eq!(light_settings.theme_mode, loom_tui::ThemeMode::Light);
+    assert_eq!(light_settings.theme_name, None);
+
+    let custom_cfg: Config = toml::from_str("[ui]\ntheme = \"Solarized-Dark\"\n").unwrap();
+    let custom_settings = resolve_tui_settings(&custom_cfg).unwrap();
+    assert_eq!(custom_settings.theme_mode, loom_tui::ThemeMode::Auto);
+    assert_eq!(
+        custom_settings.theme_name.as_deref(),
+        Some("Solarized-Dark")
+    );
+}

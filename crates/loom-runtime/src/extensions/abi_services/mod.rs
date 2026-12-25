@@ -10,6 +10,8 @@ pub mod nested_tool;
 pub mod session_control;
 pub mod session_log;
 pub mod subagent;
+#[cfg(feature = "tasks")]
+pub mod tasks;
 #[cfg(feature = "app-server")]
 pub mod ui_bridge;
 
@@ -43,6 +45,8 @@ pub use session_control::{
 };
 pub use session_log::RuntimeSessionLogService;
 pub use subagent::{RuntimeSubagentService, SubagentControlPort};
+#[cfg(feature = "tasks")]
+pub use tasks::RuntimeTasksService;
 #[cfg(feature = "app-server")]
 pub use ui_bridge::RuntimeUiBrokerBridge;
 
@@ -75,6 +79,8 @@ pub struct RuntimeExtensionController {
     pub board: Option<Arc<RuntimeBoardService>>,
     #[cfg(feature = "collab")]
     pub artifacts: Option<Arc<RuntimeMilestoneArtifactsService>>,
+    #[cfg(feature = "tasks")]
+    pub tasks: Option<Arc<RuntimeTasksService>>,
     pub bus: Arc<LazyBusService>,
     pub cache: Arc<dyn ServiceHandler>,
 }
@@ -130,6 +136,8 @@ pub struct RuntimeExtensionControllerBuilder {
     board: Option<Arc<loom_collab::SharedBoardService>>,
     #[cfg(feature = "collab")]
     milestones: Option<Arc<loom_collab::MilestoneArtifactStore>>,
+    #[cfg(feature = "tasks")]
+    task_registry: Option<Arc<loom_tasks::TaskRegistry>>,
 }
 
 impl RuntimeExtensionControllerBuilder {
@@ -155,6 +163,8 @@ impl RuntimeExtensionControllerBuilder {
             board: None,
             #[cfg(feature = "collab")]
             milestones: None,
+            #[cfg(feature = "tasks")]
+            task_registry: None,
         }
     }
 
@@ -252,6 +262,12 @@ impl RuntimeExtensionControllerBuilder {
         self
     }
 
+    #[cfg(feature = "tasks")]
+    pub fn with_task_registry(mut self, registry: Arc<loom_tasks::TaskRegistry>) -> Self {
+        self.task_registry = Some(registry);
+        self
+    }
+
     pub fn build(self) -> RuntimeExtensionController {
         let admission = Arc::new(DefaultInputAdmissionService::new());
         for predicate in self.predicates {
@@ -312,6 +328,10 @@ impl RuntimeExtensionControllerBuilder {
         let artifacts = self
             .milestones
             .map(|store| Arc::new(RuntimeMilestoneArtifactsService::new(store)));
+        #[cfg(feature = "tasks")]
+        let tasks = self
+            .task_registry
+            .map(|registry| Arc::new(RuntimeTasksService::new(registry)));
         let mut bus = LazyBusService::new();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             bus = bus.with_runtime_handle(handle);
@@ -343,6 +363,10 @@ impl RuntimeExtensionControllerBuilder {
         if let Some(artifacts) = &artifacts {
             host_builder =
                 host_builder.with_service(Arc::clone(artifacts) as Arc<dyn ServiceHandler>);
+        }
+        #[cfg(feature = "tasks")]
+        if let Some(tasks) = &tasks {
+            host_builder = host_builder.with_service(Arc::clone(tasks) as Arc<dyn ServiceHandler>);
         }
 
         if let Some(default_runtime) = self.default_runtime {
@@ -379,6 +403,8 @@ impl RuntimeExtensionControllerBuilder {
             board,
             #[cfg(feature = "collab")]
             artifacts,
+            #[cfg(feature = "tasks")]
+            tasks,
             bus,
             cache,
         }

@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use loom_ext::abi::{
     ARTIFACTS_READ, ARTIFACTS_WRITE, AbiExecutionScope, AgentKind, BOARD_READ, BOARD_WRITE,
     HostServiceRouter, SERVICE_ARTIFACTS, SERVICE_BOARD, SERVICE_SESSION_CONTROL, SERVICE_SUBAGENT,
-    SERVICE_TIMER, SESSION_HANDOFF, SUBAGENT_CONTROL, ScopePolicy, ServiceCall, ServiceError,
-    ServiceHandler, TIMER_SCHEDULE,
+    SERVICE_TASKS, SERVICE_TIMER, SESSION_HANDOFF, SUBAGENT_CONTROL, ScopePolicy, ServiceCall,
+    ServiceError, ServiceHandler, TASKS_READ, TASKS_WRITE, TIMER_SCHEDULE,
 };
 use loom_ui_contract::parse_ui_resource_uri;
 use serde_json::{Map, Value};
@@ -235,6 +235,8 @@ impl Default for ScopedServiceRouter {
 fn canonical_required_capability(service: &str, method: &str) -> Option<&'static str> {
     match (service, method) {
         (SERVICE_SUBAGENT, _) => Some(SUBAGENT_CONTROL),
+        (SERVICE_TASKS, "stop" | "cancel" | "send_input") => Some(TASKS_WRITE),
+        (SERVICE_TASKS, _) => Some(TASKS_READ),
         (SERVICE_BOARD, "read" | "list" | "posts_for_member" | "get_cursor" | "adjacency") => {
             Some(BOARD_READ)
         }
@@ -360,5 +362,78 @@ impl HostServiceRouter for ScopedServiceRouter {
             .collect();
         names.sort();
         names
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::CancellationToken;
+    use serde_json::json;
+
+    struct UncheckedTasksService;
+
+    #[async_trait]
+    impl ServiceHandler for UncheckedTasksService {
+        fn service_name(&self) -> &str {
+            SERVICE_TASKS
+        }
+
+        fn required_capability(&self, _method: &str) -> Option<&str> {
+            None
+        }
+
+        async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+            Ok(json!({ "method": call.method }))
+        }
+    }
+
+    #[tokio::test]
+    async fn router_enforces_canonical_tasks_capabilities_even_when_handler_omits_them() {
+        let router = ScopedServiceRouter::new();
+        router.register_service(Arc::new(UncheckedTasksService));
+        let mut grants = HashMap::new();
+        grants.insert("no-cap".to_string(), BTreeSet::new());
+        grants.insert(
+            "read-only".to_string(),
+            BTreeSet::from([TASKS_READ.to_string()]),
+        );
+        grants.insert(
+            "read-write".to_string(),
+            BTreeSet::from([TASKS_READ.to_string(), TASKS_WRITE.to_string()]),
+        );
+        router.sync_generation(1, grants);
+
+        let invoke = |ext: &str, method: &str| {
+            router.invoke(ServiceCall::new(
+                ext,
+                1,
+                AbiExecutionScope::root("s1"),
+                CancellationToken::new(),
+                SERVICE_TASKS,
+                method,
+                json!({}),
+            ))
+        };
+
+        assert!(matches!(
+            invoke("no-cap", "list").await.unwrap_err(),
+            ServiceError::CapabilityDenied { capability } if capability == TASKS_READ
+        ));
+        assert!(matches!(
+            invoke("no-cap", "stop").await.unwrap_err(),
+            ServiceError::CapabilityDenied { capability } if capability == TASKS_WRITE
+        ));
+        assert_eq!(invoke("read-only", "list").await.unwrap()["method"], "list");
+        for method in ["stop", "cancel", "send_input"] {
+            assert!(matches!(
+                invoke("read-only", method).await.unwrap_err(),
+                ServiceError::CapabilityDenied { capability } if capability == TASKS_WRITE
+            ));
+            assert_eq!(
+                invoke("read-write", method).await.unwrap()["method"],
+                method
+            );
+        }
     }
 }

@@ -491,9 +491,11 @@ struct RecordingHook {
 impl Hook for RecordingHook {
     async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
         let label = match event {
-            HookEvent::TaskSpawned { task_id } => format!("spawned:{task_id}"),
+            HookEvent::TaskSpawned { task_id, .. } => format!("spawned:{task_id}"),
             HookEvent::TaskProgress { task_id, .. } => format!("progress:{task_id}"),
-            HookEvent::TaskEnded { task_id, status } => format!("ended:{task_id}:{status}"),
+            HookEvent::TaskEnded {
+                task_id, status, ..
+            } => format!("ended:{task_id}:{status}"),
             _ => return Ok(()),
         };
         self.events.lock().unwrap().push(label);
@@ -657,4 +659,57 @@ async fn generic_control_tools_end_to_end_and_annotations() {
         .await;
     assert!(!stop_res.is_error);
     assert!(text_of(&stop_res).contains("cancelled"));
+}
+
+#[tokio::test]
+async fn read_output_caps_extreme_wait_ms_without_panicking() {
+    let sink_slot: Arc<Mutex<Option<TaskOutputSink>>> = Arc::new(Mutex::new(None));
+    let sink_capture = Arc::clone(&sink_slot);
+    let backend = Arc::new(ClosureBackend::new(move |_spec, _cancel, output| {
+        *sink_capture.lock().unwrap() = Some(output.clone());
+        let handle = ScriptedTaskHandle::new(output, false);
+        Box::pin(async move { Ok(Box::new(handle) as Box<dyn RunningTask>) })
+    }));
+    let registry = TaskRegistry::new(backend).with_clocks(TaskClocks {
+        spawn_yield_ms: 0,
+        default_wait_ms: 50,
+        idle_timeout_ms: None,
+        max_lifetime_ms: None,
+        retention_ttl_ms: 60_000,
+    });
+    let snap = registry
+        .spawn(TaskSpec::new(
+            "s-max-wait",
+            "job",
+            "max-wait",
+            json!({}),
+            LaunchAuthorityDescriptor::new("s-max-wait", "test", "d1", 1),
+        ))
+        .await
+        .unwrap();
+    assert!(snap.output.is_empty());
+    assert!(!snap.record.state.is_terminal());
+    let writer = sink_slot.lock().unwrap().clone().unwrap();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        writer.push_str("late-ready");
+    });
+    // No unread bytes exist at cursor 0, so read_output enters the wait branch
+    // where an uncapped u64::MAX Duration would overflow Instant::add.
+    let read = tokio::time::timeout(
+        Duration::from_secs(2),
+        registry.read_output(
+            "s-max-wait",
+            snap.record.id.as_str(),
+            Some(0),
+            Some(u64::MAX),
+            None,
+        ),
+    )
+    .await
+    .expect("read_output must wake once output arrives")
+    .unwrap();
+    assert_eq!(read.output, "late-ready");
+    assert!(!read.is_terminal);
+    let _ = registry.stop("s-max-wait", snap.record.id.as_str()).await;
 }

@@ -69,9 +69,10 @@ pub use resolve::{
     resolve_skill_candidates, resolve_template_candidates, resolve_theme_candidates,
 };
 pub use resources::{
-    DEFAULT_SKILLS_METADATA_MAX_BYTES, DefaultResourceLoader, PromptTemplate, ResourceError,
-    ResourceLoadOptions, ResourceLoader, ResourceSet, SkillDirSpec, SkillsMetadataRender, Theme,
-    load_resources, load_resources_with_options, try_load_resources_with_options,
+    CustomResource, DEFAULT_SKILLS_METADATA_MAX_BYTES, DefaultResourceLoader, PromptTemplate,
+    ResourceError, ResourceLoadOptions, ResourceLoader, ResourceSet, SkillDirSpec,
+    SkillsMetadataRender, Theme, load_resources, load_resources_with_options,
+    try_load_resources_with_options,
 };
 pub use roots::{
     DEFAULT_AGENTS_SKILLS_PRECEDENCE, DEFAULT_ANCESTOR_BASE_PRECEDENCE,
@@ -81,4 +82,6 @@ pub use roots::{
 };
 pub use snapshot::{ResourceLoadRequest, ResourceSnapshot, ResourceSnapshotHandle};
 pub use tool::SkillTool;
-pub use validate::{MAX_SKILL_DESCRIPTION_LEN, MAX_SKILL_NAME_LEN, normalize_skill_description};
+pub use validate::{
+    MAX_SKILL_DESCRIPTION_LEN, MAX_SKILL_NAME_LEN, normalize_skill_description, validate_theme_name,
+};

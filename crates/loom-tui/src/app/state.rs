@@ -6,7 +6,7 @@ use loom_app_client::{
     ActiveBackgroundWork, ActiveTurn, CommandInfo, ContextUsage, ExtensionStateSnapshot,
     ExtensionStateStatus, ModelSummary, PendingInteraction, PendingInteractions,
     ServerCapabilities, SessionCursor, SessionInfo, SessionStatus, SessionUsageSummary, Snapshot,
-    SubsessionDescriptor, UiDescriptor, UiRenderDescriptor, UiRenderKind,
+    SubsessionDescriptor, ThemeDescriptor, UiDescriptor, UiRenderDescriptor, UiRenderKind,
 };
 use loom_app_client::{ContentBlock, Message, Role};
 
@@ -69,6 +69,10 @@ pub struct AppState {
     pub ui_descriptors: BTreeMap<(String, String), UiDescriptor>,
     /// Render descriptors keyed by `(extension, kind, custom_type)`.
     pub ui_render_descriptors: BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>,
+    /// Available UI themes advertised by the session host.
+    pub themes: Vec<ThemeDescriptor>,
+    /// Optional configured theme name matched case-insensitively against [`Self::themes`].
+    pub theme_name: Option<String>,
     /// Optional workspace root shown in the header.
     pub workspace: Option<String>,
     /// Scrollable transcript document.
@@ -236,6 +240,8 @@ impl AppState {
             extension_states: normalize_extension_states(&snapshot.extension_states),
             ui_descriptors,
             ui_render_descriptors,
+            themes: snapshot.themes.clone(),
+            theme_name: None,
             workspace: None,
             transcript,
             side_panel: None,
@@ -373,6 +379,22 @@ impl AppState {
     /// Replace the available models list.
     pub fn set_models(&mut self, models: Vec<ModelSummary>) {
         self.models = models;
+    }
+
+    /// Replace the advertised UI theme descriptors.
+    pub fn set_themes(&mut self, themes: Vec<ThemeDescriptor>) {
+        self.themes = themes;
+    }
+
+    /// Set the configured theme name resolved against [`Self::themes`].
+    pub fn set_theme_name(&mut self, name: Option<String>) {
+        self.theme_name = name;
+    }
+
+    /// Resolve the effective palette using [`Self::theme_name`] and
+    /// [`Self::themes`], falling back to `fallback` when unmatched or empty.
+    pub fn resolved_theme(&self, fallback: crate::theme::Theme) -> crate::theme::Theme {
+        crate::theme::resolve_theme_descriptor(self.theme_name.as_deref(), &self.themes, fallback)
     }
 
     /// Replace extension states from a snapshot, sorted by `(extension, key)`
@@ -861,6 +883,7 @@ mod tests {
             ui_descriptors: Vec::new(),
             ui_render_descriptors: Vec::new(),
             ui_resources: Vec::new(),
+            themes: Vec::new(),
         };
         let mut state = AppState::from_snapshot(&snapshot).with_workspace("/work");
         state.set_vim_settings(VimSettings::enabled(true));

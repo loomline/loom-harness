@@ -335,13 +335,19 @@ pub enum HookEvent {
         status: String,
     },
     TaskSpawned {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
         task_id: String,
     },
     TaskProgress {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
         task_id: String,
         detail: Value,
     },
     TaskEnded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
         task_id: String,
         status: String,
     },

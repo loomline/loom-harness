@@ -375,18 +375,33 @@ fn ui_theme_comes_from_user_layer_and_validates_names() {
             "raw={raw:?}"
         );
     }
-    for theme in ["dark", "light", "auto"] {
+    for theme in [
+        "dark",
+        "light",
+        "auto",
+        "solarized",
+        "solarized-dark",
+        "ocean_v2",
+    ] {
         let parsed: Config = toml::from_str(&format!("[ui]\ntheme = \"{theme}\"\n")).unwrap();
         assert_eq!(resolved_ui_theme(&parsed).unwrap().as_deref(), Some(theme));
     }
-
-    let invalid: Config = toml::from_str("[ui]\ntheme = \"solarized\"\n").unwrap();
-    let error = resolved_ui_theme(&invalid).unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Config);
-    assert!(
-        error.message.contains("unknown ui theme: solarized"),
-        "{error}"
+    let mixed_custom: Config = toml::from_str("[ui]\ntheme = \"  Ocean-Dark \"\n").unwrap();
+    assert_eq!(
+        resolved_ui_theme(&mixed_custom).unwrap().as_deref(),
+        Some("Ocean-Dark")
     );
+
+    for bad in ["", "   ", "bad theme", "../escape", "line\nbreak"] {
+        let invalid: Config =
+            toml::from_str(&format!("[ui]\ntheme = \"{}\"\n", bad.escape_debug())).unwrap();
+        let error = resolved_ui_theme(&invalid).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Config, "bad={bad:?}");
+        assert!(
+            error.message.contains("invalid ui theme:"),
+            "bad={bad:?}, err={error}"
+        );
+    }
 }
 
 #[test]

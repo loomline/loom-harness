@@ -72,6 +72,7 @@ async fn create_runtime(
         Ok((0, Vec::new()))
     };
     let models = backend.models();
+    let themes = backend.themes();
     let active_work = backend.active_work();
     let (initial_ui_state, initial_resources) = if extension_ui_enabled {
         let (initial_descriptors, initial_render_descriptors) = backend.client_ui_state();
@@ -117,6 +118,7 @@ async fn create_runtime(
             runtime_state.ui_render_descriptors = render_descriptors;
         }
         runtime_state.ui_resources = initial_resources;
+        runtime_state.themes = themes;
     }
     let broker = Arc::new(ProtocolPermissionBroker::new(shared.clone()));
     backend.set_permission_broker(Some(broker.clone()));

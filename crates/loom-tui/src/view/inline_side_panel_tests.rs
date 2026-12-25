@@ -32,6 +32,7 @@ fn state_with_panel() -> AppState {
         ui_descriptors: Vec::new(),
         ui_render_descriptors: Vec::new(),
         ui_resources: Vec::new(),
+        themes: Vec::new(),
     };
     let mut state = AppState::from_snapshot(&snapshot).with_workspace("/work");
     state.side_panel = Some(SubagentSidePanel {

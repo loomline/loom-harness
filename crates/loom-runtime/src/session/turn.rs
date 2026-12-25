@@ -686,12 +686,12 @@ impl RuntimeSession {
                                 },
                             )?;
                             if let Some(usage) = message.usage {
-                                record_usage(
-                                    store.as_ref(),
-                                    &session_id,
-                                    &usage,
-                                    Some(self.resolved.model.as_str()),
-                                )?;
+                                let model = message
+                                    .model
+                                    .as_deref()
+                                    .filter(|m| !m.trim().is_empty())
+                                    .unwrap_or(self.resolved.model.as_str());
+                                record_usage(store.as_ref(), &session_id, &usage, Some(model))?;
                             }
                         }
                     }

@@ -19,6 +19,7 @@ use crate::backend::{
 };
 use crate::buffer::{TaskOutputBuffer, TaskOutputRead};
 use crate::notifications::{TaskNotifications, TaskWakeInput};
+use crate::observers::{TaskObserverGuard, TaskObservers};
 use crate::types::{
     TaskCancelReason, TaskClocks, TaskControlAction, TaskControlAuthorizer, TaskError, TaskId,
     TaskLimits, TaskOutputState, TaskRecord, TaskSnapshot, TaskSpec, TaskState, TaskSummary,
@@ -122,12 +123,16 @@ impl LiveTaskEntry {
     }
 }
 
+/// Upper bound on `wait_ms` accepted by [`TaskRegistry::read_output`] so
+/// extreme caller values cannot overflow clock arithmetic.
+pub const MAX_TASK_READ_WAIT_MS: u64 = 30_000;
+
 struct TaskRegistryInner {
     backend: Arc<dyn TaskBackend>,
     spawner: Arc<dyn TaskSpawner>,
     clocks: TaskClocks,
     limits: TaskLimits,
-    hooks: Option<HookRegistry>,
+    observers: TaskObservers,
     notifications: Option<TaskNotifications>,
     blob_store: Option<Arc<dyn BlobStore>>,
     authorizer: Option<Arc<dyn TaskControlAuthorizer>>,
@@ -138,26 +143,6 @@ struct TaskRegistryInner {
 impl TaskRegistryInner {
     fn now_ms(&self) -> u64 {
         (self.clock)()
-    }
-
-    fn emit_hook_best_effort(hooks: Option<HookRegistry>, event: HookEvent) {
-        let Some(hooks) = hooks else {
-            return;
-        };
-        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = AssertUnwindSafe(hooks.emit(&event)).catch_unwind().await;
-                });
-            }
-        }));
-    }
-
-    async fn emit_hook_async(hooks: Option<&HookRegistry>, event: HookEvent) {
-        let Some(hooks) = hooks else {
-            return;
-        };
-        let _ = AssertUnwindSafe(hooks.emit(&event)).catch_unwind().await;
     }
 
     fn finalize_sync(&self, entry: &Arc<LiveTaskEntry>, state: TaskState) -> Option<TaskRecord> {
@@ -193,14 +178,13 @@ impl TaskRegistryInner {
             return false;
         };
         let status = record.state.status_label().to_string();
-        Self::emit_hook_async(
-            self.hooks.as_ref(),
-            HookEvent::TaskEnded {
+        self.observers
+            .emit_async(HookEvent::TaskEnded {
+                session_id: Some(record.session_id.clone()),
                 task_id: record.id.to_string(),
                 status,
-            },
-        )
-        .await;
+            })
+            .await;
         if let Some(notifications) = &self.notifications {
             let raw_output = entry
                 .buffer
@@ -388,13 +372,11 @@ impl Drop for TaskFinalizeGuard {
             TaskState::Failed(TaskError::new("task supervisor dropped").with_code("dropped"));
         if let Some(record) = self.inner.finalize_sync(&self.entry, state) {
             self.entry.mark_finalization_complete();
-            TaskRegistryInner::emit_hook_best_effort(
-                self.inner.hooks.clone(),
-                HookEvent::TaskEnded {
-                    task_id: record.id.to_string(),
-                    status: record.state.status_label().to_string(),
-                },
-            );
+            self.inner.observers.emit_best_effort(HookEvent::TaskEnded {
+                session_id: Some(record.session_id),
+                task_id: record.id.to_string(),
+                status: record.state.status_label().to_string(),
+            });
         }
     }
 }
@@ -413,7 +395,7 @@ impl TaskRegistry {
                 spawner: Arc::new(TokioTaskSpawner::new()),
                 clocks: TaskClocks::default(),
                 limits: TaskLimits::default(),
-                hooks: None,
+                observers: TaskObservers::new(),
                 notifications: None,
                 blob_store: None,
                 authorizer: None,
@@ -444,11 +426,34 @@ impl TaskRegistry {
         self
     }
 
-    pub fn with_hooks(mut self, hooks: HookRegistry) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.hooks = Some(hooks);
-        }
+    pub fn with_hooks(self, hooks: HookRegistry) -> Self {
+        self.inner.observers.set_hooks(hooks);
         self
+    }
+
+    /// Replace the hook registry notified on task lifecycle events.
+    pub fn set_hooks(&self, hooks: HookRegistry) {
+        self.inner.observers.set_hooks(hooks);
+    }
+
+    /// Append one hook notified on task lifecycle events.
+    pub fn add_hook(&self, hook: Arc<dyn loom_core::Hook>) {
+        self.inner.observers.add_hook(hook);
+    }
+
+    /// Register a lifecycle observer independent of [`Self::set_hooks`].
+    pub fn register_observer(&self, hook: Arc<dyn loom_core::Hook>) -> TaskObserverGuard {
+        self.inner.observers.register_observer(hook)
+    }
+
+    /// Remove a previously registered lifecycle observer by id.
+    pub fn unregister_observer(&self, id: u64) {
+        self.inner.observers.unregister_observer(id);
+    }
+
+    /// Number of currently registered lifecycle observers.
+    pub fn observer_count(&self) -> usize {
+        self.inner.observers.observer_count()
     }
 
     pub fn with_notifications(mut self, notifications: TaskNotifications) -> Self {
@@ -578,6 +583,7 @@ impl TaskRegistry {
 
         let output_entry = Arc::clone(&entry);
         let output_inner = Arc::clone(&self.inner);
+        let output_session_id = session_id.clone();
         let output_sink = TaskOutputSink::new(move |bytes: &[u8]| {
             {
                 let mut buffer = output_entry
@@ -599,7 +605,7 @@ impl TaskRegistry {
             }
             output_entry.notify.notify_waiters();
 
-            if output_inner.hooks.is_some() {
+            if output_inner.observers.has_listeners() {
                 let last = output_entry.last_progress_emit_ms.load(Ordering::Acquire);
                 let min_interval = output_inner.limits.progress_min_interval_ms;
                 if now.saturating_sub(last) >= min_interval
@@ -613,16 +619,16 @@ impl TaskRegistry {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .total_bytes();
-                    TaskRegistryInner::emit_hook_best_effort(
-                        output_inner.hooks.clone(),
-                        HookEvent::TaskProgress {
+                    output_inner
+                        .observers
+                        .emit_best_effort(HookEvent::TaskProgress {
+                            session_id: Some(output_session_id.clone()),
                             task_id: task_id.to_string(),
                             detail: json!({
                                 "bytes_delta": bytes.len(),
                                 "total_bytes": total_bytes,
                             }),
-                        },
-                    );
+                        });
                 }
             }
         });
@@ -661,13 +667,13 @@ impl TaskRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .id
             .to_string();
-        TaskRegistryInner::emit_hook_async(
-            self.inner.hooks.as_ref(),
-            HookEvent::TaskSpawned {
+        self.inner
+            .observers
+            .emit_async(HookEvent::TaskSpawned {
+                session_id: Some(session_id.clone()),
                 task_id: spawned_task_id,
-            },
-        )
-        .await;
+            })
+            .await;
 
         let supervisor_inner = Arc::clone(&self.inner);
         let supervisor_entry = Arc::clone(&entry);
@@ -736,7 +742,9 @@ impl TaskRegistry {
     ) -> Result<TaskOutputRead, LoomError> {
         let entry = self.inner.lookup_owned(session_id, task_id)?;
         let start_cursor = cursor.unwrap_or(0);
-        let effective_wait = wait_ms.unwrap_or(self.inner.clocks.default_wait_ms);
+        let effective_wait = wait_ms
+            .unwrap_or(self.inner.clocks.default_wait_ms)
+            .min(MAX_TASK_READ_WAIT_MS);
 
         let has_data = |entry: &LiveTaskEntry| {
             entry
@@ -747,8 +755,12 @@ impl TaskRegistry {
                 > start_cursor
         };
 
-        if effective_wait > 0 && !entry.is_terminal() && !has_data(&entry) {
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(effective_wait);
+        if effective_wait > 0
+            && !entry.is_terminal()
+            && !has_data(&entry)
+            && let Some(deadline) =
+                tokio::time::Instant::now().checked_add(Duration::from_millis(effective_wait))
+        {
             loop {
                 let notified = entry.notify.notified();
                 tokio::pin!(notified);
@@ -926,13 +938,11 @@ impl TaskRegistry {
                 },
             ) {
                 entry.mark_finalization_complete();
-                TaskRegistryInner::emit_hook_best_effort(
-                    self.inner.hooks.clone(),
-                    HookEvent::TaskEnded {
-                        task_id: record.id.to_string(),
-                        status: record.state.status_label().to_string(),
-                    },
-                );
+                self.inner.observers.emit_best_effort(HookEvent::TaskEnded {
+                    session_id: Some(record.session_id),
+                    task_id: record.id.to_string(),
+                    status: record.state.status_label().to_string(),
+                });
             }
         }
     }

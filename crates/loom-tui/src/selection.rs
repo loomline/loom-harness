@@ -598,6 +598,7 @@ mod tests {
             ui_descriptors: Vec::new(),
             ui_render_descriptors: Vec::new(),
             ui_resources: Vec::new(),
+            themes: Vec::new(),
         };
         let mut transcript = Transcript::from_snapshot(&snapshot);
         transcript.render_rows(

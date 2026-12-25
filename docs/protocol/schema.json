@@ -2302,6 +2302,23 @@
         },
         {
           "properties": {
+            "themes": {
+              "items": {
+                "$ref": "#/definitions/ThemeDescriptor"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "themes_changed"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "data": {},
             "type": {
               "const": "custom"
@@ -2632,6 +2649,12 @@
           },
           "type": "array"
         },
+        "themes": {
+          "items": {
+            "$ref": "#/definitions/ThemeDescriptor"
+          },
+          "type": "array"
+        },
         "ui_descriptors": {
           "items": {
             "$ref": "#/definitions/UiDescriptor"
@@ -2792,6 +2815,21 @@
         "killed"
       ],
       "type": "string"
+    },
+    "ThemeDescriptor": {
+      "properties": {
+        "data": {},
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
     },
     "ToolUpdate": {
       "oneOf": [

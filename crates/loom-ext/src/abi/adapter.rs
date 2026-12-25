@@ -197,6 +197,17 @@ pub enum LifecycleEvent {
         tag: String,
         payload: Value,
     },
+    TaskSpawned {
+        task_id: String,
+    },
+    TaskProgress {
+        task_id: String,
+        detail: Value,
+    },
+    TaskEnded {
+        task_id: String,
+        status: String,
+    },
     Custom {
         name: String,
         payload: Value,

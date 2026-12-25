@@ -1,13 +1,14 @@
 //! Transcript cell and viewport rendering to ratatui lines.
 
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::markdown::MarkdownCache;
-use crate::theme::Theme;
+use crate::theme::{Theme, parse_color};
 use crate::tool::{ToolRenderer, ToolRendererRegistry, ToolStatus, ToolView, render_tool_with};
 use crate::width::{display_width, sanitize_text, truncate_to_width, wrap_line, wrap_text};
 
+use super::descriptors::{RenderDescriptorMap, tool_render_descriptor};
 use super::{AssistantPart, CellKind, NoticeLevel, RenderOptions, Transcript, TranscriptRow};
 
 const COMPACTION_HEADER: &str = "── compaction summary ──";
@@ -33,6 +34,7 @@ pub(crate) fn render_cell(
     theme: &Theme,
     options: RenderOptions,
     renderers: &ToolRendererRegistry,
+    descriptors: &RenderDescriptorMap,
 ) -> Vec<Line<'static>> {
     match kind {
         CellKind::User { text, attachments } => render_user(text, attachments, width, theme),
@@ -52,9 +54,6 @@ pub(crate) fn render_cell(
             render_text,
             ..
         } => {
-            if let Some(text) = render_text {
-                return render_descriptor_fallback(text, None, None, width, theme);
-            }
             let fields = ToolFields {
                 name,
                 arguments,
@@ -67,7 +66,21 @@ pub(crate) fn render_cell(
                 structured_output: structured_output.as_ref(),
             };
             let renderer = renderers.resolve(name);
-            render_tool_lines(&fields, options.tools_expanded, theme, width, renderer)
+            let mut lines =
+                render_tool_lines(&fields, options.tools_expanded, theme, width, renderer);
+            let descriptor = tool_render_descriptor(name, descriptors);
+            let fallback = descriptor
+                .map(|desc| desc.fallback_text.as_str())
+                .or(render_text.as_deref());
+            let title = descriptor.and_then(|desc| desc.title.as_deref());
+            let label = descriptor.and_then(|desc| desc.label.as_deref());
+            let accent = descriptor.and_then(|desc| desc.accent.as_deref());
+            if let Some(text) = fallback {
+                let extra =
+                    render_tool_descriptor_overlay(text, title, label, accent, width, theme);
+                lines.extend(extra);
+            }
+            lines
         }
         CellKind::CompactionSummary { text, markdown } => {
             render_summary(COMPACTION_HEADER, text, markdown, width, theme)
@@ -81,30 +94,55 @@ pub(crate) fn render_cell(
         CellKind::SubsessionCard { descriptor } => render_subsession_card(descriptor, width, theme),
         CellKind::Notice { text, level } => render_notice(text, *level, width, theme),
         CellKind::Rendered {
-            title, label, text, ..
-        } => render_descriptor_fallback(text, title.as_deref(), label.as_deref(), width, theme),
+            title,
+            label,
+            accent,
+            text,
+            ..
+        } => render_descriptor_fallback(
+            text,
+            title.as_deref(),
+            label.as_deref(),
+            accent.as_deref(),
+            width,
+            theme,
+        ),
         CellKind::Error { message } => render_error(message, width, theme),
     }
+}
+
+fn resolve_accent_style(accent: Option<&str>, theme: &Theme) -> Style {
+    let Some(token) = accent.map(str::trim).filter(|value| !value.is_empty()) else {
+        return theme.accent;
+    };
+    if let Some(color) = parse_color(token) {
+        return Style::default().fg(color).add_modifier(Modifier::BOLD);
+    }
+    crate::view::subsessions::map_semantic_color(Some(token), theme)
 }
 
 /// Render the plain-text fallback of a declarative render descriptor.
 ///
 /// The TUI does not execute rich structured content; it always shows the
-/// descriptor's plain-text fallback, optionally prefixed by title and label.
+/// descriptor's plain-text fallback, optionally prefixed by title, label, and
+/// accent styling.
 fn render_descriptor_fallback(
     text: &str,
     title: Option<&str>,
     label: Option<&str>,
+    accent: Option<&str>,
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let mut out = Vec::new();
+    let accent_style = resolve_accent_style(accent, theme);
+    let has_accent = accent.is_some_and(|value| !value.trim().is_empty());
     let mut header = Vec::new();
     if let Some(title) = title {
         let cleaned = sanitize_text(title);
         let cleaned = cleaned.trim();
         if !cleaned.is_empty() {
-            header.push(Span::styled(cleaned.to_string(), theme.accent));
+            header.push(Span::styled(cleaned.to_string(), accent_style));
         }
     }
     if let Some(label) = label {
@@ -118,16 +156,59 @@ fn render_descriptor_fallback(
         }
     }
     if !header.is_empty() {
-        out.extend(wrap_line(Line::from(header), width));
+        if has_accent {
+            out.extend(emit_prefixed(header, "┃ ", "┃ ", accent_style, width));
+        } else {
+            out.extend(wrap_line(Line::from(header), width));
+        }
     }
     let cleaned = sanitize_text(text);
     if !cleaned.trim().is_empty() {
-        out.extend(wrap_line(
-            Line::from(Span::styled(cleaned, theme.assistant)),
-            width,
-        ));
+        if has_accent {
+            out.extend(emit_prefixed(
+                vec![Span::styled(cleaned, theme.assistant)],
+                "┃ ",
+                "┃ ",
+                accent_style,
+                width,
+            ));
+        } else {
+            out.extend(wrap_line(
+                Line::from(Span::styled(cleaned, theme.assistant)),
+                width,
+            ));
+        }
     }
     out
+}
+
+/// Render a tool render descriptor beneath default tool chrome so status
+/// markers, duration, args, expanded output, and progress remain intact.
+fn render_tool_descriptor_overlay(
+    text: &str,
+    title: Option<&str>,
+    label: Option<&str>,
+    accent: Option<&str>,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let inner = width.saturating_sub(2);
+    let body = render_descriptor_fallback(text, title, label, accent, inner.max(1), theme);
+    if body.is_empty() {
+        return body;
+    }
+    if inner <= 1 {
+        return body;
+    }
+    body.into_iter()
+        .map(|mut line| {
+            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+            spans.push(Span::raw("  "));
+            spans.extend(line.spans);
+            line.spans = spans;
+            line
+        })
+        .collect()
 }
 
 fn emit_prefixed(
@@ -508,8 +589,9 @@ impl Transcript {
     ) -> Vec<TranscriptRow> {
         let width = width.max(1);
         let renderers = &self.tool_renderers;
+        let descriptors = &self.render_descriptors;
         for cell in &mut self.cells {
-            cell.ensure_lines(width, theme, options, renderers);
+            cell.ensure_lines(width, theme, options, renderers, descriptors);
         }
 
         let mut total = 0usize;

@@ -34,15 +34,26 @@ pub enum RpcResourceKind {
     #[serde(alias = "template")]
     Prompt,
     Theme,
+    Custom,
 }
 
 impl RpcResourceKind {
     /// Converts this wire resource kind into the corresponding ABI kind.
-    pub fn to_abi_kind(self) -> ResourceKind {
+    /// [`Self::Custom`] requires a non-empty `custom_kind` name.
+    pub fn to_abi_kind(self, custom_kind: Option<&str>) -> Result<ResourceKind, String> {
         match self {
-            Self::Skill => ResourceKind::Skill,
-            Self::Prompt => ResourceKind::Prompt,
-            Self::Theme => ResourceKind::Theme,
+            Self::Skill => Ok(ResourceKind::Skill),
+            Self::Prompt => Ok(ResourceKind::Prompt),
+            Self::Theme => Ok(ResourceKind::Theme),
+            Self::Custom => {
+                let kind = custom_kind
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        "custom resource descriptor requires non-empty `custom_kind`".to_string()
+                    })?;
+                Ok(ResourceKind::Custom(kind.to_string()))
+            }
         }
     }
 
@@ -52,6 +63,7 @@ impl RpcResourceKind {
             Self::Skill => SKILL_REGISTER,
             Self::Prompt => TEMPLATE_REGISTER,
             Self::Theme => THEME_REGISTER,
+            Self::Custom => RESOURCE_REGISTER,
         }
     }
 
@@ -73,12 +85,14 @@ pub(crate) fn check_resource_capability(
     if kind.is_granted(granted) {
         return Ok(());
     }
+    let required = if kind == RpcResourceKind::Custom {
+        format!("`{RESOURCE_REGISTER}`")
+    } else {
+        format!("`{}` or `{RESOURCE_REGISTER}`", kind.primary_capability())
+    };
     Err(LoomError::new(
         ErrorKind::Permission,
-        format!(
-            "RPC extension `{extension_id}` missing capability: `{}` or `{RESOURCE_REGISTER}`",
-            kind.primary_capability()
-        ),
+        format!("RPC extension `{extension_id}` missing capability: {required}"),
     ))
 }
 
@@ -87,6 +101,8 @@ pub(crate) fn check_resource_capability(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcResourceSpec {
     pub kind: RpcResourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_kind: Option<String>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
@@ -134,6 +150,28 @@ impl RpcResourceSpec {
         if self.name.trim().is_empty() {
             return Err("resource descriptor `name` must not be empty".to_string());
         }
+        match self.kind {
+            RpcResourceKind::Custom => {
+                if self
+                    .custom_kind
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    return Err(
+                        "custom resource descriptor requires non-empty `custom_kind`".to_string(),
+                    );
+                }
+            }
+            _ => {
+                if self.custom_kind.is_some() {
+                    return Err(format!(
+                        "resource `{}` specifies `custom_kind` but `kind` is not `custom`",
+                        self.name
+                    ));
+                }
+            }
+        }
         if let Some(meta) = &self.metadata
             && !meta.is_null()
             && !meta.is_object()
@@ -173,10 +211,10 @@ impl RpcResourceSpec {
     /// `loom-resources::SkillBuilder::from_structured_metadata`.
     pub(crate) fn into_contribution(self) -> Result<ResourceContribution, String> {
         self.validate()?;
-        let kind = self.kind.to_abi_kind();
+        let kind = self.kind.to_abi_kind(self.custom_kind.as_deref())?;
         let metadata = match self.kind {
             RpcResourceKind::Skill => pack_skill_metadata(&self)?,
-            RpcResourceKind::Prompt => pack_prompt_metadata(&self),
+            RpcResourceKind::Prompt | RpcResourceKind::Custom => pack_prompt_metadata(&self),
             RpcResourceKind::Theme => pack_theme_metadata(&self),
         };
         Ok(ResourceContribution {
@@ -769,5 +807,69 @@ mod tests {
         assert_eq!(contrib.metadata["allowed-tools"], json!(["read_file"]));
         assert_eq!(contrib.metadata["x-team"], json!("platform"));
         assert_eq!(contrib.metadata["x-priority"], json!(3));
+    }
+
+    #[test]
+    fn custom_resource_requires_non_empty_custom_kind_and_resource_register_capability() {
+        let spec: RpcResourceSpec = serde_json::from_value(json!({
+            "kind": "custom",
+            "custom_kind": "persona",
+            "name": "analyst",
+            "description": "Analytical persona",
+            "content": "Be concise",
+            "metadata": { "tone": "direct" }
+        }))
+        .unwrap();
+        let contrib = spec.into_contribution().unwrap();
+        assert_eq!(contrib.kind, ResourceKind::Custom("persona".to_string()));
+        assert_eq!(contrib.name, "analyst");
+        assert_eq!(contrib.content.as_deref(), Some("Be concise"));
+        assert_eq!(contrib.metadata["description"], json!("Analytical persona"));
+        assert_eq!(contrib.metadata["tone"], json!("direct"));
+
+        let missing_kind: RpcResourceSpec = serde_json::from_value(json!({
+            "kind": "custom",
+            "name": "orphan"
+        }))
+        .unwrap();
+        assert!(
+            missing_kind
+                .into_contribution()
+                .unwrap_err()
+                .contains("custom_kind")
+        );
+
+        let blank_kind: RpcResourceSpec = serde_json::from_value(json!({
+            "kind": "custom",
+            "custom_kind": "   ",
+            "name": "blank"
+        }))
+        .unwrap();
+        assert!(
+            blank_kind
+                .into_contribution()
+                .unwrap_err()
+                .contains("custom_kind")
+        );
+
+        let unexpected_kind: RpcResourceSpec = serde_json::from_value(json!({
+            "kind": "prompt",
+            "custom_kind": "persona",
+            "name": "mismatch"
+        }))
+        .unwrap();
+        assert!(
+            unexpected_kind
+                .into_contribution()
+                .unwrap_err()
+                .contains("custom_kind")
+        );
+
+        let empty = BTreeSet::new();
+        let skill_only: BTreeSet<String> = [SKILL_REGISTER.to_string()].into_iter().collect();
+        let umbrella: BTreeSet<String> = [RESOURCE_REGISTER.to_string()].into_iter().collect();
+        assert!(check_resource_capability("ext", RpcResourceKind::Custom, &empty).is_err());
+        assert!(check_resource_capability("ext", RpcResourceKind::Custom, &skill_only).is_err());
+        assert!(check_resource_capability("ext", RpcResourceKind::Custom, &umbrella).is_ok());
     }
 }

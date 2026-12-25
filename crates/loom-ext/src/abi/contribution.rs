@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use loom_core::{CancellationToken, Hook, LoomError, Middleware, ModelProvider, Tool, ToolOrigin};
+use loom_core::{
+    CancellationToken, CompactionTrigger, Hook, LoomError, Message, Middleware, ModelProvider,
+    Tool, ToolOrigin,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -247,6 +250,34 @@ pub trait AbiResourceDiscoveryHook: Send + Sync {
     -> Result<Value, LoomError>;
 }
 
+/// Pure zero-I/O request passed to an extension-contributed [`AbiCompactionHandler`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AbiCompactionRequest {
+    pub trigger: CompactionTrigger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub messages: Vec<Message>,
+}
+
+/// Pure zero-I/O result returned by an extension-contributed [`AbiCompactionHandler`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AbiCompactionResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<Message>>,
+}
+
+/// Pure zero-I/O compaction handler contributed by an extension.
+#[async_trait]
+pub trait AbiCompactionHandler: Send + Sync {
+    async fn compact(
+        &self,
+        request: AbiCompactionRequest,
+        scope: &AbiExecutionScope,
+        cancel: &CancellationToken,
+    ) -> Result<AbiCompactionResult, LoomError>;
+}
+
 /// Evaluates all session mutation handlers in registration order.
 ///
 /// Fail-closed: stops at the first veto or handler error and attributes it to
@@ -294,6 +325,7 @@ pub struct ExtensionContribution {
     pub rpc_methods: Vec<RpcMethodContribution>,
     pub session_mutations: Vec<(String, Arc<dyn AbiSessionMutationHandler>)>,
     pub resource_discovery_hooks: Vec<Arc<dyn AbiResourceDiscoveryHook>>,
+    pub compaction_handler: Option<Arc<dyn AbiCompactionHandler>>,
     pub custom_slots: BTreeMap<String, Vec<Value>>,
 }
 
@@ -312,6 +344,7 @@ impl ExtensionContribution {
             rpc_methods: Vec::new(),
             session_mutations: Vec::new(),
             resource_discovery_hooks: Vec::new(),
+            compaction_handler: None,
             custom_slots: BTreeMap::new(),
         }
     }
@@ -445,6 +478,20 @@ impl ExtensionContributionSet {
         self.entries
             .iter()
             .flat_map(|entry| entry.resource_discovery_hooks.iter())
+    }
+
+    /// Returns the active extension-contributed compaction handler, if any.
+    ///
+    /// Precedence is deterministic: the last registered extension contributing
+    /// a compaction handler wins (overlay semantics). Hosts can always override
+    /// or disable compaction independently of this contribution.
+    pub fn compaction_handler(&self) -> Option<(&str, &Arc<dyn AbiCompactionHandler>)> {
+        self.entries.iter().rev().find_map(|entry| {
+            entry
+                .compaction_handler
+                .as_ref()
+                .map(|handler| (entry.extension_id.as_str(), handler))
+        })
     }
 
     pub fn custom_slot(&self, slot: &str) -> Vec<&Value> {

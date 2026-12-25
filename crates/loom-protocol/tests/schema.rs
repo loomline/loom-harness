@@ -417,6 +417,7 @@ fn snapshot_sample_matches_definition() {
         ui_descriptors: vec![sample_descriptor()],
         ui_render_descriptors: vec![sample_render_descriptor()],
         ui_resources: vec![sample_resource()],
+        themes: Vec::new(),
     };
     let value = serde_json::to_value(&snapshot).unwrap();
     validate_definition(&schema, "Snapshot", &value);
@@ -471,6 +472,7 @@ fn session_event_variants_and_samples_match_definitions() {
         ("subsession_updated", vec!["descriptor"]),
         ("board_posted", vec!["board_id", "post"]),
         ("commands_changed", vec![]),
+        ("themes_changed", vec![]),
         ("custom", vec![]),
     ];
     let variants = schema["definitions"]["SessionEvent"]["oneOf"]
@@ -544,11 +546,18 @@ fn session_event_variants_and_samples_match_definitions() {
             ui_resources: vec![sample_resource()],
         }),
         event_params(SessionEvent::CommandsChanged),
+        event_params(SessionEvent::ThemesChanged {
+            themes: vec![loom_protocol::results::ThemeDescriptor {
+                name: "solar".to_string(),
+                description: Some("Warm solar palette".to_string()),
+                data: serde_json::json!({"base": "dark", "accent": "#ffaa00"}),
+            }],
+        }),
     ];
     for sample in &samples {
         validate_definition(&schema, "SessionEventParams", sample);
     }
-    let descriptor_event = &samples[samples.len() - 3];
+    let descriptor_event = &samples[samples.len() - 4];
     assert_eq!(descriptor_event["event"]["type"], "ui_descriptors");
     assert_eq!(
         descriptor_event["event"]["descriptors"][0]["slot"],
@@ -558,14 +567,17 @@ fn session_event_variants_and_samples_match_definitions() {
         descriptor_event["event"]["render_descriptors"][0]["kind"],
         "entry"
     );
-    let resource_event = &samples[samples.len() - 2];
+    let resource_event = &samples[samples.len() - 3];
     assert_eq!(resource_event["event"]["type"], "ui_resources");
     assert_eq!(
         resource_event["event"]["ui_resources"][0]["uri"],
         "ui://ext/dashboard"
     );
-    let commands_changed_event = samples.last().unwrap();
+    let commands_changed_event = &samples[samples.len() - 2];
     assert_eq!(commands_changed_event["event"]["type"], "commands_changed");
+    let themes_changed_event = samples.last().unwrap();
+    assert_eq!(themes_changed_event["event"]["type"], "themes_changed");
+    assert_eq!(themes_changed_event["event"]["themes"][0]["name"], "solar");
 }
 
 #[test]

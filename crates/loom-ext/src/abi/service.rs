@@ -31,6 +31,7 @@ pub const SERVICE_SUBAGENT: &str = "subagent";
 pub const SERVICE_BOARD: &str = "board";
 pub const SERVICE_TIMER: &str = "timer";
 pub const SERVICE_ARTIFACTS: &str = "artifacts";
+pub const SERVICE_TASKS: &str = "tasks";
 
 /// Structured invocation routed from an extension to a host service.
 #[derive(Debug, Clone)]

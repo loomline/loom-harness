@@ -1,12 +1,14 @@
 //! Session-scoped extension runtime accessors, settled dispatch, control
 //! processing, and session switching for [`RuntimeSession`].
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "app-server")]
 use loom_app_server::WakeInput;
-use loom_core::{AgentEndReason, ErrorKind, LoomError, NestedToolCallRecord};
+use loom_core::{
+    AgentEndReason, ErrorKind, HookRegistry, LoomError, NestedToolCallRecord, PermissionMode,
+};
 use loom_ext::abi::{AbiExecutionScope, BackgroundWorkSummary, SessionControlRequest};
 #[cfg(feature = "extensions")]
 use loom_ext::abi::{LifecycleEvent, SessionMutation, SessionStartReason};
@@ -14,12 +16,70 @@ use loom_protocol::results::ExtensionInfo;
 #[cfg(feature = "extensions")]
 use loom_session::ExtensionStateSnapshot as SessionExtensionStateSnapshot;
 
+use crate::catalog::ResolvedModel;
+use crate::config::RuntimeConfig;
 #[cfg(feature = "app-server")]
 use crate::extension_ui::ExtensionUiSlot;
 
 use super::RuntimeSession;
 use super::build::session_scope;
 pub(crate) use super::extensions_load::{ExtensionLoadInputs, load_session_extensions};
+
+struct LiveSessionSnapshot {
+    config: RuntimeConfig,
+    resolved: ResolvedModel,
+    permission_mode: PermissionMode,
+    hooks: HookRegistry,
+}
+
+/// Shared live session state read by closures that outlive individual rebuilds
+/// (extension compaction/task scope providers and `SessionModelSwitchHandle`).
+#[derive(Clone)]
+pub(crate) struct LiveSessionState {
+    inner: Arc<Mutex<LiveSessionSnapshot>>,
+}
+
+impl LiveSessionState {
+    pub(crate) fn new(
+        config: &RuntimeConfig,
+        resolved: &ResolvedModel,
+        permission_mode: &PermissionMode,
+        hooks: &HookRegistry,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(LiveSessionSnapshot {
+                config: config.clone(),
+                resolved: resolved.clone(),
+                permission_mode: permission_mode.clone(),
+                hooks: hooks.clone(),
+            })),
+        }
+    }
+
+    pub(crate) fn update(
+        &self,
+        config: &RuntimeConfig,
+        resolved: &ResolvedModel,
+        permission_mode: &PermissionMode,
+        hooks: &HookRegistry,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.config = config.clone();
+        guard.resolved = resolved.clone();
+        guard.permission_mode = permission_mode.clone();
+        guard.hooks = hooks.clone();
+    }
+
+    pub(crate) fn config_and_hooks(&self) -> (RuntimeConfig, HookRegistry) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.config.clone(), guard.hooks.clone())
+    }
+
+    pub(crate) fn scope_fields(&self) -> (ResolvedModel, PermissionMode) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.resolved.clone(), guard.permission_mode.clone())
+    }
+}
 
 pub(crate) fn protocol_resource_diagnostic(
     diag: loom_resources::ResourceDiagnostic,
@@ -852,13 +912,91 @@ impl RuntimeSession {
         }
         self.skill_load_cache.clear();
         self.steer_router.reset();
+        let _ = self.model_switch_slot.take();
         self.sync_extension_runtime_context();
         self.refresh_extension_scope();
         Ok(())
     }
 
+    /// Build a scope provider closure that reads live session id, model,
+    /// provider, and permission mode on every invocation.
+    pub(crate) fn live_scope_provider(
+        &self,
+        trigger: &'static str,
+    ) -> Arc<dyn Fn() -> AbiExecutionScope + Send + Sync> {
+        let session_id_shared = Arc::clone(&self.session_id_shared);
+        let live_state = self.live_state.clone();
+        let workspace = self.workspace.clone();
+        let config_dir = self.services.config_dir().map(std::path::Path::to_path_buf);
+        let metadata_provider = self.hook_config.scope_metadata_provider.clone();
+        Arc::new(move || {
+            let current_id = session_id_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let (resolved, permission_mode) = live_state.scope_fields();
+            let metadata = metadata_provider
+                .as_ref()
+                .map(|provider| provider())
+                .unwrap_or_default();
+            session_scope(
+                &current_id,
+                &workspace,
+                config_dir.as_deref(),
+                &resolved,
+                &permission_mode,
+                trigger,
+                metadata,
+            )
+        })
+    }
+
     /// Refresh runtime projections after a session rebuild.
     pub(crate) fn sync_after_rebuild(&self) {
+        self.live_state.update(
+            &self.config,
+            &self.resolved,
+            &self.permission_mode,
+            &self.hooks,
+        );
         self.sync_extension_runtime_context();
+    }
+
+    #[cfg(all(feature = "extensions", feature = "tasks"))]
+    pub(crate) fn install_task_lifecycle_bridge(&mut self) {
+        let (Some(registry), Some(host)) = (&self.task_registry, &self.composite_host) else {
+            return;
+        };
+        let scope_provider = self.live_scope_provider("task");
+        let guard = registry.register_observer(Arc::new(
+            crate::extensions::abi_services::tasks::TaskLifecycleBridgeHook::new(
+                Arc::downgrade(host),
+                Arc::clone(&self.session_id_shared),
+                scope_provider,
+            ),
+        ));
+        self.task_observer_guard = Some(guard);
+    }
+
+    #[cfg(feature = "extensions")]
+    pub(crate) fn shutdown_extensions(&self) {
+        if self.composite_host.is_none() && self.extension_controller.is_none() {
+            return;
+        }
+        let scope = self.main_scope();
+        let host = self
+            .owns_extension_host
+            .then(|| self.composite_host.clone())
+            .flatten();
+        let controller = self.extension_controller.clone();
+        let session_id = self.session_id.clone();
+        crate::extensions::spec::block_on_runtime(async move {
+            if let Some(host) = host {
+                let _ = host.shutdown(scope).await;
+            }
+            if let Some(controller) = controller {
+                controller.clear_session(&session_id).await;
+            }
+        });
     }
 }

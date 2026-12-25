@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use loom_compaction::CompactionHandler;
 use loom_core::{
-    CancellationToken, CompactionTrigger, ErrorKind, LoomError, PermissionBroker, PermissionMode,
+    CancellationToken, CompactionTrigger, ContentBlock, ErrorKind, HookEvent, LoomError,
+    PermissionBroker, PermissionMode,
 };
 #[cfg(feature = "extensions")]
 use loom_ext::abi::{LifecycleEvent, SessionMutation};
@@ -129,6 +130,7 @@ impl RuntimeSession {
             self.refresh_extension_scope();
             return Err(error);
         }
+        let _ = self.model_switch_slot.take();
         Ok(())
     }
 
@@ -264,41 +266,111 @@ impl RuntimeSession {
         cancel: CancellationToken,
     ) -> Result<Option<SessionEntry>, LoomError> {
         if cancel.is_cancelled() {
-            return Err(LoomError::cancel());
+            let error = LoomError::cancel();
+            let _ = self
+                .hooks
+                .emit(&HookEvent::CompactFailed {
+                    error: error.message.clone(),
+                })
+                .await;
+            return Err(error);
         }
-        let session = self.load_session()?;
-        let prev_compaction_id = session
-            .current_path()?
-            .into_iter()
-            .rev()
-            .find(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
-            .map(|entry| entry.id.clone());
-        let trigger = if force {
-            CompactionTrigger::Manual
-        } else {
-            let (relevant_usage, delta_tokens) = latest_relevant_usage_and_delta(&session)?;
-            let rendered_system = self.system_prompt.render();
-            let request = loom_core::ModelRequest {
-                model: self.resolved.model.clone(),
-                system: (!rendered_system.is_empty()).then_some(rendered_system),
-                messages: session.project()?,
-                tools: self.toolkit.active_definitions(),
-                params: self.resolved.params.clone(),
-                ..Default::default()
+        let prep = (|| -> Result<_, LoomError> {
+            let session = self.load_session()?;
+            let prev_compaction_id = session
+                .current_path()?
+                .into_iter()
+                .rev()
+                .find(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+                .map(|entry| entry.id.clone());
+            let projected = session.project()?;
+            let trigger = if force {
+                CompactionTrigger::Manual
+            } else {
+                let (relevant_usage, delta_tokens) = latest_relevant_usage_and_delta(&session)?;
+                let rendered_system = self.system_prompt.render();
+                let request = loom_core::ModelRequest {
+                    model: self.resolved.model.clone(),
+                    system: (!rendered_system.is_empty()).then_some(rendered_system),
+                    messages: projected.clone(),
+                    tools: self.toolkit.active_definitions(),
+                    params: self.resolved.params.clone(),
+                    ..Default::default()
+                };
+                let local_estimate = loom_compaction::estimate_request_tokens(&request);
+                let anchored_estimate = relevant_usage.map_or(0, |usage| {
+                    usize::try_from(usage.prompt_tokens())
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(delta_tokens)
+                });
+                CompactionTrigger::Threshold {
+                    estimated_tokens: local_estimate.max(anchored_estimate),
+                }
             };
-            let local_estimate = loom_compaction::estimate_request_tokens(&request);
-            let anchored_estimate = relevant_usage.map_or(0, |usage| {
-                usize::try_from(usage.prompt_tokens())
-                    .unwrap_or(usize::MAX)
-                    .saturating_add(delta_tokens)
-            });
-            CompactionTrigger::Threshold {
-                estimated_tokens: local_estimate.max(anchored_estimate),
+            Ok((prev_compaction_id, projected, trigger))
+        })();
+        let (prev_compaction_id, projected, trigger) = match prep {
+            Ok(values) => values,
+            Err(error) => {
+                let _ = self
+                    .hooks
+                    .emit(&HookEvent::CompactFailed {
+                        error: error.message.clone(),
+                    })
+                    .await;
+                return Err(error);
             }
         };
-        let handler: Arc<dyn CompactionHandler> = match &self.hook_config.compaction_handler {
-            Some(handler) => Arc::clone(handler),
-            None => {
+        match loom_compaction::run_compact_before(&self.hooks, &projected, &cancel).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(error) => {
+                let _ = self
+                    .hooks
+                    .emit(&HookEvent::CompactFailed {
+                        error: error.message.clone(),
+                    })
+                    .await;
+                return Err(error);
+            }
+        }
+        #[cfg(feature = "extensions")]
+        let ext_compaction = if !self.config.is_middleware_disabled("compaction") {
+            self.composite_host.as_ref().and_then(|host| {
+                let contributions = host.contributions();
+                let grants = host.effective_grants();
+                super::compaction::select_extension_compaction_handler(
+                    &contributions,
+                    Some(&grants),
+                    self.config.trust_project,
+                )
+            })
+        } else {
+            None
+        };
+        #[cfg(not(feature = "extensions"))]
+        let ext_compaction: Option<()> = None;
+        let handler: Arc<dyn CompactionHandler> =
+            if let Some(handler) = &self.hook_config.compaction_handler {
+                Arc::clone(handler)
+            } else if let Some(ext_handler) = ext_compaction {
+                #[cfg(feature = "extensions")]
+                {
+                    Arc::new(
+                        super::compaction::AbiCompactionHandlerAdapter::new(
+                            ext_handler,
+                            Arc::clone(&self.store),
+                            self.live_scope_provider("compaction"),
+                        )
+                        .with_skill_cache(Arc::clone(&self.skill_load_cache)),
+                    )
+                }
+                #[cfg(not(feature = "extensions"))]
+                {
+                    let _ = ext_handler;
+                    unreachable!()
+                }
+            } else {
                 let compaction_config = self.config.compaction_config(&self.resolved.info);
                 let summarizer = self.services.summarizer(
                     Arc::clone(&self.provider),
@@ -314,17 +386,46 @@ impl RuntimeSession {
                         compaction_config,
                         summarizer,
                     )
-                    .with_middlewares(resolver),
+                    .with_middlewares(resolver)
+                    .with_hooks(self.hooks.clone())
+                    .with_skill_cache(Arc::clone(&self.skill_load_cache))
+                    .with_before_hook(false),
                 )
+            };
+        let replaced = match handler
+            .compact_with_options_and_cancel(trigger, instructions.as_deref(), &cancel)
+            .await
+        {
+            Ok(replaced) => replaced,
+            Err(error) => {
+                let _ = self
+                    .hooks
+                    .emit(&HookEvent::CompactFailed {
+                        error: error.message.clone(),
+                    })
+                    .await;
+                return Err(error);
             }
         };
-        let replaced = handler
-            .compact_with_options_and_cancel(trigger, instructions.as_deref(), &cancel)
-            .await?;
-        if replaced.is_none() {
+        let Some(messages) = replaced else {
             return Ok(None);
-        }
+        };
         self.skill_load_cache.clear();
+        let summary_len: usize = messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .map(|block| match block {
+                ContentBlock::Text { text } => text.len(),
+                _ => 0,
+            })
+            .sum();
+        let _ = self
+            .hooks
+            .emit_with_cancel(&HookEvent::CompactAfter { summary_len }, &cancel)
+            .await;
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
         let latest = self.load_session()?;
         let entry = latest
             .current_path()?

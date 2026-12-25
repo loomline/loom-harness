@@ -186,11 +186,38 @@ impl fmt::Display for ResourceError {
 
 impl std::error::Error for ResourceError {}
 
+/// Custom extension-registered resource stored by opaque kind key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomResource {
+    pub kind: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    pub source: ResourceSource,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_scope: Option<ResourceScope>,
+}
+
+impl CustomResource {
+    /// Effective filter scope used by [`crate::ResourceFilterSet`], falling
+    /// back to [`crate::scope_for_source`] when no explicit scope was stamped.
+    pub fn effective_filter_scope(&self) -> ResourceScope {
+        self.filter_scope
+            .unwrap_or_else(|| crate::filter::scope_for_source(self.source))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceSet {
     pub skills: Vec<Skill>,
     pub templates: Vec<PromptTemplate>,
     pub themes: Vec<Theme>,
+    pub custom: BTreeMap<String, Vec<CustomResource>>,
     pub errors: Vec<ResourceError>,
     pub diagnostics: Vec<ResourceDiagnostic>,
     pub metadata_budget_bytes: Option<usize>,
@@ -202,6 +229,7 @@ impl Default for ResourceSet {
             skills: Vec::new(),
             templates: Vec::new(),
             themes: Vec::new(),
+            custom: BTreeMap::new(),
             errors: Vec::new(),
             diagnostics: Vec::new(),
             metadata_budget_bytes: Some(DEFAULT_SKILLS_METADATA_MAX_BYTES),
@@ -220,6 +248,16 @@ impl ResourceSet {
 
     pub fn theme(&self, name: &str) -> Option<&Theme> {
         self.themes.iter().find(|theme| theme.name == name)
+    }
+
+    pub fn custom_resources(&self, kind: &str) -> &[CustomResource] {
+        self.custom.get(kind).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn custom_resource(&self, kind: &str, name: &str) -> Option<&CustomResource> {
+        self.custom_resources(kind)
+            .iter()
+            .find(|resource| resource.name == name)
     }
 
     /// True when at least one loaded skill allows model invocation.
@@ -254,10 +292,13 @@ impl ResourceSet {
         self.render_skills_metadata(max_bytes).body
     }
 
-    /// True when no skills, templates, or themes loaded; discovery errors and
-    /// diagnostics do not count as resources.
+    /// True when no skills, templates, themes, or custom resources loaded;
+    /// discovery errors and diagnostics do not count as resources.
     pub fn is_empty(&self) -> bool {
-        self.skills.is_empty() && self.templates.is_empty() && self.themes.is_empty()
+        self.skills.is_empty()
+            && self.templates.is_empty()
+            && self.themes.is_empty()
+            && self.custom.values().all(Vec::is_empty)
     }
 
     /// Clear all loaded entries of `kind`, strip all diagnostics for `kind`,
@@ -269,6 +310,7 @@ impl ResourceSet {
             ResourceKind::Skill => self.skills.clear(),
             ResourceKind::Prompt => self.templates.clear(),
             ResourceKind::Theme => self.themes.clear(),
+            ResourceKind::Custom => self.custom.clear(),
         }
         let mut stripped_errors: HashSet<(PathBuf, String)> = HashSet::new();
         self.diagnostics.retain(|diag| {
@@ -659,6 +701,7 @@ pub fn try_load_resources_with_options(
         skills,
         templates,
         themes,
+        custom: BTreeMap::new(),
         errors,
         diagnostics,
         metadata_budget_bytes: options.metadata_budget_bytes,

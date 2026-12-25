@@ -134,6 +134,17 @@ fn lifecycle_event_variants_round_trip_serde() {
             result: Some(sample_msg),
             error: None,
         },
+        LifecycleEvent::TaskSpawned {
+            task_id: "task-1".into(),
+        },
+        LifecycleEvent::TaskProgress {
+            task_id: "task-1".into(),
+            detail: json!({ "bytes_delta": 12, "total_bytes": 24 }),
+        },
+        LifecycleEvent::TaskEnded {
+            task_id: "task-1".into(),
+            status: "exited".into(),
+        },
         LifecycleEvent::Custom {
             name: "ext.custom".into(),
             payload: json!({ "ok": true }),

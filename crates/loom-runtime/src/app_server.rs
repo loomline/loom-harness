@@ -5,27 +5,32 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_app_server::{
     ApprovalRecorder, BackendFactory, BackendRequest, ChildEventSerializer, ExtensionUiBroker,
-    PlanState, RememberedApproval, SessionBackend, SteerSink, WakeInput,
+    ModelSwitchHandle, ModelSwitchOutcome, PlanState, RememberedApproval, SessionBackend,
+    SteerSink, WakeInput,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, InteractionKind,
-    LoomError, ModelProvider, PendingInteraction, PermissionBroker, PermissionMode,
-    PermissionRequest, UserInputBroker,
+    LoomError, ModelProvider, PendingInteraction, PendingModelSwitch, PermissionBroker,
+    PermissionMode, PermissionRequest, UserInputBroker,
 };
 use loom_policy::PermissionRule;
 use loom_protocol::results::{
     CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo,
-    ResourceReloadResult,
+    ResourceReloadResult, ThemeDescriptor,
 };
 use loom_protocol::{
     ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionPlanState, SessionUsageSummary,
 };
 use loom_session::SessionStore;
 
-use crate::catalog::{EnvKeys, resolve_requested_model, try_build_catalog_with_base};
+use crate::catalog::{
+    EnvKeys, ResolvedModel, resolve_explicit_model, resolve_requested_model, resolved_thinking,
+    try_build_catalog_with_base, try_build_catalog_with_extensions,
+};
 use crate::config::RuntimeConfig;
 use crate::paths::SessionPaths;
 use crate::services::{SessionOptions, SessionServices};
+use crate::session::build::select_provider;
 use crate::session::{RuntimeHooks, RuntimeSession, SteerHandle};
 use loom_providers::ModelCatalog;
 
@@ -249,6 +254,153 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
     }
 }
 
+struct AppliedModelSwitch {
+    config: RuntimeConfig,
+    catalog: ModelCatalog,
+    resolved: ResolvedModel,
+    provider: Arc<dyn ModelProvider>,
+}
+
+type SharedAppliedSwitch = Arc<std::sync::Mutex<Option<AppliedModelSwitch>>>;
+
+struct SessionModelSwitchHandle {
+    slot: loom_core::ModelSwitchSlot,
+    session_id_shared: Arc<std::sync::Mutex<String>>,
+    store: Arc<dyn SessionStore>,
+    live_state: crate::session::extensions::LiveSessionState,
+    services: SessionServices,
+    hook_config: RuntimeHooks,
+    provider_override: Option<Arc<dyn ModelProvider>>,
+    #[cfg(feature = "extensions")]
+    composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
+    applied: SharedAppliedSwitch,
+}
+
+impl ModelSwitchHandle for SessionModelSwitchHandle {
+    fn request_model_switch(&self, model: &str) -> Result<ModelSwitchOutcome, LoomError> {
+        let (mut new_config, live_hooks) = self.live_state.config_and_hooks();
+        new_config.model = Some(model.to_string());
+        #[cfg(feature = "extensions")]
+        let ext_models = self
+            .composite_host
+            .as_ref()
+            .map(|host| {
+                crate::catalog::extension_catalog_models_from_contributions(&host.contributions())
+            })
+            .unwrap_or_default();
+        #[cfg(not(feature = "extensions"))]
+        let ext_models: Vec<loom_providers::ModelInfo> = Vec::new();
+        let new_catalog = try_build_catalog_with_extensions(
+            &new_config,
+            self.services.base_model_catalog().clone(),
+            &ext_models,
+        )?;
+        if new_catalog.get(model).is_none() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown model: {model}"),
+            ));
+        }
+        new_config.provider = None;
+        let env_keys = self
+            .hook_config
+            .env_keys
+            .clone()
+            .unwrap_or_else(|| EnvKeys::new("", "", ""));
+        let api_key_store = self.services.api_key_store();
+        let env = |key: &str| {
+            if key.is_empty() {
+                None
+            } else {
+                api_key_store.get(key)
+            }
+        };
+        let mut new_resolved =
+            resolve_explicit_model(&new_config, &new_catalog, &env_keys, model, &env)?;
+        let mut new_config = RuntimeConfig {
+            model: Some(new_resolved.model.clone()),
+            provider: Some(new_resolved.provider.clone()),
+            ..new_config
+        };
+        new_resolved.params.thinking = resolved_thinking(&new_config)?;
+        crate::session::selection::apply_selection_hooks_sync(
+            &live_hooks,
+            &new_catalog,
+            &mut new_config,
+            &mut new_resolved,
+            Some("switch_model".to_string()),
+            self.hook_config
+                .env_keys
+                .as_ref()
+                .map(|keys| keys.base_url.as_str()),
+            &env,
+        )?;
+        if let Some(validator) = &self.hook_config.model_config_validator {
+            validator.validate(&new_config, &new_catalog, &new_resolved)?;
+        }
+        let new_provider = match &self.provider_override {
+            Some(provider) => Arc::clone(provider),
+            None => select_provider(
+                &self.services,
+                &new_config,
+                &new_resolved,
+                #[cfg(feature = "extensions")]
+                self.composite_host.as_ref(),
+                &self.hook_config,
+            )?,
+        };
+        let effective_model = new_resolved.model.clone();
+        let effective_provider = new_resolved.provider.clone();
+        let params = new_resolved.params.clone();
+        let applied_state = AppliedModelSwitch {
+            config: new_config,
+            catalog: new_catalog,
+            resolved: new_resolved,
+            provider: Arc::clone(&new_provider),
+        };
+        let store = Arc::clone(&self.store);
+        let session_id_shared = Arc::clone(&self.session_id_shared);
+        let applied_slot = Arc::clone(&self.applied);
+        let applied_state = Arc::new(std::sync::Mutex::new(Some(applied_state)));
+        let pending = PendingModelSwitch::new(new_provider, effective_model.clone(), params)
+            .with_on_applied(Arc::new(move |applied_model: &str| {
+                let session_id = session_id_shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                match store.append(
+                    &session_id,
+                    loom_session::EntryKind::ModelChange {
+                        model: applied_model.to_string(),
+                        provider: Some(effective_provider.clone()),
+                    },
+                ) {
+                    Ok(_) => {
+                        if let Some(state) = applied_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            *applied_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            model = %applied_model,
+                            error = %error,
+                            "failed to persist ModelChange entry for applied model switch"
+                        );
+                    }
+                }
+            }));
+        self.slot.request_switch(pending);
+        Ok(ModelSwitchOutcome::Queued {
+            model: effective_model,
+        })
+    }
+}
+
 /// Hook returning the count of active subagents owned by a session id.
 pub type ActiveSubagentCounter = Arc<dyn Fn(&str) -> usize + Send + Sync>;
 
@@ -257,6 +409,7 @@ pub struct RuntimeSessionBackend {
     session: RuntimeSession,
     approval_recorder: Option<Arc<dyn ApprovalRecorder>>,
     active_subagents: Option<ActiveSubagentCounter>,
+    applied_model_switch: SharedAppliedSwitch,
 }
 
 impl RuntimeSessionBackend {
@@ -265,6 +418,32 @@ impl RuntimeSessionBackend {
             session,
             approval_recorder: Some(Arc::new(RuntimeApprovalRecorder::new())),
             active_subagents: None,
+            applied_model_switch: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    fn sync_applied_model_switch(&mut self) {
+        let applied = self
+            .applied_model_switch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(state) = applied {
+            let prev_config = std::mem::replace(&mut self.session.config, state.config);
+            let prev_catalog = std::mem::replace(&mut self.session.catalog, state.catalog);
+            let prev_resolved = std::mem::replace(&mut self.session.resolved, state.resolved);
+            let prev_provider = std::mem::replace(&mut self.session.provider, state.provider);
+            if let Err(error) = self.session.rebuild_agent() {
+                tracing::warn!(
+                    error = %error,
+                    "failed to rebuild agent after applied model switch; rolling back"
+                );
+                self.session.config = prev_config;
+                self.session.catalog = prev_catalog;
+                self.session.resolved = prev_resolved;
+                self.session.provider = prev_provider;
+                self.session.refresh_extension_scope();
+            }
         }
     }
 
@@ -367,6 +546,34 @@ impl SessionBackend for RuntimeSessionBackend {
         self.session.ui_resources()
     }
 
+    fn themes(&self) -> Vec<ThemeDescriptor> {
+        self.session
+            .resources()
+            .themes
+            .iter()
+            .map(|theme| ThemeDescriptor {
+                name: theme.name.clone(),
+                description: theme.description.clone(),
+                data: theme.data.clone(),
+            })
+            .collect()
+    }
+
+    fn model_switch_handle(&self) -> Option<Arc<dyn ModelSwitchHandle>> {
+        Some(Arc::new(SessionModelSwitchHandle {
+            slot: self.session.model_switch_slot(),
+            session_id_shared: self.session.session_id_shared(),
+            store: self.session.store(),
+            live_state: self.session.live_state.clone(),
+            services: self.session.services.clone(),
+            hook_config: self.session.hook_config.clone(),
+            provider_override: self.session.provider_override.clone(),
+            #[cfg(feature = "extensions")]
+            composite_host: self.session.composite_host.clone(),
+            applied: Arc::clone(&self.applied_model_switch),
+        }))
+    }
+
     async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
         self.session.notify_settled(reason, error).await;
     }
@@ -429,7 +636,9 @@ impl SessionBackend for RuntimeSessionBackend {
         on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
     ) -> Result<AgentEndReason, LoomError> {
         let mut forward = |event: &AgentEvent| on_event(event);
-        self.session.run_turn(input, cancel, &mut forward).await
+        let result = self.session.run_turn(input, cancel, &mut forward).await;
+        self.sync_applied_model_switch();
+        result
     }
 
     async fn run_wake_turn(
@@ -439,9 +648,12 @@ impl SessionBackend for RuntimeSessionBackend {
         on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
     ) -> Result<AgentEndReason, LoomError> {
         let mut forward = |event: &AgentEvent| on_event(event);
-        self.session
+        let result = self
+            .session
             .run_wake_turn(input, cancel, &mut forward)
-            .await
+            .await;
+        self.sync_applied_model_switch();
+        result
     }
 
     fn reload_extensions(&mut self) -> bool {

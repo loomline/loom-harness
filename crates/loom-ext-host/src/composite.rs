@@ -101,6 +101,7 @@ pub(crate) struct ActiveGeneration {
     pub(crate) adapters: Vec<Box<dyn AdapterGeneration>>,
     pub(crate) contributions: ExtensionContributionSet,
     pub(crate) effective_grants: BTreeMap<String, GrantedCapabilities>,
+    pub(crate) rejected_extension_ids: BTreeSet<String>,
     pub(crate) load_errors: Vec<ExtensionLoadError>,
     pub(crate) extension_infos: Vec<ExtensionRuntimeInfo>,
 }
@@ -118,6 +119,7 @@ impl ActiveGeneration {
             adapters: Vec::new(),
             contributions: ExtensionContributionSet::new(),
             effective_grants: BTreeMap::new(),
+            rejected_extension_ids: BTreeSet::new(),
             load_errors: Vec::new(),
             extension_infos: Vec::new(),
         }
@@ -395,6 +397,11 @@ impl CompositeExtensionHost {
         for adapter in &current.adapters {
             combined.merge(adapter.scoped_contributions(scope.clone()));
         }
+        crate::reload::filter_accepted_contributions(
+            &mut combined,
+            &current.effective_grants,
+            &current.rejected_extension_ids,
+        );
         combined
     }
 
@@ -492,8 +499,19 @@ impl CompositeExtensionHost {
         source: &dyn ExtensionSource,
         scope: AbiExecutionScope,
     ) -> Result<ReloadReport, LoomError> {
-        self.reload(source, scope, SessionStartReason::Initial)
+        self.load_with_reason(source, scope, SessionStartReason::Initial)
             .await
+    }
+
+    /// Initial load wrapper performing the 3-phase pipeline with an explicit
+    /// [`SessionStartReason`] (for example [`SessionStartReason::Resume`]).
+    pub async fn load_with_reason(
+        &self,
+        source: &dyn ExtensionSource,
+        scope: AbiExecutionScope,
+        reason: SessionStartReason,
+    ) -> Result<ReloadReport, LoomError> {
+        self.reload(source, scope, reason).await
     }
 
     /// Executes the 3-phase atomic reload:

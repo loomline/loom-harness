@@ -61,6 +61,8 @@ pub struct RunOptions {
     pub workspace: Option<String>,
     /// Theme selection resolved before entering the terminal.
     pub theme_mode: ThemeMode,
+    /// Optional theme name resolved against advertised server theme descriptors.
+    pub theme_name: Option<String>,
     /// Session to create or resume on startup.
     pub start: SessionTarget,
     /// Model to apply to the initial session when it differs from the
@@ -90,6 +92,7 @@ impl RunOptions {
         Self {
             workspace: None,
             theme_mode: ThemeMode::Auto,
+            theme_name: None,
             start,
             model_override: None,
             terminal_mode: None,
@@ -111,6 +114,12 @@ impl RunOptions {
     /// Set the theme mode.
     pub fn with_theme_mode(mut self, theme_mode: ThemeMode) -> Self {
         self.theme_mode = theme_mode;
+        self
+    }
+
+    /// Set the configured theme name matched against server theme descriptors.
+    pub fn with_theme_name(mut self, theme_name: impl Into<String>) -> Self {
+        self.theme_name = Some(theme_name.into());
         self
     }
 
@@ -265,6 +274,7 @@ pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
     state.set_mouse_settings(options.mouse);
     state.set_tool_renderers(options.tool_renderers.clone());
     state.set_item_renderers(options.item_renderers.clone());
+    state.set_theme_name(options.theme_name.clone());
 }
 
 /// Whether an initial model override request should be sent.

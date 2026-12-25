@@ -360,6 +360,11 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 vec![("board_id", string()), ("post", reference("BoardPostDto"))],
             ),
             event_variant("commands_changed", &[], vec![]),
+            event_variant(
+                "themes_changed",
+                &[],
+                vec![("themes", array(reference("ThemeDescriptor")))],
+            ),
             event_variant("custom", &[], vec![("data", any())]),
         ]),
     );

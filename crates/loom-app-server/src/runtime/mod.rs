@@ -25,8 +25,9 @@ use crate::server::Outbound;
 
 pub use snapshot::resolve_stale_pending;
 pub(crate) use snapshot::{
-    emit_extension_state_updates_locked, emit_ui_descriptor_updates_locked,
-    emit_ui_resources_locked, extension_state_snapshots, normalize_ui_state,
+    emit_extension_state_updates_locked, emit_themes_if_changed_locked,
+    emit_ui_descriptor_updates_locked, emit_ui_resources_locked, extension_state_snapshots,
+    normalize_ui_state,
 };
 pub use state::{
     ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeState, TurnPauseGuard,
@@ -267,6 +268,7 @@ impl RuntimeShared {
                 ui_descriptors: Vec::new(),
                 ui_render_descriptors: Vec::new(),
                 ui_resources: Vec::new(),
+                themes: Vec::new(),
             }),
             interaction_lock: AsyncMutex::new(()),
             max_journal_events,

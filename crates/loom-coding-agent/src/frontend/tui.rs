@@ -120,6 +120,9 @@ pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
     if !initial_workspace.is_empty() {
         options = options.with_workspace(initial_workspace);
     }
+    if let Some(theme_name) = settings.theme_name {
+        options = options.with_theme_name(theme_name);
+    }
     if let Some(mode) = settings.terminal_mode {
         options = options.with_terminal_mode(mode);
     }

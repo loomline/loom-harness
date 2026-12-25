@@ -272,6 +272,7 @@ impl RuntimeSession {
         let prepared_agent = self.prepare_agent_rebuild(AgentRebuildOverrides {
             candidate_snapshot,
             candidate_contributions: Some(candidate_contributions),
+            candidate_effective_grants: Some(candidate_grants),
             candidate_catalog: Some(&candidate_catalog),
             candidate_resolved: Some(&candidate_resolved),
             candidate_provider: candidate_provider.as_ref(),
@@ -450,5 +451,106 @@ impl RuntimeSession {
             self.sync_commands_changed();
             Ok(true)
         }
+    }
+}
+
+#[cfg(all(test, feature = "extensions"))]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use loom_core::CancellationToken;
+    use loom_ext::abi::{
+        AbiCompactionHandler, AbiCompactionRequest, AbiCompactionResult, AbiExecutionScope,
+        COMPACTION_REGISTER, ExtensionContribution, ExtensionOrigin,
+    };
+
+    struct NoopAbiCompaction;
+
+    #[async_trait]
+    impl AbiCompactionHandler for NoopAbiCompaction {
+        async fn compact(
+            &self,
+            _req: AbiCompactionRequest,
+            _scope: &AbiExecutionScope,
+            _cancel: &CancellationToken,
+        ) -> Result<AbiCompactionResult, LoomError> {
+            Ok(AbiCompactionResult { messages: None })
+        }
+    }
+
+    #[test]
+    fn prepare_agent_rebuild_enforces_candidate_effective_grants_for_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::RuntimeConfig {
+            model: Some("m".to_string()),
+            provider: Some("p".to_string()),
+            disabled_middlewares: vec!["retry".to_string()],
+            ..Default::default()
+        };
+        config.providers.insert(
+            "p".to_string(),
+            crate::config::ProviderSettings {
+                kind: "openai".to_string(),
+                models: vec![crate::config::ProviderModelConfig {
+                    id: "m".to_string(),
+                    context_window: Some(4096),
+                    max_output_tokens: Some(256),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let catalog = crate::catalog::build_catalog(&config);
+        let resolved = crate::catalog::resolve_model(
+            &config,
+            &catalog,
+            &crate::catalog::EnvKeys::new("T_M", "T_P", "T_U"),
+            "m",
+            &crate::catalog::no_env,
+        )
+        .unwrap();
+        let provider: Arc<dyn ModelProvider> =
+            Arc::new(loom_testing::ScriptedProvider::new(vec![]));
+        let options = crate::services::SessionOptions::new()
+            .with_session_store(Arc::new(loom_testing::MemorySessionStore::new()))
+            .with_blob_store(Arc::new(loom_testing::MemoryBlobStore::new()))
+            .without_extensions();
+        let session = RuntimeSession::new(
+            crate::paths::SessionPaths::new(dir.path().join("ws"), ".state"),
+            config,
+            resolved,
+            Some(provider),
+            options,
+            super::super::RuntimeHooks::new(),
+        )
+        .unwrap();
+        let mut entry = ExtensionContribution::new("cand", ExtensionOrigin::extension("cand"));
+        entry.compaction_handler = Some(Arc::new(NoopAbiCompaction));
+        let mut contribs = ExtensionContributionSet::new();
+        contribs.entries.push(entry);
+
+        let empty = BTreeMap::new();
+        let denied = session
+            .prepare_agent_rebuild(AgentRebuildOverrides {
+                candidate_contributions: Some(&contribs),
+                candidate_effective_grants: Some(&empty),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(denied.middleware_count() == 0);
+
+        let mut granted = BTreeMap::new();
+        granted.insert(
+            "cand".to_string(),
+            GrantedCapabilities::from_iter([COMPACTION_REGISTER.to_string()]),
+        );
+        let allowed = session
+            .prepare_agent_rebuild(AgentRebuildOverrides {
+                candidate_contributions: Some(&contribs),
+                candidate_effective_grants: Some(&granted),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(allowed.middleware_count(), 1);
     }
 }

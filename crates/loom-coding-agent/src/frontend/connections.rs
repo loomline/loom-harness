@@ -28,6 +28,7 @@ const REMOTE_LABEL_CHARS: usize = 40;
 #[derive(Debug, Clone)]
 pub struct TuiSettings {
     pub theme_mode: ThemeMode,
+    pub theme_name: Option<String>,
     pub terminal_mode: Option<TerminalMode>,
     pub notifications: NotificationSettings,
     pub keymap: KeyMap,
@@ -38,9 +39,12 @@ pub struct TuiSettings {
 /// Resolve terminal presentation settings from configuration, failing on
 /// invalid `[ui]` values before the terminal is entered.
 pub fn resolve_tui_settings(config: &Config) -> Result<TuiSettings, LoomError> {
-    let theme_mode = match config::resolved_ui_theme(config)? {
-        Some(theme) => ThemeMode::parse(&theme).unwrap_or(ThemeMode::Auto),
-        None => ThemeMode::Auto,
+    let (theme_mode, theme_name) = match config::resolved_ui_theme(config)? {
+        Some(theme) => match ThemeMode::parse(&theme) {
+            Some(mode) => (mode, None),
+            None => (ThemeMode::Auto, Some(theme)),
+        },
+        None => (ThemeMode::Auto, None),
     };
     let terminal_mode = config::resolved_ui_mode(config)?
         .as_deref()
@@ -52,6 +56,7 @@ pub fn resolve_tui_settings(config: &Config) -> Result<TuiSettings, LoomError> {
     let mouse = config::resolved_ui_mouse(config)?;
     Ok(TuiSettings {
         theme_mode,
+        theme_name,
         terminal_mode,
         notifications,
         keymap,

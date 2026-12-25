@@ -292,6 +292,7 @@ impl RuntimeSession {
             || !removed.is_empty()
             || candidate.resources.templates != prev_snapshot.resources.templates
             || candidate.resources.themes != prev_snapshot.resources.themes
+            || candidate.resources.custom != prev_snapshot.resources.custom
             || candidate.resources.metadata_budget_bytes
                 != prev_snapshot.resources.metadata_budget_bytes;
         let diagnostics_changed = candidate.diagnostics != prev_snapshot.diagnostics;

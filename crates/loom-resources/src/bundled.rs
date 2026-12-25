@@ -154,6 +154,7 @@ pub fn load_package_resources_with_integrity(
         skills: resolved_skills,
         templates: resolved_templates,
         themes: resolved_themes,
+        custom: BTreeMap::new(),
         errors,
         diagnostics,
         metadata_budget_bytes: Some(DEFAULT_SKILLS_METADATA_MAX_BYTES),

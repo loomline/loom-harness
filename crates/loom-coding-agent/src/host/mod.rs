@@ -587,6 +587,7 @@ fn prepare_coding_host(
             options.permission_broker.clone(),
             &base_resources,
         )?;
+        state.task_registry().set_hooks(hooks.hooks.clone());
         let default_mcp_paths = McpConfigPaths {
             user: Some(crate::mcp::user_mcp_config_path(&config_dir)),
             project: Some(crate::mcp::project_mcp_config_path(&workspace)),

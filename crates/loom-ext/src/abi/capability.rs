@@ -83,6 +83,12 @@ pub const ARTIFACTS_READ: &str = "artifacts:read";
 pub const ARTIFACTS_WRITE: &str = "artifacts:write";
 /// Capability required to initiate orchestrator successor session handoff.
 pub const SESSION_HANDOFF: &str = "session:handoff";
+/// Capability required to register an extension compaction handler.
+pub const COMPACTION_REGISTER: &str = "compaction:register";
+/// Capability required to read background task metadata and output.
+pub const TASKS_READ: &str = "tasks:read";
+/// Capability required to stop or send input to background tasks.
+pub const TASKS_WRITE: &str = "tasks:write";
 
 /// Operation tokens the host supports out of the box. They still must be
 /// listed in a manifest's `requires` to enter that extension's grant.
@@ -123,6 +129,9 @@ pub const STANDARD_CAPABILITIES: &[&str] = &[
     ARTIFACTS_READ,
     ARTIFACTS_WRITE,
     SESSION_HANDOFF,
+    COMPACTION_REGISTER,
+    TASKS_READ,
+    TASKS_WRITE,
 ];
 
 /// Ordered, deduplicated set of validated capability tokens.

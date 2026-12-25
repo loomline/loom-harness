@@ -212,6 +212,9 @@ impl AppState {
             } => {
                 self.apply_ui_descriptor_event(descriptors, render_descriptors);
             }
+            SessionEvent::ThemesChanged { themes } => {
+                self.set_themes(themes.clone());
+            }
             _ => {}
         }
         search_effects
@@ -298,6 +301,7 @@ impl AppState {
                         &snapshot.ui_descriptors,
                         &snapshot.ui_render_descriptors,
                     );
+                    self.set_themes(snapshot.themes.clone());
                     let item_renderers = self.transcript.item_renderers().clone();
                     self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
                     match self.cursor.as_mut() {
@@ -588,6 +592,7 @@ impl AppState {
         let effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = opened.session_id;
         self.hydrate_ui_descriptor_maps(snapshot);
+        self.set_themes(snapshot.themes.clone());
         let renderers = self.transcript.tool_renderers().clone();
         let item_renderers = self.transcript.item_renderers().clone();
         self.transcript = crate::transcript::Transcript::from_snapshot_with_render_descriptors(
@@ -674,6 +679,7 @@ impl AppState {
         };
         self.session_id = snapshot.session_id.clone();
         self.hydrate_ui_descriptor_maps(snapshot);
+        self.set_themes(snapshot.themes.clone());
         let renderers = self.transcript.tool_renderers().clone();
         let item_renderers = self.transcript.item_renderers().clone();
         self.transcript = crate::transcript::Transcript::from_snapshot_with_render_descriptors(
@@ -742,6 +748,7 @@ impl AppState {
         let mut effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = snapshot.session_id.clone();
         self.hydrate_ui_descriptor_maps(snapshot);
+        self.set_themes(snapshot.themes.clone());
         let renderers = self.transcript.tool_renderers().clone();
         let item_renderers = self.transcript.item_renderers().clone();
         self.transcript = crate::transcript::Transcript::from_snapshot_with_render_descriptors(

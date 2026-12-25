@@ -254,6 +254,7 @@ impl Cell {
         theme: &Theme,
         options: RenderOptions,
         renderers: &ToolRendererRegistry,
+        descriptors: &super::descriptors::RenderDescriptorMap,
     ) {
         let fresh = self.cache.as_ref().is_some_and(|cached| {
             cached.width == width && cached.theme == *theme && cached.options == options
@@ -261,7 +262,14 @@ impl Cell {
         if fresh {
             return;
         }
-        let lines = super::render::render_cell(&mut self.kind, width, theme, options, renderers);
+        let lines = super::render::render_cell(
+            &mut self.kind,
+            width,
+            theme,
+            options,
+            renderers,
+            descriptors,
+        );
         self.cache = Some(CachedLines {
             width,
             theme: *theme,

@@ -491,3 +491,23 @@ async fn backend_reload_extensions_refreshes_resources_and_installed_packages() 
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::NotFound);
 }
+
+#[tokio::test]
+async fn backend_forwards_discovered_themes() {
+    let (_dir, workspace) = make_workspace();
+    write_backend_file(
+        &workspace.join(".loom/themes/ocean.json"),
+        r##"{"description":"Ocean palette","base":"dark","accent":"#38bdf8"}"##,
+    );
+    let mut config = test_config(None, None);
+    config.trust_project = true;
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let factory = app_server_factory(workspace, config, Some(provider));
+    let backend = factory(BackendRequest::default()).unwrap();
+
+    let themes = backend.themes();
+    assert_eq!(themes.len(), 1);
+    assert_eq!(themes[0].name, "ocean");
+    assert_eq!(themes[0].description.as_deref(), Some("Ocean palette"));
+    assert_eq!(themes[0].data["accent"], "#38bdf8");
+}

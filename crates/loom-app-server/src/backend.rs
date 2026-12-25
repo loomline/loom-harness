@@ -503,6 +503,12 @@ pub trait SessionBackend: Send {
         Vec::new()
     }
 
+    /// UI themes advertised by the session for snapshots and `themes_changed`
+    /// events.
+    fn themes(&self) -> Vec<loom_protocol::results::ThemeDescriptor> {
+        Vec::new()
+    }
+
     /// Called when the runtime becomes truly idle: no active turn, no queued
     /// follow-up, not compacting, and not closed. Backends dispatch extension
     /// `agent_settled` handlers here and may admit wake inputs through

@@ -49,6 +49,7 @@ fn test_state() -> AppState {
         ui_descriptors: Vec::new(),
         ui_render_descriptors: Vec::new(),
         ui_resources: Vec::new(),
+        themes: Vec::new(),
     };
     AppState::from_snapshot(&snapshot).with_workspace("/work")
 }

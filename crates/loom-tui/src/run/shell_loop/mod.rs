@@ -339,9 +339,10 @@ impl Runner<'_> {
             self.shell.refresh_tab_bar();
             if self.coalescer.take_due(self.start.elapsed()) {
                 let session = &mut *self.session;
-                let theme = self.theme;
+                let base_theme = *self.theme;
                 if let Some(tab) = self.shell.active_tab_mut() {
-                    session.draw_state(&mut tab.state, theme)?;
+                    let effective = tab.state.resolved_theme(base_theme);
+                    session.draw_state(&mut tab.state, &effective)?;
                 }
             }
             self.emit_notifications()?;

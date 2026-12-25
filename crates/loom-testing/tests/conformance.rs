@@ -233,6 +233,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
         ui_descriptors: vec![descriptor],
         ui_render_descriptors: vec![render],
         ui_resources: vec![resource],
+        themes: Vec::new(),
     };
     let snapshot_value = serde_json::to_value(&snapshot).unwrap();
     for field in [

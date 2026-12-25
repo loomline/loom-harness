@@ -19,8 +19,8 @@ use super::{parse_params, to_value};
 use crate::backend::SessionBackend;
 use crate::error::map_loom_error;
 use crate::runtime::{
-    apply_context_info, emit_extension_state_updates_locked, emit_ui_descriptor_updates_locked,
-    emit_ui_resources_locked,
+    apply_context_info, emit_extension_state_updates_locked, emit_themes_if_changed_locked,
+    emit_ui_descriptor_updates_locked, emit_ui_resources_locked,
 };
 use crate::server::ConnectionState;
 
@@ -134,11 +134,17 @@ pub(super) async fn command_run(
     let result = match run_result {
         Ok(result) => result,
         Err(error) => {
-            if commands_changed {
+            let themes = backend.themes();
+            let refreshed = if commands_changed {
                 let commands = backend_list_commands(backend.as_mut(), &session_id).await;
                 let diagnostics = backend.resource_diagnostics();
-                drop(backend);
-                let mut runtime_state = runtime.shared.state.lock().await;
+                Some((commands, diagnostics))
+            } else {
+                None
+            };
+            drop(backend);
+            let mut runtime_state = runtime.shared.state.lock().await;
+            if let Some((commands, diagnostics)) = refreshed {
                 runtime_state.commands = Some(commands);
                 runtime_state.resource_diagnostics = Some(diagnostics);
                 if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
@@ -147,14 +153,14 @@ pub(super) async fn command_run(
                         .emit_locked(&mut runtime_state, SessionEvent::CommandsChanged)
                         .await;
                 }
-            } else {
-                drop(backend);
             }
+            emit_themes_if_changed_locked(&runtime.shared, &mut runtime_state, themes).await;
             return Err(map_backend_error(error));
         }
     };
     let commands = backend_list_commands(backend.as_mut(), &session_id).await;
     let diagnostics = backend.resource_diagnostics();
+    let themes = backend.themes();
     let context_usage = backend.context_usage();
     let context_window = backend.context_window();
     let mut info = backend.session_info();
@@ -198,6 +204,7 @@ pub(super) async fn command_run(
                     .await;
             }
         }
+        emit_themes_if_changed_locked(&runtime.shared, &mut runtime_state, themes).await;
         if let Some(key) = params.client_request_id {
             runtime_state.idempotency.insert(key, value.clone());
         }
@@ -253,6 +260,7 @@ pub(super) async fn extension_reload(
     let commands_changed = backend.take_commands_changed();
     let extensions = backend.list_extensions(&session_id).await;
     let models = backend.models();
+    let themes = backend.themes();
     let context_usage = backend.context_usage();
     let context_window = backend.context_window();
     let mut info = backend.session_info();
@@ -325,6 +333,7 @@ pub(super) async fn extension_reload(
                 .emit_locked(&mut runtime_state, SessionEvent::CommandsChanged)
                 .await;
         }
+        emit_themes_if_changed_locked(&runtime.shared, &mut runtime_state, themes).await;
     }
     to_value(ExtensionReloadResult {
         reloaded,
@@ -355,6 +364,7 @@ pub(super) async fn resource_reload(
     let commands = backend_list_commands(backend.as_mut(), &session_id).await;
     let backend_commands_changed = backend.take_commands_changed();
     let commands_changed = result.commands_changed || backend_commands_changed;
+    let themes = backend.themes();
     let context_usage = backend.context_usage();
     let context_window = backend.context_window();
     let mut info = backend.session_info();
@@ -385,6 +395,7 @@ pub(super) async fn resource_reload(
                     .emit_locked(&mut runtime_state, SessionEvent::CommandsChanged)
                     .await;
             }
+            emit_themes_if_changed_locked(&runtime.shared, &mut runtime_state, themes).await;
         }
     }
     to_value(result)

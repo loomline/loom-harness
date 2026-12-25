@@ -59,6 +59,7 @@ pub use loom_protocol::results::{
     SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
     SessionSetThinkingResult, SessionStatus, SessionSubscribeResult, SessionSwitchLeafResult,
     SessionTreeNode, SessionTreeResult, SessionUnsubscribeResult, Snapshot, SnapshotMessage,
+    ThemeDescriptor,
 };
 pub use loom_protocol::subsession::{SubsessionDescriptor, SubsessionPhase, SubsessionState};
 pub use loom_protocol::triggers::{

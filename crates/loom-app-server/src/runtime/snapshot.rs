@@ -167,6 +167,7 @@ impl SessionRuntime {
             ui_descriptors,
             ui_render_descriptors,
             ui_resources,
+            themes: state.themes.clone(),
         })
     }
 }
@@ -330,6 +331,24 @@ pub(crate) async fn emit_ui_resources_locked(
     shared
         .emit_locked(state, SessionEvent::UiResources { ui_resources })
         .await;
+}
+
+/// Replaces `state.themes` and emits `themes_changed` only when the
+/// advertised theme list changed. Callers hold the runtime state lock.
+pub(crate) async fn emit_themes_if_changed_locked(
+    shared: &Arc<RuntimeShared>,
+    state: &mut RuntimeState,
+    themes: Vec<loom_protocol::results::ThemeDescriptor>,
+) {
+    if state.themes == themes {
+        return;
+    }
+    state.themes = themes.clone();
+    if !shared.is_deleted() && !shared.is_deleting() {
+        shared
+            .emit_locked(state, SessionEvent::ThemesChanged { themes })
+            .await;
+    }
 }
 
 /// Resolves every persisted pending interaction as denied when a session is

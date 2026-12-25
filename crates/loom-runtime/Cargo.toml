@@ -63,6 +63,16 @@ path = "tests/app_server_protocol.rs"
 required-features = ["app-server"]
 
 [[test]]
+name = "custom_resources_hardening"
+path = "tests/custom_resources_hardening.rs"
+required-features = ["extensions"]
+
+[[test]]
+name = "custom_resources_themes_model_switch"
+path = "tests/custom_resources_themes_model_switch.rs"
+required-features = ["app-server"]
+
+[[test]]
 name = "extensions_packages"
 path = "tests/extensions_packages.rs"
 required-features = ["packages"]

@@ -197,6 +197,30 @@ pub(crate) fn tool_names_from_definitions(definitions: &[ToolDefinition]) -> Vec
         .collect()
 }
 
+pub(crate) fn collect_custom_permission_modes(
+    services: &SessionServices,
+    hooks: &RuntimeHooks,
+) -> Vec<String> {
+    let mut modes = Vec::new();
+    for mode in services
+        .custom_permission_modes()
+        .iter()
+        .chain(hooks.custom_permission_modes.iter())
+    {
+        let trimmed = mode.trim();
+        if !trimmed.is_empty() && !modes.iter().any(|existing: &String| existing == trimmed) {
+            modes.push(trimmed.to_string());
+        }
+    }
+    modes
+}
+
+pub(crate) fn is_allowed_permission_mode(mode: &str, custom_modes: &[String]) -> bool {
+    let trimmed = mode.trim();
+    loom_core::PermissionMode::BUILTIN_MODES.contains(&trimmed)
+        || custom_modes.iter().any(|custom| custom.trim() == trimmed)
+}
+
 pub(crate) fn session_scope(
     session_id: &str,
     workspace: &Path,
@@ -282,6 +306,9 @@ pub(crate) struct AgentRebuildOverrides<'a> {
     pub(crate) candidate_snapshot: Option<Arc<loom_resources::ResourceSnapshot>>,
     #[cfg(feature = "extensions")]
     pub(crate) candidate_contributions: Option<&'a loom_ext::abi::ExtensionContributionSet>,
+    #[cfg(feature = "extensions")]
+    pub(crate) candidate_effective_grants:
+        Option<&'a BTreeMap<String, loom_ext_host::GrantedCapabilities>>,
     pub(crate) candidate_catalog: Option<&'a loom_providers::ModelCatalog>,
     pub(crate) candidate_resolved: Option<&'a ResolvedModel>,
     pub(crate) candidate_provider: Option<&'a Arc<dyn ModelProvider>>,
@@ -307,6 +334,13 @@ pub(crate) struct PreparedAgentRebuild {
     middlewares: Vec<Arc<dyn Middleware>>,
     agent: Agent,
     plan_active: bool,
+}
+
+#[cfg(all(test, feature = "extensions"))]
+impl PreparedAgentRebuild {
+    pub(crate) fn middleware_count(&self) -> usize {
+        self.middlewares.len()
+    }
 }
 
 pub(crate) fn weak_middlewares_from(
@@ -363,6 +397,13 @@ impl RuntimeSession {
         provider: &Arc<dyn ModelProvider>,
         resolved: &ResolvedModel,
         extension_middlewares: &[MiddlewareLayer],
+        merged_hooks: &loom_core::HookRegistry,
+        #[cfg(feature = "extensions")] extension_contributions: Option<
+            &loom_ext::abi::ExtensionContributionSet,
+        >,
+        #[cfg(feature = "extensions")] extension_grants: Option<
+            &BTreeMap<String, loom_ext_host::GrantedCapabilities>,
+        >,
     ) -> Vec<Arc<dyn Middleware>> {
         let mut layers = self.hook_config.middlewares.clone();
         if !self.config.is_middleware_disabled("retry") {
@@ -374,6 +415,16 @@ impl RuntimeSession {
             ));
         }
         if !self.config.is_middleware_disabled("compaction") {
+            #[cfg(feature = "extensions")]
+            let ext_compaction = extension_contributions.and_then(|contributions| {
+                super::compaction::select_extension_compaction_handler(
+                    contributions,
+                    extension_grants,
+                    self.config.trust_project,
+                )
+            });
+            #[cfg(not(feature = "extensions"))]
+            let ext_compaction: Option<()> = None;
             if let Some(handler) = &self.hook_config.compaction_handler {
                 let wrapped = Arc::new(super::skills::CacheClearingCompactionHandler::new(
                     Arc::clone(handler),
@@ -382,8 +433,33 @@ impl RuntimeSession {
                 layers.push(MiddlewareLayer::new(
                     MiddlewareSlot::Compaction,
                     "compaction",
-                    Arc::new(CompactionMiddleware::new(wrapped)),
+                    Arc::new(CompactionMiddleware::new(wrapped).with_hooks(merged_hooks.clone())),
                 ));
+            } else if let Some(ext_handler) = ext_compaction {
+                #[cfg(feature = "extensions")]
+                {
+                    let adapted: Arc<dyn loom_compaction::CompactionHandler> = Arc::new(
+                        super::compaction::AbiCompactionHandlerAdapter::new(
+                            ext_handler,
+                            Arc::clone(&self.store),
+                            self.live_scope_provider("compaction"),
+                        )
+                        .with_skill_cache(Arc::clone(&self.skill_load_cache)),
+                    );
+                    let wrapped = Arc::new(super::skills::CacheClearingCompactionHandler::new(
+                        adapted,
+                        Arc::clone(&self.skill_load_cache),
+                    ));
+                    layers.push(MiddlewareLayer::new(
+                        MiddlewareSlot::Compaction,
+                        "compaction",
+                        Arc::new(
+                            CompactionMiddleware::new(wrapped).with_hooks(merged_hooks.clone()),
+                        ),
+                    ));
+                }
+                #[cfg(not(feature = "extensions"))]
+                let _ = ext_handler;
             } else if self.hook_config.session_compaction {
                 let summarizer = self.services.summarizer(
                     Arc::clone(provider),
@@ -400,7 +476,10 @@ impl RuntimeSession {
                         config,
                         summarizer,
                     )
-                    .with_middlewares(resolver),
+                    .with_middlewares(resolver)
+                    .with_hooks(merged_hooks.clone())
+                    .with_skill_cache(Arc::clone(&self.skill_load_cache))
+                    .with_before_hook(false),
                 );
                 let wrapped = Arc::new(super::skills::CacheClearingCompactionHandler::new(
                     handler,
@@ -409,7 +488,7 @@ impl RuntimeSession {
                 layers.push(MiddlewareLayer::new(
                     MiddlewareSlot::Compaction,
                     "compaction",
-                    Arc::new(CompactionMiddleware::new(wrapped)),
+                    Arc::new(CompactionMiddleware::new(wrapped).with_hooks(merged_hooks.clone())),
                 ));
             }
         }
@@ -512,17 +591,22 @@ impl RuntimeSession {
         #[cfg(feature = "extensions")]
         let owned_live_contributions;
         #[cfg(feature = "extensions")]
-        let effective_contributions: Option<&loom_ext::abi::ExtensionContributionSet> =
-            match overrides.candidate_contributions {
-                Some(contributions) => Some(contributions),
-                None => match &self.composite_host {
-                    Some(composite) => {
-                        owned_live_contributions = composite.contributions();
-                        Some(&owned_live_contributions)
-                    }
-                    None => None,
-                },
-            };
+        let owned_live_grants;
+        #[cfg(feature = "extensions")]
+        let (effective_contributions, effective_grants): (
+            Option<&loom_ext::abi::ExtensionContributionSet>,
+            Option<&BTreeMap<String, loom_ext_host::GrantedCapabilities>>,
+        ) = match overrides.candidate_contributions {
+            Some(contributions) => (Some(contributions), overrides.candidate_effective_grants),
+            None => match &self.composite_host {
+                Some(composite) => {
+                    owned_live_contributions = composite.contributions();
+                    owned_live_grants = composite.effective_grants();
+                    (Some(&owned_live_contributions), Some(&owned_live_grants))
+                }
+                None => (None, None),
+            },
+        };
         #[cfg(feature = "extensions")]
         if let Some(contributions) = effective_contributions {
             for tool in contributions.tools() {
@@ -711,6 +795,11 @@ impl RuntimeSession {
             effective_provider,
             effective_resolved,
             &extension_middlewares,
+            &merged_hooks,
+            #[cfg(feature = "extensions")]
+            effective_contributions,
+            #[cfg(feature = "extensions")]
+            effective_grants,
         );
         let base_policy = self.current_permission_policy();
         let policy: Arc<dyn PermissionPolicy> = if self.services.observability_sink().is_some() {

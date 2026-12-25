@@ -13,8 +13,15 @@ use loom_compaction::{
     CompactionHandler, ContextBudget, estimate_message_tokens, estimate_messages_tokens,
 };
 use loom_core::{
-    CancellationToken, CompactionTrigger, LoomError, Message, MiddlewareRegistry, Role, Usage,
+    CancellationToken, CompactionTrigger, ContentBlock, HookEvent, HookRegistry, LoomError,
+    Message, MiddlewareRegistry, Role, Usage,
 };
+#[cfg(feature = "extensions")]
+use loom_ext::abi::{
+    AbiCompactionHandler, AbiCompactionRequest, AbiExecutionScope, COMPACTION_REGISTER,
+    ExtensionContributionSet, ExtensionOrigin,
+};
+use loom_resources::SkillLoadCache;
 use loom_session::compaction::compact_session_with_options_and_cancel;
 use loom_session::{
     CompactionConfig, CompactionOptions, EntryKind, MiddlewareSummarizer, Session, SessionStore,
@@ -105,6 +112,218 @@ pub fn should_compact_for_threshold(
     Ok(budget.needs_compaction(effective_tokens))
 }
 
+struct HookSummarizer {
+    inner: Arc<dyn Summarizer>,
+    hooks: HookRegistry,
+}
+
+#[async_trait]
+impl Summarizer for HookSummarizer {
+    async fn summarize(&self, messages: &[Message]) -> Result<String, LoomError> {
+        self.summarize_with_instructions_and_cancel(messages, None, &CancellationToken::new())
+            .await
+    }
+
+    async fn summarize_with_instructions(
+        &self,
+        messages: &[Message],
+        instructions: Option<&str>,
+    ) -> Result<String, LoomError> {
+        self.summarize_with_instructions_and_cancel(
+            messages,
+            instructions,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn summarize_with_cancel(
+        &self,
+        messages: &[Message],
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        self.summarize_with_instructions_and_cancel(messages, None, cancel)
+            .await
+    }
+
+    async fn summarize_with_instructions_and_cancel(
+        &self,
+        messages: &[Message],
+        instructions: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        let inner = Arc::clone(&self.inner);
+        loom_compaction::resolve_compact_summary_with_fallback(
+            &self.hooks,
+            messages,
+            cancel,
+            || inner.summarize_with_instructions_and_cancel(messages, instructions, cancel),
+        )
+        .await
+    }
+}
+
+#[cfg(feature = "extensions")]
+fn origin_trust_rank(origin: &ExtensionOrigin) -> u8 {
+    match origin {
+        ExtensionOrigin::Builtin => 3,
+        ExtensionOrigin::Extension(_)
+        | ExtensionOrigin::Package(_)
+        | ExtensionOrigin::Custom(_) => 2,
+        ExtensionOrigin::ProjectExtension(_)
+        | ExtensionOrigin::ProjectPackage(_)
+        | ExtensionOrigin::ProjectCustom(_) => 1,
+    }
+}
+
+/// Select the highest-trust eligible extension compaction handler.
+///
+/// Rejects untrusted project-scoped origins and, when `effective_grants` is
+/// supplied, rejects any extension missing [`COMPACTION_REGISTER`]. On equal
+/// trust rank, the last registered entry wins (overlay semantics).
+#[cfg(feature = "extensions")]
+pub(crate) fn select_extension_compaction_handler(
+    contributions: &ExtensionContributionSet,
+    effective_grants: Option<
+        &std::collections::BTreeMap<String, loom_ext_host::GrantedCapabilities>,
+    >,
+    project_trusted: bool,
+) -> Option<Arc<dyn AbiCompactionHandler>> {
+    let mut best: Option<(u8, &Arc<dyn AbiCompactionHandler>)> = None;
+    for entry in &contributions.entries {
+        let Some(handler) = &entry.compaction_handler else {
+            continue;
+        };
+        if entry.origin.is_untrusted_project(project_trusted) {
+            continue;
+        }
+        if let Some(grants) = effective_grants
+            && !grants
+                .get(&entry.extension_id)
+                .is_some_and(|g| g.contains(COMPACTION_REGISTER))
+        {
+            continue;
+        }
+        let rank = origin_trust_rank(&entry.origin);
+        if best.is_none_or(|(best_rank, _)| rank >= best_rank) {
+            best = Some((rank, handler));
+        }
+    }
+    best.map(|(_, handler)| Arc::clone(handler))
+}
+
+/// Adapts an extension-contributed [`AbiCompactionHandler`] into
+/// [`CompactionHandler`], persisting an `EntryKind::Compaction` entry when the
+/// handler produces compacted messages.
+#[cfg(feature = "extensions")]
+pub struct AbiCompactionHandlerAdapter {
+    handler: Arc<dyn AbiCompactionHandler>,
+    store: Arc<dyn SessionStore>,
+    scope_provider: Arc<dyn Fn() -> AbiExecutionScope + Send + Sync>,
+    skill_load_cache: Option<Arc<dyn SkillLoadCache>>,
+}
+
+#[cfg(feature = "extensions")]
+impl AbiCompactionHandlerAdapter {
+    pub fn new(
+        handler: Arc<dyn AbiCompactionHandler>,
+        store: Arc<dyn SessionStore>,
+        scope_provider: Arc<dyn Fn() -> AbiExecutionScope + Send + Sync>,
+    ) -> Self {
+        Self {
+            handler,
+            store,
+            scope_provider,
+            skill_load_cache: None,
+        }
+    }
+
+    pub fn with_skill_cache(mut self, cache: Arc<dyn SkillLoadCache>) -> Self {
+        self.skill_load_cache = Some(cache);
+        self
+    }
+}
+
+#[cfg(feature = "extensions")]
+fn extract_compaction_summary(messages: &[Message]) -> String {
+    let joined = messages
+        .iter()
+        .flat_map(|msg| msg.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if joined.is_empty() {
+        "[extension compaction]".to_string()
+    } else {
+        joined
+    }
+}
+
+#[cfg(feature = "extensions")]
+#[async_trait]
+impl CompactionHandler for AbiCompactionHandlerAdapter {
+    async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
+        self.compact_with_options_and_cancel(trigger, None, &CancellationToken::new())
+            .await
+    }
+
+    async fn compact_with_cancel(
+        &self,
+        trigger: CompactionTrigger,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
+        self.compact_with_options_and_cancel(trigger, None, cancel)
+            .await
+    }
+
+    async fn compact_with_options_and_cancel(
+        &self,
+        trigger: CompactionTrigger,
+        instructions: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+        let scope = (self.scope_provider)();
+        let session_id = scope.session_id.clone();
+        let session = self.store.load(&session_id)?;
+        let messages = session.project()?;
+        let tokens_before = estimate_messages_tokens(&messages);
+        let boundary_id = session.current_path()?.last().map(|entry| entry.id.clone());
+        let request = AbiCompactionRequest {
+            trigger,
+            instructions: instructions.map(str::to_string),
+            messages,
+        };
+        let result = self.handler.compact(request, &scope, cancel).await?;
+        let Some(compacted) = result.messages else {
+            return Ok(None);
+        };
+        if let Some(boundary_id) = boundary_id {
+            self.store.append(
+                &session_id,
+                EntryKind::Compaction {
+                    summary: extract_compaction_summary(&compacted),
+                    replaces_up_to: boundary_id,
+                    tokens_before: Some(tokens_before),
+                    first_kept_entry_id: None,
+                },
+            )?;
+            if let Some(cache) = &self.skill_load_cache {
+                cache.clear();
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+        Ok(Some(compacted))
+    }
+}
+
 /// Session-backed compaction handler for `CompactionMiddleware` and manual
 /// `RuntimeSession::compact` helpers.
 pub struct RuntimeCompactionHandler {
@@ -113,6 +332,9 @@ pub struct RuntimeCompactionHandler {
     config: CompactionConfig,
     summarizer: Arc<dyn Summarizer>,
     middlewares: Option<MiddlewareRegistryResolver>,
+    hooks: Option<HookRegistry>,
+    skill_load_cache: Option<Arc<dyn SkillLoadCache>>,
+    run_before_hook: bool,
 }
 
 impl RuntimeCompactionHandler {
@@ -128,12 +350,38 @@ impl RuntimeCompactionHandler {
             config,
             summarizer,
             middlewares: None,
+            hooks: None,
+            skill_load_cache: None,
+            run_before_hook: true,
         }
+    }
+
+    /// Clear `cache` immediately after an `EntryKind::Compaction` entry is
+    /// persisted, even if a subsequent cancel check or `store.load` fails.
+    pub fn with_skill_cache(mut self, cache: Arc<dyn SkillLoadCache>) -> Self {
+        self.skill_load_cache = Some(cache);
+        self
     }
 
     /// Run summarization through the resolved `Middleware::compaction` chain.
     pub fn with_middlewares(mut self, resolver: MiddlewareRegistryResolver) -> Self {
         self.middlewares = Some(resolver);
+        self
+    }
+
+    /// Attach a [`HookRegistry`] so `compact.before`, `compact.summary`,
+    /// `compact.after`, and `compact.failed` run around compaction.
+    pub fn with_hooks(mut self, hooks: HookRegistry) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
+    /// Controls whether `compact_forced` evaluates `compact.before`. Callers
+    /// that already ran `compact.before` (such as `CompactionMiddleware` or
+    /// `RuntimeSession::compact_with_options_and_cancel`) disable this to avoid
+    /// invoking gate hooks twice.
+    pub fn with_before_hook(mut self, enabled: bool) -> Self {
+        self.run_before_hook = enabled;
         self
     }
 
@@ -146,19 +394,43 @@ impl RuntimeCompactionHandler {
         instructions: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Option<Vec<Message>>, LoomError> {
+        if let Some(hooks) = &self.hooks
+            && self.run_before_hook
+        {
+            let messages = self.store.load(&self.session_id)?.project()?;
+            match loom_compaction::run_compact_before(hooks, &messages, cancel).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(error) => {
+                    let _ = hooks
+                        .emit(&HookEvent::CompactFailed {
+                            error: error.message.clone(),
+                        })
+                        .await;
+                    return Err(error);
+                }
+            }
+        }
         let options = CompactionOptions {
             force: true,
             instructions: instructions.map(str::to_string),
             ..CompactionOptions::default()
         };
-        let summarizer: Arc<dyn Summarizer> = match &self.middlewares {
+        let base_summarizer: Arc<dyn Summarizer> = match &self.middlewares {
             Some(resolver) => Arc::new(MiddlewareSummarizer::with_resolver(
                 Arc::clone(&self.summarizer),
                 Arc::clone(resolver),
             )),
             None => Arc::clone(&self.summarizer),
         };
-        let entry = compact_session_with_options_and_cancel(
+        let summarizer: Arc<dyn Summarizer> = match &self.hooks {
+            Some(hooks) => Arc::new(HookSummarizer {
+                inner: base_summarizer,
+                hooks: hooks.clone(),
+            }),
+            None => base_summarizer,
+        };
+        let entry = match compact_session_with_options_and_cancel(
             self.store.as_ref(),
             &self.session_id,
             &self.config,
@@ -166,15 +438,70 @@ impl RuntimeCompactionHandler {
             &options,
             cancel,
         )
-        .await?;
-        if entry.is_none() {
+        .await
+        {
+            Ok(entry) => entry,
+            Err(error) => {
+                if self.run_before_hook
+                    && let Some(hooks) = &self.hooks
+                {
+                    let _ = hooks
+                        .emit(&HookEvent::CompactFailed {
+                            error: error.message.clone(),
+                        })
+                        .await;
+                }
+                return Err(error);
+            }
+        };
+        let Some(entry) = entry else {
             return Ok(None);
+        };
+        // Clear cached skill reads immediately after the compaction entry is
+        // persisted, before any fallible reload or post-commit cancel check.
+        if let Some(cache) = &self.skill_load_cache {
+            cache.clear();
         }
         if cancel.is_cancelled() {
-            return Err(LoomError::cancel());
+            let error = LoomError::cancel();
+            if self.run_before_hook
+                && let Some(hooks) = &self.hooks
+            {
+                let _ = hooks
+                    .emit(&HookEvent::CompactFailed {
+                        error: error.message.clone(),
+                    })
+                    .await;
+            }
+            return Err(error);
         }
-        let session = self.store.load(&self.session_id)?;
-        Ok(Some(session.project()?))
+        let projected = match self.store.load(&self.session_id).and_then(|s| s.project()) {
+            Ok(projected) => projected,
+            Err(error) => {
+                if self.run_before_hook
+                    && let Some(hooks) = &self.hooks
+                {
+                    let _ = hooks
+                        .emit(&HookEvent::CompactFailed {
+                            error: error.message.clone(),
+                        })
+                        .await;
+                }
+                return Err(error);
+            }
+        };
+        if self.run_before_hook
+            && let Some(hooks) = &self.hooks
+        {
+            let summary_len = match &entry.kind {
+                EntryKind::Compaction { summary, .. } => summary.len(),
+                _ => 0,
+            };
+            let _ = hooks
+                .emit_with_cancel(&HookEvent::CompactAfter { summary_len }, cancel)
+                .await;
+        }
+        Ok(Some(projected))
     }
 }
 

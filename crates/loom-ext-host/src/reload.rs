@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use loom_core::LoomError;
 use loom_ext::abi::{
-    AbiExecutionScope, AdapterGeneration, AdapterPreview, ExtensionContributionSet,
-    ExtensionLoadError, ExtensionLoadSpec, HostCapabilities, LifecycleEvent, SessionShutdownReason,
-    SessionStartReason,
+    AbiExecutionScope, AdapterGeneration, AdapterPreview, COMPACTION_REGISTER,
+    ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec, HostCapabilities,
+    LifecycleEvent, SessionShutdownReason, SessionStartReason,
 };
 use tokio::sync::OwnedMutexGuard;
 use tracing::warn;
@@ -116,7 +116,7 @@ impl Drop for StagingRollbackGuard {
     }
 }
 
-/// Staged candidate extension generation produced by
+/// Candidate extension generation produced by
 /// [`CompositeExtensionHost::prepare_reload`].
 ///
 /// The outgoing generation remains live and serves all traffic while the host
@@ -133,6 +133,7 @@ pub struct PreparedReload {
     adapters: Vec<Box<dyn AdapterGeneration>>,
     contributions: ExtensionContributionSet,
     effective_grants: BTreeMap<String, GrantedCapabilities>,
+    rejected_extension_ids: BTreeSet<String>,
     preview: AdapterPreview,
     load_errors: Vec<ExtensionLoadError>,
     spec_by_id: HashMap<String, ExtensionLoadSpec>,
@@ -142,6 +143,27 @@ pub struct PreparedReload {
     timer: Option<Arc<LazyTimerService>>,
     shutdown_grace: Duration,
     armed: bool,
+}
+
+pub(crate) fn filter_accepted_contributions(
+    set: &mut ExtensionContributionSet,
+    effective_grants: &BTreeMap<String, GrantedCapabilities>,
+    rejected_ids: &BTreeSet<String>,
+) {
+    set.entries.retain(|entry| {
+        if rejected_ids.contains(&entry.extension_id) {
+            return false;
+        }
+        if effective_grants.contains_key(&entry.extension_id) {
+            return true;
+        }
+        // Test and adapter wrappers may stamp synthetic scoped entries with
+        // the owning accepted extension's origin id.
+        entry
+            .origin
+            .id()
+            .is_some_and(|id| !rejected_ids.contains(id) && effective_grants.contains_key(id))
+    });
 }
 
 impl PreparedReload {
@@ -182,6 +204,11 @@ impl PreparedReload {
         for adapter in &self.adapters {
             combined.merge(adapter.scoped_contributions(scope.clone()));
         }
+        filter_accepted_contributions(
+            &mut combined,
+            &self.effective_grants,
+            &self.rejected_extension_ids,
+        );
         combined
     }
 }
@@ -327,6 +354,8 @@ impl CompositeExtensionHost {
 
         let mut new_contributions = ExtensionContributionSet::new();
         let mut new_errors = partitioned.errors;
+        let mut adapter_extension_ids: Vec<BTreeSet<String>> =
+            Vec::with_capacity(partitioned.partitions.len());
         for (runtime_kind, specs) in &partitioned.partitions {
             let adapter = &self.adapters[runtime_kind];
             let loaded = match adapter
@@ -348,10 +377,50 @@ impl CompositeExtensionHost {
                     return Err(err);
                 }
             };
+            let ext_ids: BTreeSet<String> = loaded
+                .contributions()
+                .entries
+                .iter()
+                .map(|entry| entry.extension_id.clone())
+                .collect();
             new_contributions.merge(loaded.contributions().clone());
             new_errors.extend(loaded.load_errors().iter().cloned());
+            adapter_extension_ids.push(ext_ids);
             staging.adapters.push(loaded);
         }
+
+        // Enforce COMPACTION_REGISTER centrally across all RuntimeAdapters so
+        // non-StaticRustAdapter implementations cannot bypass capability checks.
+        let mut validated_entries = Vec::with_capacity(new_contributions.entries.len());
+        let mut rejected_extension_ids = BTreeSet::new();
+        for entry in new_contributions.entries.drain(..) {
+            if entry.compaction_handler.is_some()
+                && !partitioned
+                    .candidate_grants
+                    .get(&entry.extension_id)
+                    .is_some_and(|grants| grants.contains(COMPACTION_REGISTER))
+            {
+                let runtime_kind = spec_by_id
+                    .get(&entry.extension_id)
+                    .and_then(|spec| {
+                        spec.manifest
+                            .runtime
+                            .as_deref()
+                            .or(self.default_runtime.as_deref())
+                    })
+                    .unwrap_or("unknown")
+                    .to_string();
+                rejected_extension_ids.insert(entry.extension_id.clone());
+                new_errors.push(ExtensionLoadError::new(
+                    entry.extension_id,
+                    runtime_kind,
+                    format!("compaction handler requires capability `{COMPACTION_REGISTER}`"),
+                ));
+                continue;
+            }
+            validated_entries.push(entry);
+        }
+        new_contributions.entries = validated_entries;
 
         let candidate_preview = AdapterPreview {
             contributions: new_contributions.clone(),
@@ -375,6 +444,27 @@ impl CompositeExtensionHost {
             effective_grants.insert(entry.extension_id.clone(), grants);
         }
 
+        let all_adapters = std::mem::take(&mut staging.adapters);
+        let mut retained_adapters = Vec::with_capacity(all_adapters.len());
+        let mut rejected_adapters = Vec::new();
+        for (adapter, ext_ids) in all_adapters.into_iter().zip(adapter_extension_ids) {
+            if !ext_ids.is_empty() && ext_ids.iter().all(|id| !effective_grants.contains_key(id)) {
+                rejected_adapters.push(adapter);
+            } else {
+                retained_adapters.push(adapter);
+            }
+        }
+        staging.adapters = retained_adapters;
+        for rejected in &rejected_adapters {
+            if let Err(err) = rejected.shutdown(self.shutdown_grace).await {
+                warn!(
+                    generation = next_generation,
+                    error = %err.message,
+                    "rejected adapter generation shutdown failed"
+                );
+            }
+        }
+
         staging.armed = false;
         let reload_guard = staging.reload_guard.take();
         let new_adapters = std::mem::take(&mut staging.adapters);
@@ -388,6 +478,7 @@ impl CompositeExtensionHost {
             adapters: new_adapters,
             contributions: new_contributions,
             effective_grants,
+            rejected_extension_ids,
             preview: combined_preview,
             load_errors: new_errors,
             spec_by_id,
@@ -481,6 +572,7 @@ impl CompositeExtensionHost {
             adapters: std::mem::take(&mut prepared.adapters),
             contributions: std::mem::take(&mut prepared.contributions),
             effective_grants: std::mem::take(&mut prepared.effective_grants),
+            rejected_extension_ids: std::mem::take(&mut prepared.rejected_extension_ids),
             load_errors: load_errors.clone(),
             extension_infos,
         });

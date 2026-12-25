@@ -9,8 +9,8 @@
 //!
 //! Scopes are `user`, `project`, `package`, `bundled`, `extension`, and `all`.
 //! Patterns use `*` (any run of characters) and `?` (one character). A pattern
-//! prefixed with `skills/`, `prompts/`, or `themes/` matches only that resource
-//! kind; a bare pattern matches the resource name in any kind.
+//! prefixed with `skills/`, `prompts/`, `themes/`, or `custom/` matches only
+//! that resource kind; a bare pattern matches the resource name in any kind.
 
 use std::fmt;
 
@@ -74,6 +74,7 @@ pub enum ResourceKind {
     Skill,
     Prompt,
     Theme,
+    Custom,
 }
 
 impl ResourceKind {
@@ -82,6 +83,7 @@ impl ResourceKind {
             Self::Skill => "skill",
             Self::Prompt => "prompt",
             Self::Theme => "theme",
+            Self::Custom => "custom",
         }
     }
 
@@ -90,6 +92,7 @@ impl ResourceKind {
             Self::Skill => "skills",
             Self::Prompt => "prompts",
             Self::Theme => "themes",
+            Self::Custom => "custom",
         }
     }
 }
@@ -243,10 +246,11 @@ impl ResourceFilterSet {
         !has_include || include_matched
     }
 
-    /// Retains only allowed skills, prompt templates, and themes. When `scope`
-    /// is [`ResourceScope::All`], each resource is checked against its own
-    /// effective filter scope (preserving `Package` and `Bundled` scopes);
-    /// otherwise `scope` is used for every resource in the set.
+    /// Retains only allowed skills, prompt templates, themes, and custom
+    /// resources. When `scope` is [`ResourceScope::All`], each resource is
+    /// checked against its own effective filter scope (preserving `Package`
+    /// and `Bundled` scopes); otherwise `scope` is used for every resource in
+    /// the set.
     pub fn apply(&self, resources: &mut ResourceSet, scope: ResourceScope) {
         resources.skills.retain(|skill| {
             let effective = if scope == ResourceScope::All {
@@ -271,6 +275,17 @@ impl ResourceFilterSet {
                 scope
             };
             self.allows(ResourceKind::Theme, &theme.name, effective)
+        });
+        resources.custom.retain(|_kind, items| {
+            items.retain(|item| {
+                let effective = if scope == ResourceScope::All {
+                    item.effective_filter_scope()
+                } else {
+                    scope
+                };
+                self.allows(ResourceKind::Custom, &item.name, effective)
+            });
+            !items.is_empty()
         });
     }
 }
@@ -319,7 +334,7 @@ fn validate_pattern(pattern: &str) -> Result<(), ResourceFilterError> {
 fn known_kind_prefix(prefix: &str) -> bool {
     matches!(
         prefix,
-        "skills" | "prompts" | "themes" | "skill" | "prompt" | "theme" | "*" | "**"
+        "skills" | "prompts" | "themes" | "custom" | "skill" | "prompt" | "theme" | "*" | "**"
     )
 }
 

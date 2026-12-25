@@ -121,7 +121,8 @@ pub(crate) fn parse_allowed_tools(
     fields.get_string_list("allowed-tools")
 }
 
-pub(crate) fn validate_theme_name(name: &str) -> Result<(), String> {
+/// Validates a theme identifier (non-empty, ASCII alphanumeric, `-`, or `_`).
+pub fn validate_theme_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("theme name must not be empty".to_string());
     }

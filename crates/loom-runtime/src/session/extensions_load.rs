@@ -44,6 +44,8 @@ pub(crate) struct LoadedSessionExtensions {
     pub(crate) composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
     #[cfg(feature = "extensions")]
     pub(crate) spec: Option<ExtensionHostSpec>,
+    #[cfg(feature = "extensions")]
+    pub(crate) owns_extension_host: bool,
     pub(crate) resources: Arc<ResourceSet>,
     pub(crate) subagents: Vec<SubagentDefinition>,
     pub(crate) extension_errors: Vec<String>,
@@ -246,9 +248,7 @@ fn merge_session_resources_inner(
         package_resources,
         hooks,
     } = inputs;
-    let layer_empty = package_resources.skills.is_empty()
-        && package_resources.templates.is_empty()
-        && package_resources.themes.is_empty()
+    let layer_empty = package_resources.is_empty()
         && package_resources.errors.is_empty()
         && package_resources.diagnostics.is_empty();
     let has_post_processing = !hooks.resource_filters.is_empty()
@@ -361,6 +361,8 @@ pub(crate) struct ExtensionLoadInputs<'a> {
     pub(crate) extension_ui_slot: &'a ExtensionUiSlot,
     pub(crate) resources: Arc<ResourceSet>,
     pub(crate) scope: AbiExecutionScope,
+    #[cfg(feature = "extensions")]
+    pub(crate) start_reason: loom_ext::abi::SessionStartReason,
     pub(crate) hooks: &'a super::RuntimeHooks,
 }
 
@@ -493,6 +495,8 @@ pub(crate) fn load_session_extensions(
             composite_host: None,
             #[cfg(feature = "extensions")]
             spec: None,
+            #[cfg(feature = "extensions")]
+            owns_extension_host: false,
             resources: Arc::new(resources),
             subagents: package_subagents,
             extension_errors: Vec::new(),
@@ -527,6 +531,7 @@ pub(crate) fn load_session_extensions(
                 controller: None,
                 composite_host: None,
                 spec: None,
+                owns_extension_host: false,
                 resources: Arc::new(merged),
                 subagents: discovered.subagents,
                 extension_errors: Vec::new(),
@@ -559,7 +564,7 @@ pub(crate) fn load_session_extensions(
         };
 
         let mut extension_errors = Vec::new();
-        let (controller, composite_host) = if let Some(preloaded) =
+        let (controller, composite_host, owns_extension_host) = if let Some(preloaded) =
             spec.preloaded_controller.clone()
         {
             #[cfg(feature = "app-server")]
@@ -574,9 +579,9 @@ pub(crate) fn load_session_extensions(
                 &inputs.session_id,
                 preloaded.jobs.log_namespace(),
             );
-            (Some(preloaded), Some(host))
+            (Some(preloaded), Some(host), false)
         } else if let Some(host) = spec.preloaded_host.clone() {
-            (None, Some(host))
+            (None, Some(host), false)
         } else {
             let cache_root = (!inputs.workspace.as_os_str().is_empty()).then(|| {
                 inputs
@@ -622,6 +627,10 @@ pub(crate) fn load_session_extensions(
             if let Some(milestones) = &spec.milestones {
                 builder = builder.with_milestones(Arc::clone(milestones));
             }
+            #[cfg(feature = "tasks")]
+            if let Some(task_registry) = inputs.services.task_registry() {
+                builder = builder.with_task_registry(task_registry);
+            }
             for predicate in &spec.predicates {
                 builder = builder.with_admission_predicate(Arc::clone(predicate));
             }
@@ -645,8 +654,11 @@ pub(crate) fn load_session_extensions(
                 ));
             }
             let static_source = StaticExtensionSource::new(output.specs);
-            let report =
-                block_on_runtime(controller.host.load(&static_source, inputs.scope.clone()))?;
+            let report = block_on_runtime(controller.host.load_with_reason(
+                &static_source,
+                inputs.scope.clone(),
+                inputs.start_reason,
+            ))?;
             for err in report.load_errors {
                 extension_errors.push(format!(
                     "{} ({}): {}",
@@ -654,7 +666,7 @@ pub(crate) fn load_session_extensions(
                 ));
             }
             let host = controller.host();
-            (Some(controller), Some(host))
+            (Some(controller), Some(host), true)
         };
 
         let contributions = composite_host.as_ref().map(|host| host.contributions());
@@ -681,6 +693,7 @@ pub(crate) fn load_session_extensions(
             controller,
             composite_host,
             spec: Some(spec),
+            owns_extension_host,
             resources: Arc::new(merged),
             subagents,
             extension_errors,
@@ -689,4 +702,49 @@ pub(crate) fn load_session_extensions(
 
     #[cfg(not(feature = "extensions"))]
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_resources::{CustomResource, ResourceSource};
+
+    #[test]
+    fn merge_session_resources_preserves_custom_only_package_layer_without_contributions() {
+        let mut package_resources = ResourceSet::default();
+        package_resources.custom.insert(
+            "persona".to_string(),
+            vec![CustomResource {
+                kind: "persona".to_string(),
+                name: "reviewer".to_string(),
+                description: Some("Code reviewer".to_string()),
+                content: Some("Be concise".to_string()),
+                metadata: serde_json::json!({}),
+                source: ResourceSource::Project,
+                path: Path::new("pkg/persona/reviewer.md").to_path_buf(),
+                filter_scope: None,
+            }],
+        );
+        let config = crate::config::RuntimeConfig::default();
+        let hooks = crate::session::RuntimeHooks::default();
+        let scope = AbiExecutionScope::root("test");
+
+        let merged = merge_session_resources(ResourceMergeInputs {
+            workspace: Path::new("/workspace"),
+            config: &config,
+            config_dir: None,
+            contributions: None,
+            #[cfg(feature = "extensions")]
+            extension_grants: None,
+            scope: &scope,
+            base: ResourceSet::default(),
+            package_resources,
+            hooks: &hooks,
+        });
+
+        let item = merged
+            .custom_resource("persona", "reviewer")
+            .expect("custom-only package resource must not be skipped by fast path");
+        assert_eq!(item.content.as_deref(), Some("Be concise"));
+    }
 }

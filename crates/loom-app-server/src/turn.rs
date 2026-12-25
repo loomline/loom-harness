@@ -9,8 +9,8 @@ use uuid::Uuid;
 use crate::runtime::{
     ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeShared, RuntimeState,
     SessionRuntime, apply_context_info, emit_extension_state_updates_locked,
-    emit_ui_descriptor_updates_locked, messages_match, projected_store_state,
-    reconcile_pending_user_messages,
+    emit_themes_if_changed_locked, emit_ui_descriptor_updates_locked, messages_match,
+    projected_store_state, reconcile_pending_user_messages,
 };
 use crate::translate::Translator;
 
@@ -476,6 +476,7 @@ async fn run_turn_task(
     apply_context_info(&mut info, context_window, context_usage);
     let extension_updates = backend.take_extension_state_updates();
     let ui_updates = backend.take_ui_descriptor_updates();
+    let themes = backend.themes();
     let commands_changed = backend.take_commands_changed();
     let refreshed_commands = if commands_changed {
         let commands = if let Some(facet) = backend.command_facet_mut() {
@@ -521,6 +522,7 @@ async fn run_turn_task(
                     .emit_locked(&mut state, SessionEvent::CommandsChanged)
                     .await;
             }
+            emit_themes_if_changed_locked(&shared, &mut state, themes).await;
             state.usage = usage;
             state.context_window = context_window;
             if info.name.is_none() {
@@ -559,6 +561,7 @@ async fn run_turn_task(
             backend.notify_settled(settled_reason, settled_error).await;
             let updates = backend.take_extension_state_updates();
             let ui_updates = backend.take_ui_descriptor_updates();
+            let settled_themes = backend.themes();
             let settled_commands_changed = backend.take_commands_changed();
             let settled_commands = if settled_commands_changed {
                 let commands = if let Some(facet) = backend.command_facet_mut() {
@@ -570,23 +573,26 @@ async fn run_turn_task(
             } else {
                 None
             };
-            if !updates.is_empty() || ui_updates.is_some() || settled_commands.is_some() {
+            {
                 let mut state = shared.state.lock().await;
-                emit_extension_state_updates_locked(&shared, &mut state, updates).await;
-                emit_ui_descriptor_updates_locked(
-                    &shared,
-                    &mut state,
-                    runtime.extension_ui.as_ref(),
-                    ui_updates,
-                )
-                .await;
-                if let Some((commands, diagnostics)) = settled_commands {
-                    state.commands = Some(commands);
-                    state.resource_diagnostics = Some(diagnostics);
-                    shared
-                        .emit_locked(&mut state, SessionEvent::CommandsChanged)
-                        .await;
+                if !updates.is_empty() || ui_updates.is_some() || settled_commands.is_some() {
+                    emit_extension_state_updates_locked(&shared, &mut state, updates).await;
+                    emit_ui_descriptor_updates_locked(
+                        &shared,
+                        &mut state,
+                        runtime.extension_ui.as_ref(),
+                        ui_updates,
+                    )
+                    .await;
+                    if let Some((commands, diagnostics)) = settled_commands {
+                        state.commands = Some(commands);
+                        state.resource_diagnostics = Some(diagnostics);
+                        shared
+                            .emit_locked(&mut state, SessionEvent::CommandsChanged)
+                            .await;
+                    }
                 }
+                emit_themes_if_changed_locked(&shared, &mut state, settled_themes).await;
             }
         }
     }

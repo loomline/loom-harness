@@ -552,16 +552,23 @@ pub fn resolved_permission_mode(config: &Config) -> Result<PermissionMode, LoomE
 }
 
 /// Effective terminal UI theme. Absent stays unset so the frontend picks its
-/// own default; configured values are normalized and restricted to canonical
-/// names so typos fail at startup instead of silently falling back.
+/// own default; built-in modes (`dark`, `light`, `auto`) are normalized to
+/// lowercase, while valid custom theme identifiers preserve their original
+/// case so exact-match lookup wins over case-insensitive fallback. Empty or
+/// malformed names fail at startup instead of silently falling back.
 pub fn resolved_ui_theme(config: &Config) -> Result<Option<String>, LoomError> {
     let Some(value) = &config.ui.theme else {
         return Ok(None);
     };
-    let normalized = value.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "dark" | "light" | "auto" => Ok(Some(normalized)),
-        _ => Err(LoomError::config(format!("unknown ui theme: {normalized}"))),
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "dark" | "light" | "auto" => Ok(Some(lower)),
+        _ => {
+            loom_resources::validate_theme_name(trimmed)
+                .map_err(|message| LoomError::config(format!("invalid ui theme: {message}")))?;
+            Ok(Some(trimmed.to_string()))
+        }
     }
 }
 
