@@ -1,9 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use loom_core::{AgentEndReason, AgentEvent, AgentInput, CancellationToken, Role};
+use loom_core::{
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, InteractionResolution, LoomError,
+    Role,
+};
 use loom_protocol::SessionEvent;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::runtime::{
@@ -87,19 +90,28 @@ pub async fn emit_user_message_locked(
     });
 }
 
+enum TurnExecution {
+    Prompt(AgentInput),
+    Wake(AgentInput),
+    ResumeSuspension {
+        interaction_id: String,
+        resolution: InteractionResolution,
+        on_prepared: oneshot::Sender<Result<(), LoomError>>,
+    },
+}
+
 /// Spawns the turn task into the runtime outside the async helper so awaiting
 /// `spawn_turn` from `run_turn_task` does not create a recursive future type.
 fn spawn_turn_task(
     runtime: Arc<SessionRuntime>,
     turn_id: String,
-    input: AgentInput,
+    execution: TurnExecution,
     cancel: CancellationToken,
     index: Arc<AtomicUsize>,
     pause_rx: mpsc::UnboundedReceiver<PauseRequest>,
-    wake: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(run_turn_task(
-        runtime, turn_id, input, cancel, index, pause_rx, wake,
+        runtime, turn_id, execution, cancel, index, pause_rx,
     ))
 }
 
@@ -125,14 +137,18 @@ pub async fn activate_turn_locked(
     }
     emit_user_message_locked(&shared, state, &turn_id, &input, entry_backed).await;
     let (pause_tx, pause_rx) = mpsc::unbounded_channel();
+    let execution = if wake {
+        TurnExecution::Wake(input)
+    } else {
+        TurnExecution::Prompt(input)
+    };
     let handle = spawn_turn_task(
         runtime.clone(),
         turn_id.clone(),
-        input,
+        execution,
         cancel,
         index,
         pause_rx,
-        wake,
     );
     if let Some(active) = state.active.as_mut()
         && active.turn_id == turn_id
@@ -142,6 +158,47 @@ pub async fn activate_turn_locked(
     } else {
         handle.abort();
     }
+}
+
+/// Installs and spawns a durable suspension resume turn under `state`.
+/// The returned receiver yields `Ok(())` once validation and
+/// `SuspensionResolved` commit succeed, or `Err(error)` if preparation fails
+/// closed.
+pub(crate) fn activate_suspension_resume_locked(
+    runtime: &Arc<SessionRuntime>,
+    state: &mut RuntimeState,
+    interaction_id: String,
+    resolution: InteractionResolution,
+) -> oneshot::Receiver<Result<(), LoomError>> {
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let turn_id = Uuid::new_v4().simple().to_string();
+    let active = ActiveTurnState::new(turn_id.clone(), true);
+    let cancel = active.cancel.clone();
+    let index = active.index.clone();
+    state.active = Some(active);
+    let (pause_tx, pause_rx) = mpsc::unbounded_channel();
+    let handle = spawn_turn_task(
+        runtime.clone(),
+        turn_id.clone(),
+        TurnExecution::ResumeSuspension {
+            interaction_id,
+            resolution,
+            on_prepared: ready_tx,
+        },
+        cancel,
+        index,
+        pause_rx,
+    );
+    if let Some(active) = state.active.as_mut()
+        && active.turn_id == turn_id
+    {
+        active.pause = Some(pause_tx);
+        active.task = Some(handle);
+    } else {
+        handle.abort();
+    }
+    runtime.shared.sync_user_input_pending(state);
+    ready_rx
 }
 
 /// Installs and activates the next queued follow-up turn while the caller
@@ -286,11 +343,10 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
 async fn run_turn_task(
     runtime: Arc<SessionRuntime>,
     turn_id: String,
-    input: AgentInput,
+    execution: TurnExecution,
     cancel: CancellationToken,
     index: Arc<AtomicUsize>,
     mut pause_rx: mpsc::UnboundedReceiver<PauseRequest>,
-    wake: bool,
 ) {
     let shared = runtime.shared.clone();
     // Deletion marks the runtime deleting only after the accepted turn was
@@ -359,10 +415,28 @@ async fn run_turn_task(
             let _ = tx.send(event.clone());
         };
         let run_fut = async {
-            if wake {
-                backend.run_wake_turn(input, cancel, &mut on_event).await
-            } else {
-                backend.run_turn(input, cancel, &mut on_event).await
+            match execution {
+                TurnExecution::Prompt(input) => {
+                    backend.run_turn(input, cancel, &mut on_event).await
+                }
+                TurnExecution::Wake(input) => {
+                    backend.run_wake_turn(input, cancel, &mut on_event).await
+                }
+                TurnExecution::ResumeSuspension {
+                    interaction_id,
+                    resolution,
+                    on_prepared,
+                } => {
+                    backend
+                        .resume_suspension(
+                            &interaction_id,
+                            resolution,
+                            cancel,
+                            Some(on_prepared),
+                            &mut on_event,
+                        )
+                        .await
+                }
             }
         };
         tokio::pin!(run_fut);

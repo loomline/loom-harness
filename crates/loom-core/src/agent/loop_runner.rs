@@ -10,7 +10,7 @@ use crate::assistant::PartialAssistant;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::{AgentEndReason, AgentEvent, CompactionOutcome, CompactionTrigger, ModelEvent};
-use crate::execution::InvocationContext;
+use crate::execution::{InvocationContext, ToolResumeContext};
 use crate::guard::{guard_hook, guard_sync, guarded};
 use crate::hooks::{DEFAULT_MAX_CONTINUATIONS, HookEvent, TurnControl};
 use crate::message::{AgentInput, ContentBlock, Message, Role, StopReason};
@@ -31,6 +31,7 @@ pub(super) fn run_agent_loop(
     agent: Agent,
     context: Vec<Message>,
     mut input: AgentInput,
+    resume_contexts: HashMap<String, ToolResumeContext>,
     cancel: CancellationToken,
     control: Arc<RunControl>,
     steering: SteerHandle,
@@ -650,6 +651,7 @@ pub(super) fn run_agent_loop(
                     invocation: invocation.clone(),
                     operation_commit: operation_commit.clone(),
                     effect_commit: effect_commit.clone(),
+                    resume_contexts: resume_contexts.clone(),
                 };
                 let mut batch = run_tool_batch(
                     exec,

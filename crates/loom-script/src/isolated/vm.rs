@@ -43,6 +43,7 @@ pub(crate) struct ActiveVmCall {
     pub(crate) deadline: Option<Instant>,
     pub(crate) call_id: Option<String>,
     pub(crate) call_lease: Option<CallLease>,
+    pub(crate) resume: Option<loom_core::ToolResumeContext>,
 }
 
 enum VmCommand {
@@ -69,6 +70,7 @@ enum VmCommand {
         args: JsonValue,
         call_id: String,
         tool_name: String,
+        resume: Option<loom_core::ToolResumeContext>,
         scope: AbiExecutionScope,
         call_lease: Option<CallLease>,
         cancel: CancellationToken,
@@ -123,6 +125,7 @@ impl Drop for CancelOnDrop {
 
 struct IsolatedVmInner {
     extension_id: String,
+    generation: u64,
     sender: Mutex<Option<mpsc::UnboundedSender<VmCommand>>>,
     join: Mutex<Option<JoinHandle<()>>>,
     shutdown: Arc<AtomicBool>,
@@ -205,6 +208,7 @@ impl IsolatedVm {
             Ok(Ok(())) => Ok(Self {
                 inner: Arc::new(IsolatedVmInner {
                     extension_id,
+                    generation,
                     sender: Mutex::new(Some(sender)),
                     join: Mutex::new(Some(join)),
                     shutdown,
@@ -226,6 +230,10 @@ impl IsolatedVm {
 
     pub(crate) fn extension_id(&self) -> &str {
         &self.inner.extension_id
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.generation
     }
 
     pub(crate) fn router(&self) -> &Arc<dyn HostServiceRouter> {
@@ -371,6 +379,7 @@ impl IsolatedVm {
         args: JsonValue,
         call_id: String,
         tool_name: String,
+        resume: Option<loom_core::ToolResumeContext>,
         scope: AbiExecutionScope,
         call_lease: Option<CallLease>,
         cancel: CancellationToken,
@@ -387,6 +396,7 @@ impl IsolatedVm {
             args,
             call_id,
             tool_name,
+            resume,
             scope,
             call_lease,
             cancel: cancel.clone(),
@@ -565,6 +575,7 @@ fn dispatch_vm_command(
                 cancel_flag,
                 None,
                 None,
+                None,
                 |lua, state| {
                     let event_val = json_to_lua(lua, &payload)
                         .map_err(|e| format!("failed to convert callback payload: {e}"))?;
@@ -580,6 +591,7 @@ fn dispatch_vm_command(
             args,
             call_id,
             tool_name,
+            resume,
             scope,
             call_lease,
             cancel,
@@ -600,6 +612,7 @@ fn dispatch_vm_command(
                 cancel_flag,
                 updates,
                 Some(call_id.clone()),
+                resume,
                 |lua, state| {
                     let args_val = json_to_lua(lua, &args)
                         .map_err(|e| format!("failed to convert tool arguments: {e}"))?;
@@ -630,6 +643,7 @@ fn dispatch_vm_command(
                 call_lease,
                 cancel,
                 cancel_flag,
+                None,
                 None,
                 None,
                 |lua, state| {
@@ -897,6 +911,7 @@ fn execute_script_on_vm(
             deadline: Some(at),
             call_id: None,
             call_lease,
+            resume: None,
         });
     }
     *active_cancel.borrow_mut() = Some(cancel_flag);
@@ -936,6 +951,7 @@ fn invoke_on_vm<F>(
     cancel_flag: Arc<AtomicBool>,
     updates: Option<ToolUpdateSender>,
     call_id: Option<String>,
+    resume: Option<loom_core::ToolResumeContext>,
     build_args: F,
 ) -> Result<LuaReply, String>
 where
@@ -952,6 +968,7 @@ where
         deadline: Some(at),
         call_id,
         call_lease,
+        resume,
     });
     let result = (|| {
         let callbacks: mlua::Table = lua

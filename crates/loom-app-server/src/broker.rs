@@ -273,7 +273,7 @@ pub async fn resolve_interaction_authoritative(
                 if resolved_id == interaction_id
         )
     });
-    let pending_interaction = loom_session::pending_interactions(&session)?
+    let pending_interaction = loom_session::pending_ephemeral_interactions(&session)?
         .into_iter()
         .find(|interaction| interaction.id == interaction_id);
     let has_waiter = {
@@ -415,7 +415,7 @@ pub async fn resolve_all_pending(
             return Err(error);
         }
     };
-    let pending = match loom_session::pending_interactions(&session) {
+    let pending = match loom_session::pending_ephemeral_interactions(&session) {
         Ok(pending) => pending,
         Err(error) => {
             deny_all_waiters(shared, reason).await;

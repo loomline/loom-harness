@@ -11,6 +11,7 @@ use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, LoomError};
 use crate::execution::{
     Context, ExecutionEffects, ExecutionRef, StateDelta, StateKey, SuspensionRequest,
+    ToolResumeContext,
 };
 pub use crate::message::ToolResult;
 
@@ -276,6 +277,9 @@ pub struct ToolContext {
     /// Physical execution attempt number (1 on initial attempt, incremented on
     /// resume).
     pub attempt: u32,
+    /// Optional resume context delivered when re-entering after a durable
+    /// suspension is resolved.
+    pub resume: Option<ToolResumeContext>,
     /// Optional capability-scoped execution context backed by this call's
     /// isolated overlay collector.
     pub context: Option<Context>,
@@ -291,6 +295,7 @@ impl Default for ToolContext {
             nested_depth: 0,
             execution: ExecutionRef::default(),
             attempt: 1,
+            resume: None,
             context: None,
         }
     }
@@ -385,6 +390,34 @@ impl ToolContext {
         extension_id: Option<String>,
         extension_generation: Option<u64>,
     ) -> Result<(), LoomError> {
+        self.request_confirmation_with_checkpoint(
+            interaction_id,
+            argument_digest,
+            reason,
+            suggestions,
+            scope_options,
+            remaining_timeout_ms,
+            extension_id,
+            extension_generation,
+            None,
+        )
+    }
+
+    /// Record a [`SuspensionRequest::ConfirmationRequired`] with optional
+    /// opaque resume checkpoint state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_confirmation_with_checkpoint(
+        &self,
+        interaction_id: impl Into<String>,
+        argument_digest: impl Into<String>,
+        reason: impl Into<String>,
+        suggestions: Vec<String>,
+        scope_options: Vec<String>,
+        remaining_timeout_ms: Option<u64>,
+        extension_id: Option<String>,
+        extension_generation: Option<u64>,
+        checkpoint: Option<serde_json::Value>,
+    ) -> Result<(), LoomError> {
         let operation_id = self
             .execution
             .operation_id
@@ -403,6 +436,7 @@ impl ToolContext {
             remaining_timeout_ms,
             extension_id,
             extension_generation,
+            checkpoint,
         })
     }
 
@@ -414,6 +448,34 @@ impl ToolContext {
         scopes: Vec<String>,
         reason: impl Into<String>,
         remaining_timeout_ms: Option<u64>,
+    ) -> Result<(), LoomError> {
+        self.request_credential_with_metadata(
+            interaction_id,
+            audience,
+            scopes,
+            reason,
+            remaining_timeout_ms,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Record a [`SuspensionRequest::CredentialRequired`] carrying optional
+    /// digest, extension provenance, and resume checkpoint metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_credential_with_metadata(
+        &self,
+        interaction_id: impl Into<String>,
+        audience: impl Into<String>,
+        scopes: Vec<String>,
+        reason: impl Into<String>,
+        remaining_timeout_ms: Option<u64>,
+        argument_digest: Option<String>,
+        extension_id: Option<String>,
+        extension_generation: Option<u64>,
+        checkpoint: Option<serde_json::Value>,
     ) -> Result<(), LoomError> {
         let operation_id = self
             .execution
@@ -429,6 +491,10 @@ impl ToolContext {
             scopes,
             reason: reason.into(),
             remaining_timeout_ms,
+            argument_digest,
+            extension_id,
+            extension_generation,
+            checkpoint,
         })
     }
 
@@ -439,6 +505,32 @@ impl ToolContext {
         prompt: impl Into<String>,
         options: Vec<String>,
         remaining_timeout_ms: Option<u64>,
+    ) -> Result<(), LoomError> {
+        self.request_user_input_with_metadata(
+            interaction_id,
+            prompt,
+            options,
+            remaining_timeout_ms,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Record a [`SuspensionRequest::UserInput`] carrying optional digest,
+    /// extension provenance, and resume checkpoint metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_user_input_with_metadata(
+        &self,
+        interaction_id: impl Into<String>,
+        prompt: impl Into<String>,
+        options: Vec<String>,
+        remaining_timeout_ms: Option<u64>,
+        argument_digest: Option<String>,
+        extension_id: Option<String>,
+        extension_generation: Option<u64>,
+        checkpoint: Option<serde_json::Value>,
     ) -> Result<(), LoomError> {
         let operation_id = self
             .execution
@@ -453,6 +545,10 @@ impl ToolContext {
             prompt: prompt.into(),
             options,
             remaining_timeout_ms,
+            argument_digest,
+            extension_id,
+            extension_generation,
+            checkpoint,
         })
     }
 

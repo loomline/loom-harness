@@ -232,8 +232,11 @@ Callback contexts are host tables, not globals:
   `background_work{active, queued}`, and generic host metadata
   `ctx.scope.host` (also flattened as `ctx.host`). Hosts define their own keys;
   the coding agent currently provides `permission_mode` and `plan_mode` there.
-- Tool-callback fields: `tool_call_id`, `tool_name`, `is_cancelled()`,
+- Tool-callback fields: `tool_call_id`, `tool_name`, `resume` (populated on
+  re-entry after a durable suspension resolves with `suspension_id`, `attempt`,
+  `resolutions`, and optional `checkpoint`), `is_cancelled()`,
   `emit_update(value)` (returns `false` without a progress receiver).
+  Tools may request durable suspension by returning `{ suspend = { kind = "confirmation" | "credential" | "user_input", reason/prompt = ..., checkpoint = ... } }`.
 - Job observation (`model:call`): `job_status(job_id)`,
   `list_jobs()`.
 

@@ -158,6 +158,7 @@ async fn commit_outcome_if_configured(
     port: Option<&Arc<dyn OperationCommitPort>>,
     op_exec: &ExecutionRef,
     call: &ToolCallSpec,
+    attempt: u32,
     status: OperationOutcomeStatus,
     result: Option<&ToolResult>,
     effects: Option<&ExecutionEffects>,
@@ -175,7 +176,7 @@ async fn commit_outcome_if_configured(
         execution: op_exec.clone(),
         tool_call_id: call.id.clone(),
         tool_name: call.name.clone(),
-        attempt: 1,
+        attempt,
         status,
         result: result.cloned(),
         error_kind: result.and_then(ToolResult::error_kind_of),
@@ -225,6 +226,10 @@ pub(crate) fn run_tool_batch(
         let inv_ref = exec.invocation.execution_ref();
         let op_execs: Vec<ExecutionRef> = (0..count)
             .map(|_| inv_ref.for_operation(exec.invocation.next_operation_id()))
+            .collect();
+        let attempts: Vec<u32> = calls
+            .iter()
+            .map(|call| exec.resume_contexts.get(&call.id).map_or(1, |r| r.attempt))
             .collect();
         let mut results: Vec<Option<ToolResult>> = (0..count).map(|_| None).collect();
         let mut effects_slots: Vec<Option<ExecutionEffects>> = (0..count).map(|_| None).collect();
@@ -321,7 +326,7 @@ pub(crate) fn run_tool_batch(
                         tool_call_id: call.call_id.clone(),
                         tool_name: call.tool_name.clone(),
                         source_ordinal: item.index,
-                        attempt: 1,
+                        attempt: attempts[item.index],
                         argument_digest: canonical_arguments_digest(&call.arguments),
                         policy_fingerprint: None,
                         extension_generation: None,
@@ -361,6 +366,7 @@ pub(crate) fn run_tool_batch(
                                 exec.operation_commit.as_ref(),
                                 &op_execs[index],
                                 call,
+                                attempts[index],
                                 status_for_result(&result, true),
                                 Some(&result),
                                 None,
@@ -413,7 +419,7 @@ pub(crate) fn run_tool_batch(
                                     ctx,
                                     Some(ToolUpdateSender::new(tx)),
                                     op_execs[index].clone(),
-                                    1,
+                                    attempts[index],
                                     approved,
                                 )
                                 .instrument(turn_span.clone()),
@@ -493,6 +499,7 @@ pub(crate) fn run_tool_batch(
                                         exec.operation_commit.as_ref(),
                                         &op_execs[index],
                                         call,
+                                        attempts[index],
                                         status,
                                         if suspended { None } else { Some(&result) },
                                         Some(&effects),
@@ -558,6 +565,7 @@ pub(crate) fn run_tool_batch(
                                 exec.operation_commit.as_ref(),
                                 &op_execs[index],
                                 call,
+                                attempts[index],
                                 status_for_result(&result, true),
                                 Some(&result),
                                 None,
@@ -613,6 +621,7 @@ pub(crate) fn run_tool_batch(
                             let shared_tx = update_tx.clone();
                             let call_span = turn_span.clone();
                             let op_exec = op_execs[index].clone();
+                            let attempt = attempts[index];
                             pending.push(async move {
                                 let (tx, mut rx) =
                                     futures::channel::mpsc::unbounded::<Value>();
@@ -623,7 +632,7 @@ pub(crate) fn run_tool_batch(
                                         ctx,
                                         Some(ToolUpdateSender::new(tx)),
                                         op_exec,
-                                        1,
+                                        attempt,
                                         approved,
                                     )
                                     .instrument(call_span),
@@ -716,6 +725,7 @@ pub(crate) fn run_tool_batch(
                                         exec.operation_commit.as_ref(),
                                         &op_execs[index],
                                         call,
+                                        attempts[index],
                                         status,
                                         if suspended { None } else { Some(&result) },
                                         Some(&effects),
@@ -831,6 +841,7 @@ pub(crate) fn run_tool_batch(
                         exec.operation_commit.as_ref(),
                         &op_execs[index],
                         call,
+                        attempts[index],
                         status,
                         Some(&result),
                         None,
@@ -859,6 +870,7 @@ pub(crate) fn run_tool_batch(
                         exec.operation_commit.as_ref(),
                         &op_execs[index],
                         call,
+                        attempts[index],
                         status_for_result(&result, false),
                         Some(&result),
                         None,

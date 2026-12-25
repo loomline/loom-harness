@@ -84,5 +84,5 @@ pub use wire::{
     InputClaimOutcome, ModelCallDecision, ModelRequestPatch, StreamMode, ToolCallDecision,
     ToolGate, ToolResultAction, TurnControl, TurnEndAction, Verdict, WireError,
     WireModelSelectionAction, WireSessionMutationDecision, WireToolCallPayload,
-    WireToolLoadoutPatch, WireToolResult, WireToolSpec,
+    WireToolLoadoutPatch, WireToolResult, WireToolSpec, parse_tool_suspend_payload,
 };

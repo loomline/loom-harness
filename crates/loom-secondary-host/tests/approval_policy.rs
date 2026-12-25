@@ -288,6 +288,7 @@ async fn prepare_suspension_resume_rechecks_policy_generation_and_emits_metadata
                         remaining_timeout_ms: None,
                         extension_id: Some("secondary-ext".to_string()),
                         extension_generation: Some(gen1),
+                        checkpoint: None,
                     },
                 },
             ],

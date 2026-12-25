@@ -163,6 +163,13 @@ impl Tool for RpcAbiTool {
 
     async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
         let call_id = self.call_id(&ctx.call_id);
+        let argument_digest = loom_core::canonical_arguments_digest(&args);
+        let operation_id = ctx
+            .execution
+            .operation_id
+            .clone()
+            .unwrap_or_else(|| call_id.clone());
+        let attempt = ctx.attempt;
         let scope = self
             .bound_scope
             .clone()
@@ -186,6 +193,7 @@ impl Tool for RpcAbiTool {
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             call_lease: self.bound_lease.clone(),
             execution: None,
+            resume: ctx.resume.clone(),
             scope,
         };
         let params = match serde_json::to_value(params) {
@@ -214,16 +222,51 @@ impl Tool for RpcAbiTool {
         drop(progress_guard);
         match response {
             Ok(value) => match serde_json::from_value::<ToolCallResult>(value) {
-                Ok(result) => match result.convert(&self.name) {
-                    Ok(result) => result,
-                    Err(msg) => ToolResult::error_kind(
-                        ErrorKind::ToolError,
-                        format!(
-                            "extension tool `{}` returned an invalid result: {msg}",
-                            self.name
+                Ok(result) => {
+                    if let Some(suspend_val) = result.suspend.as_ref().filter(|v| !v.is_null()) {
+                        let req = match loom_ext::abi::parse_tool_suspend_payload(
+                            suspend_val,
+                            &call_id,
+                            &self.name,
+                            &operation_id,
+                            attempt,
+                            &argument_digest,
+                            self.transport.extension_id(),
+                            self.transport.generation(),
+                        ) {
+                            Ok(req) => req,
+                            Err(msg) => {
+                                return ToolResult::error_kind(
+                                    ErrorKind::ToolError,
+                                    format!(
+                                        "extension tool `{}` returned an invalid suspend payload: {msg}",
+                                        self.name
+                                    ),
+                                );
+                            }
+                        };
+                        if let Err(err) = ctx.request_suspension(req) {
+                            return ToolResult::error_kind(
+                                ErrorKind::ToolError,
+                                format!(
+                                    "extension tool `{}` cannot suspend: {}",
+                                    self.name, err.message
+                                ),
+                            );
+                        }
+                        return ToolResult::text("suspended");
+                    }
+                    match result.convert(&self.name) {
+                        Ok(result) => result,
+                        Err(msg) => ToolResult::error_kind(
+                            ErrorKind::ToolError,
+                            format!(
+                                "extension tool `{}` returned an invalid result: {msg}",
+                                self.name
+                            ),
                         ),
-                    ),
-                },
+                    }
+                }
                 Err(error) => ToolResult::error_kind(
                     ErrorKind::ToolError,
                     format!(

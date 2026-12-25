@@ -359,7 +359,7 @@ pub fn resolve_stale_pending(
     session_id: &str,
 ) -> Result<usize, LoomError> {
     let session = store.load(session_id)?;
-    let pending = loom_session::pending_interactions(&session)?;
+    let pending = loom_session::pending_ephemeral_interactions(&session)?;
     let mut resolved = 0;
     for interaction in pending {
         loom_session::resolve_interaction(

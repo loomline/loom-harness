@@ -1,14 +1,181 @@
-use loom_core::{InteractionResolution, LoomError, PendingInteraction};
+use std::collections::BTreeMap;
+
+use loom_core::{
+    ContentBlock, ExecutionRef, InteractionKind, InteractionResolution, LoomError,
+    PendingInteraction, SuspensionRequest, ToolAnnotations,
+};
+use serde_json::Value;
 
 use crate::entry::{EntryKind, SessionEntry};
 use crate::session::Session;
 use crate::store::SessionStore;
 
+/// Pending durable suspensions on the session's current path, in path order.
+///
+/// A suspension stays pending until a later `SuspensionResolved` entry with the
+/// same `interaction_id` appears on the same path.
+pub fn pending_suspensions(
+    session: &Session,
+) -> Result<Vec<(ExecutionRef, SuspensionRequest)>, LoomError> {
+    let path = session.current_path()?;
+    let mut pending: Vec<(ExecutionRef, SuspensionRequest)> = Vec::new();
+    for entry in path {
+        match &entry.kind {
+            EntryKind::SuspensionRecord { execution, request } => {
+                pending.push((execution.clone(), request.clone()));
+            }
+            EntryKind::SuspensionResolved { interaction_id, .. } => {
+                pending.retain(|(_, req)| req.interaction_id() != interaction_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    Ok(pending)
+}
+
+/// Convert a durable [`SuspensionRequest`] into the wire [`PendingInteraction`]
+/// shape used by snapshots and `interaction/resolve`.
+pub fn suspension_to_pending_interaction(
+    session_id: &str,
+    execution: &ExecutionRef,
+    request: &SuspensionRequest,
+    tool_calls: &BTreeMap<String, (String, Value)>,
+) -> PendingInteraction {
+    let interaction_id = request.interaction_id().to_string();
+    let kind = match request {
+        SuspensionRequest::ConfirmationRequired {
+            tool_call_id,
+            tool_name,
+            reason,
+            ..
+        } => {
+            let arguments = tool_calls
+                .get(tool_call_id)
+                .map(|(_, args)| args.clone())
+                .unwrap_or_else(|| serde_json::json!({}));
+            InteractionKind::ToolApproval {
+                call_id: tool_call_id.clone(),
+                tool_name: tool_name.clone(),
+                arguments,
+                reason: Some(reason.clone()),
+                annotations: ToolAnnotations::default(),
+            }
+        }
+        SuspensionRequest::CredentialRequired {
+            audience,
+            scopes,
+            reason,
+            ..
+        } => {
+            let prompt = if scopes.is_empty() {
+                format!("credential required for {audience}: {reason}")
+            } else {
+                format!(
+                    "credential required for {audience} ({}): {reason}",
+                    scopes.join(", ")
+                )
+            };
+            InteractionKind::UserInput {
+                prompt,
+                options: Vec::new(),
+            }
+        }
+        SuspensionRequest::UserInput {
+            prompt, options, ..
+        } => InteractionKind::UserInput {
+            prompt: prompt.clone(),
+            options: options.clone(),
+        },
+    };
+    let mut pending = PendingInteraction::new(interaction_id, kind)
+        .with_session_id(session_id)
+        .with_execution_correlation(
+            Some(execution.invocation_id.clone()),
+            Some(request.operation_id().to_string()),
+            Some(request.attempt()),
+        );
+    if let Some(digest) = request.argument_digest() {
+        pending = pending.with_argument_digest(digest.to_string());
+    }
+    if let SuspensionRequest::ConfirmationRequired {
+        suggestions,
+        remaining_timeout_ms,
+        ..
+    } = request
+    {
+        if !suggestions.is_empty() {
+            pending = pending.with_suggestions(suggestions.clone());
+        }
+        if let Some(ms) = remaining_timeout_ms {
+            pending = pending.with_remaining_timeout_ms(*ms);
+        }
+    } else if let SuspensionRequest::CredentialRequired {
+        remaining_timeout_ms,
+        ..
+    }
+    | SuspensionRequest::UserInput {
+        remaining_timeout_ms,
+        ..
+    } = request
+        && let Some(ms) = remaining_timeout_ms
+    {
+        pending = pending.with_remaining_timeout_ms(*ms);
+    }
+    pending
+}
+
 /// Pending interactions on the session's current path, in path order.
 ///
-/// An interaction stays pending until a later `InteractionResolved` entry on
-/// the same path resolves it.
+/// Includes both ephemeral `EntryKind::PendingInteraction` records (until
+/// `InteractionResolved`) and durable `EntryKind::SuspensionRecord` records
+/// (until `SuspensionResolved`).
 pub fn pending_interactions(session: &Session) -> Result<Vec<PendingInteraction>, LoomError> {
+    let path = session.current_path()?;
+    let mut pending: Vec<PendingInteraction> = Vec::new();
+    let mut tool_calls: BTreeMap<String, (String, Value)> = BTreeMap::new();
+    for entry in path {
+        match &entry.kind {
+            EntryKind::Message { message } => {
+                for block in &message.content {
+                    if let ContentBlock::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                        ..
+                    } = block
+                    {
+                        tool_calls.insert(id.clone(), (name.clone(), arguments.clone()));
+                    }
+                }
+            }
+            EntryKind::PendingInteraction { interaction } => {
+                pending.push(interaction.clone());
+            }
+            EntryKind::InteractionResolved { interaction_id, .. } => {
+                pending.retain(|interaction| interaction.id != *interaction_id);
+            }
+            EntryKind::SuspensionRecord { execution, request } => {
+                pending.push(suspension_to_pending_interaction(
+                    &session.id,
+                    execution,
+                    request,
+                    &tool_calls,
+                ));
+            }
+            EntryKind::SuspensionResolved { interaction_id, .. } => {
+                pending.retain(|interaction| interaction.id != *interaction_id);
+            }
+            _ => {}
+        }
+    }
+    Ok(pending)
+}
+
+/// Pending ephemeral `EntryKind::PendingInteraction` records on the current
+/// path, excluding durable `SuspensionRecord` entries.
+pub fn pending_ephemeral_interactions(
+    session: &Session,
+) -> Result<Vec<PendingInteraction>, LoomError> {
     let path = session.current_path()?;
     let mut pending: Vec<PendingInteraction> = Vec::new();
     for entry in path {
@@ -25,8 +192,9 @@ pub fn pending_interactions(session: &Session) -> Result<Vec<PendingInteraction>
     Ok(pending)
 }
 
-/// Resolve an interaction that is currently pending on the session's current
-/// path and append the resolution entry.
+/// Resolve an ephemeral interaction that is currently pending on the session's
+/// current path and append the resolution entry. Durable `SuspensionRecord`
+/// entries must be resolved through the runtime suspension resume flow.
 pub fn resolve_interaction(
     store: &dyn SessionStore,
     session_id: &str,
@@ -34,7 +202,7 @@ pub fn resolve_interaction(
     resolution: InteractionResolution,
 ) -> Result<SessionEntry, LoomError> {
     let entry = store.append_transaction(session_id, &mut |session| {
-        let is_pending = pending_interactions(session)?
+        let is_pending = pending_ephemeral_interactions(session)?
             .iter()
             .any(|interaction| interaction.id == interaction_id);
         if !is_pending {

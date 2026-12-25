@@ -432,6 +432,9 @@ impl RuntimeSession {
                 self.rebuild_agent()?;
             }
         }
+        if matches!(mode, TurnMode::Prompt) {
+            self.abandon_pending_suspensions()?;
+        }
         let loaded_session = self.load_session()?;
         let context = loaded_session.project()?;
         let (replayed_state, replayed_rev) = replay_branch_state(&loaded_session)?;
@@ -779,32 +782,34 @@ impl RuntimeSession {
                 },
             )?;
         }
-        let synthetic_reason = match end_reason {
-            Some(AgentEndReason::Cancelled) => "tool call cancelled",
-            Some(AgentEndReason::Error) => "tool call aborted: agent run ended with error",
-            Some(AgentEndReason::MaxTurns) => "tool call not completed: maximum turns reached",
-            Some(AgentEndReason::Suspended) => "tool call suspended awaiting resolution",
-            Some(AgentEndReason::Completed) | None => "tool call ended without a result",
-        };
-        let synthetic: Vec<ContentBlock> = pending_calls
-            .into_iter()
-            .filter(|(id, _)| !result_ids.contains(id))
-            .map(|(id, name)| {
-                ContentBlock::tool_result(
-                    id,
-                    Some(name),
-                    vec![ContentBlock::text(synthetic_reason)],
-                    true,
-                )
-            })
-            .collect();
-        if !synthetic.is_empty() {
-            store.append(
-                &session_id,
-                EntryKind::Message {
-                    message: Message::tool_results(synthetic),
-                },
-            )?;
+        if !matches!(end_reason, Some(AgentEndReason::Suspended)) {
+            let synthetic_reason = match end_reason {
+                Some(AgentEndReason::Cancelled) => "tool call cancelled",
+                Some(AgentEndReason::Error) => "tool call aborted: agent run ended with error",
+                Some(AgentEndReason::MaxTurns) => "tool call not completed: maximum turns reached",
+                Some(AgentEndReason::Suspended) => unreachable!(),
+                Some(AgentEndReason::Completed) | None => "tool call ended without a result",
+            };
+            let synthetic: Vec<ContentBlock> = pending_calls
+                .into_iter()
+                .filter(|(id, _)| !result_ids.contains(id))
+                .map(|(id, name)| {
+                    ContentBlock::tool_result(
+                        id,
+                        Some(name),
+                        vec![ContentBlock::text(synthetic_reason)],
+                        true,
+                    )
+                })
+                .collect();
+            if !synthetic.is_empty() {
+                store.append(
+                    &session_id,
+                    EntryKind::Message {
+                        message: Message::tool_results(synthetic),
+                    },
+                )?;
+            }
         }
 
         let (prompt, sections, tools) = match self.prompt_capture.snapshot() {
@@ -853,6 +858,93 @@ impl RuntimeSession {
         }
 
         Ok(final_reason)
+    }
+
+    pub(crate) async fn run_continuation_turn<F: FnMut(&AgentEvent) + ?Sized>(
+        &mut self,
+        identity: InvocationIdentity,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
+        let sink = self.services.event_sink();
+        let mut forward = |event: &AgentEvent| {
+            on_event(event);
+            if let Some(sink) = &sink {
+                sink.on_event(event);
+            }
+        };
+        let result = self
+            .run_turn_inner(
+                AgentInput::default(),
+                TurnMode::Wake,
+                identity,
+                None,
+                cancel,
+                &mut forward,
+            )
+            .await;
+        self.process_controls_keep_result(result).await
+    }
+
+    /// Close any unresolved durable suspensions when a new unrelated user turn
+    /// begins, emitting `SuspensionResolved(denied)` and synthetic error
+    /// `ToolResult` blocks so provider `tool_use`/`tool_result` pairing stays
+    /// valid.
+    fn abandon_pending_suspensions(&self) -> Result<(), LoomError> {
+        let loaded = self.load_session()?;
+        let pending = loom_session::pending_suspensions(&loaded)?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let path = loaded.current_path()?;
+        let mut tool_names = std::collections::BTreeMap::<String, String>::new();
+        let mut answered_calls = HashSet::<String>::new();
+        for entry in path {
+            if let EntryKind::Message { message } = &entry.kind {
+                for block in &message.content {
+                    match block {
+                        ContentBlock::ToolCall { id, name, .. } => {
+                            tool_names.insert(id.clone(), name.clone());
+                        }
+                        ContentBlock::ToolResult { tool_call_id, .. } => {
+                            answered_calls.insert(tool_call_id.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        let mut result_blocks = Vec::new();
+        for (execution, request) in pending {
+            let reason = "tool call abandoned: superseded by a new user turn".to_string();
+            entries.push(EntryKind::SuspensionResolved {
+                execution,
+                interaction_id: request.interaction_id().to_string(),
+                resolution: loom_core::InteractionResolution::denied(Some(reason.clone())),
+                grant_ref: None,
+            });
+            let call_id = request.tool_call_id().to_string();
+            if answered_calls.insert(call_id.clone()) {
+                let tool_name = request
+                    .tool_name()
+                    .map(str::to_string)
+                    .or_else(|| tool_names.get(&call_id).cloned());
+                result_blocks.push(ContentBlock::tool_result(
+                    call_id,
+                    tool_name,
+                    vec![ContentBlock::text(reason)],
+                    true,
+                ));
+            }
+        }
+        if !result_blocks.is_empty() {
+            entries.push(EntryKind::Message {
+                message: Message::tool_results(result_blocks),
+            });
+        }
+        self.commit_entries(entries, DurabilityLevel::PowerLoss)?;
+        Ok(())
     }
 
     pub fn steering_handle(&self) -> SteerHandle {

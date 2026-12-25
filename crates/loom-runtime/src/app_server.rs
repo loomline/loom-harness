@@ -656,6 +656,40 @@ impl SessionBackend for RuntimeSessionBackend {
         result
     }
 
+    async fn resume_suspension(
+        &mut self,
+        interaction_id: &str,
+        resolution: loom_core::InteractionResolution,
+        cancel: CancellationToken,
+        on_prepared: Option<tokio::sync::oneshot::Sender<Result<(), LoomError>>>,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        let plan = match self
+            .session
+            .prepare_suspension_resume(interaction_id, resolution)
+        {
+            Ok(plan) => {
+                if let Some(tx) = on_prepared {
+                    let _ = tx.send(Ok(()));
+                }
+                plan
+            }
+            Err(error) => {
+                if let Some(tx) = on_prepared {
+                    let _ = tx.send(Err(error.clone()));
+                }
+                return Err(error);
+            }
+        };
+        let mut forward = |event: &AgentEvent| on_event(event);
+        let result = self
+            .session
+            .execute_prepared_suspension(plan, cancel, &mut forward)
+            .await;
+        self.sync_applied_model_switch();
+        result
+    }
+
     fn reload_extensions(&mut self) -> bool {
         self.session.reload_extensions()
     }

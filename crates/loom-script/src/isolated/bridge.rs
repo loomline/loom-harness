@@ -746,6 +746,12 @@ pub(crate) fn build_isolated_ctx(
     if let Some(tool_name) = tool_name {
         ctx.set("tool_name", tool_name)?;
     }
+    if let Some(resume) = &active.resume {
+        let resume_json = serde_json::to_value(resume).map_err(|e| {
+            mlua::Error::RuntimeError(format!("failed to serialize tool resume context: {e}"))
+        })?;
+        ctx.set("resume", json_to_lua(lua, &resume_json)?)?;
+    }
     ctx.set("session_id", active.scope.session_id.as_str())?;
     let agent_id = active
         .scope

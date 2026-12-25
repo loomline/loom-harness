@@ -350,6 +350,91 @@ pub(super) async fn resolve_interaction(
             status: InteractionResolveStatus::Unknown,
         });
     };
+    if let Some(runtime) = state.ownership.get(&params.session_id).await
+        && let Ok(session) = shared.store.load(&shared.session_id)
+    {
+        let pending_suspension = loom_session::pending_suspensions(&session)
+            .map_err(map_session_error)?
+            .into_iter()
+            .find(|(_, req)| req.interaction_id() == params.interaction_id);
+        if let Some((execution, suspension_req)) = pending_suspension {
+            let mut tool_calls = std::collections::BTreeMap::new();
+            if let Ok(path) = session.current_path() {
+                for entry in path {
+                    if let loom_session::EntryKind::Message { message } = &entry.kind {
+                        for block in &message.content {
+                            if let loom_core::ContentBlock::ToolCall {
+                                id,
+                                name,
+                                arguments,
+                                ..
+                            } = block
+                            {
+                                tool_calls.insert(id.clone(), (name.clone(), arguments.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            let pending_wire = loom_session::suspension_to_pending_interaction(
+                &shared.session_id,
+                &execution,
+                &suspension_req,
+                &tool_calls,
+            );
+            crate::ownership::verify_interaction_correlation(&pending_wire, &params)?;
+            let ready_rx = {
+                let mut runtime_state = runtime.shared.state.lock().await;
+                if runtime_state.active.is_some() || runtime_state.compacting {
+                    return Err(RpcError::invalid_state(
+                        "cannot resume suspension while a turn or compaction is running",
+                    ));
+                }
+                crate::turn::activate_suspension_resume_locked(
+                    &runtime,
+                    &mut runtime_state,
+                    params.interaction_id.clone(),
+                    params.resolution.clone(),
+                )
+            };
+            match ready_rx.await {
+                Ok(Ok(())) => {
+                    runtime
+                        .shared
+                        .emit(loom_protocol::SessionEvent::InteractionResolved {
+                            interaction_id: params.interaction_id.clone(),
+                            resolution: params.resolution,
+                        })
+                        .await;
+                    return to_value(InteractionResolveResult {
+                        interaction_id: params.interaction_id,
+                        status: InteractionResolveStatus::Resolved,
+                    });
+                }
+                Ok(Err(error)) => {
+                    return Err(map_loom_error(error, error_codes::INTERNAL_ERROR));
+                }
+                Err(_) => {
+                    return Err(RpcError::internal_error(
+                        "suspension resume task ended before preparing",
+                    ));
+                }
+            }
+        }
+        let already_resolved_suspension = session.entries.iter().any(|entry| {
+            matches!(
+                &entry.kind,
+                loom_session::EntryKind::SuspensionResolved { interaction_id, .. }
+                    if interaction_id == &params.interaction_id
+            )
+        });
+        if already_resolved_suspension {
+            return to_value(InteractionResolveResult {
+                interaction_id: params.interaction_id,
+                status: InteractionResolveStatus::AlreadyResolved,
+            });
+        }
+    }
     let status = resolve_interaction_authoritative(&shared, &params)
         .await
         .map_err(|error| map_loom_error(error, error_codes::INTERNAL_ERROR))?

@@ -7,7 +7,11 @@ use tracing::Instrument;
 
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, LoomError};
-use crate::execution::{EffectCommitPort, InvocationContext, OperationCommitPort};
+use crate::execution::{
+    EffectCommitPort, InvocationContext, OperationCommitPort, OperationIntentRecord,
+    OperationOutcomeRecord, OperationOutcomeStatus, ReplaySafety, SuspensionRequest,
+    ToolResumeContext, canonical_arguments_digest, merge_batch_effects,
+};
 use crate::hooks::{Hook, HookRegistry};
 use crate::message::{AgentInput, Message, ToolResult};
 use crate::middleware::{Middleware, MiddlewareRegistry};
@@ -18,9 +22,10 @@ use crate::projector::{
 use crate::prompt::SystemPrompt;
 use crate::provider::{ModelParams, ModelProvider};
 use crate::run::{RunControl, RunHandle, SteerHandle};
-use crate::tool::{Tool, ToolOrigin};
+use crate::tool::{Tool, ToolOrigin, ToolUpdateSender};
 use crate::tool_exec::{
-    PreflightOutcome, ToolExec, ToolOutcome, execute_tool_call, preflight_tool_call,
+    ApprovedCall, PreflightOutcome, ToolExec, ToolOutcome, coerce_and_validate, execute_tool_call,
+    preflight_tool_call,
 };
 use crate::toolkit::Toolkit;
 
@@ -238,6 +243,15 @@ impl AgentBuilder {
     }
 }
 
+/// Outcome of executing a single resumed tool call via
+/// [`Agent::execute_resumed_tool`].
+#[derive(Debug, Clone)]
+pub enum ResumedToolOutcome {
+    Completed { result: ToolResult },
+    Suspended { request: SuspensionRequest },
+    Cancelled,
+}
+
 impl Agent {
     pub fn builder(provider: Arc<dyn ModelProvider>, model: impl Into<String>) -> AgentBuilder {
         AgentBuilder {
@@ -453,6 +467,7 @@ impl Agent {
             invocation,
             operation_commit: self.operation_commit.clone(),
             effect_commit: self.effect_commit.clone(),
+            resume_contexts: HashMap::new(),
         };
         match preflight_tool_call(
             &exec,
@@ -479,6 +494,162 @@ impl Agent {
         }
     }
 
+    /// Execute a single resumed tool call with its pre-validated
+    /// [`ToolResumeContext`], preserving the original `execution` and
+    /// `operation_id` while running schema validation, TOCTOU digest checks,
+    /// tool-call middleware, timeout/cancel/panic isolation, and durable
+    /// intent/outcome/effect commits.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_resumed_tool(
+        &self,
+        call_id: String,
+        tool_name: String,
+        mut arguments: serde_json::Value,
+        execution: crate::execution::ExecutionRef,
+        resume: ToolResumeContext,
+        cancel: CancellationToken,
+        updates: Option<ToolUpdateSender>,
+    ) -> Result<ResumedToolOutcome, LoomError> {
+        let (tools, origins) = match self.toolkit.as_ref() {
+            Some(toolkit) => {
+                let pairs = toolkit.active_tools_with_origins();
+                let mut tools = Vec::with_capacity(pairs.len());
+                let mut origins = HashMap::with_capacity(pairs.len());
+                for (tool, origin) in pairs {
+                    origins.insert(tool.name().to_string(), origin);
+                    tools.push(tool);
+                }
+                (tools, origins)
+            }
+            None => (self.tools.clone(), HashMap::new()),
+        };
+        let Some(tool) = tools.iter().find(|t| t.name() == tool_name).cloned() else {
+            return Ok(ResumedToolOutcome::Completed {
+                result: ToolResult::error_kind(
+                    ErrorKind::InvalidRequest,
+                    format!("unknown tool: {tool_name}"),
+                ),
+            });
+        };
+        if let Some(result) = coerce_and_validate(&tool, &tool_name, &mut arguments) {
+            return Ok(ResumedToolOutcome::Completed { result });
+        }
+        let digest = canonical_arguments_digest(&arguments);
+        let attempt = resume.attempt;
+        let approved = ApprovedCall {
+            tool_name: tool_name.clone(),
+            digest: digest.clone(),
+        };
+        if let Some(port) = &self.operation_commit {
+            port.commit_intents(vec![OperationIntentRecord {
+                execution: execution.clone(),
+                tool_call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                source_ordinal: 0,
+                attempt,
+                argument_digest: digest,
+                policy_fingerprint: None,
+                extension_generation: None,
+                replay_safety: ReplaySafety::NotReplaySafe,
+            }])
+            .await?;
+        }
+        let invocation = self
+            .invocation_context
+            .as_ref()
+            .map(|ctx| ctx.with_cancel(cancel.clone()))
+            .unwrap_or_else(|| InvocationContext::minimal(cancel.clone()));
+        let mut resume_contexts = HashMap::new();
+        resume_contexts.insert(call_id.clone(), resume);
+        let exec = ToolExec {
+            tools,
+            origins,
+            hooks: self.hooks.clone(),
+            middlewares: self.middlewares.clone(),
+            config: self.config.clone(),
+            cancel: cancel.clone(),
+            nested_depth: 0,
+            invocation,
+            operation_commit: self.operation_commit.clone(),
+            effect_commit: self.effect_commit.clone(),
+            resume_contexts,
+        };
+        let call_ctx = crate::hooks::ToolCallContext {
+            call_id: call_id.clone(),
+            tool_name: tool_name.clone(),
+            arguments,
+            cancel: cancel.child_token(),
+        };
+        match execute_tool_call(
+            exec,
+            tool,
+            call_ctx,
+            updates,
+            execution.clone(),
+            attempt,
+            approved,
+        )
+        .await
+        {
+            ToolOutcome::Cancelled => Ok(ResumedToolOutcome::Cancelled),
+            ToolOutcome::Done { result, effects } => {
+                let effects = *effects;
+                let suspended_req = effects.suspension.clone();
+                let is_suspended = suspended_req.is_some();
+                if let Some(port) = &self.operation_commit {
+                    let status = if is_suspended {
+                        OperationOutcomeStatus::Interrupted {
+                            outcome_unknown: false,
+                        }
+                    } else {
+                        match result.error_kind_of() {
+                            Some(ErrorKind::Cancelled) => OperationOutcomeStatus::Cancelled,
+                            Some(ErrorKind::ToolTimeout) => OperationOutcomeStatus::TimedOut,
+                            _ => OperationOutcomeStatus::Completed,
+                        }
+                    };
+                    let artifacts = if is_suspended {
+                        Vec::new()
+                    } else {
+                        effects.artifacts.clone()
+                    };
+                    port.commit_outcome(OperationOutcomeRecord {
+                        execution: execution.clone(),
+                        tool_call_id: call_id,
+                        tool_name,
+                        attempt,
+                        status,
+                        result: if is_suspended {
+                            None
+                        } else {
+                            Some(result.clone())
+                        },
+                        error_kind: if is_suspended {
+                            None
+                        } else {
+                            result.error_kind_of()
+                        },
+                        artifacts,
+                        suspension: suspended_req.clone(),
+                    })
+                    .await?;
+                }
+                let merged = merge_batch_effects(std::slice::from_ref(&effects))?;
+                let should_commit = !merged.state.is_empty()
+                    || !merged.artifacts.is_empty()
+                    || !merged.suspensions.is_empty();
+                if should_commit && let Some(effect_port) = &self.effect_commit {
+                    effect_port.commit_effects(execution, merged).await?;
+                }
+                if let Some(request) = suspended_req {
+                    Ok(ResumedToolOutcome::Suspended { request })
+                } else {
+                    Ok(ResumedToolOutcome::Completed { result })
+                }
+            }
+        }
+    }
+
     /// Starts a run on this agent, returning a dedicated `(RunHandle, SteerHandle)`.
     ///
     /// Rejects concurrent runs on the same `Agent` (or clones sharing its
@@ -489,6 +660,18 @@ impl Agent {
         &self,
         context: Vec<Message>,
         input: impl Into<AgentInput>,
+        cancel: CancellationToken,
+    ) -> Result<(RunHandle, SteerHandle), LoomError> {
+        self.start_with_resume(context, input, HashMap::new(), cancel)
+    }
+
+    /// Variant of [`Self::start`] carrying pre-resolved [`ToolResumeContext`]
+    /// entries keyed by `tool_call_id`.
+    pub fn start_with_resume(
+        &self,
+        context: Vec<Message>,
+        input: impl Into<AgentInput>,
+        resume_contexts: HashMap<String, ToolResumeContext>,
         cancel: CancellationToken,
     ) -> Result<(RunHandle, SteerHandle), LoomError> {
         if self
@@ -518,6 +701,7 @@ impl Agent {
             agent,
             context,
             input,
+            resume_contexts,
             run_cancel,
             control_for_stream,
             steering_for_stream,

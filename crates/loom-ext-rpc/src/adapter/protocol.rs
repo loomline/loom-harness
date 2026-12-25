@@ -480,6 +480,8 @@ pub struct AbiToolCallParams {
     pub call_lease: Option<CallLease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<AbiExecutionView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<loom_core::ToolResumeContext>,
     pub scope: AbiExecutionScope,
 }
 

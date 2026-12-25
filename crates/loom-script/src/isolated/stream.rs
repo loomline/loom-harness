@@ -143,6 +143,7 @@ pub(crate) fn handle_stream_provider(
         deadline: Some(at),
         call_id: None,
         call_lease,
+        resume: None,
     });
     *active_cancel.borrow_mut() = Some(cancel_flag);
     deadline.set(Some(at));

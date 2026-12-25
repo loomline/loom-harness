@@ -743,3 +743,122 @@ fn suspension_without_state_or_artifacts_still_invokes_effect_commit_port() {
         assert_eq!(commits[0].suspensions[0].interaction_id(), "int-only");
     });
 }
+
+#[test]
+fn tool_resume_context_roundtrips_and_stamps_missing_digest_on_suspend() {
+    use loom_core::{InteractionResolution, SuspensionResolutionEntry, ToolResumeContext};
+
+    let resume = ToolResumeContext {
+        suspension_id: "ix-2".to_string(),
+        attempt: 3,
+        resolutions: vec![
+            SuspensionResolutionEntry {
+                interaction_id: "ix-1".to_string(),
+                resolution: InteractionResolution::answered("alpha"),
+            },
+            SuspensionResolutionEntry {
+                interaction_id: "ix-2".to_string(),
+                resolution: InteractionResolution::approved(),
+            },
+        ],
+        checkpoint: Some(json!({"step": 2, "cursor": "abc"})),
+    };
+    let encoded = serde_json::to_value(&resume).unwrap();
+    let decoded: ToolResumeContext = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, resume);
+    assert_eq!(
+        decoded.latest_resolution(),
+        Some(&InteractionResolution::Approved)
+    );
+
+    futures::executor::block_on(async {
+        let effect_port = Arc::new(RecordingEffectPort::new());
+        let suspend_no_digest = Arc::new(FnTool {
+            name: "cred_step",
+            run: Arc::new(|_, ctx| {
+                ctx.request_credential_with_metadata(
+                    "ix-cred",
+                    "https://api.example",
+                    vec!["read".to_string()],
+                    "need credential",
+                    Some(10_000),
+                    None,
+                    Some("my-ext".to_string()),
+                    Some(7),
+                    Some(json!({"phase": "token"})),
+                )
+                .unwrap();
+                ToolResult::text("waiting")
+            }),
+        });
+        let args = json!({"b": 2, "a": 1});
+        let expected_digest = loom_core::canonical_arguments_digest(&args);
+        let (provider, _) =
+            RecordingProvider::new(vec![tool_call_turn(vec![("c-cred", "cred_step", args)])]);
+        let agent = Agent::builder(Arc::new(provider), "m")
+            .tool(suspend_no_digest)
+            .effect_commit_port(effect_port.clone())
+            .build();
+        let (mut run, _) = agent
+            .start(vec![], "go", CancellationToken::new())
+            .expect("start");
+        let mut end = None;
+        while let Some(ev) = run.next().await {
+            if let AgentEvent::AgentEnd { reason } = ev {
+                end = Some(reason);
+            }
+        }
+        assert_eq!(end, Some(AgentEndReason::Suspended));
+        let commits = effect_port.commits.lock().unwrap();
+        let req = &commits[0].suspensions[0];
+        assert_eq!(req.argument_digest(), Some(expected_digest.as_str()));
+        assert_eq!(req.extension_id(), Some("my-ext"));
+        assert_eq!(req.extension_generation(), Some(7));
+        assert_eq!(req.checkpoint(), Some(&json!({"phase": "token"})));
+    });
+}
+
+#[test]
+fn start_with_resume_delivers_resume_context_and_attempt_to_tool() {
+    use loom_core::{InteractionResolution, SuspensionResolutionEntry, ToolResumeContext};
+    use std::collections::HashMap;
+
+    futures::executor::block_on(async {
+        let seen = Arc::new(Mutex::new(None));
+        let seen_clone = Arc::clone(&seen);
+        let tool = Arc::new(FnTool {
+            name: "resumable",
+            run: Arc::new(move |_, ctx| {
+                *seen_clone.lock().unwrap() = Some((ctx.attempt, ctx.resume.clone()));
+                ToolResult::text("done")
+            }),
+        });
+        let (provider, _) = RecordingProvider::new(vec![
+            tool_call_turn(vec![("call-r", "resumable", json!({}))]),
+            vec![ModelEvent::Message(Message::assistant_text("completed"))],
+        ]);
+        let agent = Agent::builder(Arc::new(provider), "m").tool(tool).build();
+        let resume = ToolResumeContext {
+            suspension_id: "ix-r".to_string(),
+            attempt: 4,
+            resolutions: vec![SuspensionResolutionEntry {
+                interaction_id: "ix-r".to_string(),
+                resolution: InteractionResolution::answered("ok"),
+            }],
+            checkpoint: Some(json!({"stage": "final"})),
+        };
+        let mut map = HashMap::new();
+        map.insert("call-r".to_string(), resume.clone());
+        let (mut run, _) = agent
+            .start_with_resume(vec![], "go", map, CancellationToken::new())
+            .expect("start_with_resume");
+        let mut end = None;
+        while let Some(ev) = run.next().await {
+            if let AgentEvent::AgentEnd { reason } = ev {
+                end = Some(reason);
+            }
+        }
+        assert_eq!(end, Some(AgentEndReason::Completed));
+        assert_eq!(*seen.lock().unwrap(), Some((4, Some(resume))));
+    });
+}

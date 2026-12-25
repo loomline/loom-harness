@@ -395,6 +395,7 @@
 ---@field host? table<string, any> Generic host metadata flattened from scope
 ---@field tool_call_id? string Tool callbacks only
 ---@field tool_name? string Tool callbacks only
+---@field resume? table Tool callbacks only; populated on re-entry after a durable suspension resolves (`{ suspension_id, attempt, resolutions, checkpoint? }`)
 ---@field is_cancelled? fun(): boolean Tool callbacks only
 ---@field emit_update? fun(value: any): boolean Tool callbacks only; false when no progress receiver is attached
 
@@ -617,5 +618,5 @@ function workflow.pipeline(stages, opts) end
 --   ctx.compact(instructions), ctx.fork(entry_id),
 --   ctx.switch_session(session_id), ctx.navigate_tree(entry_id), ctx.reload(),
 --   ctx.shutdown(), ctx.job_status(job_id), ctx.list_jobs()
---   tool callbacks also receive tool_call_id, tool_name, is_cancelled(),
+--   tool callbacks also receive tool_call_id, tool_name, resume?, is_cancelled(),
 --   emit_update(value)

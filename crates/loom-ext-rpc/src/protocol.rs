@@ -140,6 +140,10 @@ pub struct ToolCallResult {
     pub structured_output: Option<Value>,
     /// Explicit cancellation marker accepted in addition to a JSON-RPC error.
     pub cancelled: Option<bool>,
+    /// Optional structured durable suspension request returned instead of a
+    /// final tool result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend: Option<Value>,
 }
 
 impl ToolCallResult {
@@ -150,6 +154,7 @@ impl ToolCallResult {
             error,
             structured_output,
             cancelled,
+            suspend: _,
         } = self;
         let structured_output = structured_output.filter(|value| !value.is_null());
         if cancelled == Some(true) {

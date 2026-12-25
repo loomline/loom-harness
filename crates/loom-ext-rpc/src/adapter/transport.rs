@@ -309,6 +309,14 @@ impl RpcAsyncTransport {
         Ok(Self { inner })
     }
 
+    pub(crate) fn extension_id(&self) -> &str {
+        &self.inner.extension_id
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.generation
+    }
+
     pub(crate) fn request_timeout(&self) -> Duration {
         self.inner.limits.request_timeout()
     }

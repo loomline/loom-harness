@@ -10,7 +10,7 @@ use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::execution::{
     Deadline, EffectCommitPort, ExecutionEffects, ExecutionFrame, ExecutionRef, InvocationContext,
-    OperationCommitPort, OperationKind, canonical_arguments_digest,
+    OperationCommitPort, OperationKind, ToolResumeContext, canonical_arguments_digest,
 };
 use crate::guard::{guard_hook, guard_sync, guarded};
 use crate::hooks::{HookRegistry, ToolCallContext, ToolCallPayload, ToolGate};
@@ -37,6 +37,7 @@ pub(crate) struct ToolExec {
     pub(crate) invocation: InvocationContext,
     pub(crate) operation_commit: Option<Arc<dyn OperationCommitPort>>,
     pub(crate) effect_commit: Option<Arc<dyn EffectCommitPort>>,
+    pub(crate) resume_contexts: HashMap<String, ToolResumeContext>,
 }
 
 pub(crate) enum ToolOutcome {
@@ -158,7 +159,7 @@ fn unknown_tool(name: &str) -> ToolResult {
 /// Coerce and validate the arguments against the tool's JSON Schema. The
 /// coercion pass writes its result back into `arguments` so hooks, permission
 /// checks, and execution all observe the same normalized value.
-fn coerce_and_validate(
+pub(crate) fn coerce_and_validate(
     tool: &Arc<dyn Tool>,
     tool_name: &str,
     arguments: &mut serde_json::Value,
@@ -639,6 +640,8 @@ async fn execute_tool_call_inner(
     );
     let op_ctx_for_call = op_ctx.clone();
     let op_exec_for_call = operation_execution.clone();
+    let resume_for_call = exec.resume_contexts.get(&call.call_id).cloned();
+    let approved_digest_for_suspension = approved.digest.clone();
     // Shared across the middleware onion so after_tool_call can tell whether
     // the body actually returned and which context it executed with.
     #[derive(Default)]
@@ -684,6 +687,7 @@ async fn execute_tool_call_inner(
                 nested_depth,
                 execution: op_exec_for_call,
                 attempt,
+                resume: resume_for_call,
                 context: Some(op_ctx_for_call),
             };
             let result = body_tool.execute(call.arguments, tool_ctx).await;
@@ -860,12 +864,23 @@ async fn execute_tool_call_inner(
         }
     }
 
-    let effects = if finished && body_ran {
+    let mut effects = if finished && body_ran {
         op_ctx.take_effects()
     } else {
         op_ctx.discard_effects();
         ExecutionEffects::default()
     };
+    if let Some(suspension) = effects.suspension.take() {
+        let missing_digest = suspension
+            .argument_digest()
+            .is_none_or(|d| d.trim().is_empty());
+        let stamped = if missing_digest {
+            suspension.with_argument_digest(approved_digest_for_suspension)
+        } else {
+            suspension
+        };
+        effects.suspension = Some(stamped);
+    }
 
     cancel_guard.disarm();
     ToolOutcome::Done {

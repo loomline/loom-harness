@@ -6,15 +6,22 @@ use std::sync::Arc;
 
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, ApprovalAuditEvent, ApprovalReason, CancellationToken,
-    CommitSeq, ContentBlock, DecisionSource, ErrorKind, ExecutionFrame, ExecutionRef,
-    ExecutionTrigger, InteractionResolution, InvocationIdentity, LoomError, ModelProvider,
-    OperationKind, OperationOutcomeRecord, OperationOutcomeStatus, PermissionDecision,
-    PermissionPolicy, PermissionRequest, SuspensionRequest, ToolOrigin, canonical_arguments_digest,
+    CommitSeq, ContentBlock, DecisionSource, EffectCommitPort, ErrorKind, ExecutionControl,
+    ExecutionFrame, ExecutionRef, ExecutionTrigger, InteractionResolution, InvocationContext,
+    InvocationIdentity, LoomError, Message, ModelProvider, OperationCommitPort, OperationKind,
+    OperationOutcomeRecord, OperationOutcomeStatus, PermissionDecision, PermissionPolicy,
+    PermissionRequest, ResumedToolOutcome, SuspensionRequest, SuspensionResolutionEntry,
+    ToolOrigin, ToolResult, ToolResumeContext, canonical_arguments_digest,
 };
 use loom_session::{
     AuditProjection, BranchId, ClientProjection, CommitReceipt, DEFAULT_BRANCH_ID, DurabilityLevel,
     EntryKind, InvocationEndStatus, ModelProjection, Session, SessionStore, WriterLease,
-    project_audit, project_client, project_model,
+    project_audit, project_client, project_model, replay_branch_state,
+};
+
+use crate::execution::{
+    InvocationStateStore, RuntimeEffectCommitPort, RuntimeExecutionServices,
+    RuntimeOperationCommitPort, RuntimeStateAccessor,
 };
 
 use crate::catalog::ResolvedModel;
@@ -74,11 +81,14 @@ pub struct SuspensionResumePlan {
     pub interaction_id: String,
     pub tool_call_id: String,
     pub tool_name: Option<String>,
+    pub tool_arguments: serde_json::Value,
     pub operation_id: String,
     pub next_attempt: u32,
     pub argument_digest: Option<String>,
     pub request: SuspensionRequest,
     pub resolution: InteractionResolution,
+    pub prior_resolutions: Vec<SuspensionResolutionEntry>,
+    pub checkpoint: Option<serde_json::Value>,
 }
 
 #[derive(Default)]
@@ -541,30 +551,51 @@ impl RuntimeSession {
         let mut matched: Option<(ExecutionRef, SuspensionRequest)> = None;
         let mut already_resolved = false;
         let mut max_attempt_by_op: BTreeMap<String, u32> = BTreeMap::new();
-        let mut tool_calls_by_id: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut tool_calls_by_id: BTreeMap<String, (String, serde_json::Value)> = BTreeMap::new();
+        let mut suspension_op_by_id: BTreeMap<String, String> = BTreeMap::new();
+        let mut resolved_by_op: BTreeMap<String, Vec<SuspensionResolutionEntry>> = BTreeMap::new();
 
         for entry in path {
             match &entry.kind {
                 EntryKind::Message { message } => {
                     for block in &message.content {
-                        if let ContentBlock::ToolCall { id, arguments, .. } = block {
-                            tool_calls_by_id.insert(id.clone(), arguments.clone());
+                        if let ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                            ..
+                        } = block
+                        {
+                            tool_calls_by_id.insert(id.clone(), (name.clone(), arguments.clone()));
                         }
                     }
                 }
                 EntryKind::SuspensionRecord { execution, request } => {
+                    let req_id = request.interaction_id().to_string();
+                    let op_id = request.operation_id().to_string();
+                    suspension_op_by_id.insert(req_id, op_id.clone());
                     if request.interaction_id() == interaction_id {
                         matched = Some((execution.clone(), request.clone()));
                     }
-                    let op_id = request.operation_id().to_string();
                     let slot = max_attempt_by_op.entry(op_id).or_insert(0);
                     *slot = (*slot).max(request.attempt());
                 }
                 EntryKind::SuspensionResolved {
                     interaction_id: resolved_id,
+                    resolution: resolved_value,
                     ..
-                } if resolved_id == interaction_id => {
-                    already_resolved = true;
+                } => {
+                    if resolved_id == interaction_id {
+                        already_resolved = true;
+                    }
+                    if let Some(op_id) = suspension_op_by_id.get(resolved_id) {
+                        resolved_by_op.entry(op_id.clone()).or_default().push(
+                            SuspensionResolutionEntry {
+                                interaction_id: resolved_id.clone(),
+                                resolution: resolved_value.clone(),
+                            },
+                        );
+                    }
                 }
                 EntryKind::OperationIntent { intent } => {
                     if let Some(op_id) = &intent.execution.operation_id {
@@ -604,31 +635,34 @@ impl RuntimeSession {
             .unwrap_or_else(|| request.attempt())
             .saturating_add(1);
 
-        let (tool_name, argument_digest) = match &request {
-            SuspensionRequest::ConfirmationRequired {
-                tool_call_id,
-                tool_name,
-                argument_digest,
-                extension_id,
-                extension_generation,
-                ..
-            } => {
-                // 1. Verify argument digest is non-empty and matches the
-                //    canonical tool call on the branch when present.
-                if argument_digest.trim().is_empty() {
-                    return Err(LoomError::new(
-                        ErrorKind::Conflict,
-                        format!(
-                            "suspension interaction `{interaction_id}` has an empty argument_digest"
-                        ),
-                    )
-                    .with_retryable(false)
-                    .with_details(serde_json::json!({ "code": "argument_digest_mismatch" })));
-                }
-                let call_args = tool_calls_by_id.get(tool_call_id);
+        let tool_call_id = request.tool_call_id().to_string();
+        let call_entry = tool_calls_by_id.get(&tool_call_id);
+        let call_args = call_entry.map(|(_, args)| args);
+        let resolved_tool_name = request
+            .tool_name()
+            .map(str::to_string)
+            .or_else(|| call_entry.map(|(name, _)| name.clone()));
+        let recorded_digest = request.argument_digest().map(str::to_string);
+        let extension_id = request.extension_id().map(str::to_string);
+        let extension_generation = request.extension_generation();
+
+        // 1. Verify argument digest for ALL THREE suspension kinds.
+        let is_confirmation = matches!(request, SuspensionRequest::ConfirmationRequired { .. });
+        let effective_digest = match recorded_digest {
+            Some(ref digest) if digest.trim().is_empty() => {
+                return Err(LoomError::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "suspension interaction `{interaction_id}` has an empty argument_digest"
+                    ),
+                )
+                .with_retryable(false)
+                .with_details(serde_json::json!({ "code": "argument_digest_mismatch" })));
+            }
+            Some(ref digest) => {
                 if let Some(args) = call_args {
                     let recomputed = canonical_arguments_digest(args);
-                    if &recomputed != argument_digest {
+                    if &recomputed != digest {
                         return Err(LoomError::new(
                             ErrorKind::Conflict,
                             format!(
@@ -638,111 +672,178 @@ impl RuntimeSession {
                         .with_retryable(false)
                         .with_details(serde_json::json!({
                             "code": "argument_digest_mismatch",
-                            "expected": argument_digest,
+                            "expected": digest,
                             "actual": recomputed,
                         })));
                     }
                 }
-
-                // 2. Re-check extension generation against the active host.
-                #[cfg(feature = "extensions")]
-                let active_generation =
-                    self.composite_host.as_ref().map(|h| h.current_generation());
-                #[cfg(not(feature = "extensions"))]
-                let active_generation: Option<u64> = None;
-                if let Some(recorded_gen) = *extension_generation
-                    && active_generation != Some(recorded_gen)
-                {
-                    return Err(LoomError::new(
-                        ErrorKind::Conflict,
-                        format!(
-                            "suspension interaction `{interaction_id}` extension generation {recorded_gen} is stale"
-                        ),
-                    )
-                    .with_retryable(false)
-                    .with_details(serde_json::json!({
-                        "code": "stale_extension_generation",
-                        "recorded_generation": recorded_gen,
-                        "active_generation": active_generation,
-                    })));
-                }
-
-                // 3. Re-evaluate the session's current PermissionPolicy.
-                let origin = extension_id
-                    .as_ref()
-                    .map(|id| ToolOrigin::extension(id.clone()))
-                    .or_else(|| self.tool_origins.get(tool_name).cloned());
-                let annotations = self
-                    .tools
-                    .iter()
-                    .find(|tool| tool.name() == tool_name)
-                    .map(|tool| tool.annotations())
-                    .unwrap_or_default();
-                let mut req = PermissionRequest::new(
-                    tool_call_id.clone(),
-                    tool_name.clone(),
-                    call_args.cloned().unwrap_or_else(|| serde_json::json!({})),
-                    self.permission_mode.clone(),
-                    annotations.read_only_hint,
+                digest.clone()
+            }
+            None if is_confirmation || call_args.is_some() || extension_id.is_some() => {
+                return Err(LoomError::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "suspension interaction `{interaction_id}` is missing required argument_digest"
+                    ),
                 )
-                .with_annotations(annotations)
-                .with_execution(execution.clone());
-                req.argument_digest = argument_digest.clone();
-                if let Some(origin_val) = origin.clone() {
-                    req = req.with_origin(origin_val);
-                }
-                if let Some(gen_id) = *extension_generation {
-                    req = req.with_extension_generation(gen_id);
-                }
+                .with_retryable(false)
+                .with_details(serde_json::json!({ "code": "argument_digest_mismatch" })));
+            }
+            None => String::new(),
+        };
 
-                let decision = self.current_permission_policy().evaluate(&req);
-                let is_denied = matches!(decision, PermissionDecision::Deny { .. });
-                let outcome = match &resolution {
+        // 2. Re-check extension existence and generation against the active host
+        //    for ALL THREE suspension kinds.
+        #[cfg(feature = "extensions")]
+        let (active_generation, extension_exists) = match self.composite_host.as_ref() {
+            Some(host) => {
+                let exists = extension_id.as_deref().is_none_or(|ext_id| {
+                    host.contributions()
+                        .entries
+                        .iter()
+                        .any(|entry| entry.extension_id == ext_id)
+                });
+                (Some(host.current_generation()), exists)
+            }
+            None => (None, extension_id.is_none()),
+        };
+        #[cfg(not(feature = "extensions"))]
+        let (active_generation, extension_exists): (Option<u64>, bool) =
+            (None, extension_id.is_none());
+
+        if let Some(ext_id) = extension_id.as_deref()
+            && !extension_exists
+        {
+            return Err(LoomError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "suspension interaction `{interaction_id}` extension `{ext_id}` is no longer loaded"
+                ),
+            )
+            .with_retryable(false)
+            .with_details(serde_json::json!({
+                "code": "extension_not_found",
+                "extension_id": ext_id,
+            })));
+        }
+
+        if let Some(recorded_gen) = extension_generation
+            && active_generation != Some(recorded_gen)
+        {
+            return Err(LoomError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "suspension interaction `{interaction_id}` extension generation {recorded_gen} is stale"
+                ),
+            )
+            .with_retryable(false)
+            .with_details(serde_json::json!({
+                "code": "stale_extension_generation",
+                "recorded_generation": recorded_gen,
+                "active_generation": active_generation,
+            })));
+        }
+
+        // 3. Re-evaluate the session's current PermissionPolicy for ALL THREE
+        //    suspension kinds and fail closed when policy denies or when an
+        //    unconfirmed `Ask` has no broker authorization.
+        let audit_tool_name = resolved_tool_name
+            .clone()
+            .unwrap_or_else(|| "suspended_tool".to_string());
+        let origin = extension_id
+            .as_ref()
+            .map(|id| ToolOrigin::extension(id.clone()))
+            .or_else(|| self.tool_origins.get(&audit_tool_name).cloned());
+        let annotations = self
+            .tools
+            .iter()
+            .find(|tool| tool.name() == audit_tool_name)
+            .map(|tool| tool.annotations())
+            .unwrap_or_default();
+        let mut req = PermissionRequest::new(
+            tool_call_id.clone(),
+            audit_tool_name.clone(),
+            call_args.cloned().unwrap_or_else(|| serde_json::json!({})),
+            self.permission_mode.clone(),
+            annotations.read_only_hint,
+        )
+        .with_annotations(annotations)
+        .with_execution(execution.clone());
+        if !effective_digest.is_empty() {
+            req.argument_digest = effective_digest.clone();
+        }
+        if let Some(origin_val) = origin.clone() {
+            req = req.with_origin(origin_val);
+        }
+        if let Some(gen_id) = extension_generation {
+            req = req.with_extension_generation(gen_id);
+        }
+
+        let decision = self.current_permission_policy().evaluate(&req);
+        let is_user_denial = matches!(resolution, InteractionResolution::Denied { .. });
+        let is_denied_by_policy = matches!(decision, PermissionDecision::Deny { .. });
+        let is_unbrokered_ask = matches!(decision, PermissionDecision::Ask { .. })
+            && !(is_confirmation
+                && matches!(
+                    resolution,
                     InteractionResolution::Approved | InteractionResolution::ApprovedAlways
-                        if is_denied =>
-                    {
-                        "resume_denied_by_policy"
-                    }
-                    InteractionResolution::Approved | InteractionResolution::ApprovedAlways => {
-                        "resume_allowed"
-                    }
-                    InteractionResolution::Denied { .. } => "resume_user_denied",
-                    InteractionResolution::Answered { .. } => "resume_answered",
-                };
-                let audit = ApprovalAuditEvent {
-                    execution: execution.clone(),
-                    frame: ExecutionFrame::Operation {
-                        kind: OperationKind::Tool,
-                        attempt: next_attempt,
-                    },
-                    tool_name: tool_name.clone(),
-                    origin,
-                    argument_digest: argument_digest.clone(),
-                    reason: Some(ApprovalReason::HostPolicy),
-                    decision: decision.clone(),
-                    decision_source: DecisionSource::Policy,
-                    scope: None,
-                    expires_at_ms: None,
-                    outcome: Some(outcome.to_string()),
-                };
-                self.services.emit_approval_audit(&audit);
+                ));
+        let outcome = if is_user_denial {
+            "resume_user_denied"
+        } else if is_denied_by_policy {
+            "resume_denied_by_policy"
+        } else if is_unbrokered_ask {
+            "resume_ask_unbrokered_denied"
+        } else {
+            match &resolution {
+                InteractionResolution::Approved | InteractionResolution::ApprovedAlways => {
+                    "resume_allowed"
+                }
+                InteractionResolution::Answered { .. } => "resume_answered",
+                InteractionResolution::Denied { .. } => "resume_user_denied",
+            }
+        };
+        let audit = ApprovalAuditEvent {
+            execution: execution.clone(),
+            frame: ExecutionFrame::Operation {
+                kind: OperationKind::Tool,
+                attempt: next_attempt,
+            },
+            tool_name: audit_tool_name.clone(),
+            origin,
+            argument_digest: req.argument_digest.clone(),
+            reason: Some(ApprovalReason::HostPolicy),
+            decision: decision.clone(),
+            decision_source: DecisionSource::Policy,
+            scope: None,
+            expires_at_ms: None,
+            outcome: Some(outcome.to_string()),
+        };
+        self.services.emit_approval_audit(&audit);
 
-                if let PermissionDecision::Deny { reason } = decision {
+        if !is_user_denial {
+            match decision {
+                PermissionDecision::Deny { reason } => {
                     return Err(LoomError::new(
                         ErrorKind::Permission,
                         format!(
-                            "suspension resume for `{tool_name}` denied by current policy: {reason}"
+                            "suspension resume for `{audit_tool_name}` denied by current policy: {reason}"
                         ),
                     )
                     .with_retryable(false));
                 }
-
-                (Some(tool_name.clone()), Some(argument_digest.clone()))
+                PermissionDecision::Ask { reason } if is_unbrokered_ask => {
+                    return Err(LoomError::new(
+                        ErrorKind::Permission,
+                        format!(
+                            "suspension resume for `{audit_tool_name}` requires approval: {reason}"
+                        ),
+                    )
+                    .with_retryable(false));
+                }
+                _ => {}
             }
-            SuspensionRequest::CredentialRequired { .. } | SuspensionRequest::UserInput { .. } => {
-                (None, None)
-            }
-        };
+        }
 
         self.commit_entries(
             vec![EntryKind::SuspensionResolved {
@@ -754,16 +855,247 @@ impl RuntimeSession {
             DurabilityLevel::PowerLoss,
         )?;
 
-        Ok(SuspensionResumePlan {
-            execution,
+        let mut prior_resolutions = resolved_by_op.remove(&operation_id).unwrap_or_default();
+        prior_resolutions.push(SuspensionResolutionEntry {
             interaction_id: interaction_id.to_string(),
-            tool_call_id: request.tool_call_id().to_string(),
-            tool_name,
+            resolution: resolution.clone(),
+        });
+        let checkpoint = request.checkpoint().cloned();
+        let tool_arguments = call_args.cloned().unwrap_or_else(|| serde_json::json!({}));
+
+        let op_execution = if execution.operation_id.is_some() {
+            execution
+        } else {
+            execution.for_operation(operation_id.clone())
+        };
+        Ok(SuspensionResumePlan {
+            execution: op_execution,
+            interaction_id: interaction_id.to_string(),
+            tool_call_id,
+            tool_name: resolved_tool_name,
+            tool_arguments,
             operation_id,
             next_attempt,
-            argument_digest,
+            argument_digest: if effective_digest.is_empty() {
+                None
+            } else {
+                Some(effective_digest)
+            },
             request,
             resolution,
+            prior_resolutions,
+            checkpoint,
         })
+    }
+
+    /// Resolve a durable `SuspensionRecord`, re-enter the suspended tool call
+    /// with its [`ToolResumeContext`] (carrying prior resolutions and opaque
+    /// checkpoint), persist its result (or a new `SuspensionRecord` if it
+    /// suspends again), and continue the assistant loop once all tool calls in
+    /// the pending batch are resolved.
+    ///
+    /// Denied resolutions append an error `ToolResult` for the suspended call
+    /// without invoking the tool body and then continue the loop (unless other
+    /// suspensions from the same batch remain pending).
+    pub async fn resume_suspension<F: FnMut(&AgentEvent) + ?Sized>(
+        &mut self,
+        interaction_id: &str,
+        resolution: InteractionResolution,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
+        let plan = self.prepare_suspension_resume(interaction_id, resolution)?;
+        self.execute_prepared_suspension(plan, cancel, on_event)
+            .await
+    }
+
+    /// Execute an already-validated and committed [`SuspensionResumePlan`]:
+    /// closes denied calls with an error `ToolResult`, or re-enters the
+    /// suspended tool call with its [`ToolResumeContext`] and continues the
+    /// assistant loop once all sibling suspensions settle.
+    pub async fn execute_prepared_suspension<F: FnMut(&AgentEvent) + ?Sized>(
+        &mut self,
+        plan: SuspensionResumePlan,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
+        let resolution = plan.resolution.clone();
+        let sink = self.services.event_sink();
+        let mut emit = |event: &AgentEvent| {
+            on_event(event);
+            if let Some(sink) = &sink {
+                sink.on_event(event);
+            }
+        };
+
+        let tool_name = plan
+            .tool_name
+            .clone()
+            .unwrap_or_else(|| "suspended_tool".to_string());
+
+        if let InteractionResolution::Denied { reason } = &resolution {
+            let msg = reason
+                .clone()
+                .unwrap_or_else(|| "suspended tool call denied by user".to_string());
+            let result = ToolResult::error_kind(ErrorKind::Permission, msg);
+            self.commit_entries(
+                vec![EntryKind::Message {
+                    message: Message::tool_results(vec![ContentBlock::tool_result(
+                        plan.tool_call_id.clone(),
+                        Some(tool_name.clone()),
+                        result.content.clone(),
+                        true,
+                    )]),
+                }],
+                DurabilityLevel::PowerLoss,
+            )?;
+            emit(&AgentEvent::ToolExecutionEnd {
+                tool_call_id: plan.tool_call_id,
+                tool_name,
+                result,
+                is_error: true,
+            });
+        } else {
+            let loaded_session = self.load_session()?;
+            let (replayed_state, replayed_rev) = replay_branch_state(&loaded_session)?;
+            let invocation_state = InvocationStateStore::new();
+            let state_accessor = Arc::new(RuntimeStateAccessor::new(
+                replayed_state,
+                replayed_rev,
+                self.services.host_state_backend(),
+                invocation_state,
+            ));
+            let exec_services = Arc::new(
+                RuntimeExecutionServices::new("runtime", self.services.clock())
+                    .with_artifacts(self.services.artifact_facade()),
+            );
+            let identity = InvocationIdentity::root(
+                self.session_id.clone(),
+                "runtime",
+                plan.execution.invocation_id.clone(),
+                ExecutionTrigger::Custom("resume_suspension".to_string()),
+            )
+            .with_branch(Some(self.branch_id.clone()));
+            let invocation_ctx = InvocationContext::new(
+                identity,
+                ExecutionControl::new(cancel.clone()),
+                exec_services,
+                state_accessor.clone(),
+                AgentInput::default(),
+            );
+            let lease = self.writer_lease();
+            let op_port: Arc<dyn OperationCommitPort> = Arc::new(RuntimeOperationCommitPort::new(
+                Arc::clone(&self.raw_store),
+                self.session_id.clone(),
+                self.branch_id.clone(),
+                lease.clone(),
+            ));
+            let effect_port: Arc<dyn EffectCommitPort> = Arc::new(RuntimeEffectCommitPort::new(
+                Arc::clone(&self.raw_store),
+                self.session_id.clone(),
+                self.branch_id.clone(),
+                lease,
+                state_accessor,
+                self.services.host_state_backend(),
+                self.services.clock(),
+            ));
+            let resume_ctx = ToolResumeContext {
+                suspension_id: plan.interaction_id.clone(),
+                attempt: plan.next_attempt,
+                resolutions: plan.prior_resolutions,
+                checkpoint: plan.checkpoint,
+            };
+            let agent =
+                self.agent
+                    .with_execution_context(invocation_ctx, Some(op_port), Some(effect_port));
+            self.refresh_extension_scope();
+            let outcome = agent
+                .execute_resumed_tool(
+                    plan.tool_call_id.clone(),
+                    tool_name.clone(),
+                    plan.tool_arguments,
+                    plan.execution.clone(),
+                    resume_ctx,
+                    cancel.clone(),
+                    None,
+                )
+                .await?;
+            match outcome {
+                ResumedToolOutcome::Suspended { .. } => {
+                    emit(&AgentEvent::AgentEnd {
+                        reason: AgentEndReason::Suspended,
+                    });
+                    return Ok(AgentEndReason::Suspended);
+                }
+                ResumedToolOutcome::Cancelled => {
+                    let result =
+                        ToolResult::error_kind(ErrorKind::Cancelled, "tool call cancelled");
+                    self.commit_entries(
+                        vec![EntryKind::Message {
+                            message: Message::tool_results(vec![ContentBlock::tool_result(
+                                plan.tool_call_id.clone(),
+                                Some(tool_name.clone()),
+                                result.content.clone(),
+                                true,
+                            )]),
+                        }],
+                        DurabilityLevel::PowerLoss,
+                    )?;
+                    emit(&AgentEvent::ToolExecutionEnd {
+                        tool_call_id: plan.tool_call_id,
+                        tool_name,
+                        result,
+                        is_error: true,
+                    });
+                    emit(&AgentEvent::AgentEnd {
+                        reason: AgentEndReason::Cancelled,
+                    });
+                    return Ok(AgentEndReason::Cancelled);
+                }
+                ResumedToolOutcome::Completed { result } => {
+                    self.commit_entries(
+                        vec![EntryKind::Message {
+                            message: Message::tool_results(vec![ContentBlock::tool_result(
+                                plan.tool_call_id.clone(),
+                                Some(tool_name.clone()),
+                                result.content.clone(),
+                                result.is_error,
+                            )]),
+                        }],
+                        DurabilityLevel::PowerLoss,
+                    )?;
+                    emit(&AgentEvent::ToolExecutionEnd {
+                        tool_call_id: plan.tool_call_id,
+                        tool_name,
+                        result: result.clone(),
+                        is_error: result.is_error,
+                    });
+                }
+            }
+        }
+
+        // If sibling suspensions from the same batch are still unresolved, stay
+        // suspended until every pending call has settled.
+        let reloaded = self.load_session()?;
+        if !loom_session::pending_suspensions(&reloaded)?.is_empty() {
+            emit(&AgentEvent::AgentEnd {
+                reason: AgentEndReason::Suspended,
+            });
+            return Ok(AgentEndReason::Suspended);
+        }
+
+        let cont_identity = InvocationIdentity::root(
+            self.session_id.clone(),
+            "runtime",
+            format!("inv-{}", uuid::Uuid::new_v4().simple()),
+            ExecutionTrigger::Custom("resume_suspension".to_string()),
+        )
+        .with_branch(Some(self.branch_id.clone()))
+        .with_parent(
+            plan.execution.invocation_id.clone(),
+            plan.execution.invocation_id,
+        );
+        self.run_continuation_turn(cont_identity, cancel, on_event)
+            .await
     }
 }

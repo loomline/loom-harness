@@ -29,5 +29,5 @@ pub use services::{ExecutionServices, NoopExecutionServices};
 pub use state::{
     EffectCollector, ExecutionEffects, MemoryStateAccessor, MergedBatchEffects, NoopStateAccessor,
     StateAccessor, StateDelta, StateKey, StateOperation, StateScope, SuspensionRequest,
-    merge_batch_effects,
+    SuspensionResolutionEntry, ToolResumeContext, merge_batch_effects,
 };

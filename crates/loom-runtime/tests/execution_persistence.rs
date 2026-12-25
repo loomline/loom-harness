@@ -918,6 +918,7 @@ async fn suspension_resume_preserves_invocation_and_operation_identity() {
                     remaining_timeout_ms: Some(5000),
                     extension_id: None,
                     extension_generation: None,
+                    checkpoint: None,
                 },
             }],
             DurabilityLevel::PowerLoss,

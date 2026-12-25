@@ -65,6 +65,36 @@ pub struct StateDelta {
     pub base_revision: Option<CommitSeq>,
 }
 
+/// One prior resolved suspension delivered inside [`ToolResumeContext`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuspensionResolutionEntry {
+    pub interaction_id: String,
+    pub resolution: crate::interaction::InteractionResolution,
+}
+
+/// Resume context delivered to a tool on re-entry after one or more durable
+/// suspensions are resolved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolResumeContext {
+    pub suspension_id: String,
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolutions: Vec<SuspensionResolutionEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Value>,
+}
+
+impl ToolResumeContext {
+    pub fn latest_resolution(&self) -> Option<&crate::interaction::InteractionResolution> {
+        self.resolutions
+            .iter()
+            .rev()
+            .find(|entry| entry.interaction_id == self.suspension_id)
+            .or_else(|| self.resolutions.last())
+            .map(|entry| &entry.resolution)
+    }
+}
+
 /// Structured tool suspension request. Suspensions are never error
 /// classifications; they halt further model calls until resolved by the host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +118,8 @@ pub enum SuspensionRequest {
         extension_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         extension_generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<Value>,
     },
     CredentialRequired {
         interaction_id: String,
@@ -100,6 +132,14 @@ pub enum SuspensionRequest {
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remaining_timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        argument_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extension_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extension_generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<Value>,
     },
     UserInput {
         interaction_id: String,
@@ -111,6 +151,14 @@ pub enum SuspensionRequest {
         options: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remaining_timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        argument_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extension_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extension_generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<Value>,
     },
 }
 
@@ -145,6 +193,175 @@ impl SuspensionRequest {
             | Self::CredentialRequired { attempt, .. }
             | Self::UserInput { attempt, .. } => *attempt,
         }
+    }
+
+    pub fn tool_name(&self) -> Option<&str> {
+        match self {
+            Self::ConfirmationRequired { tool_name, .. } => Some(tool_name.as_str()),
+            Self::CredentialRequired { .. } | Self::UserInput { .. } => None,
+        }
+    }
+
+    pub fn argument_digest(&self) -> Option<&str> {
+        match self {
+            Self::ConfirmationRequired {
+                argument_digest, ..
+            } => Some(argument_digest.as_str()),
+            Self::CredentialRequired {
+                argument_digest, ..
+            }
+            | Self::UserInput {
+                argument_digest, ..
+            } => argument_digest.as_deref(),
+        }
+    }
+
+    pub fn extension_id(&self) -> Option<&str> {
+        match self {
+            Self::ConfirmationRequired { extension_id, .. }
+            | Self::CredentialRequired { extension_id, .. }
+            | Self::UserInput { extension_id, .. } => extension_id.as_deref(),
+        }
+    }
+
+    pub fn extension_generation(&self) -> Option<u64> {
+        match self {
+            Self::ConfirmationRequired {
+                extension_generation,
+                ..
+            }
+            | Self::CredentialRequired {
+                extension_generation,
+                ..
+            }
+            | Self::UserInput {
+                extension_generation,
+                ..
+            } => *extension_generation,
+        }
+    }
+
+    pub fn checkpoint(&self) -> Option<&Value> {
+        match self {
+            Self::ConfirmationRequired { checkpoint, .. }
+            | Self::CredentialRequired { checkpoint, .. }
+            | Self::UserInput { checkpoint, .. } => checkpoint.as_ref(),
+        }
+    }
+
+    pub fn with_checkpoint(mut self, checkpoint: Option<Value>) -> Self {
+        match &mut self {
+            Self::ConfirmationRequired {
+                checkpoint: slot, ..
+            }
+            | Self::CredentialRequired {
+                checkpoint: slot, ..
+            }
+            | Self::UserInput {
+                checkpoint: slot, ..
+            } => *slot = checkpoint,
+        }
+        self
+    }
+
+    pub fn with_argument_digest(mut self, digest: impl Into<String>) -> Self {
+        let digest = digest.into();
+        match &mut self {
+            Self::ConfirmationRequired {
+                argument_digest, ..
+            } => *argument_digest = digest,
+            Self::CredentialRequired {
+                argument_digest, ..
+            }
+            | Self::UserInput {
+                argument_digest, ..
+            } => *argument_digest = Some(digest),
+        }
+        self
+    }
+
+    pub fn with_extension_metadata(
+        mut self,
+        extension_id: Option<String>,
+        extension_generation: Option<u64>,
+        argument_digest: Option<String>,
+    ) -> Self {
+        match &mut self {
+            Self::ConfirmationRequired {
+                extension_id: ext_slot,
+                extension_generation: gen_slot,
+                argument_digest: digest_slot,
+                ..
+            } => {
+                if extension_id.is_some() {
+                    *ext_slot = extension_id;
+                }
+                if extension_generation.is_some() {
+                    *gen_slot = extension_generation;
+                }
+                if let Some(digest) = argument_digest {
+                    *digest_slot = digest;
+                }
+            }
+            Self::CredentialRequired {
+                extension_id: ext_slot,
+                extension_generation: gen_slot,
+                argument_digest: digest_slot,
+                ..
+            }
+            | Self::UserInput {
+                extension_id: ext_slot,
+                extension_generation: gen_slot,
+                argument_digest: digest_slot,
+                ..
+            } => {
+                if extension_id.is_some() {
+                    *ext_slot = extension_id;
+                }
+                if extension_generation.is_some() {
+                    *gen_slot = extension_generation;
+                }
+                if argument_digest.is_some() {
+                    *digest_slot = argument_digest;
+                }
+            }
+        }
+        self
+    }
+
+    pub fn stamp_call_identity(
+        mut self,
+        call_id: impl Into<String>,
+        operation_id: impl Into<String>,
+        attempt: u32,
+    ) -> Self {
+        let call_id = call_id.into();
+        let operation_id = operation_id.into();
+        match &mut self {
+            Self::ConfirmationRequired {
+                tool_call_id,
+                operation_id: op_slot,
+                attempt: attempt_slot,
+                ..
+            }
+            | Self::CredentialRequired {
+                tool_call_id,
+                operation_id: op_slot,
+                attempt: attempt_slot,
+                ..
+            }
+            | Self::UserInput {
+                tool_call_id,
+                operation_id: op_slot,
+                attempt: attempt_slot,
+                ..
+            } => {
+                *tool_call_id = call_id;
+                *op_slot = operation_id;
+                *attempt_slot = attempt;
+            }
+        }
+        self
     }
 }
 

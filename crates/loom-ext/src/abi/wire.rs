@@ -388,3 +388,146 @@ impl From<WireSessionMutationDecision> for SessionMutationDecision {
         decision.into_decision()
     }
 }
+
+/// Parses a structured `{ suspend = { ... } }` tool return payload into a
+/// stamped [`loom_core::SuspensionRequest`].
+///
+/// Accepts either shorthand `kind` (`"confirmation"`, `"credential"`,
+/// `"user_input"`) or full `type` (`"confirmation_required"`,
+/// `"credential_required"`, `"user_input"`). Always stamps the host's
+/// authoritative `call_id`, `operation_id`, `attempt`, `extension_id`,
+/// `extension_generation`, and canonical `argument_digest` so plugins cannot
+/// spoof provenance or target another tool call.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_tool_suspend_payload(
+    payload: &serde_json::Value,
+    call_id: &str,
+    tool_name: &str,
+    operation_id: &str,
+    attempt: u32,
+    argument_digest: &str,
+    extension_id: &str,
+    extension_generation: u64,
+) -> Result<loom_core::SuspensionRequest, String> {
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| "suspend payload must be an object".to_string())?;
+    let raw_kind = obj
+        .get("type")
+        .or_else(|| obj.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "suspend payload requires string `kind` or `type`".to_string())?;
+    let interaction_id = obj
+        .get("interaction_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("susp-{extension_id}-{operation_id}-{attempt}"));
+    let remaining_timeout_ms = obj
+        .get("remaining_timeout_ms")
+        .and_then(serde_json::Value::as_u64);
+    let checkpoint = obj.get("checkpoint").filter(|v| !v.is_null()).cloned();
+    let string_vec = |key: &str| -> Result<Vec<String>, String> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| format!("suspend `{key}` entries must be strings"))
+                })
+                .collect(),
+            // Lua encodes empty tables as `{}`; treat empty object as `[]`.
+            Some(serde_json::Value::Object(map)) if map.is_empty() => Ok(Vec::new()),
+            Some(_) => Err(format!("suspend `{key}` must be an array of strings")),
+        }
+    };
+    let req = match raw_kind {
+        "confirmation" | "confirmation_required" => {
+            let reason = obj
+                .get("reason")
+                .or_else(|| obj.get("prompt"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "confirmation suspend requires non-empty string `reason`".to_string()
+                })?
+                .to_string();
+            loom_core::SuspensionRequest::ConfirmationRequired {
+                interaction_id,
+                tool_call_id: call_id.to_string(),
+                operation_id: operation_id.to_string(),
+                attempt,
+                tool_name: tool_name.to_string(),
+                argument_digest: argument_digest.to_string(),
+                reason,
+                suggestions: string_vec("suggestions")?,
+                scope_options: string_vec("scope_options")?,
+                remaining_timeout_ms,
+                extension_id: Some(extension_id.to_string()),
+                extension_generation: Some(extension_generation),
+                checkpoint,
+            }
+        }
+        "credential" | "credential_required" => {
+            let audience = obj
+                .get("audience")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "credential suspend requires non-empty string `audience`".to_string()
+                })?
+                .to_string();
+            let reason = obj
+                .get("reason")
+                .or_else(|| obj.get("prompt"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "credential suspend requires non-empty string `reason`".to_string())?
+                .to_string();
+            loom_core::SuspensionRequest::CredentialRequired {
+                interaction_id,
+                tool_call_id: call_id.to_string(),
+                operation_id: operation_id.to_string(),
+                attempt,
+                audience,
+                scopes: string_vec("scopes")?,
+                reason,
+                remaining_timeout_ms,
+                argument_digest: Some(argument_digest.to_string()),
+                extension_id: Some(extension_id.to_string()),
+                extension_generation: Some(extension_generation),
+                checkpoint,
+            }
+        }
+        "user_input" => {
+            let prompt = obj
+                .get("prompt")
+                .or_else(|| obj.get("reason"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "user_input suspend requires non-empty string `prompt`".to_string())?
+                .to_string();
+            loom_core::SuspensionRequest::UserInput {
+                interaction_id,
+                tool_call_id: call_id.to_string(),
+                operation_id: operation_id.to_string(),
+                attempt,
+                prompt,
+                options: string_vec("options")?,
+                remaining_timeout_ms,
+                argument_digest: Some(argument_digest.to_string()),
+                extension_id: Some(extension_id.to_string()),
+                extension_generation: Some(extension_generation),
+                checkpoint,
+            }
+        }
+        other => {
+            return Err(format!(
+                "unsupported suspend kind `{other}` (expected confirmation, credential, or user_input)"
+            ));
+        }
+    };
+    Ok(req)
+}

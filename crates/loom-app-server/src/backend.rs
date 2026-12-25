@@ -5,8 +5,9 @@ use std::sync::atomic::AtomicBool;
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, MediaKind,
-    PendingInteraction, PermissionBroker, PermissionMode, PermissionRequest, UserInputBroker,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, InteractionResolution,
+    LoomError, MediaKind, PendingInteraction, PermissionBroker, PermissionMode, PermissionRequest,
+    UserInputBroker,
 };
 use loom_protocol::methods;
 use loom_protocol::results::{
@@ -552,6 +553,25 @@ pub trait SessionBackend: Send {
         on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
     ) -> Result<AgentEndReason, LoomError> {
         self.run_turn(input, cancel, on_event).await
+    }
+
+    /// Resolve and resume a durable `EntryKind::SuspensionRecord` interaction.
+    ///
+    /// When `on_prepared` is supplied, it is invoked once synchronous
+    /// validation and `SuspensionResolved` commit succeed (before the resumed
+    /// tool call and continuation turn run).
+    async fn resume_suspension(
+        &mut self,
+        _interaction_id: &str,
+        _resolution: InteractionResolution,
+        _cancel: CancellationToken,
+        _on_prepared: Option<tokio::sync::oneshot::Sender<Result<(), LoomError>>>,
+        _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support durable suspension resume",
+        ))
     }
 
     async fn compact(&mut self) -> Result<bool, LoomError>;

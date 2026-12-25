@@ -45,7 +45,10 @@ pub use history::{
     DEFAULT_HISTORY_SEARCH_MAX_RESULTS, DEFAULT_HISTORY_SEARCH_MAX_TOKENS, HistorySearchHit,
     HistorySearchOptions, SessionEntryPage, read_session_entry_page, search_session_history,
 };
-pub use interaction::{pending_interactions, resolve_interaction};
+pub use interaction::{
+    pending_ephemeral_interactions, pending_interactions, pending_suspensions, resolve_interaction,
+    suspension_to_pending_interaction,
+};
 pub use legacy::{convert_bare_jsonl_to_committed, read_bare_jsonl};
 pub use media::{count_context_media, limit_context_media};
 pub use metadata::{

@@ -113,20 +113,52 @@ impl Tool for IsolatedTool {
     }
 
     async fn execute(&self, args: JsonValue, ctx: ToolContext) -> ToolResult {
+        let argument_digest = loom_core::canonical_arguments_digest(&args);
+        let operation_id = ctx
+            .execution
+            .operation_id
+            .clone()
+            .unwrap_or_else(|| ctx.call_id.clone());
+        let call_id = ctx.call_id.clone();
+        let tool_name = ctx.tool_name.clone();
+        let attempt = ctx.attempt;
         let reply = self
             .vm
             .call_tool(
                 self.spec.callback_key.clone(),
                 args,
-                ctx.call_id,
-                ctx.tool_name,
+                ctx.call_id.clone(),
+                ctx.tool_name.clone(),
+                ctx.resume.clone(),
                 self.resolve_scope(),
                 self.bound_lease.clone(),
-                ctx.cancel,
-                ctx.updates,
+                ctx.cancel.clone(),
+                ctx.updates.clone(),
             )
             .await;
         match reply {
+            Ok(LuaReply::Table(JsonValue::Object(map)))
+                if map.get("suspend").is_some_and(|v| !v.is_null()) =>
+            {
+                let suspend_val = map.get("suspend").expect("checked above");
+                let request = match loom_ext::abi::parse_tool_suspend_payload(
+                    suspend_val,
+                    &call_id,
+                    &tool_name,
+                    &operation_id,
+                    attempt,
+                    &argument_digest,
+                    self.vm.extension_id(),
+                    self.vm.generation(),
+                ) {
+                    Ok(req) => req,
+                    Err(msg) => return self.failure("returned an invalid suspend payload", msg),
+                };
+                if let Err(err) = ctx.request_suspension(request) {
+                    return self.failure("cannot suspend", err.message);
+                }
+                ToolResult::text("suspended")
+            }
             Ok(reply) => match convert_tool_result(reply) {
                 Ok(result) => result,
                 Err(message) => self.failure("returned an invalid result", message),

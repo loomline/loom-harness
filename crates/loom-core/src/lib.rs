@@ -34,7 +34,9 @@ pub mod tool_validate;
 pub mod toolkit;
 pub mod toolkit_search;
 
-pub use agent::{Agent, AgentBuilder, AgentConfig, ModelSwitchSlot, PendingModelSwitch};
+pub use agent::{
+    Agent, AgentBuilder, AgentConfig, ModelSwitchSlot, PendingModelSwitch, ResumedToolOutcome,
+};
 pub use artifact::ArtifactRef;
 pub use cancellation::CancellationToken;
 pub use error::{ErrorInfo, ErrorKind, ErrorPhase, LoomError};
@@ -51,8 +53,8 @@ pub use execution::{
     ModelAttemptContext, NoopExecutionServices, NoopOperationCommitPort, NoopStateAccessor,
     OperationCommitPort, OperationIntentRecord, OperationKind, OperationOutcomeRecord,
     OperationOutcomeStatus, ReadonlyContext, ReplaySafety, StateAccessor, StateDelta, StateKey,
-    StateOperation, StateScope, SuspensionRequest, TraceContext, canonical_arguments_digest,
-    canonical_json, merge_batch_effects, sha256_hex,
+    StateOperation, StateScope, SuspensionRequest, SuspensionResolutionEntry, ToolResumeContext,
+    TraceContext, canonical_arguments_digest, canonical_json, merge_batch_effects, sha256_hex,
 };
 pub use hooks::{
     ContextItem, ContextTransform, DEFAULT_HOOK_QUARANTINE_STRIKES, DEFAULT_MAX_CONTINUATIONS,

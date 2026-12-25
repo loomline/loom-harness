@@ -240,6 +240,24 @@ fn v2_init_result(init_mode: &str) -> Value {
                 "default_active": true
             },
             {
+                "name": "suspend_step",
+                "description": "Suspends with checkpoint on first call and completes on resume",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string" }
+                    },
+                    "additionalProperties": true
+                },
+                "execution_mode": "sequential",
+                "read_only": false,
+                "concurrency_safe": false,
+                "scope": "all",
+                "exposure": "direct",
+                "namespace": "fixture",
+                "default_active": true
+            },
+            {
                 "name": "sleep",
                 "description": "Sleep emitting tool/progress and honoring $/cancel",
                 "parameters": {
@@ -526,6 +544,39 @@ fn handle_tool_call(shared: Arc<V2Shared>, tool_mode: &str, id: Value, params: V
                 }),
             );
         }
+        "suspend_step" => match params.get("resume").filter(|v| !v.is_null()) {
+            None => {
+                let target = args
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                shared.respond_result(
+                    &id,
+                    json!({
+                        "suspend": {
+                            "kind": "credential",
+                            "interaction_id": format!("rpc-ix-{target}"),
+                            "audience": "https://vault.example",
+                            "scopes": ["read"],
+                            "reason": "need vault token",
+                            "checkpoint": { "phase": "auth", "target": target }
+                        }
+                    }),
+                );
+            }
+            Some(resume) => {
+                shared.respond_result(
+                    &id,
+                    json!({
+                        "content": format!(
+                            "resumed attempt={}",
+                            resume.get("attempt").and_then(Value::as_u64).unwrap_or(0)
+                        ),
+                        "structured_output": { "resume": resume }
+                    }),
+                );
+            }
+        },
         "fail" => {
             shared.respond_result(
                 &id,
