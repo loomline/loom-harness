@@ -95,6 +95,19 @@
 ---@field max_turns? integer
 ---@field timeout_ms? integer
 
+---@class LoomToolGroupSpec
+---@field name string
+---@field description? string
+---@field tools? string[]
+---@field default_active? boolean
+
+---@class LoomPromptSectionSpec
+---@field id string
+---@field title? string
+---@field content string
+---@field priority? integer
+---@field cacheable? boolean
+
 ---@class LoomAppendEntrySpec
 ---@field namespace? string Defaults to "extension"
 ---@field data any Required JSON-serializable value
@@ -542,6 +555,8 @@ function loom.register_middleware(spec) end
 function loom.register_skill(spec) end
 function loom.register_template(spec) end
 function loom.register_subagent(spec) end
+function loom.register_tool_group(spec) end
+function loom.register_prompt_section(spec) end
 function loom.register_rpc_method(spec_or_name, handler, opts) end
 function loom.on(event, callback, opts) end
 function loom.append_entry(spec) end

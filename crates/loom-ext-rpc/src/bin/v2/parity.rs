@@ -334,15 +334,68 @@ pub(super) fn handle_parity_hook(shared: &Arc<V2Shared>, id: Value, params: Valu
             true
         }
         "tool_loadout" => {
-            let first_tool = payload
+            let descriptors = payload
                 .get("descriptors")
                 .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
+                .cloned()
+                .unwrap_or_default();
+            let first_tool = descriptors
+                .first()
                 .and_then(|d| d.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if first_tool == "malformed_tool_loadout" {
                 shared.respond_result(&id, json!({ "unknown_patch": ["x"] }));
+            } else if first_tool == "inspect_metadata" {
+                let mut hide = Vec::new();
+                let mut overrides = serde_json::Map::new();
+                let mut disable = Vec::new();
+                for desc in &descriptors {
+                    let name = desc.get("name").and_then(Value::as_str).unwrap_or("");
+                    let annotations = desc.get("annotations").unwrap_or(&Value::Null);
+                    let has_description = desc
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty());
+                    let has_origin = desc
+                        .get("origin")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty());
+                    let has_groups = desc.get("groups").and_then(Value::as_array).is_some();
+                    if annotations.get("file_edit_hint").and_then(Value::as_bool) == Some(true) {
+                        disable.push(Value::String(name.to_string()));
+                    } else if annotations.get("read_only_hint").and_then(Value::as_bool)
+                        == Some(true)
+                        && has_description
+                        && has_origin
+                        && has_groups
+                    {
+                        overrides.insert(
+                            name.to_string(),
+                            Value::String(format!(
+                                "ro:{}:{}:{}",
+                                desc["origin"].as_str().unwrap_or(""),
+                                desc["groups"]
+                                    .as_array()
+                                    .and_then(|arr| arr.first())
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                                desc["description"].as_str().unwrap_or("")
+                            )),
+                        );
+                    }
+                    if name == "hide_me" {
+                        hide.push(Value::String(name.to_string()));
+                    }
+                }
+                shared.respond_result(
+                    &id,
+                    json!({
+                        "disable": disable,
+                        "hide_declarations": hide,
+                        "description_overrides": overrides,
+                    }),
+                );
             } else if payload.get("deny_namespace").is_some() {
                 shared.respond_result(&id, json!({ "deny_namespace": ["bad"] }));
             } else {

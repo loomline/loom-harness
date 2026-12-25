@@ -109,6 +109,14 @@ impl RuntimeSession {
             self.refresh_extension_scope();
             return Err(error);
         }
+        #[cfg(feature = "extensions")]
+        super::tool_control::sync_tool_control_toolkit(
+            self.extension_controller.as_ref(),
+            &self.session_id,
+            &self.toolkit,
+            self.store.as_ref(),
+            true,
+        );
         Ok(())
     }
 }

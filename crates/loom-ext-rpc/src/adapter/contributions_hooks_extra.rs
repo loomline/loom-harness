@@ -336,7 +336,7 @@ pub(super) fn parse_wire_tool_loadout_patch(
     let mut normalized = Map::new();
     for (key, value) in map {
         match key.as_str() {
-            "allow_only" | "disable" | "enable" => {
+            "allow_only" | "disable" | "enable" | "hide_declarations" | "description_overrides" => {
                 normalized.insert(key, value);
             }
             "deny_namespace" | "deny_namespaces" => {

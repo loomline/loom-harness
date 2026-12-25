@@ -563,6 +563,13 @@ impl RuntimeSession {
                 controller
                     .nested_tool
                     .register_agent(&self.session_id, self.agent.clone());
+                super::tool_control::sync_tool_control_toolkit(
+                    Some(controller),
+                    &self.session_id,
+                    &self.toolkit,
+                    self.store.as_ref(),
+                    false,
+                );
             }
         }
         #[cfg(not(feature = "extensions"))]

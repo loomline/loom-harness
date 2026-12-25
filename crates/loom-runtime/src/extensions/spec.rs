@@ -166,6 +166,10 @@ pub struct ExtensionHostSpec {
     pub nested_tool_limits: Option<NestedToolLimits>,
     pub subagent_port: Option<Arc<dyn SubagentControlPort>>,
     pub handoff_callback: Option<SessionHandoffCallback>,
+    pub disable_tool_catalog: bool,
+    pub disable_tool_control: bool,
+    pub disable_extension_tool_groups: bool,
+    pub disable_extension_prompt_sections: bool,
     #[cfg(feature = "collab")]
     pub board: Option<Arc<loom_collab::SharedBoardService>>,
     #[cfg(feature = "collab")]
@@ -263,6 +267,26 @@ impl ExtensionHostSpec {
 
     pub fn with_handoff_callback(mut self, callback: SessionHandoffCallback) -> Self {
         self.handoff_callback = Some(callback);
+        self
+    }
+
+    pub fn without_tool_catalog(mut self) -> Self {
+        self.disable_tool_catalog = true;
+        self
+    }
+
+    pub fn without_tool_control(mut self) -> Self {
+        self.disable_tool_control = true;
+        self
+    }
+
+    pub fn without_extension_tool_groups(mut self) -> Self {
+        self.disable_extension_tool_groups = true;
+        self
+    }
+
+    pub fn without_extension_prompt_sections(mut self) -> Self {
+        self.disable_extension_prompt_sections = true;
         self
     }
 

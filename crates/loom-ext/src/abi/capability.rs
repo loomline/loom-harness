@@ -101,6 +101,12 @@ pub const COMPACTION_REGISTER: &str = "compaction:register";
 pub const TASKS_READ: &str = "tasks:read";
 /// Capability required to stop or send input to background tasks.
 pub const TASKS_WRITE: &str = "tasks:write";
+/// Capability required to inspect the active tool catalog and metadata.
+pub const TOOLS_READ: &str = "tools:read";
+/// Capability required to narrow or tune session tool declarations.
+pub const TOOLS_CONTROL: &str = "tools:control";
+/// Capability required to contribute declarative input admission predicates.
+pub const INPUT_ADMIT: &str = "input:admit";
 
 /// Returns the data-plane capability required to register a hook on `point`,
 /// or `None` when `HOOK_REGISTER` alone suffices.
@@ -160,6 +166,9 @@ pub const STANDARD_CAPABILITIES: &[&str] = &[
     COMPACTION_REGISTER,
     TASKS_READ,
     TASKS_WRITE,
+    TOOLS_READ,
+    TOOLS_CONTROL,
+    INPUT_ADMIT,
 ];
 
 /// Ordered, deduplicated set of validated capability tokens.

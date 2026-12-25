@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use loom_core::HookRegistration;
 use loom_ext::abi::{
-    RESOURCE_REGISTER, ResourceKind, SKILL_REGISTER, SUBAGENT_REGISTER, TEMPLATE_REGISTER,
+    PROMPT_MODIFY, PromptSectionContribution, RESOURCE_REGISTER, ResourceKind, SKILL_REGISTER,
+    SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER, ToolGroupContribution,
 };
 use loom_subagent::decode_subagent_definition;
 use mlua::{Lua, Result as LuaResult, Table, Value};
@@ -259,6 +260,50 @@ pub(crate) fn install_slot_and_resources(
             st.borrow_mut()
                 .registrations
                 .push(IsolatedRegistration::Subagent(value));
+            Ok(())
+        })?,
+    )?;
+
+    let st = Rc::clone(state);
+    loom.set(
+        "register_tool_group",
+        lua.create_function(move |_, arg: Value| {
+            st.borrow()
+                .begin_registration("loom.register_tool_group", TOOL_REGISTER)?;
+            let value =
+                lua_to_json(arg).map_err(|e| reg_err(format!("loom.register_tool_group: {e}")))?;
+            let group: ToolGroupContribution = serde_json::from_value(value)
+                .map_err(|e| reg_err(format!("loom.register_tool_group: {e}")))?;
+            if group.name.trim().is_empty() {
+                return Err(reg_err(
+                    "loom.register_tool_group: `name` must not be empty",
+                ));
+            }
+            st.borrow_mut()
+                .registrations
+                .push(IsolatedRegistration::ToolGroup(group));
+            Ok(())
+        })?,
+    )?;
+
+    let st = Rc::clone(state);
+    loom.set(
+        "register_prompt_section",
+        lua.create_function(move |_, arg: Value| {
+            st.borrow()
+                .begin_registration("loom.register_prompt_section", PROMPT_MODIFY)?;
+            let value = lua_to_json(arg)
+                .map_err(|e| reg_err(format!("loom.register_prompt_section: {e}")))?;
+            let section: PromptSectionContribution = serde_json::from_value(value)
+                .map_err(|e| reg_err(format!("loom.register_prompt_section: {e}")))?;
+            if section.id.trim().is_empty() {
+                return Err(reg_err(
+                    "loom.register_prompt_section: `id` must not be empty",
+                ));
+            }
+            st.borrow_mut()
+                .registrations
+                .push(IsolatedRegistration::PromptSection(section));
             Ok(())
         })?,
     )?;

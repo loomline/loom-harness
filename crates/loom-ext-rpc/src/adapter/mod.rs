@@ -240,6 +240,8 @@ impl RpcAdapterGeneration {
                     Arc::new(tool.with_scope_and_lease(scope.clone(), lease.clone())),
                 ));
             }
+            contribution.tool_groups = ext.base_contribution.tool_groups.clone();
+            contribution.prompt_sections = ext.base_contribution.prompt_sections.clone();
             for (registration, points, hook) in &ext.hooks {
                 contribution.hooks.push(HookContribution::new(
                     Arc::new(hook.with_scope_and_lease(scope.clone(), lease.clone())),
@@ -528,6 +530,8 @@ fn build_contribution(
         );
         providers.push((provider_desc.name, provider_desc.catalog_models, provider));
     }
+    contribution.tool_groups = init.tool_groups;
+    contribution.prompt_sections = init.prompt_sections;
     contribution.subagents = init.subagents;
     let session_mutation = if !init.session_mutations.is_empty() {
         let handler = Arc::new(RpcAbiSessionMutationHandler::new(transport.clone(), None));

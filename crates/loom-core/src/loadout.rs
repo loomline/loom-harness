@@ -5,7 +5,7 @@
 //! Deferred tools that remain available; nothing can add a tool outside the
 //! ceiling or resurrect a denied or Hidden tool.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::tool::{ToolAnnotations, ToolExposure, ToolOrigin};
 use crate::toolkit::ToolGroup;
@@ -33,6 +33,8 @@ pub struct ToolLoadout {
     ceiling: BTreeSet<String>,
     denied: BTreeSet<String>,
     enabled: BTreeSet<String>,
+    hidden_declarations: BTreeSet<String>,
+    description_overrides: BTreeMap<String, String>,
     active_groups: BTreeSet<String>,
     base_active: BTreeSet<String>,
 }
@@ -58,6 +60,8 @@ impl ToolLoadout {
             ceiling,
             denied: BTreeSet::new(),
             enabled: BTreeSet::new(),
+            hidden_declarations: BTreeSet::new(),
+            description_overrides: BTreeMap::new(),
             active_groups,
             base_active: BTreeSet::new(),
         };
@@ -70,12 +74,15 @@ impl ToolLoadout {
         loadout
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_snapshot(
         descriptors: Vec<ToolDescriptor>,
         groups: Vec<ToolGroup>,
         ceiling: BTreeSet<String>,
         denied: BTreeSet<String>,
         enabled: BTreeSet<String>,
+        hidden_declarations: BTreeSet<String>,
+        description_overrides: BTreeMap<String, String>,
         active_groups: BTreeSet<String>,
     ) -> Self {
         let mut loadout = Self {
@@ -84,6 +91,8 @@ impl ToolLoadout {
             ceiling,
             denied,
             enabled,
+            hidden_declarations,
+            description_overrides,
             active_groups,
             base_active: BTreeSet::new(),
         };
@@ -116,6 +125,22 @@ impl ToolLoadout {
         &self.enabled
     }
 
+    pub fn hidden_declarations(&self) -> &BTreeSet<String> {
+        &self.hidden_declarations
+    }
+
+    pub fn description_overrides(&self) -> &BTreeMap<String, String> {
+        &self.description_overrides
+    }
+
+    pub fn is_declaration_hidden(&self, name: &str) -> bool {
+        self.hidden_declarations.contains(name)
+    }
+
+    pub fn description_override(&self, name: &str) -> Option<&str> {
+        self.description_overrides.get(name).map(String::as_str)
+    }
+
     pub fn base_active(&self) -> &BTreeSet<String> {
         &self.base_active
     }
@@ -143,7 +168,10 @@ impl ToolLoadout {
             return false;
         }
         let name = descriptor.name.as_str();
-        if !self.ceiling.contains(name) || self.denied.contains(name) {
+        if !self.ceiling.contains(name)
+            || self.denied.contains(name)
+            || self.hidden_declarations.contains(name)
+        {
             return false;
         }
         let extra_active = self.enabled.contains(name);
@@ -170,6 +198,7 @@ impl ToolLoadout {
             descriptor.exposure != ToolExposure::Hidden
                 && self.ceiling.contains(name)
                 && !self.denied.contains(name)
+                && !self.hidden_declarations.contains(name)
         })
     }
 
@@ -209,10 +238,46 @@ impl ToolLoadout {
         if descriptor.exposure == ToolExposure::Hidden
             || !self.ceiling.contains(name)
             || self.denied.contains(name)
+            || self.hidden_declarations.contains(name)
         {
             return false;
         }
         self.enabled.insert(name.to_string())
+    }
+
+    /// Hide a tool's model declaration while keeping it eligible for nested
+    /// `execute_tool` calls (unless separately denied or outside the ceiling).
+    pub fn hide_declaration(&mut self, name: &str) -> bool {
+        if self.descriptor(name).is_none() {
+            return false;
+        }
+        self.enabled.remove(name);
+        self.hidden_declarations.insert(name.to_string())
+    }
+
+    /// Remove a tool from `hidden_declarations` for this loadout. When applied
+    /// onto an already-overlaid toolkit whose host overlay hides `name`, the
+    /// outer overlay remains authoritative.
+    pub fn unhide_declaration(&mut self, name: &str) -> bool {
+        self.hidden_declarations.remove(name)
+    }
+
+    /// Override the model-facing description for a registered tool without
+    /// mutating the underlying `Tool` or `ToolSpec`.
+    pub fn override_description(&mut self, name: &str, description: impl Into<String>) -> bool {
+        if self.descriptor(name).is_none() {
+            return false;
+        }
+        let next = description.into();
+        if self
+            .description_overrides
+            .get(name)
+            .is_some_and(|prev| prev == &next)
+        {
+            return false;
+        }
+        self.description_overrides.insert(name.to_string(), next);
+        true
     }
 
     /// Deny a tool for this loadout and drop any explicit activation.

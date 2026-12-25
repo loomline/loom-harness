@@ -15,12 +15,13 @@ use loom_core::{
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiCommand, AbiExecutionScope, AbiManifest, AbiResourceDiscoveryHook,
-    AbiSessionMutationHandler, BusEnvelope, CommandContext, CommandOutcome, ExtensionContribution,
-    ExtensionLoadSpec, ExtensionOrigin, HookContribution, HostServiceRouter, LifecycleEvent,
-    NamedMiddleware, ProviderContribution, ResourceContribution, ResourceKind, RichCommandSpec,
-    RuntimeAdapter, SERVICE_INPUT_ADMISSION, SERVICE_JOBS, SERVICE_SESSION_CONTROL,
-    SERVICE_SESSION_LOG, SERVICE_UI, STANDARD_CAPABILITIES, ServiceCall, ServiceError,
-    SessionMutation, SessionMutationDecision, ToolContribution, required_data_plane_capability,
+    AbiSessionMutationHandler, BusEnvelope, CallLeaseClaims, CommandContext, CommandOutcome,
+    ExtensionContribution, ExtensionLoadSpec, ExtensionOrigin, HookContribution, HostServiceRouter,
+    LifecycleEvent, NamedMiddleware, ProviderContribution, ResourceContribution, ResourceKind,
+    RichCommandSpec, RuntimeAdapter, SERVICE_INPUT_ADMISSION, SERVICE_JOBS,
+    SERVICE_SESSION_CONTROL, SERVICE_SESSION_LOG, SERVICE_UI, STANDARD_CAPABILITIES, ServiceCall,
+    ServiceError, SessionMutation, SessionMutationDecision, ToolContribution,
+    required_data_plane_capability,
 };
 use loom_ext_host::{CompositeExtensionHost, NativeExtension, StaticRustAdapter};
 use loom_packages::{
@@ -114,16 +115,29 @@ pub async fn invoke_service(
     method: &str,
     params: Value,
 ) -> Result<Value, ServiceError> {
+    let cancel = CancellationToken::new();
+    let lease_guard = host.router().leases().mint_guarded(
+        CallLeaseClaims {
+            extension_id: extension_id.to_string(),
+            generation,
+            session_id: scope.session_id.clone(),
+            invocation_id: "test-invoke".to_string(),
+            operation_id: None,
+            scope: scope.clone(),
+        },
+        None,
+        cancel.clone(),
+    );
     host.router()
         .invoke(ServiceCall {
             extension_id: extension_id.to_string(),
             generation,
             scope,
-            cancel: CancellationToken::new(),
+            cancel,
             service: service.to_string(),
             method: method.to_string(),
             params,
-            lease: None,
+            lease: Some(lease_guard.lease().clone()),
         })
         .await
 }

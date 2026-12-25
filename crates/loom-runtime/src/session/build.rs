@@ -710,6 +710,15 @@ impl RuntimeSession {
                 groups.push(group);
             }
         }
+        #[cfg(feature = "extensions")]
+        super::tool_control::append_extension_tool_groups(
+            &mut groups,
+            effective_contributions,
+            self.config.tools.active_groups.as_deref(),
+            self.extension_spec
+                .as_ref()
+                .is_some_and(|spec| spec.disable_extension_tool_groups),
+        );
         let tools_with_origins: Vec<(Arc<dyn Tool>, ToolOrigin)> = tools
             .iter()
             .map(|tool| {
@@ -790,6 +799,14 @@ impl RuntimeSession {
                 parts.context.push(section);
             }
         }
+        #[cfg(feature = "extensions")]
+        super::tool_control::append_extension_prompt_sections(
+            &mut parts,
+            effective_contributions,
+            self.extension_spec
+                .as_ref()
+                .is_some_and(|spec| spec.disable_extension_prompt_sections),
+        );
         let system_prompt = build_prompt(&parts);
 
         let middlewares = self.build_middlewares(
@@ -819,6 +836,12 @@ impl RuntimeSession {
                 Arc::clone(&self.request_projector) as Arc<dyn loom_core::RequestProjector>
             });
         let mut agent_hooks = merged_hooks.clone();
+        #[cfg(feature = "extensions")]
+        super::tool_control::wire_tool_control_hook(
+            self.extension_controller.as_ref(),
+            &self.session_id,
+            &mut agent_hooks,
+        );
         agent_hooks.add(Arc::new(RuntimeAntiLoopHook::new(Arc::clone(
             &self.anti_loop,
         ))));

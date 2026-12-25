@@ -13,9 +13,10 @@ use loom_core::{
 };
 use loom_ext::abi::{
     COMMAND_REGISTER, COMPACTION_REGISTER, ExtensionContribution, ExtensionLoadError,
-    HOOK_REGISTER, MIDDLEWARE_REGISTER, PROVIDER_REGISTER, RESOURCE_REGISTER, ResourceKind,
-    RuntimeSupportMatrix, SKILL_REGISTER, SUBAGENT_REGISTER, TEMPLATE_REGISTER, THEME_REGISTER,
-    TOOL_REGISTER, required_data_plane_capability, validate_tool_read_only_consistency,
+    HOOK_REGISTER, INPUT_ADMIT, MIDDLEWARE_REGISTER, PROMPT_MODIFY, PROVIDER_REGISTER,
+    RESOURCE_REGISTER, ResourceKind, RuntimeSupportMatrix, SKILL_REGISTER, SUBAGENT_REGISTER,
+    TEMPLATE_REGISTER, THEME_REGISTER, TOOL_REGISTER, required_data_plane_capability,
+    validate_tool_read_only_consistency,
 };
 
 /// Decorator that forwards only [`HookPoint`] methods explicitly declared by
@@ -246,6 +247,27 @@ pub fn validate_contribution_capabilities(
             extension_id,
             runtime_kind,
             format!("tool registration requires capability `{TOOL_REGISTER}`"),
+        ));
+    }
+    if !contribution.tool_groups.is_empty() && !grants.contains(TOOL_REGISTER) {
+        return Err(ExtensionLoadError::new(
+            extension_id,
+            runtime_kind,
+            format!("tool group registration requires capability `{TOOL_REGISTER}`"),
+        ));
+    }
+    if !contribution.prompt_sections.is_empty() && !grants.contains(PROMPT_MODIFY) {
+        return Err(ExtensionLoadError::new(
+            extension_id,
+            runtime_kind,
+            format!("prompt section registration requires capability `{PROMPT_MODIFY}`"),
+        ));
+    }
+    if !contribution.input_admission_predicates.is_empty() && !grants.contains(INPUT_ADMIT) {
+        return Err(ExtensionLoadError::new(
+            extension_id,
+            runtime_kind,
+            format!("input admission predicate registration requires capability `{INPUT_ADMIT}`"),
         ));
     }
     if !contribution.hooks.is_empty() && !grants.contains(HOOK_REGISTER) {

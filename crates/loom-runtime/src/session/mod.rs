@@ -23,6 +23,7 @@ pub mod seams;
 pub(crate) mod selection;
 pub mod skills;
 pub mod steer;
+pub(crate) mod tool_control;
 pub mod turn;
 
 use std::collections::{HashMap, HashSet};
@@ -848,6 +849,13 @@ impl RuntimeSession {
     }
 
     pub fn active_tool_definitions(&self) -> Vec<loom_core::ToolDefinition> {
+        #[cfg(feature = "extensions")]
+        if let Some(controller) = &self.extension_controller {
+            return controller
+                .tool_registry
+                .apply_to_toolkit(&self.session_id, &self.toolkit)
+                .active_definitions();
+        }
         self.toolkit.active_definitions()
     }
 

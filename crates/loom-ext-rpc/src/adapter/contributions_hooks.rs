@@ -474,20 +474,40 @@ impl Hook for RpcAbiHook {
             .map(|d| {
                 json!({
                     "name": d.name,
+                    "description": d.description,
                     "namespace": d.namespace,
                     "exposure": d.exposure,
-                    "read_only": d.read_only,
+                    "origin": d.origin.to_string(),
+                    "groups": d.groups,
                     "default_active": d.default_active,
+                    "read_only": d.read_only,
+                    "annotations": d.annotations,
+                })
+            })
+            .collect();
+        let groups: Vec<Value> = loadout
+            .groups()
+            .iter()
+            .map(|g| {
+                json!({
+                    "name": g.name,
+                    "description": g.description,
+                    "tools": g.tools,
+                    "default_active": g.default_active,
                 })
             })
             .collect();
         let payload = json!({
             "descriptors": descriptors,
+            "groups": groups,
             "active": loadout.active_tools(),
             "active_tools": loadout.active_tools(),
+            "user_visible": loadout.user_visible_tools(),
             "ceiling": loadout.ceiling(),
             "denied": loadout.denied(),
             "enabled": loadout.enabled(),
+            "hidden_declarations": loadout.hidden_declarations(),
+            "description_overrides": loadout.description_overrides(),
         });
         let value = self.call_hook("tool_loadout", payload, None, None).await?;
         apply_loadout_patch(value, loadout)

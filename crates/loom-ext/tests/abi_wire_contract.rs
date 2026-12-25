@@ -232,16 +232,28 @@ fn wire_selection_loadout_and_session_mutation_roundtrip_and_convert() {
         allow_only: Some(vec!["direct_a".to_string(), "def_b".to_string()]),
         deny_namespace: Vec::new(),
         activate_namespace: Vec::new(),
+        hide_declarations: vec!["direct_a".to_string()],
+        description_overrides: std::collections::BTreeMap::from([(
+            "def_b".to_string(),
+            "custom def_b".to_string(),
+        )]),
     };
     let patch_json = serde_json::to_value(&patch).unwrap();
     let decoded_patch: WireToolLoadoutPatch = serde_json::from_value(patch_json).unwrap();
     decoded_patch.apply_to(&mut after);
-    assert!(after.is_active("direct_a"));
+    assert!(!after.is_active("direct_a"));
+    assert!(after.is_declaration_hidden("direct_a"));
     assert!(after.is_active("def_b"));
+    assert_eq!(after.description_override("def_b"), Some("custom def_b"));
     assert!(!after.is_available("direct_c"));
     let diff = WireToolLoadoutPatch::from_loadout_changes(&before, &after);
     assert_eq!(diff.enable, vec!["def_b".to_string()]);
     assert_eq!(diff.disable, vec!["direct_c".to_string()]);
+    assert_eq!(diff.hide_declarations, vec!["direct_a".to_string()]);
+    assert_eq!(
+        diff.description_overrides.get("def_b").map(String::as_str),
+        Some("custom def_b")
+    );
     assert_eq!(
         diff.allow_only,
         Some(vec!["def_b".to_string(), "direct_a".to_string()])

@@ -22,6 +22,8 @@ fn loom_stub_loads_and_declares_the_global_api() {
         "register_skill",
         "register_template",
         "register_subagent",
+        "register_tool_group",
+        "register_prompt_section",
         "register_rpc_method",
         "on",
         "append_entry",

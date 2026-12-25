@@ -120,6 +120,8 @@ pub(super) struct LoadedVmHandlers {
     static_commands: Vec<(RichCommandSpec, String)>,
     static_resources: Vec<ResourceContribution>,
     static_subagents: Vec<JsonValue>,
+    static_tool_groups: Vec<loom_ext::abi::ToolGroupContribution>,
+    static_prompt_sections: Vec<loom_ext::abi::PromptSectionContribution>,
     static_custom_slots: Vec<(String, JsonValue)>,
     allow_prompt_modify: bool,
 }
@@ -264,6 +266,8 @@ impl LoadedVmHandlers {
             .collect();
         contribution.resources = self.static_resources.clone();
         contribution.subagents = self.static_subagents.clone();
+        contribution.tool_groups = self.static_tool_groups.clone();
+        contribution.prompt_sections = self.static_prompt_sections.clone();
         for (slot, value) in &self.static_custom_slots {
             contribution.push_custom_slot(slot.clone(), value.clone());
         }
@@ -414,6 +418,8 @@ impl LuaRuntimeAdapter {
         let mut static_commands: Vec<(RichCommandSpec, String)> = Vec::new();
         let mut static_resources = Vec::new();
         let mut static_subagents = Vec::new();
+        let mut static_tool_groups = Vec::new();
+        let mut static_prompt_sections = Vec::new();
         let mut static_custom_slots = Vec::new();
 
         for reg in outcome.registrations {
@@ -504,6 +510,12 @@ impl LuaRuntimeAdapter {
                 IsolatedRegistration::Subagent(value) => {
                     static_subagents.push(value);
                 }
+                IsolatedRegistration::ToolGroup(group) => {
+                    static_tool_groups.push(group);
+                }
+                IsolatedRegistration::PromptSection(section) => {
+                    static_prompt_sections.push(section);
+                }
                 IsolatedRegistration::RpcMethod {
                     method,
                     required_capability,
@@ -531,6 +543,8 @@ impl LuaRuntimeAdapter {
             static_commands,
             static_resources,
             static_subagents,
+            static_tool_groups,
+            static_prompt_sections,
             static_custom_slots,
             allow_prompt_modify,
         };

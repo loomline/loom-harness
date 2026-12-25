@@ -494,3 +494,154 @@ fn sticky_tail_append_activation_order_and_immediate_loadout_removal() {
         .collect();
     assert_eq!(exposed, vec!["direct_c", "deferred_a"]);
 }
+
+#[test]
+fn hidden_declarations_omit_from_model_and_reject_direct_calls_but_allow_nested_execute() {
+    let toolkit = Toolkit::new(
+        vec![
+            Arc::new(TestTool::new("visible", "visible tool")),
+            Arc::new(TestTool::new("internal_helper", "helper tool")),
+        ],
+        vec![],
+    );
+    let mut loadout = toolkit.loadout();
+    assert!(loadout.hide_declaration("internal_helper"));
+    assert!(loadout.is_declaration_hidden("internal_helper"));
+    assert!(!loadout.enable("internal_helper"));
+    assert!(!loadout.hide_declaration("missing_tool"));
+    let overlaid = toolkit.apply_loadout(loadout);
+
+    assert_eq!(definition_names(&overlaid), vec!["visible"]);
+    assert!(!overlaid.is_tool_active("internal_helper"));
+    assert_eq!(overlaid.activate_tool("internal_helper"), Ok(false));
+    assert!(
+        overlaid
+            .nested_tools_with_origins()
+            .iter()
+            .any(|(tool, _)| tool.name() == "internal_helper")
+    );
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            loom_core::ContentBlock::ToolCall {
+                id: "call-1".to_string(),
+                name: "internal_helper".to_string(),
+                arguments: serde_json::json!({}),
+                arguments_error: None,
+            },
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let agent = Agent::builder(provider.clone(), "test-model")
+        .toolkit(overlaid)
+        .build();
+
+    let events = block_on(
+        agent
+            .start(vec![], "try hidden", CancellationToken::new())
+            .unwrap()
+            .0
+            .collect::<Vec<_>>(),
+    );
+    let exposed: Vec<String> = provider.requests()[0]
+        .tools
+        .iter()
+        .map(|d| d.name.clone())
+        .collect();
+    assert_eq!(exposed, vec!["visible"]);
+
+    let tool_end = events.iter().find_map(|event| match event {
+        loom_core::AgentEvent::ToolExecutionEnd { result, .. } => Some(result),
+        _ => None,
+    });
+    assert!(tool_end.expect("tool call end").is_error);
+
+    let nested = block_on(agent.execute_nested_tool(
+        "internal_helper",
+        serde_json::json!({}),
+        None,
+        1,
+        CancellationToken::new(),
+    ))
+    .expect("nested execute should succeed for hidden declaration");
+    assert!(!nested.is_error);
+}
+
+#[test]
+fn nested_loadout_overlay_prevents_unhiding_outer_hidden_declaration() {
+    let toolkit = Toolkit::new(
+        vec![
+            Arc::new(TestTool::new("visible", "visible tool")),
+            Arc::new(TestTool::new("guarded", "guarded tool")),
+        ],
+        vec![],
+    );
+    let mut outer = toolkit.loadout();
+    assert!(outer.hide_declaration("guarded"));
+    let outer_toolkit = toolkit.apply_loadout(outer);
+
+    let mut inner = outer_toolkit.loadout();
+    assert!(inner.unhide_declaration("guarded"));
+    let inner_toolkit = outer_toolkit.apply_loadout(inner);
+
+    assert!(!inner_toolkit.is_tool_active("guarded"));
+    assert!(inner_toolkit.hidden_declarations().contains("guarded"));
+}
+
+#[test]
+fn description_overrides_update_model_definitions_without_mutating_tool_spec() {
+    let tool = Arc::new(TestTool::new("alpha", "original description"));
+    let toolkit = Toolkit::new(vec![tool.clone()], vec![]);
+
+    let mut loadout = toolkit.loadout();
+    assert!(loadout.override_description("alpha", "tailored description"));
+    assert!(!loadout.override_description("alpha", "tailored description"));
+    assert_eq!(
+        loadout.description_override("alpha"),
+        Some("tailored description")
+    );
+    assert!(!loadout.override_description("missing", "ignored"));
+    let overlaid = toolkit.apply_loadout(loadout);
+
+    let defs = overlaid.active_definitions();
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].description, "tailored description");
+    assert_eq!(
+        overlaid.user_visible_definitions()[0].description,
+        "tailored description"
+    );
+    assert_eq!(tool.description(), "original description");
+    assert_eq!(
+        toolkit.active_definitions()[0].description,
+        "original description"
+    );
+}
+
+#[test]
+fn tool_search_excludes_overlay_denied_and_hidden_declaration_tools() {
+    let toolkit = Toolkit::new(
+        vec![
+            Arc::new(DeferredTestTool::new("alpha_allowed", "alpha query match")),
+            Arc::new(DeferredTestTool::new("alpha_denied", "alpha query match")),
+            Arc::new(DeferredTestTool::new(
+                "alpha_hidden_decl",
+                "alpha query match",
+            )),
+            Arc::new(DeferredTestTool::new(
+                "alpha_outside_ceiling",
+                "alpha query match",
+            )),
+        ],
+        vec![],
+    );
+    let mut loadout = toolkit.loadout();
+    loadout.disable("alpha_denied");
+    loadout.hide_declaration("alpha_hidden_decl");
+    loadout.allow_only(["alpha_allowed", "alpha_denied", "alpha_hidden_decl"]);
+    let overlaid = toolkit.apply_loadout(loadout);
+
+    let outcome = overlaid.search_and_activate_with_limit("alpha", 10);
+    assert_eq!(outcome.matched_tools, vec!["alpha_allowed"]);
+    assert_eq!(outcome.newly_active_tools, vec!["alpha_allowed"]);
+    assert_eq!(outcome.total_matches, 1);
+}

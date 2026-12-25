@@ -12,6 +12,7 @@ pub mod session_log;
 pub mod subagent;
 #[cfg(feature = "tasks")]
 pub mod tasks;
+pub mod tool_control;
 #[cfg(feature = "app-server")]
 pub mod ui_bridge;
 
@@ -47,6 +48,11 @@ pub use session_log::RuntimeSessionLogService;
 pub use subagent::{RuntimeSubagentService, SubagentControlPort};
 #[cfg(feature = "tasks")]
 pub use tasks::RuntimeTasksService;
+pub use tool_control::{
+    RuntimeToolCatalogService, RuntimeToolControlService, SessionToolRegistry,
+    TOOL_CONTROL_METADATA_KEY, TOOL_CONTROL_METADATA_NAMESPACE, ToolControlState,
+    persist_tool_control, read_persisted_tool_control,
+};
 #[cfg(feature = "app-server")]
 pub use ui_bridge::RuntimeUiBrokerBridge;
 
@@ -74,6 +80,7 @@ pub struct RuntimeExtensionController {
     pub session_control: Arc<RuntimeSessionControlService>,
     pub nested_tool: Arc<RuntimeNestedToolService>,
     pub subagent: Arc<RuntimeSubagentService>,
+    pub tool_registry: Arc<SessionToolRegistry>,
     pub timer: Arc<LazyTimerService>,
     #[cfg(feature = "collab")]
     pub board: Option<Arc<RuntimeBoardService>>,
@@ -110,6 +117,7 @@ impl RuntimeExtensionController {
             .clear_control_requests_for_session(session_id);
         self.session_log.clear_state_updates_for_session(session_id);
         self.timer.cancel_session(session_id);
+        self.tool_registry.clear_session(session_id);
         self.ui.clear_session(session_id);
     }
 }
@@ -132,6 +140,10 @@ pub struct RuntimeExtensionControllerBuilder {
     nested_tool_limits: NestedToolLimits,
     subagent_port: Option<Arc<dyn SubagentControlPort>>,
     handoff_callback: Option<SessionHandoffCallback>,
+    enable_tool_catalog: bool,
+    enable_tool_control: bool,
+    tool_catalog_override: Option<Arc<dyn ServiceHandler>>,
+    tool_control_override: Option<Arc<dyn ServiceHandler>>,
     #[cfg(feature = "collab")]
     board: Option<Arc<loom_collab::SharedBoardService>>,
     #[cfg(feature = "collab")]
@@ -159,6 +171,10 @@ impl RuntimeExtensionControllerBuilder {
             nested_tool_limits: NestedToolLimits::default(),
             subagent_port: None,
             handoff_callback: None,
+            enable_tool_catalog: true,
+            enable_tool_control: true,
+            tool_catalog_override: None,
+            tool_control_override: None,
             #[cfg(feature = "collab")]
             board: None,
             #[cfg(feature = "collab")]
@@ -250,6 +266,26 @@ impl RuntimeExtensionControllerBuilder {
         self
     }
 
+    pub fn without_tool_catalog(mut self) -> Self {
+        self.enable_tool_catalog = false;
+        self
+    }
+
+    pub fn without_tool_control(mut self) -> Self {
+        self.enable_tool_control = false;
+        self
+    }
+
+    pub fn with_tool_catalog_service(mut self, handler: Arc<dyn ServiceHandler>) -> Self {
+        self.tool_catalog_override = Some(handler);
+        self
+    }
+
+    pub fn with_tool_control_service(mut self, handler: Arc<dyn ServiceHandler>) -> Self {
+        self.tool_control_override = Some(handler);
+        self
+    }
+
     #[cfg(feature = "collab")]
     pub fn with_board(mut self, board: Arc<loom_collab::SharedBoardService>) -> Self {
         self.board = Some(board);
@@ -315,6 +351,7 @@ impl RuntimeExtensionControllerBuilder {
         if let Some(port) = self.subagent_port {
             subagent.set_port(Some(port));
         }
+        let tool_registry = Arc::new(SessionToolRegistry::with_store(Arc::clone(&self.store)));
         let mut timer = LazyTimerService::new();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             timer = timer.with_runtime_handle(handle);
@@ -354,6 +391,19 @@ impl RuntimeExtensionControllerBuilder {
             .with_service(Arc::clone(&nested_tool) as Arc<dyn ServiceHandler>)
             .with_service(Arc::clone(&subagent) as Arc<dyn ServiceHandler>)
             .with_service(Arc::clone(&cache));
+
+        if self.enable_tool_catalog {
+            let handler = self.tool_catalog_override.unwrap_or_else(|| {
+                Arc::new(RuntimeToolCatalogService::new(Arc::clone(&tool_registry)))
+            });
+            host_builder = host_builder.with_service(handler);
+        }
+        if self.enable_tool_control {
+            let handler = self.tool_control_override.unwrap_or_else(|| {
+                Arc::new(RuntimeToolControlService::new(Arc::clone(&tool_registry)))
+            });
+            host_builder = host_builder.with_service(handler);
+        }
 
         #[cfg(feature = "collab")]
         if let Some(board) = &board {
@@ -398,6 +448,7 @@ impl RuntimeExtensionControllerBuilder {
             session_control,
             nested_tool,
             subagent,
+            tool_registry,
             timer,
             #[cfg(feature = "collab")]
             board,

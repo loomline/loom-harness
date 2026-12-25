@@ -11,7 +11,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_ext::abi::{
     AbiExecutionScope, InputAdmissionPredicate, InputAdmissionService, InputOutcome, InputReceipt,
-    InputRequest, ServiceCall, ServiceError, ServiceHandler, TURN_READ, TURN_REQUEST,
+    InputRefusal, InputRequest, ServiceCall, ServiceError, ServiceHandler, TURN_READ, TURN_REQUEST,
+    TransientRefusal,
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -52,6 +53,7 @@ pub struct SessionActivity {
 /// caching only terminal outcomes (`outcome.should_cache_receipt()`).
 pub struct DefaultInputAdmissionService {
     predicates: RwLock<Vec<Arc<dyn InputAdmissionPredicate>>>,
+    extension_predicates: RwLock<Vec<Arc<dyn InputAdmissionPredicate>>>,
     admitter: RwLock<Option<Arc<dyn InputAdmitter>>>,
     jobs: RwLock<Option<Arc<ScopedJobService>>>,
     activity: RwLock<HashMap<String, SessionActivity>>,
@@ -63,6 +65,7 @@ impl DefaultInputAdmissionService {
     pub fn new() -> Self {
         Self {
             predicates: RwLock::new(Vec::new()),
+            extension_predicates: RwLock::new(Vec::new()),
             admitter: RwLock::new(None),
             jobs: RwLock::new(None),
             activity: RwLock::new(HashMap::new()),
@@ -85,6 +88,23 @@ impl DefaultInputAdmissionService {
     pub fn with_predicate(self, predicate: Arc<dyn InputAdmissionPredicate>) -> Self {
         self.add_predicate(predicate);
         self
+    }
+
+    /// Replaces generation-scoped extension predicates atomically without
+    /// altering host-installed predicates.
+    pub fn set_extension_predicates(&self, predicates: Vec<Arc<dyn InputAdmissionPredicate>>) {
+        *self
+            .extension_predicates
+            .write()
+            .expect("admission extension predicates lock poisoned") = predicates;
+    }
+
+    /// Clears generation-scoped extension predicates on shutdown.
+    pub fn clear_extension_predicates(&self) {
+        self.extension_predicates
+            .write()
+            .expect("admission extension predicates lock poisoned")
+            .clear();
     }
 
     pub fn set_admitter(&self, admitter: Arc<dyn InputAdmitter>) {
@@ -243,22 +263,38 @@ impl InputAdmissionService for DefaultInputAdmissionService {
             return Ok(existing.outcome.clone());
         }
 
-        let predicates = self
+        let mut predicates = self
             .predicates
             .read()
             .expect("admission predicates lock poisoned")
             .clone();
+        predicates.extend(
+            self.extension_predicates
+                .read()
+                .expect("admission extension predicates lock poisoned")
+                .iter()
+                .cloned(),
+        );
         for predicate in predicates {
-            if let Err(refusal) = predicate.check(scope, &request) {
-                let outcome = InputOutcome::Refused(refusal);
-                self.cache_receipt_if_terminal(
-                    &scope.session_id,
-                    extension_id,
-                    &request.idempotency_key,
-                    &outcome,
-                );
-                return Ok(outcome);
-            }
+            let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                predicate.check(scope, &request)
+            }));
+            let refusal = match check {
+                Ok(Ok(())) => continue,
+                Ok(Err(refusal)) => refusal,
+                Err(_) => InputRefusal::Transient(TransientRefusal::Host {
+                    code: "predicate_panic".to_string(),
+                    message: "input admission predicate panicked".to_string(),
+                }),
+            };
+            let outcome = InputOutcome::Refused(refusal);
+            self.cache_receipt_if_terminal(
+                &scope.session_id,
+                extension_id,
+                &request.idempotency_key,
+                &outcome,
+            );
+            return Ok(outcome);
         }
 
         let admitter = self

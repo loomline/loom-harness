@@ -347,6 +347,64 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     assert!(!loadout.active_tools().contains(&"s1".to_string()));
     assert!(loadout.active_tools().contains(&"e1".to_string()));
 
+    let metadata_descriptors = vec![
+        ToolDescriptor {
+            name: "inspect_metadata".to_string(),
+            description: "reads state".to_string(),
+            namespace: Some("core".to_string()),
+            exposure: ToolExposure::Direct,
+            origin: ToolOrigin::Extension("ext-a".to_string()),
+            groups: vec!["inspection".to_string()],
+            default_active: true,
+            read_only: true,
+            annotations: ToolAnnotations {
+                read_only_hint: true,
+                ..ToolAnnotations::default()
+            },
+        },
+        ToolDescriptor {
+            name: "edit_file".to_string(),
+            description: "mutates files".to_string(),
+            namespace: Some("fs".to_string()),
+            exposure: ToolExposure::Direct,
+            origin: ToolOrigin::Builtin,
+            groups: vec!["edits".to_string()],
+            default_active: true,
+            read_only: false,
+            annotations: ToolAnnotations {
+                read_only_hint: false,
+                file_edit_hint: true,
+                ..ToolAnnotations::default()
+            },
+        },
+        ToolDescriptor {
+            name: "hide_me".to_string(),
+            description: "nested only".to_string(),
+            namespace: None,
+            exposure: ToolExposure::Direct,
+            origin: ToolOrigin::Builtin,
+            groups: Vec::new(),
+            default_active: true,
+            read_only: true,
+            annotations: ToolAnnotations {
+                read_only_hint: true,
+                ..ToolAnnotations::default()
+            },
+        },
+    ];
+    let mut metadata_loadout = ToolLoadout::new(metadata_descriptors, Vec::new());
+    loadout_hook
+        .tool_loadout(&mut metadata_loadout)
+        .await
+        .unwrap();
+    assert!(!metadata_loadout.is_available("edit_file"));
+    assert!(metadata_loadout.is_declaration_hidden("hide_me"));
+    assert!(!metadata_loadout.is_active("hide_me"));
+    assert_eq!(
+        metadata_loadout.description_override("inspect_metadata"),
+        Some("ro:extension:ext-a:inspection:reads state")
+    );
+
     // Shared middleware decisions: model_call & pre-call tool_call.
     let mw = leased.middlewares().next().unwrap().middleware.clone();
 

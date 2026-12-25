@@ -4,6 +4,8 @@
 //! verdicts, tool gates, tool result actions, and middleware decisions remain
 //! byte-identical across native, Lua, and out-of-process RPC execution.
 
+use std::collections::BTreeMap;
+
 use loom_core::{
     ContentBlock, ErrorKind, ErrorPhase, ExecutionMode, LoomError, Message, ModelParams,
     ModelSelectionAction, ToolAnnotations, ToolCallPayload, ToolDefinition, ToolExposure,
@@ -291,6 +293,10 @@ pub struct WireToolLoadoutPatch {
     pub deny_namespace: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activate_namespace: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hide_declarations: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub description_overrides: BTreeMap<String, String>,
 }
 
 impl WireToolLoadoutPatch {
@@ -300,6 +306,8 @@ impl WireToolLoadoutPatch {
             && self.allow_only.is_none()
             && self.deny_namespace.is_empty()
             && self.activate_namespace.is_empty()
+            && self.hide_declarations.is_empty()
+            && self.description_overrides.is_empty()
     }
 
     /// Applies narrowing operations before activation to preserve [`ToolLoadout`] monotonicity.
@@ -312,6 +320,12 @@ impl WireToolLoadoutPatch {
         }
         for name in &self.disable {
             loadout.disable(name);
+        }
+        for name in &self.hide_declarations {
+            loadout.hide_declaration(name);
+        }
+        for (name, description) in &self.description_overrides {
+            loadout.override_description(name, description.clone());
         }
         for ns in &self.activate_namespace {
             loadout.activate_namespace(ns);
@@ -338,12 +352,25 @@ impl WireToolLoadoutPatch {
         } else {
             None
         };
+        let hide_declarations = after
+            .hidden_declarations()
+            .difference(before.hidden_declarations())
+            .cloned()
+            .collect();
+        let description_overrides = after
+            .description_overrides()
+            .iter()
+            .filter(|(name, desc)| before.description_override(name) != Some(desc.as_str()))
+            .map(|(name, desc)| (name.clone(), desc.clone()))
+            .collect();
         Self {
             enable,
             disable,
             allow_only,
             deny_namespace: Vec::new(),
             activate_namespace: Vec::new(),
+            hide_declarations,
+            description_overrides,
         }
     }
 }

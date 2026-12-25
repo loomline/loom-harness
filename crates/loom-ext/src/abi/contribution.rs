@@ -10,14 +10,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_core::{
     CancellationToken, CompactionTrigger, Hook, HookPoint, HookRegistration, LoomError, Message,
-    Middleware, ModelProvider, Tool, ToolOrigin,
+    Middleware, ModelProvider, PromptSection, Tool, ToolGroup, ToolOrigin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::abi::origin::ExtensionOrigin;
 use crate::abi::scope::AbiExecutionScope;
-use crate::abi::service::ServiceHandler;
+use crate::abi::service::{InputAdmissionPredicate, ServiceHandler};
 
 /// Validates that a tool's `is_read_only()` agrees with its declarative
 /// `annotations().read_only_hint`.
@@ -369,12 +369,61 @@ pub async fn check_session_mutation(
     Ok(())
 }
 
+/// Declarative tool group contributed by an extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolGroupContribution {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub default_active: bool,
+}
+
+impl ToolGroupContribution {
+    pub fn to_tool_group(&self) -> ToolGroup {
+        ToolGroup::new(
+            self.name.clone(),
+            self.description.clone().unwrap_or_default(),
+            self.tools.iter().cloned(),
+            self.default_active,
+        )
+    }
+}
+
+/// Declarative system prompt section contributed by an extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptSectionContribution {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub content: String,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub cacheable: bool,
+}
+
+impl PromptSectionContribution {
+    pub fn to_prompt_section(&self) -> PromptSection {
+        PromptSection::new(
+            self.id.clone(),
+            self.title.clone().unwrap_or_else(|| self.id.clone()),
+            self.content.clone(),
+        )
+    }
+}
+
 /// Contributions registered by a single extension instance.
 #[derive(Clone)]
 pub struct ExtensionContribution {
     pub extension_id: String,
     pub origin: ExtensionOrigin,
     pub tools: Vec<ToolContribution>,
+    pub tool_groups: Vec<ToolGroupContribution>,
+    pub prompt_sections: Vec<PromptSectionContribution>,
+    pub input_admission_predicates: Vec<Arc<dyn InputAdmissionPredicate>>,
     pub hooks: Vec<HookContribution>,
     pub middlewares: Vec<NamedMiddleware>,
     pub commands: Vec<Arc<dyn AbiCommand>>,
@@ -394,6 +443,9 @@ impl ExtensionContribution {
             extension_id: extension_id.into(),
             origin,
             tools: Vec::new(),
+            tool_groups: Vec::new(),
+            prompt_sections: Vec::new(),
+            input_admission_predicates: Vec::new(),
             hooks: Vec::new(),
             middlewares: Vec::new(),
             commands: Vec::new(),
@@ -420,6 +472,22 @@ impl ExtensionContribution {
     pub fn validate(&self) -> Result<(), LoomError> {
         for contribution in &self.tools {
             validate_tool_read_only_consistency(contribution.tool.as_ref())?;
+        }
+        for group in &self.tool_groups {
+            if group.name.trim().is_empty() {
+                return Err(LoomError::config(format!(
+                    "extension `{}` registered a tool group with an empty name",
+                    self.extension_id
+                )));
+            }
+        }
+        for section in &self.prompt_sections {
+            if section.id.trim().is_empty() {
+                return Err(LoomError::config(format!(
+                    "extension `{}` registered a prompt section with an empty id",
+                    self.extension_id
+                )));
+            }
         }
         for middleware in &self.middlewares {
             if middleware.id.trim().is_empty() {
@@ -489,6 +557,26 @@ impl ExtensionContributionSet {
 
     pub fn tools(&self) -> impl Iterator<Item = &ToolContribution> {
         self.entries.iter().flat_map(|entry| entry.tools.iter())
+    }
+
+    pub fn tool_groups(&self) -> impl Iterator<Item = &ToolGroupContribution> {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.tool_groups.iter())
+    }
+
+    pub fn prompt_sections(&self) -> impl Iterator<Item = &PromptSectionContribution> {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.prompt_sections.iter())
+    }
+
+    pub fn input_admission_predicates(
+        &self,
+    ) -> impl Iterator<Item = &Arc<dyn InputAdmissionPredicate>> {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.input_admission_predicates.iter())
     }
 
     pub fn hooks(&self) -> impl Iterator<Item = &HookContribution> {

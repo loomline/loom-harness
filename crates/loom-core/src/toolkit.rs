@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -79,6 +79,8 @@ struct LoadoutOverlay {
     ceiling: BTreeSet<String>,
     denied: BTreeSet<String>,
     enabled: BTreeSet<String>,
+    hidden_declarations: BTreeSet<String>,
+    description_overrides: BTreeMap<String, String>,
 }
 
 fn metadata_lines(groups: &[ToolGroup]) -> String {
@@ -593,7 +595,9 @@ impl Toolkit {
             return false;
         }
         if let Some(overlay) = overlay
-            && (!overlay.ceiling.contains(name) || overlay.denied.contains(name))
+            && (!overlay.ceiling.contains(name)
+                || overlay.denied.contains(name)
+                || overlay.hidden_declarations.contains(name))
         {
             return false;
         }
@@ -712,11 +716,37 @@ impl Toolkit {
             .map(|entry| entry.origin)
     }
 
+    fn definition_for(&self, tool: &dyn Tool) -> ToolDefinition {
+        let mut definition = ToolDefinition::from(&tool.spec());
+        if let Some(overlay) = &self.overlay
+            && let Some(override_desc) = overlay.description_overrides.get(definition.name.as_str())
+        {
+            definition.description = override_desc.clone();
+        }
+        definition
+    }
+
     pub fn active_definitions(&self) -> Vec<ToolDefinition> {
         self.active_tools()
             .iter()
-            .map(|tool| ToolDefinition::from(&tool.spec()))
+            .map(|tool| self.definition_for(tool.as_ref()))
             .collect()
+    }
+
+    /// Tools whose model declarations are hidden via loadout overlay.
+    pub fn hidden_declarations(&self) -> BTreeSet<String> {
+        self.overlay
+            .as_ref()
+            .map(|overlay| overlay.hidden_declarations.clone())
+            .unwrap_or_default()
+    }
+
+    /// Per-turn model-facing description overrides installed by loadout overlay.
+    pub fn description_overrides(&self) -> BTreeMap<String, String> {
+        self.overlay
+            .as_ref()
+            .map(|overlay| overlay.description_overrides.clone())
+            .unwrap_or_default()
     }
 
     /// Active tools excluding Hidden and ModelOnly entries.
@@ -737,7 +767,7 @@ impl Toolkit {
     pub fn user_visible_definitions(&self) -> Vec<ToolDefinition> {
         self.user_visible_tools()
             .iter()
-            .map(|tool| ToolDefinition::from(&tool.spec()))
+            .map(|tool| self.definition_for(tool.as_ref()))
             .collect()
     }
 
@@ -865,7 +895,9 @@ impl Toolkit {
             return Err(LoomError::config(format!("tool is hidden: {name}")));
         }
         if let Some(overlay) = &self.overlay
-            && (!overlay.ceiling.contains(name) || overlay.denied.contains(name))
+            && (!overlay.ceiling.contains(name)
+                || overlay.denied.contains(name)
+                || overlay.hidden_declarations.contains(name))
         {
             return Ok(false);
         }
@@ -888,8 +920,13 @@ impl Toolkit {
             .iter()
             .map(|entry| Self::descriptor_for(&groups, entry))
             .collect();
-        let (ceiling, denied) = match &self.overlay {
-            Some(overlay) => (overlay.ceiling.clone(), overlay.denied.clone()),
+        let (ceiling, denied, hidden_declarations, description_overrides) = match &self.overlay {
+            Some(overlay) => (
+                overlay.ceiling.clone(),
+                overlay.denied.clone(),
+                overlay.hidden_declarations.clone(),
+                overlay.description_overrides.clone(),
+            ),
             None => (
                 descriptors
                     .iter()
@@ -897,6 +934,8 @@ impl Toolkit {
                     .map(|descriptor| descriptor.name.clone())
                     .collect(),
                 BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeMap::new(),
             ),
         };
         let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -905,7 +944,16 @@ impl Toolkit {
             enabled.extend(overlay.enabled.iter().cloned());
         }
         let active_groups: BTreeSet<String> = shared.active_groups.iter().cloned().collect();
-        ToolLoadout::from_snapshot(descriptors, groups, ceiling, denied, enabled, active_groups)
+        ToolLoadout::from_snapshot(
+            descriptors,
+            groups,
+            ceiling,
+            denied,
+            enabled,
+            hidden_declarations,
+            description_overrides,
+            active_groups,
+        )
     }
 
     /// Derive a toolkit view applying `loadout` as a narrow-only overlay. The
@@ -926,8 +974,25 @@ impl Toolkit {
             None => BTreeSet::new(),
         };
         denied.extend(loadout.denied().iter().cloned());
+        let mut hidden_declarations = match &self.overlay {
+            Some(existing) => existing.hidden_declarations.clone(),
+            None => BTreeSet::new(),
+        };
+        hidden_declarations.extend(loadout.hidden_declarations().iter().cloned());
+        let mut description_overrides = match &self.overlay {
+            Some(existing) => existing.description_overrides.clone(),
+            None => BTreeMap::new(),
+        };
+        description_overrides.extend(
+            loadout
+                .description_overrides()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
         let mut enabled: BTreeSet<String> = loadout.enabled().iter().cloned().collect();
-        enabled.retain(|name| ceiling.contains(name) && !denied.contains(name));
+        enabled.retain(|name| {
+            ceiling.contains(name) && !denied.contains(name) && !hidden_declarations.contains(name)
+        });
         Toolkit {
             entries: self.entries.clone(),
             groups: self.groups.clone(),
@@ -937,6 +1002,8 @@ impl Toolkit {
                 ceiling,
                 denied,
                 enabled,
+                hidden_declarations,
+                description_overrides,
             })),
             local_generation_bumps: self.local_generation_bumps,
         }
@@ -953,10 +1020,19 @@ impl Toolkit {
     /// (clamped to `1..=MAX_TOOL_SEARCH_LIMIT`) by inserting them into
     /// `extra_active` rather than enabling whole groups.
     pub fn search_and_activate_with_limit(&self, query: &str, limit: usize) -> SearchOutcome {
+        let overlay_allows = |name: &str| match &self.overlay {
+            Some(overlay) => {
+                overlay.ceiling.contains(name)
+                    && !overlay.denied.contains(name)
+                    && !overlay.hidden_declarations.contains(name)
+            }
+            None => true,
+        };
         let (entries, groups) = self.snapshot_catalog();
         let descriptors: Vec<ToolDescriptor> = entries
             .iter()
             .map(|entry| Self::descriptor_for(&groups, entry))
+            .filter(|descriptor| overlay_allows(&descriptor.name))
             .collect();
         let ranked = rank_tools(&descriptors, &groups, query, limit);
         if ranked.matched_tools.is_empty() {
@@ -970,10 +1046,6 @@ impl Toolkit {
         }
 
         let was_active = self.active_name_set_from(&entries, &groups);
-        let overlay_allows = |name: &str| match &self.overlay {
-            Some(overlay) => overlay.ceiling.contains(name) && !overlay.denied.contains(name),
-            None => true,
-        };
         let mut newly_active_tools = Vec::new();
         {
             let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());

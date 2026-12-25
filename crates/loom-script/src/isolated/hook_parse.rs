@@ -781,6 +781,8 @@ pub(crate) fn loadout_event(entry: &IsolatedHookEntry, loadout: &ToolLoadout) ->
         "active": loadout.active_tools(),
         "user_visible": loadout.user_visible_tools(),
         "ceiling": loadout.ceiling().iter().cloned().collect::<Vec<_>>(),
+        "hidden_declarations": loadout.hidden_declarations().iter().cloned().collect::<Vec<_>>(),
+        "description_overrides": loadout.description_overrides(),
         "groups": groups,
     })
 }

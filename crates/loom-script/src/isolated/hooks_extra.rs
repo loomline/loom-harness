@@ -209,11 +209,15 @@ pub(crate) fn apply_wire_tool_loadout_reply(
     for (key, value) in map {
         // Empty Lua tables serialize as `{}`; normalize array fields to `[]`.
         let value = match value {
-            JsonValue::Object(empty) if empty.is_empty() => JsonValue::Array(Vec::new()),
+            JsonValue::Object(empty)
+                if empty.is_empty() && key.as_str() != "description_overrides" =>
+            {
+                JsonValue::Array(Vec::new())
+            }
             other => other,
         };
         match key.as_str() {
-            "allow_only" | "disable" | "enable" => {
+            "allow_only" | "disable" | "enable" | "hide_declarations" | "description_overrides" => {
                 normalized.insert(key, value);
             }
             "deny_namespace" | "deny_namespaces" => {

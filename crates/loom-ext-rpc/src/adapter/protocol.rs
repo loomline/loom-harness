@@ -7,7 +7,8 @@ use loom_core::{ErrorKind, ErrorPhase, HookRegistration, LoomError};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiExecutionView, COMMAND_REGISTER, COMPACTION_REGISTER,
     CallLease, CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER, MIDDLEWARE_REGISTER,
-    PROVIDER_REGISTER, RichCommandSpec, SUBAGENT_REGISTER, ServiceError, TOOL_REGISTER,
+    PROMPT_MODIFY, PROVIDER_REGISTER, PromptSectionContribution, RichCommandSpec,
+    SUBAGENT_REGISTER, ServiceError, TOOL_REGISTER, ToolGroupContribution,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -269,6 +270,8 @@ impl RpcMethodDescriptor {
 #[serde(default)]
 pub struct AbiInitializeResult {
     pub tools: Vec<ToolDescriptor>,
+    pub tool_groups: Vec<ToolGroupContribution>,
+    pub prompt_sections: Vec<PromptSectionContribution>,
     pub commands: Vec<AbiCommandDescriptor>,
     pub events: Vec<String>,
     pub hooks: Vec<RpcHookDescriptor>,
@@ -378,6 +381,28 @@ impl AbiInitializeResult {
         }
         if !self.tools.is_empty() && !granted.contains(TOOL_REGISTER) {
             return Err(missing_cap(extension_id, TOOL_REGISTER));
+        }
+        if !self.tool_groups.is_empty() && !granted.contains(TOOL_REGISTER) {
+            return Err(missing_cap(extension_id, TOOL_REGISTER));
+        }
+        for group in &self.tool_groups {
+            if group.name.trim().is_empty() {
+                return Err(invalid_init(
+                    extension_id,
+                    "tool group descriptor `name` must not be empty".to_string(),
+                ));
+            }
+        }
+        if !self.prompt_sections.is_empty() && !granted.contains(PROMPT_MODIFY) {
+            return Err(missing_cap(extension_id, PROMPT_MODIFY));
+        }
+        for section in &self.prompt_sections {
+            if section.id.trim().is_empty() {
+                return Err(invalid_init(
+                    extension_id,
+                    "prompt section descriptor `id` must not be empty".to_string(),
+                ));
+            }
         }
         if !self.commands.is_empty() && !granted.contains(COMMAND_REGISTER) {
             return Err(missing_cap(extension_id, COMMAND_REGISTER));

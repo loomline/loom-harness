@@ -619,6 +619,12 @@ pub(crate) fn load_session_extensions(
             if let Some(callback) = &spec.handoff_callback {
                 builder = builder.with_handoff_callback(Arc::clone(callback));
             }
+            if spec.disable_tool_catalog {
+                builder = builder.without_tool_catalog();
+            }
+            if spec.disable_tool_control {
+                builder = builder.without_tool_control();
+            }
             #[cfg(feature = "collab")]
             if let Some(board) = &spec.board {
                 builder = builder.with_board(Arc::clone(board));

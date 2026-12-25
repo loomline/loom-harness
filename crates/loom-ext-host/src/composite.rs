@@ -784,6 +784,9 @@ impl CompositeExtensionHost {
         if let Some(ui) = &self.ui {
             ui.commit_generation_with_broker(next_gen).await;
         }
+        if let Some(admission) = &self.admission {
+            admission.clear_extension_predicates();
+        }
         self.router.sync_generation(next_gen, HashMap::new());
         *self.active.write().expect("composite active lock poisoned") =
             Arc::new(ActiveGeneration::empty(next_gen));

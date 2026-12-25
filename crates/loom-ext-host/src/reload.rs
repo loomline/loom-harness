@@ -656,8 +656,17 @@ impl CompositeExtensionHost {
             rpc_seq: std::sync::atomic::AtomicU64::new(1),
         });
 
-        // Commit router grants and active snapshot before SessionStart so
-        // handlers invoked during SessionStart observe the live generation.
+        // Commit router grants, extension admission predicates, and active
+        // snapshot before SessionStart so handlers observe the live generation.
+        if let Some(admission) = &self.admission {
+            admission.set_extension_predicates(
+                new_active
+                    .contributions
+                    .input_admission_predicates()
+                    .cloned()
+                    .collect(),
+            );
+        }
         self.router
             .sync_generation(next_generation, committed_grants);
         *self.active.write().expect("composite active lock poisoned") = new_active.clone();

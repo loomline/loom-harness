@@ -47,6 +47,8 @@ shapes.
 | `register_skill(spec)` | `skill:register` or `resource:register` | Skill (`name`, `description`, `instructions`, plus optional `license`, `compatibility`, `metadata`, `allowed_tools`/`allowed-tools`, `disable_model_invocation`/`disable-model-invocation`, `disable_slash_command`/`disable-slash-command`, `virtual_resources`/`virtual-resources`); validated through `loom_resources::SkillBuilder` |
 | `register_template(spec)` | `template:register` or `resource:register` | Prompt template (`name`, `description`, `template`) |
 | `register_subagent(spec)` | `subagent:register` | Subagent definition (`name`, `description`, `prompt`, `model`, `tools`, `disallowed_tools`, `permission_mode`, `max_turns`, `timeout_ms`) |
+| `register_tool_group(spec)` | `tool:register` | Declarative tool group (`name`, `description?`, `tools?`, `default_active?`) |
+| `register_prompt_section(spec)` | `prompt:modify` | Declarative system prompt section (`id`, `title?`, `content`, `priority?`, `cacheable?`) |
 | `register_rpc_method(spec_or_name, handler?, opts?)` | (optional `required_capability` at call time) | Expose namespaced extension RPC method `ext/<id>/<method>` (`name`/`method`, `required_capability?`, `handler`/`execute`) |
 | `on(event, callback, opts?)` | `hook:register` (transforms), `event:subscribe` (notifications) | Register a hook or lifecycle handler with optional `{name?, stage?, once?, timeout_ms?}`, see below |
 | `append_entry{namespace?, data}` | `session:write` | Append an extension entry (`data` required) |
@@ -97,13 +99,13 @@ Transform and decision hooks (`hook:register`):
   `content`, `is_error`, and/or `structured_output`.
 - `on_system_prompt`: mutate prompt sections.
 - `tool_loadout`: event `{type, descriptors, active, user_visible, ceiling,
-  groups}`. Each descriptor carries `name`, `description`, `namespace?`,
-  `exposure`, `origin`, `groups`, `default_active`, `read_only`, and
-  `annotations`; each group carries `name`, `description`, `tools`, and
-  `default_active`. Return `nil`/`false` to pass or a table with any of
-  `allow_only`, `disable`, `enable`, `deny_namespaces`, and
-  `activate_namespaces` (each an array of strings); unknown action keys fail
-  closed.
+  hidden_declarations, description_overrides, groups}`. Each descriptor carries
+  `name`, `description`, `namespace?`, `exposure`, `origin`, `groups`,
+  `default_active`, `read_only`, and `annotations`; each group carries `name`,
+  `description`, `tools`, and `default_active`. Return `nil`/`false` to pass
+  or a table with any of `allow_only`, `disable`, `enable`,
+  `hide_declarations`, `description_overrides`, `deny_namespaces`, and
+  `activate_namespaces`; unknown action keys fail closed.
 - `claim_input`: return `nil`/`false` or `{action = "unclaimed"}`, or `{action = "handled", message?}`.
 - `on_turn_end`: return `nil`/`false` or a `TurnEndAction` table `{items?, control?}` (`"continue"` | `"force_continue"`).
 - `before_settle`: return `nil`/`false` or a `TurnEndAction` table `{items?, control?}`.

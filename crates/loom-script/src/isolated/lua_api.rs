@@ -250,6 +250,8 @@ pub(crate) enum IsolatedRegistration {
         metadata: JsonValue,
     },
     Subagent(JsonValue),
+    ToolGroup(loom_ext::abi::ToolGroupContribution),
+    PromptSection(loom_ext::abi::PromptSectionContribution),
     RpcMethod {
         method: String,
         required_capability: Option<String>,

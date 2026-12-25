@@ -10,8 +10,9 @@ use async_trait::async_trait;
 use loom_ext::abi::{
     ARTIFACTS_READ, ARTIFACTS_WRITE, AbiExecutionScope, AgentKind, BOARD_READ, BOARD_WRITE,
     HostServiceRouter, SERVICE_ARTIFACTS, SERVICE_BOARD, SERVICE_SESSION_CONTROL, SERVICE_SUBAGENT,
-    SERVICE_TASKS, SERVICE_TIMER, SESSION_HANDOFF, SUBAGENT_CONTROL, ScopePolicy, ServiceCall,
-    ServiceError, ServiceHandler, TASKS_READ, TASKS_WRITE, TIMER_SCHEDULE,
+    SERVICE_TASKS, SERVICE_TIMER, SERVICE_TOOL_CATALOG, SERVICE_TOOL_CONTROL, SESSION_HANDOFF,
+    SUBAGENT_CONTROL, ScopePolicy, ServiceCall, ServiceError, ServiceHandler, TASKS_READ,
+    TASKS_WRITE, TIMER_SCHEDULE, TOOLS_CONTROL, TOOLS_READ,
 };
 use loom_ui_contract::parse_ui_resource_uri;
 use serde_json::{Map, Value};
@@ -247,6 +248,8 @@ fn canonical_required_capability(service: &str, method: &str) -> Option<&'static
         (SERVICE_ARTIFACTS, "put") => Some(ARTIFACTS_WRITE),
         (SERVICE_ARTIFACTS, "get" | "list" | "read" | "history") => Some(ARTIFACTS_READ),
         (SERVICE_SESSION_CONTROL, "handoff") => Some(SESSION_HANDOFF),
+        (SERVICE_TOOL_CATALOG, _) => Some(TOOLS_READ),
+        (SERVICE_TOOL_CONTROL, _) => Some(TOOLS_CONTROL),
         _ => None,
     }
 }
