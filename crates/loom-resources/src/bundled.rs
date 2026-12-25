@@ -1,6 +1,7 @@
 //! Bundled skills and prompt templates declared by extension package
 //! manifests.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -9,7 +10,7 @@ use crate::builder::{DiskSkillNameRule, SkillBuilder};
 use crate::diagnostics::{ResourceDiagnostic, sort_diagnostics};
 use crate::filter::{ResourceFilterSet, ResourceKind, ResourceScope};
 use crate::frontmatter::parse_markdown;
-use crate::model::{ResourceSource, Skill, SkillOrigin, SkillOriginScope};
+use crate::model::{FileIntegrity, ResourceSource, Skill, SkillOrigin, SkillOriginScope};
 use crate::resolve::{
     resolve_skill_candidates, resolve_template_candidates, resolve_theme_candidates,
 };
@@ -52,6 +53,7 @@ struct PackageSkillContext<'a> {
     package_dir: &'a Path,
     origin_scope: SkillOriginScope,
     provider_id: Option<&'a str>,
+    file_hashes: Option<&'a BTreeMap<String, String>>,
 }
 
 /// Loads a package's manifest-declared skills, prompts, and themes with an
@@ -66,12 +68,40 @@ pub fn load_package_resources_with_origin(
     origin_scope: SkillOriginScope,
     provider_id: Option<&str>,
 ) -> ResourceSet {
+    load_package_resources_with_integrity(
+        package_dir,
+        skills,
+        prompts,
+        themes,
+        origin_scope,
+        provider_id,
+        None,
+    )
+}
+
+/// Like [`load_package_resources_with_origin`], also binding optional
+/// per-file SHA-256 [`FileIntegrity`] metadata (keyed by forward-slash
+/// relative paths from `package_dir`) onto every loaded file-backed skill.
+///
+/// When `file_hashes` is `Some`, a missing entry for a discovered skill file
+/// fails closed with a parse/integrity diagnostic rather than loading an
+/// unverified skill.
+pub fn load_package_resources_with_integrity(
+    package_dir: &Path,
+    skills: &[String],
+    prompts: &[String],
+    themes: &[String],
+    origin_scope: SkillOriginScope,
+    provider_id: Option<&str>,
+    file_hashes: Option<&BTreeMap<String, String>>,
+) -> ResourceSet {
     let source = origin_scope.resource_source();
     let filter_scope = origin_scope.filter_scope();
     let skill_ctx = PackageSkillContext {
         package_dir,
         origin_scope,
         provider_id,
+        file_hashes,
     };
     let mut skill_candidates = Vec::new();
     let mut template_candidates = Vec::new();
@@ -354,6 +384,82 @@ fn require_regular_file(
     Some(canonical)
 }
 
+fn normalize_relative_path(relative: &Path) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                let part = part
+                    .to_str()
+                    .ok_or_else(|| format!("path `{}` is not valid UTF-8", relative.display()))?;
+                parts.push(part);
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(format!("path `{}` is not relative", relative.display()));
+            }
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn build_file_integrity(
+    package_dir: &Path,
+    canonical_skill_path: &Path,
+    bundle_root: Option<&Path>,
+    file_hashes: Option<&BTreeMap<String, String>>,
+) -> Result<Option<FileIntegrity>, String> {
+    let Some(hashes) = file_hashes else {
+        return Ok(None);
+    };
+    let canonical_package_dir = fs::canonicalize(package_dir)
+        .map_err(|err| format!("failed to resolve package directory: {err}"))?;
+    let skill_rel_path = canonical_skill_path
+        .strip_prefix(&canonical_package_dir)
+        .map_err(|_| {
+            format!(
+                "skill path `{}` escapes package directory",
+                canonical_skill_path.display()
+            )
+        })?;
+    let skill_rel = normalize_relative_path(skill_rel_path)?;
+    let Some(file_sha256) = hashes.get(&skill_rel).cloned() else {
+        return Err(format!(
+            "verified package integrity manifest is missing entry for `{skill_rel}`"
+        ));
+    };
+    let bundle_files = match bundle_root {
+        Some(dir) => {
+            let dir_rel_path = dir.strip_prefix(&canonical_package_dir).map_err(|_| {
+                format!(
+                    "skill directory `{}` escapes package directory",
+                    dir.display()
+                )
+            })?;
+            let dir_rel = normalize_relative_path(dir_rel_path)?;
+            let mut subtree = BTreeMap::new();
+            if dir_rel.is_empty() {
+                for (path, hash) in hashes {
+                    subtree.insert(path.clone(), hash.clone());
+                }
+            } else {
+                let prefix = format!("{dir_rel}/");
+                for (path, hash) in hashes {
+                    if let Some(stripped) = path.strip_prefix(&prefix) {
+                        subtree.insert(stripped.to_string(), hash.clone());
+                    }
+                }
+            }
+            Some(subtree)
+        }
+        None => None,
+    };
+    Ok(Some(FileIntegrity {
+        file_sha256,
+        bundle_files,
+    }))
+}
+
 fn markdown_extension(path: &Path) -> bool {
     path.extension().and_then(|ext| ext.to_str()) == Some("md")
 }
@@ -420,12 +526,32 @@ fn load_bundled_skill_file(
         (None, DiskSkillNameRule::FileStemDefault(stem.to_string()))
     };
 
+    let integrity = match build_file_integrity(
+        ctx.package_dir,
+        &canonical_path,
+        bundle_root.as_deref(),
+        ctx.file_hashes,
+    ) {
+        Ok(integrity) => integrity,
+        Err(message) => {
+            push_parse_error(
+                errors,
+                diagnostics,
+                ResourceKind::Skill,
+                None,
+                &canonical_path,
+                message,
+            );
+            return false;
+        }
+    };
+
     let mut origin = SkillOrigin::file(ctx.origin_scope, canonical_path.clone());
     if let Some(id) = ctx.provider_id {
         origin = origin.with_provider_id(id);
     }
 
-    match SkillBuilder::from_file(canonical_path, bundle_root, name_rule, origin, None) {
+    match SkillBuilder::from_file(canonical_path, bundle_root, name_rule, origin, integrity) {
         Ok(built) => {
             skills.push(built.skill);
             diagnostics.extend(built.warnings);

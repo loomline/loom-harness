@@ -25,13 +25,14 @@ impl RuntimeExtensionSource for CodingLuaExtensionSource {
             .iter()
             .map(str::to_string)
             .collect();
-        let result = loom_script::discover_lua_specs(
+        let result = loom_script::discover_lua_specs_with_satisfied_deps(
             &ctx.layout,
             ctx.workspace_trusted,
             None,
             &ctx.package_dirs,
             &host_caps,
             &ctx.extension_configs,
+            &ctx.satisfied_dependencies,
         );
         Ok(ExtensionSourceOutput::new(result.specs).with_load_errors(result.load_errors))
     }

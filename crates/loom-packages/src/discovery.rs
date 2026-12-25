@@ -18,7 +18,7 @@ use crate::error::{PackageError, PackageResult, config_error};
 use crate::link::verify_and_intersect_capabilities;
 use crate::lockfile::{LockedPackage, Lockfile};
 use crate::manager::PackageManager;
-use crate::package::{read_regular_file_to_string, validate_package};
+use crate::package::{is_resource_only_package, read_regular_file_to_string, validate_package};
 use crate::scope::PackageScope;
 
 /// Diagnostic recorded when an individual lockfile entry fails verification
@@ -292,6 +292,22 @@ impl ExtensionSource for PackageExtensionSource {
         let report = self
             .discover_report()
             .map_err(PackageError::into_loom_error)?;
-        Ok(report.packages.into_iter().map(|pkg| pkg.spec).collect())
+        let mut resource_only_names = BTreeSet::new();
+        let mut specs = Vec::new();
+        for pkg in report.packages {
+            if is_resource_only_package(&pkg.manifest, &pkg.root_dir) {
+                resource_only_names.insert(pkg.manifest.name);
+            } else {
+                specs.push(pkg.spec);
+            }
+        }
+        if !resource_only_names.is_empty() {
+            for spec in &mut specs {
+                spec.manifest
+                    .depends_on
+                    .retain(|dep| !resource_only_names.contains(&dep.name));
+            }
+        }
+        Ok(specs)
     }
 }

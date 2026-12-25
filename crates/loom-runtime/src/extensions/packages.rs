@@ -6,6 +6,7 @@
 //! validation delegates language-specific entry checks to an injected
 //! [`PackageValidator`]; `loom-runtime` never embeds a script runtime.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -15,12 +16,13 @@ use loom_core::LoomError;
 use loom_ext::abi::{AbiManifest, CapabilityGrant, HostCapabilities, parse_abi_manifest_toml};
 use loom_layout::WorkspaceLayout;
 use loom_packages::{
-    Lockfile, PackageConfig, PackageManager, PackageValidator, RegistrySource,
-    inspect_package_with_validator, verify_and_intersect_capabilities,
+    Lockfile, PackageConfig, PackageManager, PackageValidationOptions, PackageValidator,
+    RegistrySource, inspect_package_with_options, is_resource_only_package,
+    verify_and_intersect_capabilities,
 };
 use loom_resources::{
     ResourceFilterSet, ResourceSet, ResourceSource, SkillOriginScope,
-    load_package_resources_with_origin, resolve_skill_candidates, resolve_template_candidates,
+    load_package_resources_with_integrity, resolve_skill_candidates, resolve_template_candidates,
     resolve_theme_candidates, sort_diagnostics,
 };
 use loom_subagent::SubagentDefinition;
@@ -35,6 +37,10 @@ pub struct InstalledPackage {
     pub manifest: AbiManifest,
     pub source: ResourceSource,
     pub origin_scope: SkillOriginScope,
+    /// Per-file lowercase SHA-256 hex hashes keyed by normalized `/`-separated
+    /// relative paths for lockfile-verified non-linked packages; `None` for
+    /// linked developer packages and unpinned `extra_package_dirs`.
+    pub file_hashes: Option<BTreeMap<String, String>>,
 }
 
 /// One package-layer load or validation diagnostic.
@@ -59,6 +65,9 @@ impl fmt::Display for PackageDiagnostic {
 pub struct PackageLayer {
     /// Package directories handed to the extension host, in load order.
     pub dirs: Vec<PathBuf>,
+    /// Names of accepted pure resource packages that were omitted from
+    /// [`Self::dirs`] because they contain no executable extension entry.
+    pub resource_only_packages: Vec<String>,
     /// Merged skills, prompt templates, and themes from accepted packages.
     pub resources: ResourceSet,
     /// Un-collapsed candidates and per-package load diagnostics/errors from
@@ -90,6 +99,11 @@ pub struct PackageLayerOptions {
     /// Whether package skills are loaded and added to the capability pool.
     /// Defaults to `true`.
     pub skills_enabled: bool,
+    /// When `true`, skip validating installed packages that declare zero
+    /// declarative resources (`skills`, `prompts`, `themes`, `subagents`).
+    /// Used when extensions are disabled so disabled code-only packages never
+    /// inject spurious capability errors into session resources.
+    pub declarative_resources_only: bool,
 }
 
 impl Default for PackageLayerOptions {
@@ -102,6 +116,7 @@ impl Default for PackageLayerOptions {
             validator: None,
             filters: ResourceFilterSet::default(),
             skills_enabled: true,
+            declarative_resources_only: false,
         }
     }
 }
@@ -114,6 +129,10 @@ impl fmt::Debug for PackageLayerOptions {
             .field("host_capabilities", &self.host_capabilities)
             .field("has_validator", &self.validator.is_some())
             .field("skills_enabled", &self.skills_enabled)
+            .field(
+                "declarative_resources_only",
+                &self.declarative_resources_only,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -160,6 +179,11 @@ impl PackageLayerOptions {
         self.skills_enabled = enabled;
         self
     }
+
+    pub fn with_declarative_resources_only(mut self, only: bool) -> Self {
+        self.declarative_resources_only = only;
+        self
+    }
 }
 
 struct Candidate {
@@ -178,6 +202,12 @@ fn sorted_children(dir: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
     paths
+}
+
+pub(crate) fn is_resource_only_package_dir(dir: &Path) -> bool {
+    read_installed_manifest(dir)
+        .ok()
+        .is_some_and(|manifest| is_resource_only_package(&manifest, dir))
 }
 
 fn read_installed_manifest(dir: &Path) -> Result<AbiManifest, String> {
@@ -221,14 +251,17 @@ fn scan_scope_packages(
     let mut allowed_dirs = std::collections::BTreeSet::new();
     for entry in lockfile.packages() {
         let dir = entry.effective_dir(root);
-        if let Err(error) = entry.verify_installed(root) {
-            diagnostics.push(PackageDiagnostic {
-                package: Some(entry.name.clone()),
-                path: dir,
-                message: error.to_string(),
-            });
-            continue;
-        }
+        let file_hashes = match entry.verify_installed_with_manifest(root) {
+            Ok(file_hashes) => file_hashes,
+            Err(error) => {
+                diagnostics.push(PackageDiagnostic {
+                    package: Some(entry.name.clone()),
+                    path: dir,
+                    message: error.to_string(),
+                });
+                continue;
+            }
+        };
         if !entry.linked {
             allowed_dirs.insert(entry.installed_dir(root));
         }
@@ -269,6 +302,7 @@ fn scan_scope_packages(
             manifest,
             source,
             origin_scope,
+            file_hashes,
         });
     }
 
@@ -497,10 +531,12 @@ pub fn discover_installed_packages_with_diagnostics(
 fn validate_package_static(
     package: &InstalledPackage,
     validator: Option<&dyn PackageValidator>,
+    skills_enabled: bool,
 ) -> Result<(), String> {
     let bypass =
         HostCapabilities::standard().with_capabilities(package.manifest.requires.iter().cloned());
-    inspect_package_with_validator(&package.dir, &bypass, validator)
+    let options = PackageValidationOptions::default().with_check_skills(skills_enabled);
+    inspect_package_with_options(&package.dir, &bypass, validator, options)
         .map(|_| ())
         .map_err(|error| error.to_string())
 }
@@ -514,13 +550,14 @@ fn load_package_resources(
     } else {
         &[]
     };
-    let mut resources = load_package_resources_with_origin(
+    let mut resources = load_package_resources_with_integrity(
         &package.dir,
         skill_paths,
         &package.manifest.prompts,
         &package.manifest.themes,
         package.origin_scope,
         Some(&package.manifest.name),
+        package.file_hashes.as_ref(),
     );
     let mut diagnostics: Vec<PackageDiagnostic> = resources
         .errors
@@ -638,6 +675,7 @@ pub fn discover_package_layer(
                 manifest,
                 source: ResourceSource::Extension,
                 origin_scope: SkillOriginScope::Builtin,
+                file_hashes: None,
             }),
             Err(message) => diagnostics.push(PackageDiagnostic {
                 package: None,
@@ -652,7 +690,18 @@ pub fn discover_package_layer(
 
     let mut candidates = Vec::new();
     for (index, package) in discovered.into_iter().enumerate() {
-        match validate_package_static(&package, options.validator.as_deref()) {
+        let has_declarative_resources = !package.manifest.skills.is_empty()
+            || !package.manifest.prompts.is_empty()
+            || !package.manifest.themes.is_empty()
+            || !package.manifest.subagents.is_empty();
+        if options.declarative_resources_only && !has_declarative_resources {
+            continue;
+        }
+        match validate_package_static(
+            &package,
+            options.validator.as_deref(),
+            options.skills_enabled,
+        ) {
             Ok(()) => {
                 let (resources, resource_diagnostics) =
                     load_package_resources(&package, options.skills_enabled);
@@ -726,7 +775,13 @@ pub fn discover_package_layer(
     let mut template_candidates = Vec::new();
     let mut theme_candidates = Vec::new();
     for candidate in accepted {
-        layer.dirs.push(candidate.package.dir);
+        if is_resource_only_package(&candidate.package.manifest, &candidate.package.dir) {
+            layer
+                .resource_only_packages
+                .push(candidate.package.manifest.name);
+        } else {
+            layer.dirs.push(candidate.package.dir);
+        }
         skill_candidates.extend(candidate.resources.skills);
         template_candidates.extend(candidate.resources.templates);
         theme_candidates.extend(candidate.resources.themes);

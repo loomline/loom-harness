@@ -136,6 +136,7 @@ fn package_layer_options(
 fn convert_layer(layer: RuntimePackageLayer, errors: Vec<ResourceError>) -> PackageLayer {
     let RuntimePackageLayer {
         dirs,
+        resource_only_packages: _,
         mut resources,
         raw_resources: _,
         subagents,

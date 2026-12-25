@@ -37,13 +37,38 @@ pub fn discover_lua_specs(
     host_capabilities: &[String],
     extension_configs: &BTreeMap<String, Value>,
 ) -> LuaDiscoveryResult {
+    discover_lua_specs_with_satisfied_deps(
+        layout,
+        workspace_trusted,
+        script_dirs_override,
+        package_dirs,
+        host_capabilities,
+        extension_configs,
+        &[],
+    )
+}
+
+/// Like [`discover_lua_specs`], treating `satisfied_dependencies` (for example
+/// accepted pure resource packages discovered by the host package layer) as
+/// already satisfied when topologically ordering Lua extension `depends_on`
+/// declarations.
+pub fn discover_lua_specs_with_satisfied_deps(
+    layout: &WorkspaceLayout,
+    workspace_trusted: bool,
+    script_dirs_override: Option<&[PathBuf]>,
+    package_dirs: &[PathBuf],
+    host_capabilities: &[String],
+    extension_configs: &BTreeMap<String, Value>,
+    satisfied_dependencies: &[String],
+) -> LuaDiscoveryResult {
     let default_dirs = crate::extension_dirs(layout, workspace_trusted);
     let script_dirs: &[PathBuf] = script_dirs_override.unwrap_or(&default_dirs);
-    discover_lua_specs_in_dirs(
+    discover_lua_specs_in_dirs_with_satisfied_deps(
         script_dirs,
         package_dirs,
         host_capabilities,
         extension_configs,
+        satisfied_dependencies,
     )
 }
 
@@ -54,9 +79,29 @@ pub fn discover_lua_specs_in_dirs(
     host_capabilities: &[String],
     extension_configs: &BTreeMap<String, Value>,
 ) -> LuaDiscoveryResult {
+    discover_lua_specs_in_dirs_with_satisfied_deps(
+        script_dirs,
+        package_dirs,
+        host_capabilities,
+        extension_configs,
+        &[],
+    )
+}
+
+/// Low-level directory-based discovery accepting externally satisfied
+/// dependency names (such as pure resource packages already accepted by the
+/// host package layer).
+pub fn discover_lua_specs_in_dirs_with_satisfied_deps(
+    script_dirs: &[PathBuf],
+    package_dirs: &[PathBuf],
+    host_capabilities: &[String],
+    extension_configs: &BTreeMap<String, Value>,
+    satisfied_dependencies: &[String],
+) -> LuaDiscoveryResult {
     let mut specs = Vec::new();
     let mut load_errors = Vec::new();
     let mut used_ids = HashSet::new();
+    let mut satisfied_deps: HashSet<String> = satisfied_dependencies.iter().cloned().collect();
 
     for dir in script_dirs {
         let Ok(root_meta) = std::fs::symlink_metadata(dir) else {
@@ -100,12 +145,15 @@ pub fn discover_lua_specs_in_dirs(
         packages.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         for pkg_dir in packages {
             match plan_package(&pkg_dir, extension_configs) {
-                Ok(Some(mut spec)) => {
+                Ok(PlannedPackage::Spec(mut spec)) => {
                     spec.id = unique_id(std::mem::take(&mut spec.id), &mut used_ids);
                     spec.manifest.id = spec.id.clone();
-                    specs.push(spec);
+                    specs.push(*spec);
                 }
-                Ok(None) => {}
+                Ok(PlannedPackage::ResourceOnly(name)) => {
+                    satisfied_deps.insert(name);
+                }
+                Ok(PlannedPackage::Disabled) => {}
                 Err(error) => load_errors.push(error),
             }
         }
@@ -113,12 +161,15 @@ pub fn discover_lua_specs_in_dirs(
 
     for pkg_dir in package_dirs {
         match plan_package(pkg_dir, extension_configs) {
-            Ok(Some(mut spec)) => {
+            Ok(PlannedPackage::Spec(mut spec)) => {
                 spec.id = unique_id(std::mem::take(&mut spec.id), &mut used_ids);
                 spec.manifest.id = spec.id.clone();
-                specs.push(spec);
+                specs.push(*spec);
             }
-            Ok(None) => {}
+            Ok(PlannedPackage::ResourceOnly(name)) => {
+                satisfied_deps.insert(name);
+            }
+            Ok(PlannedPackage::Disabled) => {}
             Err(error) => load_errors.push(error),
         }
     }
@@ -129,7 +180,15 @@ pub fn discover_lua_specs_in_dirs(
     if has_order_metadata {
         let manifests: Vec<(String, AbiManifest)> = specs
             .iter()
-            .map(|s| (s.id.clone(), s.manifest.clone()))
+            .map(|s| {
+                let mut manifest = s.manifest.clone();
+                if !satisfied_deps.is_empty() {
+                    manifest
+                        .depends_on
+                        .retain(|dep| !satisfied_deps.contains(&dep.name));
+                }
+                (s.id.clone(), manifest)
+            })
             .collect();
         match topological_abi_extension_order(&manifests) {
             Ok(ordered) => {
@@ -153,6 +212,12 @@ pub fn discover_lua_specs_in_dirs(
     }
 
     LuaDiscoveryResult { specs, load_errors }
+}
+
+enum PlannedPackage {
+    Spec(Box<ExtensionLoadSpec>),
+    ResourceOnly(String),
+    Disabled,
 }
 
 fn unique_id(base: String, used: &mut HashSet<String>) -> String {
@@ -231,7 +296,7 @@ fn plan_loose_script(
 fn plan_package(
     package_dir: &Path,
     extension_configs: &BTreeMap<String, Value>,
-) -> Result<Option<ExtensionLoadSpec>, ExtensionLoadError> {
+) -> Result<PlannedPackage, ExtensionLoadError> {
     let fallback_id = package_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -285,6 +350,9 @@ fn plan_package(
             format!("unsupported package runtime `{runtime}`: only `lua` is supported"),
         ));
     }
+    if loom_packages::is_resource_only_package(&manifest, package_dir) {
+        return Ok(PlannedPackage::ResourceOnly(ext_id));
+    }
     let entry_rel = manifest.entry.as_deref().unwrap_or("main.lua");
     let entry_path = resolve_relative_non_symlink(package_dir, entry_rel, "entry")
         .map_err(|msg| ExtensionLoadError::new(&ext_id, RUNTIME_KIND, msg))?;
@@ -307,16 +375,16 @@ fn plan_package(
     let Some(config) = clean_and_validate_config(&ext_id, schema.as_ref(), extension_configs)
         .map_err(|msg| ExtensionLoadError::new(&ext_id, RUNTIME_KIND, msg))?
     else {
-        return Ok(None);
+        return Ok(PlannedPackage::Disabled);
     };
-    Ok(Some(ExtensionLoadSpec {
+    Ok(PlannedPackage::Spec(Box::new(ExtensionLoadSpec {
         id: ext_id.clone(),
         origin: ExtensionOrigin::extension(&ext_id),
         manifest,
         root_dir: Some(package_dir.to_path_buf()),
         config,
         consented_capabilities: None,
-    }))
+    })))
 }
 
 fn clean_and_validate_config(

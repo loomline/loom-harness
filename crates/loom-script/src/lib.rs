@@ -56,7 +56,8 @@ use loom_layout::WorkspaceLayout;
 
 pub use isolated::{
     LuaAdapterGeneration, LuaDiscoveryResult, LuaRuntimeAdapter, discover_lua_specs,
-    discover_lua_specs_in_dirs,
+    discover_lua_specs_in_dirs, discover_lua_specs_in_dirs_with_satisfied_deps,
+    discover_lua_specs_with_satisfied_deps,
 };
 pub use loom_subagent::SubagentDefinition;
 pub use syntax::{LuaPackageValidator, validate_lua_file, validate_lua_syntax};

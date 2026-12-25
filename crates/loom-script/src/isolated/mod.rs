@@ -44,7 +44,10 @@ use crate::isolated::lua_api::{
 };
 use crate::isolated::vm::IsolatedVm;
 
-pub use discovery::{LuaDiscoveryResult, discover_lua_specs, discover_lua_specs_in_dirs};
+pub use discovery::{
+    LuaDiscoveryResult, discover_lua_specs, discover_lua_specs_in_dirs,
+    discover_lua_specs_in_dirs_with_satisfied_deps, discover_lua_specs_with_satisfied_deps,
+};
 pub use generation::LuaAdapterGeneration;
 pub(crate) use lua_api::reg_err;
 

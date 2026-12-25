@@ -6,6 +6,7 @@
 //! with a domain separator so the digest is stable across runs and sensitive to
 //! both paths and file contents. Symlinks and non-regular entries fail closed.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -16,8 +17,9 @@ use crate::fsutil::{hex_encode, sha256_file_hex};
 
 const TREE_DIGEST_DOMAIN: &[u8] = b"loom-package-tree-digest-v1\0";
 
-/// Deterministic `sha256:<64 hex>` digest of the regular-file tree at `root`.
-pub fn package_tree_digest(root: &Path) -> PackageResult<String> {
+/// Single-pass deterministic `sha256:<64 hex>` tree digest and per-file
+/// lowercase SHA-256 hex map keyed by normalized `/`-separated relative paths.
+pub fn package_tree_manifest(root: &Path) -> PackageResult<(String, BTreeMap<String, String>)> {
     let root_meta = fs::symlink_metadata(root)
         .map_err(|error| io_error("inspect package tree", root, error))?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
@@ -31,15 +33,25 @@ pub fn package_tree_digest(root: &Path) -> PackageResult<String> {
     files.sort_by(|left, right| left.0.cmp(&right.0));
     let mut context = Context::new(&SHA256);
     context.update(TREE_DIGEST_DOMAIN);
+    let mut file_hashes = BTreeMap::new();
     for (relative, path) in files {
         let relative_bytes = relative.as_bytes();
         context.update(&(relative_bytes.len() as u64).to_be_bytes());
         context.update(relative_bytes);
         let content_hex = sha256_file_hex(&path)?;
         context.update(content_hex.as_bytes());
+        file_hashes.insert(relative, content_hex);
     }
     let digest = context.finish();
-    Ok(format!("sha256:{}", hex_encode(digest.as_ref())))
+    Ok((
+        format!("sha256:{}", hex_encode(digest.as_ref())),
+        file_hashes,
+    ))
+}
+
+/// Deterministic `sha256:<64 hex>` digest of the regular-file tree at `root`.
+pub fn package_tree_digest(root: &Path) -> PackageResult<String> {
+    package_tree_manifest(root).map(|(digest, _)| digest)
 }
 
 fn collect_files(

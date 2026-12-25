@@ -57,16 +57,23 @@ mod source;
 mod workflow;
 
 pub use bundled::materialize_bundled_package;
-pub use digest::package_tree_digest;
+pub use digest::{package_tree_digest, package_tree_manifest};
 pub use discovery::{
     DiscoveredPackage, DiscoveryDiagnostic, PackageDiscoveryReport, PackageExtensionSource,
 };
 pub use error::{PackageError, PackageResult};
-pub use inspect::{PackageInspection, inspect_package, inspect_package_with_validator};
+pub use inspect::{
+    PackageInspection, inspect_package, inspect_package_with_options,
+    inspect_package_with_validator,
+};
 pub use link::{LinkOptions, verify_and_intersect_capabilities};
 pub use lockfile::{LOCKFILE_VERSION, LockedPackage, Lockfile, PackageGeneration};
 pub use manager::{InstallOptions, PackageConfig, PackageManager};
-pub use package::{PackageValidator, ValidatedPackage, parse_subagent_definition};
+pub use package::{
+    PackageValidationOptions, PackageValidator, ValidatedPackage, is_resource_only_package,
+    parse_subagent_definition, validate_declared_resources,
+    validate_declared_resources_with_options,
+};
 pub use policy::{Consent, check_consent, ensure_scope_trusted, granted_capabilities};
 pub use provenance::{
     Attestation, DetachedSignature, MAX_ATTESTATION_STATEMENT_BYTES, MAX_SIGNATURE_BYTES,

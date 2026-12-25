@@ -2,14 +2,14 @@
 //! assembly for [`RuntimeSession`](super::RuntimeSession).
 
 use std::path::Path;
-#[cfg(feature = "extensions")]
+#[cfg(any(feature = "extensions", feature = "packages"))]
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use loom_core::LoomError;
-#[cfg(feature = "extensions")]
+#[cfg(any(feature = "extensions", feature = "packages"))]
 use loom_core::PermissionMode;
-#[cfg(feature = "extensions")]
+#[cfg(any(feature = "extensions", feature = "packages"))]
 use loom_ext::abi::HostCapabilities;
 use loom_ext::abi::{AbiExecutionScope, ExtensionContributionSet};
 use loom_resources::{ResourceDiscoveryContext, ResourceSet};
@@ -18,19 +18,21 @@ use loom_subagent::SubagentDefinition;
 #[cfg(feature = "app-server")]
 use crate::extension_ui::ExtensionUiSlot;
 use crate::extensions::ResourceMergeOptions;
+#[cfg(feature = "packages")]
+use crate::extensions::packages::is_resource_only_package_dir;
 #[cfg(feature = "extensions")]
 use crate::extensions::{
     ExtensionHostSpec, ExtensionSourceContext, RuntimeExtensionController,
     default_host_capabilities, recover_abandoned_jobs, spec::StaticExtensionSource,
     spec::block_on_runtime,
 };
-#[cfg(all(feature = "extensions", feature = "packages"))]
+#[cfg(feature = "packages")]
 use crate::extensions::{PackageLayer, PackageLayerOptions, discover_package_layer};
-#[cfg(all(feature = "extensions", feature = "packages"))]
+#[cfg(feature = "packages")]
 use loom_layout::WorkspaceLayout;
-#[cfg(all(feature = "extensions", feature = "packages"))]
+#[cfg(feature = "packages")]
 use loom_packages::PackageValidator;
-#[cfg(all(feature = "extensions", feature = "packages"))]
+#[cfg(feature = "packages")]
 use loom_resources::ResourceError;
 
 pub(crate) struct LoadedSessionExtensions {
@@ -51,7 +53,7 @@ pub(crate) fn model_catalog_json(catalog: &loom_providers::ModelCatalog) -> serd
     serde_json::to_value(models).unwrap_or(serde_json::Value::Null)
 }
 
-#[cfg(feature = "extensions")]
+#[cfg(any(feature = "extensions", feature = "packages"))]
 pub(crate) fn host_capabilities(
     config: &crate::config::RuntimeConfig,
     resources: &ResourceSet,
@@ -121,7 +123,21 @@ pub(crate) fn extra_package_dirs(hooks: &super::RuntimeHooks) -> Vec<PathBuf> {
     dirs
 }
 
-#[cfg(all(feature = "extensions", feature = "packages"))]
+/// Host-supplied pure resource package roots when extensions are disabled.
+/// Never invokes `extension_load_policy` (which may materialize bundled code
+/// extensions) and excludes code packages from `hooks.package_dirs`.
+#[cfg(feature = "packages")]
+fn extra_resource_package_dirs(hooks: &super::RuntimeHooks) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for dir in &hooks.package_dirs {
+        if is_resource_only_package_dir(dir) && !dirs.contains(dir) {
+            dirs.push(dir.clone());
+        }
+    }
+    dirs
+}
+
+#[cfg(feature = "packages")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_package_layer_for(
     layout: &WorkspaceLayout,
@@ -132,12 +148,17 @@ pub(crate) fn discover_package_layer_for(
     extra_dirs: Vec<PathBuf>,
     filters: &loom_resources::ResourceFilterSet,
     skills_enabled: bool,
+    declarative_resources_only: bool,
 ) -> PackageLayer {
-    let mut options = PackageLayerOptions::new(config.trust_project)
+    // Pure in-memory sessions have an empty workspace root and must not treat
+    // CWD-relative paths as a trusted project package root.
+    let project_trusted = config.trust_project && !layout.workspace_root().as_os_str().is_empty();
+    let mut options = PackageLayerOptions::new(project_trusted)
         .with_base_resources(base.clone())
         .with_host_capabilities(capabilities)
         .with_filters(filters.clone())
-        .with_skills_enabled(skills_enabled);
+        .with_skills_enabled(skills_enabled)
+        .with_declarative_resources_only(declarative_resources_only);
     if !extra_dirs.is_empty() {
         options = options.with_extra_package_dirs(extra_dirs);
     }
@@ -253,10 +274,19 @@ pub(crate) struct ExtensionLoadInputs<'a> {
 }
 
 #[cfg(feature = "extensions")]
+struct DiscoveredPackages {
+    dirs: Vec<PathBuf>,
+    satisfied_dependencies: Vec<String>,
+    resources: ResourceSet,
+    resolved_skills: Vec<String>,
+    subagents: Vec<SubagentDefinition>,
+}
+
+#[cfg(feature = "extensions")]
 fn discover_packages(
     inputs: &ExtensionLoadInputs<'_>,
     capabilities: &HostCapabilities,
-) -> (Vec<PathBuf>, ResourceSet, Vec<SubagentDefinition>) {
+) -> DiscoveredPackages {
     #[cfg(feature = "packages")]
     {
         let layer = discover_package_layer_for(
@@ -268,21 +298,80 @@ fn discover_packages(
             extra_package_dirs(inputs.hooks),
             &inputs.hooks.resource_filters,
             inputs.hooks.skills_config.enabled,
+            false,
         );
-        (layer.dirs, layer.raw_resources, layer.subagents)
+        let resolved_skills = if inputs.hooks.skills_config.enabled {
+            layer
+                .resources
+                .skills
+                .iter()
+                .map(|skill| skill.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        DiscoveredPackages {
+            dirs: layer.dirs,
+            satisfied_dependencies: layer.resource_only_packages,
+            resources: layer.raw_resources,
+            resolved_skills,
+            subagents: layer.subagents,
+        }
     }
     #[cfg(not(feature = "packages"))]
     {
         let _ = (inputs, capabilities);
-        (Vec::new(), ResourceSet::default(), Vec::new())
+        DiscoveredPackages {
+            dirs: Vec::new(),
+            satisfied_dependencies: Vec::new(),
+            resources: ResourceSet::default(),
+            resolved_skills: Vec::new(),
+            subagents: Vec::new(),
+        }
     }
+}
+
+#[cfg(feature = "packages")]
+fn discover_packages_without_extensions(
+    inputs: &ExtensionLoadInputs<'_>,
+) -> (ResourceSet, Vec<SubagentDefinition>) {
+    let capabilities = host_capabilities(
+        inputs.config,
+        &inputs.resources,
+        inputs.hooks,
+        inputs.services.extension_features(),
+        inputs.services.custom_permission_modes(),
+        &[],
+    );
+    let layer = discover_package_layer_for(
+        inputs.services.layout(),
+        inputs.config,
+        &inputs.resources,
+        capabilities,
+        inputs.services.package_validator(),
+        extra_resource_package_dirs(inputs.hooks),
+        &inputs.hooks.resource_filters,
+        inputs.hooks.skills_config.enabled,
+        true,
+    );
+    (layer.raw_resources, layer.subagents)
+}
+
+#[cfg(not(feature = "packages"))]
+fn discover_packages_without_extensions(
+    _inputs: &ExtensionLoadInputs<'_>,
+) -> (ResourceSet, Vec<SubagentDefinition>) {
+    (ResourceSet::default(), Vec::new())
 }
 
 /// Loads extensions through [`ExtensionHostSpec`] onto a
 /// [`RuntimeExtensionController`] + [`loom_ext_host::CompositeExtensionHost`],
-/// merging package and extension resources. Disabled sessions and hosts
-/// without an extension spec return no controller, run zero abandoned-job
-/// scans, and perform no package discovery.
+/// merging package and extension resources.
+///
+/// When extensions are disabled, no extension host or controller is created,
+/// zero extension code executes, zero abandoned-job scans run, and bundled
+/// extension policies are skipped, while lockfile-verified package resources
+/// still load.
 pub(crate) fn load_session_extensions(
     inputs: ExtensionLoadInputs<'_>,
 ) -> Result<LoadedSessionExtensions, LoomError> {
@@ -293,6 +382,7 @@ pub(crate) fn load_session_extensions(
         inputs.services.extensions_disabled() || !inputs.config.extensions_host_enabled();
 
     if disabled {
+        let (package_resources, package_subagents) = discover_packages_without_extensions(&inputs);
         let resources = merge_session_resources(ResourceMergeInputs {
             workspace: inputs.workspace,
             config: inputs.config,
@@ -300,7 +390,7 @@ pub(crate) fn load_session_extensions(
             contributions: None,
             scope: &inputs.scope,
             base: inputs.resources.as_ref().clone(),
-            package_resources: ResourceSet::default(),
+            package_resources,
             hooks: inputs.hooks,
         });
         return Ok(LoadedSessionExtensions {
@@ -311,7 +401,7 @@ pub(crate) fn load_session_extensions(
             #[cfg(feature = "extensions")]
             spec: None,
             resources: Arc::new(resources),
-            subagents: Vec::new(),
+            subagents: package_subagents,
             extension_errors: Vec::new(),
         });
     }
@@ -327,8 +417,7 @@ pub(crate) fn load_session_extensions(
                 inputs.services.custom_permission_modes(),
                 &[],
             );
-            let (_package_dirs, package_resources, package_subagents) =
-                discover_packages(&inputs, &capabilities);
+            let discovered = discover_packages(&inputs, &capabilities);
             let mut merged = merge_session_resources(ResourceMergeInputs {
                 workspace: inputs.workspace,
                 config: inputs.config,
@@ -336,7 +425,7 @@ pub(crate) fn load_session_extensions(
                 contributions: None,
                 scope: &inputs.scope,
                 base: inputs.resources.as_ref().clone(),
-                package_resources,
+                package_resources: discovered.resources,
                 hooks: inputs.hooks,
             });
             append_policy_diagnostics(&mut merged, inputs.hooks);
@@ -345,11 +434,11 @@ pub(crate) fn load_session_extensions(
                 composite_host: None,
                 spec: None,
                 resources: Arc::new(merged),
-                subagents: package_subagents,
+                subagents: discovered.subagents,
                 extension_errors: Vec::new(),
             });
         };
-        let capabilities = host_capabilities(
+        let base_capabilities = host_capabilities(
             inputs.config,
             &inputs.resources,
             inputs.hooks,
@@ -357,12 +446,19 @@ pub(crate) fn load_session_extensions(
             inputs.services.custom_permission_modes(),
             &spec.extra_capabilities,
         );
-        let (package_dirs, package_resources, package_subagents) =
-            discover_packages(&inputs, &capabilities);
+        let discovered = discover_packages(&inputs, &base_capabilities);
+        let capabilities = if discovered.resolved_skills.is_empty() {
+            base_capabilities
+        } else {
+            base_capabilities.with_skills(discovered.resolved_skills)
+        };
+        let package_resources = discovered.resources;
+        let package_subagents = discovered.subagents;
         let source_ctx = ExtensionSourceContext {
             layout: inputs.services.layout().clone(),
             workspace_trusted: inputs.config.trust_project,
-            package_dirs,
+            package_dirs: discovered.dirs,
+            satisfied_dependencies: discovered.satisfied_dependencies,
             host_capabilities: capabilities.clone(),
             extension_configs: inputs.config.extension_configs(),
             model_catalog: model_catalog_json(inputs.catalog),

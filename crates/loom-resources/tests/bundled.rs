@@ -1,7 +1,11 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use loom_resources::{ResourceSource, load_package_resources};
+use loom_resources::{
+    BundleManifestOptions, ResourceSource, SkillBodySource, SkillOriginScope,
+    build_bundle_manifest, load_package_resources, load_package_resources_with_integrity,
+};
 use tempfile::tempdir;
 
 fn write(root: &Path, relative: &str, content: &str) {
@@ -221,4 +225,145 @@ fn later_resource_in_same_package_overrides_by_name() {
     assert_eq!(set.skills[0].read_body_sync().unwrap(), "Second body");
     assert_eq!(set.templates.len(), 1);
     assert_eq!(set.templates[0].body, "two");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in digest.as_ref() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[test]
+fn load_package_resources_with_integrity_binds_hashes_and_fails_closed_on_missing_entry() {
+    let dir = tempdir().unwrap();
+    let pkg = dir.path();
+    let deploy_md = skill_md("deploy", "Deploy skill", "Deploy body.");
+    let guide_txt = "Guide text.\n";
+    let direct_md = skill_md("direct", "Direct skill", "Direct body.");
+    let empty_bundle_md = skill_md("clean", "Clean skill", "Clean body.");
+
+    write(pkg, "skills/deploy/SKILL.md", &deploy_md);
+    write(pkg, "skills/deploy/references/guide.md", guide_txt);
+    write(pkg, "skills/direct.md", &direct_md);
+    write(pkg, "skills/clean/SKILL.md", &empty_bundle_md);
+
+    let mut hashes = BTreeMap::new();
+    hashes.insert(
+        "skills/deploy/SKILL.md".to_string(),
+        sha256_hex(deploy_md.as_bytes()),
+    );
+    hashes.insert(
+        "skills/deploy/references/guide.md".to_string(),
+        sha256_hex(guide_txt.as_bytes()),
+    );
+    hashes.insert(
+        "skills/direct.md".to_string(),
+        sha256_hex(direct_md.as_bytes()),
+    );
+    hashes.insert(
+        "skills/clean/SKILL.md".to_string(),
+        sha256_hex(empty_bundle_md.as_bytes()),
+    );
+
+    let set = load_package_resources_with_integrity(
+        pkg,
+        &[
+            "skills/deploy".to_string(),
+            "skills/direct.md".to_string(),
+            "skills/clean".to_string(),
+        ],
+        &[],
+        &[],
+        SkillOriginScope::UserPackage,
+        Some("test-pack"),
+        Some(&hashes),
+    );
+    assert!(set.errors.is_empty(), "{:?}", set.errors);
+
+    let deploy = set.skill("deploy").expect("deploy skill");
+    match &deploy.body_source {
+        SkillBodySource::File { integrity, .. } => {
+            let integrity = integrity.as_ref().expect("bound integrity");
+            assert_eq!(integrity.file_sha256, sha256_hex(deploy_md.as_bytes()));
+            let bundle = integrity.bundle_files.as_ref().expect("bundle map");
+            assert_eq!(
+                bundle.get("references/guide.md").map(String::as_str),
+                Some(sha256_hex(guide_txt.as_bytes()).as_str())
+            );
+        }
+        other => panic!("expected file body source, got {other:?}"),
+    }
+
+    let direct = set.skill("direct").expect("direct skill");
+    match &direct.body_source {
+        SkillBodySource::File { integrity, .. } => {
+            let integrity = integrity.as_ref().expect("bound integrity");
+            assert_eq!(integrity.file_sha256, sha256_hex(direct_md.as_bytes()));
+            assert!(integrity.bundle_files.is_none());
+        }
+        other => panic!("expected file body source, got {other:?}"),
+    }
+
+    // Even when a directory-backed skill had no references/ at load time,
+    // adding a file under references/ later must fail bundle integrity verification.
+    let clean = set.skill("clean").expect("clean skill");
+    write(pkg, "skills/clean/references/injected.md", "Injected\n");
+    let err = build_bundle_manifest(clean, &BundleManifestOptions::default()).unwrap_err();
+    assert!(
+        err.to_string().contains("integrity check failed"),
+        "adding unexpected bundle file must fail closed: {err}"
+    );
+
+    // Missing entry in file_hashes must fail closed with a diagnostic error.
+    let incomplete_hashes = BTreeMap::new();
+    let failed = load_package_resources_with_integrity(
+        pkg,
+        &["skills/deploy".to_string()],
+        &[],
+        &[],
+        SkillOriginScope::UserPackage,
+        Some("test-pack"),
+        Some(&incomplete_hashes),
+    );
+    assert!(failed.skills.is_empty());
+    assert!(
+        failed
+            .errors
+            .iter()
+            .any(|err| err.message.contains("missing entry")),
+        "{:?}",
+        failed.errors
+    );
+
+    // Tampering with SKILL.md frontmatter before load must fail closed at load
+    // time so the tampered skill never enters ResourceSet.skills or S0.
+    let tampered_md = skill_md("deploy", "Tampered frontmatter description", "Deploy body.");
+    write(pkg, "skills/deploy/SKILL.md", &tampered_md);
+    let tampered_load = load_package_resources_with_integrity(
+        pkg,
+        &["skills/deploy".to_string()],
+        &[],
+        &[],
+        SkillOriginScope::UserPackage,
+        Some("test-pack"),
+        Some(&hashes),
+    );
+    assert!(
+        tampered_load.skills.is_empty(),
+        "tampered SKILL.md frontmatter must never enter ResourceSet.skills: {:?}",
+        tampered_load.skills
+    );
+    assert!(
+        tampered_load
+            .errors
+            .iter()
+            .any(|err| err.message.contains("integrity check failed")),
+        "{:?}",
+        tampered_load.errors
+    );
 }

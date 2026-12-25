@@ -63,6 +63,11 @@ path = "tests/extensions_packages.rs"
 required-features = ["packages"]
 
 [[test]]
+name = "package_skill_integrity"
+path = "tests/package_skill_integrity.rs"
+required-features = ["packages"]
+
+[[test]]
 name = "extension_jobs_write_failure"
 path = "tests/extension_jobs_write_failure.rs"
 required-features = ["extensions"]

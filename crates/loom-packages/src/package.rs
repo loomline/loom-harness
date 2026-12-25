@@ -40,6 +40,85 @@ impl<T: PackageValidator + ?Sized> PackageValidator for Arc<T> {
     }
 }
 
+/// Options controlling static package validation checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackageValidationOptions {
+    /// Whether declared `manifest.skills` paths are stat'd and validated on disk.
+    /// Set to `false` when skills are disabled so package validation performs
+    /// zero skill filesystem I/O.
+    pub check_skills: bool,
+}
+
+impl Default for PackageValidationOptions {
+    fn default() -> Self {
+        Self { check_skills: true }
+    }
+}
+
+impl PackageValidationOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_check_skills(mut self, check_skills: bool) -> Self {
+        self.check_skills = check_skills;
+        self
+    }
+}
+
+/// Returns whether a package tree is a pure declarative resource package with
+/// no executable extension entry.
+///
+/// A package is classified as resource-only when:
+/// - `manifest.runtime`, `manifest.entry`, and `manifest.sha256` are omitted,
+/// - `manifest.runtime_config` is empty,
+/// - `manifest.workflows` is empty,
+/// - at least one declarative resource (`skills`, `prompts`, `themes`, or
+///   `subagents`) is declared, and
+/// - `package_dir` does not contain a top-level `.lua` script file (preserving
+///   compatibility with legacy script packages that omit `runtime`/`entry`).
+pub fn is_resource_only_package(manifest: &AbiManifest, package_dir: &Path) -> bool {
+    let has_runtime_config = !manifest
+        .runtime_config
+        .as_object()
+        .is_none_or(|map| map.is_empty());
+    if manifest.runtime.is_some()
+        || manifest.entry.is_some()
+        || manifest.sha256.is_some()
+        || has_runtime_config
+        || !manifest.workflows.is_empty()
+        || (manifest.skills.is_empty()
+            && manifest.prompts.is_empty()
+            && manifest.themes.is_empty()
+            && manifest.subagents.is_empty())
+    {
+        return false;
+    }
+    !has_top_level_script_file(package_dir)
+}
+
+fn has_top_level_script_file(package_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(package_dir) else {
+        // Fail closed on unreadable package directories so callers do not
+        // silently skip broken directories as resource-only.
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// A package tree that passed manifest, entry, checksum, static resource, and
 /// capability validation.
 #[derive(Debug, Clone)]
@@ -91,6 +170,15 @@ pub(crate) fn validate_package(
     root: &Path,
     host: &HostCapabilities,
     validator: Option<&dyn PackageValidator>,
+) -> PackageResult<ValidatedPackage> {
+    validate_package_with_options(root, host, validator, PackageValidationOptions::default())
+}
+
+pub(crate) fn validate_package_with_options(
+    root: &Path,
+    host: &HostCapabilities,
+    validator: Option<&dyn PackageValidator>,
+    options: PackageValidationOptions,
 ) -> PackageResult<ValidatedPackage> {
     let root_meta = fs::symlink_metadata(root)
         .map_err(|error| io_error("inspect package root", root, error))?;
@@ -149,7 +237,7 @@ pub(crate) fn validate_package(
         }
     }
     validate_config_schema_file(root, &manifest)?;
-    validate_declared_resources(root, &manifest)?;
+    validate_declared_resources_with_options(root, &manifest, options.check_skills)?;
     let grant = CapabilityGrant::from_abi_manifest(&manifest, host)?;
     Ok(ValidatedPackage { manifest, grant })
 }
@@ -184,36 +272,50 @@ fn validate_config_schema_file(root: &Path, manifest: &AbiManifest) -> PackageRe
     })
 }
 
-fn validate_declared_resources(root: &Path, manifest: &AbiManifest) -> PackageResult<()> {
-    for relative in &manifest.skills {
-        let path = root.join(relative);
-        let meta = symlink_metadata_checked(root, &path, "skill", &manifest.name, relative)?;
-        if meta.is_dir() {
-            let skill_file = path.join("SKILL.md");
-            match fs::symlink_metadata(&skill_file) {
-                Ok(_) => {
-                    require_regular_file(
-                        root,
-                        &skill_file,
-                        "skill",
-                        &manifest.name,
-                        &format!("{relative}/SKILL.md"),
-                    )?;
+/// Validates all manifest-declared resource paths (skills, prompts, themes,
+/// subagents, and workflows) under `root`.
+pub fn validate_declared_resources(root: &Path, manifest: &AbiManifest) -> PackageResult<()> {
+    validate_declared_resources_with_options(root, manifest, true)
+}
+
+/// Validates manifest-declared resource paths under `root`. When `check_skills`
+/// is `false`, `manifest.skills` is skipped entirely without touching disk.
+pub fn validate_declared_resources_with_options(
+    root: &Path,
+    manifest: &AbiManifest,
+    check_skills: bool,
+) -> PackageResult<()> {
+    if check_skills {
+        for relative in &manifest.skills {
+            let path = root.join(relative);
+            let meta = symlink_metadata_checked(root, &path, "skill", &manifest.name, relative)?;
+            if meta.is_dir() {
+                let skill_file = path.join("SKILL.md");
+                match fs::symlink_metadata(&skill_file) {
+                    Ok(_) => {
+                        require_regular_file(
+                            root,
+                            &skill_file,
+                            "skill",
+                            &manifest.name,
+                            &format!("{relative}/SKILL.md"),
+                        )?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        validate_skill_root(root, &path, &manifest.name, relative)?;
+                    }
+                    Err(error) => {
+                        return Err(io_error("inspect declared resource", &skill_file, error));
+                    }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    validate_skill_root(root, &path, &manifest.name, relative)?;
-                }
-                Err(error) => {
-                    return Err(io_error("inspect declared resource", &skill_file, error));
-                }
+            } else if meta.is_file() {
+                require_markdown(&path, "skill", &manifest.name, relative)?;
+            } else {
+                return Err(invalid_request(format!(
+                    "package `{}` skill `{relative}` must be a directory or markdown file",
+                    manifest.name
+                )));
             }
-        } else if meta.is_file() {
-            require_markdown(&path, "skill", &manifest.name, relative)?;
-        } else {
-            return Err(invalid_request(format!(
-                "package `{}` skill `{relative}` must be a directory or markdown file",
-                manifest.name
-            )));
         }
     }
     for relative in &manifest.prompts {

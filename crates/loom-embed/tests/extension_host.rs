@@ -177,3 +177,166 @@ fn package_validator_defaults_to_lua_with_scripting_and_can_be_overridden() {
         .expect("validator");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[cfg(feature = "packages")]
+#[tokio::test]
+async fn builder_without_extensions_loads_verified_pure_skill_package_with_integrity() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let pkg_dir = config_dir.join("packages/pure-pack/1.0.0");
+    std::fs::create_dir_all(pkg_dir.join("skills/guide/references")).unwrap();
+    std::fs::write(
+        pkg_dir.join("manifest.toml"),
+        "name = \"pure-pack\"\nversion = \"1.0.0\"\nskills = [\"skills/guide\"]\n",
+    )
+    .unwrap();
+    let skill_md = pkg_dir.join("skills/guide/SKILL.md");
+    std::fs::write(
+        &skill_md,
+        "---\nname: guide\ndescription: Pure package guide\n---\nGuide instructions.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("skills/guide/references/notes.md"),
+        "Guide notes.\n",
+    )
+    .unwrap();
+
+    let digest = loom_packages::package_tree_digest(&pkg_dir).unwrap();
+    let mut lockfile = loom_packages::Lockfile::new();
+    lockfile.upsert(loom_packages::LockedPackage {
+        name: "pure-pack".to_string(),
+        version: "1.0.0".to_string(),
+        source: format!("local:{}", pkg_dir.display()),
+        source_origin: None,
+        resolved: Default::default(),
+        capabilities: Vec::new(),
+        installed_path: Some("pure-pack/1.0.0".to_string()),
+        digest: Some(digest),
+        dependencies: Vec::new(),
+        linked: false,
+        local_path: None,
+        provenance: None,
+        previous: None,
+    });
+    lockfile.save(&config_dir.join("packages.lock")).unwrap();
+
+    let session = test_builder(&workspace)
+        .with_config_dir(&config_dir)
+        .without_extensions()
+        .build_session()
+        .expect("embedded session with pure skill package");
+
+    assert!(session.services().extension_host_spec().is_none());
+    let skill = session
+        .resources()
+        .skill("guide")
+        .expect("pure skill package must load cleanly with without_extensions()");
+    assert_eq!(skill.read_body().await.unwrap(), "Guide instructions.");
+
+    // Post-load tampering with SKILL.md fails closed.
+    std::fs::write(
+        &skill_md,
+        "---\nname: guide\ndescription: Pure package guide\n---\nTampered instructions.\n",
+    )
+    .unwrap();
+    let err = skill.read_body().await.unwrap_err();
+    assert!(err.to_string().contains("integrity check failed"), "{err}");
+}
+
+#[cfg(all(feature = "packages", feature = "scripting"))]
+#[tokio::test]
+async fn lua_extension_package_depending_on_pure_resource_package_loads_both_cleanly() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    // Pure resource package exporting skill `deploy`.
+    let skill_pkg_dir = config_dir.join("packages/skill-pack/1.0.0");
+    std::fs::create_dir_all(skill_pkg_dir.join("skills/deploy")).unwrap();
+    std::fs::write(
+        skill_pkg_dir.join("manifest.toml"),
+        "name = \"skill-pack\"\nversion = \"1.0.0\"\nskills = [\"skills/deploy\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        skill_pkg_dir.join("skills/deploy/SKILL.md"),
+        "---\nname: deploy\ndescription: Deploy skill\n---\nDeploy instructions.\n",
+    )
+    .unwrap();
+    let skill_digest = loom_packages::package_tree_digest(&skill_pkg_dir).unwrap();
+
+    // Lua extension package declaring `depends_on = ["skill-pack"]` and
+    // `requires = ["tool:register", "skill:deploy"]`.
+    let lua_pkg_dir = config_dir.join("packages/deploy-helper/1.0.0");
+    std::fs::create_dir_all(&lua_pkg_dir).unwrap();
+    std::fs::write(
+        lua_pkg_dir.join("manifest.toml"),
+        "name = \"deploy-helper\"\nversion = \"1.0.0\"\nentry = \"main.lua\"\ndepends_on = [\"skill-pack\"]\nrequires = [\"tool:register\", \"skill:deploy\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lua_pkg_dir.join("main.lua"),
+        r#"loom.register_tool{
+            name = "deploy_helper_tool",
+            description = "Helper tool depending on skill-pack",
+            execute = function(args, ctx) return "helper-ok" end,
+        }
+        "#,
+    )
+    .unwrap();
+    let lua_digest = loom_packages::package_tree_digest(&lua_pkg_dir).unwrap();
+
+    let mut lockfile = loom_packages::Lockfile::new();
+    lockfile.upsert(loom_packages::LockedPackage {
+        name: "skill-pack".to_string(),
+        version: "1.0.0".to_string(),
+        source: format!("local:{}", skill_pkg_dir.display()),
+        source_origin: None,
+        resolved: Default::default(),
+        capabilities: Vec::new(),
+        installed_path: Some("skill-pack/1.0.0".to_string()),
+        digest: Some(skill_digest),
+        dependencies: Vec::new(),
+        linked: false,
+        local_path: None,
+        provenance: None,
+        previous: None,
+    });
+    lockfile.upsert(loom_packages::LockedPackage {
+        name: "deploy-helper".to_string(),
+        version: "1.0.0".to_string(),
+        source: format!("local:{}", lua_pkg_dir.display()),
+        source_origin: None,
+        resolved: Default::default(),
+        capabilities: vec!["skill:deploy".to_string(), "tool:register".to_string()],
+        installed_path: Some("deploy-helper/1.0.0".to_string()),
+        digest: Some(lua_digest),
+        dependencies: vec!["skill-pack".to_string()],
+        linked: false,
+        local_path: None,
+        provenance: None,
+        previous: None,
+    });
+    lockfile.save(&config_dir.join("packages.lock")).unwrap();
+
+    let mut session = test_builder(&workspace)
+        .with_config_dir(&config_dir)
+        .build_session()
+        .expect("embedded session with Lua package depending on pure skill package");
+
+    let errors = session.session_mut().take_extension_errors();
+    assert!(errors.is_empty(), "unexpected extension errors: {errors:?}");
+    assert!(
+        session.resources().skill("deploy").is_some(),
+        "pure resource package skill must be loaded"
+    );
+    let tool_names: Vec<&str> = session.session().tools().iter().map(|t| t.name()).collect();
+    assert!(
+        tool_names.contains(&"deploy_helper_tool"),
+        "Lua package depending on pure resource package must register its tool: {tool_names:?}"
+    );
+}

@@ -58,6 +58,9 @@ impl PackageValidator for LuaPackageValidator {
         {
             return Ok(());
         }
+        if loom_packages::is_resource_only_package(manifest, package_dir) {
+            return Ok(());
+        }
         let entry = manifest.entry.as_deref().unwrap_or(DEFAULT_LUA_ENTRY);
         let entry_path = package_dir.join(entry);
         let source = std::fs::read_to_string(&entry_path).map_err(|error| {

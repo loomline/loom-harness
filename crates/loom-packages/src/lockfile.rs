@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use loom_ext::abi::{AbiManifest, validate_capability_token};
 use serde::{Deserialize, Serialize};
 
-use crate::digest::{package_tree_digest, validate_digest_format};
+use crate::digest::{package_tree_manifest, validate_digest_format};
 use crate::error::{PackageError, PackageResult, config_error, io_error, prefix_error};
 use crate::fsutil::write_atomic;
 use crate::provenance::{PackageProvenance, validate_provenance, validate_provenance_structure};
@@ -148,6 +148,16 @@ impl LockedPackage {
     /// existing plain directory, and non-linked entries must have an installed
     /// directory whose content digest matches the recorded digest.
     pub fn verify_installed(&self, scope_root: &Path) -> PackageResult<()> {
+        self.verify_installed_with_manifest(scope_root).map(|_| ())
+    }
+
+    /// Like [`Self::verify_installed`], also returning the verified single-pass
+    /// per-file SHA-256 manifest (`Some(map)`) for non-linked packages and
+    /// `None` for developer-mode linked packages.
+    pub fn verify_installed_with_manifest(
+        &self,
+        scope_root: &Path,
+    ) -> PackageResult<Option<BTreeMap<String, String>>> {
         if self.linked {
             let local_path = self.local_path.as_deref().ok_or_else(|| {
                 config_error(format!(
@@ -172,7 +182,7 @@ impl LockedPackage {
                     self.name
                 )));
             }
-            return Ok(());
+            return Ok(None);
         }
         if self.installed_path.is_none() {
             return Err(config_error(format!(
@@ -205,14 +215,14 @@ impl LockedPackage {
                 self.name
             )));
         }
-        let actual = package_tree_digest(&dir)?;
+        let (actual, file_hashes) = package_tree_manifest(&dir)?;
         if actual != expected {
             return Err(config_error(format!(
                 "digest mismatch for package `{}`: lockfile records {expected}, installed tree is {actual}",
                 self.name
             )));
         }
-        Ok(())
+        Ok(Some(file_hashes))
     }
 
     /// Checks that the installed package manifest declares the same identity

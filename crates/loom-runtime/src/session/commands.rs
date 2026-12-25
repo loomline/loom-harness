@@ -8,7 +8,9 @@
 //! consistent across runtime, app-server, TUI, REPL, and headless hosts.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "extensions")]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -19,9 +21,10 @@ use loom_protocol::results::{
     CommandInfo, CommandKind, CommandOutputAction, CommandRunResult, ExtensionInfo,
 };
 use loom_resources::{
-    PromptTemplate, ResourceDiagnostic, ResourceDiagnosticCode, ResourceDiagnosticSeverity,
-    ResourceKind, ResourceSet, ResourceSnapshot, sort_diagnostics,
+    PromptTemplate, ResourceDiagnostic, ResourceSet, ResourceSnapshot, sort_diagnostics,
 };
+#[cfg(feature = "extensions")]
+use loom_resources::{ResourceDiagnosticCode, ResourceDiagnosticSeverity, ResourceKind};
 
 use crate::config::RuntimeConfig;
 

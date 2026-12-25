@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::digest::package_tree_digest;
 use crate::error::{PackageResult, invalid_request, io_error, not_found};
-use crate::package::{PackageValidator, validate_package};
+use crate::package::{PackageValidationOptions, PackageValidator, validate_package_with_options};
 use crate::policy::granted_capabilities;
 use crate::provenance::PackageProvenance;
 
@@ -63,6 +63,18 @@ pub fn inspect_package_with_validator(
     host: &HostCapabilities,
     validator: Option<&dyn PackageValidator>,
 ) -> PackageResult<PackageInspection> {
+    inspect_package_with_options(root, host, validator, PackageValidationOptions::default())
+}
+
+/// Validates `root` as a package tree with an optional injected runtime
+/// validator and explicit [`PackageValidationOptions`] and returns its static
+/// inspection report.
+pub fn inspect_package_with_options(
+    root: &Path,
+    host: &HostCapabilities,
+    validator: Option<&dyn PackageValidator>,
+    options: PackageValidationOptions,
+) -> PackageResult<PackageInspection> {
     let root_meta = fs::symlink_metadata(root)
         .map_err(|error| io_error("inspect package root", root, error))?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
@@ -88,7 +100,7 @@ pub fn inspect_package_with_validator(
             manifest_path.display()
         )));
     }
-    let validated = validate_package(root, host, validator)?;
+    let validated = validate_package_with_options(root, host, validator, options)?;
     let manifest = validated.manifest;
     let digest = package_tree_digest(root)?;
     Ok(PackageInspection {

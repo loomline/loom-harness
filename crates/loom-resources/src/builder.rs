@@ -111,7 +111,20 @@ impl SkillBuilder {
         let diag_path = origin.diagnostic_path();
         let (canonical_md, canonical_root) =
             canonicalize_skill_paths(&skill_md, bundle_root.as_deref(), &diag_path)?;
-        let scanned = scan_skill_file(&canonical_md, &diag_path)?;
+        let scanned = scan_skill_file(&canonical_md, &diag_path, integrity.is_some())?;
+        if let Some(FileIntegrity { file_sha256, .. }) = integrity.as_ref() {
+            let actual_sha256 = scanned.file_sha256.as_deref().unwrap_or_default();
+            if actual_sha256 != file_sha256 {
+                return Err(SkillBuildError::parse(
+                    None,
+                    diag_path,
+                    format!(
+                        "integrity check failed for skill file `{}`: expected sha256:{file_sha256}, got sha256:{actual_sha256}",
+                        canonical_md.display()
+                    ),
+                ));
+            }
+        }
         let validated = validate_yaml_frontmatter(&scanned.frontmatter, &name_rule, &diag_path)?;
 
         let warnings = collect_warnings(
@@ -401,6 +414,7 @@ struct ScannedSkillFile {
     frontmatter: ParsedFrontmatter,
     body_bytes: usize,
     body_lines: usize,
+    file_sha256: Option<String>,
 }
 
 enum BoundedLine {
@@ -442,7 +456,21 @@ fn read_line_bounded<R: BufRead>(
     }
 }
 
-fn scan_skill_file(skill_md: &Path, diag_path: &Path) -> Result<ScannedSkillFile, SkillBuildError> {
+fn hex_encode_digest(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn scan_skill_file(
+    skill_md: &Path,
+    diag_path: &Path,
+    compute_sha256: bool,
+) -> Result<ScannedSkillFile, SkillBuildError> {
     let file = File::open(skill_md).map_err(|err| {
         SkillBuildError::io(
             diag_path.to_path_buf(),
@@ -451,6 +479,7 @@ fn scan_skill_file(skill_md: &Path, diag_path: &Path) -> Result<ScannedSkillFile
     })?;
     let mut reader = BufReader::new(file);
     let mut line_buf = Vec::new();
+    let mut hasher = compute_sha256.then(|| ring::digest::Context::new(&ring::digest::SHA256));
 
     match read_line_bounded(&mut reader, &mut line_buf, MAX_SKILL_FRONTMATTER_BYTES + 16) {
         Ok(BoundedLine::Eof | BoundedLine::Exceeded) => {
@@ -460,7 +489,11 @@ fn scan_skill_file(skill_md: &Path, diag_path: &Path) -> Result<ScannedSkillFile
                 "missing frontmatter",
             ));
         }
-        Ok(BoundedLine::Line) => {}
+        Ok(BoundedLine::Line) => {
+            if let Some(ctx) = hasher.as_mut() {
+                ctx.update(&line_buf);
+            }
+        }
         Err(err) => {
             return Err(SkillBuildError::io(
                 diag_path.to_path_buf(),
@@ -501,6 +534,9 @@ fn scan_skill_file(skill_md: &Path, diag_path: &Path) -> Result<ScannedSkillFile
                 ));
             }
             Ok(BoundedLine::Line) => {
+                if let Some(ctx) = hasher.as_mut() {
+                    ctx.update(&line_buf);
+                }
                 let line = std::str::from_utf8(&line_buf).map_err(|err| {
                     SkillBuildError::io(
                         diag_path.to_path_buf(),
@@ -542,7 +578,8 @@ fn scan_skill_file(skill_md: &Path, diag_path: &Path) -> Result<ScannedSkillFile
     let frontmatter = parse_yaml_mapping(&yaml_source)
         .map_err(|msg| SkillBuildError::parse(None, diag_path.to_path_buf(), msg))?;
 
-    // Stream-count body bytes and lines without buffering the body in memory.
+    // Stream-count body bytes and lines (and accumulate file SHA-256 when
+    // requested) without buffering the body in memory.
     let mut chunk = [0u8; 8192];
     let mut body_bytes = 0usize;
     let mut newlines = 0usize;
@@ -557,6 +594,9 @@ fn scan_skill_file(skill_md: &Path, diag_path: &Path) -> Result<ScannedSkillFile
         if n == 0 {
             break;
         }
+        if let Some(ctx) = hasher.as_mut() {
+            ctx.update(&chunk[..n]);
+        }
         body_bytes += n;
         newlines += chunk[..n].iter().filter(|&&b| b == b'\n').count();
         last_byte = Some(chunk[n - 1]);
@@ -568,11 +608,13 @@ fn scan_skill_file(skill_md: &Path, diag_path: &Path) -> Result<ScannedSkillFile
     } else {
         newlines + 1
     };
+    let file_sha256 = hasher.map(|ctx| hex_encode_digest(ctx.finish().as_ref()));
 
     Ok(ScannedSkillFile {
         frontmatter,
         body_bytes,
         body_lines,
+        file_sha256,
     })
 }
 

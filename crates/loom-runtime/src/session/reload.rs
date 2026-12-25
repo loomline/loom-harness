@@ -42,6 +42,7 @@ use super::extensions::{discover_package_layer_for, extra_package_dirs};
 pub(crate) struct SessionReloadInputs {
     base: ResourceSet,
     package_dirs: Vec<PathBuf>,
+    satisfied_dependencies: Vec<String>,
     package_resources: ResourceSet,
     package_subagents: Vec<SubagentDefinition>,
     capabilities: HostCapabilities,
@@ -57,27 +58,63 @@ impl RuntimeSession {
             .with_filters(&self.hook_config.resource_filters)
             .with_load_skills(self.hook_config.skills_config.enabled);
         let base = self.services.load_base_resources_request(&request)?;
-        let capabilities = self.session_host_capabilities(&base, extra_capabilities);
+        let base_capabilities = self.session_host_capabilities(&base, extra_capabilities);
         #[cfg(feature = "packages")]
-        let (package_dirs, package_resources, package_subagents) = {
+        let (
+            package_dirs,
+            satisfied_dependencies,
+            package_resources,
+            package_subagents,
+            capabilities,
+        ) = {
             let layer = discover_package_layer_for(
                 self.services.layout(),
                 &self.config,
                 &base,
-                capabilities.clone(),
+                base_capabilities.clone(),
                 self.services.package_validator(),
                 extra_package_dirs(&self.hook_config),
                 &self.hook_config.resource_filters,
                 self.hook_config.skills_config.enabled,
+                false,
             );
-            (layer.dirs, layer.raw_resources, layer.subagents)
+            let capabilities = if self.hook_config.skills_config.enabled {
+                base_capabilities.with_skills(
+                    layer
+                        .resources
+                        .skills
+                        .iter()
+                        .map(|skill| skill.name.clone()),
+                )
+            } else {
+                base_capabilities
+            };
+            (
+                layer.dirs,
+                layer.resource_only_packages,
+                layer.raw_resources,
+                layer.subagents,
+                capabilities,
+            )
         };
         #[cfg(not(feature = "packages"))]
-        let (package_dirs, package_resources, package_subagents) =
-            (Vec::new(), ResourceSet::default(), Vec::new());
+        let (
+            package_dirs,
+            satisfied_dependencies,
+            package_resources,
+            package_subagents,
+            capabilities,
+        ) = (
+            Vec::new(),
+            Vec::new(),
+            ResourceSet::default(),
+            Vec::new(),
+            base_capabilities,
+        );
         Ok(SessionReloadInputs {
             base,
             package_dirs,
+            satisfied_dependencies,
             package_resources,
             package_subagents,
             capabilities,
@@ -158,6 +195,7 @@ impl RuntimeSession {
                     layout: self.services.layout().clone(),
                     workspace_trusted: self.config.trust_project,
                     package_dirs: inputs.package_dirs.clone(),
+                    satisfied_dependencies: inputs.satisfied_dependencies.clone(),
                     host_capabilities: inputs.capabilities.clone(),
                     extension_configs: self.config.extension_configs(),
                     model_catalog: model_catalog_json(&self.catalog),

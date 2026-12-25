@@ -35,7 +35,8 @@ pub use bundle::{
     DEFAULT_SKILL_BUNDLE_MAX_ENTRIES, build_bundle_manifest,
 };
 pub use bundled::{
-    load_package_resources, load_package_resources_with_origin, load_package_resources_with_themes,
+    load_package_resources, load_package_resources_with_integrity,
+    load_package_resources_with_origin, load_package_resources_with_themes,
 };
 pub use cache::{
     BoundedSkillLoadCache, DEFAULT_SKILL_CACHE_MAX_ENTRIES, SkillCacheKey, SkillLoadCache,

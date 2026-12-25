@@ -32,6 +32,10 @@ pub struct ExtensionSourceContext {
     pub layout: WorkspaceLayout,
     pub workspace_trusted: bool,
     pub package_dirs: Vec<PathBuf>,
+    /// Names of accepted pure resource packages that are already satisfied by
+    /// the host package layer so extension dependency ordering does not reject
+    /// extensions declaring `depends_on` against them.
+    pub satisfied_dependencies: Vec<String>,
     pub host_capabilities: HostCapabilities,
     pub extension_configs: BTreeMap<String, Value>,
     pub model_catalog: Value,
