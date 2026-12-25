@@ -9,6 +9,7 @@ pub mod composite;
 pub mod custom_points;
 pub mod hook_guard;
 pub mod lease;
+pub mod partitioned_adapter;
 pub mod reload;
 pub mod router;
 pub mod services;
@@ -17,7 +18,7 @@ mod static_lease_wrappers;
 
 pub use composite::{
     AllowAllReloadPolicy, CompositeExtensionHost, CompositeHostBuilder, ExtensionSource,
-    FailOnAnyErrorPolicy, InMemoryExtensionSource, ReloadPolicy, ReloadReport,
+    FailOnAnyErrorPolicy, InMemoryExtensionSource, ReloadPolicy, ReloadReport, ScopedContributions,
 };
 pub use custom_points::current_custom_point_lease;
 pub use hook_guard::{
@@ -25,6 +26,7 @@ pub use hook_guard::{
     wrap_contribution_hooks,
 };
 pub use lease::{CallLeaseGuard, CallLeaseRegistry};
+pub use partitioned_adapter::PartitionedRuntimeAdapter;
 pub use reload::{GrantedCapabilities, PreparedReload};
 pub use router::{ScopePolicyResolver, ScopedServiceRouter};
 pub use services::{

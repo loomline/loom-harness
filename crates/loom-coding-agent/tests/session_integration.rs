@@ -126,8 +126,6 @@ fn expected_tool_names() -> Vec<String> {
         "task_input",
         "task_stop",
         "task_list",
-        "enter_plan_mode",
-        "exit_plan_mode",
         "ask_user",
         "delegate",
         "send_message",
@@ -135,6 +133,9 @@ fn expected_tool_names() -> Vec<String> {
         "list_subagents",
         "define_subagent",
         "context_read",
+        "enter_plan_mode",
+        "exit_plan_mode",
+        "write_plan",
     ]
     .into_iter()
     .map(String::from)
@@ -324,7 +325,11 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
             (
                 "planning".to_string(),
                 true,
-                vec!["enter_plan_mode".to_string(), "exit_plan_mode".to_string()]
+                vec![
+                    "enter_plan_mode".to_string(),
+                    "exit_plan_mode".to_string(),
+                    "write_plan".to_string(),
+                ]
             ),
         ]
     );

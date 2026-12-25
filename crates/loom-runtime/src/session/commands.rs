@@ -535,7 +535,9 @@ impl CommandRegistry {
         // Tier 1: Extension commands (ignoring reserved `skill:` commands).
         #[cfg(feature = "extensions")]
         if let Some(composite) = session.composite_host.clone() {
-            let matching = composite
+            let scope = session.main_scope();
+            let scoped = composite.scoped_contributions_guarded(scope.clone());
+            let matching = scoped
                 .contributions()
                 .commands()
                 .find(|command| {
@@ -549,7 +551,6 @@ impl CommandRegistry {
                     &spec,
                     command.supports_completion() || spec.has_completions,
                 );
-                let scope = session.main_scope();
                 let outcome = command
                     .execute(
                         args,

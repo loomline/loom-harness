@@ -676,7 +676,7 @@ async fn non_coding_voice_domain_host_with_custom_mode_service_and_slot() {
         vec![(
             "voice-native".to_string(),
             1,
-            "voice-session".to_string(),
+            session.session().session_id().to_string(),
             "ready".to_string(),
         )]
     );
@@ -841,20 +841,21 @@ async fn multi_runtime_native_and_rpc_composite_with_reload_and_subagent_isolati
     assert_eq!(tool_texts(&events, "native_speak").len(), 1);
     assert_eq!(tool_texts(&events, "rpc_speak").len(), 1);
 
+    let live_session_id = session.session().session_id().to_string();
     let calls = tts.calls();
     assert_eq!(calls.len(), 2, "{calls:?}");
-    assert!(calls.iter().any(|(ext, generation, sid, text)| {
-        ext == "voice-native"
-            && *generation == 1
-            && sid == "composite-session"
-            && text == "from-native"
-    }));
     assert!(
         calls.iter().any(|(ext, generation, sid, text)| {
-            ext == "rpc-voice"
+            ext == "voice-native"
                 && *generation == 1
-                && sid == "composite-session"
-                && text == "from-rpc"
+                && sid == &live_session_id
+                && text == "from-native"
+        }),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|(ext, generation, sid, text)| {
+            ext == "rpc-voice" && *generation == 1 && sid == &live_session_id && text == "from-rpc"
         }),
         "{calls:?}"
     );

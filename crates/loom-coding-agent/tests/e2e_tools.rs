@@ -150,8 +150,6 @@ async fn six_builtin_tools_end_to_end() {
         "task_input",
         "task_stop",
         "task_list",
-        "enter_plan_mode",
-        "exit_plan_mode",
         "ask_user",
         "delegate",
         "send_message",
@@ -160,6 +158,9 @@ async fn six_builtin_tools_end_to_end() {
         "define_subagent",
         "context_read",
         "context_search",
+        "enter_plan_mode",
+        "exit_plan_mode",
+        "write_plan",
     ];
     // The bundled packages (loom-goal, loom-swarm, loom-teamwork) are enabled
     // by default when scripting is compiled in and append their main-scope

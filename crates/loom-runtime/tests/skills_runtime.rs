@@ -694,7 +694,10 @@ mod extension_skill_capability_and_override_tests {
             let mut manifest = AbiManifest::minimal(&self.id, "0.1.0");
             manifest.runtime = Some("native".to_string());
             if self.requires_skill_tool {
-                manifest.requires = vec!["tool:skill".to_string()];
+                manifest.requires.push("tool:skill".to_string());
+            }
+            if self.contributes_skill_tool {
+                manifest.requires.push("tool:register".to_string());
             }
             manifest
         }

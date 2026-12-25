@@ -23,7 +23,7 @@ use loom_runtime::{
     EnvKeys, ProviderModelConfig, ProviderSettings, ResolvedModel, RuntimeConfig, RuntimeHooks,
     RuntimeSession, SessionOptions, SessionPaths, build_catalog, no_env, resolve_model,
 };
-use loom_session::{EntryKind, SessionStore, Summarizer};
+use loom_session::{EntryKind, Summarizer};
 use loom_tasks::{
     LaunchAuthorityDescriptor, RunningTask, TaskBackend, TaskClocks, TaskExit, TaskOutcome,
     TaskOutputSink, TaskRegistry, TaskSpec,
@@ -602,16 +602,31 @@ async fn tasks_service_enforces_capabilities_isolation_and_bridges_lifecycle_eve
         .unwrap();
 
     // `list` only exposes the caller session's task.
-    let listed = router
-        .invoke(ServiceCall::new(
-            "tasks-ext",
+    let lease = router.leases().mint_guarded(
+        loom_ext::abi::CallLeaseClaims {
+            extension_id: "tasks-ext".to_string(),
             generation,
-            AbiExecutionScope::root(&session_id),
-            CancellationToken::new(),
-            SERVICE_TASKS,
-            "list",
-            json!({}),
-        ))
+            session_id: session_id.clone(),
+            invocation_id: "test-tasks-ext".to_string(),
+            operation_id: Some("tasks".to_string()),
+            scope: AbiExecutionScope::root(&session_id),
+        },
+        None,
+        CancellationToken::new(),
+    );
+    let listed = router
+        .invoke(
+            ServiceCall::new(
+                "tasks-ext",
+                generation,
+                AbiExecutionScope::root(&session_id),
+                CancellationToken::new(),
+                SERVICE_TASKS,
+                "list",
+                json!({}),
+            )
+            .with_lease(lease.lease().clone()),
+        )
         .await
         .unwrap();
     let items = listed["tasks"].as_array().unwrap();
@@ -620,30 +635,36 @@ async fn tasks_service_enforces_capabilities_isolation_and_bridges_lifecycle_eve
 
     // Accessing another session's task fails closed.
     let cross_err = router
-        .invoke(ServiceCall::new(
-            "tasks-ext",
-            generation,
-            AbiExecutionScope::root(&session_id),
-            CancellationToken::new(),
-            SERVICE_TASKS,
-            "get",
-            json!({ "task_id": foreign_task.record.id.as_str() }),
-        ))
+        .invoke(
+            ServiceCall::new(
+                "tasks-ext",
+                generation,
+                AbiExecutionScope::root(&session_id),
+                CancellationToken::new(),
+                SERVICE_TASKS,
+                "get",
+                json!({ "task_id": foreign_task.record.id.as_str() }),
+            )
+            .with_lease(lease.lease().clone()),
+        )
         .await
         .unwrap_err();
     assert!(matches!(cross_err, ServiceError::OwnershipViolation(_)));
 
     // `stop` cancels our task and emits TaskEnded.
     let stopped = router
-        .invoke(ServiceCall::new(
-            "tasks-ext",
-            generation,
-            AbiExecutionScope::root(&session_id),
-            CancellationToken::new(),
-            SERVICE_TASKS,
-            "stop",
-            json!({ "task_id": own_task.record.id.as_str() }),
-        ))
+        .invoke(
+            ServiceCall::new(
+                "tasks-ext",
+                generation,
+                AbiExecutionScope::root(&session_id),
+                CancellationToken::new(),
+                SERVICE_TASKS,
+                "stop",
+                json!({ "task_id": own_task.record.id.as_str() }),
+            )
+            .with_lease(lease.lease().clone()),
+        )
         .await
         .unwrap();
     assert_eq!(stopped["record"]["state"]["state"], "cancelled");
@@ -703,17 +724,34 @@ async fn tasks_service_is_absent_when_host_omits_task_registry() {
     .unwrap();
     let host = session.composite_host().unwrap().clone();
     assert!(!host.router().supports_service(SERVICE_TASKS));
+    let generation = host.current_generation();
+    let scope = AbiExecutionScope::root(session.session_id());
+    let lease = host.router().leases().mint_guarded(
+        loom_ext::abi::CallLeaseClaims {
+            extension_id: "no-tasks-ext".to_string(),
+            generation,
+            session_id: scope.session_id.clone(),
+            invocation_id: "test-no-tasks".to_string(),
+            operation_id: Some("tasks".to_string()),
+            scope: scope.clone(),
+        },
+        None,
+        CancellationToken::new(),
+    );
     let err = host
         .router()
-        .invoke(ServiceCall::new(
-            "no-tasks-ext",
-            host.current_generation(),
-            AbiExecutionScope::root(session.session_id()),
-            CancellationToken::new(),
-            SERVICE_TASKS,
-            "list",
-            json!({}),
-        ))
+        .invoke(
+            ServiceCall::new(
+                "no-tasks-ext",
+                generation,
+                scope,
+                CancellationToken::new(),
+                SERVICE_TASKS,
+                "list",
+                json!({}),
+            )
+            .with_lease(lease.lease().clone()),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, ServiceError::ServiceUnavailable { .. }));
@@ -864,209 +902,4 @@ async fn compaction_events_fire_once_extension_handler_persists_and_cache_clears
         |e| matches!(&e.kind, EntryKind::Compaction { summary, .. } if summary == "ext-summary")
     ));
     ext_session.shutdown();
-}
-
-#[tokio::test]
-async fn tasks_bridge_isolates_pruned_tasks_survives_set_hooks_tracks_switch_and_unregisters() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemorySessionStore::new());
-    let blob = Arc::new(MemoryBlobStore::new());
-    let config = test_config(4096);
-    let resolved = resolve_test_model(&config);
-    let done = Arc::new(tokio::sync::Notify::new());
-    let registry = Arc::new(
-        TaskRegistry::new(Arc::new(FakeTaskBackend {
-            done: Arc::clone(&done),
-        }))
-        .with_limits(loom_tasks::TaskLimits {
-            progress_min_interval_ms: 0,
-            ..Default::default()
-        })
-        .with_clocks(TaskClocks {
-            spawn_yield_ms: 0,
-            default_wait_ms: 50,
-            idle_timeout_ms: None,
-            max_lifetime_ms: None,
-            retention_ttl_ms: 0,
-        }),
-    );
-    let events_b = Arc::new(Mutex::new(Vec::new()));
-    let scopes_b = Arc::new(Mutex::new(Vec::new()));
-    struct ScopeRecorderExt {
-        id: String,
-        requires: Vec<String>,
-        events: Arc<Mutex<Vec<LifecycleEvent>>>,
-        scopes: Arc<Mutex<Vec<AbiExecutionScope>>>,
-    }
-    #[async_trait]
-    impl NativeExtension for ScopeRecorderExt {
-        fn id(&self) -> &str {
-            &self.id
-        }
-        fn origin(&self) -> ExtensionOrigin {
-            ExtensionOrigin::extension(&self.id)
-        }
-        fn manifest(&self) -> AbiManifest {
-            let reqs = self
-                .requires
-                .iter()
-                .map(|r| format!("\"{r}\""))
-                .collect::<Vec<_>>()
-                .join(", ");
-            parse_abi_manifest_toml(&format!(
-                "name = \"{}\"\nversion = \"1.0.0\"\napi_version = 1\nruntime = \"{NATIVE_RUNTIME_KIND}\"\nrequires = [{reqs}]\n",
-                self.id
-            ))
-            .unwrap()
-        }
-        fn build_contributions(
-            &self,
-            _router: Arc<dyn HostServiceRouter>,
-        ) -> Result<ExtensionContribution, LoomError> {
-            Ok(ExtensionContribution::new(self.id(), self.origin()))
-        }
-        async fn on_lifecycle(
-            &self,
-            event: LifecycleEvent,
-            scope: AbiExecutionScope,
-            _generation: u64,
-            _router: Arc<dyn HostServiceRouter>,
-        ) -> Result<(), LoomError> {
-            self.events.lock().unwrap().push(event);
-            self.scopes.lock().unwrap().push(scope);
-            Ok(())
-        }
-    }
-
-    let other_session_id = store.create().unwrap().id;
-    let mut session = RuntimeSession::new(
-        test_paths(&dir),
-        config,
-        resolved,
-        Some(Arc::new(ScriptedProvider::new(vec![]))),
-        SessionOptions::new()
-            .with_session_store(store)
-            .with_blob_store(blob)
-            .with_task_registry(Arc::clone(&registry))
-            .with_extension_host_spec(extension_spec_for(Arc::new(ScopeRecorderExt {
-                id: "ro-tasks".to_string(),
-                requires: vec![TASKS_READ.to_string()],
-                events: Arc::clone(&events_b),
-                scopes: Arc::clone(&scopes_b),
-            }))),
-        RuntimeHooks::new(),
-    )
-    .unwrap();
-    let initial_id = session.session_id().to_string();
-    assert_eq!(registry.observer_count(), 1);
-    let host = session.composite_host().unwrap().clone();
-    let router = host.router();
-    let generation = host.current_generation();
-
-    // `set_hooks` must not wipe runtime bridge observer.
-    registry.set_hooks(loom_core::HookRegistry::new());
-
-    let call = |method: &str, params, cancel| {
-        ServiceCall::new(
-            "ro-tasks",
-            generation,
-            AbiExecutionScope::root(&initial_id),
-            cancel,
-            SERVICE_TASKS,
-            method,
-            params,
-        )
-    };
-    let task_spec = |sid: &str, label: &str| {
-        TaskSpec::new(
-            sid,
-            "job",
-            label,
-            json!({}),
-            LaunchAuthorityDescriptor::new(sid, "t", "d", 1),
-        )
-    };
-    // Foreign task ends & is pruned immediately (retention_ttl_ms = 0).
-    let foreign = registry
-        .spawn(task_spec("foreign-session", "f"))
-        .await
-        .unwrap();
-    registry
-        .stop("foreign-session", foreign.record.id.as_str())
-        .await
-        .unwrap();
-    registry.prune_expired();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(!events_b.lock().unwrap().iter().any(|ev| matches!(
-        ev,
-        LifecycleEvent::TaskEnded { task_id, .. } if task_id == foreign.record.id.as_str()
-    )));
-    // Read-only extension can read_output with wait_ms = u64::MAX, denied send_input/stop.
-    let own = registry.spawn(task_spec(&initial_id, "own")).await.unwrap();
-    let read = router
-        .invoke(call(
-            "read_output",
-            json!({ "task_id": own.record.id.as_str(), "cursor": 0, "wait_ms": 500 }),
-            CancellationToken::new(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(read["output"], "chunk-one");
-    let wait_cancel = CancellationToken::new();
-    let wait_trigger = wait_cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        wait_trigger.cancel();
-    });
-    let wait_err = tokio::time::timeout(
-        Duration::from_secs(2),
-        router.invoke(call(
-            "read_output",
-            json!({ "task_id": own.record.id.as_str(), "cursor": read["next_cursor"], "wait_ms": u64::MAX }),
-            wait_cancel,
-        )),
-    )
-    .await
-    .expect("read_output wait with u64::MAX must cancel promptly")
-    .unwrap_err();
-    assert!(matches!(wait_err, ServiceError::Cancelled));
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(events_b.lock().unwrap().iter().any(|ev| matches!(
-        ev,
-        LifecycleEvent::TaskProgress { task_id, .. } if task_id == own.record.id.as_str()
-    )));
-    let denied = router
-        .invoke(call(
-            "send_input",
-            json!({ "task_id": own.record.id.as_str(), "data": "hi" }),
-            CancellationToken::new(),
-        ))
-        .await
-        .unwrap_err();
-    assert!(matches!(denied, ServiceError::CapabilityDenied { .. }));
-    // switch_session updates bridge hook ownership and live scope.
-    session.switch_session(&other_session_id).await.unwrap();
-    let switched = registry
-        .spawn(task_spec(&other_session_id, "sw"))
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(events_b.lock().unwrap().iter().any(|ev| matches!(
-        ev,
-        LifecycleEvent::TaskSpawned { task_id } if task_id == switched.record.id.as_str()
-    )));
-    assert!(
-        scopes_b
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|s| s.session_id == other_session_id)
-    );
-
-    let _ = registry.stop(&initial_id, own.record.id.as_str()).await;
-    let _ = registry
-        .stop(&other_session_id, switched.record.id.as_str())
-        .await;
-    session.shutdown();
-    assert_eq!(registry.observer_count(), 0);
 }

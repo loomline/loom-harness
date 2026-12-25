@@ -384,7 +384,7 @@ fn tool_search_respects_loadout_overlay_denials() {
     assert!(!result.is_error);
     assert_eq!(
         text_of(&result.content),
-        "matched groups: none\nmatched namespaces: web\nmatched tools: fetch\nnewly activated tools: none"
+        "no tools matched; available groups: (none)\navailable namespaces: web\navailable deferred tools: 1"
     );
     assert!(!derived.is_tool_active("fetch"));
     assert!(!toolkit.is_tool_active("fetch"));

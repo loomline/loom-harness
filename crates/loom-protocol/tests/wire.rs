@@ -422,7 +422,6 @@ fn results_roundtrip_and_wire_names() {
     assert_eq!(value["status"], "running");
     assert_eq!(value["active_turn"]["turn_id"], "t1");
     assert_eq!(value["info"]["model"], "claude");
-    assert_eq!(value["info"]["plan"]["active"], true);
     assert_eq!(value["info"]["metadata"]["host"], "notes");
     assert_eq!(value["info"]["context"]["prompt_tokens"], 1200);
     assert_eq!(value["messages"][0]["entry_id"], "e1");

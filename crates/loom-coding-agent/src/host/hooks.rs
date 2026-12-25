@@ -531,6 +531,15 @@ pub(crate) fn build_runtime_hooks(
     hooks.resource_policy = Some(Arc::new(move |resources: &mut ResourceSet| {
         crate::builtin_policy::apply_resource_policy(resources, &resource_state.config());
     }));
+    let meta_state = state.clone();
+    hooks = hooks.with_scope_metadata_provider(move || {
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert(
+            "plan_mode".to_string(),
+            serde_json::Value::Bool(meta_state.plan().is_active()),
+        );
+        metadata
+    });
     Ok(hooks)
 }
 

@@ -282,7 +282,7 @@ async fn startup_malformed_and_invalid_results_fail_closed_and_reap() {
         ("api-mismatch", "unsupported ABI api_version 2"),
         ("unsupported-hook", "unsupported RPC hook"),
         ("invalid-tool", "name` must not be empty"),
-        ("invalid-command", "name` must not be empty"),
+        ("invalid-command", "must be non-empty without a leading `/`"),
     ];
     let adapter = RpcRuntimeAdapter::new();
     for (mode, expected) in cases {

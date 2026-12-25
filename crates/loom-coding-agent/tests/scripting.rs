@@ -768,7 +768,6 @@ async fn extension_resources_commands_and_metadata_flow_to_protocol() {
         builtin_names,
         [
             "builtin:context",
-            "builtin:plan",
             "builtin:ask_user",
             "builtin:delegate",
             "builtin:skill",
@@ -776,6 +775,10 @@ async fn extension_resources_commands_and_metadata_flow_to_protocol() {
             "builtin:mcp",
             "builtin:compaction",
         ]
+    );
+    assert!(
+        extensions.iter().any(|info| info.name == "plan"),
+        "expected native plan extension in {extensions:?}"
     );
     for builtin in extensions
         .iter()

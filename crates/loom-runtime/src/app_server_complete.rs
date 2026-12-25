@@ -93,8 +93,10 @@ impl CommandCompleter for RuntimeCommandCompleter {
                 .get(&raw_target.to_ascii_lowercase())
                 .cloned();
             let target = canonical_target.as_deref().unwrap_or(raw_target);
-            let contributions = host.contributions();
-            let matched = contributions
+            let scope = (self.scope_provider)();
+            let scoped = host.scoped_contributions_guarded(scope.clone());
+            let matched = scoped
+                .contributions()
                 .commands()
                 .find(|cmd| cmd.spec().name.eq_ignore_ascii_case(target))
                 .cloned();
@@ -104,10 +106,7 @@ impl CommandCompleter for RuntimeCommandCompleter {
             if !cmd.supports_completion() && !cmd.spec().has_completions {
                 return Ok(CommandCompleteResult::default());
             }
-            let ctx = loom_ext::abi::CommandContext {
-                scope: (self.scope_provider)(),
-                cancel,
-            };
+            let ctx = loom_ext::abi::CommandContext { scope, cancel };
             let raw = cmd.complete(prefix, ctx).await?;
             let (items, truncated) = loom_ext::abi::sanitize_command_completion_items(raw, limit);
             let trigger_items = items

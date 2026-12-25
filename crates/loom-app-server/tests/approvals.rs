@@ -395,6 +395,15 @@ async fn loading_session_resolves_stale_pending_interactions_without_events() {
             resolution: InteractionResolution::Approved,
         }
     );
+    let prompt_state = client.next_event().await;
+    assert_eq!(
+        prompt_state.event,
+        SessionEvent::UiPromptStateChanged {
+            active_count: 0,
+            depth: 0,
+            waiting_for_input: false,
+        }
+    );
     let already = client
         .call(
             "interaction/resolve",

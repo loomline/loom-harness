@@ -624,12 +624,41 @@ fn prepare_coding_host(
                 .as_ref()
                 .map(|_| builtin_adapter.extension_specs())
                 .unwrap_or_default();
-            extension_host_spec.clone().map(|spec| {
-                let mut spec = spec.with_adapter(Arc::new(builtin_adapter));
+            let builtin_ids: std::collections::BTreeSet<String> = builtin_adapter
+                .extension_specs()
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            let builtin_adapter: Arc<dyn loom_ext::abi::RuntimeAdapter> = Arc::new(builtin_adapter);
+            extension_host_spec.clone().map(|mut spec| {
+                let native_kind = loom_ext_host::static_adapter::NATIVE_RUNTIME_KIND;
+                let mut existing_native: Option<Arc<dyn loom_ext::abi::RuntimeAdapter>> = None;
+                let mut other_adapters = Vec::with_capacity(spec.adapters.len());
+                for adapter in spec.adapters.drain(..) {
+                    if adapter.runtime_kind() == native_kind {
+                        existing_native = Some(adapter);
+                    } else {
+                        other_adapters.push(adapter);
+                    }
+                }
+                let native_adapter = match existing_native {
+                    Some(existing) => Arc::new(loom_ext_host::PartitionedRuntimeAdapter::new(
+                        builtin_ids,
+                        builtin_adapter,
+                        existing,
+                    ))
+                        as Arc<dyn loom_ext::abi::RuntimeAdapter>,
+                    None => builtin_adapter,
+                };
+                other_adapters.push(native_adapter);
+                spec.adapters = other_adapters;
                 if !builtin_specs.is_empty() {
                     spec = spec.with_source(Arc::new(PlanBuiltinSource {
                         specs: builtin_specs,
                     }));
+                }
+                if plan_ext_enabled {
+                    spec = spec.with_capability("mode:plan");
                 }
                 spec
             })

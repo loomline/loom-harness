@@ -128,8 +128,6 @@ fn expected_tool_names() -> Vec<String> {
         "task_input",
         "task_stop",
         "task_list",
-        "enter_plan_mode",
-        "exit_plan_mode",
         "ask_user",
         "delegate",
         "send_message",
@@ -137,6 +135,9 @@ fn expected_tool_names() -> Vec<String> {
         "list_subagents",
         "define_subagent",
         "context_read",
+        "enter_plan_mode",
+        "exit_plan_mode",
+        "write_plan",
     ]
     .into_iter()
     .map(String::from)

@@ -202,7 +202,7 @@ async fn scoped_tools_hooks_and_middlewares_receive_main_and_child_scopes() {
     assert!(!scope_main.1, "{}", scope_main.2);
     assert_eq!(
         scope_main.2,
-        format!("{parent_id}|{parent_id}|nil|root|test-model|nil|user|0:0")
+        format!("{parent_id}|{parent_id}|nil|root|test-model|false|user|0:0")
     );
 
     let scope_seen = parent_results

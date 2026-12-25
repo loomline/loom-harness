@@ -98,6 +98,96 @@ pub struct ReloadReport {
     pub load_errors: Vec<ExtensionLoadError>,
 }
 
+/// Scoped contributions paired with RAII guards that revoke the call leases
+/// bound to them when dropped.
+pub struct ScopedContributions {
+    contributions: ExtensionContributionSet,
+    _guards: Vec<crate::lease::CallLeaseGuard>,
+}
+
+impl ScopedContributions {
+    pub fn contributions(&self) -> &ExtensionContributionSet {
+        &self.contributions
+    }
+}
+
+fn build_scoped_contributions(
+    current: &ActiveGeneration,
+    scope: AbiExecutionScope,
+    leases: &BTreeMap<String, CallLease>,
+) -> ExtensionContributionSet {
+    let mut combined = ExtensionContributionSet::new();
+    for adapter in &current.adapters {
+        combined.merge(adapter.with_call_leases(scope.clone(), leases));
+    }
+    crate::reload::filter_accepted_contributions(
+        &mut combined,
+        &current.effective_grants,
+        &current.rejected_extension_ids,
+    );
+    for entry in &mut combined.entries {
+        crate::hook_guard::wrap_contribution_hooks(entry);
+    }
+    combined
+}
+
+fn mint_guarded_leases_with_router<'a>(
+    router: &Arc<ScopedServiceRouter>,
+    generation: u64,
+    extension_ids: impl IntoIterator<Item = &'a String>,
+    scope: &AbiExecutionScope,
+    operation: &str,
+) -> (
+    Vec<crate::lease::CallLeaseGuard>,
+    BTreeMap<String, CallLease>,
+) {
+    let mut guards = Vec::new();
+    let mut leases = BTreeMap::new();
+    for ext_id in extension_ids {
+        let claims = CallLeaseClaims {
+            extension_id: ext_id.clone(),
+            generation,
+            session_id: scope.session_id.clone(),
+            invocation_id: format!("{operation}:{generation}:{ext_id}"),
+            operation_id: Some(operation.to_string()),
+            scope: scope.clone(),
+        };
+        let guard = router
+            .leases()
+            .mint_guarded(claims, None, CancellationToken::new());
+        leases.insert(ext_id.clone(), guard.lease().clone());
+        guards.push(guard);
+    }
+    (guards, leases)
+}
+
+async fn dispatch_bus_to_generation(
+    current: &ActiveGeneration,
+    router: &Arc<ScopedServiceRouter>,
+    envelope: BusEnvelope,
+) {
+    let (_guards, leases) = mint_guarded_leases_with_router(
+        router,
+        current.generation,
+        current.effective_grants.keys(),
+        &envelope.scope,
+        "bus",
+    );
+    for adapter in &current.adapters {
+        if let Err(err) = adapter
+            .dispatch_bus_with_leases(envelope.clone(), &leases)
+            .await
+        {
+            warn!(
+                generation = current.generation,
+                topic = %envelope.topic,
+                error = %err.message,
+                "adapter bus dispatch failed"
+            );
+        }
+    }
+}
+
 pub(crate) struct ActiveGeneration {
     pub(crate) generation: u64,
     pub(crate) adapters: Vec<Box<dyn AdapterGeneration>>,
@@ -287,8 +377,10 @@ impl CompositeHostBuilder {
         let active = Arc::new(RwLock::new(Arc::new(ActiveGeneration::empty(0))));
         if let Some(lazy_bus) = &self.lazy_bus {
             let weak_active: Weak<RwLock<Arc<ActiveGeneration>>> = Arc::downgrade(&active);
+            let bus_router = Arc::clone(&self.router);
             lazy_bus.set_dispatcher(Arc::new(move |envelope: BusEnvelope| {
                 let weak_active = weak_active.clone();
+                let bus_router = Arc::clone(&bus_router);
                 Box::pin(async move {
                     let Some(active_lock) = weak_active.upgrade() else {
                         return Ok(());
@@ -300,16 +392,7 @@ impl CompositeHostBuilder {
                     if envelope.generation != current.generation {
                         return Ok(());
                     }
-                    for adapter in &current.adapters {
-                        if let Err(err) = adapter.dispatch_bus(envelope.clone()).await {
-                            warn!(
-                                generation = current.generation,
-                                topic = %envelope.topic,
-                                error = %err.message,
-                                "adapter bus dispatch failed"
-                            );
-                        }
-                    }
+                    dispatch_bus_to_generation(&current, &bus_router, envelope).await;
                     Ok(())
                 })
             }));
@@ -430,19 +513,33 @@ impl CompositeExtensionHost {
         } else {
             BTreeMap::new()
         };
-        let mut combined = ExtensionContributionSet::new();
-        for adapter in &current.adapters {
-            combined.merge(adapter.with_call_leases(scope.clone(), &leases));
+        build_scoped_contributions(&current, scope, &leases)
+    }
+
+    /// Like [`Self::scoped_contributions`], but binds short-lived call leases
+    /// revoked automatically when the returned [`ScopedContributions`] drops.
+    pub fn scoped_contributions_guarded(&self, scope: AbiExecutionScope) -> ScopedContributions {
+        let current = self
+            .active
+            .read()
+            .expect("composite active lock poisoned")
+            .clone();
+        let (guards, leases) = if current.generation > 0 {
+            mint_guarded_leases_with_router(
+                &self.router,
+                current.generation,
+                current.effective_grants.keys(),
+                &scope,
+                "scoped_contributions",
+            )
+        } else {
+            (Vec::new(), BTreeMap::new())
+        };
+        let contributions = build_scoped_contributions(&current, scope, &leases);
+        ScopedContributions {
+            contributions,
+            _guards: guards,
         }
-        crate::reload::filter_accepted_contributions(
-            &mut combined,
-            &current.effective_grants,
-            &current.rejected_extension_ids,
-        );
-        for entry in &mut combined.entries {
-            crate::hook_guard::wrap_contribution_hooks(entry);
-        }
-        combined
     }
 
     pub(crate) fn mint_generation_leases<'a>(
@@ -481,25 +578,7 @@ impl CompositeExtensionHost {
         Vec<crate::lease::CallLeaseGuard>,
         BTreeMap<String, CallLease>,
     ) {
-        let mut guards = Vec::new();
-        let mut leases = BTreeMap::new();
-        for ext_id in extension_ids {
-            let claims = CallLeaseClaims {
-                extension_id: ext_id.clone(),
-                generation,
-                session_id: scope.session_id.clone(),
-                invocation_id: format!("{operation}:{generation}:{ext_id}"),
-                operation_id: Some(operation.to_string()),
-                scope: scope.clone(),
-            };
-            let guard = self
-                .router
-                .leases()
-                .mint_guarded(claims, None, CancellationToken::new());
-            leases.insert(ext_id.clone(), guard.lease().clone());
-            guards.push(guard);
-        }
-        (guards, leases)
+        mint_guarded_leases_with_router(&self.router, generation, extension_ids, scope, operation)
     }
 
     /// Dispatches a namespaced extension RPC method (`ext/<id>/<method>`) atomically:
@@ -733,25 +812,7 @@ impl CompositeExtensionHost {
             .read()
             .expect("composite active lock poisoned")
             .clone();
-        let (_guards, leases) = self.mint_guarded_leases(
-            current.generation,
-            current.effective_grants.keys(),
-            &envelope.scope,
-            "bus",
-        );
-        for adapter in &current.adapters {
-            if let Err(err) = adapter
-                .dispatch_bus_with_leases(envelope.clone(), &leases)
-                .await
-            {
-                warn!(
-                    generation = current.generation,
-                    topic = %envelope.topic,
-                    error = %err.message,
-                    "adapter bus dispatch failed"
-                );
-            }
-        }
+        dispatch_bus_to_generation(&current, &self.router, envelope).await;
         Ok(())
     }
 

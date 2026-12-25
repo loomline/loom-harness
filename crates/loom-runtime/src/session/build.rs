@@ -592,7 +592,7 @@ impl RuntimeSession {
             Some(contributions) => (Some(contributions), overrides.candidate_effective_grants),
             None => match &self.composite_host {
                 Some(composite) => {
-                    owned_live_contributions = composite.contributions();
+                    owned_live_contributions = composite.scoped_contributions(self.main_scope());
                     owned_live_grants = composite.effective_grants();
                     (Some(&owned_live_contributions), Some(&owned_live_grants))
                 }

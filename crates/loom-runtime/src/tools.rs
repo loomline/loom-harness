@@ -107,7 +107,13 @@ pub fn overlay_tools(
         origins.insert(name, ToolOrigin::Builtin);
         tools.push(tool);
     }
-    for (tool, origin) in external {
+    // Apply builtin-origin external registrations before non-builtin ones so
+    // extension overrides always take precedence over built-in extensions
+    // regardless of adapter registration order.
+    let (builtin_external, other_external): (Vec<_>, Vec<_>) = external
+        .into_iter()
+        .partition(|(_, origin)| *origin == ToolOrigin::Builtin);
+    for (tool, origin) in builtin_external.into_iter().chain(other_external) {
         let name = tool.name().to_string();
         if origin != ToolOrigin::Builtin && !policy.allow_external(&name, &origin) {
             continue;

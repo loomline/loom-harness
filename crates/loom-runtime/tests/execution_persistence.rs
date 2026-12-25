@@ -898,29 +898,40 @@ async fn suspension_resume_preserves_invocation_and_operation_identity() {
     )
     .unwrap();
 
+    let args = json!({});
+    let digest = loom_core::canonical_arguments_digest(&args);
     let op_exec = ExecutionRef::new(session.session_id(), "runtime", "inv-77")
         .with_branch(Some(session.branch_id()))
         .for_operation("op-confirm");
     session
         .commit_entries(
-            vec![EntryKind::SuspensionRecord {
-                execution: op_exec.clone(),
-                request: SuspensionRequest::ConfirmationRequired {
-                    interaction_id: "ix-1".to_string(),
-                    tool_call_id: "call-1".to_string(),
-                    operation_id: "op-confirm".to_string(),
-                    attempt: 1,
-                    tool_name: "dangerous".to_string(),
-                    argument_digest: "sha256:deadbeef".to_string(),
-                    reason: "needs approval".to_string(),
-                    suggestions: Vec::new(),
-                    scope_options: Vec::new(),
-                    remaining_timeout_ms: Some(5000),
-                    extension_id: None,
-                    extension_generation: None,
-                    checkpoint: None,
+            vec![
+                EntryKind::Message {
+                    message: Message::assistant(vec![ContentBlock::tool_call(
+                        "call-1",
+                        "dangerous",
+                        args,
+                    )]),
                 },
-            }],
+                EntryKind::SuspensionRecord {
+                    execution: op_exec.clone(),
+                    request: SuspensionRequest::ConfirmationRequired {
+                        interaction_id: "ix-1".to_string(),
+                        tool_call_id: "call-1".to_string(),
+                        operation_id: "op-confirm".to_string(),
+                        attempt: 1,
+                        tool_name: "dangerous".to_string(),
+                        argument_digest: digest.clone(),
+                        reason: "needs approval".to_string(),
+                        suggestions: Vec::new(),
+                        scope_options: Vec::new(),
+                        remaining_timeout_ms: Some(5000),
+                        extension_id: None,
+                        extension_generation: None,
+                        checkpoint: None,
+                    },
+                },
+            ],
             DurabilityLevel::PowerLoss,
         )
         .unwrap();
@@ -933,7 +944,7 @@ async fn suspension_resume_preserves_invocation_and_operation_identity() {
     assert_eq!(plan.next_attempt, 2);
     assert_eq!(plan.tool_call_id, "call-1");
     assert_eq!(plan.tool_name.as_deref(), Some("dangerous"));
-    assert_eq!(plan.argument_digest.as_deref(), Some("sha256:deadbeef"));
+    assert_eq!(plan.argument_digest.as_deref(), Some(digest.as_str()));
 
     // Resolving a second time fails closed with Conflict.
     let err = session
