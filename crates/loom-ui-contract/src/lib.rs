@@ -9,12 +9,12 @@ pub mod state;
 mod validate;
 
 pub use descriptors::{
-    ClientUiCapabilities, MAX_UI_DESCRIPTOR_BYTES, MAX_UI_DESCRIPTORS, MAX_UI_RENDER_DESCRIPTORS,
-    MAX_UI_STRUCTURED_CONTENT_BYTES, REASON_INVALID_UI_DESCRIPTOR, REASON_UI_UNSUPPORTED,
-    UiCapabilitySlot, UiDescriptor, UiDescriptorLevel, UiDescriptorProgress, UiRenderDescriptor,
-    UiRenderKind, UiSlot, parse_client_ui_capabilities, validate_render_custom_type,
-    validate_ui_descriptor, validate_ui_descriptor_id, validate_ui_descriptors,
-    validate_ui_render_descriptor, validate_ui_render_descriptors,
+    ClientUiCapabilities, KeybindingHint, MAX_UI_DESCRIPTOR_BYTES, MAX_UI_DESCRIPTORS,
+    MAX_UI_RENDER_DESCRIPTORS, MAX_UI_STRUCTURED_CONTENT_BYTES, REASON_INVALID_UI_DESCRIPTOR,
+    REASON_UI_UNSUPPORTED, UiCapabilitySlot, UiDescriptor, UiDescriptorLevel, UiDescriptorProgress,
+    UiRenderDescriptor, UiRenderKind, UiRenderSlots, UiSlot, parse_client_ui_capabilities,
+    validate_render_custom_type, validate_ui_descriptor, validate_ui_descriptor_id,
+    validate_ui_descriptors, validate_ui_render_descriptor, validate_ui_render_descriptors,
 };
 pub use document::{
     ExtensionUiAction, ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, MAX_UI_DEPTH,

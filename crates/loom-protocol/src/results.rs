@@ -196,6 +196,9 @@ pub struct CommandInfo {
     /// `command/complete`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_completions: bool,
+    /// Optional advisory keybinding hint advertised by this command descriptor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keybinding_hint: Option<crate::ui_descriptors::KeybindingHint>,
 }
 
 fn is_zero(value: &usize) -> bool {

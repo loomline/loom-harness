@@ -364,6 +364,19 @@ impl AppState {
         self.transcript.tool_renderers()
     }
 
+    /// Replace the display-only Markdown transform pipeline and invalidate transcript caches.
+    pub fn set_markdown_transforms(
+        &mut self,
+        transforms: crate::markdown::MarkdownTransformPipeline,
+    ) {
+        self.transcript.set_markdown_transforms(transforms);
+    }
+
+    /// Access the display-only Markdown transform pipeline.
+    pub fn markdown_transforms(&self) -> &crate::markdown::MarkdownTransformPipeline {
+        self.transcript.markdown_transforms()
+    }
+
     /// Whether an older history page is in flight.
     pub fn is_history_loading(&self) -> bool {
         self.history_loading
@@ -385,6 +398,7 @@ impl AppState {
         self.server_commands = server.clone();
         self.commands = merge_commands(builtin_commands(), server);
         self.palette.set_commands(self.commands.clone());
+        self.sync_extension_keybinding_hints();
     }
 
     /// Replace the available models list.
@@ -449,6 +463,26 @@ impl AppState {
     /// Replace the active keymap, for example with user-configured bindings.
     pub fn set_keymap(&mut self, keymap: KeyMap) {
         self.keymap = keymap;
+        self.sync_extension_keybinding_hints();
+    }
+
+    /// Rebuild advisory extension keybinding hints from current server commands.
+    ///
+    /// User-configured bindings, default bindings, explicit unbind tombstones,
+    /// and reserved/navigation keys always take precedence and are never
+    /// overridden.
+    pub(crate) fn sync_extension_keybinding_hints(&mut self) {
+        self.keymap.clear_extension_hints();
+        for command in &self.server_commands {
+            let Some(hint) = &command.keybinding_hint else {
+                continue;
+            };
+            if let Ok(key) = crate::keymap_config::parse_key(&hint.chord) {
+                let _ = self
+                    .keymap
+                    .register_extension_hint(key, command.name.clone());
+            }
+        }
     }
 
     /// Apply resolved Vim settings and clamp the composer cursor for Normal mode.

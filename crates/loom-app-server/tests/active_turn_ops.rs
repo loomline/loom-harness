@@ -31,6 +31,7 @@ async fn readonly_lists_respond_while_turn_awaits_approval() {
         overrides_local: false,
         aliases: Vec::new(),
         has_completions: false,
+        keybinding_hint: None,
     }]);
     env.set_extensions(
         7,

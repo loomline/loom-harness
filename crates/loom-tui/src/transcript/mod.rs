@@ -25,7 +25,7 @@ use loom_protocol::ui_descriptors::{UiRenderDescriptor, UiRenderKind};
 use loom_protocol::{SessionEvent, Snapshot};
 use serde_json::Value;
 
-use crate::markdown::MarkdownCache;
+use crate::markdown::{MarkdownCache, MarkdownTransformPipeline};
 use crate::tool::{ToolRendererRegistry, ToolStatus};
 use crate::width::sanitize_text;
 
@@ -89,6 +89,7 @@ pub struct Transcript {
     pub(super) render_descriptors: BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>,
     tool_renderers: ToolRendererRegistry,
     pub(super) item_renderers: TranscriptItemRendererRegistry,
+    pub(super) markdown_transforms: MarkdownTransformPipeline,
 }
 
 impl Transcript {
@@ -109,6 +110,7 @@ impl Transcript {
             render_descriptors: BTreeMap::new(),
             tool_renderers: ToolRendererRegistry::new(),
             item_renderers: TranscriptItemRendererRegistry::new(),
+            markdown_transforms: MarkdownTransformPipeline::new(),
         }
     }
 
@@ -192,6 +194,28 @@ impl Transcript {
     /// Builder form of [`Self::set_item_renderers`].
     pub fn with_item_renderers(mut self, renderers: TranscriptItemRendererRegistry) -> Self {
         self.item_renderers = renderers;
+        self
+    }
+
+    /// Access the display-only Markdown transform pipeline.
+    pub fn markdown_transforms(&self) -> &MarkdownTransformPipeline {
+        &self.markdown_transforms
+    }
+
+    /// Replace the display-only Markdown transform pipeline and invalidate cached cells.
+    pub fn set_markdown_transforms(&mut self, transforms: MarkdownTransformPipeline) {
+        if self.markdown_transforms == transforms {
+            return;
+        }
+        self.markdown_transforms = transforms;
+        for cell in &mut self.cells {
+            cell.invalidate();
+        }
+    }
+
+    /// Builder form of [`Self::set_markdown_transforms`].
+    pub fn with_markdown_transforms(mut self, transforms: MarkdownTransformPipeline) -> Self {
+        self.set_markdown_transforms(transforms);
         self
     }
 

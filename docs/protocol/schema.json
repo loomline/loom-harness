@@ -474,6 +474,9 @@
         "hidden": {
           "type": "boolean"
         },
+        "keybinding_hint": {
+          "$ref": "#/definitions/KeybindingHint"
+        },
         "kind": {
           "enum": [
             "extension",
@@ -1056,6 +1059,20 @@
         "jsonrpc",
         "id",
         "result"
+      ],
+      "type": "object"
+    },
+    "KeybindingHint": {
+      "properties": {
+        "chord": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "chord"
       ],
       "type": "object"
     },
@@ -3169,6 +3186,9 @@
         "label": {
           "type": "string"
         },
+        "slots": {
+          "$ref": "#/definitions/UiRenderSlots"
+        },
         "structured_content": {},
         "title": {
           "type": "string"
@@ -3180,6 +3200,23 @@
         "custom_type",
         "fallback_text"
       ],
+      "type": "object"
+    },
+    "UiRenderSlots": {
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "header": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "UiResourceDeclaration": {

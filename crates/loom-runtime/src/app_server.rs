@@ -105,6 +105,7 @@ fn protocol_ui_render_descriptor(
         label: descriptor.label,
         accent: descriptor.accent,
         structured_content: descriptor.structured_content,
+        slots: descriptor.slots,
     }
 }
 

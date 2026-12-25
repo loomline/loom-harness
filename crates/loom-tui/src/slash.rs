@@ -7,7 +7,9 @@
 //! The palette only opens while the composer text is a bare `/name` prefix
 //! without whitespace.
 
-use loom_app_client::{CommandAction, CommandInfo, CommandKind, CommandOutputAction};
+use loom_app_client::{
+    CommandAction, CommandInfo, CommandKind, CommandOutputAction, KeybindingHint,
+};
 
 /// One slash command shown in the palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +38,8 @@ pub struct SlashCommand {
     /// True when the command supports dynamic argument completion via
     /// `command/complete`.
     pub has_completions: bool,
+    /// Optional advisory keybinding hint advertised by the command descriptor.
+    pub keybinding_hint: Option<KeybindingHint>,
     /// True for client-local UI controls.
     pub local: bool,
 }
@@ -55,6 +59,7 @@ impl SlashCommand {
             overrides_local: false,
             aliases: Vec::new(),
             has_completions: false,
+            keybinding_hint: None,
             local: false,
         }
     }
@@ -86,6 +91,7 @@ impl SlashCommand {
         command.overrides_local = info.overrides_local;
         command.aliases = info.aliases.clone();
         command.has_completions = info.has_completions;
+        command.keybinding_hint = info.keybinding_hint.clone();
         command
     }
 }

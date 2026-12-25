@@ -206,6 +206,7 @@ impl AppState {
                 }
                 DispatchOutcome::Handled(Vec::new())
             }
+            Some(Action::RunCommand(_)) => DispatchOutcome::Handled(Vec::new()),
             Some(action) => DispatchOutcome::Handled(self.perform_action(action, key)),
             None => {
                 if plain_escape(key) {
@@ -476,6 +477,7 @@ impl AppState {
                     self.perform_edit_fallback(action, key).1
                 }
             }
+            Action::RunCommand(name) => self.dispatch_slash(&name, ""),
             // Context-specific palette and modal actions are consumed by their
             // own context handlers.
             _ => Vec::new(),

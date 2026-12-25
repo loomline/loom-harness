@@ -6,6 +6,7 @@
 //! zero-OS-thread implementations of the standard optional host services.
 
 pub mod composite;
+pub mod custom_points;
 pub mod hook_guard;
 pub mod lease;
 pub mod reload;
@@ -17,6 +18,7 @@ pub use composite::{
     AllowAllReloadPolicy, CompositeExtensionHost, CompositeHostBuilder, ExtensionSource,
     FailOnAnyErrorPolicy, InMemoryExtensionSource, ReloadPolicy, ReloadReport,
 };
+pub use custom_points::current_custom_point_lease;
 pub use hook_guard::{
     FilteredPointHook, validate_contribution_capabilities, validate_resource_capabilities,
     wrap_contribution_hooks,

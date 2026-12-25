@@ -24,6 +24,7 @@ fn sample_commands() -> Vec<CommandInfo> {
             overrides_local: false,
             aliases: Vec::new(),
             has_completions: false,
+            keybinding_hint: None,
         },
         CommandInfo {
             name: "init".into(),
@@ -37,6 +38,7 @@ fn sample_commands() -> Vec<CommandInfo> {
             overrides_local: false,
             aliases: Vec::new(),
             has_completions: false,
+            keybinding_hint: None,
         },
         CommandInfo {
             name: "rust-skill".into(),
@@ -50,6 +52,7 @@ fn sample_commands() -> Vec<CommandInfo> {
             overrides_local: false,
             aliases: vec!["rust".into()],
             has_completions: false,
+            keybinding_hint: None,
         },
     ]
 }

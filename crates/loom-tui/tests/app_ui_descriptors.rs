@@ -41,6 +41,7 @@ fn render_descriptor(
         label: None,
         accent: None,
         structured_content: Some(json!({"rich": true})),
+        slots: None,
     }
 }
 

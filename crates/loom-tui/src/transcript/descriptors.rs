@@ -78,6 +78,8 @@ pub(super) fn rendered_cell(descriptor: &UiRenderDescriptor) -> CellKind {
         label: descriptor.label.clone(),
         accent: descriptor.accent.clone(),
         text: descriptor.fallback_text.clone(),
+        structured_content: descriptor.structured_content.clone(),
+        slots: descriptor.slots.clone(),
     }
 }
 
@@ -98,6 +100,8 @@ pub(super) fn set_render_descriptors(
                 label,
                 accent,
                 text,
+                structured_content,
+                slots,
             } => {
                 let key = (extension.clone(), *kind, custom_type.clone());
                 let Some(descriptor) = descriptors.get(&key) else {
@@ -106,12 +110,16 @@ pub(super) fn set_render_descriptors(
                 let changed = *title != descriptor.title
                     || *label != descriptor.label
                     || *accent != descriptor.accent
-                    || *text != descriptor.fallback_text;
+                    || *text != descriptor.fallback_text
+                    || *structured_content != descriptor.structured_content
+                    || *slots != descriptor.slots;
                 if changed {
                     *title = descriptor.title.clone();
                     *label = descriptor.label.clone();
                     *accent = descriptor.accent.clone();
                     *text = descriptor.fallback_text.clone();
+                    *structured_content = descriptor.structured_content.clone();
+                    *slots = descriptor.slots.clone();
                     cell.invalidate();
                 }
             }

@@ -168,6 +168,7 @@ async fn session_event_and_snapshot_decode_ui_descriptors_and_resources() {
         label: None,
         accent: None,
         structured_content: Some(json!({"rows": [1]})),
+        slots: None,
     };
     let expected = SessionEvent::UiDescriptors {
         descriptors: vec![descriptor.clone()],

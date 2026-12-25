@@ -99,6 +99,7 @@ fn inspect_command() -> CommandInfo {
         overrides_local: false,
         aliases: Vec::new(),
         has_completions: false,
+        keybinding_hint: None,
     }
 }
 
@@ -115,6 +116,7 @@ fn jump_command() -> CommandInfo {
         overrides_local: false,
         aliases: Vec::new(),
         has_completions: false,
+        keybinding_hint: None,
     }
 }
 

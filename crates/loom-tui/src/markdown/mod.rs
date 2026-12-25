@@ -6,8 +6,10 @@
 
 mod blocks;
 mod cache;
+mod transform;
 
 pub use cache::MarkdownCache;
+pub use transform::{MAX_MARKDOWN_TRANSFORM_BYTES, MarkdownTransform, MarkdownTransformPipeline};
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};

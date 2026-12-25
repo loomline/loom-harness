@@ -74,6 +74,7 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             overrides_local: false,
             aliases: Vec::new(),
             has_completions: false,
+            keybinding_hint: None,
         },
         CommandInfo {
             name: "skill:rust-helper".into(),
@@ -87,6 +88,7 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             overrides_local: false,
             aliases: vec!["rust-helper".into()],
             has_completions: false,
+            keybinding_hint: None,
         },
         CommandInfo {
             name: "init".into(),
@@ -100,6 +102,7 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             overrides_local: false,
             aliases: Vec::new(),
             has_completions: false,
+            keybinding_hint: None,
         },
         CommandInfo {
             name: "help".into(),
@@ -113,6 +116,7 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             overrides_local: false,
             aliases: Vec::new(),
             has_completions: false,
+            keybinding_hint: None,
         },
     ];
     let list = CommandListResult {

@@ -107,6 +107,7 @@ pub(crate) struct ActiveGeneration {
     pub(crate) load_errors: Vec<ExtensionLoadError>,
     pub(crate) extension_infos: Vec<ExtensionRuntimeInfo>,
     pub(crate) extension_leases: BTreeMap<String, CallLease>,
+    pub(crate) fired_once_custom_points: Arc<std::sync::Mutex<BTreeSet<(String, String, usize)>>>,
     pub(crate) rpc_seq: AtomicU64,
 }
 
@@ -127,6 +128,7 @@ impl ActiveGeneration {
             load_errors: Vec::new(),
             extension_infos: Vec::new(),
             extension_leases: BTreeMap::new(),
+            fired_once_custom_points: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             rpc_seq: AtomicU64::new(1),
         }
     }
@@ -137,6 +139,7 @@ pub struct CompositeHostBuilder {
     adapters: BTreeMap<String, Arc<dyn RuntimeAdapter>>,
     default_runtime: Option<String>,
     host_capabilities: BTreeSet<String>,
+    custom_points: BTreeMap<String, crate::custom_points::CompiledCustomPoint>,
     router: Arc<ScopedServiceRouter>,
     reload_policy: Arc<dyn ReloadPolicy>,
     bus: Option<Arc<dyn BusService>>,
@@ -155,6 +158,7 @@ impl CompositeHostBuilder {
             adapters: BTreeMap::new(),
             default_runtime: None,
             host_capabilities: BTreeSet::new(),
+            custom_points: BTreeMap::new(),
             router: Arc::new(ScopedServiceRouter::new()),
             reload_policy: Arc::new(AllowAllReloadPolicy),
             bus: None,
@@ -192,6 +196,20 @@ impl CompositeHostBuilder {
         self.host_capabilities
             .extend(capabilities.into_iter().map(Into::into));
         self
+    }
+
+    /// Registers a host-owned custom gate, transform, or notify point.
+    ///
+    /// Rejects invalid descriptors or collisions with closed
+    /// [`loom_core::HookPoint`] / built-in lifecycle event names.
+    pub fn with_custom_point(
+        mut self,
+        descriptor: loom_ext::abi::CustomPointDescriptor,
+    ) -> Result<Self, LoomError> {
+        let compiled = crate::custom_points::CompiledCustomPoint::compile(descriptor)?;
+        self.custom_points
+            .insert(compiled.descriptor.point.clone(), compiled);
+        Ok(self)
     }
 
     pub fn with_router(mut self, router: Arc<ScopedServiceRouter>) -> Self {
@@ -319,6 +337,7 @@ impl CompositeHostBuilder {
             adapters: self.adapters,
             default_runtime: self.default_runtime,
             host_capabilities: RwLock::new(self.host_capabilities),
+            custom_points: RwLock::new(self.custom_points),
             router: self.router,
             reload_policy: self.reload_policy,
             bus: self.bus,
@@ -346,6 +365,7 @@ pub struct CompositeExtensionHost {
     pub(crate) adapters: BTreeMap<String, Arc<dyn RuntimeAdapter>>,
     pub(crate) default_runtime: Option<String>,
     pub(crate) host_capabilities: RwLock<BTreeSet<String>>,
+    pub(crate) custom_points: RwLock<BTreeMap<String, crate::custom_points::CompiledCustomPoint>>,
     pub(crate) router: Arc<ScopedServiceRouter>,
     pub(crate) reload_policy: Arc<dyn ReloadPolicy>,
     pub(crate) bus: Option<Arc<dyn BusService>>,

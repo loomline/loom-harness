@@ -27,6 +27,7 @@ fn completable_command(name: &str) -> SlashCommand {
         overrides_local: false,
         aliases: Vec::new(),
         has_completions: true,
+        keybinding_hint: None,
     })
 }
 

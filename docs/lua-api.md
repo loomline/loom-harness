@@ -52,6 +52,7 @@ shapes.
 | `register_mcp_server(name, config)` | `mcp:register` | Declarative MCP server entry (`name`, JSON-object `config`); requires explicit host grant and excludes credentials/env expansions |
 | `register_rpc_method(spec_or_name, handler?, opts?)` | (optional `required_capability` at call time) | Expose namespaced extension RPC method `ext/<id>/<method>` (`name`/`method`, `required_capability?`, `handler`/`execute`) |
 | `on(event, callback, opts?)` | `hook:register` (transforms), `event:subscribe` (notifications) | Register a hook or lifecycle handler with optional `{name?, stage?, once?, timeout_ms?}`, see below |
+| `on_custom(point, callback, opts?)` | `hook:register` plus the point's `required_capability` | Subscribe to a host-registered custom gate, transform, or notify point with optional `{name?, stage?, once?, timeout_ms?}` |
 | `append_entry{namespace?, data}` | `session:write` | Append an extension entry (`data` required) |
 | `append_content(spec)` | `session:write` | Append an extension content entry (`custom_type`, `content`, optional `visibility`, `provenance`), see below |
 | `set_state{key, value, status?}` | `state:write` | Append extension state (`status = {text, level}` with `level` in `info`, `warning`, `error`, `success`) |

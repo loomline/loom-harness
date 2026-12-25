@@ -138,6 +138,35 @@ impl UiRenderKind {
     }
 }
 
+/// Optional per-slot overrides for a [`UiRenderDescriptor`].
+///
+/// Frontends merge any populated slot over their default renderer chrome while
+/// preserving defaults for omitted slots.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiRenderSlots {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Advisory keybinding chord hint advertised by a command descriptor.
+///
+/// Clients treat this strictly as a secondary hint: user-configured bindings
+/// and reserved/built-in keys always take precedence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeybindingHint {
+    pub chord: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 /// Declarative renderer hint for extension content, keyed by
 /// `(extension, kind, custom_type)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +185,8 @@ pub struct UiRenderDescriptor {
     pub accent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<UiRenderSlots>,
 }
 
 /// Validates a descriptor identifier for removal and lookup paths.
@@ -257,6 +288,20 @@ pub fn validate_ui_render_descriptor(
     }
     if let Some(content) = &descriptor.structured_content {
         check_structured_content(content, "structured_content", reason)?;
+    }
+    if let Some(slots) = &descriptor.slots {
+        if let Some(header) = &slots.header {
+            check_text(header, "slots.header", MAX_UI_TEXT_BYTES, reason)?;
+        }
+        if let Some(summary) = &slots.summary {
+            check_text(summary, "slots.summary", MAX_UI_TEXT_BYTES, reason)?;
+        }
+        if let Some(body) = &slots.body {
+            check_text(body, "slots.body", MAX_UI_TEXT_BYTES, reason)?;
+        }
+        if let Some(detail) = &slots.detail {
+            check_text(detail, "slots.detail", MAX_UI_TEXT_BYTES, reason)?;
+        }
     }
     Ok(())
 }

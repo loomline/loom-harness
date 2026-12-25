@@ -1,11 +1,11 @@
 //! Transcript cell types and per-cell rendered-line caches.
 
 use loom_app_client::SubsessionDescriptor;
-use loom_protocol::ui_descriptors::UiRenderKind;
+use loom_protocol::ui_descriptors::{UiRenderKind, UiRenderSlots};
 use ratatui::text::Line;
 use serde_json::Value;
 
-use crate::markdown::MarkdownCache;
+use crate::markdown::{MarkdownCache, MarkdownTransformPipeline};
 use crate::theme::Theme;
 use crate::tool::{ToolRendererRegistry, ToolStatus};
 
@@ -90,6 +90,10 @@ pub enum CellKind {
         accent: Option<String>,
         /// Plain-text fallback body.
         text: String,
+        /// Optional structured JSON content for fallback/detail rendering.
+        structured_content: Option<Value>,
+        /// Optional per-slot text overrides.
+        slots: Option<UiRenderSlots>,
     },
     /// Compaction summary message rendered under a dim header.
     CompactionSummary {
@@ -255,6 +259,7 @@ impl Cell {
         options: RenderOptions,
         renderers: &ToolRendererRegistry,
         descriptors: &super::descriptors::RenderDescriptorMap,
+        markdown_transforms: &MarkdownTransformPipeline,
     ) {
         let fresh = self.cache.as_ref().is_some_and(|cached| {
             cached.width == width && cached.theme == *theme && cached.options == options
@@ -269,6 +274,7 @@ impl Cell {
             options,
             renderers,
             descriptors,
+            markdown_transforms,
         );
         self.cache = Some(CachedLines {
             width,

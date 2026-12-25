@@ -221,6 +221,7 @@ pub(crate) fn coding_command_infos(disabled: &BuiltinDisableSet) -> Vec<CommandI
             overrides_local: true,
             aliases: Vec::new(),
             has_completions: false,
+            keybinding_hint: None,
         })
         .collect()
 }

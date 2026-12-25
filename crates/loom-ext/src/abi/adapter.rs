@@ -65,6 +65,8 @@ pub struct RuntimeSupportMatrix {
     #[serde(default)]
     pub supports_mcp_servers: bool,
     #[serde(default)]
+    pub supports_custom_points: bool,
+    #[serde(default)]
     pub unsupported_capabilities: BTreeSet<String>,
 }
 
@@ -81,6 +83,7 @@ impl RuntimeSupportMatrix {
             supports_rpc_methods: true,
             supports_compaction_handler: true,
             supports_mcp_servers: true,
+            supports_custom_points: true,
             unsupported_capabilities: BTreeSet::new(),
         }
     }

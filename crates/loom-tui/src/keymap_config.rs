@@ -373,7 +373,7 @@ pub fn resolve_keymap(settings: &KeymapSettings) -> Result<KeyMap, KeymapConfigE
         a.context
             .precedence()
             .cmp(&b.context.precedence())
-            .then_with(|| action_rank(a.action).cmp(&action_rank(b.action)))
+            .then_with(|| action_rank(&a.action).cmp(&action_rank(&b.action)))
     });
 
     let defaults = default_bindings();
@@ -384,11 +384,11 @@ pub fn resolve_keymap(settings: &KeymapSettings) -> Result<KeyMap, KeymapConfigE
             .iter()
             .filter(|binding| {
                 binding.context == entry.context
-                    && binding.target == BindingTarget::Action(entry.action)
+                    && binding.target == BindingTarget::Action(entry.action.clone())
             })
             .map(|binding| binding.key)
             .collect();
-        removed.push((entry.context, entry.action));
+        removed.push((entry.context, entry.action.clone()));
         if entry.disable {
             for key in &default_keys {
                 if is_reserved_key(*key) {
@@ -405,7 +405,7 @@ pub fn resolve_keymap(settings: &KeymapSettings) -> Result<KeyMap, KeymapConfigE
         for raw in &entry.keys {
             let key = parse_key(raw).map_err(|error| entry.error(error.to_string()))?;
             if is_reserved_key(key)
-                && default_action_for(&defaults, entry.context, key) != Some(entry.action)
+                && default_action_for(&defaults, entry.context, key).as_ref() != Some(&entry.action)
             {
                 return Err(entry.error(format!(
                     "reserved key `{}` cannot be rebound or unbound",
@@ -426,7 +426,7 @@ pub fn resolve_keymap(settings: &KeymapSettings) -> Result<KeyMap, KeymapConfigE
         }
         for key in parsed {
             planned.push((
-                KeyBinding::action(entry.context, key, entry.action),
+                KeyBinding::action(entry.context, key, entry.action.clone()),
                 entry.path.clone(),
             ));
         }
@@ -435,14 +435,14 @@ pub fn resolve_keymap(settings: &KeymapSettings) -> Result<KeyMap, KeymapConfigE
     let mut final_bindings: Vec<(KeyBinding, Option<String>)> = Vec::new();
     for binding in &defaults {
         let removed_here = matches!(
-            binding.target,
+            &binding.target,
             BindingTarget::Action(action)
                 if removed.iter().any(|(context, removed_action)| {
-                    *context == binding.context && *removed_action == action
+                    *context == binding.context && removed_action == action
                 })
         );
         if !removed_here {
-            final_bindings.push((*binding, None));
+            final_bindings.push((binding.clone(), None));
         }
     }
     for (binding, path) in planned {
@@ -460,10 +460,10 @@ pub fn resolve_keymap(settings: &KeymapSettings) -> Result<KeyMap, KeymapConfigE
     })
 }
 
-fn action_rank(action: Action) -> usize {
+fn action_rank(action: &Action) -> usize {
     Action::ALL
         .iter()
-        .position(|candidate| *candidate == action)
+        .position(|candidate| candidate == action)
         .unwrap_or(usize::MAX)
 }
 
@@ -472,8 +472,8 @@ fn default_action_for(defaults: &[KeyBinding], context: Context, key: KeyStroke)
         if binding.context != context || binding.key != key {
             return None;
         }
-        match binding.target {
-            BindingTarget::Action(action) => Some(action),
+        match &binding.target {
+            BindingTarget::Action(action) => Some(action.clone()),
             BindingTarget::Unbind => None,
         }
     })
@@ -502,7 +502,7 @@ fn validate_conflicts(bindings: &[(KeyBinding, Option<String>)]) -> Result<(), K
             });
             groups.last_mut().expect("just pushed")
         };
-        group.targets.insert(binding.target);
+        group.targets.insert(binding.target.clone());
         if let Some(path) = path
             && !group.paths.contains(path)
         {
@@ -568,7 +568,7 @@ pub fn keymap_report(keymap: &KeyMap) -> String {
         let mut mapped_tombstones: Vec<KeyStroke> = Vec::new();
         for action in Action::ALL {
             let mut keys: Vec<KeyStroke> = keymap
-                .bindings_for_action(*action)
+                .bindings_for_action(action.clone())
                 .filter(|binding| binding.context == context)
                 .map(|binding| binding.key)
                 .collect();
@@ -576,7 +576,8 @@ pub fn keymap_report(keymap: &KeyMap) -> String {
             let default_keys: Vec<KeyStroke> = defaults
                 .iter()
                 .filter(|binding| {
-                    binding.context == context && binding.target == BindingTarget::Action(*action)
+                    binding.context == context
+                        && binding.target == BindingTarget::Action(action.clone())
                 })
                 .map(|binding| binding.key)
                 .collect();

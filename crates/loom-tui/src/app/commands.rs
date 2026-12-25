@@ -89,7 +89,7 @@ impl AppState {
         effects
     }
 
-    fn dispatch_slash(&mut self, original_name: &str, arguments: &str) -> Vec<Effect> {
+    pub(super) fn dispatch_slash(&mut self, original_name: &str, arguments: &str) -> Vec<Effect> {
         let name = original_name.to_ascii_lowercase();
         let is_local_name = matches!(
             name.as_str(),

@@ -345,6 +345,34 @@ pub fn validate_contribution_capabilities(
             format!("compaction handler requires capability `{COMPACTION_REGISTER}`"),
         ));
     }
+    if !contribution.custom_points.is_empty() {
+        if !support_matrix.supports_custom_points {
+            return Err(ExtensionLoadError::new(
+                extension_id,
+                runtime_kind,
+                format!("custom points are not supported by runtime `{runtime_kind}`"),
+            ));
+        }
+        if !grants.contains(HOOK_REGISTER) {
+            return Err(ExtensionLoadError::new(
+                extension_id,
+                runtime_kind,
+                format!("custom point registration requires capability `{HOOK_REGISTER}`"),
+            ));
+        }
+        for sub in &contribution.custom_points {
+            if loom_ext::abi::is_reserved_point_name(&sub.point) {
+                return Err(ExtensionLoadError::new(
+                    extension_id,
+                    runtime_kind,
+                    format!(
+                        "custom point `{}` collides with a reserved built-in hook or lifecycle event",
+                        sub.point
+                    ),
+                ));
+            }
+        }
+    }
     validate_resource_capabilities(extension_id, runtime_kind, contribution, grants)?;
     Ok(())
 }

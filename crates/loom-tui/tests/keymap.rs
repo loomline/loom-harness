@@ -19,7 +19,7 @@ fn action_ids_are_unique_and_roundtrip() {
             "duplicate action id {}",
             action.id()
         );
-        assert_eq!(Action::from_id(action.id()), Some(*action));
+        assert_eq!(Action::from_id(action.id()), Some(action.clone()));
         assert_eq!(action.to_string(), action.id());
     }
     assert_eq!(Action::from_id("not_an_action"), None);
@@ -76,7 +76,7 @@ fn default_bindings_match_legacy_default_action() {
     for (stroke, legacy) in cases {
         assert_eq!(default_action(stroke), Some(legacy));
         let expected: Action = legacy.into();
-        assert_eq!(keymap.resolve(&contexts, stroke), Some(expected));
+        assert_eq!(keymap.resolve(&contexts, stroke), Some(expected.clone()));
         assert_eq!(KeyAction::from_action(expected), Some(legacy));
     }
     for stroke in [

@@ -65,6 +65,7 @@ fn tool_render_descriptor_preserves_tool_chrome_and_shows_title_label_accent() {
         label: Some("ext-label".to_string()),
         accent: Some("#ff8800".to_string()),
         structured_content: Some(json!({"temp": 72})),
+        slots: None,
     }];
     let mut state = state_with(&snap);
     state.options.tools_expanded = true;
@@ -178,6 +179,7 @@ fn rendered_message_cell_honors_accent_title_and_label() {
         label: Some("plugin".to_string()),
         accent: Some("#00cc88".to_string()),
         structured_content: None,
+        slots: None,
     }];
     snap.messages = vec![entry(
         "m1",
@@ -214,6 +216,7 @@ fn tool_descriptor_update_changing_only_title_or_accent_invalidates_cell() {
         label: None,
         accent: Some("#112233".to_string()),
         structured_content: None,
+        slots: None,
     }];
     let mut state = state_with(&snap);
     state.handle_session_event(&event(
@@ -241,6 +244,7 @@ fn tool_descriptor_update_changing_only_title_or_accent_invalidates_cell() {
                 label: None,
                 accent: Some("#44aaee".to_string()),
                 structured_content: None,
+                slots: None,
             }],
         },
     ));

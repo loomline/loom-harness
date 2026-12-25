@@ -33,6 +33,7 @@ use crate::app::{Effect, RpcOutcome};
 use crate::error::TuiError;
 use crate::frame::FrameCoalescer;
 use crate::keymap::{KeyMap, default_keymap};
+use crate::markdown::{MarkdownTransform, MarkdownTransformPipeline};
 use crate::mouse::{MouseSettings, resolve_mouse};
 use crate::notify::{NotificationSettings, resolve_notifications};
 use crate::term::{
@@ -83,6 +84,8 @@ pub struct RunOptions {
     pub tool_renderers: ToolRendererRegistry,
     /// Host transcript item renderer registry applied to every tab.
     pub item_renderers: TranscriptItemRendererRegistry,
+    /// Display-only Markdown transforms applied in registration order.
+    pub markdown_transforms: MarkdownTransformPipeline,
 }
 
 impl RunOptions {
@@ -102,6 +105,7 @@ impl RunOptions {
             mouse: MouseSettings::default(),
             tool_renderers: ToolRendererRegistry::new(),
             item_renderers: TranscriptItemRendererRegistry::new(),
+            markdown_transforms: MarkdownTransformPipeline::new(),
         }
     }
 
@@ -168,6 +172,13 @@ impl RunOptions {
     /// Set the host transcript item renderer registry.
     pub fn with_item_renderers(mut self, renderers: TranscriptItemRendererRegistry) -> Self {
         self.item_renderers = renderers;
+        self
+    }
+
+    /// Append a bounded display-only Markdown transform applied in registration
+    /// order before rendering assistant and summary Markdown.
+    pub fn with_markdown_transform(mut self, transform: Arc<dyn MarkdownTransform>) -> Self {
+        self.markdown_transforms.push(transform);
         self
     }
 }
@@ -274,6 +285,7 @@ pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
     state.set_mouse_settings(options.mouse);
     state.set_tool_renderers(options.tool_renderers.clone());
     state.set_item_renderers(options.item_renderers.clone());
+    state.set_markdown_transforms(options.markdown_transforms.clone());
     state.set_theme_name(options.theme_name.clone());
 }
 

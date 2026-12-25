@@ -8,6 +8,7 @@
 mod adapters;
 mod bridge;
 mod bridge_ctx;
+mod custom_points;
 mod discovery;
 mod generation;
 mod hook_parse;
@@ -107,6 +108,11 @@ enum RetainedItem {
         method: String,
         required_capability: Option<String>,
         callback_key: String,
+    },
+    CustomPoint {
+        point: String,
+        callback_key: String,
+        registration: loom_core::HookRegistration,
     },
 }
 
@@ -250,6 +256,25 @@ impl LoadedVmHandlers {
                             callback_key.clone(),
                         )),
                     ));
+                }
+                RetainedItem::CustomPoint {
+                    point,
+                    callback_key,
+                    registration,
+                } => {
+                    contribution
+                        .custom_points
+                        .push(loom_ext::abi::CustomPointContribution::new(
+                            point.clone(),
+                            registration.clone(),
+                            Arc::new(custom_points::IsolatedCustomPointHandler::new(
+                                self.vm.clone(),
+                                point.clone(),
+                                callback_key.clone(),
+                                bound_scope.clone(),
+                                bound_lease.clone(),
+                            )),
+                        ));
                 }
             }
         }
@@ -538,6 +563,17 @@ impl LuaRuntimeAdapter {
                 IsolatedRegistration::CustomSlot { slot, value } => {
                     static_custom_slots.push((slot, value));
                 }
+                IsolatedRegistration::CustomPoint {
+                    point,
+                    callback_key,
+                    registration,
+                } => {
+                    retained.push(RetainedItem::CustomPoint {
+                        point,
+                        callback_key,
+                        registration,
+                    });
+                }
             }
         }
 
@@ -609,6 +645,7 @@ pub(crate) fn lua_support_matrix() -> RuntimeSupportMatrix {
         supports_rpc_methods: true,
         supports_compaction_handler: false,
         supports_mcp_servers: true,
+        supports_custom_points: true,
         unsupported_capabilities: [COMPACTION_REGISTER.to_string()].into_iter().collect(),
     }
 }

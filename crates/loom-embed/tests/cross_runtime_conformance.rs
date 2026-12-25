@@ -211,6 +211,8 @@ impl Hook for ConformanceHook {
         };
         Ok(TurnEndAction {
             items: Vec::new(),
+            entries: Vec::new(),
+            reason: None,
             control,
         })
     }
@@ -224,6 +226,8 @@ impl Hook for ConformanceHook {
         } else {
             Ok(Some(TurnEndAction {
                 items: Vec::new(),
+                entries: Vec::new(),
+                reason: Some("pending verification".to_string()),
                 control: TurnControl::ForceContinue,
             }))
         }

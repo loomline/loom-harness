@@ -573,6 +573,11 @@ function loom.register_prompt_section(spec) end
 function loom.register_mcp_server(name, config) end
 function loom.register_rpc_method(spec_or_name, handler, opts) end
 function loom.on(event, callback, opts) end
+---Subscribe to a host-registered custom gate, transform, or notify point.
+---@param point string
+---@param callback fun(payload: any): any
+---@param opts? LoomHookOptions
+function loom.on_custom(point, callback, opts) end
 function loom.append_entry(spec) end
 function loom.append_content(spec) end
 function loom.set_state(spec) end

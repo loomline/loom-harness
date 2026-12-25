@@ -78,6 +78,7 @@ async fn skill_canonical_and_collision_free_aliases_are_unified_across_listers_a
         overrides_local: false,
         aliases: Vec::new(),
         has_completions: false,
+        keybinding_hint: None,
     };
     let action_descriptor = CommandInfo {
         name: "shadowed-action".to_string(),
@@ -91,6 +92,7 @@ async fn skill_canonical_and_collision_free_aliases_are_unified_across_listers_a
         overrides_local: false,
         aliases: Vec::new(),
         has_completions: false,
+        keybinding_hint: None,
     };
 
     let hooks = RuntimeHooks::new()
@@ -458,6 +460,7 @@ async fn host_spec_alias_never_shadows_canonical_spec_or_template_and_resolves_w
             "alpha-short".to_string(),
         ],
         has_completions: false,
+        keybinding_hint: None,
     };
     let beta_spec = CommandInfo {
         name: "beta".to_string(),
@@ -471,6 +474,7 @@ async fn host_spec_alias_never_shadows_canonical_spec_or_template_and_resolves_w
         overrides_local: false,
         aliases: Vec::new(),
         has_completions: false,
+        keybinding_hint: None,
     };
 
     let hooks = RuntimeHooks::new()
@@ -618,6 +622,7 @@ async fn command_registry_matches_ascii_case_insensitively_across_all_tiers_and_
         overrides_local: false,
         aliases: Vec::new(),
         has_completions: false,
+        keybinding_hint: None,
     };
     let hooks = RuntimeHooks::new().with_command_spec(CommandSpec::handler(
         host_foo,

@@ -34,7 +34,15 @@ impl Transcript {
             }
             let renderers = &self.tool_renderers;
             let descriptors = &self.render_descriptors;
-            self.cells[next].ensure_lines(width, theme, options, renderers, descriptors);
+            let markdown_transforms = &self.markdown_transforms;
+            self.cells[next].ensure_lines(
+                width,
+                theme,
+                options,
+                renderers,
+                descriptors,
+                markdown_transforms,
+            );
             let lines = self.cells[next].cached_lines();
             if !lines.is_empty() {
                 if content {
@@ -67,8 +75,16 @@ impl Transcript {
         let mut any = has_previous_content;
         let renderers = &self.tool_renderers;
         let descriptors = &self.render_descriptors;
+        let markdown_transforms = &self.markdown_transforms;
         for cell in &mut self.cells[start..] {
-            cell.ensure_lines(width, theme, options, renderers, descriptors);
+            cell.ensure_lines(
+                width,
+                theme,
+                options,
+                renderers,
+                descriptors,
+                markdown_transforms,
+            );
             let len = cell.cached_lines().len();
             if len == 0 {
                 continue;
@@ -102,8 +118,16 @@ impl Transcript {
         let start = from_cell.min(len);
         let renderers = &self.tool_renderers;
         let descriptors = &self.render_descriptors;
+        let markdown_transforms = &self.markdown_transforms;
         for cell in &mut self.cells[start..] {
-            cell.ensure_lines(width, theme, options, renderers, descriptors);
+            cell.ensure_lines(
+                width,
+                theme,
+                options,
+                renderers,
+                descriptors,
+                markdown_transforms,
+            );
         }
 
         let mut total = 0usize;

@@ -371,6 +371,18 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
         ),
     );
     add(
+        "UiRenderSlots",
+        object(
+            &[],
+            vec![
+                ("header", string()),
+                ("summary", string()),
+                ("body", string()),
+                ("detail", string()),
+            ],
+        ),
+    );
+    add(
         "UiRenderDescriptor",
         object(
             &["extension", "kind", "custom_type", "fallback_text"],
@@ -383,6 +395,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("label", string()),
                 ("accent", string()),
                 ("structured_content", any()),
+                ("slots", reference("UiRenderSlots")),
             ],
         ),
     );

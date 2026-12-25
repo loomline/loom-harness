@@ -263,6 +263,11 @@ pub(crate) enum IsolatedRegistration {
         slot: String,
         value: JsonValue,
     },
+    CustomPoint {
+        point: String,
+        callback_key: String,
+        registration: HookRegistration,
+    },
 }
 
 pub(crate) type RouterPumpFn = Rc<
@@ -790,6 +795,58 @@ fn install_hook_registration(
             },
         )?,
     )?;
+    let st = Rc::clone(state);
+    loom.set(
+        "on_custom",
+        lua.create_function(
+            move |lua, (point, callback, opts): (Value, Value, Option<Value>)| {
+                let point = match point {
+                    Value::String(s) => s.to_string_lossy(),
+                    other => {
+                        return Err(reg_err(format!(
+                            "loom.on_custom: point name must be a string, got {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                if point.trim().is_empty() || point.trim() != point {
+                    return Err(reg_err(
+                        "loom.on_custom: point name must be non-empty without surrounding whitespace",
+                    ));
+                }
+                if loom_ext::abi::is_reserved_point_name(&point)
+                    || IsolatedHookKind::parse(&point).is_some()
+                    || IsolatedSessionMutationKind::parse(&point).is_some()
+                    || IsolatedLifecycleKind::parse(&point).is_some()
+                {
+                    return Err(reg_err(format!(
+                        "loom.on_custom: `{point}` collides with a reserved built-in hook or lifecycle event"
+                    )));
+                }
+                st.borrow().begin_registration("loom.on_custom", HOOK_REGISTER)?;
+                let func = match callback {
+                    Value::Function(f) => f,
+                    other => {
+                        return Err(reg_err(format!(
+                            "loom.on_custom `{point}`: callback must be a function, got {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                let key = st.borrow_mut().next_key("custom_point", &point);
+                let registration = parse_hook_options(&point, key.clone(), opts)?;
+                store_callback(lua, &key, func)?;
+                st.borrow_mut()
+                    .registrations
+                    .push(IsolatedRegistration::CustomPoint {
+                        point,
+                        callback_key: key,
+                        registration,
+                    });
+                Ok(())
+            },
+        )?,
+    )?;
     Ok(())
 }
 
@@ -823,6 +880,7 @@ fn install_command_registration(
                 hidden: optional_bool(&table, "hidden", &context)?,
                 overrides_local: optional_bool(&table, "overrides_local", &context)?,
                 has_completions,
+                keybinding_hint: None,
             };
             let execute = required_function(&table, "execute", &context)?;
             let callback_key = st.borrow_mut().next_key("command", &name);

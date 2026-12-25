@@ -294,6 +294,7 @@ fn extension_command_info(
         overrides_local: spec.overrides_local,
         aliases: Vec::new(),
         has_completions,
+        keybinding_hint: spec.keybinding_hint.clone(),
     }
 }
 
@@ -310,6 +311,7 @@ fn stateless_command_info(name: impl Into<String>, description: &str) -> Command
         overrides_local: false,
         aliases: Vec::new(),
         has_completions: false,
+        keybinding_hint: None,
     }
 }
 
@@ -327,6 +329,7 @@ fn mcp_command_info() -> CommandInfo {
         overrides_local: false,
         aliases: Vec::new(),
         has_completions: false,
+        keybinding_hint: None,
     }
 }
 
@@ -343,6 +346,7 @@ fn template_command_info(template: &PromptTemplate) -> CommandInfo {
         overrides_local: false,
         aliases: Vec::new(),
         has_completions: false,
+        keybinding_hint: None,
     }
 }
 
@@ -460,6 +464,7 @@ impl CommandRegistry {
                         overrides_local: false,
                         aliases: Vec::new(),
                         has_completions: false,
+                        keybinding_hint: None,
                     });
                     pending_skill_aliases.push((idx, skill.name.clone()));
                 }

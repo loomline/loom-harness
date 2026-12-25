@@ -55,6 +55,7 @@ fn collab_app() -> AppState {
             overrides_local: true,
             aliases: Vec::new(),
             has_completions: false,
+            keybinding_hint: None,
         },
         CommandInfo {
             name: "artifacts".to_string(),
@@ -68,6 +69,7 @@ fn collab_app() -> AppState {
             overrides_local: true,
             aliases: Vec::new(),
             has_completions: false,
+            keybinding_hint: None,
         },
     ]);
     app

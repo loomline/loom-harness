@@ -276,15 +276,27 @@ pub(crate) fn cell_search_text(cell: &Cell) -> String {
             )
         }
         CellKind::Rendered {
-            title, label, text, ..
-        } => join_nonempty(
-            [
-                title.as_deref().unwrap_or_default(),
-                label.as_deref().unwrap_or_default(),
-                text.as_str(),
-            ]
-            .into_iter(),
-        ),
+            title,
+            label,
+            text,
+            slots,
+            ..
+        } => {
+            let slot_header = slots.as_ref().and_then(|s| s.header.as_deref());
+            let slot_summary = slots.as_ref().and_then(|s| s.summary.as_deref());
+            let slot_body = slots.as_ref().and_then(|s| s.body.as_deref());
+            let slot_detail = slots.as_ref().and_then(|s| s.detail.as_deref());
+            join_nonempty(
+                [
+                    slot_header.or(title.as_deref()).unwrap_or_default(),
+                    label.as_deref().unwrap_or_default(),
+                    slot_summary.unwrap_or_default(),
+                    slot_body.unwrap_or(text.as_str()),
+                    slot_detail.unwrap_or_default(),
+                ]
+                .into_iter(),
+            )
+        }
         CellKind::CompactionSummary { text, .. } | CellKind::BranchSummary { text, .. } => {
             text.clone()
         }

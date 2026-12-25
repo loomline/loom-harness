@@ -412,7 +412,9 @@ impl CompositeExtensionHost {
         }
 
         // Enforce all contribution capabilities, data-plane hook capabilities,
-        // and adapter support-matrix rules centrally across all adapters.
+        // custom point registry/capability rules, and adapter support-matrix
+        // rules centrally across all adapters.
+        let custom_points_snapshot = self.custom_points_snapshot();
         let mut validated_entries = Vec::with_capacity(new_contributions.entries.len());
         let mut rejected_extension_ids = BTreeSet::new();
         for mut entry in new_contributions.entries.drain(..) {
@@ -447,7 +449,17 @@ impl CompositeExtensionHost {
                 &entry,
                 grants,
                 &support_matrix,
-            ) {
+            )
+            .and_then(|()| {
+                crate::custom_points::validate_custom_point_registry(
+                    &entry.extension_id,
+                    &runtime_kind,
+                    &entry,
+                    grants,
+                    &support_matrix,
+                    &custom_points_snapshot,
+                )
+            }) {
                 rejected_extension_ids.insert(entry.extension_id.clone());
                 new_errors.push(err);
                 continue;
@@ -653,6 +665,7 @@ impl CompositeExtensionHost {
             load_errors: load_errors.clone(),
             extension_infos,
             extension_leases,
+            fired_once_custom_points: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             rpc_seq: std::sync::atomic::AtomicU64::new(1),
         });
 

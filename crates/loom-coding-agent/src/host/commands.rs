@@ -306,6 +306,7 @@ pub(crate) fn coding_command_specs(
             overrides_local: false,
             aliases: Vec::new(),
             has_completions: false,
+            keybinding_hint: None,
         };
         specs.push(CommandSpec::handler(
             descriptor,

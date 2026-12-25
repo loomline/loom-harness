@@ -411,6 +411,13 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
         ),
     );
     add(
+        "KeybindingHint",
+        object(
+            &["chord"],
+            vec![("chord", string()), ("description", string())],
+        ),
+    );
+    add(
         "CommandInfo",
         object(
             &["name"],
@@ -429,6 +436,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("overrides_local", boolean()),
                 ("aliases", array(string())),
                 ("has_completions", boolean()),
+                ("keybinding_hint", reference("KeybindingHint")),
             ],
         ),
     );

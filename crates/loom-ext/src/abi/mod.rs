@@ -19,6 +19,7 @@
 pub mod adapter;
 pub mod capability;
 pub mod contribution;
+pub mod custom_points;
 pub mod manifest;
 pub mod origin;
 pub mod policy;
@@ -58,6 +59,11 @@ pub use contribution::{
     clamp_command_completion_text, sanitize_command_completion_items,
     validate_tool_read_only_consistency,
 };
+pub use custom_points::{
+    AbiCustomPointHandler, CompiledSchema, CustomPointContribution, CustomPointDescriptor,
+    CustomPointKind, CustomPointOutcome, RESERVED_BUILTIN_EVENT_NAMES, is_reserved_point_name,
+};
+pub use loom_ui_contract::KeybindingHint;
 pub use manifest::{
     ABI_API_VERSION, AbiManifest, ApiVersionRange, DependencySpec, HOST_VERSION, HostCompatibility,
     PackageMetadata, parse_abi_manifest_toml, topological_abi_extension_order, validate_config,

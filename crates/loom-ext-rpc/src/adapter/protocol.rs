@@ -186,6 +186,8 @@ pub struct AbiCommandDescriptor {
     pub overrides_local: bool,
     #[serde(default)]
     pub has_completions: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keybinding_hint: Option<loom_ext::KeybindingHint>,
 }
 
 impl AbiCommandDescriptor {
@@ -206,6 +208,7 @@ impl AbiCommandDescriptor {
             hidden: self.hidden,
             overrides_local: self.overrides_local,
             has_completions: self.has_completions,
+            keybinding_hint: self.keybinding_hint.clone(),
         }
     }
 }
@@ -294,6 +297,97 @@ impl RpcMcpServerSpec {
     }
 }
 
+/// Custom point subscription descriptor accepted as either a bare point name
+/// or an object carrying stage/once/timeout metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RpcCustomPointDescriptor {
+    Name(String),
+    Object {
+        point: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        handler_id: Option<String>,
+        #[serde(default)]
+        stage: Option<i32>,
+        #[serde(default)]
+        once: bool,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+}
+
+impl RpcCustomPointDescriptor {
+    pub(crate) fn point_name(&self) -> &str {
+        match self {
+            Self::Name(point) => point,
+            Self::Object { point, .. } => point,
+        }
+    }
+
+    pub(crate) fn handler_id(&self) -> Option<&str> {
+        match self {
+            Self::Name(_) => None,
+            Self::Object { handler_id, .. } => handler_id.as_deref(),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let point = self.point_name();
+        if point.trim().is_empty() || point.trim() != point {
+            return Err(
+                "custom point descriptor `point` must be non-empty without surrounding whitespace"
+                    .to_string(),
+            );
+        }
+        if loom_ext::abi::is_reserved_point_name(point) {
+            return Err(format!(
+                "custom point `{point}` collides with a reserved built-in hook or lifecycle event"
+            ));
+        }
+        if let Self::Object {
+            timeout_ms: Some(0),
+            ..
+        } = self
+        {
+            return Err(format!(
+                "custom point `{point}` `timeout_ms` must be greater than 0"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn to_registration(
+        &self,
+        extension_id: &str,
+        index: usize,
+    ) -> loom_core::HookRegistration {
+        match self {
+            Self::Name(point) => loom_core::HookRegistration::new(format!(
+                "{extension_id}:custom_point:{point}:{index}"
+            )),
+            Self::Object {
+                point,
+                name,
+                stage,
+                once,
+                timeout_ms,
+                ..
+            } => loom_core::HookRegistration {
+                name: name
+                    .clone()
+                    .unwrap_or_else(|| format!("{extension_id}:custom_point:{point}:{index}")),
+                stage: stage.unwrap_or(0),
+                once: *once,
+                timeout: timeout_ms.map(std::time::Duration::from_millis),
+                scope: None,
+                point: None,
+            },
+        }
+    }
+}
+
 /// Result returned by a plugin from the ABI `initialize` request.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -305,6 +399,8 @@ pub struct AbiInitializeResult {
     pub commands: Vec<AbiCommandDescriptor>,
     pub events: Vec<String>,
     pub hooks: Vec<RpcHookDescriptor>,
+    #[serde(default)]
+    pub custom_points: Vec<RpcCustomPointDescriptor>,
     pub middlewares: Vec<MiddlewareDescriptor>,
     pub providers: Vec<RpcProviderDescriptor>,
     pub subagents: Vec<Value>,
@@ -356,6 +452,14 @@ impl AbiInitializeResult {
         for hook in &self.hooks {
             hook.validate()
                 .map_err(|msg| invalid_init(extension_id, msg))?;
+        }
+        for custom in &self.custom_points {
+            custom
+                .validate()
+                .map_err(|msg| invalid_init(extension_id, msg))?;
+        }
+        if !self.custom_points.is_empty() && !granted.contains(HOOK_REGISTER) {
+            return Err(missing_cap(extension_id, HOOK_REGISTER));
         }
         for provider in &self.providers {
             provider

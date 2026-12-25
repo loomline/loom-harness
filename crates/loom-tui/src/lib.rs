@@ -74,7 +74,10 @@ pub use keymap_config::{
     KeyParseError, KeymapConfigError, KeymapSettings, KeymapValue, is_reserved_key, key_label,
     keymap_report, parse_key, resolve_keymap,
 };
-pub use markdown::{MarkdownCache, render_markdown};
+pub use markdown::{
+    MAX_MARKDOWN_TRANSFORM_BYTES, MarkdownCache, MarkdownTransform, MarkdownTransformPipeline,
+    render_markdown,
+};
 pub use mentions::{
     DmRoute, MentionEntry, MentionRow, MentionSection, TriggerState, resolve_dm_route,
 };

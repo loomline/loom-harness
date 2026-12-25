@@ -88,7 +88,7 @@ impl fmt::Display for Context {
 }
 
 /// Result of a binding entry: run an action or explicitly unbind the key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BindingTarget {
     /// Run the bound action.
     Action(Action),
@@ -97,7 +97,7 @@ pub enum BindingTarget {
 }
 
 /// One keymap entry: context, single key combination, and target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyBinding {
     /// Scope in which the key is matched.
     pub context: Context,
@@ -109,7 +109,7 @@ pub struct KeyBinding {
 
 impl KeyBinding {
     /// Bind `key` in `context` to `action`.
-    pub const fn action(context: Context, key: KeyStroke, action: Action) -> Self {
+    pub fn action(context: Context, key: KeyStroke, action: Action) -> Self {
         Self {
             context,
             key,
@@ -118,7 +118,7 @@ impl KeyBinding {
     }
 
     /// Explicitly unbind `key` in `context`.
-    pub const fn unbind(context: Context, key: KeyStroke) -> Self {
+    pub fn unbind(context: Context, key: KeyStroke) -> Self {
         Self {
             context,
             key,
@@ -182,9 +182,14 @@ impl std::error::Error for KeymapError {}
 /// A keymap can hold several bindings for one action (for example aliases) and
 /// explicit [`BindingTarget::Unbind`] entries that shadow lower-precedence
 /// contexts. Bindings are kept unique per scope+key after validation.
+///
+/// Extension-advertised keybinding hints live in a secondary map that can never
+/// override user-configured bindings, default bindings, explicit unbind
+/// tombstones, or reserved/navigation keys.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KeyMap {
     bindings: Vec<KeyBinding>,
+    extension_hints: Vec<(KeyStroke, String)>,
 }
 
 impl KeyMap {
@@ -219,7 +224,10 @@ impl KeyMap {
                 .cmp(&b.context.precedence())
                 .then_with(|| key_label(a.key).cmp(&key_label(b.key)))
         });
-        Ok(Self { bindings: unique })
+        Ok(Self {
+            bindings: unique,
+            extension_hints: Vec::new(),
+        })
     }
 
     /// Check for scope+key combinations bound to multiple targets.
@@ -233,10 +241,10 @@ impl KeyMap {
                 .iter_mut()
                 .find(|(context, key, _)| *context == binding.context && *key == binding.key)
             {
-                targets.insert(binding.target);
+                targets.insert(binding.target.clone());
             } else {
                 let mut targets = BTreeSet::new();
-                targets.insert(binding.target);
+                targets.insert(binding.target.clone());
                 groups.push((binding.context, binding.key, targets));
             }
         }
@@ -286,7 +294,7 @@ impl KeyMap {
             if existing.target == binding.target {
                 return Ok(());
             }
-            let targets = [existing.target, binding.target]
+            let targets = [existing.target.clone(), binding.target]
                 .into_iter()
                 .collect::<BTreeSet<_>>()
                 .into_iter()
@@ -313,8 +321,7 @@ impl KeyMap {
             .iter_mut()
             .find(|item| item.context == context && item.key == key)
         {
-            let previous = existing.target;
-            existing.target = target;
+            let previous = std::mem::replace(&mut existing.target, target);
             return Some(previous);
         }
         self.bindings.push(KeyBinding {
@@ -350,7 +357,7 @@ impl KeyMap {
         action: Action,
     ) -> impl Iterator<Item = &'a KeyBinding> + 'a {
         self.bindings.iter().filter(move |binding| {
-            matches!(binding.target, BindingTarget::Action(bound) if bound == action)
+            matches!(&binding.target, BindingTarget::Action(bound) if *bound == action)
         })
     }
 
@@ -369,7 +376,7 @@ impl KeyMap {
         self.bindings
             .iter()
             .find(|binding| binding.context == context && binding.key == key)
-            .map(|binding| binding.target)
+            .map(|binding| binding.target.clone())
     }
 
     /// Action bound at `context`+`key`; explicit unbinders return `None`.
@@ -380,10 +387,48 @@ impl KeyMap {
         }
     }
 
+    /// Register an advisory extension keybinding hint for `command`.
+    ///
+    /// Returns `false` without mutating when `command` is blank, `key` is
+    /// reserved/built-in navigation, `key` is already bound (including explicit
+    /// unbind tombstones) in any context, or an earlier extension hint already
+    /// claimed `key`.
+    pub fn register_extension_hint(&mut self, key: KeyStroke, command: impl Into<String>) -> bool {
+        let command = command.into();
+        let trimmed = command.trim();
+        if trimmed.is_empty() || is_protected_hint_key(key) {
+            return false;
+        }
+        if self.bindings.iter().any(|binding| binding.key == key) {
+            return false;
+        }
+        if self
+            .extension_hints
+            .iter()
+            .any(|(existing, _)| *existing == key)
+        {
+            return false;
+        }
+        self.extension_hints.push((key, trimmed.to_string()));
+        true
+    }
+
+    /// Remove all advisory extension keybinding hints.
+    pub fn clear_extension_hints(&mut self) {
+        self.extension_hints.clear();
+    }
+
+    /// Registered advisory extension keybinding hints in registration order.
+    pub fn extension_hints(&self) -> &[(KeyStroke, String)] {
+        &self.extension_hints
+    }
+
     /// Resolve `key` across `active_contexts` by context precedence.
     ///
     /// The first active context with an entry for `key` decides the result.
-    /// An explicit unbind returns `None` and stops fallthrough.
+    /// An explicit unbind returns `None` and stops fallthrough. Advisory
+    /// extension hints are consulted only as a last resort when
+    /// `active_contexts` contains [`Context::Global`] and no binding matched.
     pub fn resolve(&self, active_contexts: &[Context], key: KeyStroke) -> Option<Action> {
         for context in Context::RESOLUTION_ORDER {
             if !active_contexts.contains(&context) {
@@ -395,8 +440,43 @@ impl KeyMap {
                 None => {}
             }
         }
+        if active_contexts.contains(&Context::Global)
+            && !is_protected_hint_key(key)
+            && !self.bindings.iter().any(|binding| binding.key == key)
+            && let Some((_, command)) = self
+                .extension_hints
+                .iter()
+                .find(|(hint_key, _)| *hint_key == key)
+        {
+            return Some(Action::RunCommand(command.clone()));
+        }
         None
     }
+}
+
+/// Keys that advisory extension hints may never claim.
+fn is_protected_hint_key(key: KeyStroke) -> bool {
+    if crate::keymap_config::is_reserved_key(key) {
+        return true;
+    }
+    matches!(
+        key.code,
+        KeyCode::Esc
+            | KeyCode::Enter
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+    )
 }
 
 /// Built-in default bindings.

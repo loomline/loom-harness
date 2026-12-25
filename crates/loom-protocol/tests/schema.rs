@@ -149,6 +149,7 @@ fn sample_render_descriptor() -> UiRenderDescriptor {
         label: Some("Label".to_string()),
         accent: Some("blue".to_string()),
         structured_content: Some(json!({ "a": 1 })),
+        slots: None,
     }
 }
 
@@ -613,6 +614,7 @@ fn command_descriptor_output_action_fields_match_schema() {
         overrides_local: true,
         aliases: vec!["review".into()],
         has_completions: false,
+        keybinding_hint: None,
     };
     let value = serde_json::to_value(&command).unwrap();
     assert_eq!(value["output_action"], "submit_to_model");

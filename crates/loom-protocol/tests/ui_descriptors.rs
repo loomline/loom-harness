@@ -26,6 +26,7 @@ fn render_descriptor() -> UiRenderDescriptor {
         label: None,
         accent: Some("accent".into()),
         structured_content: Some(json!({"rows": [1, 2, 3]})),
+        slots: None,
     }
 }
 

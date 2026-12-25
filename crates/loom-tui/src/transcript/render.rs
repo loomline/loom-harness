@@ -3,9 +3,13 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::markdown::MarkdownCache;
+use loom_protocol::ui_descriptors::UiRenderSlots;
+
+use crate::markdown::{MarkdownCache, MarkdownTransformPipeline};
 use crate::theme::{Theme, parse_color};
-use crate::tool::{ToolRenderer, ToolRendererRegistry, ToolStatus, ToolView, render_tool_with};
+use crate::tool::{
+    ToolRenderer, ToolRendererRegistry, ToolStatus, ToolView, metadata_lines, render_tool_with,
+};
 use crate::width::{display_width, sanitize_text, truncate_to_width, wrap_line, wrap_text};
 
 use super::descriptors::{RenderDescriptorMap, tool_render_descriptor};
@@ -14,6 +18,7 @@ use super::{AssistantPart, CellKind, NoticeLevel, RenderOptions, Transcript, Tra
 const COMPACTION_HEADER: &str = "── compaction summary ──";
 const BRANCH_HEADER: &str = "── branch summary ──";
 const PROGRESS_LINE_CAP: usize = 3;
+const MAX_STRUCTURED_CONTENT_PREVIEW_BYTES: usize = 1024;
 
 struct ToolFields<'a> {
     name: &'a str,
@@ -35,11 +40,12 @@ pub(crate) fn render_cell(
     options: RenderOptions,
     renderers: &ToolRendererRegistry,
     descriptors: &RenderDescriptorMap,
+    markdown_transforms: &MarkdownTransformPipeline,
 ) -> Vec<Line<'static>> {
     match kind {
         CellKind::User { text, attachments } => render_user(text, attachments, width, theme),
         CellKind::Assistant { parts, markdown } => {
-            render_assistant(parts, markdown, width, theme, options)
+            render_assistant(parts, markdown, width, theme, options, markdown_transforms)
         }
         CellKind::Tool {
             name,
@@ -66,28 +72,81 @@ pub(crate) fn render_cell(
                 structured_output: structured_output.as_ref(),
             };
             let renderer = renderers.resolve(name);
-            let mut lines =
-                render_tool_lines(&fields, options.tools_expanded, theme, width, renderer);
             let descriptor = tool_render_descriptor(name, descriptors);
+            let slots = descriptor.and_then(|desc| desc.slots.as_ref());
+            let mut lines = if let Some(slots) = slots {
+                render_tool_lines_with_slots(
+                    &fields,
+                    slots,
+                    descriptor.and_then(|desc| desc.structured_content.as_ref()),
+                    descriptor.and_then(|desc| desc.accent.as_deref()),
+                    options.tools_expanded,
+                    theme,
+                    width,
+                    renderer,
+                )
+            } else {
+                render_tool_lines(&fields, options.tools_expanded, theme, width, renderer)
+            };
             let fallback = descriptor
                 .map(|desc| desc.fallback_text.as_str())
                 .or(render_text.as_deref());
             let title = descriptor.and_then(|desc| desc.title.as_deref());
             let label = descriptor.and_then(|desc| desc.label.as_deref());
             let accent = descriptor.and_then(|desc| desc.accent.as_deref());
-            if let Some(text) = fallback {
-                let extra =
-                    render_tool_descriptor_overlay(text, title, label, accent, width, theme);
-                lines.extend(extra);
+            let desc_structured = descriptor.and_then(|desc| desc.structured_content.as_ref());
+            if slots.is_none() {
+                if let Some(text) = fallback {
+                    let display_body = if text.trim().is_empty() {
+                        desc_structured
+                            .and_then(format_structured_content_plain)
+                            .unwrap_or_default()
+                    } else {
+                        text.to_string()
+                    };
+                    let extra = render_tool_descriptor_overlay(
+                        &display_body,
+                        title,
+                        label,
+                        accent,
+                        width,
+                        theme,
+                    );
+                    lines.extend(extra);
+                }
+                if options.tools_expanded
+                    && let Some(preview) = desc_structured.and_then(format_structured_content_plain)
+                    && fallback.is_some_and(|text| !text.trim().is_empty())
+                {
+                    let extra = render_tool_descriptor_overlay(
+                        &preview,
+                        None,
+                        Some("detail"),
+                        accent,
+                        width,
+                        theme,
+                    );
+                    lines.extend(extra);
+                }
             }
             lines
         }
-        CellKind::CompactionSummary { text, markdown } => {
-            render_summary(COMPACTION_HEADER, text, markdown, width, theme)
-        }
-        CellKind::BranchSummary { text, markdown } => {
-            render_summary(BRANCH_HEADER, text, markdown, width, theme)
-        }
+        CellKind::CompactionSummary { text, markdown } => render_summary(
+            COMPACTION_HEADER,
+            text,
+            markdown,
+            width,
+            theme,
+            markdown_transforms,
+        ),
+        CellKind::BranchSummary { text, markdown } => render_summary(
+            BRANCH_HEADER,
+            text,
+            markdown,
+            width,
+            theme,
+            markdown_transforms,
+        ),
         CellKind::CustomItem {
             header, meta, text, ..
         } => render_custom_item(header, meta, text, width, theme),
@@ -98,12 +157,17 @@ pub(crate) fn render_cell(
             label,
             accent,
             text,
+            structured_content,
+            slots,
             ..
-        } => render_descriptor_fallback(
+        } => render_descriptor_with_slots(
             text,
             title.as_deref(),
             label.as_deref(),
             accent.as_deref(),
+            structured_content.as_ref(),
+            slots.as_ref(),
+            options.tools_expanded,
             width,
             theme,
         ),
@@ -119,6 +183,219 @@ fn resolve_accent_style(accent: Option<&str>, theme: &Theme) -> Style {
         return Style::default().fg(color).add_modifier(Modifier::BOLD);
     }
     crate::view::subsessions::map_semantic_color(Some(token), theme)
+}
+
+/// Format structured JSON content as a safe, bounded, sanitized plain-text
+/// representation for clients that do not execute rich structured widgets.
+fn format_structured_content_plain(value: &serde_json::Value) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    let raw = serde_json::to_string_pretty(value)
+        .or_else(|_| serde_json::to_string(value))
+        .ok()?;
+    let sanitized = sanitize_text(&raw);
+    if sanitized.trim().is_empty() {
+        return None;
+    }
+    if sanitized.len() <= MAX_STRUCTURED_CONTENT_PREVIEW_BYTES {
+        return Some(sanitized);
+    }
+    let mut end = MAX_STRUCTURED_CONTENT_PREVIEW_BYTES;
+    while end > 0 && !sanitized.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}…", &sanitized[..end]))
+}
+
+fn non_blank_slot(slot: Option<&str>) -> Option<&str> {
+    slot.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// Render a declarative render descriptor merging populated `slots` over the
+/// title/label/fallback/structured_content defaults.
+#[allow(clippy::too_many_arguments)]
+fn render_descriptor_with_slots(
+    fallback_text: &str,
+    title: Option<&str>,
+    label: Option<&str>,
+    accent: Option<&str>,
+    structured_content: Option<&serde_json::Value>,
+    slots: Option<&UiRenderSlots>,
+    expanded: bool,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let slot_header = slots.and_then(|s| non_blank_slot(s.header.as_deref()));
+    let slot_summary = slots.and_then(|s| non_blank_slot(s.summary.as_deref()));
+    let slot_body = slots.and_then(|s| non_blank_slot(s.body.as_deref()));
+    let slot_detail = slots.and_then(|s| non_blank_slot(s.detail.as_deref()));
+
+    let structured_preview = structured_content.and_then(format_structured_content_plain);
+    let effective_title = slot_header.or(title);
+    let effective_body = if let Some(body) = slot_body {
+        body.to_string()
+    } else if !fallback_text.trim().is_empty() {
+        fallback_text.to_string()
+    } else {
+        structured_preview.clone().unwrap_or_default()
+    };
+
+    let accent_style = resolve_accent_style(accent, theme);
+    let has_accent = accent.is_some_and(|value| !value.trim().is_empty());
+    let mut out = render_descriptor_fallback("", effective_title, label, accent, width, theme);
+    if let Some(summary) = slot_summary {
+        let cleaned = sanitize_text(summary);
+        let spans = vec![Span::styled(cleaned, theme.dim)];
+        if has_accent {
+            out.extend(emit_prefixed(spans, "┃ ", "┃ ", accent_style, width));
+        } else {
+            out.extend(wrap_line(Line::from(spans), width));
+        }
+    }
+    if !effective_body.trim().is_empty() {
+        let cleaned = sanitize_text(&effective_body);
+        let spans = vec![Span::styled(cleaned, theme.assistant)];
+        if has_accent {
+            out.extend(emit_prefixed(spans, "┃ ", "┃ ", accent_style, width));
+        } else {
+            out.extend(wrap_line(Line::from(spans), width));
+        }
+    }
+    let detail_text = if let Some(detail) = slot_detail {
+        Some(detail.to_string())
+    } else if expanded && (slot_body.is_some() || !fallback_text.trim().is_empty()) {
+        structured_preview
+    } else {
+        None
+    };
+    if let Some(detail) = detail_text {
+        let cleaned = sanitize_text(&detail);
+        if !cleaned.trim().is_empty() {
+            let spans = vec![Span::styled(cleaned, theme.dim)];
+            if has_accent {
+                out.extend(emit_prefixed(spans, "┃ ", "┃ ", accent_style, width));
+            } else {
+                out.extend(wrap_line(Line::from(spans), width));
+            }
+        }
+    }
+    out
+}
+
+/// Render a tool cell merging populated descriptor slots with default tool
+/// chrome so omitted status marker, header, output, or duration stay intact.
+#[allow(clippy::too_many_arguments)]
+fn render_tool_lines_with_slots(
+    fields: &ToolFields<'_>,
+    slots: &UiRenderSlots,
+    structured_content: Option<&serde_json::Value>,
+    accent: Option<&str>,
+    expanded: bool,
+    theme: &Theme,
+    width: usize,
+    renderer: &dyn ToolRenderer,
+) -> Vec<Line<'static>> {
+    let (marker, marker_style) = match (fields.status, fields.is_error) {
+        (ToolStatus::Running, _) => ("… ", theme.dim),
+        (ToolStatus::Done, false) => ("✓ ", theme.success),
+        (ToolStatus::Done, true) => ("✗ ", theme.error),
+    };
+    let output = if fields.output.is_empty() && fields.status == ToolStatus::Running {
+        None
+    } else {
+        Some(fields.output)
+    };
+    let view = ToolView {
+        name: fields.name,
+        arguments: fields.arguments,
+        status: fields.status,
+        output,
+        is_error: fields.is_error,
+        duration_ms: fields.duration_ms,
+        truncated: fields.truncated,
+        structured_output: fields.structured_output,
+    };
+    let inner = width.saturating_sub(2).max(1);
+    let accent_style = resolve_accent_style(accent, theme);
+    let has_accent = accent.is_some_and(|value| !value.trim().is_empty());
+
+    let mut rendered = Vec::new();
+    if let Some(header) = non_blank_slot(slots.header.as_deref()) {
+        let style = if has_accent { accent_style } else { theme.tool };
+        rendered.extend(wrap_line(
+            Line::from(Span::styled(sanitize_text(header), style)),
+            inner,
+        ));
+    } else {
+        rendered.extend(renderer.render_header(fields.name, fields.arguments, theme, inner));
+    }
+
+    if let Some(summary) = non_blank_slot(slots.summary.as_deref()) {
+        rendered.extend(wrap_line(
+            Line::from(Span::styled(sanitize_text(summary), theme.dim)),
+            inner,
+        ));
+    }
+
+    if let Some(body) = non_blank_slot(slots.body.as_deref()) {
+        let body_style = if fields.is_error {
+            theme.error
+        } else {
+            theme.assistant
+        };
+        rendered.extend(wrap_line(
+            Line::from(Span::styled(sanitize_text(body), body_style)),
+            inner,
+        ));
+        if let Some(meta) = metadata_lines(fields.is_error, fields.duration_ms, theme, inner) {
+            rendered.extend(meta);
+        }
+    } else {
+        rendered.extend(renderer.render_output(&view, expanded, theme, inner));
+    }
+
+    if let Some(progress) = fields.progress {
+        rendered.extend(render_progress(progress, inner, theme));
+    }
+
+    if expanded {
+        if let Some(detail) = non_blank_slot(slots.detail.as_deref()) {
+            rendered.extend(wrap_line(
+                Line::from(Span::styled(sanitize_text(detail), theme.dim)),
+                inner,
+            ));
+        } else if let Some(preview) = structured_content.and_then(format_structured_content_plain) {
+            rendered.extend(wrap_line(
+                Line::from(Span::styled(preview, theme.dim)),
+                inner,
+            ));
+        }
+    }
+
+    if rendered.is_empty() {
+        return vec![Line::from(Span::styled(marker.to_string(), marker_style))];
+    }
+    if width.saturating_sub(2) <= 1 {
+        let marker_text = truncate_to_width(marker, width).to_string();
+        let mut out = vec![Line::from(Span::styled(marker_text, marker_style))];
+        out.extend(rendered);
+        return out;
+    }
+    let mut out = Vec::with_capacity(rendered.len());
+    for (index, mut line) in rendered.into_iter().enumerate() {
+        let prefix = if index == 0 {
+            Span::styled(marker.to_string(), marker_style)
+        } else {
+            Span::raw("  ")
+        };
+        let mut spans = Vec::with_capacity(line.spans.len() + 1);
+        spans.push(prefix);
+        spans.extend(line.spans);
+        line.spans = spans;
+        out.push(line);
+    }
+    out
 }
 
 /// Render the plain-text fallback of a declarative render descriptor.
@@ -303,6 +580,7 @@ fn render_assistant(
     width: usize,
     theme: &Theme,
     options: RenderOptions,
+    markdown_transforms: &MarkdownTransformPipeline,
 ) -> Vec<Line<'static>> {
     let mut chunks: Vec<Vec<Line<'static>>> = Vec::new();
     for part in parts {
@@ -311,7 +589,8 @@ fn render_assistant(
                 if text.trim().is_empty() {
                     Vec::new()
                 } else {
-                    markdown.render(text, width, theme)
+                    let transformed = markdown_transforms.apply(text);
+                    markdown.render(&transformed, width, theme)
                 }
             }
             AssistantPart::Thinking(thinking) => {
@@ -436,11 +715,13 @@ fn render_summary(
     markdown: &mut MarkdownCache,
     width: usize,
     theme: &Theme,
+    markdown_transforms: &MarkdownTransformPipeline,
 ) -> Vec<Line<'static>> {
     let header_line = Line::from(Span::styled(header.to_string(), theme.dim)).style(theme.dim);
     let mut out = wrap_line(header_line, width);
     if !text.trim().is_empty() {
-        let summary = markdown.render(text, width, theme);
+        let transformed = markdown_transforms.apply(text);
+        let summary = markdown.render(&transformed, width, theme);
         if !summary.is_empty() {
             out.extend(summary);
         }
@@ -590,8 +871,16 @@ impl Transcript {
         let width = width.max(1);
         let renderers = &self.tool_renderers;
         let descriptors = &self.render_descriptors;
+        let markdown_transforms = &self.markdown_transforms;
         for cell in &mut self.cells {
-            cell.ensure_lines(width, theme, options, renderers, descriptors);
+            cell.ensure_lines(
+                width,
+                theme,
+                options,
+                renderers,
+                descriptors,
+                markdown_transforms,
+            );
         }
 
         let mut total = 0usize;

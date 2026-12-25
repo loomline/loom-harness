@@ -44,6 +44,7 @@ fn command_constructors_and_protocol_conversion() {
         overrides_local: false,
         aliases: vec!["rev".to_string()],
         has_completions: false,
+        keybinding_hint: None,
     };
     let converted = SlashCommand::from_info(&info);
     assert_eq!(converted.name, "review");

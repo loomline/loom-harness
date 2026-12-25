@@ -54,6 +54,7 @@ fn sample_render_descriptor() -> UiRenderDescriptor {
         label: None,
         accent: Some("green".to_string()),
         structured_content: Some(json!({ "step": 1 })),
+        slots: None,
     }
 }
 

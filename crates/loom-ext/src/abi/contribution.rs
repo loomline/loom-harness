@@ -12,9 +12,11 @@ use loom_core::{
     CancellationToken, CompactionTrigger, Hook, HookPoint, HookRegistration, LoomError, Message,
     Middleware, ModelProvider, PromptSection, Tool, ToolGroup, ToolOrigin,
 };
+use loom_ui_contract::KeybindingHint;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::abi::custom_points::CustomPointContribution;
 use crate::abi::origin::ExtensionOrigin;
 use crate::abi::scope::AbiExecutionScope;
 use crate::abi::service::{InputAdmissionPredicate, ServiceHandler};
@@ -234,6 +236,8 @@ pub struct RichCommandSpec {
     pub overrides_local: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_completions: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keybinding_hint: Option<KeybindingHint>,
 }
 
 impl RichCommandSpec {
@@ -247,6 +251,7 @@ impl RichCommandSpec {
             hidden: false,
             overrides_local: false,
             has_completions: false,
+            keybinding_hint: None,
         }
     }
 }
@@ -568,6 +573,7 @@ pub struct ExtensionContribution {
     pub session_mutations: Vec<(String, Arc<dyn AbiSessionMutationHandler>)>,
     pub resource_discovery_hooks: Vec<Arc<dyn AbiResourceDiscoveryHook>>,
     pub compaction_handler: Option<Arc<dyn AbiCompactionHandler>>,
+    pub custom_points: Vec<CustomPointContribution>,
     pub custom_slots: BTreeMap<String, Vec<Value>>,
 }
 
@@ -591,6 +597,7 @@ impl ExtensionContribution {
             session_mutations: Vec::new(),
             resource_discovery_hooks: Vec::new(),
             compaction_handler: None,
+            custom_points: Vec::new(),
             custom_slots: BTreeMap::new(),
         }
     }
@@ -660,6 +667,14 @@ impl ExtensionContribution {
             if rpc.method.trim().is_empty() {
                 return Err(LoomError::config(format!(
                     "extension `{}` registered an RPC method with an empty name",
+                    self.extension_id
+                )));
+            }
+        }
+        for custom in &self.custom_points {
+            if custom.point.trim().is_empty() {
+                return Err(LoomError::config(format!(
+                    "extension `{}` registered a custom point handler with an empty point name",
                     self.extension_id
                 )));
             }
@@ -792,6 +807,15 @@ impl ExtensionContributionSet {
                 .compaction_handler
                 .as_ref()
                 .map(|handler| (entry.extension_id.as_str(), handler))
+        })
+    }
+
+    pub fn custom_points(&self) -> impl Iterator<Item = (&str, &CustomPointContribution)> {
+        self.entries.iter().flat_map(|entry| {
+            entry
+                .custom_points
+                .iter()
+                .map(move |cp| (entry.extension_id.as_str(), cp))
         })
     }
 

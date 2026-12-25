@@ -11,13 +11,13 @@ use serde_json::Value as JsonValue;
 use crate::ui::to_loom_error;
 
 pub use loom_ui_contract::{
-    ClientUiCapabilities, MAX_UI_CSP_ENTRIES, MAX_UI_CSP_ORIGIN_BYTES, MAX_UI_DESCRIPTOR_BYTES,
-    MAX_UI_DESCRIPTORS, MAX_UI_RENDER_DESCRIPTORS, MAX_UI_RESOURCE_MESSAGE_BYTES,
-    MAX_UI_RESOURCE_PERMISSIONS, MAX_UI_RESOURCES, MAX_UI_STRUCTURED_CONTENT_BYTES,
-    REASON_INVALID_UI_DESCRIPTOR, REASON_INVALID_UI_RESOURCE, REASON_UI_UNSUPPORTED,
-    UiCapabilitySlot, UiCspPolicy, UiDescriptor, UiDescriptorLevel, UiDescriptorProgress,
-    UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, UiResourceError, UiResourceMessage,
-    UiResourcePermission, UiSlot,
+    ClientUiCapabilities, KeybindingHint, MAX_UI_CSP_ENTRIES, MAX_UI_CSP_ORIGIN_BYTES,
+    MAX_UI_DESCRIPTOR_BYTES, MAX_UI_DESCRIPTORS, MAX_UI_RENDER_DESCRIPTORS,
+    MAX_UI_RESOURCE_MESSAGE_BYTES, MAX_UI_RESOURCE_PERMISSIONS, MAX_UI_RESOURCES,
+    MAX_UI_STRUCTURED_CONTENT_BYTES, REASON_INVALID_UI_DESCRIPTOR, REASON_INVALID_UI_RESOURCE,
+    REASON_UI_UNSUPPORTED, UiCapabilitySlot, UiCspPolicy, UiDescriptor, UiDescriptorLevel,
+    UiDescriptorProgress, UiRenderDescriptor, UiRenderKind, UiRenderSlots, UiResourceDeclaration,
+    UiResourceError, UiResourceMessage, UiResourcePermission, UiSlot,
 };
 
 /// Validates one descriptor against protocol bounds.

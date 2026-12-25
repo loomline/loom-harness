@@ -6,7 +6,7 @@
 use std::fmt;
 
 /// Semantic action produced by resolving a key stroke through a [`crate::keymap::KeyMap`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Action {
     /// Submit the current composer content.
     Submit,
@@ -100,6 +100,9 @@ pub enum Action {
     NextTab,
     /// Focus the previous tab in tab order.
     PreviousTab,
+    /// Dispatch a named slash command triggered by an advisory extension
+    /// keybinding hint.
+    RunCommand(String),
 }
 
 impl Action {
@@ -154,7 +157,7 @@ impl Action {
     ];
 
     /// Stable string id used by future keybinding configuration.
-    pub const fn id(self) -> &'static str {
+    pub fn id(&self) -> &'static str {
         match self {
             Self::Submit => "submit",
             Self::FollowUp => "follow_up",
@@ -202,12 +205,13 @@ impl Action {
             Self::CloseTab => "close_tab",
             Self::NextTab => "next_tab",
             Self::PreviousTab => "previous_tab",
+            Self::RunCommand(_) => "run_command",
         }
     }
 
     /// Parse an action from its stable string id.
     pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|action| action.id() == id)
+        Self::ALL.iter().find(|action| action.id() == id).cloned()
     }
 }
 

@@ -45,7 +45,7 @@ impl TabBarState {
 }
 
 /// Whether an action is handled by the shell rather than the active tab.
-pub(crate) fn is_tab_action(action: Action) -> bool {
+pub(crate) fn is_tab_action(action: &Action) -> bool {
     matches!(
         action,
         Action::NewTab | Action::CloseTab | Action::NextTab | Action::PreviousTab
@@ -137,7 +137,7 @@ impl AppState {
         contexts.push(Context::Transcript);
         contexts.push(Context::Global);
         let action = self.keymap.resolve(&contexts, key)?;
-        is_tab_action(action).then_some(action)
+        is_tab_action(&action).then_some(action)
     }
 
     /// Notification context honoring whether this tab is in the background.

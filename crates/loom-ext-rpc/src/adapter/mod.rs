@@ -3,6 +3,7 @@
 
 pub mod config;
 mod contributions;
+mod contributions_custom_points;
 mod contributions_extra;
 mod contributions_hooks;
 mod contributions_hooks_extra;
@@ -33,20 +34,23 @@ pub use config::{
     DEFAULT_ABI_REQUEST_TIMEOUT_MS, DEFAULT_ABI_STARTUP_TIMEOUT_MS, RpcLaunchSpec, RpcLimitsConfig,
     UNSUPPORTED_RPC_CAPABILITIES,
 };
+pub use contributions_custom_points::CustomPointCallParams;
 pub use protocol::{
     AbiCommandCallParams, AbiCommandCompleteParams, AbiCommandDescriptor, AbiInitializeParams,
     AbiInitializeResult, AbiToolCallParams, HookCallParams, HookDecisionResponse,
     MAX_RPC_VIRTUAL_RESOURCE_BYTES, MAX_RPC_VIRTUAL_RESOURCE_ENTRIES, MiddlewareCompactionParams,
     MiddlewareDescriptor, MiddlewareModelCallParams, MiddlewareModelCallResponse,
-    MiddlewareSystemPromptParams, MiddlewareToolCallParams, RpcHookDescriptor, RpcMcpServerSpec,
-    RpcMethodDescriptor, RpcProviderDescriptor, RpcResourceKind, RpcResourceSpec,
-    SUPPORTED_RPC_HOOKS, SUPPORTED_RPC_MIDDLEWARE_POINTS, ServiceInvokeParams,
+    MiddlewareSystemPromptParams, MiddlewareToolCallParams, RpcCustomPointDescriptor,
+    RpcHookDescriptor, RpcMcpServerSpec, RpcMethodDescriptor, RpcProviderDescriptor,
+    RpcResourceKind, RpcResourceSpec, SUPPORTED_RPC_HOOKS, SUPPORTED_RPC_MIDDLEWARE_POINTS,
+    ServiceInvokeParams,
 };
 
 use config::validate_and_negotiate;
 use contributions::{
     RpcAbiCommand, RpcAbiHook, RpcAbiMiddleware, RpcAbiServiceHandler, RpcAbiTool,
 };
+use contributions_custom_points::RpcAbiCustomPointHandler;
 use contributions_extra::{RpcAbiCompactionHandler, RpcAbiProvider, RpcAbiSessionMutationHandler};
 use contributions_hooks_extra::{hook_points_for_name, primary_hook_point_for_name};
 use resources::{RpcResourceDiscoveryHook, check_resource_capability};
@@ -84,6 +88,7 @@ struct LoadedRpcExtension {
     tools: Vec<Arc<RpcAbiTool>>,
     commands: Vec<Arc<RpcAbiCommand>>,
     hooks: Vec<(HookRegistration, BTreeSet<HookPoint>, Arc<RpcAbiHook>)>,
+    custom_points: Vec<(String, HookRegistration, Arc<RpcAbiCustomPointHandler>)>,
     resource_discovery_hook: Option<Arc<RpcResourceDiscoveryHook>>,
     middlewares: Vec<(String, Arc<RpcAbiMiddleware>)>,
     providers: Vec<(String, Vec<Value>, Arc<RpcAbiProvider>)>,
@@ -249,6 +254,15 @@ impl RpcAdapterGeneration {
                     registration.clone(),
                     points.iter().copied(),
                 ));
+            }
+            for (point, registration, handler) in &ext.custom_points {
+                contribution
+                    .custom_points
+                    .push(loom_ext::abi::CustomPointContribution::new(
+                        point.clone(),
+                        registration.clone(),
+                        Arc::new(handler.with_scope_and_lease(scope.clone(), lease.clone())),
+                    ));
             }
             for (id, mw) in &ext.middlewares {
                 contribution.middlewares.push(NamedMiddleware::new(
@@ -463,7 +477,9 @@ fn build_contribution(
         contribution.commands.push(command.clone());
         commands.push(command);
     }
-    if (!init.hooks.is_empty() || !init.session_mutations.is_empty())
+    if (!init.hooks.is_empty()
+        || !init.custom_points.is_empty()
+        || !init.session_mutations.is_empty())
         && !granted.contains(HOOK_REGISTER)
     {
         return Err(LoomError::new(
@@ -499,6 +515,25 @@ fn build_contribution(
             points.iter().copied(),
         ));
         hooks.push((registration, points, hook));
+    }
+    let mut custom_points = Vec::new();
+    for (index, descriptor) in init.custom_points.into_iter().enumerate() {
+        let point = descriptor.point_name().to_string();
+        let registration = descriptor.to_registration(&spec.id, index);
+        let handler = Arc::new(RpcAbiCustomPointHandler::new(
+            transport.clone(),
+            point.clone(),
+            descriptor.handler_id().map(ToOwned::to_owned),
+            None,
+        ));
+        contribution
+            .custom_points
+            .push(loom_ext::abi::CustomPointContribution::new(
+                point.clone(),
+                registration.clone(),
+                handler.clone(),
+            ));
+        custom_points.push((point, registration, handler));
     }
     let resource_discovery_hook = if has_resource_discovery {
         let discovery = Arc::new(RpcResourceDiscoveryHook::new(transport.clone(), None));
@@ -597,6 +632,7 @@ fn build_contribution(
         tools,
         commands,
         hooks,
+        custom_points,
         resource_discovery_hook,
         middlewares,
         providers,
@@ -627,6 +663,7 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
             supports_rpc_methods: true,
             supports_compaction_handler: true,
             supports_mcp_servers: true,
+            supports_custom_points: true,
             unsupported_capabilities: BTreeSet::new(),
         }
     }
