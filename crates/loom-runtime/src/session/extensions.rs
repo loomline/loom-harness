@@ -583,12 +583,24 @@ impl RuntimeSession {
     }
 
     /// Note explicit user input on the extension admission gate (resets
-    /// consecutive extension turns and interrupted state).
-    pub fn note_user_prompt(&self) {
+    /// consecutive extension turns, settled wake budget, and interrupted state).
+    pub fn note_user_prompt(&mut self) {
+        self.settled_wake_continuations = 0;
         #[cfg(feature = "extensions")]
         if let Some(controller) = &self.extension_controller {
             controller.admitter.note_user_prompt(&self.session_id);
         }
+    }
+
+    /// Number of consecutive post-settle wake continuations consumed since
+    /// the last user turn.
+    pub fn settled_wake_continuations(&self) -> usize {
+        self.settled_wake_continuations
+    }
+
+    /// Configured maximum consecutive post-settle wake continuations.
+    pub fn max_settled_wake_continuations(&self) -> usize {
+        self.services.max_settled_wake_continuations()
     }
 
     /// Dispatch `agent_settled` handlers when idle and return how many new wake
@@ -599,6 +611,16 @@ impl RuntimeSession {
         reason: Option<AgentEndReason>,
         error: Option<LoomError>,
     ) -> Result<usize, LoomError> {
+        let max_wakes = self.services.max_settled_wake_continuations();
+        if self.settled_wake_continuations >= max_wakes {
+            tracing::debug!(
+                session_id = %self.session_id,
+                used = self.settled_wake_continuations,
+                max = max_wakes,
+                "skipping agent_settled dispatch: cross-wake settle budget exhausted"
+            );
+            return Ok(0);
+        }
         #[cfg(feature = "extensions")]
         if let Some(host) = self.composite_host.clone() {
             let before_queued = self.extension_controller.as_ref().map_or(0, |controller| {
@@ -619,7 +641,11 @@ impl RuntimeSession {
             let after_queued = self.extension_controller.as_ref().map_or(0, |controller| {
                 controller.admitter.queued_wake_count(&self.session_id)
             });
-            return Ok(after_queued.saturating_sub(before_queued));
+            let newly_queued = after_queued.saturating_sub(before_queued);
+            if newly_queued > 0 {
+                self.settled_wake_continuations = self.settled_wake_continuations.saturating_add(1);
+            }
+            return Ok(newly_queued);
         }
         #[cfg(not(feature = "extensions"))]
         let _ = (trigger, reason, error);

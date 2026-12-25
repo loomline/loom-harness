@@ -162,6 +162,7 @@ impl SessionRuntime {
             messages,
             history_cursor,
             pending_interactions,
+            pending_ui_prompt_count: self.shared.pending_ui_prompt_count(),
             usage: state.usage.clone(),
             extension_states,
             ui_descriptors,

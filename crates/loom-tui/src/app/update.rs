@@ -215,6 +215,9 @@ impl AppState {
             SessionEvent::ThemesChanged { themes } => {
                 self.set_themes(themes.clone());
             }
+            SessionEvent::UiPromptStateChanged { active_count, .. } => {
+                self.pending_ui_prompt_count = *active_count;
+            }
             _ => {}
         }
         search_effects
@@ -359,6 +362,18 @@ impl AppState {
                 result,
             } => {
                 self.apply_triggers_outcome(&session_id, query.as_deref(), result);
+                Vec::new()
+            }
+            RpcOutcome::CommandCompletions {
+                session_id,
+                command,
+                prefix,
+                result,
+            } => {
+                if session_id == self.session_id {
+                    self.command_completion
+                        .apply_result(&command, &prefix, result);
+                }
                 Vec::new()
             }
             RpcOutcome::BoardList(result) => self.apply_board_list_outcome(result),
@@ -632,6 +647,7 @@ impl AppState {
         self.running = snapshot.status == SessionStatus::Running;
         self.active_turn = snapshot.active_turn.clone();
         self.active_work = snapshot.active_work;
+        self.pending_ui_prompt_count = snapshot.pending_ui_prompt_count;
         self.activity = if self.running {
             Activity::Working
         } else {
@@ -645,6 +661,8 @@ impl AppState {
         self.vim.after_submit();
         self.palette.reset();
         self.triggers.reset();
+        self.command_completion.reset();
+        self.pending_ui_prompt_count = snapshot.pending_ui_prompt_count;
         self.notification_policy.clear_dedupe();
         self.notification_queue.clear();
         self.agent_run = 0;
@@ -730,6 +748,7 @@ impl AppState {
         self.running = snapshot.status == SessionStatus::Running;
         self.active_turn = snapshot.active_turn.clone();
         self.active_work = snapshot.active_work;
+        self.pending_ui_prompt_count = snapshot.pending_ui_prompt_count;
         self.activity = if self.running {
             Activity::Working
         } else {
@@ -788,6 +807,7 @@ impl AppState {
         self.running = snapshot.status == SessionStatus::Running;
         self.active_turn = snapshot.active_turn.clone();
         self.active_work = snapshot.active_work;
+        self.pending_ui_prompt_count = snapshot.pending_ui_prompt_count;
         self.activity = if self.running {
             Activity::Working
         } else {

@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use loom_core::{
-    InputClaimOutcome, StreamMode, ToolGate, ToolResultAction, TurnControl, TurnEndAction, Verdict,
+    InputClaimOutcome, MAX_BOUNDARY_ENTRIES_PER_BATCH, MAX_BOUNDARY_ENTRY_BYTES,
+    PendingBoundaryEntry, StreamMode, ToolGate, ToolResultAction, TurnControl, TurnEndAction,
+    Verdict, validate_boundary_entries,
 };
 
 use crate::abi::contribution::SessionMutationDecision;

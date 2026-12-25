@@ -451,6 +451,8 @@ fn continuation_cap_enforces_eight_and_resets_after_tool_call() {
             Ok(TurnEndAction {
                 items: Vec::new(),
                 control: TurnControl::ForceContinue,
+                reason: Some("keep working".to_string()),
+                entries: Vec::new(),
             })
         }
 
@@ -462,6 +464,8 @@ fn continuation_cap_enforces_eight_and_resets_after_tool_call() {
             Ok(Some(TurnEndAction {
                 items: Vec::new(),
                 control: TurnControl::ForceContinue,
+                reason: Some("keep working".to_string()),
+                entries: Vec::new(),
             }))
         }
     }

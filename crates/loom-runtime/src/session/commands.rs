@@ -278,7 +278,10 @@ pub(crate) fn protocol_command_output_action(
 }
 
 #[cfg(feature = "extensions")]
-fn extension_command_info(spec: &loom_ext::abi::RichCommandSpec) -> CommandInfo {
+fn extension_command_info(
+    spec: &loom_ext::abi::RichCommandSpec,
+    has_completions: bool,
+) -> CommandInfo {
     CommandInfo {
         name: spec.name.clone(),
         description: spec.description.clone().unwrap_or_default(),
@@ -290,6 +293,7 @@ fn extension_command_info(spec: &loom_ext::abi::RichCommandSpec) -> CommandInfo 
         hidden: spec.hidden,
         overrides_local: spec.overrides_local,
         aliases: Vec::new(),
+        has_completions,
     }
 }
 
@@ -305,6 +309,7 @@ fn stateless_command_info(name: impl Into<String>, description: &str) -> Command
         hidden: false,
         overrides_local: false,
         aliases: Vec::new(),
+        has_completions: false,
     }
 }
 
@@ -321,6 +326,7 @@ fn mcp_command_info() -> CommandInfo {
         hidden: false,
         overrides_local: false,
         aliases: Vec::new(),
+        has_completions: false,
     }
 }
 
@@ -336,6 +342,7 @@ fn template_command_info(template: &PromptTemplate) -> CommandInfo {
         hidden: false,
         overrides_local: false,
         aliases: Vec::new(),
+        has_completions: false,
     }
 }
 
@@ -389,7 +396,8 @@ impl CommandRegistry {
                     continue;
                 }
                 if claimed.insert(spec.name.to_ascii_lowercase()) {
-                    commands.push(extension_command_info(&spec));
+                    let has_completions = command.supports_completion() || spec.has_completions;
+                    commands.push(extension_command_info(&spec, has_completions));
                 }
             }
         }
@@ -451,6 +459,7 @@ impl CommandRegistry {
                         hidden: false,
                         overrides_local: false,
                         aliases: Vec::new(),
+                        has_completions: false,
                     });
                     pending_skill_aliases.push((idx, skill.name.clone()));
                 }
@@ -531,7 +540,10 @@ impl CommandRegistry {
                 .cloned();
             if let Some(command) = matching {
                 let spec = command.spec();
-                let descriptor = extension_command_info(&spec);
+                let descriptor = extension_command_info(
+                    &spec,
+                    command.supports_completion() || spec.has_completions,
+                );
                 let scope = session.main_scope();
                 let outcome = command
                     .execute(
@@ -717,7 +729,10 @@ impl RuntimeSession {
                 if is_reserved_skill_prefix(&spec.name) {
                     continue;
                 }
-                commands.push(extension_command_info(&spec));
+                commands.push(extension_command_info(
+                    &spec,
+                    command.supports_completion() || spec.has_completions,
+                ));
             }
         }
         commands

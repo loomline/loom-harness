@@ -34,13 +34,13 @@ pub use config::{
     UNSUPPORTED_RPC_CAPABILITIES,
 };
 pub use protocol::{
-    AbiCommandCallParams, AbiCommandDescriptor, AbiInitializeParams, AbiInitializeResult,
-    AbiToolCallParams, HookCallParams, HookDecisionResponse, MAX_RPC_VIRTUAL_RESOURCE_BYTES,
-    MAX_RPC_VIRTUAL_RESOURCE_ENTRIES, MiddlewareCompactionParams, MiddlewareDescriptor,
-    MiddlewareModelCallParams, MiddlewareModelCallResponse, MiddlewareSystemPromptParams,
-    MiddlewareToolCallParams, RpcHookDescriptor, RpcMcpServerSpec, RpcMethodDescriptor,
-    RpcProviderDescriptor, RpcResourceKind, RpcResourceSpec, SUPPORTED_RPC_HOOKS,
-    SUPPORTED_RPC_MIDDLEWARE_POINTS, ServiceInvokeParams,
+    AbiCommandCallParams, AbiCommandCompleteParams, AbiCommandDescriptor, AbiInitializeParams,
+    AbiInitializeResult, AbiToolCallParams, HookCallParams, HookDecisionResponse,
+    MAX_RPC_VIRTUAL_RESOURCE_BYTES, MAX_RPC_VIRTUAL_RESOURCE_ENTRIES, MiddlewareCompactionParams,
+    MiddlewareDescriptor, MiddlewareModelCallParams, MiddlewareModelCallResponse,
+    MiddlewareSystemPromptParams, MiddlewareToolCallParams, RpcHookDescriptor, RpcMcpServerSpec,
+    RpcMethodDescriptor, RpcProviderDescriptor, RpcResourceKind, RpcResourceSpec,
+    SUPPORTED_RPC_HOOKS, SUPPORTED_RPC_MIDDLEWARE_POINTS, ServiceInvokeParams,
 };
 
 use config::validate_and_negotiate;

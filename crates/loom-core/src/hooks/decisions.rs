@@ -65,6 +65,72 @@ pub enum TurnControl {
     ForceContinue,
 }
 
+/// Maximum serialized JSON byte size for a single [`PendingBoundaryEntry`].
+pub const MAX_BOUNDARY_ENTRY_BYTES: usize = 64 * 1024;
+
+/// Maximum number of [`PendingBoundaryEntry`] items accepted in one boundary batch.
+pub const MAX_BOUNDARY_ENTRIES_PER_BATCH: usize = 32;
+
+/// Declarative session entry emitted at a turn/settle boundary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PendingBoundaryEntry {
+    Custom {
+        custom_type: String,
+        data: Value,
+    },
+    CustomMessage {
+        custom_type: String,
+        content: Value,
+        #[serde(default)]
+        display: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
+    },
+}
+
+impl PendingBoundaryEntry {
+    pub fn custom_type(&self) -> &str {
+        match self {
+            Self::Custom { custom_type, .. } | Self::CustomMessage { custom_type, .. } => {
+                custom_type
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.custom_type().trim().is_empty() {
+            return Err("boundary entry `custom_type` must not be empty or blank".to_string());
+        }
+        let encoded = serde_json::to_vec(self)
+            .map_err(|err| format!("failed to encode boundary entry: {err}"))?;
+        if encoded.len() > MAX_BOUNDARY_ENTRY_BYTES {
+            return Err(format!(
+                "boundary entry `{}` exceeds max size ({} > {} bytes)",
+                self.custom_type(),
+                encoded.len(),
+                MAX_BOUNDARY_ENTRY_BYTES
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validate a batch of [`PendingBoundaryEntry`] values before any persistence.
+pub fn validate_boundary_entries(entries: &[PendingBoundaryEntry]) -> Result<(), String> {
+    if entries.len() > MAX_BOUNDARY_ENTRIES_PER_BATCH {
+        return Err(format!(
+            "boundary entry batch exceeds max length ({} > {})",
+            entries.len(),
+            MAX_BOUNDARY_ENTRIES_PER_BATCH
+        ));
+    }
+    for entry in entries {
+        entry.validate()?;
+    }
+    Ok(())
+}
+
 /// Action returned by `turn.end` (`Transform`, `FailOpen`) and
 /// `run.before_settle` (`Claim`, `FailOpen`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -73,6 +139,28 @@ pub struct TurnEndAction {
     pub items: Vec<ContextItem>,
     #[serde(default)]
     pub control: TurnControl,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<PendingBoundaryEntry>,
+}
+
+impl TurnEndAction {
+    /// Returns true when `reason` is present and contains non-whitespace characters.
+    pub fn has_valid_continue_reason(&self) -> bool {
+        self.reason.as_deref().is_some_and(|r| !r.trim().is_empty())
+    }
+
+    /// Validate a `run.before_settle` action: any `ForceContinue` requires a
+    /// non-empty trimmed `reason`, and all boundary entries must be valid.
+    pub fn validate_before_settle(&self) -> Result<(), String> {
+        if self.control == TurnControl::ForceContinue && !self.has_valid_continue_reason() {
+            return Err(
+                "before_settle force_continue requires a non-empty trimmed `reason`".to_string(),
+            );
+        }
+        validate_boundary_entries(&self.entries)
+    }
 }
 
 /// Claim payload returned when `input.claim` consumes user input without

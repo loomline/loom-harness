@@ -572,6 +572,25 @@ impl SessionBackend for RuntimeSessionBackend {
         }))
     }
 
+    fn command_completer(&self) -> Option<Arc<dyn loom_app_server::CommandCompleter>> {
+        #[cfg(feature = "extensions")]
+        {
+            let scope_provider = self.session.live_scope_provider("command_complete");
+            Some(Arc::new(
+                crate::app_server_complete::RuntimeCommandCompleter::new(
+                    self.session.composite_host.clone(),
+                    scope_provider,
+                ),
+            ))
+        }
+        #[cfg(not(feature = "extensions"))]
+        {
+            Some(Arc::new(
+                crate::app_server_complete::RuntimeCommandCompleter::new(),
+            ))
+        }
+    }
+
     async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {
         self.session.notify_settled(reason, error).await;
     }

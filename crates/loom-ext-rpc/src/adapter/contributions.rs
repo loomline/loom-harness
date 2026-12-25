@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 pub(crate) use super::contributions_hooks::RpcAbiHook;
 pub(crate) use super::contributions_middleware::RpcAbiMiddleware;
-use crate::adapter::protocol::{AbiCommandCallParams, AbiToolCallParams};
+use crate::adapter::protocol::{AbiCommandCallParams, AbiCommandCompleteParams, AbiToolCallParams};
 use crate::adapter::transport::RpcAsyncTransport;
 use crate::protocol::{CommandCallResult, ToolCallResult, ToolDescriptor};
 
@@ -378,6 +378,73 @@ impl AbiCommand for RpcAbiCommand {
             output: result.output,
             output_mode: Some(self.spec.output_mode),
         })
+    }
+
+    fn supports_completion(&self) -> bool {
+        self.spec.has_completions
+    }
+
+    async fn complete(
+        &self,
+        prefix: &str,
+        ctx: CommandContext,
+    ) -> Result<Vec<loom_ext::abi::CommandCompletionItem>, LoomError> {
+        if !self.spec.has_completions {
+            return Ok(Vec::new());
+        }
+        let call_id = format!(
+            "rpc-abi-cmd-complete-{}-{}",
+            self.spec.name,
+            self.next_call_id.fetch_add(1, Ordering::SeqCst)
+        );
+        let _scope_guard = self.transport.enter_call_scope(&call_id, &ctx.scope);
+        let params = AbiCommandCompleteParams {
+            call_id: call_id.clone(),
+            command: self.spec.name.clone(),
+            prefix: prefix.to_string(),
+            limit: Some(loom_ext::abi::MAX_COMMAND_COMPLETION_ITEMS),
+            call_lease: self.bound_lease.clone(),
+            scope: ctx.scope,
+        };
+        let params = serde_json::to_value(params).map_err(|error| {
+            LoomError::new(
+                ErrorKind::Internal,
+                format!(
+                    "failed to serialize command complete `{}`: {error}",
+                    self.spec.name
+                ),
+            )
+        })?;
+        let response = self
+            .transport
+            .request(
+                "command/complete",
+                params,
+                self.transport.request_timeout(),
+                Some(&ctx.cancel),
+                Some(&call_id),
+            )
+            .await?;
+        let raw_items = if let Some(items) = response.get("items") {
+            items.clone()
+        } else {
+            response
+        };
+        let items: Vec<loom_ext::abi::CommandCompletionItem> = serde_json::from_value(raw_items)
+            .map_err(|error| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "extension command `{}` returned invalid completion items: {error}",
+                        self.spec.name
+                    ),
+                )
+            })?;
+        let (sanitized, _) = loom_ext::abi::sanitize_command_completion_items(
+            items,
+            loom_ext::abi::MAX_COMMAND_COMPLETION_ITEMS,
+        );
+        Ok(sanitized)
     }
 }
 

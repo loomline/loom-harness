@@ -221,6 +221,16 @@ pub enum Effect {
         /// Optional query string filter.
         query: Option<String>,
     },
+    /// Fetch async argument completion candidates via `command/complete`.
+    /// Report [`RpcOutcome::CommandCompletions`].
+    CompleteCommand {
+        /// Active session id passed to `command/complete`.
+        session_id: String,
+        /// Slash command name without leading `/`.
+        command: String,
+        /// Argument prefix after `/<command> `.
+        prefix: String,
+    },
     /// List collaboration boards visible to the active session via `board/list`.
     LoadBoards,
     /// Read posts, unread markers, and mention adjacency via `board/read`.
@@ -408,6 +418,17 @@ pub enum RpcOutcome {
         query: Option<String>,
         /// Trigger groups or error.
         result: Result<TriggerListResult, ClientError>,
+    },
+    /// Result of [`Effect::CompleteCommand`].
+    CommandCompletions {
+        /// Session id that was queried.
+        session_id: String,
+        /// Slash command name queried.
+        command: String,
+        /// Argument prefix queried.
+        prefix: String,
+        /// Completion candidates or error.
+        result: Result<loom_app_client::CommandCompleteResult, ClientError>,
     },
     /// Result of [`Effect::LoadBoards`].
     BoardList(Result<BoardListResult, ClientError>),

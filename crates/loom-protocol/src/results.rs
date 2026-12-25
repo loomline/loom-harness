@@ -192,6 +192,23 @@ pub struct CommandInfo {
     /// command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// True when the command supports asynchronous argument completions via
+    /// `command/complete`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_completions: bool,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Response payload for `command/complete`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CommandCompleteResult {
+    #[serde(default)]
+    pub items: Vec<crate::triggers::TriggerItem>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Severity of a resource discovery or loading diagnostic.
@@ -550,6 +567,10 @@ pub struct Snapshot {
     pub history_cursor: Option<String>,
     #[serde(default)]
     pub pending_interactions: Vec<PendingInteraction>,
+    /// Authoritative count of active UI prompts (pending interactions plus
+    /// open extension UI prompts) waiting for user input on this session.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pending_ui_prompt_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<SessionUsageSummary>,
     /// Latest extension state per `(extension, key)` on the active branch.

@@ -12,6 +12,7 @@
 
 pub mod action;
 pub mod app;
+pub mod command_complete;
 pub mod diff;
 pub mod editor;
 pub mod error;

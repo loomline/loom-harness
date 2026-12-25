@@ -83,6 +83,7 @@ pub fn snapshot_with(messages: Vec<SnapshotMessage>) -> Snapshot {
         messages,
         history_cursor: None,
         pending_interactions: Vec::new(),
+        pending_ui_prompt_count: 0,
         usage: Some(SessionUsageSummary {
             input_tokens: 120,
             output_tokens: 30,
@@ -372,6 +373,7 @@ pub fn action_command(
         hidden: false,
         overrides_local: true,
         aliases: Vec::new(),
+        has_completions: false,
     }
 }
 
@@ -459,6 +461,7 @@ pub fn command(name: &str, description: &str, kind: CommandKind) -> CommandInfo 
         hidden: false,
         overrides_local: false,
         aliases: Vec::new(),
+        has_completions: false,
     }
 }
 

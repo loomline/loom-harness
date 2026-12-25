@@ -33,6 +33,7 @@ impl AppState {
         }
         let search_effects = self.file_search.reset();
         self.triggers.reset();
+        self.command_completion.reset();
 
         let invocation = if self.attachments.is_empty() {
             parse_slash(&text)

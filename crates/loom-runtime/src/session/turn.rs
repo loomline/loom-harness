@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, EffectCommitPort,
-    ExecutionControl, ExecutionTrigger, InvocationContext, InvocationIdentity, LoomError, Message,
-    OperationCommitPort, Role,
+    ErrorKind, ExecutionControl, ExecutionTrigger, InvocationContext, InvocationIdentity,
+    LoomError, Message, OperationCommitPort, PendingBoundaryEntry, Role, validate_boundary_entries,
 };
 #[cfg(feature = "extensions")]
 use loom_ext::abi::LifecycleEvent;
@@ -169,7 +169,46 @@ impl Drop for InvocationStateCleanup {
     }
 }
 
+fn convert_boundary_entries(entries: &[PendingBoundaryEntry]) -> Result<Vec<EntryKind>, LoomError> {
+    validate_boundary_entries(entries)
+        .map_err(|msg| LoomError::new(ErrorKind::InvalidRequest, msg))?;
+    Ok(entries
+        .iter()
+        .map(|entry| match entry {
+            PendingBoundaryEntry::Custom { custom_type, data } => EntryKind::Custom {
+                data: data.clone(),
+                namespace: Some(custom_type.clone()),
+            },
+            PendingBoundaryEntry::CustomMessage {
+                custom_type,
+                content,
+                display,
+                details,
+            } => EntryKind::CustomMessage {
+                custom_type: custom_type.clone(),
+                content: content.clone(),
+                display: *display,
+                details: details.clone(),
+            },
+        })
+        .collect())
+}
+
 impl RuntimeSession {
+    /// Validate every [`PendingBoundaryEntry`] first, then commit the entire
+    /// batch atomically to the active session branch.
+    pub fn commit_boundary_entries(
+        &self,
+        entries: &[PendingBoundaryEntry],
+    ) -> Result<(), LoomError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let kinds = convert_boundary_entries(entries)?;
+        self.commit_entries(kinds, DurabilityLevel::Process)?;
+        Ok(())
+    }
+
     async fn apply_runtime_model_selection(&mut self) -> Result<(), LoomError> {
         let mut candidate_config = self.config.clone();
         let mut candidate_resolved = self.resolved.clone();
@@ -710,6 +749,20 @@ impl RuntimeSession {
                             )?;
                         }
                         pending_calls.retain(|(id, _)| !result_ids.contains(id));
+                    }
+                    AgentEvent::BoundaryEntries { entries } => {
+                        if !entries.is_empty() {
+                            let kinds = convert_boundary_entries(entries)?;
+                            raw_store.commit_batch(
+                                &session_id,
+                                lease.as_ref(),
+                                &branch_id,
+                                kinds,
+                                None,
+                                None,
+                                DurabilityLevel::Process,
+                            )?;
+                        }
                     }
                     AgentEvent::CompactionEnd {
                         outcome: loom_core::CompactionOutcome::Compacted,

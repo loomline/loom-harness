@@ -237,6 +237,7 @@ pub(crate) enum IsolatedRegistration {
     Command {
         spec: RichCommandSpec,
         callback_key: String,
+        complete_callback_key: Option<String>,
     },
     Provider {
         name: String,
@@ -441,6 +442,17 @@ fn required_function(table: &Table, key: &str, context: &str) -> LuaResult<Funct
         Value::Nil => Err(reg_err(format!(
             "{context}: `{key}` is required and must be a function"
         ))),
+        other => Err(reg_err(format!(
+            "{context}: `{key}` must be a function, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn optional_function(table: &Table, key: &str, context: &str) -> LuaResult<Option<Function>> {
+    match field(table, key) {
+        Value::Function(func) => Ok(Some(func)),
+        Value::Nil => Ok(None),
         other => Err(reg_err(format!(
             "{context}: `{key}` must be a function, got {}",
             other.type_name()
@@ -800,6 +812,8 @@ fn install_command_registration(
                 )));
             }
             let context = format!("loom.register_command `{name}`");
+            let complete = optional_function(&table, "complete", &context)?;
+            let has_completions = complete.is_some();
             let spec = RichCommandSpec {
                 name: name.clone(),
                 description: optional_string(&table, "description", &context)?,
@@ -808,13 +822,26 @@ fn install_command_registration(
                 action: optional_string(&table, "action", &context)?,
                 hidden: optional_bool(&table, "hidden", &context)?,
                 overrides_local: optional_bool(&table, "overrides_local", &context)?,
+                has_completions,
             };
             let execute = required_function(&table, "execute", &context)?;
             let callback_key = st.borrow_mut().next_key("command", &name);
             store_callback(lua, &callback_key, execute)?;
+            let complete_callback_key = match complete {
+                Some(func) => {
+                    let key = st.borrow_mut().next_key("command_complete", &name);
+                    store_callback(lua, &key, func)?;
+                    Some(key)
+                }
+                None => None,
+            };
             st.borrow_mut()
                 .registrations
-                .push(IsolatedRegistration::Command { spec, callback_key });
+                .push(IsolatedRegistration::Command {
+                    spec,
+                    callback_key,
+                    complete_callback_key,
+                });
             Ok(())
         })?,
     )?;

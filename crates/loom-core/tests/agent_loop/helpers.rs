@@ -34,6 +34,7 @@ pub(crate) fn tag(event: &AgentEvent) -> String {
         AgentEvent::CompactionStart { .. } => "compaction_start".to_string(),
         AgentEvent::CompactionEnd { .. } => "compaction_end".to_string(),
         AgentEvent::TurnEnd { turn } => format!("turn_end:{turn}"),
+        AgentEvent::BoundaryEntries { entries } => format!("boundary_entries:{}", entries.len()),
         AgentEvent::AgentEnd { reason } => format!(
             "agent_end:{}",
             match reason {

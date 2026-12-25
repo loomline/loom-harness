@@ -89,6 +89,7 @@ impl<W: std::io::Write> Renderer<W> {
             | AgentEvent::CompactionStart { .. }
             | AgentEvent::CompactionEnd { .. }
             | AgentEvent::TurnEnd { .. }
+            | AgentEvent::BoundaryEntries { .. }
             | AgentEvent::Custom(_) => {}
         }
         let _ = self.out.flush();

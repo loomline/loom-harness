@@ -620,6 +620,7 @@ pub(crate) struct IsolatedCommand {
     vm: IsolatedVm,
     spec: RichCommandSpec,
     callback_key: String,
+    complete_callback_key: Option<String>,
     bound_lease: Option<CallLease>,
 }
 
@@ -628,12 +629,14 @@ impl IsolatedCommand {
         vm: IsolatedVm,
         spec: RichCommandSpec,
         callback_key: String,
+        complete_callback_key: Option<String>,
         bound_lease: Option<CallLease>,
     ) -> Self {
         Self {
             vm,
             spec,
             callback_key,
+            complete_callback_key,
             bound_lease,
         }
     }
@@ -681,6 +684,132 @@ impl AbiCommand for IsolatedCommand {
             output_mode: Some(self.spec.output_mode),
         })
     }
+
+    fn supports_completion(&self) -> bool {
+        self.complete_callback_key.is_some()
+    }
+
+    async fn complete(
+        &self,
+        prefix: &str,
+        ctx: CommandContext,
+    ) -> Result<Vec<loom_ext::abi::CommandCompletionItem>, LoomError> {
+        let Some(callback_key) = self.complete_callback_key.clone() else {
+            return Ok(Vec::new());
+        };
+        let is_cancelled = ctx.cancel.clone();
+        let reply = self
+            .vm
+            .invoke_with_lease(
+                callback_key,
+                serde_json::json!({
+                    "command": self.spec.name,
+                    "prefix": prefix,
+                }),
+                ctx.scope,
+                self.bound_lease.clone(),
+                ctx.cancel,
+            )
+            .await
+            .map_err(|msg| {
+                if is_cancelled.is_cancelled() || msg == "extension callback cancelled" {
+                    LoomError::cancel()
+                } else {
+                    self.vm
+                        .record_error(format!("command_complete:{}: {msg}", self.spec.name));
+                    LoomError::tool(format!(
+                        "extension command `{}` completion failed: {msg}",
+                        self.spec.name
+                    ))
+                }
+            })?;
+        parse_command_completion_reply(&self.spec.name, reply)
+    }
+}
+
+fn parse_command_completion_reply(
+    command: &str,
+    reply: LuaReply,
+) -> Result<Vec<loom_ext::abi::CommandCompletionItem>, LoomError> {
+    let raw_items = match reply {
+        LuaReply::Nil => return Ok(Vec::new()),
+        LuaReply::Table(JsonValue::Array(items)) => items,
+        LuaReply::Table(JsonValue::Object(map)) if map.is_empty() => return Ok(Vec::new()),
+        other => {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "extension command `{command}` complete callback must return array or nil, got {}",
+                    other.type_name()
+                ),
+            ));
+        }
+    };
+    let mut items = Vec::with_capacity(raw_items.len());
+    for (idx, value) in raw_items.into_iter().enumerate() {
+        let item = match value {
+            JsonValue::String(label) => loom_ext::abi::CommandCompletionItem {
+                id: format!("{command}:{label}"),
+                insert_text: label.clone(),
+                label,
+                description: None,
+                disambiguator: None,
+            },
+            JsonValue::Object(map) => {
+                let label = map
+                    .get("label")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        LoomError::new(
+                            ErrorKind::InvalidRequest,
+                            format!(
+                                "extension command `{command}` completion item {idx} missing string `label`"
+                            ),
+                        )
+                    })?
+                    .to_string();
+                let insert_text = map
+                    .get("insert_text")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| label.clone());
+                let id = map
+                    .get("id")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{command}:{insert_text}"));
+                let description = map
+                    .get("description")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string);
+                let disambiguator = map
+                    .get("disambiguator")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string);
+                loom_ext::abi::CommandCompletionItem {
+                    id,
+                    label,
+                    insert_text,
+                    description,
+                    disambiguator,
+                }
+            }
+            other => {
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "extension command `{command}` completion item {idx} must be string or table, got {other}"
+                    ),
+                ));
+            }
+        };
+        items.push(item);
+    }
+    let (sanitized, _) = loom_ext::abi::sanitize_command_completion_items(
+        items,
+        loom_ext::abi::MAX_COMMAND_COMPLETION_ITEMS,
+    );
+    Ok(sanitized)
 }
 
 pub(crate) struct IsolatedSessionMutationHandler {

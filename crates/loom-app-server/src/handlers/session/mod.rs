@@ -103,6 +103,16 @@ async fn create_runtime(
     );
     shared.sync_from_backend(backend.as_ref());
     shared.set_model_switch_handle(backend.model_switch_handle());
+    shared.set_command_completer(backend.command_completer());
+    if let Ok(loaded) = shared.store.load(&session_id)
+        && let Ok(pending) = loom_session::pending_interactions(&loaded)
+    {
+        shared.seed_pending_ui_prompts(
+            pending
+                .into_iter()
+                .map(|interaction| format!("interaction:{}", interaction.id)),
+        );
+    }
     let sink_shared = shared.clone();
     {
         let mut runtime_state = shared.state.lock().await;
@@ -137,6 +147,7 @@ async fn create_runtime(
             .with_ownership(state.ownership.clone()),
         );
         runtime_ui.set_capabilities(state.extension_ui.capabilities());
+        runtime_ui.register_runtime(session_id.clone(), Arc::downgrade(&shared));
         backend.set_extension_ui_broker(Some(Arc::new(ProtocolExtensionUiBroker::with_runtime(
             runtime_ui.clone(),
             session_id.clone(),
@@ -309,6 +320,9 @@ pub(super) async fn read(
     let params: SessionReadParams = parse_params(request)?;
     let store = super::control::resolve_store_for(state, &params.session_id).await?;
     let mut snapshot = cold_read_snapshot(store.as_ref(), &params.session_id)?;
+    if let Some(runtime) = state.ownership.get(&params.session_id).await {
+        snapshot.pending_ui_prompt_count = runtime.shared.pending_ui_prompt_count();
+    }
     super::subsession::enrich_cold_snapshot(state, &mut snapshot).await;
     to_value(SessionReadResult { snapshot })
 }
@@ -333,6 +347,11 @@ pub(super) async fn resolve_extension_ui(
     let resolved = ui
         .resolve(&params.session_id, &params.request_id, response)
         .map_err(|error| map_loom_error(error, error_codes::INVALID_PARAMS))?;
+    if resolved && let Some(shared) = state.ownership.get_shared(&params.session_id).await {
+        shared
+            .close_ui_prompt(&format!("ext_ui:{}", params.request_id))
+            .await;
+    }
     to_value(ExtensionUiResolveResult {
         request_id: params.request_id,
         resolved,

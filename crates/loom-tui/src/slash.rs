@@ -33,6 +33,9 @@ pub struct SlashCommand {
     pub overrides_local: bool,
     /// Optional non-canonical aliases that resolve to this command.
     pub aliases: Vec<String>,
+    /// True when the command supports dynamic argument completion via
+    /// `command/complete`.
+    pub has_completions: bool,
     /// True for client-local UI controls.
     pub local: bool,
 }
@@ -51,6 +54,7 @@ impl SlashCommand {
             hidden: false,
             overrides_local: false,
             aliases: Vec::new(),
+            has_completions: false,
             local: false,
         }
     }
@@ -81,6 +85,7 @@ impl SlashCommand {
         command.hidden = info.hidden;
         command.overrides_local = info.overrides_local;
         command.aliases = info.aliases.clone();
+        command.has_completions = info.has_completions;
         command
     }
 }

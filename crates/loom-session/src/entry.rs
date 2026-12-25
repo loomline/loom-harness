@@ -116,6 +116,15 @@ pub enum EntryKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         namespace: Option<String>,
     },
+    /// Declarative custom message emitted at a turn/settle boundary.
+    CustomMessage {
+        custom_type: String,
+        content: serde_json::Value,
+        #[serde(default)]
+        display: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<serde_json::Value>,
+    },
     BranchSummary {
         summary: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

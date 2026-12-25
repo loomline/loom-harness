@@ -17,6 +17,7 @@ use crate::theme::Theme;
 use crate::transcript::TranscriptRow;
 
 use super::chrome::{box_inner, framed_box};
+use super::command_complete::compose_command_complete_palette;
 use super::composer::{attachments_line, composer_window, compute_layout_with_tab_bar};
 use super::file_palette::compose_file_palette;
 use super::footer::footer_line;
@@ -351,6 +352,19 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             area: palette.area,
             clear: true,
             lines: palette.lines,
+        });
+    }
+    if !modal_open
+        && !palette_shown
+        && let Some(cmd_palette) =
+            compose_command_complete_palette(area, layout.transcript, state, theme)
+    {
+        palette_shown = true;
+        overlays.push(SceneOverlay {
+            kind: OverlayKind::Palette,
+            area: cmd_palette.area,
+            clear: true,
+            lines: cmd_palette.lines,
         });
     }
     if !modal_open

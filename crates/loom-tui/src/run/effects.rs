@@ -209,6 +209,18 @@ pub(crate) async fn execute_effect(
                 .await,
             query,
         },
+        Effect::CompleteCommand {
+            session_id: target,
+            command,
+            prefix,
+        } => RpcOutcome::CommandCompletions {
+            session_id: target.clone(),
+            command: command.clone(),
+            prefix: prefix.clone(),
+            result: client
+                .command_complete(&target, &command, &prefix, None)
+                .await,
+        },
         Effect::LoadBoards => RpcOutcome::BoardList(client.board_list(session_id).await),
         Effect::LoadBoardRead(params) => RpcOutcome::BoardRead(client.board_read(params).await),
         Effect::BoardPost {
@@ -416,6 +428,16 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
         Effect::LoadTriggers { session_id, query } => RpcOutcome::Triggers {
             session_id,
             query,
+            result: Err(error),
+        },
+        Effect::CompleteCommand {
+            session_id,
+            command,
+            prefix,
+        } => RpcOutcome::CommandCompletions {
+            session_id,
+            command,
+            prefix,
             result: Err(error),
         },
         Effect::LoadBoards => RpcOutcome::BoardList(Err(error)),

@@ -192,6 +192,7 @@ pub struct RuntimeSession {
     pub(crate) obs_context_observer_installed: bool,
     pub(crate) commands_changed: bool,
     pub(crate) last_command_list: Vec<loom_protocol::results::CommandInfo>,
+    pub(crate) settled_wake_continuations: usize,
     pub(crate) shutdown_called: bool,
 }
 
@@ -610,6 +611,7 @@ impl RuntimeSession {
             obs_context_observer_installed,
             commands_changed: false,
             last_command_list: Vec::new(),
+            settled_wake_continuations: 0,
             shutdown_called: false,
         };
         if !initial_entries {

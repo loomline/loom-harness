@@ -792,6 +792,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                     "pending_interactions",
                     array(reference("PendingInteraction")),
                 ),
+                ("pending_ui_prompt_count", non_negative_integer()),
                 ("usage", reference("SessionUsageSummary")),
                 (
                     "extension_states",

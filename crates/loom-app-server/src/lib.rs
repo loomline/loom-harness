@@ -29,8 +29,8 @@ pub mod turn;
 
 pub use backend::{
     ApprovalRecorder, BackendCapabilities, BackendFactory, BackendRequest, ChildEventSerializer,
-    MethodGate, ModelSwitchHandle, ModelSwitchOutcome, RememberedApproval, SessionBackend,
-    SteerSink, WakeInput,
+    CommandCompleter, MethodGate, ModelSwitchHandle, ModelSwitchOutcome, RememberedApproval,
+    SessionBackend, SteerSink, WakeInput,
 };
 pub use board::{ArtifactListProvider, BoardProvider};
 pub use extension_ui::{

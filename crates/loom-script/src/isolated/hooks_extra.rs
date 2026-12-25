@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use loom_core::{
     ErrorKind, ErrorPhase, HookDispatchKind, HookPoint, InputClaimOutcome, InputClaimed, LoomError,
-    ModelSelectionAction, ToolLoadout, TurnEndAction, Verdict,
+    ModelSelectionAction, ToolLoadout, TurnEndAction, Verdict, validate_boundary_entries,
 };
 use loom_ext::abi::wire::{WireModelSelectionAction, WireToolLoadoutPatch};
 use serde_json::{Map, Value as JsonValue};
@@ -116,13 +116,24 @@ pub(crate) fn parse_turn_end_reply(
             ),
         ));
     };
-    if let JsonValue::Object(map) = &mut json
-        && matches!(map.get("items"), Some(JsonValue::Object(empty)) if empty.is_empty())
-    {
-        map.insert("items".to_string(), JsonValue::Array(Vec::new()));
+    if let JsonValue::Object(map) = &mut json {
+        if matches!(map.get("items"), Some(JsonValue::Object(empty)) if empty.is_empty()) {
+            map.insert("items".to_string(), JsonValue::Array(Vec::new()));
+        }
+        if matches!(map.get("entries"), Some(JsonValue::Object(empty)) if empty.is_empty()) {
+            map.insert("entries".to_string(), JsonValue::Array(Vec::new()));
+        }
     }
     let action: TurnEndAction = serde_json::from_value(json)
         .map_err(|e| hook_invalid_request(hook, entry, format!("invalid TurnEndAction: {e}")))?;
+    if entry.kind == IsolatedHookKind::BeforeSettle {
+        action
+            .validate_before_settle()
+            .map_err(|e| hook_invalid_request(hook, entry, e))?;
+    } else if !action.entries.is_empty() {
+        validate_boundary_entries(&action.entries)
+            .map_err(|e| hook_invalid_request(hook, entry, e))?;
+    }
     Ok(Some(action))
 }
 

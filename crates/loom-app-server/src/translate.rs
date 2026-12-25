@@ -291,6 +291,7 @@ impl Translator {
                 error: error.clone(),
                 turn_id: Some(self.turn_id.clone()),
             }],
+            AgentEvent::BoundaryEntries { .. } => Vec::new(),
             AgentEvent::Custom(data) => vec![SessionEvent::Custom { data: data.clone() }],
         };
         events.extend(translated);

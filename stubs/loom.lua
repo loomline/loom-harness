@@ -38,10 +38,23 @@
 ---@field default_active? boolean Defaults to true unless exposure is "deferred" or "hidden"
 ---@field annotations? LoomToolAnnotations
 
+---@class LoomCommandCompletionItem
+---@field id? string Optional stable identifier
+---@field label string Display label shown in completion list
+---@field insert_text? string Text inserted on accept (defaults to `label`)
+---@field description? string Optional short description
+---@field disambiguator? string Optional secondary label
+
 ---@class LoomCommandSpec
 ---@field name string Command name without a leading `/`
 ---@field description? string
+---@field argument_hint? string
+---@field output_mode? "display"|"submit_to_model"|"silent"
+---@field action? string
+---@field hidden? boolean
+---@field overrides_local? boolean
 ---@field execute fun(args: string, ctx: LoomContext): any
+---@field complete? fun(event: {command: string, prefix: string}, ctx: LoomContext): (string|LoomCommandCompletionItem)[]|nil
 
 ---@class LoomProviderSpec
 ---@field name string

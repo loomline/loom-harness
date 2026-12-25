@@ -252,6 +252,27 @@ fn render_searchable_entry(entry: &SessionEntry) -> Option<RenderedEntry> {
                 content: parts.join("\n"),
             })
         }
+        EntryKind::CustomMessage {
+            custom_type,
+            content,
+            display: true,
+            ..
+        } => {
+            let rendered_content = match content {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            Some(RenderedEntry {
+                role: Some(Role::User),
+                kind: "custom_message",
+                provenance: Some(MessageProvenance {
+                    source: format!("boundary:{custom_type}"),
+                    trust: ContextTrust::Untrusted,
+                    kind: "custom_message".to_string(),
+                }),
+                content: rendered_content,
+            })
+        }
         _ => None,
     }
 }

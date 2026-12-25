@@ -320,12 +320,17 @@ impl Hook for RpcAbiHook {
         if value.is_null() {
             return Ok(TurnEndAction::default());
         }
-        serde_json::from_value(value).map_err(|error| {
+        let action: TurnEndAction = serde_json::from_value(value).map_err(|error| {
             hook_invalid_request(
                 "on_turn_end",
                 format!("invalid on_turn_end TurnEndAction response: {error}"),
             )
-        })
+        })?;
+        if !action.entries.is_empty() {
+            loom_core::validate_boundary_entries(&action.entries)
+                .map_err(|error| hook_invalid_request("on_turn_end", error))?;
+        }
+        Ok(action)
     }
 
     async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {

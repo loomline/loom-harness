@@ -54,9 +54,10 @@ impl AppState {
     }
 
     fn dispatch_key(&mut self, key: KeyStroke) -> DispatchOutcome {
-        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 6] = [
+        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 7] = [
             Self::dispatch_modal_key,
             Self::dispatch_palette_key,
+            Self::dispatch_command_complete_key,
             Self::dispatch_file_palette_key,
             Self::dispatch_search_key,
             Self::dispatch_select_key,
@@ -129,6 +130,31 @@ impl AppState {
             }
             Some(Action::PaletteDismiss) => {
                 self.palette.reset();
+                DispatchOutcome::Handled(Vec::new())
+            }
+            _ => DispatchOutcome::Declined,
+        }
+    }
+
+    fn dispatch_command_complete_key(&mut self, key: KeyStroke) -> DispatchOutcome {
+        if !(self.command_completion.is_open() && !self.command_completion.items().is_empty()) {
+            return DispatchOutcome::Declined;
+        }
+        match self.keymap.resolve(&[Context::Palette], key) {
+            Some(Action::PalettePrev) => {
+                self.command_completion.move_selection(-1);
+                DispatchOutcome::Handled(Vec::new())
+            }
+            Some(Action::PaletteNext) => {
+                self.command_completion.move_selection(1);
+                DispatchOutcome::Handled(Vec::new())
+            }
+            Some(Action::PaletteAccept) => {
+                self.command_completion.accept_selected(&mut self.composer);
+                DispatchOutcome::Handled(Vec::new())
+            }
+            Some(Action::PaletteDismiss) => {
+                self.command_completion.reset();
                 DispatchOutcome::Handled(Vec::new())
             }
             _ => DispatchOutcome::Declined,

@@ -410,6 +410,47 @@
       ],
       "type": "string"
     },
+    "CommandCompleteParams": {
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "limit": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prefix": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "command",
+        "prefix"
+      ],
+      "type": "object"
+    },
+    "CommandCompleteResult": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/definitions/TriggerItem"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "items",
+        "truncated"
+      ],
+      "type": "object"
+    },
     "CommandInfo": {
       "properties": {
         "action": {
@@ -426,6 +467,9 @@
         },
         "description": {
           "type": "string"
+        },
+        "has_completions": {
+          "type": "boolean"
         },
         "hidden": {
           "type": "boolean"
@@ -1515,6 +1559,7 @@
         "board/mark_read",
         "command/list",
         "command/run",
+        "command/complete",
         "resource/reload",
         "extension/list",
         "extension/reload",
@@ -2318,6 +2363,31 @@
         },
         {
           "properties": {
+            "active_count": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "depth": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "ui_prompt_state_changed"
+            },
+            "waiting_for_input": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "active_count",
+            "depth",
+            "waiting_for_input"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "data": {},
             "type": {
               "const": "custom"
@@ -2605,6 +2675,10 @@
             "$ref": "#/definitions/PendingInteraction"
           },
           "type": "array"
+        },
+        "pending_ui_prompt_count": {
+          "minimum": 0,
+          "type": "integer"
         },
         "seq": {
           "minimum": 0,
@@ -3224,6 +3298,7 @@
     "board/mark_read",
     "command/list",
     "command/run",
+    "command/complete",
     "resource/reload",
     "extension/list",
     "extension/reload",

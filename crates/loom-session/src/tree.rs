@@ -79,6 +79,7 @@ fn entry_kind_name(kind: &EntryKind) -> &'static str {
         EntryKind::ModelChange { .. } => "model_change",
         EntryKind::Compaction { .. } => "compaction",
         EntryKind::Custom { .. } => "custom",
+        EntryKind::CustomMessage { .. } => "custom_message",
         EntryKind::BranchSummary { .. } => "branch_summary",
         EntryKind::Usage { .. } => "usage",
         EntryKind::PromptSnapshot { .. } => "prompt_snapshot",
@@ -122,6 +123,7 @@ fn entry_label(entry: &SessionEntry) -> Option<String> {
             .map(str::to_string)
             .or_else(|| namespace.clone())
             .unwrap_or_else(|| "custom".to_string()),
+        EntryKind::CustomMessage { custom_type, .. } => format!("custom message: {custom_type}"),
         EntryKind::BranchSummary { summary, .. } => summary.clone(),
         EntryKind::Usage { model, usage } => match model {
             Some(model) => format!(

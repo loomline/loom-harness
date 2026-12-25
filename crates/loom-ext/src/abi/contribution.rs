@@ -135,6 +135,87 @@ pub enum CommandOutputMode {
     Silent,
 }
 
+/// Maximum number of completion candidates returned by one command completion query.
+pub const MAX_COMMAND_COMPLETION_ITEMS: usize = 50;
+
+/// Maximum UTF-8 byte length for each text field on a [`CommandCompletionItem`].
+pub const MAX_COMMAND_COMPLETION_TEXT_BYTES: usize = 256;
+
+/// One completion candidate returned by [`AbiCommand::complete`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandCompletionItem {
+    pub id: String,
+    pub label: String,
+    pub insert_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disambiguator: Option<String>,
+}
+
+/// Truncate `text` on a UTF-8 char boundary to at most
+/// [`MAX_COMMAND_COMPLETION_TEXT_BYTES`] bytes.
+pub fn clamp_command_completion_text(text: &str) -> String {
+    if text.len() <= MAX_COMMAND_COMPLETION_TEXT_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_COMMAND_COMPLETION_TEXT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// Bound completion item count and text field sizes. Returns `(items, truncated)`.
+pub fn sanitize_command_completion_items(
+    items: Vec<CommandCompletionItem>,
+    limit: usize,
+) -> (Vec<CommandCompletionItem>, bool) {
+    let cap = limit.min(MAX_COMMAND_COMPLETION_ITEMS);
+    let mut truncated = items.len() > cap;
+    let out = items
+        .into_iter()
+        .take(cap)
+        .map(|item| {
+            let id = clamp_command_completion_text(&item.id);
+            let label = clamp_command_completion_text(&item.label);
+            let insert_text = clamp_command_completion_text(&item.insert_text);
+            let description = item
+                .description
+                .as_deref()
+                .map(clamp_command_completion_text);
+            let disambiguator = item
+                .disambiguator
+                .as_deref()
+                .map(clamp_command_completion_text);
+            if id.len() < item.id.len()
+                || label.len() < item.label.len()
+                || insert_text.len() < item.insert_text.len()
+                || item
+                    .description
+                    .as_ref()
+                    .zip(description.as_ref())
+                    .is_some_and(|(orig, clamped)| clamped.len() < orig.len())
+                || item
+                    .disambiguator
+                    .as_ref()
+                    .zip(disambiguator.as_ref())
+                    .is_some_and(|(orig, clamped)| clamped.len() < orig.len())
+            {
+                truncated = true;
+            }
+            CommandCompletionItem {
+                id,
+                label,
+                insert_text,
+                description,
+                disambiguator,
+            }
+        })
+        .collect();
+    (out, truncated)
+}
+
 /// Rich descriptor metadata for a contributed slash command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RichCommandSpec {
@@ -151,6 +232,8 @@ pub struct RichCommandSpec {
     pub hidden: bool,
     #[serde(default)]
     pub overrides_local: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_completions: bool,
 }
 
 impl RichCommandSpec {
@@ -163,6 +246,7 @@ impl RichCommandSpec {
             action: None,
             hidden: false,
             overrides_local: false,
+            has_completions: false,
         }
     }
 }
@@ -189,6 +273,20 @@ pub trait AbiCommand: Send + Sync {
     fn spec(&self) -> RichCommandSpec;
 
     async fn execute(&self, args: &str, ctx: CommandContext) -> Result<CommandOutcome, LoomError>;
+
+    /// Whether this command supplies dynamic argument completions via [`Self::complete`].
+    fn supports_completion(&self) -> bool {
+        false
+    }
+
+    /// Return bounded argument completion candidates for `prefix`.
+    async fn complete(
+        &self,
+        _prefix: &str,
+        _ctx: CommandContext,
+    ) -> Result<Vec<CommandCompletionItem>, LoomError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Model provider contribution plus optional catalog model descriptors.

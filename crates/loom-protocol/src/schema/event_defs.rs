@@ -365,6 +365,15 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 &[],
                 vec![("themes", array(reference("ThemeDescriptor")))],
             ),
+            event_variant(
+                "ui_prompt_state_changed",
+                &["active_count", "depth", "waiting_for_input"],
+                vec![
+                    ("active_count", non_negative_integer()),
+                    ("depth", non_negative_integer()),
+                    ("waiting_for_input", boolean()),
+                ],
+            ),
             event_variant("custom", &[], vec![("data", any())]),
         ]),
     );
@@ -419,6 +428,29 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("hidden", boolean()),
                 ("overrides_local", boolean()),
                 ("aliases", array(string())),
+                ("has_completions", boolean()),
+            ],
+        ),
+    );
+    add(
+        "CommandCompleteParams",
+        object(
+            &["session_id", "command", "prefix"],
+            vec![
+                ("session_id", string()),
+                ("command", string()),
+                ("prefix", string()),
+                ("limit", non_negative_integer()),
+            ],
+        ),
+    );
+    add(
+        "CommandCompleteResult",
+        object(
+            &["items", "truncated"],
+            vec![
+                ("items", array(reference("TriggerItem"))),
+                ("truncated", boolean()),
             ],
         ),
     );

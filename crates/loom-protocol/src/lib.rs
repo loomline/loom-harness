@@ -37,7 +37,7 @@ pub use jsonrpc::{
 };
 pub use params::{
     ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
-    AttachmentCommitParams, ClientInfo, CommandListParams, CommandRunParams,
+    AttachmentCommitParams, ClientInfo, CommandCompleteParams, CommandListParams, CommandRunParams,
     DEFAULT_FILE_SEARCH_LIMIT, DEFAULT_SESSION_HISTORY_LIMIT, EXTENSION_API_VERSION,
     ExtensionListParams, ExtensionReloadParams, FileSearchCancelParams, FileSearchParams,
     InitializeParams, InitializeResult, InteractionResolveParams, MAX_FILE_SEARCH_LIMIT,
@@ -53,18 +53,18 @@ pub use params::{
 pub use results::{
     ActiveBackgroundWork, ActiveTurn, ArtifactReadResult, AttachmentAbortResult,
     AttachmentBeginResult, AttachmentBeginState, AttachmentChunkResult, AttachmentCommitResult,
-    AttachmentRef, CancelStatus, CommandAction, CommandActionKind, CommandInfo, CommandKind,
-    CommandListResult, CommandOutputAction, CommandRunResult, CompactStatus, DiagnosticSeverity,
-    ExtensionInfo, ExtensionListResult, ExtensionReloadResult, FileSearchCancelResult,
-    FileSearchMatch, FileSearchResult, InteractionResolveResult, InteractionResolveStatus,
-    ModelCapabilitiesSummary, ModelListResult, ModelPricingSummary, ModelSummary,
-    ResourceDiagnosticInfo, ResourceReloadResult, SNAPSHOT_MESSAGE_LIMIT, SessionCancelResult,
-    SessionCompactResult, SessionContinueResult, SessionDeleteResult, SessionForkResult,
-    SessionHistoryResult, SessionIdResult, SessionListEntry, SessionListResult, SessionLoadResult,
-    SessionPromptResult, SessionReadResult, SessionRelationship, SessionSetModelResult,
-    SessionSetNameResult, SessionSetPermissionModeResult, SessionSetThinkingResult, SessionStatus,
-    SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult,
-    SessionUnsubscribeResult, Snapshot, SnapshotMessage,
+    AttachmentRef, CancelStatus, CommandAction, CommandActionKind, CommandCompleteResult,
+    CommandInfo, CommandKind, CommandListResult, CommandOutputAction, CommandRunResult,
+    CompactStatus, DiagnosticSeverity, ExtensionInfo, ExtensionListResult, ExtensionReloadResult,
+    FileSearchCancelResult, FileSearchMatch, FileSearchResult, InteractionResolveResult,
+    InteractionResolveStatus, ModelCapabilitiesSummary, ModelListResult, ModelPricingSummary,
+    ModelSummary, ResourceDiagnosticInfo, ResourceReloadResult, SNAPSHOT_MESSAGE_LIMIT,
+    SessionCancelResult, SessionCompactResult, SessionContinueResult, SessionDeleteResult,
+    SessionForkResult, SessionHistoryResult, SessionIdResult, SessionListEntry, SessionListResult,
+    SessionLoadResult, SessionPromptResult, SessionReadResult, SessionRelationship,
+    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
+    SessionSetThinkingResult, SessionStatus, SessionSubscribeResult, SessionSwitchLeafResult,
+    SessionTreeNode, SessionTreeResult, SessionUnsubscribeResult, Snapshot, SnapshotMessage,
 };
 pub use subsession::{SubsessionDescriptor, SubsessionPhase, SubsessionState};
 pub use triggers::{TriggerGroup, TriggerItem, TriggerKind, TriggerListParams, TriggerListResult};

@@ -3,6 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::error::LoomError;
+use crate::hooks::PendingBoundaryEntry;
 use crate::message::{Message, ToolResult};
 
 /// Why compaction was requested. Carried into the handler so apps can log or
@@ -446,6 +447,9 @@ pub enum AgentEvent {
     TurnEnd {
         turn: usize,
     },
+    BoundaryEntries {
+        entries: Vec<PendingBoundaryEntry>,
+    },
     AgentEnd {
         reason: AgentEndReason,
     },
@@ -578,6 +582,13 @@ impl Serialize for AgentEvent {
                 map.insert("type".into(), "turn_end".into());
                 map.insert("turn".into(), (*turn).into());
             }
+            AgentEvent::BoundaryEntries { entries } => {
+                map.insert("type".into(), "boundary_entries".into());
+                map.insert(
+                    "entries".into(),
+                    serde_json::to_value(entries).map_err(serde::ser::Error::custom)?,
+                );
+            }
             AgentEvent::AgentEnd { reason } => {
                 map.insert("type".into(), "agent_end".into());
                 map.insert(
@@ -666,6 +677,9 @@ impl<'de> Deserialize<'de> for AgentEvent {
             }),
             "turn_end" => Ok(AgentEvent::TurnEnd {
                 turn: take_field(&mut map, "turn")?,
+            }),
+            "boundary_entries" => Ok(AgentEvent::BoundaryEntries {
+                entries: take_field(&mut map, "entries")?,
             }),
             "agent_end" => Ok(AgentEvent::AgentEnd {
                 reason: take_field(&mut map, "reason")?,

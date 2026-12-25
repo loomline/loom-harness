@@ -516,17 +516,18 @@ fn build_cold_snapshot(session: &Session) -> Result<Snapshot, RpcError> {
         .into_iter()
         .map(|(entry_id, message)| SnapshotMessage { entry_id, message })
         .collect();
-    let pending_interactions = loom_session::pending_interactions(session)
-        .map_err(map_store_error)?
-        .into_iter()
-        .map(|interaction| {
-            if interaction.session_id.is_none() {
-                interaction.with_session_id(&session.id)
-            } else {
-                interaction
-            }
-        })
-        .collect();
+    let pending_interactions: Vec<loom_core::PendingInteraction> =
+        loom_session::pending_interactions(session)
+            .map_err(map_store_error)?
+            .into_iter()
+            .map(|interaction| {
+                if interaction.session_id.is_none() {
+                    interaction.with_session_id(&session.id)
+                } else {
+                    interaction
+                }
+            })
+            .collect();
     let extension_states =
         crate::runtime::extension_state_snapshots(session).map_err(map_store_error)?;
     let mut info = SessionInfo::default();
@@ -549,6 +550,7 @@ fn build_cold_snapshot(session: &Session) -> Result<Snapshot, RpcError> {
         info,
         messages,
         history_cursor,
+        pending_ui_prompt_count: pending_interactions.len(),
         pending_interactions,
         usage: None,
         extension_states,

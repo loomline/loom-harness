@@ -11,22 +11,22 @@ use loom_protocol::board::{
 use loom_protocol::methods;
 use loom_protocol::params::{
     ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
-    AttachmentCommitParams, CommandListParams, CommandRunParams, ExtensionListParams,
-    ExtensionReloadParams, FileSearchCancelParams, FileSearchParams, InteractionResolveParams,
-    ModelListParams, PromptContent, ResourceReloadParams, SessionCancelParams,
-    SessionCompactParams, SessionContinueParams, SessionCreateParams, SessionDeleteParams,
-    SessionForkParams, SessionHistoryParams, SessionLoadParams, SessionPromptParams,
-    SessionReadParams, SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
-    SessionSetThinkingParams, SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams,
-    SessionUnsubscribeParams, StreamingBehavior,
+    AttachmentCommitParams, CommandCompleteParams, CommandListParams, CommandRunParams,
+    ExtensionListParams, ExtensionReloadParams, FileSearchCancelParams, FileSearchParams,
+    InteractionResolveParams, ModelListParams, PromptContent, ResourceReloadParams,
+    SessionCancelParams, SessionCompactParams, SessionContinueParams, SessionCreateParams,
+    SessionDeleteParams, SessionForkParams, SessionHistoryParams, SessionLoadParams,
+    SessionPromptParams, SessionReadParams, SessionSetModelParams, SessionSetNameParams,
+    SessionSetPermissionModeParams, SessionSetThinkingParams, SessionSubscribeParams,
+    SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams, StreamingBehavior,
 };
 use loom_protocol::results::{
     ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult, AttachmentBeginState,
-    AttachmentChunkResult, AttachmentCommitResult, CommandListResult, CommandRunResult,
-    ExtensionListResult, ExtensionReloadResult, FileSearchCancelResult, FileSearchResult,
-    InteractionResolveResult, ModelListResult, ResourceReloadResult, SessionCancelResult,
-    SessionCompactResult, SessionContinueResult, SessionDeleteResult, SessionForkResult,
-    SessionHistoryResult, SessionIdResult, SessionListResult, SessionLoadResult,
+    AttachmentChunkResult, AttachmentCommitResult, CommandCompleteResult, CommandListResult,
+    CommandRunResult, ExtensionListResult, ExtensionReloadResult, FileSearchCancelResult,
+    FileSearchResult, InteractionResolveResult, ModelListResult, ResourceReloadResult,
+    SessionCancelResult, SessionCompactResult, SessionContinueResult, SessionDeleteResult,
+    SessionForkResult, SessionHistoryResult, SessionIdResult, SessionListResult, SessionLoadResult,
     SessionPromptResult, SessionReadResult, SessionSetModelResult, SessionSetNameResult,
     SessionSetPermissionModeResult, SessionSetThinkingResult, SessionSubscribeResult,
     SessionSwitchLeafResult, SessionTreeResult, SessionUnsubscribeResult,
@@ -592,6 +592,25 @@ impl AppClient {
                 name: name.to_string(),
                 arguments: arguments.to_string(),
                 client_request_id: None,
+            }),
+        )
+        .await
+    }
+
+    pub async fn command_complete(
+        &self,
+        session_id: &str,
+        command: &str,
+        prefix: &str,
+        limit: Option<usize>,
+    ) -> Result<CommandCompleteResult, ClientError> {
+        self.request_typed(
+            methods::COMMAND_COMPLETE,
+            Some(&CommandCompleteParams {
+                session_id: session_id.to_string(),
+                command: command.to_string(),
+                prefix: prefix.to_string(),
+                limit,
             }),
         )
         .await

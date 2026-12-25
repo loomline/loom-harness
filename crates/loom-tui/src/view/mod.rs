@@ -8,6 +8,7 @@
 mod artifact_modal;
 mod board_modal;
 mod chrome;
+mod command_complete;
 mod composer;
 mod extension_ui;
 mod file_palette;

@@ -117,7 +117,7 @@ pub(super) struct LoadedVmHandlers {
     pub(super) lifecycle: Vec<(IsolatedLifecycleKind, String, String)>,
     pub(super) bus: Vec<(String, String)>,
     retained: Vec<RetainedItem>,
-    static_commands: Vec<(RichCommandSpec, String)>,
+    static_commands: Vec<(RichCommandSpec, String, Option<String>)>,
     static_resources: Vec<ResourceContribution>,
     static_subagents: Vec<JsonValue>,
     static_tool_groups: Vec<loom_ext::abi::ToolGroupContribution>,
@@ -256,11 +256,12 @@ impl LoadedVmHandlers {
         contribution.commands = self
             .static_commands
             .iter()
-            .map(|(spec, callback_key)| {
+            .map(|(spec, callback_key, complete_callback_key)| {
                 Arc::new(IsolatedCommand::new(
                     self.vm.clone(),
                     spec.clone(),
                     callback_key.clone(),
+                    complete_callback_key.clone(),
                     bound_lease.clone(),
                 )) as Arc<dyn loom_ext::abi::AbiCommand>
             })
@@ -417,7 +418,7 @@ impl LuaRuntimeAdapter {
         let mut retained = Vec::new();
         let mut lifecycle = Vec::new();
         let mut bus = Vec::new();
-        let mut static_commands: Vec<(RichCommandSpec, String)> = Vec::new();
+        let mut static_commands: Vec<(RichCommandSpec, String, Option<String>)> = Vec::new();
         let mut static_resources = Vec::new();
         let mut static_subagents = Vec::new();
         let mut static_tool_groups = Vec::new();
@@ -493,8 +494,9 @@ impl LuaRuntimeAdapter {
                 IsolatedRegistration::Command {
                     spec: cmd_spec,
                     callback_key,
+                    complete_callback_key,
                 } => {
-                    static_commands.push((cmd_spec, callback_key));
+                    static_commands.push((cmd_spec, callback_key, complete_callback_key));
                 }
                 IsolatedRegistration::Resource {
                     kind,

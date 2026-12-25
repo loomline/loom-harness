@@ -10,6 +10,20 @@ use super::{CANCELLED_CODE, CancelSignal, V2Shared};
 
 pub(super) fn parity_init_result(init_mode: &str) -> Option<Value> {
     match init_mode {
+        "settle-complete" => Some(json!({
+            "tools": [],
+            "commands": [{ "name": "deploy", "description": "Deploy", "has_completions": true }],
+            "hooks": [{ "point": "before_settle", "handler_id": "bs-1" }],
+            "protocol_version": 1,
+            "api_version": 1
+        })),
+        "settle-blank-reason" => Some(json!({
+            "tools": [],
+            "commands": [],
+            "hooks": [{ "point": "before_settle", "handler_id": "bs-blank" }],
+            "protocol_version": 1,
+            "api_version": 1
+        })),
         "unsupported-mw-point" => Some(json!({
             "tools": [],
             "commands": [],
@@ -286,6 +300,13 @@ pub(super) fn handle_parity_hook(shared: &Arc<V2Shared>, id: Value, params: Valu
             true
         }
         "before_settle" => {
+            if params.get("handler_id").and_then(Value::as_str) == Some("bs-blank") {
+                shared.respond_result(
+                    &id,
+                    json!({ "items": [], "control": "force_continue", "reason": "   " }),
+                );
+                return true;
+            }
             let active = payload
                 .get("continuation_active")
                 .and_then(Value::as_bool)
@@ -293,7 +314,14 @@ pub(super) fn handle_parity_hook(shared: &Arc<V2Shared>, id: Value, params: Valu
             if active {
                 shared.respond_result(&id, json!(null));
             } else {
-                shared.respond_result(&id, json!({ "items": [], "control": "force_continue" }));
+                shared.respond_result(
+                    &id,
+                    json!({
+                        "items": [],
+                        "control": "force_continue",
+                        "reason": "pending verification"
+                    }),
+                );
             }
             true
         }

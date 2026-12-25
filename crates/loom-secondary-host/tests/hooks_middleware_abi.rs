@@ -485,6 +485,8 @@ impl Hook for InfiniteContinueHook {
         Ok(TurnEndAction {
             items: Vec::new(),
             control: TurnControl::ForceContinue,
+            reason: Some("infinite continue test".to_string()),
+            entries: Vec::new(),
         })
     }
 }

@@ -188,6 +188,8 @@ impl Hook for SecondaryConformanceHook {
             } else {
                 TurnControl::Continue
             },
+            reason: None,
+            entries: Vec::new(),
         })
     }
 
@@ -195,6 +197,8 @@ impl Hook for SecondaryConformanceHook {
         Ok((!active).then_some(TurnEndAction {
             items: Vec::new(),
             control: TurnControl::ForceContinue,
+            reason: Some("pending verification".to_string()),
+            entries: Vec::new(),
         }))
     }
 

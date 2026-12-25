@@ -157,6 +157,7 @@ async fn extensionless_reload_reports_added_updated_removed_and_invalid_skill_di
         hidden: false,
         overrides_local: false,
         aliases: Vec::new(),
+        has_completions: false,
     };
     let hooks = RuntimeHooks::new().with_command_spec(CommandSpec::handler(
         reload_cmd,

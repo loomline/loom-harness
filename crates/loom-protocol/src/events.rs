@@ -316,6 +316,12 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         themes: Vec<crate::results::ThemeDescriptor>,
     },
+    /// Authoritative update to the session's active UI prompt wait state.
+    UiPromptStateChanged {
+        active_count: usize,
+        depth: usize,
+        waiting_for_input: bool,
+    },
     /// Opaque host-defined event payload. Hosts use this for events with no
     /// dedicated protocol variant; clients that do not understand it ignore it
     /// while still advancing their durable cursor.
@@ -336,6 +342,7 @@ impl SessionEvent {
                 | SessionEvent::BoardPosted { .. }
                 | SessionEvent::CommandsChanged
                 | SessionEvent::ThemesChanged { .. }
+                | SessionEvent::UiPromptStateChanged { .. }
         )
     }
 }

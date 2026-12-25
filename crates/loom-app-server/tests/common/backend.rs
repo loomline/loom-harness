@@ -2,7 +2,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use loom_app_server::{ApprovalRecorder, ExtensionUiBroker, SessionBackend, SteerSink};
+use loom_app_server::{
+    ApprovalRecorder, CommandCompleter, ExtensionUiBroker, SessionBackend, SteerSink,
+};
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, Message,
     PermissionBroker, PermissionDecision, PermissionMode, PermissionRequest, StopReason,
@@ -57,6 +59,7 @@ pub struct SharedHooks {
     pub commands_changed: Mutex<bool>,
     pub command_results: Mutex<VecDeque<Result<CommandRunResult, LoomError>>>,
     pub command_runs: Mutex<Vec<(String, String, String)>>,
+    pub command_completer: Mutex<Option<Arc<dyn CommandCompleter>>>,
     pub extensions: Mutex<(u64, Vec<ExtensionInfo>)>,
     pub extension_reload_result: Mutex<bool>,
     pub extension_reloads: Mutex<usize>,
@@ -569,6 +572,10 @@ impl SessionBackend for TestBackend {
 
     fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
         self.hooks.ui_resources.lock().unwrap().clone()
+    }
+
+    fn command_completer(&self) -> Option<Arc<dyn CommandCompleter>> {
+        self.hooks.command_completer.lock().unwrap().clone()
     }
 }
 

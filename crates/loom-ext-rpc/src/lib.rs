@@ -40,15 +40,15 @@ mod process;
 mod protocol;
 
 pub use adapter::{
-    AbiCommandCallParams, AbiCommandDescriptor, AbiInitializeParams, AbiInitializeResult,
-    AbiToolCallParams, DEFAULT_ABI_REQUEST_TIMEOUT_MS, DEFAULT_ABI_STARTUP_TIMEOUT_MS,
-    HookCallParams, HookDecisionResponse, MAX_RPC_VIRTUAL_RESOURCE_BYTES,
-    MAX_RPC_VIRTUAL_RESOURCE_ENTRIES, MiddlewareCompactionParams, MiddlewareDescriptor,
-    MiddlewareModelCallParams, MiddlewareModelCallResponse, MiddlewareSystemPromptParams,
-    RPC_RUNTIME_KIND, RpcAdapterGeneration, RpcHookDescriptor, RpcLaunchSpec, RpcLimitsConfig,
-    RpcMethodDescriptor, RpcProviderDescriptor, RpcResourceKind, RpcResourceSpec,
-    RpcRuntimeAdapter, SUPPORTED_RPC_HOOKS, SUPPORTED_RPC_MIDDLEWARE_POINTS, ServiceInvokeParams,
-    UNSUPPORTED_RPC_CAPABILITIES,
+    AbiCommandCallParams, AbiCommandCompleteParams, AbiCommandDescriptor, AbiInitializeParams,
+    AbiInitializeResult, AbiToolCallParams, DEFAULT_ABI_REQUEST_TIMEOUT_MS,
+    DEFAULT_ABI_STARTUP_TIMEOUT_MS, HookCallParams, HookDecisionResponse,
+    MAX_RPC_VIRTUAL_RESOURCE_BYTES, MAX_RPC_VIRTUAL_RESOURCE_ENTRIES, MiddlewareCompactionParams,
+    MiddlewareDescriptor, MiddlewareModelCallParams, MiddlewareModelCallResponse,
+    MiddlewareSystemPromptParams, RPC_RUNTIME_KIND, RpcAdapterGeneration, RpcHookDescriptor,
+    RpcLaunchSpec, RpcLimitsConfig, RpcMethodDescriptor, RpcProviderDescriptor, RpcResourceKind,
+    RpcResourceSpec, RpcRuntimeAdapter, SUPPORTED_RPC_HOOKS, SUPPORTED_RPC_MIDDLEWARE_POINTS,
+    ServiceInvokeParams, UNSUPPORTED_RPC_CAPABILITIES,
 };
 pub use process::{DEFAULT_MAX_STDERR_LINE_BYTES, DEFAULT_SHUTDOWN_GRACE, RpcExit};
 pub use protocol::{

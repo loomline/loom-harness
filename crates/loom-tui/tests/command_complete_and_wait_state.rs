@@ -1,0 +1,145 @@
+//! Tests for authoritative UI prompt wait state footer rendering and async
+//! slash-command argument completion in `loom-tui`.
+
+#[path = "app_support/mod.rs"]
+mod app_support;
+
+use loom_app_client::{
+    CommandCompleteResult, CommandInfo, CommandKind, CommandOutputAction, SessionEvent,
+    SessionEventParams, TriggerItem, TriggerKind,
+};
+use loom_tui::command_complete::CommandCompletionState;
+use loom_tui::editor::Composer;
+use loom_tui::slash::SlashCommand;
+use loom_tui::{AppState, Theme, view};
+use ratatui::layout::Rect;
+
+fn completable_command(name: &str) -> SlashCommand {
+    SlashCommand::from_info(&CommandInfo {
+        name: name.to_string(),
+        description: "Deploy".to_string(),
+        kind: CommandKind::Extension,
+        source: Some("ext".to_string()),
+        argument_hint: Some("<env>".to_string()),
+        output_action: CommandOutputAction::Display,
+        action: None,
+        hidden: false,
+        overrides_local: false,
+        aliases: Vec::new(),
+        has_completions: true,
+    })
+}
+
+#[test]
+fn footer_reflects_waiting_for_input_from_snapshot_and_ui_prompt_events() {
+    let mut snapshot = app_support::snapshot();
+    snapshot.pending_ui_prompt_count = 2;
+    let mut state = AppState::from_snapshot(&snapshot);
+    state.set_capabilities(app_support::test_capabilities());
+    assert!(state.is_waiting_for_input());
+
+    let theme = Theme::dark();
+    let area = Rect::new(0, 0, 80, 24);
+    let scene = view::compose(&mut state, area, &theme);
+    let footer_text: String = scene
+        .footer
+        .unwrap()
+        .lines
+        .iter()
+        .flat_map(|line| line.spans.iter().map(|s| s.content.as_ref()))
+        .collect();
+    assert!(
+        footer_text.contains("waiting for input"),
+        "expected waiting for input in footer, got: {footer_text:?}"
+    );
+
+    let event = SessionEventParams {
+        session_id: snapshot.session_id.clone(),
+        log_epoch: snapshot.log_epoch,
+        seq: snapshot.seq,
+        event_id: "ev-1".to_string(),
+        timestamp: 0,
+        execution: None,
+        frame: None,
+        event: SessionEvent::UiPromptStateChanged {
+            active_count: 0,
+            depth: 0,
+            waiting_for_input: false,
+        },
+    };
+    state.handle_session_event(&event);
+    assert!(!state.is_waiting_for_input());
+
+    let scene = view::compose(&mut state, area, &theme);
+    let footer_text: String = scene
+        .footer
+        .unwrap()
+        .lines
+        .iter()
+        .flat_map(|line| line.spans.iter().map(|s| s.content.as_ref()))
+        .collect();
+    assert!(
+        !footer_text.contains("waiting for input"),
+        "indicator must clear once active_count reaches 0: {footer_text:?}"
+    );
+}
+
+#[test]
+fn command_completion_ignores_stale_responses_and_accepts_selection() {
+    let commands = vec![completable_command("deploy")];
+    let mut state = CommandCompletionState::new();
+
+    assert_eq!(
+        state.sync("/deploy s", &commands, true),
+        Some(("deploy".to_string(), "s".to_string()))
+    );
+    assert_eq!(
+        state.sync("/deploy st", &commands, true),
+        Some(("deploy".to_string(), "st".to_string()))
+    );
+    // Stale response for earlier prefix "s" must be ignored.
+    state.apply_result(
+        "deploy",
+        "s",
+        Ok(CommandCompleteResult {
+            items: vec![TriggerItem {
+                id: "1".to_string(),
+                label: "stale".to_string(),
+                insert_text: "stale".to_string(),
+                description: String::new(),
+                kind: TriggerKind::Custom,
+                group: None,
+                color: None,
+                disambiguator: None,
+            }],
+            truncated: false,
+        }),
+    );
+    assert!(state.items().is_empty());
+
+    // Current response applies cleanly and accepts into composer.
+    state.apply_result(
+        "deploy",
+        "st",
+        Ok(CommandCompleteResult {
+            items: vec![TriggerItem {
+                id: "2".to_string(),
+                label: "staging".to_string(),
+                insert_text: "staging".to_string(),
+                description: "Staging cluster".to_string(),
+                kind: TriggerKind::Custom,
+                group: Some("deploy".to_string()),
+                color: None,
+                disambiguator: None,
+            }],
+            truncated: false,
+        }),
+    );
+    assert_eq!(state.items().len(), 1);
+
+    let mut composer = Composer::new();
+    composer.set_text("/deploy st");
+    assert!(state.accept_selected(&mut composer));
+    assert_eq!(composer.expanded_text(), "/deploy staging");
+    assert!(!state.is_open());
+}

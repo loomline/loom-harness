@@ -59,6 +59,19 @@ pub trait ModelSwitchHandle: Send + Sync {
     fn request_model_switch(&self, model: &str) -> Result<ModelSwitchOutcome, LoomError>;
 }
 
+/// Lock-free handle allowing `command/complete` to query argument completions
+/// while a turn holds the backend lock.
+#[async_trait]
+pub trait CommandCompleter: Send + Sync {
+    async fn complete(
+        &self,
+        command: &str,
+        prefix: &str,
+        limit: usize,
+        cancel: CancellationToken,
+    ) -> Result<loom_protocol::results::CommandCompleteResult, LoomError>;
+}
+
 /// Control surface for injecting steering input into a running turn.
 pub trait SteerSink: Send + Sync {
     /// Enqueue steering input for the active turn. Returns `true` if accepted,
@@ -360,7 +373,9 @@ impl BackendCapabilities {
     /// built-in feature switches.
     pub fn supports_method(&self, method: &str) -> bool {
         let enabled = match method {
-            methods::COMMAND_LIST | methods::COMMAND_RUN => self.commands,
+            methods::COMMAND_LIST | methods::COMMAND_RUN | methods::COMMAND_COMPLETE => {
+                self.commands
+            }
             methods::EXTENSION_LIST | methods::EXTENSION_RELOAD => self.extensions,
             methods::EXTENSION_UI_RESOLVE => self.extension_ui_enabled(),
             methods::FILES_SEARCH | methods::FILES_SEARCH_CANCEL => self.files_search,
@@ -794,6 +809,12 @@ pub trait SessionBackend: Send {
     /// Optional lock-free handle allowing `session/set_model` while a turn
     /// holds the backend lock or while the session is paused.
     fn model_switch_handle(&self) -> Option<Arc<dyn ModelSwitchHandle>> {
+        None
+    }
+
+    /// Optional lock-free handle allowing `command/complete` while a turn
+    /// holds the backend lock.
+    fn command_completer(&self) -> Option<Arc<dyn CommandCompleter>> {
         None
     }
 

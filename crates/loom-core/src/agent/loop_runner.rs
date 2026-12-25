@@ -12,7 +12,9 @@ use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::{AgentEndReason, AgentEvent, CompactionOutcome, CompactionTrigger, ModelEvent};
 use crate::execution::{InvocationContext, ToolResumeContext};
 use crate::guard::{guard_hook, guard_sync, guarded};
-use crate::hooks::{DEFAULT_MAX_CONTINUATIONS, HookEvent, TurnControl};
+use crate::hooks::{
+    DEFAULT_MAX_CONTINUATIONS, HookEvent, HookPoint, TurnControl, validate_boundary_entries,
+};
 use crate::message::{AgentInput, ContentBlock, Message, Role, StopReason};
 use crate::observability::{SPAN_AGENT_INVOCATION, SPAN_AGENT_STEP, SPAN_MODEL_CALL};
 use crate::projector::{
@@ -727,6 +729,18 @@ pub(super) fn run_agent_loop(
                 .await
             {
                 Ok(action) => {
+                    if !action.entries.is_empty() {
+                        match validate_boundary_entries(&action.entries) {
+                            Ok(()) => {
+                                yield AgentEvent::BoundaryEntries {
+                                    entries: action.entries,
+                                };
+                            }
+                            Err(reason) => {
+                                hooks.record_settle_rejection(HookPoint::TurnEnd, &reason);
+                            }
+                        }
+                    }
                     for item in action.items {
                         let message = Message::new(Role::User, item.content)
                             .with_provenance(item.provenance);
@@ -793,21 +807,31 @@ pub(super) fn run_agent_loop(
                     .await
                 {
                     Ok(Some(action)) => {
-                        for item in action.items {
-                            let message = Message::new(Role::User, item.content)
-                                .with_provenance(item.provenance);
-                            messages.push(message.clone());
-                            yield AgentEvent::MessageStart {
-                                message: message.clone(),
-                            };
-                            yield AgentEvent::MessageEnd { message };
-                        }
-                        if action.control == TurnControl::ForceContinue {
-                            if consecutive_continuations < DEFAULT_MAX_CONTINUATIONS {
-                                consecutive_continuations += 1;
-                                continue 'run;
+                        if let Err(reason) = action.validate_before_settle() {
+                            hooks.record_settle_rejection(HookPoint::RunBeforeSettle, &reason);
+                            tracing::warn!(reason = %reason, "rejected invalid before_settle action");
+                        } else {
+                            if !action.entries.is_empty() {
+                                yield AgentEvent::BoundaryEntries {
+                                    entries: action.entries,
+                                };
                             }
-                            hooks.record_continuation_cap_refusal();
+                            for item in action.items {
+                                let message = Message::new(Role::User, item.content)
+                                    .with_provenance(item.provenance);
+                                messages.push(message.clone());
+                                yield AgentEvent::MessageStart {
+                                    message: message.clone(),
+                                };
+                                yield AgentEvent::MessageEnd { message };
+                            }
+                            if action.control == TurnControl::ForceContinue {
+                                if consecutive_continuations < DEFAULT_MAX_CONTINUATIONS {
+                                    consecutive_continuations += 1;
+                                    continue 'run;
+                                }
+                                hooks.record_continuation_cap_refusal();
+                            }
                         }
                     }
                     Ok(None) => {}

@@ -460,8 +460,12 @@ impl Hook for IsolatedHook {
             let reply = self.call(entry, payload, CancellationToken::new()).await?;
             if let Some(action) = parse_turn_end_reply(self, entry, reply)? {
                 combined.items.extend(action.items);
+                combined.entries.extend(action.entries);
                 if matches!(action.control, loom_core::TurnControl::ForceContinue) {
                     combined.control = loom_core::TurnControl::ForceContinue;
+                    if action.reason.is_some() {
+                        combined.reason = action.reason;
+                    }
                 }
             }
         }

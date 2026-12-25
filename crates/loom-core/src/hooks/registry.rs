@@ -576,6 +576,12 @@ impl HookRegistry {
         self.inner.lock_audit().record_continuation_cap_refusal();
     }
 
+    pub fn record_settle_rejection(&self, point: HookPoint, reason: &str) {
+        self.inner
+            .lock_audit()
+            .record_settle_rejection(point, reason);
+    }
+
     fn effective_timeout(entry: &RegisteredHook, point: HookPoint) -> Option<Duration> {
         entry.registration.timeout.or(Some(point.default_timeout()))
     }

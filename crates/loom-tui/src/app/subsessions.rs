@@ -315,6 +315,18 @@ impl AppState {
         } else {
             self.triggers.reset();
         }
+        let text = self.composer.expanded_text();
+        let complete_supported = self.method_supported(methods::COMMAND_COMPLETE);
+        if let Some((command, prefix)) =
+            self.command_completion
+                .sync(&text, &self.commands, complete_supported)
+        {
+            effects.push(Effect::CompleteCommand {
+                session_id: self.session_id.clone(),
+                command,
+                prefix,
+            });
+        }
         effects
     }
 

@@ -13,8 +13,9 @@ pub use audit::{
 };
 pub use catalog::{HookDispatchKind, HookEvent, HookFailurePolicy, HookPoint};
 pub use decisions::{
-    ContextItem, ContextTransform, InputClaimOutcome, InputClaimed, ModelSelectionAction,
-    ModelSelectionContext, ProviderHeaderContext, RequestContext, ToolCallContext, ToolCallPayload,
-    ToolGate, ToolResultAction, TurnControl, TurnEndAction, Verdict,
+    ContextItem, ContextTransform, InputClaimOutcome, InputClaimed, MAX_BOUNDARY_ENTRIES_PER_BATCH,
+    MAX_BOUNDARY_ENTRY_BYTES, ModelSelectionAction, ModelSelectionContext, PendingBoundaryEntry,
+    ProviderHeaderContext, RequestContext, ToolCallContext, ToolCallPayload, ToolGate,
+    ToolResultAction, TurnControl, TurnEndAction, Verdict, validate_boundary_entries,
 };
 pub use registry::{Hook, HookRegistration, HookRegistry, HookSubscription};

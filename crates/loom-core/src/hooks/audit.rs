@@ -157,6 +157,16 @@ impl HookAuditState {
         );
     }
 
+    pub(crate) fn record_settle_rejection(&mut self, point: HookPoint, reason: &str) {
+        self.record_audit(
+            point,
+            "loop",
+            "settle_action_rejected",
+            Some(reason.to_string()),
+            None,
+        );
+    }
+
     pub(crate) fn is_quarantined(&self, reg_id: u64, point: HookPoint) -> bool {
         point.is_quarantine_eligible() && self.quarantined.contains(&(reg_id, point))
     }

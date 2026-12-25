@@ -5,11 +5,12 @@ use loom_protocol::SessionEvent;
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
 use loom_protocol::params::{
-    CommandListParams, CommandRunParams, ExtensionListParams, ExtensionReloadParams,
-    ResourceReloadParams,
+    CommandCompleteParams, CommandListParams, CommandRunParams, ExtensionListParams,
+    ExtensionReloadParams, ResourceReloadParams,
 };
 use loom_protocol::results::{
-    CommandInfo, CommandListResult, CommandRunResult, ExtensionListResult, ExtensionReloadResult,
+    CommandCompleteResult, CommandInfo, CommandListResult, CommandRunResult, ExtensionListResult,
+    ExtensionReloadResult,
 };
 use serde_json::Value;
 
@@ -102,6 +103,89 @@ pub(super) async fn command_list(
         commands,
         diagnostics,
     })
+}
+
+const DEFAULT_COMMAND_COMPLETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_COMMAND_COMPLETE_ITEMS: usize = 50;
+const MAX_COMMAND_COMPLETE_TEXT_BYTES: usize = 256;
+
+fn clamp_utf8(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
+fn clamp_complete_result(mut result: CommandCompleteResult, limit: usize) -> CommandCompleteResult {
+    let cap = limit.min(MAX_COMMAND_COMPLETE_ITEMS);
+    if result.items.len() > cap {
+        result.items.truncate(cap);
+        result.truncated = true;
+    }
+    for item in &mut result.items {
+        let (id, t1) = clamp_utf8(&item.id, MAX_COMMAND_COMPLETE_TEXT_BYTES);
+        let (label, t2) = clamp_utf8(&item.label, MAX_COMMAND_COMPLETE_TEXT_BYTES);
+        let (insert_text, t3) = clamp_utf8(&item.insert_text, MAX_COMMAND_COMPLETE_TEXT_BYTES);
+        let (description, t4) = clamp_utf8(&item.description, MAX_COMMAND_COMPLETE_TEXT_BYTES);
+        let disambiguator = item.disambiguator.as_deref().map(|d| {
+            let (clamped, t) = clamp_utf8(d, MAX_COMMAND_COMPLETE_TEXT_BYTES);
+            if t {
+                result.truncated = true;
+            }
+            clamped
+        });
+        item.id = id;
+        item.label = label;
+        item.insert_text = insert_text;
+        item.description = description;
+        item.disambiguator = disambiguator;
+        if t1 || t2 || t3 || t4 {
+            result.truncated = true;
+        }
+    }
+    result
+}
+
+/// Lock-free command argument completion: queries `runtime.shared.command_completer()`
+/// without acquiring `runtime.backend` so typing never stalls behind an active turn.
+pub(super) async fn command_complete(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: CommandCompleteParams = parse_params(request)?;
+    if params.command.trim().is_empty() {
+        return Err(RpcError::invalid_params("command must not be empty"));
+    }
+    let runtime = load_or_get(state, &params.session_id).await?;
+    let Some(completer) = runtime.shared.command_completer() else {
+        return to_value(CommandCompleteResult::default());
+    };
+    let limit = params
+        .limit
+        .unwrap_or(MAX_COMMAND_COMPLETE_ITEMS)
+        .min(MAX_COMMAND_COMPLETE_ITEMS);
+    let cancel = loom_core::CancellationToken::new();
+    let cancel_for_call = cancel.clone();
+    let result = tokio::time::timeout(
+        DEFAULT_COMMAND_COMPLETE_TIMEOUT,
+        completer.complete(&params.command, &params.prefix, limit, cancel_for_call),
+    )
+    .await;
+    match result {
+        Ok(Ok(res)) => to_value(clamp_complete_result(res, limit)),
+        Ok(Err(error)) => Err(map_backend_error(error)),
+        Err(_) => {
+            cancel.cancel();
+            Err(map_backend_error(LoomError::new(
+                loom_core::ErrorKind::Timeout,
+                "command completion timed out",
+            )))
+        }
+    }
 }
 
 pub(super) async fn command_run(

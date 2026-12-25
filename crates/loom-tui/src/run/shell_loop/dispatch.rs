@@ -328,7 +328,8 @@ impl Runner<'_> {
                 }
                 Effect::FileSearch { .. }
                 | Effect::FileSearchCancel { .. }
-                | Effect::LoadTriggers { .. } => {
+                | Effect::LoadTriggers { .. }
+                | Effect::CompleteCommand { .. } => {
                     let connection_id = self.shell.tabs[index].connection_id.clone();
                     let session_id = self.shell.tabs[index].state.session_id.clone();
                     if let Some(error) = self.shell.tab_effect_error(tab_id, &connection_id) {
@@ -516,6 +517,33 @@ impl Runner<'_> {
                         outcome: RpcOutcome::Triggers {
                             session_id,
                             query,
+                            result,
+                        },
+                    });
+                });
+            }
+            Effect::CompleteCommand {
+                session_id,
+                command,
+                prefix,
+            } => {
+                self.search_tasks.spawn(async move {
+                    let result = match client {
+                        Some(client) => {
+                            client
+                                .command_complete(&session_id, &command, &prefix, None)
+                                .await
+                        }
+                        None => Err(ClientError::Protocol(format!(
+                            "connection unavailable: {connection_id}"
+                        ))),
+                    };
+                    let _ = tx.send(OutcomeEnvelope {
+                        tab_id,
+                        outcome: RpcOutcome::CommandCompletions {
+                            session_id,
+                            command,
+                            prefix,
                             result,
                         },
                     });

@@ -1,7 +1,7 @@
 mod snapshot;
 mod state;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -112,6 +112,10 @@ pub struct RuntimeShared {
     child_subsessions: std::sync::RwLock<Vec<SubsessionDescriptor>>,
     /// Optional lock-free model switch handle exposed by the backend.
     model_switch_handle: std::sync::RwLock<Option<Arc<dyn ModelSwitchHandle>>>,
+    /// Optional lock-free command completion handle exposed by the backend.
+    command_completer: std::sync::RwLock<Option<Arc<dyn crate::backend::CommandCompleter>>>,
+    /// Authoritative set of active UI prompt IDs (interactions + extension UI).
+    pending_ui_prompt_ids: std::sync::Mutex<BTreeSet<String>>,
 }
 
 pub struct SessionRuntime {
@@ -286,6 +290,8 @@ impl RuntimeShared {
             subsession: std::sync::RwLock::new(None),
             child_subsessions: std::sync::RwLock::new(Vec::new()),
             model_switch_handle: std::sync::RwLock::new(None),
+            command_completer: std::sync::RwLock::new(None),
+            pending_ui_prompt_ids: std::sync::Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -333,6 +339,26 @@ impl RuntimeShared {
     /// Used when an event pair must be ordered atomically with turn setup or
     /// steering against snapshot/delete decisions.
     pub async fn emit_locked(&self, state: &mut RuntimeState, event: SessionEvent) {
+        let prompt_transition = match &event {
+            SessionEvent::InteractionPending { interaction } => {
+                Some((true, format!("interaction:{}", interaction.id)))
+            }
+            SessionEvent::InteractionResolved { interaction_id, .. } => {
+                Some((false, format!("interaction:{interaction_id}")))
+            }
+            _ => None,
+        };
+        self.emit_raw_locked(state, event).await;
+        if let Some((opened, key)) = prompt_transition {
+            if opened {
+                self.register_ui_prompt_locked(state, key).await;
+            } else {
+                self.unregister_ui_prompt_locked(state, &key).await;
+            }
+        }
+    }
+
+    async fn emit_raw_locked(&self, state: &mut RuntimeState, event: SessionEvent) {
         if self.is_deleted() || self.is_unsubscribed() || self.outbound_close.is_cancelled() {
             return;
         }
@@ -627,6 +653,109 @@ impl RuntimeShared {
             .model_switch_handle
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
+    }
+
+    pub fn command_completer(&self) -> Option<Arc<dyn crate::backend::CommandCompleter>> {
+        self.command_completer
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_command_completer(&self, handle: Option<Arc<dyn crate::backend::CommandCompleter>>) {
+        *self
+            .command_completer
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
+    }
+
+    pub fn pending_ui_prompt_count(&self) -> usize {
+        self.pending_ui_prompt_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    pub fn seed_pending_ui_prompts(&self, ids: impl IntoIterator<Item = String>) {
+        let mut set = self
+            .pending_ui_prompt_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in ids {
+            set.insert(id);
+        }
+    }
+
+    async fn register_ui_prompt_locked(&self, state: &mut RuntimeState, id: String) {
+        let next_count = {
+            let mut set = self
+                .pending_ui_prompt_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if set.insert(id) {
+                Some(set.len())
+            } else {
+                None
+            }
+        };
+        if let Some(active_count) = next_count {
+            self.emit_raw_locked(
+                state,
+                SessionEvent::UiPromptStateChanged {
+                    active_count,
+                    depth: active_count,
+                    waiting_for_input: active_count > 0,
+                },
+            )
+            .await;
+        }
+    }
+
+    async fn unregister_ui_prompt_locked(&self, state: &mut RuntimeState, id: &str) {
+        let next_count = {
+            let mut set = self
+                .pending_ui_prompt_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if set.remove(id) {
+                Some(set.len())
+            } else {
+                None
+            }
+        };
+        if let Some(active_count) = next_count {
+            self.emit_raw_locked(
+                state,
+                SessionEvent::UiPromptStateChanged {
+                    active_count,
+                    depth: active_count,
+                    waiting_for_input: active_count > 0,
+                },
+            )
+            .await;
+        }
+    }
+
+    pub async fn open_ui_prompt(&self, id: String) {
+        if self.is_deleted() || self.is_unsubscribed() {
+            return;
+        }
+        let mut state = self.state.lock().await;
+        if self.is_deleted() || self.is_unsubscribed() {
+            return;
+        }
+        self.register_ui_prompt_locked(&mut state, id).await;
+    }
+
+    pub async fn close_ui_prompt(&self, id: &str) {
+        if self.is_deleted() || self.is_unsubscribed() {
+            return;
+        }
+        let mut state = self.state.lock().await;
+        if self.is_deleted() || self.is_unsubscribed() {
+            return;
+        }
+        self.unregister_ui_prompt_locked(&mut state, id).await;
     }
 
     /// Refreshes cached subsession/lifecycle metadata from a locked backend.

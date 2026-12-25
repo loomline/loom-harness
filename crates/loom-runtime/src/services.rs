@@ -47,6 +47,10 @@ use crate::summarizer::ProviderSummarizer;
 /// Default subdirectory under the project state directory for session logs.
 pub const DEFAULT_SESSIONS_SUBDIR: &str = "sessions";
 
+/// Default maximum number of consecutive post-settle wake continuations
+/// allowed before a fresh user turn resets the budget.
+pub const DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS: usize = 4;
+
 /// Source of wall-clock time for hosts that need deterministic timestamps.
 pub trait Clock: Send + Sync {
     fn now_unix_ms(&self) -> u64;
@@ -161,6 +165,11 @@ pub struct SessionOptions {
     /// Whether `RuntimeSession::new` / `resume` acquires an exclusive writer
     /// lease when the backing store supports leases. Defaults to `true`.
     pub acquire_writer_lease: bool,
+    /// Maximum number of consecutive post-settle (`agent_settled`) wake
+    /// continuations before requiring a fresh user turn to reset the budget.
+    /// Defaults to [`DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS`]; `0` disables
+    /// post-settle wake continuations.
+    pub max_settled_wake_continuations: usize,
 }
 
 impl Default for SessionOptions {
@@ -200,6 +209,7 @@ impl Default for SessionOptions {
             #[cfg(feature = "tasks")]
             task_registry: None,
             acquire_writer_lease: true,
+            max_settled_wake_continuations: DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS,
         }
     }
 }
@@ -472,6 +482,13 @@ impl SessionOptions {
         self.acquire_writer_lease = acquire;
         self
     }
+
+    /// Configure the cross-wake settle continuation budget. Setting `0`
+    /// disables post-settle wake continuations.
+    pub fn with_max_settled_wake_continuations(mut self, max: usize) -> Self {
+        self.max_settled_wake_continuations = max;
+        self
+    }
 }
 
 /// Resolve the API key store from options, defaulting to the provider crate's
@@ -526,6 +543,7 @@ pub struct SessionServices {
     #[cfg(feature = "tasks")]
     task_registry: Option<Arc<loom_tasks::TaskRegistry>>,
     acquire_writer_lease: bool,
+    max_settled_wake_continuations: usize,
 }
 
 impl SessionServices {
@@ -604,6 +622,7 @@ impl SessionServices {
             #[cfg(feature = "tasks")]
             task_registry: options.task_registry,
             acquire_writer_lease: options.acquire_writer_lease,
+            max_settled_wake_continuations: options.max_settled_wake_continuations,
         }
     }
 
@@ -626,6 +645,11 @@ impl SessionServices {
     /// Whether `RuntimeSession` should acquire a writer lease when supported.
     pub fn acquire_writer_lease(&self) -> bool {
         self.acquire_writer_lease
+    }
+
+    /// Configured maximum consecutive post-settle wake continuations.
+    pub fn max_settled_wake_continuations(&self) -> usize {
+        self.max_settled_wake_continuations
     }
 
     /// Host-supplied shared user-input slot, when one was injected.

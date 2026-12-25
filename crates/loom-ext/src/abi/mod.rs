@@ -49,11 +49,13 @@ pub use capability::{
 };
 pub use contribution::{
     AbiCommand, AbiCompactionHandler, AbiCompactionRequest, AbiCompactionResult,
-    AbiResourceDiscoveryHook, AbiSessionMutationHandler, CommandContext, CommandOutcome,
-    CommandOutputMode, ExtensionContribution, ExtensionContributionSet, HookContribution,
+    AbiResourceDiscoveryHook, AbiSessionMutationHandler, CommandCompletionItem, CommandContext,
+    CommandOutcome, CommandOutputMode, ExtensionContribution, ExtensionContributionSet,
+    HookContribution, MAX_COMMAND_COMPLETION_ITEMS, MAX_COMMAND_COMPLETION_TEXT_BYTES,
     McpServerContribution, NamedMiddleware, PromptSectionContribution, ProviderContribution,
     ResourceContribution, ResourceKind, RichCommandSpec, RpcMethodContribution, SessionMutation,
     SessionMutationDecision, ToolContribution, ToolGroupContribution, check_session_mutation,
+    clamp_command_completion_text, sanitize_command_completion_items,
     validate_tool_read_only_consistency,
 };
 pub use manifest::{
@@ -84,8 +86,9 @@ pub use service::{
     UiBrokerBackend, UiService,
 };
 pub use wire::{
-    InputClaimOutcome, ModelCallDecision, ModelRequestPatch, StreamMode, ToolCallDecision,
-    ToolGate, ToolResultAction, TurnControl, TurnEndAction, Verdict, WireError,
-    WireModelSelectionAction, WireSessionMutationDecision, WireToolCallPayload,
-    WireToolLoadoutPatch, WireToolResult, WireToolSpec, parse_tool_suspend_payload,
+    InputClaimOutcome, MAX_BOUNDARY_ENTRIES_PER_BATCH, MAX_BOUNDARY_ENTRY_BYTES, ModelCallDecision,
+    ModelRequestPatch, PendingBoundaryEntry, StreamMode, ToolCallDecision, ToolGate,
+    ToolResultAction, TurnControl, TurnEndAction, Verdict, WireError, WireModelSelectionAction,
+    WireSessionMutationDecision, WireToolCallPayload, WireToolLoadoutPatch, WireToolResult,
+    WireToolSpec, parse_tool_suspend_payload, validate_boundary_entries,
 };

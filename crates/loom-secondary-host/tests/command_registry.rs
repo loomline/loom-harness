@@ -131,6 +131,7 @@ async fn secondary_host_command_registry_enforces_reserved_prefix_and_mutates_vi
         hidden: false,
         overrides_local: false,
         aliases: Vec::new(),
+        has_completions: false,
     };
     let hooks = RuntimeHooks::new().with_command_spec(CommandSpec::handler(
         mutate_descriptor,
@@ -217,6 +218,7 @@ async fn secondary_host_emits_transient_commands_changed_over_app_server() {
         hidden: false,
         overrides_local: false,
         aliases: Vec::new(),
+        has_completions: false,
     };
     let hooks = RuntimeHooks::new().with_command_spec(CommandSpec::handler(
         mutate_descriptor,

@@ -184,6 +184,8 @@ pub struct AbiCommandDescriptor {
     pub hidden: bool,
     #[serde(default)]
     pub overrides_local: bool,
+    #[serde(default)]
+    pub has_completions: bool,
 }
 
 impl AbiCommandDescriptor {
@@ -203,6 +205,7 @@ impl AbiCommandDescriptor {
             action: self.action.clone(),
             hidden: self.hidden,
             overrides_local: self.overrides_local,
+            has_completions: self.has_completions,
         }
     }
 }
@@ -556,6 +559,20 @@ pub struct AbiCommandCallParams {
     pub call_lease: Option<CallLease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<AbiExecutionView>,
+    pub scope: AbiExecutionScope,
+}
+
+/// Host -> plugin `command/complete` parameters for the ABI adapter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AbiCommandCompleteParams {
+    pub call_id: String,
+    pub command: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_lease: Option<CallLease>,
     pub scope: AbiExecutionScope,
 }
 

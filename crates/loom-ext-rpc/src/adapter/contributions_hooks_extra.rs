@@ -223,6 +223,9 @@ pub(super) async fn call_before_settle(
     let action: TurnEndAction = serde_json::from_value(value).map_err(|e| {
         hook_invalid_request("before_settle", format!("invalid TurnEndAction: {e}"))
     })?;
+    action
+        .validate_before_settle()
+        .map_err(|e| hook_invalid_request("before_settle", e))?;
     Ok(Some(action))
 }
 

@@ -172,6 +172,8 @@ pub struct ExtensionUiShared {
     /// Declared `ui://` resources grouped by session id so declarations never
     /// leak across sessions and can be dropped on session close/reload.
     resources: Mutex<BTreeMap<String, BTreeMap<String, UiResourceDeclaration>>>,
+    /// Weak handles to live session runtimes for authoritative prompt wait state updates.
+    runtimes: Mutex<BTreeMap<String, std::sync::Weak<crate::runtime::RuntimeShared>>>,
 }
 
 impl ExtensionUiShared {
@@ -188,6 +190,7 @@ impl ExtensionUiShared {
             ownership: None,
             registry: Mutex::new(Registry::default()),
             resources: Mutex::new(BTreeMap::new()),
+            runtimes: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -221,6 +224,32 @@ impl ExtensionUiShared {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    pub(crate) fn register_runtime(
+        &self,
+        session_id: impl Into<String>,
+        runtime: std::sync::Weak<crate::runtime::RuntimeShared>,
+    ) {
+        self.runtimes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id.into(), runtime);
+    }
+
+    fn prompt_runtime(&self, session_id: &str) -> Option<Arc<crate::runtime::RuntimeShared>> {
+        let mut runtimes = self
+            .runtimes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let weak = runtimes.get(session_id)?;
+        match weak.upgrade() {
+            Some(runtime) => Some(runtime),
+            None => {
+                runtimes.remove(session_id);
+                None
+            }
+        }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -387,6 +416,11 @@ impl ExtensionUiShared {
             let _ = self
                 .emit(session_id, methods::EXTENSION_UI_CLOSE, value)
                 .await;
+            if let Some(runtime) = self.prompt_runtime(session_id) {
+                runtime
+                    .close_ui_prompt(&format!("ext_ui:{request_id}"))
+                    .await;
+            }
         }
         for sender in senders {
             let _ = sender.send(Err(close_error(Some(reason))));
@@ -476,6 +510,9 @@ impl ExtensionUiShared {
             registry.waiters.remove(&request_id);
             return Err(LoomError::cancel());
         }
+        if let Some(runtime) = self.prompt_runtime(&request.session_id) {
+            runtime.open_ui_prompt(format!("ext_ui:{request_id}")).await;
+        }
         Ok(handle)
     }
 
@@ -542,6 +579,11 @@ impl ExtensionUiShared {
         let _ = self
             .emit(&handle.session_id, methods::EXTENSION_UI_CLOSE, value)
             .await;
+        if let Some(runtime) = self.prompt_runtime(&handle.session_id) {
+            runtime
+                .close_ui_prompt(&format!("ext_ui:{}", handle.request_id))
+                .await;
+        }
         if let Some(sender) = sender {
             let _ = sender.send(Err(close_error(reason.as_deref())));
         }
@@ -598,6 +640,11 @@ impl ExtensionUiShared {
                         let _ = self
                             .emit(&handle.session_id, methods::EXTENSION_UI_CLOSE, value)
                             .await;
+                        if let Some(runtime) = self.prompt_runtime(&handle.session_id) {
+                            runtime
+                                .close_ui_prompt(&format!("ext_ui:{}", handle.request_id))
+                                .await;
+                        }
                         let _ = sender.send(Err(close_error(Some("timeout"))));
                         Err(close_error(Some("timeout")))
                     }

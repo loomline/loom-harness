@@ -11,6 +11,8 @@
 
 #[cfg(feature = "app-server")]
 pub mod app_server;
+#[cfg(feature = "app-server")]
+mod app_server_complete;
 pub mod catalog;
 mod catalog_ext;
 pub mod config;
@@ -142,8 +144,9 @@ pub use provider::{
     ProviderBuildRequest, RequestHeaderBridge, build_provider, effective_prompt_cache,
 };
 pub use services::{
-    Clock, DEFAULT_SESSIONS_SUBDIR, SessionEventSink, SessionOptions, SessionServices, SystemClock,
-    UserInputSlot, options_api_key_store, session_services,
+    Clock, DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS, DEFAULT_SESSIONS_SUBDIR, SessionEventSink,
+    SessionOptions, SessionServices, SystemClock, UserInputSlot, options_api_key_store,
+    session_services,
 };
 pub use session::{
     CommandContext, CommandExecution, CommandExecutionOutcome, CommandHandler, CommandHandlerFn,

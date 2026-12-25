@@ -305,6 +305,7 @@ pub(crate) fn coding_command_specs(
             hidden: false,
             overrides_local: false,
             aliases: Vec::new(),
+            has_completions: false,
         };
         specs.push(CommandSpec::handler(
             descriptor,

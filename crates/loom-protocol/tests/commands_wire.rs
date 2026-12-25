@@ -73,6 +73,7 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             hidden: false,
             overrides_local: false,
             aliases: Vec::new(),
+            has_completions: false,
         },
         CommandInfo {
             name: "skill:rust-helper".into(),
@@ -85,6 +86,7 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             hidden: false,
             overrides_local: false,
             aliases: vec!["rust-helper".into()],
+            has_completions: false,
         },
         CommandInfo {
             name: "init".into(),
@@ -97,6 +99,7 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             hidden: false,
             overrides_local: false,
             aliases: Vec::new(),
+            has_completions: false,
         },
         CommandInfo {
             name: "help".into(),
@@ -109,6 +112,7 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
             hidden: false,
             overrides_local: false,
             aliases: Vec::new(),
+            has_completions: false,
         },
     ];
     let list = CommandListResult {
@@ -369,7 +373,8 @@ fn method_names_are_listed_for_feature_detection() {
             "methods::ALL missing {method}"
         );
     }
-    assert_eq!(methods::ALL.len(), 42);
+    assert!(methods::ALL.contains(&methods::COMMAND_COMPLETE));
+    assert_eq!(methods::ALL.len(), 43);
 }
 
 #[test]

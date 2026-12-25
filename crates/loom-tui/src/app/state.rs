@@ -87,6 +87,10 @@ pub struct AppState {
     pub file_search: FileSearchState,
     /// Host-supplied trigger completion cache merged into the `@` popup.
     pub triggers: TriggerState,
+    /// Async argument completion popup state for `/<command> <prefix>`.
+    pub command_completion: crate::command_complete::CommandCompletionState,
+    /// Authoritative count of active UI prompts waiting for user input.
+    pub pending_ui_prompt_count: usize,
     /// Session lifecycle status mirrored from snapshots and subsession events.
     pub status: SessionStatus,
     /// Optional reason describing why the session is paused.
@@ -249,6 +253,8 @@ impl AppState {
             palette,
             file_search: FileSearchState::new(),
             triggers: TriggerState::new(),
+            command_completion: crate::command_complete::CommandCompletionState::new(),
+            pending_ui_prompt_count: snapshot.pending_ui_prompt_count,
             status: snapshot.status,
             pause_reason: snapshot.pause_reason.clone(),
             subsession: snapshot.subsession.clone(),
@@ -305,6 +311,11 @@ impl AppState {
         };
         state.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
         state
+    }
+
+    /// True when the server reports one or more active UI prompts waiting for user input.
+    pub fn is_waiting_for_input(&self) -> bool {
+        self.pending_ui_prompt_count > 0
     }
 
     /// Replace negotiated server capabilities.
@@ -878,6 +889,7 @@ mod tests {
             messages: Vec::new(),
             history_cursor: None,
             pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
             usage: None,
             extension_states: Vec::new(),
             ui_descriptors: Vec::new(),

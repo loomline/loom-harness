@@ -536,7 +536,7 @@ loom.on("before_settle", function(event)
     if event.continuation_active then
         return nil
     end
-    return { items = {}, control = "force_continue" }
+    return { items = {}, control = "force_continue", reason = "pending verification" }
 end)
 
 loom.on("compact_before", function(event)

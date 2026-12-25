@@ -16,6 +16,7 @@ use crate::app::AppState;
 use crate::theme::Theme;
 
 use super::chrome::box_inner;
+use super::command_complete::compose_command_complete_palette;
 use super::composer::{attachments_line, composer_window, compute_layout_with_tab_bar};
 use super::file_palette::{compose_file_palette, popup_rows as file_popup_rows};
 use super::footer::footer_line;
@@ -264,6 +265,16 @@ pub(crate) fn compose_inline_live(
         Paragraph::new(palette.lines)
             .style(theme.base)
             .render(palette.area, &mut buffer);
+    }
+    if !palette_active
+        && state.modals.is_empty()
+        && let Some(cmd_palette) =
+            compose_command_complete_palette(area, layout.transcript, state, theme)
+    {
+        Clear.render(cmd_palette.area, &mut buffer);
+        Paragraph::new(cmd_palette.lines)
+            .style(theme.base)
+            .render(cmd_palette.area, &mut buffer);
     }
     if file_palette_active
         && let Some(file_palette) = compose_file_palette(area, layout.transcript, state, theme)

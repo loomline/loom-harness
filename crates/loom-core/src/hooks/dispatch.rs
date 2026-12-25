@@ -383,8 +383,12 @@ impl HookRegistry {
                 .await?
             {
                 combined.items.extend(action.items);
+                combined.entries.extend(action.entries);
                 if action.control == TurnControl::ForceContinue {
                     combined.control = TurnControl::ForceContinue;
+                    if action.reason.is_some() {
+                        combined.reason = action.reason;
+                    }
                 }
             }
         }

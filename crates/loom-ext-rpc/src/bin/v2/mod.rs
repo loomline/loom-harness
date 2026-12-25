@@ -459,6 +459,38 @@ fn handle_request(
             thread::spawn(move || handle_tool_call(shared, &tool_mode, id, params));
         }
         "command/call" => handle_command_call(shared, id, params),
+        "command/complete" => {
+            let prefix = params.get("prefix").and_then(Value::as_str).unwrap_or("");
+            let items = if prefix == "many" {
+                (0..70)
+                    .map(|i| {
+                        json!({
+                            "id": format!("rpc-{i}"),
+                            "label": "a".repeat(320),
+                            "insert_text": format!("v-{i}"),
+                            "description": format!("desc-{i}"),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                vec![
+                    json!({
+                        "id": "staging",
+                        "label": "staging",
+                        "insert_text": "staging",
+                        "description": "Staging env",
+                        "disambiguator": "west",
+                    }),
+                    json!({
+                        "id": "prod",
+                        "label": "production",
+                        "insert_text": "prod",
+                        "description": "Prod env",
+                    }),
+                ]
+            };
+            shared.respond_result(&id, json!({ "items": items }));
+        }
         "hook/call" => {
             if !resources::handle_resource_discovery_hook(&shared, id.clone(), params.clone())
                 && !parity::handle_parity_hook(&shared, id.clone(), params.clone())

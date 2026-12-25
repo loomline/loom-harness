@@ -45,6 +45,7 @@ impl TestEnv {
             commands_changed: Mutex::new(false),
             command_results: Mutex::new(VecDeque::new()),
             command_runs: Mutex::new(Vec::new()),
+            command_completer: Mutex::new(None),
             extensions: Mutex::new((0, Vec::new())),
             extension_reload_result: Mutex::new(false),
             extension_reloads: Mutex::new(0),

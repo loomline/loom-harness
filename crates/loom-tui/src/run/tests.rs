@@ -185,6 +185,7 @@ fn minimal_snapshot() -> Snapshot {
         messages: Vec::new(),
         history_cursor: None,
         pending_interactions: Vec::new(),
+        pending_ui_prompt_count: 0,
         usage: None,
         extension_states: Vec::new(),
         ui_descriptors: Vec::new(),

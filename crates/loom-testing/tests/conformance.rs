@@ -209,6 +209,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
         }],
         history_cursor: Some("entry-1".to_string()),
         pending_interactions: Vec::new(),
+        pending_ui_prompt_count: 0,
         usage: Some(SessionUsageSummary {
             input_tokens: 1,
             output_tokens: 2,

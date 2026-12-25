@@ -153,7 +153,8 @@ pub fn is_client_visible_entry(entry: &SessionEntry) -> bool {
         } | EntryKind::ExtensionContent {
             visibility: ExtensionContentVisibility::ModelOnly,
             ..
-        } | EntryKind::SessionMetadata { .. }
+        } | EntryKind::CustomMessage { display: false, .. }
+            | EntryKind::SessionMetadata { .. }
             | EntryKind::InvocationStarted { .. }
             | EntryKind::InvocationEnded { .. }
             | EntryKind::OperationIntent { .. }
@@ -277,6 +278,19 @@ pub(crate) fn project_entry(entry: &SessionEntry) -> Option<Message> {
                 Some(Message::new(Role::User, content.clone()).with_provenance(provenance.clone()))
             }
         },
+        EntryKind::CustomMessage {
+            custom_type,
+            content,
+            ..
+        } => Some(
+            Message::new(Role::User, custom_message_content_blocks(content)).with_provenance(
+                MessageProvenance {
+                    source: format!("boundary:{custom_type}"),
+                    trust: ContextTrust::Untrusted,
+                    kind: "custom_message".to_string(),
+                },
+            ),
+        ),
         EntryKind::TaskNotification {
             task_id,
             kind,
@@ -295,6 +309,15 @@ pub(crate) fn project_entry(entry: &SessionEntry) -> Option<Message> {
     }
 }
 
+fn custom_message_content_blocks(content: &serde_json::Value) -> Vec<ContentBlock> {
+    match content {
+        serde_json::Value::String(text) => vec![ContentBlock::text(text.clone())],
+        serde_json::Value::Array(_) => serde_json::from_value::<Vec<ContentBlock>>(content.clone())
+            .unwrap_or_else(|_| vec![ContentBlock::text(content.to_string())]),
+        other => vec![ContentBlock::text(other.to_string())],
+    }
+}
+
 /// Client projection for a single entry. Mirrors [`project_entry`] but swaps
 /// extension content visibility: `model_only` content is hidden and
 /// `user_only` content is shown to clients.
@@ -303,7 +326,8 @@ fn project_entry_for_client(entry: &SessionEntry) -> Option<Message> {
         EntryKind::ExtensionContent {
             visibility: ExtensionContentVisibility::ModelOnly,
             ..
-        } => None,
+        }
+        | EntryKind::CustomMessage { display: false, .. } => None,
         EntryKind::ExtensionContent {
             visibility: ExtensionContentVisibility::UserOnly | ExtensionContentVisibility::Both,
             provenance,
