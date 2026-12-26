@@ -458,6 +458,8 @@ mod tests {
         let hook_rec = ObservabilityRecord::HookAudit(HookAuditRecord {
             sequence: 7,
             point: HookPoint::ToolBefore,
+            dispatch_kind: Some(crate::hooks::HookDispatchKind::Gate),
+            event: None,
             registration: "guard".into(),
             decision: "deny".into(),
             reason: Some("secret=topsecret".into()),

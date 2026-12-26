@@ -502,7 +502,9 @@ fn build_contribution(
             hook_points_for_name(&hook_name, granted.contains(loom_ext::abi::PROMPT_MODIFY));
         let mut registration = descriptor.to_registration(&spec.id, index);
         if let Some(primary) = primary_hook_point_for_name(&hook_name) {
-            registration.point = Some(primary);
+            registration = registration.with_point(primary);
+        } else if hook_name == "on_event" {
+            registration = registration.with_notify_only();
         }
         let hook = Arc::new(RpcAbiHook::new(
             transport.clone(),

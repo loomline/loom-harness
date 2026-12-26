@@ -744,3 +744,162 @@ async fn invoke_extension_rpc_enforces_scope_policy_for_subagent_scope() {
         .unwrap();
     assert_eq!(ok, json!({ "ok": true, "params": { "ok": 1 } }));
 }
+
+#[tokio::test]
+async fn hook_contribution_for_point_and_for_points_have_no_single_point_notify_cliff() {
+    use loom_core::{HookRegistry, TurnEndAction};
+
+    struct DualObserver {
+        turn_end_events: AtomicUsize,
+        prompt_events: AtomicUsize,
+        turn_end_actions: AtomicUsize,
+        prompt_actions: AtomicUsize,
+    }
+
+    impl DualObserver {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                turn_end_events: AtomicUsize::new(0),
+                prompt_events: AtomicUsize::new(0),
+                turn_end_actions: AtomicUsize::new(0),
+                prompt_actions: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Hook for DualObserver {
+        async fn on_turn_end(
+            &self,
+            _turn: usize,
+            _continuation_active: bool,
+        ) -> Result<TurnEndAction, LoomError> {
+            self.turn_end_actions.fetch_add(1, Ordering::SeqCst);
+            Ok(TurnEndAction::default())
+        }
+
+        async fn on_system_prompt(
+            &self,
+            _sections: &mut Vec<loom_core::PromptSection>,
+        ) -> Result<(), LoomError> {
+            self.prompt_actions.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+            match event {
+                HookEvent::TurnEnd { .. } => {
+                    self.turn_end_events.fetch_add(1, Ordering::SeqCst);
+                }
+                HookEvent::SystemPromptAssembled { .. } => {
+                    self.prompt_events.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    // 1. `for_point`, 1-element `for_points`, and 2-element `for_points` must all
+    // deliver `TurnEnd` and `SystemPromptAssembled` notifications identically.
+    for (point, event) in [
+        (HookPoint::TurnEnd, HookEvent::TurnEnd { turn: 1 }),
+        (
+            HookPoint::PromptAssemble,
+            HookEvent::SystemPromptAssembled { prompt: "p".into() },
+        ),
+    ] {
+        let single = DualObserver::new();
+        let vec_one = DualObserver::new();
+        let vec_two = DualObserver::new();
+
+        let mut contrib =
+            ExtensionContribution::new("ext-parity", ExtensionOrigin::extension("ext-parity"));
+        contrib
+            .hooks
+            .push(HookContribution::for_point(point, single.clone()));
+        contrib
+            .hooks
+            .push(HookContribution::for_points([point], vec_one.clone()));
+        contrib.hooks.push(HookContribution::for_points(
+            [HookPoint::TurnStart, point],
+            vec_two.clone(),
+        ));
+        loom_ext_host::wrap_contribution_hooks(&mut contrib);
+
+        let mut registry = HookRegistry::new();
+        for h in &contrib.hooks {
+            registry.add_with_registration(Arc::clone(&h.hook), h.registration.clone());
+        }
+        registry.emit(&event).await.unwrap();
+
+        let count = |obs: &Arc<DualObserver>| match point {
+            HookPoint::TurnEnd => obs.turn_end_events.load(Ordering::SeqCst),
+            HookPoint::PromptAssemble => obs.prompt_events.load(Ordering::SeqCst),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            count(&single),
+            1,
+            "for_point({point:?}) must deliver notify"
+        );
+        assert_eq!(
+            count(&vec_one),
+            1,
+            "for_points([{point:?}]) must match for_point"
+        );
+        assert_eq!(
+            count(&vec_two),
+            1,
+            "for_points([TurnStart, {point:?}]) must match single-point registration"
+        );
+    }
+
+    // 2. `for_notify_point` pins strictly to `on_event` (never invokes typed transform
+    // methods or consumes `once` on them).
+    let notify_turn_end = DualObserver::new();
+    let notify_prompt = DualObserver::new();
+    let mut contrib =
+        ExtensionContribution::new("ext-notify", ExtensionOrigin::extension("ext-notify"));
+    let mut turn_end_c =
+        HookContribution::for_notify_point(HookPoint::TurnEnd, notify_turn_end.clone());
+    turn_end_c.registration.once = true;
+    let mut prompt_c =
+        HookContribution::for_notify_point(HookPoint::PromptAssemble, notify_prompt.clone());
+    prompt_c.registration.once = true;
+    contrib.hooks.push(turn_end_c);
+    contrib.hooks.push(prompt_c);
+    loom_ext_host::wrap_contribution_hooks(&mut contrib);
+
+    let mut registry = HookRegistry::new();
+    for h in &contrib.hooks {
+        registry.add_with_registration(Arc::clone(&h.hook), h.registration.clone());
+    }
+
+    // Typed calls must neither run nor burn `once` on notify-only contributions.
+    registry.on_turn_end(1, false).await.unwrap();
+    let mut sections = Vec::new();
+    registry.on_system_prompt(&mut sections).await.unwrap();
+    assert_eq!(notify_turn_end.turn_end_actions.load(Ordering::SeqCst), 0);
+    assert_eq!(notify_prompt.prompt_actions.load(Ordering::SeqCst), 0);
+
+    // Notify events deliver once each.
+    registry
+        .emit(&HookEvent::TurnEnd { turn: 1 })
+        .await
+        .unwrap();
+    registry
+        .emit(&HookEvent::TurnEnd { turn: 2 })
+        .await
+        .unwrap();
+    registry
+        .emit(&HookEvent::SystemPromptAssembled { prompt: "p".into() })
+        .await
+        .unwrap();
+    registry
+        .emit(&HookEvent::SystemPromptAssembled { prompt: "p".into() })
+        .await
+        .unwrap();
+    assert_eq!(notify_turn_end.turn_end_events.load(Ordering::SeqCst), 1);
+    assert_eq!(notify_prompt.prompt_events.load(Ordering::SeqCst), 1);
+}

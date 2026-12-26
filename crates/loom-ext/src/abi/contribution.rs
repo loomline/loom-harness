@@ -73,10 +73,19 @@ impl HookContribution {
         }
     }
 
+    /// Contributes a hook scoped to a single [`HookPoint`] on both typed and
+    /// notification channels (`HookDispatchTarget::Any`), matching the
+    /// semantics of [`Self::for_points`] for 1 or more points. Use
+    /// [`Self::for_notify_point`] or [`HookRegistration::with_point`] when
+    /// pinning to exclusively one channel (for example with `once = true`).
     pub fn for_point(point: HookPoint, hook: Arc<dyn Hook>) -> Self {
+        let registration = HookRegistration {
+            point: Some(point),
+            ..Default::default()
+        };
         Self {
             hook,
-            registration: HookRegistration::default().with_point(point),
+            registration,
             points: BTreeSet::from([point]),
         }
     }
@@ -84,6 +93,36 @@ impl HookContribution {
     pub fn for_points(points: impl IntoIterator<Item = HookPoint>, hook: Arc<dyn Hook>) -> Self {
         let points: BTreeSet<HookPoint> = points.into_iter().collect();
         let mut registration = HookRegistration::default();
+        if points.len() == 1
+            && let Some(&only) = points.iter().next()
+        {
+            registration.point = Some(only);
+        }
+        Self {
+            hook,
+            registration,
+            points,
+        }
+    }
+
+    /// Contributes a notification-only (`on_event`) hook pinned to `point`,
+    /// including overlapping catalog points such as `HookPoint::PromptAssemble`
+    /// (`SystemPromptAssembled`) and `HookPoint::TurnEnd`.
+    pub fn for_notify_point(point: HookPoint, hook: Arc<dyn Hook>) -> Self {
+        Self {
+            hook,
+            registration: HookRegistration::default().with_notify_point(point),
+            points: BTreeSet::from([point]),
+        }
+    }
+
+    /// Contributes a notification-only (`on_event`) hook filtered to `points`.
+    pub fn for_notify_points(
+        points: impl IntoIterator<Item = HookPoint>,
+        hook: Arc<dyn Hook>,
+    ) -> Self {
+        let points: BTreeSet<HookPoint> = points.into_iter().collect();
+        let mut registration = HookRegistration::default().with_notify_only();
         if points.len() == 1
             && let Some(&only) = points.iter().next()
         {

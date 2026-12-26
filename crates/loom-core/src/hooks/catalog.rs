@@ -6,6 +6,9 @@ use serde_json::Value;
 use crate::event::AgentEndReason;
 use crate::message::Message;
 
+/// Default per-handler timeout budget for `Notify` dispatches (`docs/hooks.md` §7).
+pub(crate) const NOTIFY_DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Dispatch semantics declared by each closed [`HookPoint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -302,7 +305,7 @@ impl HookPoint {
             | Self::ModelRequest
             | Self::ModelResponse
             | Self::ModelConvert => Duration::from_secs(30),
-            _ if matches!(self.dispatch_kind(), HookDispatchKind::Notify) => Duration::from_secs(5),
+            _ if matches!(self.dispatch_kind(), HookDispatchKind::Notify) => NOTIFY_DEFAULT_TIMEOUT,
             _ => Duration::from_secs(15),
         }
     }
@@ -404,6 +407,13 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
+    /// Catalog point associated with this notification for capability filtering
+    /// and audit attribution.
+    ///
+    /// Notifications such as [`Self::SystemPromptAssembled`] and
+    /// [`Self::TurnEnd`] share a catalog point with a `Transform` hook for
+    /// capability attribution, while notification dispatch itself always uses
+    /// [`HookDispatchKind::Notify`] and [`HookFailurePolicy::FailOpen`].
     pub const fn point(&self) -> HookPoint {
         match self {
             Self::AgentStart => HookPoint::RunStart,
@@ -429,5 +439,48 @@ impl HookEvent {
             Self::TaskEnded { .. } => HookPoint::TaskEnded,
             Self::Custom { .. } => HookPoint::CustomEmit,
         }
+    }
+
+    /// Canonical snake_case wire name of this lifecycle notification event.
+    pub const fn event_name(&self) -> &'static str {
+        match self {
+            Self::AgentStart => "agent_start",
+            Self::TurnStart { .. } => "turn_start",
+            Self::TurnEnd { .. } => "turn_end",
+            Self::AgentEnd { .. } => "agent_end",
+            Self::RunSettled { .. } => "run_settled",
+            Self::ModelCallStart { .. } => "model_call_start",
+            Self::ModelCallEnd { .. } => "model_call_end",
+            Self::ModelAttemptStart { .. } => "model_attempt_start",
+            Self::ModelAttemptEnd { .. } => "model_attempt_end",
+            Self::ToolCallStart { .. } => "tool_call_start",
+            Self::ToolProgress { .. } => "tool_progress",
+            Self::ToolCallEnd { .. } => "tool_call_end",
+            Self::SystemPromptAssembled { .. } => "system_prompt_assembled",
+            Self::CompactAfter { .. } => "compact_after",
+            Self::CompactFailed { .. } => "compact_failed",
+            Self::SubagentSpawned { .. } => "subagent_spawned",
+            Self::SubagentProgress { .. } => "subagent_progress",
+            Self::SubagentEnded { .. } => "subagent_ended",
+            Self::TaskSpawned { .. } => "task_spawned",
+            Self::TaskProgress { .. } => "task_progress",
+            Self::TaskEnded { .. } => "task_ended",
+            Self::Custom { .. } => "custom",
+        }
+    }
+
+    /// Dispatch semantics for lifecycle notifications (`Notify` unconditionally).
+    pub const fn dispatch_kind(&self) -> HookDispatchKind {
+        HookDispatchKind::Notify
+    }
+
+    /// Failure policy for lifecycle notifications (`FailOpen` unconditionally).
+    pub const fn failure_policy(&self) -> HookFailurePolicy {
+        HookFailurePolicy::FailOpen
+    }
+
+    /// Default per-handler timeout budget for lifecycle notifications.
+    pub const fn default_timeout(&self) -> Duration {
+        NOTIFY_DEFAULT_TIMEOUT
     }
 }

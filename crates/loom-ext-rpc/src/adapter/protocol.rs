@@ -390,6 +390,7 @@ impl RpcCustomPointDescriptor {
                 timeout: timeout_ms.map(std::time::Duration::from_millis),
                 scope: None,
                 point: None,
+                target: loom_core::HookDispatchTarget::Any,
             },
         }
     }

@@ -18,4 +18,4 @@ pub use decisions::{
     ProviderHeaderContext, RequestContext, ToolCallContext, ToolCallPayload, ToolGate,
     ToolResultAction, TurnControl, TurnEndAction, Verdict, validate_boundary_entries,
 };
-pub use registry::{Hook, HookRegistration, HookRegistry, HookSubscription};
+pub use registry::{Hook, HookDispatchTarget, HookRegistration, HookRegistry, HookSubscription};

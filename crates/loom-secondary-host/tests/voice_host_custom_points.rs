@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::{CancellationToken, ErrorKind, HookPoint, HookRegistration, LoomError};
+use loom_core::{
+    CancellationToken, ErrorKind, HookDispatchTarget, HookPoint, HookRegistration, LoomError,
+};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiCustomPointHandler, AbiExecutionScope, AbiManifest,
     CustomPointContribution, CustomPointDescriptor, CustomPointKind, CustomPointOutcome,
@@ -208,6 +210,7 @@ impl NativeExtension for LeaseAwareNativeExtension {
                     timeout: None,
                     scope: None,
                     point: None,
+                    target: HookDispatchTarget::Any,
                 },
                 Arc::new(ClosureHandler(move |_payload, scope, cancel| {
                     let once_hits = Arc::clone(&once_hits);
@@ -245,6 +248,7 @@ impl NativeExtension for LeaseAwareNativeExtension {
                     timeout: None,
                     scope: None,
                     point: None,
+                    target: HookDispatchTarget::Any,
                 },
                 Arc::new(ClosureHandler(move |payload: Value, _scope, _cancel| {
                     let order = Arc::clone(&order);
@@ -772,6 +776,7 @@ async fn voice_host_does_not_burn_once_handler_on_timeout_or_error_and_cancels_c
                 timeout: Some(Duration::from_millis(25)),
                 scope: None,
                 point: None,
+                target: HookDispatchTarget::Any,
             },
             Arc::new(ClosureHandler(move |_, _, cancel: CancellationToken| {
                 let n = attempt_cb.fetch_add(1, Ordering::SeqCst);

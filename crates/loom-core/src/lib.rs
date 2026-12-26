@@ -59,12 +59,12 @@ pub use execution::{
 };
 pub use hooks::{
     ContextItem, ContextTransform, DEFAULT_HOOK_QUARANTINE_STRIKES, DEFAULT_MAX_CONTINUATIONS,
-    Hook, HookAuditRecord, HookDispatchKind, HookDispatchSummary, HookEvent, HookFailurePolicy,
-    HookPoint, HookRegistration, HookRegistry, HookSubscription, InputClaimOutcome, InputClaimed,
-    MAX_AUDIT_RECORDS, MAX_BOUNDARY_ENTRIES_PER_BATCH, MAX_BOUNDARY_ENTRY_BYTES,
-    ModelSelectionAction, ModelSelectionContext, PendingBoundaryEntry, ProviderHeaderContext,
-    RequestContext, ToolCallContext, ToolCallPayload, ToolGate, ToolResultAction, TurnControl,
-    TurnEndAction, Verdict, validate_boundary_entries,
+    Hook, HookAuditRecord, HookDispatchKind, HookDispatchSummary, HookDispatchTarget, HookEvent,
+    HookFailurePolicy, HookPoint, HookRegistration, HookRegistry, HookSubscription,
+    InputClaimOutcome, InputClaimed, MAX_AUDIT_RECORDS, MAX_BOUNDARY_ENTRIES_PER_BATCH,
+    MAX_BOUNDARY_ENTRY_BYTES, ModelSelectionAction, ModelSelectionContext, PendingBoundaryEntry,
+    ProviderHeaderContext, RequestContext, ToolCallContext, ToolCallPayload, ToolGate,
+    ToolResultAction, TurnControl, TurnEndAction, Verdict, validate_boundary_entries,
 };
 pub use interaction::{
     InteractionKind, InteractionResolution, PendingInteraction, UserInputBroker,

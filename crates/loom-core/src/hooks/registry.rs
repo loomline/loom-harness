@@ -14,8 +14,8 @@ use crate::loadout::ToolLoadout;
 use crate::message::{AgentInput, Message, ToolResult};
 use crate::provider::ModelRequest;
 
-use super::audit::{HookAuditRecord, HookAuditState, HookDispatchSummary};
-use super::catalog::{HookEvent, HookFailurePolicy, HookPoint};
+use super::audit::{DispatchChannel, HookAuditRecord, HookAuditState, HookDispatchSummary};
+use super::catalog::{HookDispatchKind, HookEvent, HookFailurePolicy, HookPoint};
 use super::decisions::{
     ContextItem, ContextTransform, InputClaimed, ModelSelectionAction, ModelSelectionContext,
     PromptSections, ProviderHeaderContext, RequestContext, ToolCallPayload, ToolGate,
@@ -152,8 +152,32 @@ pub trait Hook: Send + Sync {
     }
 }
 
+/// Dispatch channel target for a [`HookRegistration`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookDispatchTarget {
+    /// Matches both primary typed hook methods and `on_event` notifications
+    /// compatible with [`HookRegistration::point`].
+    #[default]
+    Any,
+    /// Matches only primary typed hook methods (`on_turn_end`,
+    /// `on_system_prompt`, `before_tool_call`, etc.), never `on_event`.
+    PointOnly,
+    /// Matches only lifecycle notification (`on_event`) dispatch, never typed
+    /// `Transform`/`Gate`/`Claim` methods — including when pinned to an
+    /// overlapping point such as `HookPoint::PromptAssemble` or
+    /// `HookPoint::TurnEnd`.
+    NotifyOnly,
+}
+
+impl HookDispatchTarget {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Any)
+    }
+}
+
 /// Registration metadata controlling ordering, one-shot execution, timeout,
-/// point filtering, and bulk scope revocation.
+/// point filtering, dispatch target, and bulk scope revocation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookRegistration {
     pub name: String,
@@ -163,6 +187,8 @@ pub struct HookRegistration {
     pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub point: Option<HookPoint>,
+    #[serde(default, skip_serializing_if = "HookDispatchTarget::is_default")]
+    pub target: HookDispatchTarget,
 }
 
 impl HookRegistration {
@@ -178,6 +204,7 @@ impl HookRegistration {
             timeout: None,
             scope: None,
             point: None,
+            target: HookDispatchTarget::Any,
         }
     }
 
@@ -201,8 +228,39 @@ impl HookRegistration {
         self
     }
 
+    /// Pin this registration to `point` on its primary dispatch channel
+    /// (`NotifyOnly` for `Notify` points; `PointOnly` for `Transform`/`Gate`/`Claim`
+    /// points so actionable registrations never run on `on_event` notifications
+    /// or lose `once` to them).
     pub fn with_point(mut self, point: HookPoint) -> Self {
         self.point = Some(point);
+        self.target = if matches!(point.dispatch_kind(), HookDispatchKind::Notify) {
+            HookDispatchTarget::NotifyOnly
+        } else {
+            HookDispatchTarget::PointOnly
+        };
+        self
+    }
+
+    /// Pin this registration to `on_event` notification dispatch for `point`
+    /// (including `HookPoint::PromptAssemble` for `SystemPromptAssembled` and
+    /// `HookPoint::TurnEnd` for `HookEvent::TurnEnd`), never invoking typed
+    /// `Transform`/`Gate`/`Claim` methods.
+    pub fn with_notify_point(mut self, point: HookPoint) -> Self {
+        self.point = Some(point);
+        self.target = HookDispatchTarget::NotifyOnly;
+        self
+    }
+
+    /// Restrict this registration to `on_event` lifecycle notifications only,
+    /// without pinning to a single point.
+    pub fn with_notify_only(mut self) -> Self {
+        self.target = HookDispatchTarget::NotifyOnly;
+        self
+    }
+
+    pub fn with_target(mut self, target: HookDispatchTarget) -> Self {
+        self.target = target;
         self
     }
 }
@@ -358,6 +416,7 @@ enum CallOutcome<T> {
 
 async fn run_with_budget<T>(
     point: HookPoint,
+    event_name: Option<&str>,
     timeout: Option<Duration>,
     cancel: &CancellationToken,
     fut: impl Future<Output = Result<T, LoomError>>,
@@ -381,17 +440,21 @@ async fn run_with_budget<T>(
                     if cancel.is_cancelled() {
                         CallOutcome::Cancelled
                     } else {
+                        let message = match event_name {
+                            Some(ev) => format!(
+                                "notify hook `{ev}` timed out after {}ms",
+                                limit.as_millis()
+                            ),
+                            None => format!(
+                                "hook `{}` timed out after {}ms",
+                                point.as_str(),
+                                limit.as_millis()
+                            ),
+                        };
                         CallOutcome::Timeout(
-                            LoomError::new(
-                                ErrorKind::Timeout,
-                                format!(
-                                    "hook `{}` timed out after {}ms",
-                                    point.as_str(),
-                                    limit.as_millis()
-                                ),
-                            )
-                            .with_retryable(false)
-                            .with_phase(ErrorPhase::Hook),
+                            LoomError::new(ErrorKind::Timeout, message)
+                                .with_retryable(false)
+                                .with_phase(ErrorPhase::Hook),
                         )
                     }
                 }
@@ -572,6 +635,21 @@ impl HookRegistry {
             .is_quarantined(subscription.id(), point)
     }
 
+    /// Returns `true` when `subscription` has been quarantined for `on_event`
+    /// notification dispatch of `event` (including shadow notify channels for
+    /// `SystemPromptAssembled` and `TurnEnd`).
+    pub fn is_event_quarantined(&self, subscription: &HookSubscription, event: &HookEvent) -> bool {
+        self.is_notify_quarantined(subscription, event.point())
+    }
+
+    /// Returns `true` when `subscription` has been quarantined on the `Notify`
+    /// dispatch channel associated with `point`.
+    pub fn is_notify_quarantined(&self, subscription: &HookSubscription, point: HookPoint) -> bool {
+        self.inner
+            .lock_audit()
+            .is_quarantined_channel(subscription.id(), DispatchChannel::for_notify(point))
+    }
+
     pub fn record_continuation_cap_refusal(&self) {
         self.inner.lock_audit().record_continuation_cap_refusal();
     }
@@ -582,12 +660,18 @@ impl HookRegistry {
             .record_settle_rejection(point, reason);
     }
 
-    fn effective_timeout(entry: &RegisteredHook, point: HookPoint) -> Option<Duration> {
-        entry.registration.timeout.or(Some(point.default_timeout()))
+    fn effective_timeout(entry: &RegisteredHook, channel: DispatchChannel) -> Option<Duration> {
+        entry
+            .registration
+            .timeout
+            .or(Some(channel.default_timeout()))
     }
 
     pub(super) fn should_dispatch(&self, entry: &RegisteredHook, point: HookPoint) -> bool {
         if entry.is_revoked() {
+            return false;
+        }
+        if entry.registration.target == HookDispatchTarget::NotifyOnly {
             return false;
         }
         // Filter by declared point before consuming `once` so non-matching
@@ -597,16 +681,44 @@ impl HookRegistry {
         {
             return false;
         }
-        if self.inner.lock_audit().is_quarantined(entry.id, point) {
+        if self
+            .inner
+            .lock_audit()
+            .is_quarantined_channel(entry.id, DispatchChannel::for_point(point))
+        {
             return false;
         }
         entry.try_consume_once()
     }
 
-    /// Execute one hook call applying point failure policy, strike tracking,
-    /// quarantine, and cancellation. Returns `Ok(Some(value))` on success,
-    /// `Ok(None)` when swallowed under `FailOpen`, or `Err(error)` on
-    /// `FailClosed` failure, panic, or cancellation.
+    pub(super) fn should_dispatch_notify(&self, entry: &RegisteredHook, event: &HookEvent) -> bool {
+        if entry.is_revoked() {
+            return false;
+        }
+        if entry.registration.target == HookDispatchTarget::PointOnly {
+            return false;
+        }
+        let point = event.point();
+        if let Some(expected) = entry.registration.point
+            && expected != point
+        {
+            return false;
+        }
+        let channel = DispatchChannel::for_notify(point);
+        if self
+            .inner
+            .lock_audit()
+            .is_quarantined_channel(entry.id, channel)
+        {
+            return false;
+        }
+        entry.try_consume_once()
+    }
+
+    /// Execute one primary typed hook call applying point failure policy,
+    /// strike tracking, quarantine, and cancellation. Returns `Ok(Some(value))`
+    /// on success, `Ok(None)` when swallowed under `FailOpen`, or `Err(error)`
+    /// on `FailClosed` failure, panic, or cancellation.
     pub(super) async fn call_entry<T>(
         &self,
         entry: &RegisteredHook,
@@ -614,25 +726,62 @@ impl HookRegistry {
         cancel: &CancellationToken,
         fut: impl Future<Output = Result<T, LoomError>>,
     ) -> Result<Option<T>, LoomError> {
+        self.call_channel(entry, DispatchChannel::for_point(point), None, cancel, fut)
+            .await
+    }
+
+    /// Execute one lifecycle notification (`on_event`) call with unconditional
+    /// `Notify` / `FailOpen` policy and isolated quarantine tracking so
+    /// notifications sharing a `Transform` catalog point never inherit
+    /// `FailClosed` or corrupt the actionable point's strike state.
+    pub(super) async fn call_notify_entry(
+        &self,
+        entry: &RegisteredHook,
+        event: &HookEvent,
+        cancel: &CancellationToken,
+        fut: impl Future<Output = Result<(), LoomError>>,
+    ) -> Result<Option<()>, LoomError> {
+        self.call_channel(
+            entry,
+            DispatchChannel::for_notify(event.point()),
+            Some(event.event_name()),
+            cancel,
+            fut,
+        )
+        .await
+    }
+
+    async fn call_channel<T>(
+        &self,
+        entry: &RegisteredHook,
+        channel: DispatchChannel,
+        event_name: Option<&str>,
+        cancel: &CancellationToken,
+        fut: impl Future<Output = Result<T, LoomError>>,
+    ) -> Result<Option<T>, LoomError> {
+        let point = channel.point();
         {
             let mut audit = self.inner.lock_audit();
-            audit.record_dispatch(point);
+            audit.record_dispatch(channel, event_name);
         }
-        let timeout = Self::effective_timeout(entry, point);
-        match run_with_budget(point, timeout, cancel, fut).await {
+        let timeout = Self::effective_timeout(entry, channel);
+        match run_with_budget(point, event_name, timeout, cancel, fut).await {
             CallOutcome::Ok(value) => {
-                self.inner.lock_audit().record_success(entry.id, point);
+                self.inner.lock_audit().record_success(entry.id, channel);
                 Ok(Some(value))
             }
             CallOutcome::Cancelled => {
-                self.inner
-                    .lock_audit()
-                    .record_cancellation(point, &entry.registration.name);
+                self.inner.lock_audit().record_cancellation(
+                    channel,
+                    event_name,
+                    &entry.registration.name,
+                );
                 Err(LoomError::cancel())
             }
             CallOutcome::Panic(err) => {
-                self.inner.lock_audit().record_audit(
-                    point,
+                self.inner.lock_audit().record_audit_channel(
+                    channel,
+                    event_name,
                     &entry.registration.name,
                     "panic",
                     Some(err.message.clone()),
@@ -644,11 +793,12 @@ impl HookRegistry {
                 self.inner.lock_audit().record_failure(
                     entry.id,
                     &entry.registration.name,
-                    point,
+                    channel,
+                    event_name,
                     true,
                     &err.message,
                 );
-                if matches!(point.failure_policy(), HookFailurePolicy::FailOpen) {
+                if matches!(channel.failure_policy(), HookFailurePolicy::FailOpen) {
                     Ok(None)
                 } else {
                     Err(err)
@@ -658,11 +808,12 @@ impl HookRegistry {
                 self.inner.lock_audit().record_failure(
                     entry.id,
                     &entry.registration.name,
-                    point,
+                    channel,
+                    event_name,
                     false,
                     &err.message,
                 );
-                if matches!(point.failure_policy(), HookFailurePolicy::FailOpen) {
+                if matches!(channel.failure_policy(), HookFailurePolicy::FailOpen) {
                     Ok(None)
                 } else {
                     Err(err)

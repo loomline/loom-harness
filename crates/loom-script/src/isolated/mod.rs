@@ -162,10 +162,11 @@ impl LoadedVmHandlers {
                 }
                 RetainedItem::Hook(entry) => {
                     let points = hook_points_for_kind(entry.kind, self.allow_prompt_modify);
-                    let mut registration = entry.registration.clone();
-                    if let Some(point) = primary_hook_point(entry.kind) {
-                        registration.point = Some(point);
-                    }
+                    let registration = if let Some(point) = primary_hook_point(entry.kind) {
+                        entry.registration.clone().with_point(point)
+                    } else {
+                        entry.registration.clone().with_notify_only()
+                    };
                     contribution.hooks.push(HookContribution::new(
                         Arc::new(IsolatedHook::new(
                             self.vm.clone(),

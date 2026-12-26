@@ -323,6 +323,8 @@ mod tests {
         let rec = ObservabilityRecord::HookAudit(loom_core::HookAuditRecord {
             sequence: 1,
             point: HookPoint::ToolBefore,
+            dispatch_kind: Some(loom_core::HookDispatchKind::Gate),
+            event: None,
             registration: "policy".into(),
             decision: "deny".into(),
             reason: Some("blocked api_key=raw-key-value Bearer tok_abc12345".into()),

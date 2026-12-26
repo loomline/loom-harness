@@ -631,13 +631,12 @@ impl HookRegistry {
         event: &HookEvent,
         cancel: &CancellationToken,
     ) -> Result<(), LoomError> {
-        let point = event.point();
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
-            if !self.should_dispatch(entry, point) {
+            if !self.should_dispatch_notify(entry, event) {
                 continue;
             }
-            self.call_entry(entry, point, cancel, entry.hook.on_event(event))
+            self.call_notify_entry(entry, event, cancel, entry.hook.on_event(event))
                 .await?;
         }
         Ok(())

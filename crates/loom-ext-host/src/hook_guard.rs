@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentInput, ContextItem, ContextTransform, Hook, HookEvent, HookPoint, InputClaimed, LoomError,
-    Message, ModelRequest, ModelSelectionAction, ModelSelectionContext, PromptSection,
-    ProviderHeaderContext, RequestContext, ToolCallPayload, ToolGate, ToolLoadout, ToolResult,
-    ToolResultAction, TurnEndAction, Verdict,
+    AgentInput, ContextItem, ContextTransform, Hook, HookDispatchTarget, HookEvent, HookPoint,
+    InputClaimed, LoomError, Message, ModelRequest, ModelSelectionAction, ModelSelectionContext,
+    PromptSection, ProviderHeaderContext, RequestContext, ToolCallPayload, ToolGate, ToolLoadout,
+    ToolResult, ToolResultAction, TurnEndAction, Verdict,
 };
 use loom_ext::abi::{
     COMMAND_REGISTER, COMPACTION_REGISTER, ExtensionContribution, ExtensionLoadError,
@@ -27,11 +27,24 @@ use loom_ext::abi::{
 pub struct FilteredPointHook {
     inner: Arc<dyn Hook>,
     points: BTreeSet<HookPoint>,
+    target: HookDispatchTarget,
 }
 
 impl FilteredPointHook {
     pub fn new(inner: Arc<dyn Hook>, points: BTreeSet<HookPoint>) -> Self {
-        Self { inner, points }
+        Self::with_target(inner, points, HookDispatchTarget::Any)
+    }
+
+    pub fn with_target(
+        inner: Arc<dyn Hook>,
+        points: BTreeSet<HookPoint>,
+        target: HookDispatchTarget,
+    ) -> Self {
+        Self {
+            inner,
+            points,
+            target,
+        }
     }
 
     pub fn points(&self) -> &BTreeSet<HookPoint> {
@@ -39,7 +52,11 @@ impl FilteredPointHook {
     }
 
     fn allows(&self, point: HookPoint) -> bool {
-        self.points.contains(&point)
+        self.target != HookDispatchTarget::NotifyOnly && self.points.contains(&point)
+    }
+
+    fn allows_notify(&self, point: HookPoint) -> bool {
+        self.target != HookDispatchTarget::PointOnly && self.points.contains(&point)
     }
 }
 
@@ -207,7 +224,7 @@ impl Hook for FilteredPointHook {
     }
 
     async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
-        if !self.allows(event.point()) {
+        if !self.allows_notify(event.point()) {
             return Ok(());
         }
         self.inner.on_event(event).await
@@ -215,12 +232,13 @@ impl Hook for FilteredPointHook {
 }
 
 /// Wraps every contributed hook in a [`FilteredPointHook`] enforcing its
-/// declared [`HookPoint`] set at runtime.
+/// declared [`HookPoint`] set and [`HookDispatchTarget`] at runtime.
 pub fn wrap_contribution_hooks(entry: &mut ExtensionContribution) {
     for hook in &mut entry.hooks {
         let inner = Arc::clone(&hook.hook);
         let points = hook.points.clone();
-        hook.hook = Arc::new(FilteredPointHook::new(inner, points));
+        let target = hook.registration.target;
+        hook.hook = Arc::new(FilteredPointHook::with_target(inner, points, target));
     }
 }
 

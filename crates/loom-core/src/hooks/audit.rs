@@ -1,8 +1,79 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::catalog::HookPoint;
+use super::catalog::{HookDispatchKind, HookFailurePolicy, HookPoint, NOTIFY_DEFAULT_TIMEOUT};
+
+/// Separates primary typed hook point dispatch from `on_event` notification
+/// dispatch when a [`super::catalog::HookEvent`] maps onto a non-`Notify`
+/// [`HookPoint`] (such as `SystemPromptAssembled` on `PromptAssemble` or
+/// `TurnEnd` notification on `TurnEnd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DispatchChannel {
+    /// Primary typed hook point dispatch (and genuine `Notify` points).
+    Point(HookPoint),
+    /// Notification-only (`on_event`) dispatch sharing a non-`Notify` catalog point.
+    NotifyShadow(HookPoint),
+}
+
+impl DispatchChannel {
+    pub(crate) const fn for_point(point: HookPoint) -> Self {
+        Self::Point(point)
+    }
+
+    pub(crate) const fn for_notify(point: HookPoint) -> Self {
+        if matches!(point.dispatch_kind(), HookDispatchKind::Notify) {
+            Self::Point(point)
+        } else {
+            Self::NotifyShadow(point)
+        }
+    }
+
+    pub(crate) const fn point(self) -> HookPoint {
+        match self {
+            Self::Point(point) | Self::NotifyShadow(point) => point,
+        }
+    }
+
+    pub(crate) const fn dispatch_kind(self) -> HookDispatchKind {
+        match self {
+            Self::Point(point) => point.dispatch_kind(),
+            Self::NotifyShadow(_) => HookDispatchKind::Notify,
+        }
+    }
+
+    pub(crate) const fn failure_policy(self) -> HookFailurePolicy {
+        match self {
+            Self::Point(point) => point.failure_policy(),
+            Self::NotifyShadow(_) => HookFailurePolicy::FailOpen,
+        }
+    }
+
+    pub(crate) const fn is_quarantine_eligible(self) -> bool {
+        match self {
+            Self::Point(point) => point.is_quarantine_eligible(),
+            Self::NotifyShadow(_) => true,
+        }
+    }
+
+    pub(crate) const fn default_timeout(self) -> Duration {
+        match self {
+            Self::Point(point) => point.default_timeout(),
+            Self::NotifyShadow(_) => NOTIFY_DEFAULT_TIMEOUT,
+        }
+    }
+
+    pub(crate) fn summary_key(self, event_name: Option<&str>) -> String {
+        match self {
+            Self::Point(point) => point.as_str().to_string(),
+            Self::NotifyShadow(point) => match event_name {
+                Some(name) => format!("notify:{name}"),
+                None => format!("notify:{}", point.as_str()),
+            },
+        }
+    }
+}
 
 /// Default consecutive error/timeout threshold before a quarantine-eligible
 /// hook registration is skipped for the remainder of the session.
@@ -20,6 +91,16 @@ pub const MAX_AUDIT_RECORDS: usize = 1024;
 pub struct HookAuditRecord {
     pub sequence: u64,
     pub point: HookPoint,
+    /// Dispatch semantics actually applied (`Notify` for `on_event` dispatches,
+    /// including shadow notifications on `PromptAssemble`/`TurnEnd`; primary
+    /// `point.dispatch_kind()` for typed point dispatches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_kind: Option<HookDispatchKind>,
+    /// Lifecycle event wire name (for example `"system_prompt_assembled"` or
+    /// `"turn_end"`) when this record originated from `on_event` notification
+    /// dispatch; `None` for primary typed hook point dispatches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
     pub registration: String,
     pub decision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,16 +129,16 @@ pub(crate) struct HookAuditState {
     next_sequence: u64,
     records: Vec<HookAuditRecord>,
     pub(crate) summary: HookDispatchSummary,
-    strikes: HashMap<(u64, HookPoint), u32>,
-    quarantined: HashSet<(u64, HookPoint)>,
+    strikes: HashMap<(u64, DispatchChannel), u32>,
+    quarantined: HashSet<(u64, DispatchChannel)>,
 }
 
 impl HookAuditState {
-    pub(crate) fn record_dispatch(&mut self, point: HookPoint) {
+    pub(crate) fn record_dispatch(&mut self, channel: DispatchChannel, event_name: Option<&str>) {
         *self
             .summary
             .dispatches_by_point
-            .entry(point.as_str().to_string())
+            .entry(channel.summary_key(event_name))
             .or_insert(0) += 1;
     }
 
@@ -69,10 +150,31 @@ impl HookAuditState {
         reason: Option<String>,
         content_hash: Option<String>,
     ) {
+        self.record_audit_channel(
+            DispatchChannel::for_point(point),
+            None,
+            registration,
+            decision,
+            reason,
+            content_hash,
+        );
+    }
+
+    pub(crate) fn record_audit_channel(
+        &mut self,
+        channel: DispatchChannel,
+        event_name: Option<&str>,
+        registration: &str,
+        decision: impl Into<String>,
+        reason: Option<String>,
+        content_hash: Option<String>,
+    ) {
         self.next_sequence += 1;
         let record = HookAuditRecord {
             sequence: self.next_sequence,
-            point,
+            point: channel.point(),
+            dispatch_kind: Some(channel.dispatch_kind()),
+            event: event_name.map(ToOwned::to_owned),
             registration: registration.to_string(),
             decision: decision.into(),
             reason,
@@ -85,33 +187,42 @@ impl HookAuditState {
         self.records.push(record);
     }
 
-    pub(crate) fn record_success(&mut self, reg_id: u64, point: HookPoint) {
-        self.strikes.remove(&(reg_id, point));
+    pub(crate) fn record_success(&mut self, reg_id: u64, channel: DispatchChannel) {
+        self.strikes.remove(&(reg_id, channel));
     }
 
-    /// Record a failure or timeout for `(reg_id, point)`.
+    /// Record a failure or timeout for `(reg_id, channel)`.
     ///
-    /// Returns `true` if this failure triggered quarantine. Only points where
-    /// [`HookPoint::is_quarantine_eligible`] is `true` may ever quarantine.
+    /// Returns `true` if this failure triggered quarantine. Only channels where
+    /// [`DispatchChannel::is_quarantine_eligible`] is `true` may ever quarantine.
     pub(crate) fn record_failure(
         &mut self,
         reg_id: u64,
         name: &str,
-        point: HookPoint,
+        channel: DispatchChannel,
+        event_name: Option<&str>,
         is_timeout: bool,
         reason: &str,
     ) -> bool {
+        let point = channel.point();
         if is_timeout {
             self.summary.timeouts += 1;
         }
         let decision = if is_timeout { "timeout" } else { "error" };
-        self.record_audit(point, name, decision, Some(reason.to_string()), None);
+        self.record_audit_channel(
+            channel,
+            event_name,
+            name,
+            decision,
+            Some(reason.to_string()),
+            None,
+        );
 
-        if !point.is_quarantine_eligible() {
+        if !channel.is_quarantine_eligible() {
             return false;
         }
 
-        let key = (reg_id, point);
+        let key = (reg_id, channel);
         let strike_count = {
             let strikes = self.strikes.entry(key).or_insert(0);
             *strikes = strikes.saturating_add(1);
@@ -119,18 +230,26 @@ impl HookAuditState {
         };
         if strike_count >= DEFAULT_HOOK_QUARANTINE_STRIKES && self.quarantined.insert(key) {
             self.summary.quarantines += 1;
-            self.record_audit(
-                point,
+            let quarantine_reason = match event_name {
+                Some(ev) => format!(
+                    "notify event `{ev}` quarantined after {DEFAULT_HOOK_QUARANTINE_STRIKES} consecutive failures"
+                ),
+                None => format!(
+                    "quarantined after {DEFAULT_HOOK_QUARANTINE_STRIKES} consecutive failures"
+                ),
+            };
+            self.record_audit_channel(
+                channel,
+                event_name,
                 name,
                 "quarantined",
-                Some(format!(
-                    "quarantined after {DEFAULT_HOOK_QUARANTINE_STRIKES} consecutive failures"
-                )),
+                Some(quarantine_reason),
                 None,
             );
             tracing::warn!(
                 hook = name,
                 point = point.as_str(),
+                event = event_name.unwrap_or(""),
                 strikes = strike_count,
                 "hook registration quarantined after repeated failures"
             );
@@ -139,9 +258,14 @@ impl HookAuditState {
         false
     }
 
-    pub(crate) fn record_cancellation(&mut self, point: HookPoint, name: &str) {
+    pub(crate) fn record_cancellation(
+        &mut self,
+        channel: DispatchChannel,
+        event_name: Option<&str>,
+        name: &str,
+    ) {
         self.summary.cancellations += 1;
-        self.record_audit(point, name, "cancelled", None, None);
+        self.record_audit_channel(channel, event_name, name, "cancelled", None, None);
     }
 
     pub(crate) fn record_continuation_cap_refusal(&mut self) {
@@ -167,8 +291,12 @@ impl HookAuditState {
         );
     }
 
+    pub(crate) fn is_quarantined_channel(&self, reg_id: u64, channel: DispatchChannel) -> bool {
+        channel.is_quarantine_eligible() && self.quarantined.contains(&(reg_id, channel))
+    }
+
     pub(crate) fn is_quarantined(&self, reg_id: u64, point: HookPoint) -> bool {
-        point.is_quarantine_eligible() && self.quarantined.contains(&(reg_id, point))
+        self.is_quarantined_channel(reg_id, DispatchChannel::for_point(point))
     }
 
     pub(crate) fn records(&self) -> Vec<HookAuditRecord> {
