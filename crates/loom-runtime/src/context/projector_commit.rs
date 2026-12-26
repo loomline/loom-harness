@@ -351,6 +351,22 @@ impl ProjectionCommitMiddleware {
     pub fn new(projector: Arc<RuntimeRequestProjector>) -> Self {
         Self { projector }
     }
+
+    fn check_hard_input_limit(&self, request: &ModelRequest) -> Option<loom_core::LoomError> {
+        if self.projector.hard_input_limit_enabled()
+            && let Some(limit) = self.projector.input_limit_tokens()
+            && limit > 0
+        {
+            let s0 = estimate_s0_rendered_tokens(request.system.as_deref(), &request.tools);
+            let (s1, s2) = estimate_s1_s2_tokens(&request.messages);
+            let s3 = estimate_messages_tokens(&request.ephemeral_tail);
+            let total = s0.saturating_add(s1).saturating_add(s2).saturating_add(s3);
+            if total > limit {
+                return Some(hard_input_limit_error(total, limit, s0, s1, s2, s3));
+            }
+        }
+        None
+    }
 }
 
 #[async_trait]
@@ -369,24 +385,8 @@ impl Middleware for ProjectionCommitMiddleware {
         );
 
         let pending = if let Some(staged) = self.projector.take_staged_projection() {
-            // Step-5 fail-closed hard `input_limit` enforcement before
-            // invoking the provider or advancing the prefix ledger. Checking
-            // `take_staged_projection()` BEFORE `retry_attempt > 0` ensures an
-            // outer middleware failing with a retryable error on attempt 0
-            // never bypasses `hard_input_limit`, ledger commit, or telemetry on
-            // the retry attempt.
-            if self.projector.hard_input_limit_enabled()
-                && let Some(limit) = self.projector.input_limit_tokens()
-                && limit > 0
-            {
-                let s0 = estimate_s0_rendered_tokens(request.system.as_deref(), &request.tools);
-                let (s1, s2) = estimate_s1_s2_tokens(&request.messages);
-                let s3 = estimate_messages_tokens(&request.ephemeral_tail);
-                let total = s0.saturating_add(s1).saturating_add(s2).saturating_add(s3);
-                if total > limit {
-                    let err = hard_input_limit_error(total, limit, s0, s1, s2, s3);
-                    return Box::pin(futures::stream::once(async move { ModelEvent::Error(err) }));
-                }
+            if let Some(err) = self.check_hard_input_limit(&request) {
+                return Box::pin(futures::stream::once(async move { ModelEvent::Error(err) }));
             }
 
             let ctx = PendingCallContext {
@@ -402,10 +402,17 @@ impl Middleware for ProjectionCommitMiddleware {
             self.projector.set_pending_call(ctx.clone());
             Some(ctx)
         } else if request.retry_attempt > 0 {
+            if let Some(err) = self.check_hard_input_limit(&request) {
+                return Box::pin(futures::stream::once(async move { ModelEvent::Error(err) }));
+            }
             self.projector
                 .pending_call(&request.attempt.model_call_id, request.reprojection_attempt)
                 .map(|mut ctx| {
                     ctx.attempt_num = request.retry_attempt.saturating_add(1);
+                    ctx.rendered_system = request.system.clone().unwrap_or_default();
+                    ctx.tools = request.tools.clone();
+                    ctx.messages = request.messages.clone();
+                    ctx.ephemeral_tail = request.ephemeral_tail.clone();
                     ctx
                 })
         } else {

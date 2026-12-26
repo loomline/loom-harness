@@ -18,8 +18,8 @@ use crate::hooks::{
 use crate::message::{AgentInput, ContentBlock, Message, Role, StopReason};
 use crate::observability::{SPAN_AGENT_INVOCATION, SPAN_AGENT_STEP, SPAN_MODEL_CALL};
 use crate::projector::{
-    AssembleRequestArgs, NextEvent, StartStreamOutcome, assemble_model_request, next_or_cancel,
-    record_model_error, start_model_stream,
+    AssembleRequestArgs, AssembledModelRequest, NextEvent, StartStreamOutcome,
+    assemble_model_request, next_or_cancel, record_model_error, start_model_stream,
 };
 use crate::run::{RunControl, SteerHandle};
 use crate::tool::{Tool, ToolDefinition, ToolSpec};
@@ -355,7 +355,10 @@ pub(super) fn run_agent_loop(
                     u32::try_from(reprojection_attempt + 1).unwrap_or(u32::MAX),
                     cancel.clone(),
                 );
-                let request = match assemble_model_request(AssembleRequestArgs {
+                let AssembledModelRequest {
+                    request,
+                    gate_approved,
+                } = match assemble_model_request(AssembleRequestArgs {
                     model: &config.model,
                     messages: &messages,
                     prompt: &prompt,
@@ -375,7 +378,7 @@ pub(super) fn run_agent_loop(
                 })
                 .await
                 {
-                    Ok(request) => request,
+                    Ok(assembled) => assembled,
                     Err(error) => {
                         if cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
                             break 'run AgentEndReason::Cancelled;
@@ -462,6 +465,7 @@ pub(super) fn run_agent_loop(
                     &middlewares,
                     &hooks,
                     request,
+                    gate_approved,
                     &cancel,
                     &model_span,
                 )

@@ -1,12 +1,15 @@
 //! Prompt and final-request capture middlewares used by `RuntimeSession` to
 //! record accurate `EntryKind::PromptSnapshot` entries after turns.
 
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
+use futures::Stream;
 use loom_core::{
-    LoomError, Middleware, ModelCallNext, ModelRequest, ModelStream, PromptSection, SystemPrompt,
-    SystemPromptNext,
+    LoomError, Middleware, ModelCallNext, ModelEvent, ModelRequest, ModelStream, PromptSection,
+    SystemPrompt, SystemPromptNext,
 };
 
 #[derive(Clone, Default)]
@@ -104,8 +107,40 @@ impl ModelRequestCaptureMiddleware {
 #[async_trait]
 impl Middleware for ModelRequestCaptureMiddleware {
     async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
-        let tools = request.tools.iter().map(|tool| tool.name.clone()).collect();
-        self.capture.set_request(request.system.clone(), tools);
-        next(request).await
+        let system = request.system.clone();
+        let tools: Vec<String> = request.tools.iter().map(|tool| tool.name.clone()).collect();
+        let capture = self.capture.clone();
+        let inner = next(request).await;
+        Box::pin(CaptureOnAcceptStream {
+            inner,
+            capture,
+            pending: Some((system, tools)),
+        })
+    }
+}
+
+struct CaptureOnAcceptStream {
+    inner: ModelStream,
+    capture: PromptCapture,
+    pending: Option<(Option<String>, Vec<String>)>,
+}
+
+impl Stream for CaptureOnAcceptStream {
+    type Item = ModelEvent;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+        match this.inner.as_mut().poll_next(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(event)) => {
+                if !matches!(event, ModelEvent::Error(_))
+                    && let Some((system, tools)) = this.pending.take()
+                {
+                    this.capture.set_request(system, tools);
+                }
+                Poll::Ready(Some(event))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+        }
     }
 }

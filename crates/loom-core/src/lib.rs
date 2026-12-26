@@ -78,9 +78,9 @@ pub use middleware::{
     BoxFuture, CompactionNext, DEFAULT_COMPACTION_MAX_NEXT_CALLS,
     DEFAULT_MODEL_CALL_MAX_NEXT_CALLS, DEFAULT_SYSTEM_PROMPT_MAX_NEXT_CALLS,
     DEFAULT_TOOL_CALL_MAX_NEXT_CALLS, Middleware, MiddlewareContext, MiddlewarePoint,
-    MiddlewareRegistration, MiddlewareRegistry, MiddlewareReport, ModelCallNext,
+    MiddlewareRegistration, MiddlewareRegistry, MiddlewareReport, ModelCallNext, ModelCallRewrite,
     ModelCallRewriteValidator, Next, NextBudget, StreamMode, SystemPromptNext, ToolCallNext,
-    next_limit_error,
+    model_request_gate_digest, next_limit_error, sync_model_rewrite_validator,
 };
 pub use nested_tool::{
     DEFAULT_MAX_NESTED_TOOL_DEPTH, DEFAULT_MAX_NESTED_TOOL_RECORDS, DEFAULT_NESTED_PREVIEW_CHARS,

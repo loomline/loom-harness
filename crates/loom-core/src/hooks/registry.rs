@@ -668,6 +668,17 @@ impl HookRegistry {
     }
 
     pub(super) fn should_dispatch(&self, entry: &RegisteredHook, point: HookPoint) -> bool {
+        if !self.should_dispatch_ignoring_once(entry, point) {
+            return false;
+        }
+        entry.try_consume_once()
+    }
+
+    pub(super) fn should_dispatch_ignoring_once(
+        &self,
+        entry: &RegisteredHook,
+        point: HookPoint,
+    ) -> bool {
         if entry.is_revoked() {
             return false;
         }
@@ -681,14 +692,10 @@ impl HookRegistry {
         {
             return false;
         }
-        if self
+        !self
             .inner
             .lock_audit()
             .is_quarantined_channel(entry.id, DispatchChannel::for_point(point))
-        {
-            return false;
-        }
-        entry.try_consume_once()
     }
 
     pub(super) fn should_dispatch_notify(&self, entry: &RegisteredHook, event: &HookEvent) -> bool {

@@ -353,10 +353,18 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
         let session_id_shared = Arc::clone(&self.session_id_shared);
         let applied_slot = Arc::clone(&self.applied);
         let request_projector = Arc::clone(&self.request_projector);
+        let live_state = self.live_state.clone();
         let applied_state = Arc::new(std::sync::Mutex::new(Some(applied_state)));
         let pending = PendingModelSwitch::new(new_provider, effective_model.clone(), params)
             .with_on_applied(Arc::new(move |applied_model: &str| {
                 request_projector.clear_epoch_anchor();
+                if let Some(state) = applied_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    live_state.update_rewrite_state(&state.config, &state.catalog, &state.resolved);
+                }
                 let session_id = session_id_shared
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -445,10 +453,13 @@ impl RuntimeSessionBackend {
                 self.session.catalog = prev_catalog;
                 self.session.resolved = prev_resolved;
                 self.session.provider = prev_provider;
+                self.session.sync_after_rebuild();
                 self.session.refresh_extension_scope();
             } else if target_changed {
                 self.session.request_projector.clear_epoch_anchor();
             }
+        } else {
+            self.session.sync_after_rebuild();
         }
     }
 

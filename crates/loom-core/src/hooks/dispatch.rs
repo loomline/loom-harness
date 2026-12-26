@@ -179,9 +179,36 @@ impl HookRegistry {
         request: &mut ModelRequest,
         cancel: &CancellationToken,
     ) -> Result<Verdict, LoomError> {
+        self.dispatch_before_provider_request(request, cancel, false)
+            .await
+    }
+
+    /// Re-evaluate `model.request` hooks on a post-middleware rewritten
+    /// candidate without skipping `once: true` registrations that already ran
+    /// during initial request assembly.
+    pub async fn recheck_before_provider_request_with_cancel(
+        &self,
+        request: &mut ModelRequest,
+        cancel: &CancellationToken,
+    ) -> Result<Verdict, LoomError> {
+        self.dispatch_before_provider_request(request, cancel, true)
+            .await
+    }
+
+    async fn dispatch_before_provider_request(
+        &self,
+        request: &mut ModelRequest,
+        cancel: &CancellationToken,
+        ignore_once: bool,
+    ) -> Result<Verdict, LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
-            if !self.should_dispatch(entry, HookPoint::ModelRequest) {
+            let dispatch = if ignore_once {
+                self.should_dispatch_ignoring_once(entry, HookPoint::ModelRequest)
+            } else {
+                self.should_dispatch(entry, HookPoint::ModelRequest)
+            };
+            if !dispatch {
                 continue;
             }
             if let Some(verdict) = self

@@ -57,11 +57,42 @@ pub(crate) struct ChildModelHandles {
     pub(crate) store: Arc<dyn SessionStore>,
     pub(crate) config: config::Config,
     pub(crate) services: Option<crate::session::SessionServices>,
+    pub(crate) extension_set: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
     pub(crate) provider_name: Arc<RwLock<String>>,
+    pub(crate) rewrite_state: Arc<RwLock<loom_runtime::LiveModelRewriteState>>,
     pub(crate) context_budget: Option<usize>,
 }
 
+pub(crate) fn build_child_model_catalog(
+    config: &config::Config,
+    services: Option<&crate::session::SessionServices>,
+    extension_set: Option<&Arc<loom_ext_host::CompositeExtensionHost>>,
+) -> loom_providers::ModelCatalog {
+    let base = match services {
+        Some(services) => services.build_model_catalog(config),
+        None => config::build_catalog(config),
+    };
+    let Some(host) = extension_set else {
+        return base;
+    };
+    let ext_models =
+        loom_runtime::extension_catalog_models_from_contributions(&host.contributions());
+    if ext_models.is_empty() {
+        return base;
+    }
+    loom_runtime::try_build_catalog_with_extensions(
+        &config.runtime_config(),
+        base.clone(),
+        &ext_models,
+    )
+    .unwrap_or(base)
+}
+
 impl ChildModelHandles {
+    pub(crate) fn rewrite_state(&self) -> Arc<RwLock<loom_runtime::LiveModelRewriteState>> {
+        Arc::clone(&self.rewrite_state)
+    }
+
     pub(crate) fn apply_model_change(
         &self,
         child_session_id: &str,
@@ -88,16 +119,50 @@ impl ChildModelHandles {
                 provider: Some(provider_name.clone()),
             },
         );
-        let catalog = match &self.services {
-            Some(services) => services.build_model_catalog(&self.config),
-            None => config::build_catalog(&self.config),
-        };
+        let catalog = build_child_model_catalog(
+            &self.config,
+            self.services.as_ref(),
+            self.extension_set.as_ref(),
+        );
         let runtime = self.config.runtime_config();
         let model_info =
             loom_runtime::lookup_model_for_provider(&runtime, &catalog, &provider_name, model)
                 .or_else(|| catalog.get(model))
                 .cloned()
                 .unwrap_or_else(|| config::fallback_model_info(model, &provider_name));
+        let next_params = target_provider
+            .as_ref()
+            .map(|(_, params)| params.clone())
+            .unwrap_or_else(|| {
+                self.rewrite_state
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .resolved
+                    .params
+                    .clone()
+            });
+        let effective_provider = if !model_info.provider.trim().is_empty() {
+            model_info.provider.clone()
+        } else {
+            provider_name.clone()
+        };
+        let mut next_runtime_config = runtime;
+        next_runtime_config.model = Some(model.to_string());
+        next_runtime_config.provider = Some(effective_provider.clone());
+        *self
+            .rewrite_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = loom_runtime::LiveModelRewriteState {
+            config: next_runtime_config,
+            catalog,
+            resolved: config::ResolvedModel {
+                model: model.to_string(),
+                provider: effective_provider,
+                base_url: None,
+                params: next_params,
+                info: model_info.clone(),
+            },
+        };
         *self
             .media_capabilities
             .write()
@@ -531,6 +596,32 @@ impl SubagentHost {
         summarizer: Arc<RwLock<Arc<dyn Summarizer>>>,
         context_budget: Option<usize>,
     ) -> ChildModelHandles {
+        let catalog = build_child_model_catalog(
+            &context.config,
+            context.services.as_ref(),
+            context.extension_set.as_ref(),
+        );
+        let model_info = context
+            .model_info
+            .clone()
+            .or_else(|| {
+                catalog
+                    .get_for_provider(&context.provider_name, &context.model)
+                    .cloned()
+            })
+            .or_else(|| catalog.get(&context.model).cloned())
+            .unwrap_or_else(|| config::fallback_model_info(&context.model, &context.provider_name));
+        let rewrite_state = Arc::new(RwLock::new(loom_runtime::LiveModelRewriteState {
+            config: context.config.runtime_config(),
+            catalog,
+            resolved: config::ResolvedModel {
+                model: context.model.clone(),
+                provider: context.provider_name.clone(),
+                base_url: None,
+                params: context.params.clone(),
+                info: model_info,
+            },
+        }));
         ChildModelHandles {
             media_capabilities,
             compaction_config,
@@ -538,7 +629,9 @@ impl SubagentHost {
             store: context.store.clone(),
             config: context.config.clone(),
             services: context.services.clone(),
+            extension_set: context.extension_set.clone(),
             provider_name: Arc::new(RwLock::new(context.provider_name.clone())),
+            rewrite_state,
             context_budget,
         }
     }

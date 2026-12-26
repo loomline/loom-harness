@@ -44,6 +44,7 @@ use super::seams::{
     ShutdownHook,
 };
 use super::skills::SkillsRuntimeConfig;
+use crate::model_rewrite::ModelRewritePolicy;
 
 /// Host-visible inputs to prompt assembly, evaluated on initial build and on
 /// every agent rebuild (model switch, extension reload).
@@ -278,6 +279,9 @@ pub struct RuntimeHooks {
     /// send boundary when a positive context window is configured. Defaults to
     /// `true`; secondary hosts may disable via [`Self::without_hard_input_limit`].
     pub hard_input_limit: bool,
+    /// Post-`model.request` middleware rewrite validation policy (C3).
+    /// Defaults to [`ModelRewritePolicy::RuntimeDefault`].
+    pub model_rewrite_policy: ModelRewritePolicy,
 }
 
 impl Default for RuntimeHooks {
@@ -336,6 +340,7 @@ impl Default for RuntimeHooks {
             idle_cache_ttl: None,
             projector_clock: None,
             hard_input_limit: true,
+            model_rewrite_policy: ModelRewritePolicy::RuntimeDefault,
         }
     }
 }
@@ -794,6 +799,29 @@ impl RuntimeHooks {
     /// Disable Step-5 fail-closed hard `input_limit` enforcement.
     pub fn without_hard_input_limit(mut self) -> Self {
         self.hard_input_limit = false;
+        self
+    }
+
+    /// Configure the post-`model.request` middleware rewrite validation policy.
+    pub fn with_model_rewrite_policy(mut self, policy: ModelRewritePolicy) -> Self {
+        self.model_rewrite_policy = policy;
+        self
+    }
+
+    /// Chain a custom host validator after the built-in runtime rewrite
+    /// validator.
+    pub fn with_model_rewrite_validator(
+        mut self,
+        validator: loom_core::ModelCallRewriteValidator,
+    ) -> Self {
+        self.model_rewrite_policy = ModelRewritePolicy::Extend(validator);
+        self
+    }
+
+    /// Disable runtime rewrite validation (`loom-core` still unconditionally
+    /// enforces frozen execution identity).
+    pub fn without_model_rewrite_validator(mut self) -> Self {
+        self.model_rewrite_policy = ModelRewritePolicy::Disabled;
         self
     }
 }

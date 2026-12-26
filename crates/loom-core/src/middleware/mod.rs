@@ -5,19 +5,25 @@ mod context;
 mod next;
 mod report;
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use serde_json::json;
 
-use crate::error::{ErrorKind, LoomError};
+use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::ModelEvent;
 use crate::hooks::ToolCallContext;
 use crate::message::{Message, ToolResult};
 use crate::prompt::SystemPrompt;
 use crate::provider::{ModelRequest, ModelStream};
 
-pub use context::{MiddlewareContext, MiddlewarePoint, ModelCallRewriteValidator, StreamMode};
+use context::FrozenExecutionIdentity;
+pub use context::{
+    MiddlewareContext, MiddlewarePoint, ModelCallRewrite, ModelCallRewriteValidator, StreamMode,
+    model_request_gate_digest, sync_model_rewrite_validator,
+};
 pub use next::{
     BoxFuture, CompactionNext, ModelCallNext, Next, NextBudget, SystemPromptNext, ToolCallNext,
     next_limit_error,
@@ -48,6 +54,13 @@ pub trait Middleware: Send + Sync {
         None
     }
 
+    /// Whether this middleware is authorized to advance `request.retry_attempt`
+    /// and `request.attempt.attempt` across repeated `next` invocations.
+    /// Only retry owners such as [`crate::RetryMiddleware`] should return `true`.
+    fn allows_retry_attempt_increment(&self) -> bool {
+        false
+    }
+
     async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
         next(request).await
     }
@@ -73,6 +86,16 @@ pub trait Middleware: Send + Sync {
     }
 }
 
+fn has_gated_field_change(original: &ModelRequest, current: &ModelRequest) -> bool {
+    current.model != original.model
+        || current.system != original.system
+        || current.tools != original.tools
+        || current.messages != original.messages
+        || current.ephemeral_tail != original.ephemeral_tail
+        || current.params != original.params
+        || current.prompt_cache_key != original.prompt_cache_key
+}
+
 #[derive(Clone)]
 struct RegisteredMiddleware {
     middleware: Arc<dyn Middleware>,
@@ -94,6 +117,7 @@ impl RegisteredMiddleware {
 #[derive(Clone, Default)]
 pub struct MiddlewareRegistry {
     middlewares: Vec<RegisteredMiddleware>,
+    post_validation_middlewares: Vec<RegisteredMiddleware>,
     default_max_next_calls: Option<u32>,
     model_rewrite_validator: Option<ModelCallRewriteValidator>,
     last_report: Arc<Mutex<Option<Arc<Mutex<MiddlewareReport>>>>>,
@@ -138,6 +162,25 @@ impl MiddlewareRegistry {
         self
     }
 
+    /// Register a trusted host `model_call` layer that runs strictly inside
+    /// the post-`model.request` rewrite validation boundary (after frozen
+    /// execution identity and [`ModelCallRewriteValidator`] pass, right before
+    /// `provider.stream`), preventing rejected rewrites from mutating capture
+    /// or commit/overflow state.
+    pub fn add_post_validation(&mut self, middleware: Arc<dyn Middleware>) {
+        let registration = MiddlewareRegistration::new(middleware.name())
+            .with_stream_mode(middleware.stream_mode());
+        self.post_validation_middlewares.push(RegisteredMiddleware {
+            middleware,
+            registration,
+        });
+    }
+
+    pub fn with_post_validation(mut self, middleware: Arc<dyn Middleware>) -> Self {
+        self.add_post_validation(middleware);
+        self
+    }
+
     pub fn with_max_next_calls(mut self, limit: u32) -> Self {
         self.default_max_next_calls = Some(limit);
         self
@@ -154,36 +197,36 @@ impl MiddlewareRegistry {
         self.model_rewrite_validator.as_ref()
     }
 
-    /// Validate a rewritten `ModelRequest` if any security-relevant field
-    /// (`model`, `tools`, `messages`) changed relative to `original`.
-    pub fn validate_model_rewrite(
+    /// Validate a rewritten `ModelRequest` against frozen execution identity
+    /// and any installed rewrite validator when security-relevant fields
+    /// (`model`, `tools`, `messages`, `ephemeral_tail`) changed relative to
+    /// `original`.
+    pub async fn validate_model_rewrite(
         &self,
         original: &ModelRequest,
         current: &ModelRequest,
     ) -> Result<(), LoomError> {
-        let Some(validator) = &self.model_rewrite_validator else {
-            return Ok(());
-        };
-        let changed = current.model != original.model
-            || current.tools != original.tools
-            || current.messages != original.messages;
-        if changed {
-            validator(current)?;
+        FrozenExecutionIdentity::from_request(original).verify(current, 0)?;
+        let changed = has_gated_field_change(original, current);
+        if changed && let Some(validator) = &self.model_rewrite_validator {
+            let rewrite = ModelCallRewrite::new(original.clone(), current.clone(), false);
+            validator(rewrite).await?;
         }
         Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.middlewares.is_empty()
+        self.middlewares.is_empty() && self.post_validation_middlewares.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.middlewares.len()
+        self.middlewares.len() + self.post_validation_middlewares.len()
     }
 
     pub fn chain_names(&self) -> Vec<String> {
         self.middlewares
             .iter()
+            .chain(self.post_validation_middlewares.iter())
             .map(|entry| entry.registration.name.clone())
             .collect()
     }
@@ -191,6 +234,7 @@ impl MiddlewareRegistry {
     pub fn has_buffered_model_call(&self) -> bool {
         self.middlewares
             .iter()
+            .chain(self.post_validation_middlewares.iter())
             .any(|entry| entry.registration.stream_mode == StreamMode::RequiresCompleteResponse)
     }
 
@@ -233,10 +277,23 @@ impl MiddlewareRegistry {
     }
 
     /// Run the `model_call` middleware onion, enforcing per-layer
-    /// `max_next_calls` and populating a shared [`MiddlewareReport`].
+    /// `max_next_calls`, frozen execution identity, post-rewrite validation,
+    /// and populating a shared [`MiddlewareReport`].
     pub fn run_model_call_with_report(
         &self,
         request: ModelRequest,
+        terminal: impl Fn(ModelRequest) -> BoxFuture<'static, ModelStream> + Send + Sync + 'static,
+    ) -> (
+        BoxFuture<'static, ModelStream>,
+        Arc<Mutex<MiddlewareReport>>,
+    ) {
+        self.run_model_call_with_report_and_gate(request, false, terminal)
+    }
+
+    pub(crate) fn run_model_call_with_report_and_gate(
+        &self,
+        request: ModelRequest,
+        gate_approved: bool,
         terminal: impl Fn(ModelRequest) -> BoxFuture<'static, ModelStream> + Send + Sync + 'static,
     ) -> (
         BoxFuture<'static, ModelStream>,
@@ -250,50 +307,35 @@ impl MiddlewareRegistry {
             buffered,
         )));
         let report_terminal = Arc::clone(&report);
-        let original = self
-            .model_rewrite_validator
-            .as_ref()
-            .map(|_| request.clone());
+        let frozen_identity = FrozenExecutionIdentity::from_request(&request);
+        let retries_observed = Arc::new(AtomicU32::new(0));
+        let retries_for_terminal = Arc::clone(&retries_observed);
+        let original =
+            (self.model_rewrite_validator.is_some() || gate_approved).then(|| request.clone());
         let validator = self.model_rewrite_validator.clone();
-
-        let mut next: ModelCallNext = Arc::new(move |req| {
-            let report = Arc::clone(&report_terminal);
+        let terminal = Arc::new(terminal);
+        let report_inner = Arc::clone(&report_terminal);
+        let mut inner_next: ModelCallNext = Arc::new(move |req| {
+            let report = Arc::clone(&report_inner);
             let call_num = {
                 let mut guard = report.lock().unwrap_or_else(|e| e.into_inner());
                 guard.next_calls = guard.next_calls.saturating_add(1);
                 guard.next_calls
             };
-            if let (Some(orig), Some(validate)) = (&original, &validator) {
-                let changed = req.model != orig.model
-                    || req.tools != orig.tools
-                    || req.messages != orig.messages;
-                if changed && let Err(error) = validate(&req) {
-                    let mut guard = report.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.error = Some(error.clone());
-                    return Box::pin(async move {
-                        let stream: ModelStream =
-                            Box::pin(futures::stream::once(
-                                async move { ModelEvent::Error(error) },
-                            ));
-                        stream
-                    });
-                }
-            }
-            let fut = terminal(req);
-            let report_stream = Arc::clone(&report);
+            let terminal = Arc::clone(&terminal);
             Box::pin(async move {
-                let mut inner = fut.await;
+                let mut inner = terminal(req).await;
                 let stream: ModelStream = Box::pin(async_stream::stream! {
                     while let Some(event) = inner.next().await {
                         match &event {
                             ModelEvent::Message(_) => {
                                 let mut guard =
-                                    report_stream.lock().unwrap_or_else(|e| e.into_inner());
+                                    report.lock().unwrap_or_else(|e| e.into_inner());
                                 guard.adopted_attempt = Some(call_num);
                             }
                             ModelEvent::Error(err) => {
                                 let mut guard =
-                                    report_stream.lock().unwrap_or_else(|e| e.into_inner());
+                                    report.lock().unwrap_or_else(|e| e.into_inner());
                                 if err.kind == ErrorKind::Cancelled {
                                     guard.cancelled = true;
                                 } else {
@@ -310,16 +352,13 @@ impl MiddlewareRegistry {
         });
 
         let default_limit = self.default_max_next_calls;
-        for entry in self.middlewares.clone().into_iter().rev() {
-            let prev = next;
+        for entry in self.post_validation_middlewares.clone().into_iter().rev() {
+            let prev = inner_next;
             let name = entry.registration.name.clone();
             let limit = entry.max_next_calls(MiddlewarePoint::ModelCall, default_limit);
             let middleware = entry.middleware;
             let report_outer = Arc::clone(&report);
-            next = Arc::new(move |req| {
-                // Allocate per-entry budget and call tracking per invocation so
-                // an outer RetryMiddleware re-entering an inner single-call
-                // layer gets a fresh budget on each retry attempt.
+            inner_next = Arc::new(move |req| {
                 let budget = NextBudget::new(limit);
                 let called_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let prev_inner = Arc::clone(&prev);
@@ -338,6 +377,120 @@ impl MiddlewareRegistry {
                                 ));
                             stream
                         });
+                    }
+                    prev_inner(req)
+                });
+                let middleware = Arc::clone(&middleware);
+                let report = Arc::clone(&report_outer);
+                let name = name.clone();
+                Box::pin(async move {
+                    let mut stream = middleware.model_call(req, tracked_prev).await;
+                    let wrapped: ModelStream = Box::pin(async_stream::stream! {
+                        while let Some(event) = stream.next().await {
+                            yield event;
+                        }
+                        if !called_flag.load(std::sync::atomic::Ordering::Acquire) {
+                            let mut guard = report.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.short_circuited_by.is_none() {
+                                guard.short_circuited_by = Some(name);
+                            }
+                        }
+                    });
+                    wrapped
+                })
+            });
+        }
+
+        let mut next: ModelCallNext = Arc::new(move |req| {
+            let report = Arc::clone(&report_terminal);
+            let expected_retry_delta = retries_for_terminal.load(Ordering::Acquire);
+            if let Err(error) = frozen_identity.verify(&req, expected_retry_delta) {
+                let mut guard = report.lock().unwrap_or_else(|e| e.into_inner());
+                guard.error = Some(error.clone());
+                return Box::pin(async move {
+                    let stream: ModelStream =
+                        Box::pin(futures::stream::once(
+                            async move { ModelEvent::Error(error) },
+                        ));
+                    stream
+                });
+            }
+            let rewrite_check = original.as_ref().and_then(|orig| {
+                has_gated_field_change(orig, &req)
+                    .then(|| ModelCallRewrite::new(orig.clone(), req.clone(), gate_approved))
+            });
+            let validator = validator.clone();
+            let inner_next = Arc::clone(&inner_next);
+            let report_stream = Arc::clone(&report);
+            Box::pin(async move {
+                if let Some(rewrite) = rewrite_check {
+                    let validation_result = match &validator {
+                        Some(validate) => validate(rewrite).await,
+                        None if rewrite.gate_approved => Err(LoomError::new(
+                            ErrorKind::Permission,
+                            "model_call middleware rewrote request after model.request approval",
+                        )
+                        .with_retryable(false)
+                        .with_phase(ErrorPhase::Middleware)
+                        .with_details(json!({
+                            "code": "model_rewrite_gate_digest_mismatch",
+                            "original_digest": rewrite.original_digest,
+                            "current_digest": rewrite.current_digest,
+                        }))),
+                        None => Ok(()),
+                    };
+                    if let Err(error) = validation_result {
+                        let mut guard = report_stream.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.error = Some(error.clone());
+                        let stream: ModelStream =
+                            Box::pin(futures::stream::once(
+                                async move { ModelEvent::Error(error) },
+                            ));
+                        return stream;
+                    }
+                }
+                inner_next(req).await
+            })
+        });
+
+        for entry in self.middlewares.clone().into_iter().rev() {
+            let prev = next;
+            let name = entry.registration.name.clone();
+            let limit = entry.max_next_calls(MiddlewarePoint::ModelCall, default_limit);
+            let middleware = entry.middleware;
+            let allows_retry_increment = middleware.allows_retry_attempt_increment();
+            let report_outer = Arc::clone(&report);
+            let retries_outer = Arc::clone(&retries_observed);
+            next = Arc::new(move |req| {
+                // Allocate per-entry budget and call tracking per invocation so
+                // an outer RetryMiddleware re-entering an inner single-call
+                // layer gets a fresh budget on each retry attempt.
+                let budget = NextBudget::new(limit);
+                let called_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let prev_inner = Arc::clone(&prev);
+                let report_layer = Arc::clone(&report_outer);
+                let retries_layer = Arc::clone(&retries_outer);
+                let layer_name = name.clone();
+                let called_for_prev = Arc::clone(&called_flag);
+                let tracked_prev: ModelCallNext = Arc::new(move |req| {
+                    called_for_prev.store(true, std::sync::atomic::Ordering::Release);
+                    match budget.try_acquire(MiddlewarePoint::ModelCall, &layer_name) {
+                        Ok(layer_attempt) => {
+                            if layer_attempt > 1 && allows_retry_increment {
+                                retries_layer.fetch_add(1, Ordering::AcqRel);
+                            }
+                        }
+                        Err(err) => {
+                            let mut guard = report_layer.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.error = Some(err.clone());
+                            return Box::pin(async move {
+                                let stream: ModelStream =
+                                    Box::pin(futures::stream::once(async move {
+                                        ModelEvent::Error(err)
+                                    }));
+                                stream
+                            });
+                        }
                     }
                     prev_inner(req)
                 });

@@ -48,8 +48,9 @@ pub use loom_artifacts::BlobStore;
 #[cfg(feature = "collab")]
 pub use loom_collab;
 pub use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
-    ObservabilityRecord, ObservabilitySink,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError,
+    ModelCallRewrite, ModelCallRewriteValidator, ModelProvider, ObservabilityRecord,
+    ObservabilitySink, model_request_gate_digest, sync_model_rewrite_validator,
 };
 pub use loom_ext::abi::*;
 #[cfg(feature = "extensions")]
@@ -81,12 +82,14 @@ pub use loom_runtime::SessionEventSink;
 pub use loom_runtime::{
     Clock, CommandContext, CommandExecution, CommandExecutionOutcome, CommandHandler,
     CommandRegistry, CommandSpec, DiagnosticSnapshot, InMemoryObservabilitySink,
-    JsonlObservabilitySink, ProviderBuildRequest, ResolvedCommandCatalog, ResourceReloadPolicy,
-    ResourceReloadReport, RuntimeCommandHandler, RuntimeConfig, RuntimeHooks, RuntimeSession,
+    JsonlObservabilitySink, LiveModelRewriteState, ModelRewritePolicy, ProviderBuildRequest,
+    ResolvedCommandCatalog, ResourceReloadPolicy, ResourceReloadReport, RuntimeCommandHandler,
+    RuntimeConfig, RuntimeHooks, RuntimeModelRewriteContext, RuntimeSession,
     SessionEventSink as EventSink, SessionOptions, SessionPaths, SessionServices,
     SkillsRuntimeConfig, StatelessCommandAdapter, SystemClock, build_catalog_with_base,
     build_skill_tool, build_skill_tool_from_handle, is_reserved_skill_prefix,
-    options_api_key_store, validate_providers_with_factory,
+    options_api_key_store, resolve_model_rewrite_validator, runtime_model_rewrite_validator,
+    validate_providers_with_factory,
 };
 #[cfg(feature = "extensions")]
 pub use loom_runtime::{

@@ -799,12 +799,35 @@ impl RuntimeSession {
         for middleware in &middlewares {
             mw_registry.add(Arc::clone(middleware));
         }
-        mw_registry.add(Arc::new(ModelRequestCaptureMiddleware::new(
+        mw_registry.add_post_validation(Arc::new(ModelRequestCaptureMiddleware::new(
             self.prompt_capture.clone(),
         )));
-        mw_registry.add(Arc::new(ProjectionCommitMiddleware::new(Arc::clone(
+        mw_registry.add_post_validation(Arc::new(ProjectionCommitMiddleware::new(Arc::clone(
             &self.request_projector,
         ))));
+        #[cfg(feature = "extensions")]
+        let extension_provider_active = effective_contributions.is_some_and(|contributions| {
+            contributions
+                .providers()
+                .any(|provider| provider.name == effective_resolved.provider)
+        });
+        #[cfg(not(feature = "extensions"))]
+        let extension_provider_active = false;
+        let rewrite_ctx = crate::model_rewrite::RuntimeModelRewriteContext {
+            live: self.live_state.rewrite_state(),
+            has_provider_override: self.provider_override.is_some() || extension_provider_active,
+            model_config_validator: self.hook_config.model_config_validator.clone(),
+            provider_policy: self.hook_config.provider_policy.clone(),
+            gate_hooks: merged_hooks.clone(),
+            s3_budget: Some(Arc::clone(&self.s3_budget)),
+            provenance_formatter: Some(Arc::clone(&self.provenance_formatter)),
+        };
+        if let Some(validator) = crate::model_rewrite::resolve_model_rewrite_validator(
+            &self.hook_config.model_rewrite_policy,
+            rewrite_ctx,
+        ) {
+            mw_registry = mw_registry.with_model_rewrite_validator(validator);
+        }
         let mw_report_reader = Arc::new(mw_registry.weak_last_report_reader());
         let hook_summary_reader: crate::context::projector::HookSummaryReader =
             Arc::new(agent_hooks.weak_summary_reader());

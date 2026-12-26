@@ -541,6 +541,7 @@ impl RuntimeSession {
         }
         let live_state = extensions::LiveSessionState::new(
             &config,
+            &catalog,
             &resolved,
             &permission_mode,
             &HookRegistry::new(),

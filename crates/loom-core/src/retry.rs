@@ -170,6 +170,10 @@ impl Middleware for RetryMiddleware {
         }
     }
 
+    fn allows_retry_attempt_increment(&self) -> bool {
+        true
+    }
+
     async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
         let config = self.config.clone();
         Box::pin(

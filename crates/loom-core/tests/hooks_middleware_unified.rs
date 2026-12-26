@@ -806,8 +806,8 @@ fn middleware_next_limit_rewrite_validator_and_report() {
 
     let registry = MiddlewareRegistry::new()
         .with(Arc::new(SwapModelMiddleware))
-        .with_model_rewrite_validator(Arc::new(|req| {
-            if req.model == "forbidden" {
+        .with_model_rewrite_validator(loom_core::sync_model_rewrite_validator(|rewrite| {
+            if rewrite.current.model == "forbidden" {
                 Err(LoomError::new(ErrorKind::Permission, "model swap rejected"))
             } else {
                 Ok(())

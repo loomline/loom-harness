@@ -1,14 +1,12 @@
 //! Session-scoped extension runtime accessors, settled dispatch, control
 //! processing, and session switching for [`RuntimeSession`].
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "app-server")]
 use loom_app_server::WakeInput;
-use loom_core::{
-    AgentEndReason, ErrorKind, HookRegistry, LoomError, NestedToolCallRecord, PermissionMode,
-};
+use loom_core::{AgentEndReason, ErrorKind, LoomError, NestedToolCallRecord};
 use loom_ext::abi::{AbiExecutionScope, BackgroundWorkSummary, SessionControlRequest};
 #[cfg(feature = "extensions")]
 use loom_ext::abi::{LifecycleEvent, SessionMutation, SessionStartReason};
@@ -16,8 +14,6 @@ use loom_protocol::results::ExtensionInfo;
 #[cfg(feature = "extensions")]
 use loom_session::ExtensionStateSnapshot as SessionExtensionStateSnapshot;
 
-use crate::catalog::ResolvedModel;
-use crate::config::RuntimeConfig;
 #[cfg(feature = "app-server")]
 use crate::extension_ui::ExtensionUiSlot;
 
@@ -25,67 +21,9 @@ use super::RuntimeSession;
 use super::build::session_scope;
 pub(crate) use super::extensions_load::{ExtensionLoadInputs, load_session_extensions};
 
-struct LiveSessionSnapshot {
-    config: RuntimeConfig,
-    resolved: ResolvedModel,
-    permission_mode: PermissionMode,
-    hooks: HookRegistry,
-}
-
-/// Shared live session state read by closures that outlive individual rebuilds
-/// (extension compaction/task scope providers and `SessionModelSwitchHandle`).
-#[derive(Clone)]
-pub(crate) struct LiveSessionState {
-    inner: Arc<Mutex<LiveSessionSnapshot>>,
-}
-
-impl LiveSessionState {
-    pub(crate) fn new(
-        config: &RuntimeConfig,
-        resolved: &ResolvedModel,
-        permission_mode: &PermissionMode,
-        hooks: &HookRegistry,
-    ) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(LiveSessionSnapshot {
-                config: config.clone(),
-                resolved: resolved.clone(),
-                permission_mode: permission_mode.clone(),
-                hooks: hooks.clone(),
-            })),
-        }
-    }
-
-    pub(crate) fn update(
-        &self,
-        config: &RuntimeConfig,
-        resolved: &ResolvedModel,
-        permission_mode: &PermissionMode,
-        hooks: &HookRegistry,
-    ) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.config = config.clone();
-        guard.resolved = resolved.clone();
-        guard.permission_mode = permission_mode.clone();
-        guard.hooks = hooks.clone();
-    }
-
-    #[cfg(feature = "app-server")]
-    pub(crate) fn config_and_hooks(&self) -> (RuntimeConfig, String, HookRegistry) {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            guard.config.clone(),
-            guard.resolved.provider.clone(),
-            guard.hooks.clone(),
-        )
-    }
-
-    #[cfg(feature = "extensions")]
-    pub(crate) fn scope_fields(&self) -> (ResolvedModel, PermissionMode) {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        (guard.resolved.clone(), guard.permission_mode.clone())
-    }
-}
+#[path = "live_state.rs"]
+mod live_state;
+pub(crate) use live_state::LiveSessionState;
 
 pub(crate) fn protocol_resource_diagnostic(
     diag: loom_resources::ResourceDiagnostic,
@@ -1043,6 +981,7 @@ impl RuntimeSession {
     pub(crate) fn sync_after_rebuild(&self) {
         self.live_state.update(
             &self.config,
+            &self.catalog,
             &self.resolved,
             &self.permission_mode,
             &self.hooks,

@@ -27,6 +27,7 @@ pub mod extensions;
 pub mod mcp;
 pub mod media;
 pub mod middleware;
+pub mod model_rewrite;
 pub mod observability;
 pub mod paths;
 pub mod permission;
@@ -131,6 +132,10 @@ pub use media::{
 pub use middleware::{
     MiddlewareLayer, MiddlewareSlot, MiddlewareStack, order_middlewares,
     order_middlewares_for_point,
+};
+pub use model_rewrite::{
+    LiveModelRewriteState, ModelRewritePolicy, RuntimeModelRewriteContext,
+    resolve_model_rewrite_validator, runtime_model_rewrite_validator,
 };
 pub use observability::{DiagnosticSnapshot, InMemoryObservabilitySink, JsonlObservabilitySink};
 pub use paths::SessionPaths;

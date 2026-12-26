@@ -547,7 +547,7 @@ impl SubagentHost {
         );
         let mut builder = Agent::builder(child_provider, child_model.clone())
             .toolkit(context.toolkit.clone())
-            .hooks(child_hooks)
+            .hooks(child_hooks.clone())
             .params(child_params)
             .max_turns(max_turns)
             .system_prompt(system_prompt.clone())
@@ -557,10 +557,25 @@ impl SubagentHost {
         if let Some(broker) = guarded_broker {
             builder = builder.permission_broker(broker);
         }
+        let child_rewrite_state = model_handles.rewrite_state();
         self.register_child_model_handles(child_session_id, model_handles);
+        let mut child_mw_registry = loom_core::MiddlewareRegistry::new();
         for middleware in middlewares {
-            builder = builder.middleware(middleware);
+            child_mw_registry.add(middleware);
         }
+        let child_rewrite_ctx = loom_runtime::RuntimeModelRewriteContext {
+            live: child_rewrite_state,
+            has_provider_override: true,
+            model_config_validator: None,
+            provider_policy: None,
+            gate_hooks: child_hooks.clone(),
+            s3_budget: None,
+            provenance_formatter: None,
+        };
+        child_mw_registry = child_mw_registry.with_model_rewrite_validator(
+            loom_runtime::runtime_model_rewrite_validator(child_rewrite_ctx),
+        );
+        builder = builder.middlewares(child_mw_registry);
         let agent = builder.build();
         self.set_child_nested_agent(child_session_id, agent.clone());
         let pending_steering_flag = Arc::new(AtomicBool::new(false));
