@@ -623,15 +623,6 @@ fn cached_cells_are_not_rerendered_until_mutated() {
         Message::assistant(vec![text_block("one")]),
     ));
     transcript.apply_event(&tool_start("c1", "bash", bash_args("ls")));
-    transcript.apply_event(&tool_end(
-        "c1",
-        "bash",
-        ToolResult::text("ok"),
-        false,
-        None,
-        None,
-        None,
-    ));
     assert_eq!(transcript.cells().len(), 3);
 
     let lines = transcript.render_visible(40, 100, &theme, options);
@@ -653,6 +644,21 @@ fn cached_cells_are_not_rerendered_until_mutated() {
     assert_eq!(transcript.cells()[0].render_count(), 1);
     assert_eq!(transcript.cells()[1].render_count(), 1);
     assert_eq!(transcript.cells()[2].render_count(), 2);
+
+    transcript.apply_event(&tool_end(
+        "c1",
+        "bash",
+        ToolResult::text("ok"),
+        false,
+        None,
+        None,
+        None,
+    ));
+    let lines = transcript.render_visible(40, 100, &theme, options);
+    assert!(lines_to_text(&lines).contains("ok"));
+    assert_eq!(transcript.cells()[0].render_count(), 1);
+    assert_eq!(transcript.cells()[1].render_count(), 1);
+    assert_eq!(transcript.cells()[2].render_count(), 3);
 }
 
 #[test]

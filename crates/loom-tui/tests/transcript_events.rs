@@ -137,12 +137,22 @@ fn snapshot_missing_tool_result_appends_named_tool_cell() {
         }
         other => panic!("unexpected cell: {other:?}"),
     }
-    // The orphan result cell is registered for later updates.
-    assert!(transcript.apply_event(&stdout_update("missing", " more")));
+    // Finalized orphan results ignore late output deltas, but remain indexed
+    // so an explicit tool_start reuses the existing cell instead of duplicating.
+    let orphan_id = transcript.cells()[0].id();
+    assert!(!transcript.apply_event(&stdout_update("missing", " more")));
+    assert!(!transcript.apply_event(&stderr_update("missing", " err")));
+    assert!(transcript.cells()[0].is_finalized());
     match transcript.cells()[0].kind() {
-        CellKind::Tool { output, .. } => assert_eq!(output, "oops more"),
+        CellKind::Tool { output, status, .. } => {
+            assert_eq!(output, "oops");
+            assert_eq!(*status, ToolStatus::Done);
+        }
         other => panic!("unexpected cell: {other:?}"),
     }
+    assert!(transcript.apply_event(&tool_start("missing", "bash", bash_args("ls"))));
+    assert_eq!(transcript.cells().len(), 1);
+    assert_eq!(transcript.cells()[0].id(), orphan_id);
 }
 
 #[test]
@@ -930,6 +940,43 @@ fn late_tool_progress_after_tool_end_is_ignored() {
     let rendered = lines_to_text(&render_all(&mut transcript, 200));
     assert!(rendered.contains("final output"), "{rendered}");
     assert!(!rendered.contains("progress"), "{rendered}");
+}
+
+#[test]
+fn late_tool_output_deltas_after_tool_end_are_ignored() {
+    let mut transcript = Transcript::new();
+    assert!(transcript.apply_event(&tool_start("c1", "bash", bash_args("ls"))));
+    assert!(transcript.apply_event(&stdout_update("c1", "partial\n")));
+    assert!(transcript.apply_event(&tool_end(
+        "c1",
+        "bash",
+        ToolResult::text("final output"),
+        false,
+        None,
+        Some(5),
+        None,
+    )));
+    let revision = transcript.cells()[0].revision();
+    assert!(transcript.cells()[0].is_finalized());
+
+    assert!(!transcript.apply_event(&stdout_update("c1", "late stdout")));
+    assert!(!transcript.apply_event(&stderr_update("c1", "late stderr")));
+    let cell = &transcript.cells()[0];
+    assert_eq!(cell.revision(), revision);
+    assert!(cell.is_finalized());
+    match cell.kind() {
+        CellKind::Tool {
+            output,
+            status,
+            duration_ms,
+            ..
+        } => {
+            assert_eq!(output, "final output");
+            assert_eq!(*status, ToolStatus::Done);
+            assert_eq!(*duration_ms, Some(5));
+        }
+        other => panic!("unexpected cell: {other:?}"),
+    }
 }
 
 #[test]
