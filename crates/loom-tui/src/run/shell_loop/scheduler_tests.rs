@@ -17,6 +17,7 @@ const CONNECTION: &str = "c1";
 
 struct Fixture {
     scheduler: EffectScheduler,
+    clients: Arc<RwLock<HashMap<String, AppClient>>>,
     outcomes: mpsc::UnboundedReceiver<OutcomeEnvelope>,
     peer: Peer,
     _events: EventStream,
@@ -31,7 +32,8 @@ async fn fixture() -> Fixture {
     )])));
     let (tx, outcomes) = mpsc::unbounded_channel();
     Fixture {
-        scheduler: EffectScheduler::new(clients, tx),
+        scheduler: EffectScheduler::new(clients.clone(), tx),
+        clients,
         outcomes,
         peer,
         _events: events,
@@ -206,4 +208,40 @@ async fn closed_lane_still_completes_queued_request() {
     let envelope = next_outcome(&mut fx.outcomes).await;
     assert_eq!(envelope.tab_id, 1);
     fx.scheduler.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn effects_queued_for_a_removed_client_report_their_own_failure_outcome() {
+    let mut fx = fixture().await;
+    // A disconnect removes the client while effects are still queued.
+    fx.clients.write().await.clear();
+    fx.scheduler.submit(request(
+        1,
+        "s1",
+        Effect::OpenSession {
+            target: crate::app::SessionTarget::Resume("s2".to_string()),
+        },
+    ));
+    fx.scheduler
+        .submit(request(1, "s1", Effect::ReloadTranscript));
+    fx.scheduler.submit(request(
+        1,
+        "s1",
+        Effect::LoadHistory {
+            before_entry_id: Some("e1".to_string()),
+        },
+    ));
+
+    let opened = next_outcome(&mut fx.outcomes).await;
+    assert!(
+        matches!(opened.outcome, RpcOutcome::Opened(Err(_))),
+        "a queued switch must complete its switch accounting"
+    );
+    let reloaded = next_outcome(&mut fx.outcomes).await;
+    assert!(matches!(reloaded.outcome, RpcOutcome::Reloaded(Err(_))));
+    let history = next_outcome(&mut fx.outcomes).await;
+    assert!(
+        matches!(history.outcome, RpcOutcome::History { result: Err(_), .. }),
+        "history loading must be released on the error path"
+    );
 }

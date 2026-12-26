@@ -1,0 +1,239 @@
+mod app_support;
+
+use app_support::*;
+use loom_app_client::{
+    ClientEvent, ExtensionUiShowParams, Message, SessionEvent, SessionEventParams,
+    SessionHistoryResult, SessionLoadResult, SnapshotMessage, UiDocument, UiNode,
+};
+use loom_tui::{AppState, Effect, Modal, RpcOutcome, SidePanelStatus};
+
+fn resynced(snapshot: loom_app_client::Snapshot) -> RpcOutcome {
+    RpcOutcome::Resynced {
+        session_id: SESSION.to_string(),
+        result: Ok(SessionLoadResult { snapshot }),
+    }
+}
+
+fn show_extension_ui(state: &mut AppState, request_id: &str) {
+    let document = UiDocument {
+        title: Some("Pick".to_string()),
+        body: vec![UiNode::Text {
+            text: "choose".to_string(),
+            link: None,
+        }],
+    };
+    state.handle_client_event(ClientEvent::ExtensionUiShow(ExtensionUiShowParams {
+        session_id: SESSION.to_string(),
+        request_id: request_id.to_string(),
+        extension: "demo-ext".to_string(),
+        generation: 1,
+        document,
+    }));
+}
+
+fn has_extension_ui_modal(state: &AppState, request_id: &str) -> bool {
+    state
+        .modals
+        .iter()
+        .any(|modal| matches!(modal, Modal::ExtensionUi { request_id: id, .. } if id == request_id))
+}
+
+fn child_event(seq: u64, log_epoch: u64, event: SessionEvent) -> SessionEventParams {
+    SessionEventParams {
+        session_id: "child-1".to_string(),
+        log_epoch,
+        seq,
+        event_id: format!("child-evt-{seq}"),
+        timestamp: 1_700_000_000_000 + seq,
+        execution: None,
+        frame: None,
+        event,
+    }
+}
+
+fn child_message(seq: u64, text: &str) -> SessionEventParams {
+    child_event(
+        seq,
+        1,
+        SessionEvent::MessageEnd {
+            message_id: format!("child-m-{seq}"),
+            message: Message::assistant_text(text),
+            context: None,
+        },
+    )
+}
+
+fn child_history(text: &str, child_event_cursor: Option<u64>) -> RpcOutcome {
+    RpcOutcome::ChildSessionHistory {
+        session_id: "child-1".to_string(),
+        result: Ok(SessionHistoryResult {
+            session_id: "child-1".to_string(),
+            leaf: None,
+            messages: vec![SnapshotMessage {
+                entry_id: None,
+                message: Message::assistant_text(text),
+            }],
+            next_cursor: None,
+            child_event_cursor,
+        }),
+    }
+}
+
+#[test]
+fn repeated_gap_events_request_a_single_resync() {
+    let mut state = new_state();
+    let first = state.handle_session_event(&event(15, SessionEvent::AgentStart));
+    assert_eq!(first, vec![Effect::ResyncTranscript]);
+    let second = state.handle_session_event(&event(16, SessionEvent::AgentStart));
+    let third = state.handle_session_event(&event(18, SessionEvent::AgentStart));
+    assert!(second.is_empty(), "{second:?}");
+    assert!(third.is_empty(), "{third:?}");
+
+    // The resync completes; a later gap may request a new one.
+    let mut snap = snapshot();
+    snap.seq = 18;
+    state.apply_rpc(resynced(snap));
+    let again = state.handle_session_event(&event(25, SessionEvent::AgentStart));
+    assert_eq!(again, vec![Effect::ResyncTranscript]);
+}
+
+#[test]
+fn failed_resync_allows_a_later_gap_to_retry() {
+    let mut state = new_state();
+    assert_eq!(
+        state.handle_session_event(&event(15, SessionEvent::AgentStart)),
+        vec![Effect::ResyncTranscript]
+    );
+    state.apply_rpc(RpcOutcome::Resynced {
+        session_id: SESSION.to_string(),
+        result: Err(transport_error()),
+    });
+    assert_eq!(
+        state.handle_session_event(&event(16, SessionEvent::AgentStart)),
+        vec![Effect::ResyncTranscript]
+    );
+}
+
+#[test]
+fn same_session_resync_preserves_extension_ui_and_modals() {
+    let mut state = new_state();
+    show_extension_ui(&mut state, "req-1");
+    assert!(has_extension_ui_modal(&state, "req-1"));
+    state.handle_session_event(&event(15, SessionEvent::AgentStart));
+
+    let mut snap = snapshot();
+    snap.seq = 15;
+    let effects = state.apply_rpc(resynced(snap.clone()));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ExtensionUiResolve { .. })),
+        "resync of the same session must not cancel extension UI: {effects:?}"
+    );
+    assert!(has_extension_ui_modal(&state, "req-1"));
+
+    // A duplicate resync result is still non-destructive.
+    let effects = state.apply_rpc(resynced(snap));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ExtensionUiResolve { .. })),
+        "{effects:?}"
+    );
+    assert!(has_extension_ui_modal(&state, "req-1"));
+}
+
+#[test]
+fn stale_snapshot_does_not_rewind_cursor_or_transcript() {
+    let mut state = new_state();
+    let start = state.cursor().expect("cursor").seq;
+    state.handle_session_event(&event(
+        start + 1,
+        SessionEvent::MessageEnd {
+            message_id: "m-live".to_string(),
+            message: Message::assistant_text("live reply"),
+            context: None,
+        },
+    ));
+    assert_eq!(state.cursor().expect("cursor").seq, start + 1);
+
+    let mut older = snapshot_with(vec![entry("old", user_message("older snapshot"))]);
+    older.seq = start;
+    let effects = state.apply_rpc(resynced(older.clone()));
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(state.cursor().expect("cursor").seq, start + 1);
+    let text = render(&mut state);
+    assert!(text.contains("live reply"), "{text}");
+    assert!(!text.contains("older snapshot"), "{text}");
+
+    let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
+        snapshot: older,
+    })));
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(state.cursor().expect("cursor").seq, start + 1);
+}
+
+#[test]
+fn resync_reloads_open_side_panel_history() {
+    let mut state = new_state();
+    state.side_panel = Some(loom_tui::SubagentSidePanel::loading("child-1"));
+    state.apply_rpc(child_history("first history", Some(40)));
+    assert!(state.side_panel.as_ref().expect("panel").is_ready());
+
+    let mut snap = snapshot();
+    snap.seq = 20;
+    let effects = state.apply_rpc(resynced(snap));
+    assert!(
+        effects.contains(&Effect::LoadSubagentHistory {
+            session_id: "child-1".to_string(),
+        }),
+        "{effects:?}"
+    );
+    let panel = state.side_panel.as_ref().expect("panel");
+    assert_eq!(panel.status, SidePanelStatus::Loading);
+
+    // After a reconnect the forwarded sequence restarted; the reloaded page
+    // reseeds the gate so newer live events apply again.
+    state.handle_side_panel_event(&child_message(3, "buffered after reconnect"));
+    state.apply_rpc(child_history("reloaded history", Some(2)));
+    assert!(state.side_panel.as_ref().expect("panel").is_ready());
+    assert!(state.handle_side_panel_event(&child_message(4, "live after reconnect")));
+    let cells = state
+        .side_panel
+        .as_ref()
+        .expect("panel")
+        .transcript
+        .cells()
+        .len();
+    assert_eq!(cells, 3, "history + buffered + live");
+}
+
+#[test]
+fn side_panel_ignores_events_outside_the_forwarded_child_stream() {
+    let mut state = new_state();
+    state.side_panel = Some(loom_tui::SubagentSidePanel::loading("child-1"));
+    state.apply_rpc(child_history("history", Some(5)));
+
+    // The child's own runtime broadcasts to parent subscribers in its own
+    // log epoch and sequence; it must not move the forwarded-event gate.
+    let foreign = child_event(
+        100,
+        77,
+        SessionEvent::MessageEnd {
+            message_id: "foreign".to_string(),
+            message: Message::assistant_text("child runtime echo"),
+            context: None,
+        },
+    );
+    assert!(!state.side_panel_accepts(&foreign));
+    assert!(!state.handle_side_panel_event(&foreign));
+    assert!(state.handle_side_panel_event(&child_message(6, "forwarded live")));
+    let cells = state
+        .side_panel
+        .as_ref()
+        .expect("panel")
+        .transcript
+        .cells()
+        .len();
+    assert_eq!(cells, 2, "history + forwarded live only");
+}

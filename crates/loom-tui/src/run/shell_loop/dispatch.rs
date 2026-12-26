@@ -126,36 +126,14 @@ impl Runner<'_> {
 
     pub(super) fn handle_rpc_outcome(&mut self, envelope: OutcomeEnvelope) -> Result<(), TuiError> {
         let tab_id = envelope.tab_id;
-        let Some(index) = self.shell.tab_index_by_id(tab_id) else {
+        let Some(applied) = self.shell.apply_tab_rpc(tab_id, envelope.outcome) else {
             return Ok(());
         };
-        let active = self.shell.active;
-        let was_switch = matches!(
-            &envelope.outcome,
-            RpcOutcome::Opened(_) | RpcOutcome::Reloaded(_)
-        );
-        let is_child_history = matches!(&envelope.outcome, RpcOutcome::ChildSessionHistory { .. });
-        let effects = {
-            let tab = &mut self.shell.tabs[index];
-            let mut effects = tab.state.apply_rpc(envelope.outcome);
-            if was_switch {
-                tab.pending_switches = tab.pending_switches.saturating_sub(1);
-                while let Some(params) = tab.buffered_events.pop_front() {
-                    effects.extend(tab.state.handle_session_event(&params));
-                }
-            }
-            if index != active && !is_child_history {
-                tab.unread = true;
-            }
-            effects
-        };
-        if was_switch {
-            let connection_id = self.shell.tabs[index].connection_id.clone();
-            let session_id = self.shell.tabs[index].state.session_id.clone();
-            self.shell.drop_watcher(&connection_id, &session_id);
+        if let Some(task) = applied.unsubscribe {
+            self.spawn_unsubscribe(task);
         }
         self.shell.refresh_tab_bar();
-        self.dispatch_effects(tab_id, effects)?;
+        self.dispatch_effects(tab_id, applied.effects)?;
         self.coalescer.request(self.start.elapsed());
         Ok(())
     }
@@ -236,7 +214,7 @@ impl Runner<'_> {
             disconnected,
             resubscribing: false,
             pending_switches: 0,
-            buffered_events: VecDeque::new(),
+            buffered_events: Default::default(),
             copy_requests: VecDeque::new(),
         });
         self.shell.set_active(new_index);
@@ -320,12 +298,12 @@ impl Runner<'_> {
                         Effect::OpenSession { target },
                     )?;
                 }
-                Effect::ReloadTranscript => {
+                Effect::ReloadTranscript | Effect::ResyncTranscript => {
                     let connection_id = self.shell.tabs[index].connection_id.clone();
                     let session_id = self.shell.tabs[index].state.session_id.clone();
                     self.shell.drop_watcher(&connection_id, &session_id);
                     self.shell.tabs[index].pending_switches += 1;
-                    self.send_effect(tab_id, connection_id, session_id, Effect::ReloadTranscript)?;
+                    self.send_effect(tab_id, connection_id, session_id, effect)?;
                 }
                 Effect::FileSearch { .. }
                 | Effect::FileSearchCancel { .. }

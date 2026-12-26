@@ -179,7 +179,7 @@ fn gap_and_epoch_resync_preserve_local_ui_and_reconcile_queue() {
 
     // Sequence gap triggers resync reload request.
     let gap_effects = state.handle_session_event(&event(15, SessionEvent::AgentStart));
-    assert_eq!(gap_effects, vec![Effect::ReloadTranscript]);
+    assert_eq!(gap_effects, vec![Effect::ResyncTranscript]);
 
     // Server returns an authoritative snapshot in a new log epoch with updated
     // commit_seq, branch_id, head, active_work, and reconciled pending interactions.
@@ -200,9 +200,10 @@ fn gap_and_epoch_resync_preserve_local_ui_and_reconcile_queue() {
     });
     resync.pending_interactions = vec![keep, correlated_approval("i-new", "edit")];
 
-    let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
-        snapshot: resync,
-    })));
+    let effects = state.apply_rpc(RpcOutcome::Resynced {
+        session_id: SESSION.to_string(),
+        result: Ok(SessionLoadResult { snapshot: resync }),
+    });
     assert_eq!(effects, vec![Effect::RefreshCommands]);
 
     // Local UI state is preserved across resync.

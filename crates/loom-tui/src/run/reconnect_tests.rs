@@ -168,7 +168,7 @@ fn tab_with_snapshot(id: u64, connection_id: &str, snapshot: Snapshot) -> Tab {
         disconnected: false,
         resubscribing: false,
         pending_switches: 0,
-        buffered_events: VecDeque::new(),
+        buffered_events: Default::default(),
         copy_requests: VecDeque::new(),
     }
 }

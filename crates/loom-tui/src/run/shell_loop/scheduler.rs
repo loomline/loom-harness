@@ -14,7 +14,8 @@
 //!   targets was already accepted by the server.
 //! - Every other effect runs on its tab's serial lane: one request at a time,
 //!   in submission order. This preserves prompt/steer order, the issue order
-//!   of session switches (`OpenSession`, `ReloadTranscript`) that the tab's
+//!   of session switches (`OpenSession`, `ReloadTranscript`,
+//!   `ResyncTranscript`) that the tab's
 //!   pending-switch counter and buffered events rely on, and the order of
 //!   mutations such as `SetModel` followed by `Prompt`.
 //! - Lanes of different tabs are independent, so a slow request (compact,
@@ -33,9 +34,9 @@ use loom_app_client::{AppClient, ClientError};
 use tokio::sync::{RwLock, mpsc};
 use tokio::task::JoinSet;
 
-use crate::app::{Effect, RpcOutcome};
+use crate::app::Effect;
 
-use super::super::effects::execute_effect;
+use super::super::effects::{execute_effect, failure_outcome};
 use super::{EffectRequest, OutcomeEnvelope};
 
 type Clients = Arc<RwLock<HashMap<String, AppClient>>>;
@@ -142,17 +143,17 @@ fn is_control_effect(effect: &Effect) -> bool {
 
 async fn run_request(clients: &Clients, request: EffectRequest) -> OutcomeEnvelope {
     // Resolve the client at execution time so a request queued before a
-    // reconnect uses the replacement client.
+    // reconnect uses the replacement client. A disconnect removes the client
+    // while requests are still queued; each must still report its own
+    // variant so switch counters and loading flags are released.
     let client = clients.read().await.get(&request.connection_id).cloned();
     let outcome = match client {
         Some(client) => execute_effect(request.effect, &client, &request.session_id).await,
-        None => RpcOutcome::Error {
-            context: "effect",
-            error: ClientError::Protocol(format!(
-                "connection unavailable: {}",
-                request.connection_id
-            )),
-        },
+        None => failure_outcome(
+            request.effect,
+            &request.session_id,
+            ClientError::Protocol(format!("connection unavailable: {}", request.connection_id)),
+        ),
     };
     OutcomeEnvelope {
         tab_id: request.tab_id,

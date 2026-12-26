@@ -34,6 +34,10 @@ pub struct SubagentSidePanel {
     pub(crate) applied_seq: Option<u64>,
     /// Matching child events received while history is still loading.
     pub(crate) buffered_events: Vec<SessionEventParams>,
+    /// History requests issued and not yet answered. Only the answer to the
+    /// last one is applied: an earlier request may have been sent on a
+    /// previous connection whose forwarded-event sequence no longer applies.
+    pub(crate) pending_loads: usize,
 }
 
 impl SubagentSidePanel {
@@ -45,6 +49,7 @@ impl SubagentSidePanel {
             transcript: Transcript::new(),
             applied_seq: None,
             buffered_events: Vec::new(),
+            pending_loads: 1,
         }
     }
 
@@ -111,20 +116,60 @@ impl AppState {
         self.side_panel.take().is_some()
     }
 
+    /// Re-request the open panel's child history, keeping its transcript
+    /// visible while loading.
+    ///
+    /// The forwarded child-event sequence lives on the server, so after a
+    /// reconnect (or any parent resync) the last applied sequence may belong
+    /// to a previous server and would drop every newer live event. The
+    /// reloaded page reseeds the gate.
+    pub(crate) fn reload_side_panel(&mut self) -> Vec<Effect> {
+        let Some(panel) = self.side_panel.as_mut() else {
+            return Vec::new();
+        };
+        panel.status = SidePanelStatus::Loading;
+        panel.applied_seq = None;
+        panel.buffered_events.clear();
+        panel.pending_loads += 1;
+        vec![Effect::LoadSubagentHistory {
+            session_id: panel.session_id.clone(),
+        }]
+    }
+
+    /// Whether `params` belongs to the open panel's forwarded child stream.
+    ///
+    /// The parent runtime forwards child events stamped with its own log
+    /// epoch and the server's per-child forwarded sequence, which is the
+    /// namespace of `child_event_cursor`. A child that has its own runtime
+    /// also broadcasts some events (approvals, subsession updates) to parent
+    /// subscribers in its own epoch and sequence; those must not be compared
+    /// with, or advance, the forwarded-event gate.
+    pub fn side_panel_accepts(&self, params: &SessionEventParams) -> bool {
+        let Some(panel) = self.side_panel.as_ref() else {
+            return false;
+        };
+        panel.session_id == params.session_id
+            && self
+                .cursor
+                .as_ref()
+                .is_none_or(|cursor| cursor.log_epoch == params.log_epoch)
+    }
+
     /// Apply one child-session event to the open side panel.
     ///
-    /// Events for another session are ignored. While history is loading,
+    /// Events for another session or outside the forwarded child stream (see
+    /// [`Self::side_panel_accepts`]) are ignored. While history is loading,
     /// matching events are buffered and replayed after the history result is
     /// applied; failed panels ignore live events. Ready panels ignore events at
     /// or before the last applied sequence. This only mutates panel state;
     /// parent cursor, active-turn, and transcript state are untouched.
     pub fn handle_side_panel_event(&mut self, params: &SessionEventParams) -> bool {
+        if !self.side_panel_accepts(params) {
+            return false;
+        }
         let Some(panel) = self.side_panel.as_mut() else {
             return false;
         };
-        if panel.session_id != params.session_id {
-            return false;
-        }
         match panel.status {
             SidePanelStatus::Loading => {
                 panel.buffered_events.push(params.clone());
@@ -144,7 +189,11 @@ impl AppState {
         let Some(panel) = self.side_panel.as_mut() else {
             return;
         };
-        if panel.session_id != session_id || !matches!(&panel.status, SidePanelStatus::Loading) {
+        if panel.session_id != session_id {
+            return;
+        }
+        panel.pending_loads = panel.pending_loads.saturating_sub(1);
+        if panel.pending_loads > 0 || !matches!(&panel.status, SidePanelStatus::Loading) {
             return;
         }
         match result {

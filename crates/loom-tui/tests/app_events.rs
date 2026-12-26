@@ -58,14 +58,15 @@ fn gap_requires_snapshot_and_does_not_apply_or_advance_cursor() {
     let info = info_with_model("after-gap");
     assert_eq!(
         state.handle_session_event(&event(15, SessionEvent::StateChanged { info })),
-        vec![Effect::ReloadTranscript]
+        vec![Effect::ResyncTranscript]
     );
     assert_eq!(state.info.model, before);
 
+    // The outstanding resync already covers later gaps.
     let info = info_with_model("next");
     assert_eq!(
         state.handle_session_event(&event(16, SessionEvent::StateChanged { info })),
-        vec![Effect::ReloadTranscript]
+        Vec::new()
     );
     assert_eq!(state.info.model, before);
 
@@ -87,7 +88,7 @@ fn epoch_change_requires_snapshot() {
     params.log_epoch += 1;
     assert_eq!(
         state.handle_session_event(&params),
-        vec![Effect::ReloadTranscript]
+        vec![Effect::ResyncTranscript]
     );
 }
 

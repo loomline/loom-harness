@@ -101,7 +101,7 @@ fn tab(id: u64, connection_id: &str, session_id: &str, name: Option<&str>) -> Ta
         disconnected: false,
         resubscribing: false,
         pending_switches: 0,
-        buffered_events: VecDeque::new(),
+        buffered_events: Default::default(),
         copy_requests: VecDeque::new(),
     }
 }

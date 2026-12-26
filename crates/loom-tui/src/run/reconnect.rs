@@ -303,10 +303,10 @@ impl Shell {
                 // The subscribe snapshot is authoritative for the cursor and
                 // transcript regardless of whether the server also replayed
                 // events; adopt it before applying buffered live events.
+                // Buffered events stay queued while a switch on this tab is
+                // still outstanding; they may belong to its target session.
                 let mut effects = tab.state.apply_resync(&result.snapshot);
-                while let Some(params) = tab.buffered_events.pop_front() {
-                    effects.extend(tab.state.handle_session_event(&params));
-                }
+                effects.extend(tab.drain_buffered_if_settled());
                 tab.disconnected = false;
                 tab.state.mark_reconnected();
                 if tab_index != active {
@@ -368,10 +368,7 @@ impl Shell {
             if tab.connection_id != connection_id || tab.buffered_events.is_empty() {
                 continue;
             }
-            let mut effects = Vec::new();
-            while let Some(params) = tab.buffered_events.pop_front() {
-                effects.extend(tab.state.handle_session_event(&params));
-            }
+            let effects = tab.drain_buffered_if_settled();
             if !effects.is_empty() {
                 drained.push(TabEffects {
                     tab_id: tab.id,

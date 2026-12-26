@@ -47,7 +47,8 @@ impl AppState {
     /// numbers covered by the cursor are dropped; transient events apply to
     /// live state without advancing the durable cursor. A sequence gap or log
     /// epoch change requests an authoritative snapshot instead of applying the
-    /// out-of-order event.
+    /// out-of-order event; further gaps while that snapshot is outstanding
+    /// request nothing more.
     pub fn handle_session_event(&mut self, params: &SessionEventParams) -> Vec<Effect> {
         if params.session_id != self.session_id {
             return Vec::new();
@@ -55,8 +56,7 @@ impl AppState {
         if let Some(cursor) = self.cursor.as_mut() {
             let advance = cursor.advance(params);
             if advance.needs_snapshot() {
-                self.pending_resync = true;
-                return vec![Effect::ReloadTranscript];
+                return self.request_resync();
             }
             match advance {
                 loom_app_client::CursorAdvance::Ignored
@@ -222,6 +222,18 @@ impl AppState {
         search_effects
     }
 
+    /// Request one authoritative snapshot for the current session unless one
+    /// is already outstanding. Every gap event after the first (including
+    /// events replayed from a runner buffer) would otherwise queue another
+    /// load whose result re-applies the same state.
+    pub fn request_resync(&mut self) -> Vec<Effect> {
+        if self.pending_resync {
+            return Vec::new();
+        }
+        self.pending_resync = true;
+        vec![Effect::ResyncTranscript]
+    }
+
     /// Apply one event from the app client's event stream.
     pub fn handle_client_event(&mut self, event: ClientEvent) -> Vec<Effect> {
         match event {
@@ -267,10 +279,6 @@ impl AppState {
                 // A stale reload from a session the user already switched away
                 // from must not replace the current transcript.
                 if result.snapshot.session_id == self.session_id {
-                    if self.pending_resync {
-                        self.pending_resync = false;
-                        return self.apply_resync(&result.snapshot);
-                    }
                     let mut effects = self.apply_reloaded(&result.snapshot);
                     effects.extend(self.file_search.reset());
                     return effects;
@@ -278,9 +286,26 @@ impl AppState {
                 Vec::new()
             }
             RpcOutcome::Reloaded(Err(error)) => {
-                self.pending_resync = false;
                 self.report_error("reload session", &error);
                 Vec::new()
+            }
+            RpcOutcome::Resynced { session_id, result } => {
+                // A resync issued for a session the tab already left neither
+                // applies nor releases the current session's outstanding one.
+                if session_id != self.session_id {
+                    return Vec::new();
+                }
+                self.pending_resync = false;
+                match result {
+                    Ok(result) if result.snapshot.session_id == self.session_id => {
+                        self.apply_resync(&result.snapshot)
+                    }
+                    Ok(_) => Vec::new(),
+                    Err(error) => {
+                        self.report_error("resync session", &error);
+                        Vec::new()
+                    }
+                }
             }
             RpcOutcome::Refreshed(Ok(result)) => {
                 let snapshot = &result.snapshot;
@@ -584,12 +609,9 @@ impl AppState {
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
         self.set_extension_states(&snapshot.extension_states);
-        match self.cursor.as_mut() {
-            Some(cursor) if cursor.session_id == snapshot.session_id => {
-                cursor.adopt_snapshot(snapshot);
-            }
-            _ => self.cursor = Some(SessionCursor::from_snapshot(snapshot)),
-        }
+        // Opening rebuilds every piece of session state from this snapshot,
+        // so the cursor must describe exactly that snapshot.
+        self.cursor = Some(SessionCursor::from_snapshot(snapshot));
         self.history_cursor = snapshot.history_cursor.clone();
         self.history_loading = false;
         self.search.reset();
@@ -637,11 +659,18 @@ impl AppState {
         effects
     }
 
-    /// Adopt an authoritative snapshot after a sequence gap or log epoch
-    /// change while preserving local client UI state (composer draft & cursor,
-    /// scrolled-up transcript offset, active search/palette, and any still-
-    /// pending active interaction modal).
+    /// Adopt an authoritative snapshot after a sequence gap, log epoch
+    /// change, or reconnect while preserving local client UI state the
+    /// snapshot does not invalidate (composer draft & cursor, scrolled-up
+    /// transcript offset, active search/palette, extension UI requests, and
+    /// any still-pending active interaction modal). An open side panel
+    /// reloads its child history because its forwarded-event gate may belong
+    /// to a previous connection. A stale snapshot (older than the applied
+    /// cursor in the same log epoch) is ignored.
     pub(crate) fn apply_resync(&mut self, snapshot: &Snapshot) -> Vec<Effect> {
+        if self.is_stale_snapshot(snapshot) {
+            return Vec::new();
+        }
         let same_session = snapshot.session_id == self.session_id;
         let saved_scroll = (same_session && !self.transcript.is_following()).then(|| {
             (
@@ -682,8 +711,11 @@ impl AppState {
             self.interaction_queue.clear();
             self.palette.reset();
             effects.extend(self.file_search.reset());
-        } else if had_active_search {
-            effects.extend(self.search_refresh_preserving());
+        } else {
+            if had_active_search {
+                effects.extend(self.search_refresh_preserving());
+            }
+            effects.extend(self.reload_side_panel());
         }
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
@@ -726,6 +758,9 @@ impl AppState {
     }
 
     pub(crate) fn apply_reloaded(&mut self, snapshot: &Snapshot) -> Vec<Effect> {
+        if self.is_stale_snapshot(snapshot) {
+            return Vec::new();
+        }
         let outgoing_session = self.session_id.clone();
         let mut effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = snapshot.session_id.clone();
@@ -778,7 +813,6 @@ impl AppState {
         };
         self.modals.clear();
         self.interaction_queue.clear();
-        self.pending_resync = false;
         self.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
         self.notify_pending_interactions();
         if self.method_supported(methods::COMMAND_LIST) {
@@ -819,6 +853,13 @@ impl AppState {
             }
         }
         self.models = models;
+    }
+
+    /// Whether `snapshot` is older than the cursor this state already applied.
+    fn is_stale_snapshot(&self, snapshot: &Snapshot) -> bool {
+        self.cursor
+            .as_ref()
+            .is_some_and(|cursor| cursor.is_stale_snapshot(snapshot))
     }
 
     pub(crate) fn report_error(&mut self, context: &str, error: &ClientError) {

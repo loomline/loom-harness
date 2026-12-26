@@ -116,9 +116,15 @@ pub enum Effect {
         choice: CloseTabChoice,
     },
     /// Load the current session and replace the transcript, metadata, pending
-    /// interactions, and fork choices (used after a fork). Report
-    /// [`RpcOutcome::Reloaded`].
+    /// interactions, and fork choices (used after a fork or leaf switch).
+    /// Report [`RpcOutcome::Reloaded`].
     ReloadTranscript,
+    /// Load the current session to recover from an event-sequence gap or log
+    /// epoch change. Unlike [`Effect::ReloadTranscript`], applying the result
+    /// keeps local UI that the snapshot does not invalidate (extension UI,
+    /// unrelated modals, search, scroll, composer). At most one is
+    /// outstanding per state. Report [`RpcOutcome::Resynced`].
+    ResyncTranscript,
     /// Load the current session and refresh metadata, usage, context, and fork
     /// choices while keeping the transcript and durable event cursor. Report
     /// [`RpcOutcome::Refreshed`].
@@ -375,6 +381,12 @@ pub enum RpcOutcome {
     Opened(Result<OpenedSession, ClientError>),
     /// Result of [`Effect::ReloadTranscript`].
     Reloaded(Result<SessionLoadResult, ClientError>),
+    /// Result of [`Effect::ResyncTranscript`] for the session current when it
+    /// was issued.
+    Resynced {
+        session_id: String,
+        result: Result<SessionLoadResult, ClientError>,
+    },
     /// Result of [`Effect::RefreshSnapshot`].
     Refreshed(Result<SessionLoadResult, ClientError>),
     /// Result of [`Effect::RefreshCommands`].

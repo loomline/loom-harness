@@ -91,6 +91,10 @@ pub(crate) async fn execute_effect(
     match effect {
         Effect::OpenSession { target } => RpcOutcome::Opened(open_session(client, &target).await),
         Effect::ReloadTranscript => RpcOutcome::Reloaded(client.session_load(session_id).await),
+        Effect::ResyncTranscript => RpcOutcome::Resynced {
+            session_id: session_id.to_string(),
+            result: client.session_load(session_id).await,
+        },
         Effect::RefreshSnapshot => RpcOutcome::Refreshed(client.session_load(session_id).await),
         Effect::RefreshCommands => RpcOutcome::Commands {
             session_id: session_id.to_string(),
@@ -365,6 +369,10 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
     match effect {
         Effect::OpenSession { .. } => RpcOutcome::Opened(Err(error)),
         Effect::ReloadTranscript => RpcOutcome::Reloaded(Err(error)),
+        Effect::ResyncTranscript => RpcOutcome::Resynced {
+            session_id: session_id.to_string(),
+            result: Err(error),
+        },
         Effect::RefreshSnapshot => RpcOutcome::Refreshed(Err(error)),
         Effect::RefreshCommands => RpcOutcome::Commands {
             session_id: session_id.to_string(),

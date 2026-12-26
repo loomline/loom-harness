@@ -14,6 +14,7 @@ use crate::mouse::MouseSettings;
 use crate::notify::NotificationSettings;
 
 use super::reconnect::{ReconnectBackoff, Reconnector};
+use super::tab_sync::EventBuffer;
 use super::{RunOptions, apply_run_options};
 
 /// One live app-server connection owned by the shell.
@@ -39,8 +40,12 @@ pub(crate) struct Tab {
     pub unread: bool,
     pub disconnected: bool,
     pub resubscribing: bool,
+    /// Switch effects (`OpenSession`, `ReloadTranscript`,
+    /// `ResyncTranscript`) whose outcome is still outstanding; see
+    /// `tab_sync`.
     pub pending_switches: usize,
-    pub buffered_events: VecDeque<SessionEventParams>,
+    /// Events held back while a switch or resubscribe is in flight.
+    pub buffered_events: EventBuffer,
     pub copy_requests: VecDeque<String>,
 }
 
@@ -399,8 +404,8 @@ impl Shell {
     ) {
         if let Some(index) = self.tab_for_session(connection_id, &params.session_id) {
             let tab = &mut self.tabs[index];
-            if tab.pending_switches > 0 || tab.resubscribing {
-                tab.buffered_events.push_back(params);
+            if tab.buffers_events() {
+                tab.buffered_events.push_session(params);
                 return;
             }
             let effects = tab.state.handle_session_event(&params);
@@ -418,12 +423,7 @@ impl Shell {
         // the matching read-only side panel on the same connection; never mark
         // the parent tab unread or touch its session state.
         if let Some(index) = self.tabs.iter().position(|tab| {
-            tab.connection_id == connection_id
-                && tab
-                    .state
-                    .side_panel
-                    .as_ref()
-                    .is_some_and(|panel| panel.session_id == params.session_id)
+            tab.connection_id == connection_id && tab.state.side_panel_accepts(&params)
         }) {
             if self.tabs[index].state.handle_side_panel_event(&params) {
                 result.changed = true;
@@ -466,7 +466,9 @@ impl Shell {
             .map(|(index, _)| index)
             .collect();
         for index in pending {
-            self.tabs[index].buffered_events.push_back(params.clone());
+            self.tabs[index]
+                .buffered_events
+                .push_session(params.clone());
         }
     }
 
@@ -477,6 +479,14 @@ impl Shell {
         result: &mut ShellEventResult,
     ) {
         let Some(index) = self.tab_for_session(connection_id, &params.session_id) else {
+            // A request for a session no tab shows yet may target a tab that
+            // is switching to it; hold it like the session's events so it is
+            // shown once the switch lands instead of timing out unanswered.
+            for tab in &mut self.tabs {
+                if tab.connection_id == connection_id && tab.pending_switches > 0 {
+                    tab.buffered_events.push_extension_ui_show(params.clone());
+                }
+            }
             return;
         };
         let tab = &mut self.tabs[index];

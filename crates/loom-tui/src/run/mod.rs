@@ -4,6 +4,7 @@ mod effects;
 mod reconnect;
 mod shell;
 mod shell_loop;
+mod tab_sync;
 
 #[cfg(test)]
 mod effects_subagent_tests;
@@ -13,6 +14,8 @@ mod reconnect_tests;
 mod shell_side_panel_tests;
 #[cfg(test)]
 mod shell_tests;
+#[cfg(test)]
+mod tab_sync_tests;
 #[cfg(test)]
 mod tests;
 
@@ -415,7 +418,7 @@ pub async fn run_tui_shell(
             disconnected: false,
             resubscribing: false,
             pending_switches: 0,
-            buffered_events: VecDeque::new(),
+            buffered_events: Default::default(),
             copy_requests: VecDeque::new(),
         });
     }

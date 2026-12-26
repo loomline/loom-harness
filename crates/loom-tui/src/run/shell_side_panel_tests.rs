@@ -78,7 +78,7 @@ fn tab(id: u64, connection_id: &str, session_id: &str) -> Tab {
         disconnected: false,
         resubscribing: false,
         pending_switches: 0,
-        buffered_events: VecDeque::new(),
+        buffered_events: Default::default(),
         copy_requests: VecDeque::new(),
     }
 }
@@ -97,6 +97,7 @@ fn attach_panel(tab: &mut Tab, child_session_id: &str, status: SidePanelStatus, 
         transcript: Transcript::from_snapshot_messages(&panel_messages(marker)),
         applied_seq: None,
         buffered_events: Vec::new(),
+        pending_loads: 0,
     });
 }
 

@@ -15,6 +15,7 @@
 //! | `OpenSessionInNewTab` | shell-owned: open or focus a tab on the owning connection | none |
 //! | `CloseTab` | shell-owned: close the owning tab after confirmation | none |
 //! | `ReloadTranscript` | `session/load` for the current session | `RpcOutcome::Reloaded` |
+//! | `ResyncTranscript` | `session/load` for the current session after a sequence gap or epoch change | `RpcOutcome::Resynced` |
 //! | `RefreshSnapshot` | `session/load` for the current session | `RpcOutcome::Refreshed` |
 //! | `RefreshCommands` | `command/list` for the current session | `RpcOutcome::Commands` |
 //! | `LoadHistory` | `session/history` for the current session before `before_entry_id` | `RpcOutcome::History` |
@@ -47,7 +48,10 @@
 //! session switch can still complete after it, so session-scoped outcomes
 //! (`CommandRun`, `Commands`, `History`, `Tree`, `SwitchLeaf`, and snapshot
 //! loads) identify their session and [`AppState::apply_rpc`] drops them once
-//! that session is no longer current.
+//! that session is no longer current. Every effect yields exactly one outcome
+//! of its own variant, including when its connection is gone (see
+//! `failure_outcome`), so per-effect bookkeeping such as pending session
+//! switches, resync coalescing, and history loading is always released.
 
 mod artifact_modal;
 mod board_modal;
