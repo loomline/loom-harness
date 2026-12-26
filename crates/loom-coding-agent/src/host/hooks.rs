@@ -140,7 +140,8 @@ impl CompactionHandler for DynamicCompactionHandler {
             compaction_config,
             summarizer,
         )
-        .with_middlewares(self.state.middleware_registry());
+        .with_middlewares(self.state.middleware_registry())
+        .with_hooks(self.state.hook_registry());
         handler
             .compact_with_options_and_cancel(trigger, instructions, cancel)
             .await

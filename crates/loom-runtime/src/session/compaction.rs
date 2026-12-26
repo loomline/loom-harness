@@ -29,6 +29,8 @@ use loom_session::{
     CompactionConfig, CompactionOptions, EntryKind, MiddlewareSummarizer, Session, SessionStore,
     Summarizer,
 };
+#[cfg(feature = "extensions")]
+use loom_session::{EntryId, SessionEntry};
 
 use crate::context::pressure::{AnchorState, delta_since_anchor};
 use crate::context::projector::RuntimeRequestProjector;
@@ -168,9 +170,21 @@ pub fn should_compact_for_threshold_with_anchor(
     Ok(budget.needs_compaction(effective_tokens))
 }
 
-struct HookSummarizer {
+/// Terminal [`Summarizer`] wrapper that consults `compact.summary` claim hooks
+/// before falling back to `inner`.
+///
+/// Placed inside [`MiddlewareSummarizer`] by [`wrap_compaction_summarizer`] so
+/// the `compaction` middleware onion wraps both claimed summaries and fallback
+/// LLM summaries.
+pub struct HookSummarizer {
     inner: Arc<dyn Summarizer>,
     hooks: HookRegistry,
+}
+
+impl HookSummarizer {
+    pub fn new(inner: Arc<dyn Summarizer>, hooks: HookRegistry) -> Self {
+        Self { inner, hooks }
+    }
 }
 
 #[async_trait]
@@ -216,6 +230,39 @@ impl Summarizer for HookSummarizer {
             || inner.summarize_with_instructions_and_cancel(messages, instructions, cancel),
         )
         .await
+    }
+
+    async fn summarize_turn_prefix_with_cancel(
+        &self,
+        messages: &[Message],
+        instructions: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        let inner = Arc::clone(&self.inner);
+        loom_compaction::resolve_compact_summary_with_fallback(
+            &self.hooks,
+            messages,
+            cancel,
+            || inner.summarize_turn_prefix_with_cancel(messages, instructions, cancel),
+        )
+        .await
+    }
+}
+
+/// Compose a base [`Summarizer`] with optional `compact.summary` hooks at the
+/// terminal summarizer inside an optional `Middleware::compaction` onion.
+pub fn wrap_compaction_summarizer(
+    base: Arc<dyn Summarizer>,
+    hooks: Option<HookRegistry>,
+    middlewares: Option<MiddlewareRegistryResolver>,
+) -> Arc<dyn Summarizer> {
+    let terminal: Arc<dyn Summarizer> = match hooks {
+        Some(hooks) => Arc::new(HookSummarizer::new(base, hooks)),
+        None => base,
+    };
+    match middlewares {
+        Some(resolver) => Arc::new(MiddlewareSummarizer::with_resolver(terminal, resolver)),
+        None => terminal,
     }
 }
 
@@ -301,21 +348,217 @@ impl AbiCompactionHandlerAdapter {
 }
 
 #[cfg(feature = "extensions")]
-fn extract_compaction_summary(messages: &[Message]) -> String {
-    let joined = messages
-        .iter()
-        .flat_map(|msg| msg.content.iter())
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if joined.is_empty() {
-        "[extension compaction]".to_string()
-    } else {
-        joined
+const COMPACTION_SUMMARY_PREFIX: &str = "[compaction summary]\n";
+
+#[cfg(feature = "extensions")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExtensionCompactionPersistence {
+    summary: String,
+    replaces_up_to: EntryId,
+    first_kept_entry_id: Option<EntryId>,
+}
+
+#[cfg(feature = "extensions")]
+fn message_matches_kept_entry(compacted: &Message, projected: &Message) -> bool {
+    compacted.role == projected.role
+        && compacted.content == projected.content
+        && compacted.provenance == projected.provenance
+        && compacted
+            .stop_reason
+            .as_ref()
+            .is_none_or(|value| projected.stop_reason.as_ref() == Some(value))
+        && compacted
+            .usage
+            .as_ref()
+            .is_none_or(|value| projected.usage.as_ref() == Some(value))
+        && compacted
+            .provider
+            .as_ref()
+            .is_none_or(|value| projected.provider.as_ref() == Some(value))
+        && compacted
+            .model
+            .as_ref()
+            .is_none_or(|value| projected.model.as_ref() == Some(value))
+}
+
+#[cfg(feature = "extensions")]
+fn is_valid_summary_message(message: &Message) -> bool {
+    message.role == Role::User
+        && message
+            .content
+            .iter()
+            .all(|block| matches!(block, ContentBlock::Text { .. }))
+}
+
+#[cfg(feature = "extensions")]
+fn extract_compaction_summary(messages: &[Message]) -> Result<String, LoomError> {
+    let mut parts = Vec::new();
+    for msg in messages {
+        for block in &msg.content {
+            if let ContentBlock::Text { text } = block {
+                let normalized = if parts.is_empty() {
+                    text.strip_prefix(COMPACTION_SUMMARY_PREFIX).unwrap_or(text)
+                } else {
+                    text.as_str()
+                };
+                if !normalized.trim().is_empty() {
+                    parts.push(normalized);
+                }
+            }
+        }
     }
+    if parts.is_empty() {
+        return Err(LoomError::session(
+            "extension compaction returned an empty or whitespace-only summary",
+        ));
+    }
+    Ok(parts.join("\n\n"))
+}
+
+#[cfg(feature = "extensions")]
+fn validate_kept_suffix_tool_pairing(
+    kept_entries: &[(Option<EntryId>, Message)],
+) -> Result<(), LoomError> {
+    let Some((_, first_kept)) = kept_entries.first() else {
+        return Ok(());
+    };
+    if first_kept.role == Role::Tool {
+        return Err(LoomError::session(
+            "extension compaction kept suffix starts with a tool result without its matching tool call",
+        ));
+    }
+    let mut introduced_call_ids = std::collections::HashSet::new();
+    for (_, message) in kept_entries {
+        for block in &message.content {
+            if let ContentBlock::ToolResult { tool_call_id, .. } = block
+                && !introduced_call_ids.contains(tool_call_id.as_str())
+            {
+                return Err(LoomError::session(format!(
+                    "extension compaction kept suffix contains tool result `{tool_call_id}` without a matching earlier assistant tool call"
+                )));
+            }
+        }
+        if message.role == Role::Assistant {
+            for block in &message.content {
+                if let ContentBlock::ToolCall { id, .. } = block {
+                    introduced_call_ids.insert(id.as_str());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "extensions")]
+fn derive_extension_compaction_persistence(
+    projected_entries: &[(Option<EntryId>, Message)],
+    path: &[&SessionEntry],
+    compacted: &[Message],
+) -> Result<Option<ExtensionCompactionPersistence>, LoomError> {
+    let Some(last_entry_id) = path.last().map(|entry| entry.id.clone()) else {
+        return Ok(None);
+    };
+
+    // Returning the exact current projected transcript unchanged (including
+    // already-compacted transcripts starting with an unbacked summary or
+    // PromptSnapshot-only sessions with an empty projection) is a no-op.
+    if compacted.len() == projected_entries.len()
+        && compacted
+            .iter()
+            .zip(projected_entries.iter())
+            .all(|(comp, (_, proj))| message_matches_kept_entry(comp, proj))
+    {
+        return Ok(None);
+    }
+
+    if compacted.is_empty() {
+        return Err(LoomError::session(
+            "extension compaction returned an empty message list",
+        ));
+    }
+
+    // Match the longest backed suffix of `projected_entries` from the tail of
+    // `compacted`, stopping before any unbacked synthetic summary entry.
+    let mut kept_len = 0usize;
+    while kept_len < compacted.len() && kept_len < projected_entries.len() {
+        let comp_idx = compacted.len() - 1 - kept_len;
+        let proj_idx = projected_entries.len() - 1 - kept_len;
+        let (entry_id, projected_msg) = &projected_entries[proj_idx];
+        if entry_id.is_none() || !message_matches_kept_entry(&compacted[comp_idx], projected_msg) {
+            break;
+        }
+        kept_len += 1;
+    }
+
+    // A single-message User text summary whose text happens to match the last
+    // backed message is a full-replacement summary rather than pure truncation.
+    if compacted.len() == 1 && kept_len == 1 && is_valid_summary_message(&compacted[0]) {
+        kept_len = 0;
+    }
+
+    let summary_prefix = &compacted[..compacted.len() - kept_len];
+
+    if summary_prefix.is_empty() {
+        return Err(LoomError::session(
+            "extension compaction omitted a summary message before the kept suffix",
+        ));
+    }
+
+    if summary_prefix
+        .iter()
+        .any(|msg| !is_valid_summary_message(msg))
+    {
+        return Err(LoomError::session(
+            "extension compaction returned structured or non-user content outside the kept session suffix",
+        ));
+    }
+
+    let summary = extract_compaction_summary(summary_prefix)?;
+
+    if kept_len == 0 {
+        return Ok(Some(ExtensionCompactionPersistence {
+            summary,
+            replaces_up_to: last_entry_id,
+            first_kept_entry_id: None,
+        }));
+    }
+
+    let first_kept_proj_idx = projected_entries.len() - kept_len;
+    if first_kept_proj_idx == 0 {
+        return Err(LoomError::session(
+            "extension compaction prepended a summary without replacing any session entries",
+        ));
+    }
+
+    validate_kept_suffix_tool_pairing(&projected_entries[first_kept_proj_idx..])?;
+
+    let first_kept_id = projected_entries[first_kept_proj_idx]
+        .0
+        .clone()
+        .expect("matched kept suffix entry must have a backing EntryId");
+
+    let replaces_up_to = projected_entries[..first_kept_proj_idx]
+        .iter()
+        .rev()
+        .find_map(|(entry_id, _)| entry_id.clone())
+        .or_else(|| {
+            path.iter().rev().find_map(|entry| match &entry.kind {
+                EntryKind::Compaction { replaces_up_to, .. } => Some(replaces_up_to.clone()),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            path.iter()
+                .position(|entry| entry.id == first_kept_id)
+                .and_then(|pos| pos.checked_sub(1).map(|prev| path[prev].id.clone()))
+        })
+        .unwrap_or_else(|| first_kept_id.clone());
+
+    Ok(Some(ExtensionCompactionPersistence {
+        summary,
+        replaces_up_to,
+        first_kept_entry_id: Some(first_kept_id),
+    }))
 }
 
 #[cfg(feature = "extensions")]
@@ -348,9 +591,13 @@ impl CompactionHandler for AbiCompactionHandlerAdapter {
         let session_id = scope.session_id.clone();
         let session = self.store.load(&session_id)?;
         let expected_leaf = session.leaf.clone();
-        let messages = session.project()?;
+        let path = session.current_path()?;
+        let projected_entries = session.project_entries()?;
+        let messages: Vec<Message> = projected_entries
+            .iter()
+            .map(|(_, message)| message.clone())
+            .collect();
         let tokens_before = estimate_messages_tokens(&messages);
-        let boundary_id = session.current_path()?.last().map(|entry| entry.id.clone());
         let request = AbiCompactionRequest {
             trigger,
             instructions: instructions.map(str::to_string),
@@ -363,29 +610,49 @@ impl CompactionHandler for AbiCompactionHandlerAdapter {
         let Some(compacted) = result.messages else {
             return Ok(None);
         };
-        if let Some(boundary_id) = boundary_id {
-            let summary = extract_compaction_summary(&compacted);
-            self.store.append_transaction(&session_id, &mut |latest| {
-                if cancel.is_cancelled() {
-                    return Err(LoomError::cancel());
-                }
-                if latest.leaf != expected_leaf {
-                    return Err(LoomError::session(
-                        "session changed during compaction; retry compaction",
-                    ));
-                }
-                Ok(Some(EntryKind::Compaction {
-                    summary: summary.clone(),
-                    replaces_up_to: boundary_id.clone(),
-                    tokens_before: Some(tokens_before),
-                    first_kept_entry_id: None,
-                }))
-            })?;
-            if let Some(cache) = &self.skill_load_cache {
-                cache.clear();
+        let Some(plan) =
+            derive_extension_compaction_persistence(&projected_entries, &path, &compacted)?
+        else {
+            return Ok(None);
+        };
+        let boundary = plan
+            .first_kept_entry_id
+            .as_deref()
+            .unwrap_or(plan.replaces_up_to.as_str())
+            .to_string();
+        self.store.append_transaction(&session_id, &mut |latest| {
+            if cancel.is_cancelled() {
+                return Err(LoomError::cancel());
             }
+            if latest.leaf != expected_leaf {
+                return Err(LoomError::session(
+                    "session changed during compaction; retry compaction",
+                ));
+            }
+            let boundary_on_path = latest
+                .current_path()?
+                .iter()
+                .any(|entry| entry.id == boundary);
+            if !boundary_on_path {
+                return Err(LoomError::session(
+                    "compaction boundary is no longer on the session path",
+                ));
+            }
+            Ok(Some(EntryKind::Compaction {
+                summary: plan.summary.clone(),
+                replaces_up_to: plan.replaces_up_to.clone(),
+                tokens_before: Some(tokens_before),
+                first_kept_entry_id: plan.first_kept_entry_id.clone(),
+            }))
+        })?;
+        // Once the compaction entry is committed to the session store, always
+        // complete cache invalidation and canonical re-projection cleanly even
+        // if cancellation arrived after commit.
+        if let Some(cache) = &self.skill_load_cache {
+            cache.clear();
         }
-        Ok(Some(compacted))
+        let projected = self.store.load(&session_id)?.project()?;
+        Ok(Some(projected))
     }
 }
 
@@ -499,20 +766,11 @@ impl RuntimeCompactionHandler {
             instructions: instructions.map(str::to_string),
             ..CompactionOptions::default()
         };
-        let base_summarizer: Arc<dyn Summarizer> = match &self.middlewares {
-            Some(resolver) => Arc::new(MiddlewareSummarizer::with_resolver(
-                Arc::clone(&self.summarizer),
-                Arc::clone(resolver),
-            )),
-            None => Arc::clone(&self.summarizer),
-        };
-        let summarizer: Arc<dyn Summarizer> = match &self.hooks {
-            Some(hooks) => Arc::new(HookSummarizer {
-                inner: base_summarizer,
-                hooks: hooks.clone(),
-            }),
-            None => base_summarizer,
-        };
+        let summarizer = wrap_compaction_summarizer(
+            Arc::clone(&self.summarizer),
+            self.hooks.clone(),
+            self.middlewares.clone(),
+        );
         let entry = match compact_session_with_options_and_cancel(
             self.store.as_ref(),
             &self.session_id,

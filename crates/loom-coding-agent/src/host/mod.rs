@@ -16,6 +16,7 @@ mod rebuild;
 mod skills_command;
 mod skills_watcher;
 mod state;
+mod state_support;
 
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};

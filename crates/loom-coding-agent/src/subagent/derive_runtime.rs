@@ -306,6 +306,7 @@ pub(crate) fn child_runtime_middlewares(
     scoped_blob_store: Arc<dyn BlobStore>,
     context_budget: Option<usize>,
     skill_load_cache: Option<Arc<dyn SkillLoadCache>>,
+    child_hooks: loom_core::HookRegistry,
 ) -> (
     Vec<Arc<dyn Middleware>>,
     super::child_lifecycle::ChildModelHandles,
@@ -399,13 +400,16 @@ pub(crate) fn child_runtime_middlewares(
             )
             .with_shared_config(compaction_cfg)
             .with_shared_summarizer(shared_summarizer)
-            .with_middlewares(child_compaction_middlewares),
+            .with_middlewares(child_compaction_middlewares)
+            .with_hooks(child_hooks.clone()),
         );
         let handler: Arc<dyn CompactionHandler> = match skill_load_cache {
             Some(cache) => Arc::new(CacheClearingCompactionHandler::new(base_handler, cache)),
             None => base_handler,
         };
-        middlewares.push(Arc::new(CompactionMiddleware::new(handler)));
+        middlewares.push(Arc::new(
+            CompactionMiddleware::new(handler).with_hooks(child_hooks),
+        ));
     }
     if let Some(budget) = &context.budget
         && !disabled.is_middleware("budget")
@@ -539,5 +543,174 @@ pub(crate) async fn forward_child_lifecycle(
 ) {
     if let Some(lifecycle) = child_agent_event_to_lifecycle(event, child_model) {
         let _ = host.dispatch_lifecycle(lifecycle, scope.clone()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::{
+        Agent, AgentInput, CancellationToken, Hook, HookPoint, HookRegistration, HookRegistry,
+        Message, ModelEvent, PermissionMode, Toolkit,
+    };
+    use loom_session::{EntryKind, SessionStore};
+    use loom_testing::{MemoryBlobStore, MemorySessionStore, ScriptedProvider};
+
+    struct AuditClaimHook;
+
+    #[async_trait::async_trait]
+    impl Hook for AuditClaimHook {
+        async fn compact_summary(
+            &self,
+            _messages: &[Message],
+        ) -> Result<Option<String>, LoomError> {
+            Ok(Some("shared-child-summary".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn child_runtime_middlewares_shares_hook_registry_audit_with_child_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+        let created = store.create().unwrap();
+        let child_id = created.id.clone();
+        for msg in [
+            Message::user("old child turn prompt ".repeat(20)),
+            Message::assistant_text("old child turn reply ".repeat(20)),
+            Message::user("recent child turn prompt"),
+            Message::assistant_text("recent child turn reply"),
+        ] {
+            store
+                .append(&child_id, EntryKind::Message { message: msg })
+                .unwrap();
+        }
+        let provider: Arc<dyn ModelProvider> =
+            Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+                Message::assistant_text("child done"),
+            )]]));
+        let mut config = crate::config::Config {
+            model: Some("test-model".to_string()),
+            provider: Some("openai".to_string()),
+            compaction: Some(crate::config::CompactionSettings {
+                reserve_ratio: Some(0.0),
+                keep_turns: Some(1),
+                keep_recent_tokens: None,
+            }),
+            ..crate::config::Config::default()
+        };
+        config.models.insert(
+            "test-model".to_string(),
+            crate::config::ModelOverride {
+                provider: Some("openai".to_string()),
+                context_window: Some(64),
+                max_output_tokens: Some(32),
+                ..Default::default()
+            },
+        );
+        let context = SubagentContext {
+            workspace: dir.path().to_path_buf(),
+            services: None,
+            store: Arc::clone(&store),
+            provider: Arc::clone(&provider),
+            provider_name: "openai".to_string(),
+            model: "test-model".to_string(),
+            params: ModelParams::default(),
+            config,
+            session_id: child_id.clone(),
+            permission_snapshot: crate::permission::CodingPermissionSnapshot::new(
+                PermissionMode::BYPASS.into(),
+                Vec::new(),
+                crate::permission::PlanModeState::new(dir.path(), &child_id),
+            ),
+            resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(
+                Arc::new(loom_resources::ResourceSet::default()),
+            ),
+            skills_config: loom_runtime::SkillsRuntimeConfig::default(),
+            skill_allowlist: None,
+            skill_tool_excluded: false,
+            toolkit: Toolkit::new(Vec::new(), Vec::new()),
+            hooks: HookRegistry::new(),
+            middlewares: Vec::new(),
+            context_hook: None,
+            provider_resolver: None,
+            notifications: None,
+            budget: None,
+            extension_definitions: Vec::new(),
+            model_info: None,
+            builtin_tool_names: std::collections::HashSet::new(),
+            extension_hooks: HookRegistry::new(),
+            extension_set: None,
+            mcp_servers_snapshot: None,
+            user_mcp_servers: None,
+            parent_prompt_sections: None,
+            resolved_rules: Vec::new(),
+        };
+
+        let child_hooks = HookRegistry::new();
+        let _sub = child_hooks.register(
+            Arc::new(AuditClaimHook),
+            HookRegistration::new("shared-child-hook"),
+        );
+        let (middlewares, _handles) = child_runtime_middlewares(
+            &context,
+            Arc::new(MemoryBlobStore::new()),
+            None,
+            None,
+            child_hooks.clone(),
+        );
+        let mut builder = Agent::builder(provider, "test-model".to_string())
+            .hooks(child_hooks.clone())
+            .permission_mode(PermissionMode::BYPASS.into());
+        for mw in middlewares {
+            builder = builder.middleware(mw);
+        }
+        let agent = builder.build();
+        let initial = store.load(&child_id).unwrap().project().unwrap();
+        let (mut stream, _steer) = agent
+            .start(
+                initial,
+                AgentInput::text("trigger child compact"),
+                CancellationToken::new(),
+            )
+            .unwrap();
+        while futures::StreamExt::next(&mut stream).await.is_some() {}
+
+        let summary = child_hooks.dispatch_summary();
+        assert!(
+            summary
+                .dispatches_by_point
+                .get(HookPoint::TurnStart.as_str())
+                .copied()
+                .unwrap_or(0)
+                >= 1,
+            "shared child HookRegistry must observe Agent turn.start: {summary:?}"
+        );
+        assert!(
+            summary
+                .dispatches_by_point
+                .get(HookPoint::CompactBefore.as_str())
+                .copied()
+                .unwrap_or(0)
+                >= 1,
+            "shared child HookRegistry must observe CompactionMiddleware compact.before: {summary:?}"
+        );
+        assert!(
+            summary
+                .dispatches_by_point
+                .get(HookPoint::CompactSummary.as_str())
+                .copied()
+                .unwrap_or(0)
+                >= 1,
+            "shared child HookRegistry must observe CodingCompactionHandler compact.summary: {summary:?}"
+        );
+        assert!(
+            summary
+                .dispatches_by_point
+                .get(HookPoint::CompactAfter.as_str())
+                .copied()
+                .unwrap_or(0)
+                >= 1,
+            "shared child HookRegistry must observe CompactionMiddleware compact.after: {summary:?}"
+        );
     }
 }

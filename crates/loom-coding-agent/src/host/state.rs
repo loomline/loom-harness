@@ -20,18 +20,22 @@ use loom_policy::PermissionRule;
 use loom_providers::ModelCapabilities;
 use loom_runtime::catalog::ResolvedModel;
 use loom_runtime::config::RuntimeConfig;
-use loom_runtime::session::{RebuildView, SessionSwitchHook};
+use loom_runtime::session::RebuildView;
 use loom_runtime::{RuntimeExtensionController, RuntimeSession};
 use loom_session::SessionStore;
 use loom_subagent::{RolloutBudget, SubagentDefinition};
 
-use crate::builtin_policy::{BuiltinDisableSet, BuiltinKind};
+use crate::builtin_policy::BuiltinDisableSet;
 use crate::config::Config;
 use crate::context_files::ContextPromptHook;
 use crate::permission::{CodingPermissionSnapshot, PlanModeState};
 use crate::session::SessionServices;
 use crate::session_build::BUILTIN_ORIGINS_TRACKED;
 use crate::subagent::{ProviderResolver, SubagentContext, SubagentHost, SubagentNotifications};
+
+pub(crate) use super::state_support::{
+    CodingSessionSwitchHook, coding_config_from_runtime, disabled_runtime_names,
+};
 
 pub(crate) type UserInputSlot = loom_runtime::UserInputSlot;
 
@@ -115,6 +119,7 @@ struct CodingHostInner {
     permission_rules: Mutex<Vec<PermissionRule>>,
     media_capabilities: Mutex<ModelCapabilities>,
     middlewares: Mutex<Vec<Weak<dyn Middleware>>>,
+    hooks: Mutex<HookRegistry>,
     mcp_servers_snapshot:
         Mutex<Option<std::collections::BTreeMap<String, loom_mcp::McpServerConfig>>>,
     user_mcp_servers: Mutex<Option<std::collections::BTreeMap<String, loom_mcp::McpServerConfig>>>,
@@ -164,6 +169,7 @@ impl CodingHostState {
                 permission_rules: Mutex::new(init.permission_rules),
                 media_capabilities: Mutex::new(init.media_capabilities),
                 middlewares: Mutex::new(Vec::new()),
+                hooks: Mutex::new(HookRegistry::new()),
                 mcp_servers_snapshot: Mutex::new(None),
                 user_mcp_servers: Mutex::new(None),
                 profile: Mutex::new(None),
@@ -311,6 +317,22 @@ impl CodingHostState {
         &self.inner.plan
     }
 
+    pub(crate) fn set_plan_previous_active(&self, active: Option<bool>) {
+        *self
+            .inner
+            .plan_previous_active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = active;
+    }
+
+    pub(crate) fn take_plan_previous_active(&self) -> Option<bool> {
+        self.inner
+            .plan_previous_active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
     pub(crate) fn plan_ext_shared(&self) -> Option<crate::builtins::PlanExtShared> {
         self.inner
             .plan_ext_shared
@@ -448,6 +470,14 @@ impl CodingHostState {
             }
         }
         registry
+    }
+
+    pub(crate) fn hook_registry(&self) -> HookRegistry {
+        self.inner
+            .hooks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub(crate) fn context_hook(&self) -> Option<Arc<ContextPromptHook>> {
@@ -679,6 +709,11 @@ impl CodingHostState {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) =
             weak_middlewares_from(session.middlewares());
+        *self
+            .inner
+            .hooks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = session.hooks().clone();
         *self
             .inner
             .skills_config
@@ -950,6 +985,11 @@ impl CodingHostState {
             .middlewares
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = weak_middlewares_from(view.middlewares);
+        *self
+            .inner
+            .hooks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = view.hooks.clone();
     }
 }
 
@@ -977,113 +1017,6 @@ fn builtin_tool_names_from_pairs(
         names.insert(BUILTIN_ORIGINS_TRACKED.to_string());
     }
     names
-}
-
-/// Convert runtime config fields back onto a coding config base while keeping
-/// host-only settings (packages, builtins, resources, UI, subagent schema)
-/// that the runtime config does not carry.
-pub(crate) fn coding_config_from_runtime(base: &Config, runtime: &RuntimeConfig) -> Config {
-    Config {
-        model: runtime.model.clone(),
-        provider: runtime.provider.clone(),
-        base_url: runtime.base_url.clone(),
-        params: runtime.params.clone(),
-        thinking: runtime.thinking.clone(),
-        prompt_cache: runtime.prompt_cache,
-        models: runtime.models.clone(),
-        providers: runtime.providers.clone(),
-        compaction: runtime.compaction.clone(),
-        trust_project: runtime.trust_project,
-        output_budget_chars: runtime.output_budget_chars,
-        max_turns: runtime.max_turns,
-        permission_mode: runtime.permission_mode.clone(),
-        permissions: runtime.permissions.clone(),
-        packages: base.packages.clone(),
-        builtins: base.builtins.clone(),
-        retry: runtime.retry.clone(),
-        tools: runtime.tools.clone(),
-        media: runtime.media.clone(),
-        subagent: base.subagent.clone(),
-        subagents: base.subagents.clone(),
-        user_subagents: base.user_subagents.clone(),
-        project_subagents: base.project_subagents.clone(),
-        subagent_layers_tracked: base.subagent_layers_tracked,
-        resources: base.resources.clone(),
-        ui: base.ui.clone(),
-        extensions: runtime.extensions.clone(),
-        extensions_enabled: runtime.extensions_enabled,
-        extension_runtime: runtime.extension_runtime.clone(),
-    }
-}
-
-/// Map disabled coding builtin selectors onto runtime config disabled tool and
-/// middleware names so runtime middleware ordering and tool policy agree.
-pub(crate) fn disabled_runtime_names(disabled: &BuiltinDisableSet) -> (Vec<String>, Vec<String>) {
-    let mut tools = Vec::new();
-    let mut middlewares = Vec::new();
-    for selector in disabled.selectors() {
-        let Ok((kind, name)) = crate::builtin_policy::parse_selector(&selector) else {
-            continue;
-        };
-        match kind {
-            BuiltinKind::Tool => tools.push(name.to_string()),
-            BuiltinKind::Middleware => middlewares.push(name.to_string()),
-            _ => {}
-        }
-    }
-    (tools, middlewares)
-}
-
-/// Retargets coding host state when the runtime switches or resets the session
-/// log identity.
-pub(crate) struct CodingSessionSwitchHook {
-    state: CodingHostState,
-}
-
-impl CodingSessionSwitchHook {
-    pub(crate) fn new(state: CodingHostState) -> Self {
-        Self { state }
-    }
-}
-
-impl SessionSwitchHook for CodingSessionSwitchHook {
-    fn before_switch(&self, _from_session_id: &str, to_session_id: &str) {
-        let previous_active = self.state.plan_ref().is_active();
-        *self
-            .state
-            .inner
-            .plan_previous_active
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(previous_active);
-        self.state.plan_ref().reset_for_session(to_session_id);
-        self.state.set_session_id(to_session_id);
-        self.state
-            .notifications()
-            .set_owner(to_session_id.to_string());
-        if let Some(task_notifications) = self.state.task_registry().notifications() {
-            task_notifications.set_owner(to_session_id.to_string());
-        }
-    }
-
-    fn on_rollback(&self, restored_session_id: &str) {
-        let previous_active = self
-            .state
-            .inner
-            .plan_previous_active
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-            .unwrap_or(false);
-        self.state.plan_ref().reset_for_session(restored_session_id);
-        self.state.plan_ref().set_active(previous_active);
-        self.state.set_session_id(restored_session_id);
-        self.state
-            .notifications()
-            .set_owner(restored_session_id.to_string());
-        if let Some(task_notifications) = self.state.task_registry().notifications() {
-            task_notifications.set_owner(restored_session_id.to_string());
-        }
-    }
 }
 
 #[cfg(test)]

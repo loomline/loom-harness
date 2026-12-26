@@ -2,12 +2,14 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use loom_compaction::CompactionHandler;
-use loom_core::{CancellationToken, CompactionTrigger, LoomError, Message, MiddlewareRegistry};
-use loom_runtime::session::compaction::should_compact_for_threshold;
-use loom_session::compaction::compact_session_with_options_and_cancel;
-use loom_session::{
-    CompactionConfig, CompactionOptions, MiddlewareSummarizer, SessionStore, Summarizer,
+use loom_core::{
+    CancellationToken, CompactionTrigger, HookRegistry, LoomError, Message, MiddlewareRegistry,
 };
+use loom_runtime::session::compaction::{
+    MiddlewareRegistryResolver, should_compact_for_threshold, wrap_compaction_summarizer,
+};
+use loom_session::compaction::compact_session_with_options_and_cancel;
+use loom_session::{CompactionConfig, CompactionOptions, SessionStore, Summarizer};
 
 pub use loom_runtime::{ProviderSummarizer, latest_relevant_usage, render_transcript};
 
@@ -22,6 +24,7 @@ pub struct CodingCompactionHandler {
     config: Arc<RwLock<CompactionConfig>>,
     summarizer: Arc<RwLock<Arc<dyn Summarizer>>>,
     middlewares: Option<MiddlewareRegistry>,
+    hooks: Option<HookRegistry>,
 }
 
 impl CodingCompactionHandler {
@@ -37,6 +40,7 @@ impl CodingCompactionHandler {
             config: Arc::new(RwLock::new(config)),
             summarizer: Arc::new(RwLock::new(summarizer)),
             middlewares: None,
+            hooks: None,
         }
     }
 
@@ -53,6 +57,13 @@ impl CodingCompactionHandler {
     /// Run summarization through the given `Middleware::compaction` chain.
     pub fn with_middlewares(mut self, middlewares: MiddlewareRegistry) -> Self {
         self.middlewares = Some(middlewares);
+        self
+    }
+
+    /// Resolve `compact.summary` hooks at the terminal summarizer inside the
+    /// compaction middleware onion.
+    pub fn with_hooks(mut self, hooks: HookRegistry) -> Self {
+        self.hooks = Some(hooks);
         self
     }
 
@@ -79,13 +90,13 @@ impl CodingCompactionHandler {
             instructions: instructions.map(str::to_string),
             partial_target_tokens: None,
         };
-        let summarizer: Arc<dyn Summarizer> = match &self.middlewares {
-            Some(middlewares) => Arc::new(MiddlewareSummarizer::new(
-                base_summarizer,
-                middlewares.clone(),
-            )),
-            None => base_summarizer,
-        };
+        let middleware_resolver: Option<MiddlewareRegistryResolver> =
+            self.middlewares.as_ref().map(|middlewares| {
+                let middlewares = middlewares.clone();
+                Arc::new(move || middlewares.clone()) as MiddlewareRegistryResolver
+            });
+        let summarizer =
+            wrap_compaction_summarizer(base_summarizer, self.hooks.clone(), middleware_resolver);
         let entry = compact_session_with_options_and_cancel(
             self.store.as_ref(),
             &self.session_id,

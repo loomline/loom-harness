@@ -538,6 +538,13 @@ impl SubagentHost {
         let model_switch_slot = ModelSwitchSlot::new();
         self.register_model_switch_slot_for_child(child_session_id, model_switch_slot.clone());
         self.register_child_wake_callback(child_session_id);
+        let (middlewares, model_handles) = child_runtime_middlewares(
+            &context,
+            scoped_blob_store,
+            effective_context_budget,
+            Some(child_skill_cache),
+            child_hooks.clone(),
+        );
         let mut builder = Agent::builder(child_provider, child_model.clone())
             .toolkit(context.toolkit.clone())
             .hooks(child_hooks)
@@ -550,12 +557,6 @@ impl SubagentHost {
         if let Some(broker) = guarded_broker {
             builder = builder.permission_broker(broker);
         }
-        let (middlewares, model_handles) = child_runtime_middlewares(
-            &context,
-            scoped_blob_store,
-            effective_context_budget,
-            Some(child_skill_cache),
-        );
         self.register_child_model_handles(child_session_id, model_handles);
         for middleware in middlewares {
             builder = builder.middleware(middleware);
