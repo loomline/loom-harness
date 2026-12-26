@@ -390,3 +390,152 @@ fn compaction_epoch_switch_preserves_cache_key_and_s0_prefix_reuse() {
         "OpenAI Responses must keep S0 cached across compaction epoch switch"
     );
 }
+
+#[test]
+fn forty_step_unified_trajectory_covers_sticky_tools_microcompact_and_durable_compaction() {
+    let system = stable_system_prompt();
+    let mut tools = base_tools();
+    let cache_key = "session:unified-40-step-lifecycle";
+
+    let mut history: Vec<Message> = vec![Message::user(
+        "Execute the 40-step unified lifecycle trajectory with sticky tools, microcompact, and compaction.",
+    )];
+    let mut requests = Vec::with_capacity(40);
+
+    // Epoch transition steps on one 40-step trajectory:
+    // - step 10: sticky deferred tool tail-append (`inspect_trace`)
+    // - step 20: microcompact epoch (compacts older read tool results in place with recovery handles)
+    // - step 30: durable compaction epoch (replaces S1+S2 with structured summary + kept suffix)
+    let transition_steps = [0usize, 10, 20, 30];
+
+    for step in 0..40 {
+        if step == 10 {
+            tools.push(deferred_tool());
+        } else if step == 20 {
+            // Simulate microcompact epoch: compact older tool results into
+            // compact handle-backed placeholders while keeping recent batches.
+            for msg in history.iter_mut().take(12) {
+                if msg.role == loom_core::Role::Tool {
+                    for block in &mut msg.content {
+                        if let ContentBlock::ToolResult {
+                            tool_call_id,
+                            content,
+                            ..
+                        } = block
+                        {
+                            *content = vec![ContentBlock::text(format!(
+                                "[microcompacted tool_result {tool_call_id}; recover via entry:{tool_call_id}]"
+                            ))];
+                        }
+                    }
+                }
+            }
+        } else if step == 30 {
+            // Simulate durable compaction epoch: replace history with S1 summary + kept suffix.
+            history = vec![
+                Message::user(
+                    "[compaction summary]\n## Progress\nCompleted steps 1..29.\n\
+                     ## Failed Approaches & Error Evidence\nNone.\n\
+                     ## Recovery Handles\nentry:call-01",
+                ),
+                Message::user("Continue post-compaction verification steps."),
+            ];
+        }
+
+        if step > 0 && step != 30 {
+            let call_id = format!("uni-{step:02}");
+            let tool_name = if step >= 10 && step % 3 == 0 {
+                "inspect_trace"
+            } else {
+                "read_item"
+            };
+            let args = if tool_name == "inspect_trace" {
+                json!({"trace_id": format!("tr-{step:02}"), "tail_lines": 25})
+            } else {
+                json!({"id": format!("doc-{step:02}")})
+            };
+            history.push(Message::assistant(vec![
+                ContentBlock::text(format!("Step {step} executing {tool_name}.")),
+                ContentBlock::tool_call(call_id.clone(), tool_name, args),
+            ]));
+            history.push(Message::tool_results(vec![ContentBlock::tool_result(
+                call_id,
+                Some(tool_name.into()),
+                vec![ContentBlock::text(format!(
+                    "step {step:02} ok: payload={}",
+                    "P".repeat(160)
+                ))],
+                false,
+            )]));
+        }
+
+        requests.push(make_request(&system, &tools, &history, step, cache_key));
+    }
+
+    let (anthropic_reqs, chat_reqs, responses_reqs) = encode_all(&requests);
+
+    let anthropic =
+        simulate_wire_cache(WireProviderFormat::Anthropic, &anthropic_reqs, &[S3_MARKER]);
+    assert_eq!(anthropic.turns.len(), 40);
+    assert_eq!(anthropic.total_s3_breakpoint_violations, 0);
+    for stats in &anthropic.turns {
+        assert_eq!(
+            stats.breakpoint_positions.len(),
+            3,
+            "turn {} expected 3 Anthropic breakpoints (tools, system, S2)",
+            stats.turn
+        );
+    }
+    // Microcompact (turn 20) and durable compaction (turn 30) both keep S0
+    // (tools + system) cached at breakpoint_positions[1].
+    for epoch_turn in [20usize, 30] {
+        assert_eq!(
+            anthropic.turns[epoch_turn].cached_units,
+            anthropic.turns[epoch_turn].breakpoint_positions[1],
+            "Anthropic turn {epoch_turn} must keep S0 (tools + system) cached across epoch switch"
+        );
+    }
+
+    let steady_ratio = |turns: &[loom_testing::TurnCacheStats]| -> f64 {
+        let (cached, total) = turns
+            .iter()
+            .filter(|t| !transition_steps.contains(&t.turn))
+            .fold((0usize, 0usize), |(c, tot), s| {
+                (c + s.cached_units, tot + s.total_prefix_units)
+            });
+        cached as f64 / total as f64
+    };
+
+    let anth_steady = steady_ratio(&anthropic.turns);
+    assert!(
+        anth_steady >= 0.90,
+        "Anthropic steady-step warm hit ratio {anth_steady:.4} must be >= 0.90"
+    );
+
+    for (name, format, wire) in [
+        ("OpenAI Chat", WireProviderFormat::OpenAiChat, &chat_reqs),
+        (
+            "OpenAI Responses",
+            WireProviderFormat::OpenAiResponses,
+            &responses_reqs,
+        ),
+    ] {
+        let report = simulate_wire_cache(format, wire, &[S3_MARKER]);
+        assert_eq!(report.turns.len(), 40);
+        assert_eq!(
+            report.cache_key_changes, 0,
+            "{name} prompt_cache_key must stay constant across sticky activation, microcompact, and compaction"
+        );
+        for transition in [10usize, 20, 30] {
+            assert!(
+                report.turns[transition].cached_units > 0,
+                "{name} turn {transition} must reuse cached S0 prefix across transition"
+            );
+        }
+        let ratio = steady_ratio(&report.turns);
+        assert!(
+            ratio >= 0.90,
+            "{name} steady-step warm hit ratio {ratio:.4} must be >= 0.90"
+        );
+    }
+}

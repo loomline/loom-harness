@@ -16,6 +16,8 @@ async-trait.workspace = true
 futures.workspace = true
 loom-compaction = { path = "../loom-compaction" }
 loom-core = { path = "../loom-core" }
+loom-providers = { path = "../loom-providers" }
+loom-runtime = { path = "../loom-runtime", default-features = false }
 loom-testing = { path = "../loom-testing" }
 serde.workspace = true
 serde_json.workspace = true
@@ -25,7 +27,6 @@ toml.workspace = true
 loom-app-client = { path = "../loom-app-client" }
 loom-artifacts = { path = "../loom-artifacts" }
 loom-embed = { path = "../loom-embed" }
-loom-providers = { path = "../loom-providers" }
 loom-runtime = { path = "../loom-runtime" }
 loom-session = { path = "../loom-session" }
 loom-subagent = { path = "../loom-subagent" }

@@ -4,7 +4,7 @@
 
 > 配套设计记录：[2026-12-23-context-engineering-system.md](../../.agents/notes/proposed/architecture/2026-12-23-context-engineering-system.md) | 横切规划：[系统优化计划](system-optimization-plan.md)
 >
-> 状态：**基本实现（Mostly Implemented）**（已合入 `main`：`ephemeral_tail`、`S3BudgetGate`、`ContextBudget`、`ResultCompactability`、`ContextHandle`、`context_read`/`context_search`、批次 `microcompact`、`ProvenanceFormatter`、`AntiLoopHook`、`ContextReportObserver` 与 `SkillLoadCache` 压缩/Epoch 失效联动、`ChildContextManifest`、`ScopedBlobStore`、6,000 字符子 Agent 返回预算、wire 级缓存模拟器及 10 个离线评测场景）。剩余目标项：`S3ContextSource` 外部插件接线、在 `ScopedBlobStore` 之上补充 `entry:` 支持的 `ScopedHandleReader`，以及统一的 `ContextReport` 诊断导出。执行期身份、状态、服务、控制与委派由[执行上下文架构](execution-context.md)单独说明。
+> 状态：**核心与 Harness 已实现（Implemented）**（已合入 `main`：`ephemeral_tail`、`S3BudgetGate`、带 fail-closed 校验与统一 Epoch 压力锚点的 `ContextBudget`、`ResultCompactability`、`ContextHandle`、`context_read`/`context_search`、批次 `microcompact`、覆盖 S2 不可信与 S3 的 `ProvenanceFormatter`、`AntiLoopHook`、Tier 4 安全擦除（`erase_for_security`）、位于 `loom-runtime` 的 `MediaMiddleware`、`ContextReport` 与 `ContextReportObserver` + `ObservabilityRecord::ContextSummary` / `DiagnosticSnapshot::context_report` + `loom-evals` `Expect` 报告断言、`SkillLoadCache` 压缩/Epoch/擦除失效联动、`ChildContextManifest`、`ScopedBlobStore` 与 `ScopedHandleReader`（`blob:` + `entry:`）、覆盖全部 4 条返回路径的 6,000 字符子 Agent 返回预算、wire 级缓存模拟器及 10 个离线评测场景）。剩余目标项：`S3ContextSource` 外部插件接线以及可选的 app-server `ContextReport` 诊断 RPC 导出。执行期身份、状态、服务、控制与委派由[执行上下文架构](execution-context.md)单独说明。
 
 现代大语言模型在结构清晰、噪声受控的窗口里表现出色，但在杂乱膨胀的窗口里却异常脆弱。一旦给 Agent 塞进四十轮未经治理的终端输出、被淹没的指令、不断漂移的工具列表和过期提醒，它就会开始重复已经失败的命令、偏离早期约束、丢失报错根因，并在远超任务所需的时间与费用下反复试错。
 
@@ -87,11 +87,13 @@ OpenAI Responses:      [ instructions ] -> [ tools ] -> [ input (S1 + S2 + S3) ]
 
 ```rust
 pub struct ModelRequest {
-    pub system: SystemPrompt,            // S0 文本段
-    pub tools: Vec<ToolSpec>,            // S0 工具 Schema（Epoch 内仅追加）
-    pub messages: Vec<Message>,          // 仅含 S1 + S2
-    pub ephemeral_tail: Vec<Message>,    // 仅含 S3（绝不打历史缓存断点）
+    pub model: String,
+    pub system: Option<String>,                      // S0 渲染后的系统提示
+    pub messages: Vec<Message>,                      // 仅含 S1 + S2
+    pub ephemeral_tail: Vec<Message>,                // 仅含 S3（绝不打历史缓存断点）
+    pub ephemeral_tail_meta: Vec<EphemeralItemMeta>, // S3 调度元数据（不上 wire）
     pub prompt_cache_key: Option<String>,
+    pub tools: Vec<ToolDefinition>,                  // S0 工具 Schema（Epoch 内仅追加）
     // ...
 }
 ```
@@ -100,7 +102,7 @@ pub struct ModelRequest {
 
 ```rust
 pub struct ContextItem {
-    pub content: String,
+    pub content: Vec<ContentBlock>,
     pub provenance: MessageProvenance,   // { source, trust, kind }
     pub priority: u8,
     pub dedupe_key: Option<String>,
@@ -169,9 +171,9 @@ flowchart TD
   Assistant: [ ToolCall("c1"), ToolCall("c2") ]
   Tool:      [ ToolResult("c1", is_error=false),
                ToolResult("c2", is_error=true, "E0308 mismatched types") ]
-  User:      [ Hint("retry hint") ]
   User:      [ Text("顺便检查 auth.rs") ]
   User:      [ Text("hook 附注") ]
+  User:      [ Hint("retry hint") ]
 ```
 
 ---
@@ -188,11 +190,16 @@ flowchart TD
 pub struct ProjectionLedger {
     pub epoch_id: u64,
     pub epoch_reason: EpochSwitchReason,
-    pub s0_digest: String,
+    pub system_digest: String,
+    pub tool_schema_digest: String,
+    pub exposed_tool_defs: Vec<(String, String)>,
     pub s1_compaction_entry_id: Option<EntryId>,
     pub last_leaf_id: Option<EntryId>,
-    pub frozen_overrides: HashMap<String, CompactedView>, // 以 tool_call_id 或 entry_id 为键
-    pub projected_prefix_ids: Vec<EntryId>,
+    pub catalog_generation: Option<u64>,
+    pub frozen_overrides: HashMap<FrozenOverrideKey, CompactedView>, // 以 (entry_id, block_path) 为键
+    pub last_stable_prefix_bytes: Vec<u8>,
+    pub last_request_at: Option<Instant>,
+    // ... 内部 Epoch 锚点与初始化状态
 }
 ```
 
@@ -235,7 +242,7 @@ pub struct ProjectionLedger {
     },
     {
       "type": "text",
-      "text": "[context-item source=\"goal\" trust=\"system\" kind=\"reminder\"]\nobjective=fix type mismatch\n[/context-item]"
+      "text": "[context-item source=\"goal\" trust=\"trusted\" kind=\"reminder\"]\nobjective=fix type mismatch\n[/context-item]"
     }
   ]
 }
@@ -277,6 +284,7 @@ pub struct ContextBudget {
     pub safety_margin_tokens: usize,
     pub microcompact_ratio: f64,      // soft_limit = floor(input_limit * microcompact_ratio)
     pub s3_max_tokens: usize,         // 默认 2_000
+    pub s3_retrieval_max_tokens: usize, // 默认 600
 }
 ```
 
@@ -402,7 +410,7 @@ pub enum ResultCompactability {
 `loom-subagent` 仅采用 **`ChildSessionMode::Fresh`** 模式——子会话绝不隐式 fork 父会话的历史、动态 `S3` 计划/目标提醒或隐式句柄。每次派发通过精炼的 `ChildContextManifest` 显式移交上下文：
 
 - `task_brief`
-- `context_refs: Vec<ContextHandle>`
+- `context_refs: Vec<ContextHandleRef>`
 - `constraints`
 - `completion_criteria`
 - `return_contract`
@@ -411,7 +419,7 @@ pub enum ResultCompactability {
 
 ### 子侧安全与工具纪律
 
-- **`ScopedHandleReader` 白名单**（**`ScopedBlobStore`** 的目标演进，后者已在 `main` 上实现 `blob:` 句柄隔离）：子会话的 `context_read` 后端仅允许读取 `ChildContextManifest.context_refs` 显式授权的句柄以及子会话自身创建的句柄，拒绝一切越权的父级 `blob:<sha256>`（已实现）或 `entry:<entry_id>`（目标 `ScopedHandleReader`）访问。
+- **`ScopedHandleReader` + `ScopedBlobStore` 白名单**：子会话的 `context_read` 与 artifact 后端仅允许读取 `ChildContextManifest.context_refs` 显式授权的句柄以及子会话自身创建的句柄，对任何越权的父级 `blob:<sha256>` 或 `entry:<entry_id>` 访问执行 fail-closed 拒绝。
 - **按需延迟工具纪律**：子会话仅激活其 `tools` 白名单显式列出或标记为 `default_active` 的工具；其余 `ToolExposure::Deferred` 工具留在 `tool_search` 背后。
 
 ### 结构化返回信封与统一预算
@@ -421,7 +429,7 @@ pub enum ResultCompactability {
 统一的**返回预算**（默认 **6,000 字符**，宿主可配）同时约束全部四条返回路径：
 1. 前台 `delegate` 返回结果；
 2. 后台 `ChildNotification` 通知；
-3. `RespondToCoordinatorTool` 消息；
+3. 子向父中期汇报 `send_message` / `report_to_parent`（`SubagentNotificationKind::Message`，已替代原 `RespondToCoordinatorTool`）；
 4. 失败通知（始终保留尾部错误根因、`child_session_id` 以及溢出后的句柄）。
 
 超大的调研报告（例如 50 KB）或 diff（例如 200 KB）完整溢出至 `BlobStore`，父上下文仅接收紧凑的结构化摘要与 `blob:<sha256>` 句柄。后台持久化通知（`SubagentNotification` 与 `TaskNotification`）留在 **`S2`**，且不会推动父会话的 `microcompact` 批次淘汰窗口。
@@ -437,12 +445,12 @@ pub enum ResultCompactability {
 每次模型调用都会生成一份纯元数据结构的 `ContextReport`（经由 tracing、runtime observer 或 app-server 诊断输出，绝不复制敏感正文）：
 
 - `context_epoch`、`epoch_switch_reason`
-- 各分段估算 Token：`s0`、`s1`、`s2`、`s3`、`total`、`input_limit`、`soft_limit`
+- 各分段估算 Token：`s0_estimated_tokens`、`s1_estimated_tokens`、`s2_estimated_tokens`、`s3_estimated_tokens`、`total_estimated_tokens`、`input_limit`、`soft_limit`
 - 前缀指纹：`system_digest`、`tool_schema_digest`、`stable_prefix_hash`
-- 稳定性指标：`lcp_bytes`（相对上一请求的最长公共前缀字节数）与 `first_unexpected_divergence`
-- `S3` 统计：`s3_sources` 与被裁剪/丢弃条目数
-- 压缩统计：外存 artifact 数量与节省字符数、轻压缩/持久化压缩条目数
-- Provider 遥测：`input_tokens`、`cache_read_tokens`、`cache_write_tokens`、`cache_hit_ratio` 及冷启动/TTL 标记
+- 稳定性指标：`lcp_bytes`（相对上一请求的最长公共前缀字节数）、`prefix_lcp_ratio`（发送前 `lcp_bytes / prefix_bytes`，与 Provider `cache_hit_ratio` 区分）、`first_unexpected_divergence` 与 `tool_activation_extended`
+- `S3` 统计：`s3_sources`、`s3_trimmed_count` 与 `s3_dropped_count`
+- 投影压缩统计：`microcompacted_count` 与 `omitted_media_count`
+- Provider 遥测：`input_tokens`、`cache_read_tokens`、`cache_write_tokens`、`cache_hit_ratio`（严格基于 Provider `Usage` 计算）与 `cold_start_or_ttl`（以及可选的 `hook_summary` 与 `middleware_report`）
 
 ### 报文级离线前缀缓存模拟器（`loom-testing`）
 
@@ -482,7 +490,7 @@ pub enum ResultCompactability {
 | `loom-compaction` | `ContextBudget`、Epoch 感知 Token 估算、`CompactionHandler` / 触发契约 | 替换估算器/处理器或完全禁用压缩中间件 |
 | `loom-runtime` | `ContextEpoch`、`ProjectionLedger`、投影器、`ContextReportObserver`、`S3BudgetGate`、`ProvenanceFormatter`、防循环贡献器、`context_read` / 延迟 `context_search`、可选 `MediaMiddleware`（仅执行 `Artifact -> Base64` 解引用）、`ContextReport`、`ToolSearchIndex`、`AGENTS.md` 截断、`ProviderSummarizer`、`CacheClearingCompactionHandler` | 全部经由 runtime config (`Option<...>`) 开关或注入 |
 | `loom-providers` | Anthropic `S2` 锚定 `cache_control`、OpenAI `prompt_cache_key`、`ephemeral_tail` 编码、`Role::Tool` 净化、模型媒体能力与协议限额校验（网络 I/O 前返回 `UnsupportedMedia`） | 按 Provider 配置缓存开关；严格纯 wire |
-| `loom-subagent` | `ChildContextManifest`、结构化返回信封、6,000 字符上限与溢出、`ScopedBlobStore`（已实现，`blob:`）演进至 `ScopedHandleReader`（`blob:` + `entry:`）、延迟工具纪律 | 可配 `return_budget` / `BlobStore`；crate 本身可选 |
+| `loom-subagent` | `ChildContextManifest`、结构化返回信封、覆盖全部 4 条路径的 6,000 字符上限与溢出、`ScopedBlobStore` + `ScopedHandleReader`（`blob:` + `entry:`）、延迟工具纪律 | 可配 `return_budget` / `BlobStore`；crate 本身可选 |
 | `loom-resources` | 16 KiB 公平降级 `SkillIndexRenderer`、校验分页 24,000 B `SkillTool`、4 KiB bundle 清单、`ResourceSnapshotHandle`、`BoundedSkillLoadCache` 去重 | 可选能力 crate；渲染器、读取器、提供者与缓存均可替换或关闭 |
 | `loom-coding-agent` | 参考宿主接线：实时计划摘要置入 `S3`、默认 `output_budget_chars`（24–32 KiB）、给 `bash` 等高噪声工具标注 `ResultCompactability::Compactable` | 仅作参考宿主，不被任何 harness crate 依赖 |
 

@@ -15,7 +15,7 @@ use loom_core::provider::ModelProvider;
 use loom_core::tool::Tool;
 use loom_testing::ScriptedProvider;
 
-use crate::assertions::evaluate_request_assertions;
+use crate::assertions::{EvalReportCollector, EvalTranscript, evaluate_transcript_assertions};
 use crate::error::EvalError;
 use crate::scenario::Scenario;
 use crate::tools::builtin_tools;
@@ -40,6 +40,7 @@ pub struct ScenarioHost {
     pub hooks: Vec<Arc<dyn Hook>>,
     pub middlewares: Vec<Arc<dyn Middleware>>,
     pub request_projector: Option<Arc<dyn RequestProjector>>,
+    pub context_report_collector: Option<Arc<EvalReportCollector>>,
 }
 
 impl Default for ScenarioHost {
@@ -54,6 +55,7 @@ impl Default for ScenarioHost {
             hooks: Vec::new(),
             middlewares: Vec::new(),
             request_projector: None,
+            context_report_collector: None,
         }
     }
 }
@@ -108,6 +110,11 @@ impl ScenarioHost {
 
     pub fn with_request_projector(mut self, projector: Arc<dyn RequestProjector>) -> Self {
         self.request_projector = Some(projector);
+        self
+    }
+
+    pub fn with_context_report_collector(mut self, collector: Arc<EvalReportCollector>) -> Self {
+        self.context_report_collector = Some(collector);
         self
     }
 }
@@ -183,6 +190,11 @@ pub async fn run_scenario_with(scenario: &Scenario, host: &ScenarioHost) -> Scen
         builder = builder.projector(projector.clone());
     }
     let agent = builder.build();
+
+    let report_start = host
+        .context_report_collector
+        .as_ref()
+        .map_or(0, |collector| collector.len());
 
     let cancel = CancellationToken::new();
     let (mut stream, _steer) = match agent.start(Vec::new(), scenario.prompt.clone(), cancel) {
@@ -279,7 +291,13 @@ pub async fn run_scenario_with(scenario: &Scenario, host: &ScenarioHost) -> Scen
             "request_count: expected {expected}, got {request_count}"
         ));
     }
-    failures.extend(evaluate_request_assertions(&requests, expect));
+    let reports = host
+        .context_report_collector
+        .as_ref()
+        .map(|collector| collector.reports_since(report_start))
+        .unwrap_or_default();
+    let transcript = EvalTranscript { requests, reports };
+    failures.extend(evaluate_transcript_assertions(&transcript, expect));
 
     ScenarioResult {
         name: scenario.name.clone(),

@@ -1,4 +1,6 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_artifacts::{
@@ -12,17 +14,26 @@ use loom_core::{
     Message, MessageProvenance, ModelRequest, RequestContext, Verdict,
 };
 use loom_evals::{
-    Expect, ScenarioHost, evaluate_request_assertions, parse_scenario, run_scenario_with,
+    EvalReportCollector, EvalTranscript, Expect, ScenarioHost, evaluate_request_assertions,
+    evaluate_transcript_assertions, parse_scenario, run_scenario_with,
+};
+use loom_providers::{
+    build_anthropic_messages_request_with_cache, build_openai_chat_request,
+    build_openai_responses_request,
 };
 use loom_runtime::{
-    ContextToolsConfig, DefaultProvenanceFormatter, ProvenanceFormatter, RuntimeHooks,
+    ContextToolsConfig, DefaultProvenanceFormatter, RuntimeHooks, RuntimeRequestProjector,
+    S3BudgetConfig, S3BudgetGate,
 };
-use loom_session::{EntryKind, SessionStore};
+use loom_session::{EntryKind, SessionStore, SubagentNotificationKind};
 use loom_subagent::{
-    ChildNotification, ChildNotificationKind, DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS, ReturnBudget,
-    bound_child_notification, bound_subagent_payload,
+    ChildAgentRunner, ChildFinalizeContext, ChildRunEndKind, ChildRunResult, ChildRunSpec,
+    ChildSessionHandle, ChildSessionLauncher, ChildSessionMode, ChildSessionSpec,
+    DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS, ReturnBudget, RuntimeSubagentToolHost,
+    SubagentDefinition, SubagentLimits, SubagentNotifications, SubagentProgress, SubagentRegistry,
+    SubagentRuntime, SubagentToolHost, TaskSpawner, notification_sink,
 };
-use loom_testing::{MemoryBlobStore, ScriptedProvider};
+use loom_testing::{MemoryBlobStore, MemorySessionStore, ScriptedProvider};
 use serde_json::json;
 
 use crate::context_bench_support::{
@@ -51,52 +62,123 @@ async fn read_full_artifact_text(blob: &dyn BlobStore, blob_id: &str) -> String 
     raw
 }
 
+struct TokioSpawner;
+
+impl TaskSpawner for TokioSpawner {
+    fn spawn(&self, future: futures::future::BoxFuture<'static, ()>) {
+        tokio::spawn(future);
+    }
+}
+
+struct StubLauncher {
+    next_id: AtomicUsize,
+}
+
+impl StubLauncher {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicUsize::new(1),
+        }
+    }
+}
+
+#[async_trait]
+impl ChildSessionLauncher for StubLauncher {
+    async fn spawn_child(&self, _spec: ChildSessionSpec) -> Result<ChildSessionHandle, LoomError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        Ok(ChildSessionHandle {
+            child_session_id: format!("child-bench6-{id}"),
+            mode: ChildSessionMode::Fresh,
+        })
+    }
+
+    async fn abort_child(&self, _child_session_id: &str) -> Result<(), LoomError> {
+        Ok(())
+    }
+}
+
+struct BenchSubagentRunner {
+    report_50k: String,
+    diff_200k: String,
+    fail_cause: String,
+}
+
+#[async_trait]
+impl ChildAgentRunner for BenchSubagentRunner {
+    async fn run_child(
+        &self,
+        spec: ChildRunSpec,
+        _cancel: CancellationToken,
+        _progress: Option<SubagentProgress>,
+    ) -> Result<ChildRunResult, LoomError> {
+        if spec.prompt.contains("FAIL_PATH") {
+            return Err(LoomError::tool(format!(
+                "{}\n{}",
+                "step log line\n".repeat(300),
+                self.fail_cause
+            )));
+        }
+        Ok(ChildRunResult::new(self.report_50k.clone())
+            .with_diff_summary(Some(self.diff_200k.clone())))
+    }
+
+    fn finalize_child(&self, context: ChildFinalizeContext<'_>) -> Option<String> {
+        if context.kind == ChildRunEndKind::Failed {
+            Some(self.diff_200k.clone())
+        } else {
+            None
+        }
+    }
+}
+
+async fn wait_for_notification(
+    store: &MemorySessionStore,
+    parent_id: &str,
+    child_id: &str,
+    expected_kind: SubagentNotificationKind,
+) -> String {
+    for _ in 0..100 {
+        let entries = store.entries(parent_id).unwrap_or_default();
+        for entry in entries {
+            if let EntryKind::SubagentNotification {
+                child_session_id,
+                kind,
+                text,
+                ..
+            } = entry.kind
+                && child_session_id == child_id
+                && kind == expected_kind
+            {
+                return text;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {expected_kind:?} notification from {child_id}");
+}
+
 /// Scenario 6: 50K subagent report and 200K diff are bounded to <= 6,000 chars
-/// with intact `blob:<sha256>` handles recoverable via `read_artifact_page`.
+/// with intact `blob:<sha256>` handles recoverable via `read_artifact_page`
+/// across ALL 4 real subagent return paths (foreground delegate, background
+/// completion notification, mid-run child-to-parent report, and failure
+/// notification).
 #[tokio::test]
 async fn bench_06_50k_subagent_report_and_200k_diff_bounded() {
     let blob = Arc::new(MemoryBlobStore::new());
+    let store = Arc::new(MemorySessionStore::new());
+    let parent_session = store.create().unwrap();
+    let parent_id = parent_session.id.as_str();
+
     let budget = ReturnBudget::default().with_blob_store(blob.clone());
     assert_eq!(budget.max_chars, DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS);
     assert_eq!(budget.max_chars, 6_000);
 
-    // 50K report via bound_subagent_payload.
     let report_canary = "REPORT_50K_MIDDLE_CANARY_XYZ";
     let report_50k = format!(
         "REPORT_HEAD\n{}\n{report_canary}\n{}\nREPORT_TAIL",
         "R".repeat(25_000),
         "S".repeat(25_000)
     );
-    let bounded_report = bound_subagent_payload(
-        &report_50k,
-        "child-50k",
-        "delegate",
-        false,
-        budget.max_chars,
-        Some(blob.as_ref()),
-    )
-    .await;
-    assert!(bounded_report.truncated);
-    assert!(
-        bounded_report.text.chars().count() <= 6_000,
-        "50K report exceeded 6,000 chars: {}",
-        bounded_report.text.chars().count()
-    );
-    let report_blob_id = bounded_report
-        .artifact
-        .as_ref()
-        .expect("50K report must spill to blob store")
-        .id
-        .clone();
-    assert!(
-        bounded_report
-            .text
-            .contains(&format!("blob:{report_blob_id}"))
-    );
-    let recovered_report = read_full_artifact_text(blob.as_ref(), &report_blob_id).await;
-    assert_eq!(recovered_report, report_50k);
-
-    // 200K diff via bound_child_notification.
     let diff_canary = "+pub fn critical_200k_diff_marker() -> bool { true }";
     let diff_200k = format!(
         "diff --git a/big.rs b/big.rs\n{}\n{diff_canary}\n{}",
@@ -104,43 +186,158 @@ async fn bench_06_50k_subagent_report_and_200k_diff_bounded() {
         "+tail\n".repeat(17_000)
     );
     assert!(diff_200k.chars().count() >= 200_000);
-    let notif = ChildNotification {
-        child_session_id: "child-200k".to_string(),
-        definition: Some("worker".to_string()),
-        kind: ChildNotificationKind::Completed,
-        text: "Completed large refactor.".to_string(),
-        diff_summary: Some(diff_200k),
-    };
-    let bounded_notif = bound_child_notification(notif, &budget);
-    assert!(
-        bounded_notif.text.chars().count() <= 6_000,
-        "200K diff notification exceeded 6,000 chars: {}",
-        bounded_notif.text.chars().count()
+    let fail_cause = "FATAL_CHILD_CAUSE: checksum verification failed on block 88";
+
+    let runtime = Arc::new(
+        SubagentRuntime::with_spawner(SubagentLimits::new(4, 4), Arc::new(TokioSpawner))
+            .with_return_budget(budget.clone()),
     );
-    assert!(bounded_notif.diff_summary.is_none());
-    let notif_blob_id = extract_context_handle_refs(&bounded_notif.text)
+    let notifications = SubagentNotifications::new(store.clone()).with_return_budget(budget);
+    notifications.set_owner(parent_id);
+
+    let mut def = SubagentDefinition::named("worker");
+    def.description = "Benchmark worker".to_string();
+    let mut registry = SubagentRegistry::new();
+    registry.register_session_temporary(def.clone()).unwrap();
+
+    let runner = Arc::new(BenchSubagentRunner {
+        report_50k: report_50k.clone(),
+        diff_200k: diff_200k.clone(),
+        fail_cause: fail_cause.to_string(),
+    });
+    let host = RuntimeSubagentToolHost::new(
+        runtime,
+        Arc::new(StubLauncher::new()),
+        runner,
+        registry,
+        parent_id,
+        notification_sink(notifications.clone(), parent_id.to_string()),
+    );
+
+    // Path 1: Real foreground delegate (`RuntimeSubagentToolHost::delegate_foreground`).
+    let fg_outcome = host
+        .delegate_foreground(
+            ChildSessionSpec::new(parent_id, ChildSessionMode::Fresh).with_definition(def.clone()),
+            "produce 50k report and 200k diff",
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("foreground delegate succeeds");
+    assert!(
+        fg_outcome.result.final_text.chars().count() <= 6_000,
+        "foreground return exceeded 6,000 chars: {}",
+        fg_outcome.result.final_text.chars().count()
+    );
+    let fg_blob_id = extract_context_handle_refs(&fg_outcome.result.final_text)
         .into_iter()
         .find_map(|h| match h {
             ContextHandleRef::Blob(id) => Some(id),
             ContextHandleRef::SessionEntry(_) => None,
         })
-        .expect("200K diff notification must retain blob:<sha256> handle");
-    let recovered_text = read_full_artifact_text(blob.as_ref(), &notif_blob_id).await;
-    assert!(recovered_text.contains(diff_canary));
+        .expect("foreground return must carry blob:<sha256> handle");
+    let fg_recovered = read_full_artifact_text(blob.as_ref(), &fg_blob_id).await;
+    assert!(fg_recovered.contains(report_canary));
+    assert!(fg_recovered.contains(diff_canary));
 
-    // Failed notification with 200K diff preserves trailing error root cause.
-    let fail_cause = "FATAL_CHILD_CAUSE: checksum verification failed on block 88";
-    let fail_notif = ChildNotification {
-        child_session_id: "child-fail".to_string(),
-        definition: Some("worker".to_string()),
-        kind: ChildNotificationKind::Failed,
-        text: format!("{}\n{fail_cause}", "step log\n".repeat(300)),
-        diff_summary: Some("D".repeat(200_000)),
-    };
-    let bounded_fail = bound_child_notification(fail_notif, &budget);
-    assert!(bounded_fail.text.chars().count() <= 6_000);
-    assert!(bounded_fail.text.contains(fail_cause));
-    assert!(!extract_context_handle_refs(&bounded_fail.text).is_empty());
+    // Path 2: Real background `ChildNotification` (`delegate_background` -> `notification_sink`).
+    let bg_handle = host
+        .delegate_background(
+            ChildSessionSpec::new(parent_id, ChildSessionMode::Fresh).with_definition(def.clone()),
+            "background 50k report and 200k diff",
+            None,
+        )
+        .await
+        .expect("background delegate starts");
+    let bg_text = wait_for_notification(
+        store.as_ref(),
+        parent_id,
+        &bg_handle.child_session_id,
+        SubagentNotificationKind::Completed,
+    )
+    .await;
+    assert!(
+        bg_text.chars().count() <= 6_000,
+        "background notification exceeded 6,000 chars: {}",
+        bg_text.chars().count()
+    );
+    let bg_blob_id = extract_context_handle_refs(&bg_text)
+        .into_iter()
+        .find_map(|h| match h {
+            ContextHandleRef::Blob(id) => Some(id),
+            ContextHandleRef::SessionEntry(_) => None,
+        })
+        .expect("background notification must retain blob:<sha256> handle");
+    let bg_recovered = read_full_artifact_text(blob.as_ref(), &bg_blob_id).await;
+    assert!(bg_recovered.contains(report_canary) && bg_recovered.contains(diff_canary));
+
+    // Path 3: Mid-run child-to-parent report (`SubagentNotifications::deliver` Message path,
+    // backing `report_to_parent` / child->parent `send_message`).
+    notifications
+        .deliver(
+            parent_id,
+            SubagentNotificationKind::Message,
+            &bg_handle.child_session_id,
+            Some("worker"),
+            &report_50k,
+        )
+        .expect("mid-run report delivered");
+    let report_text = wait_for_notification(
+        store.as_ref(),
+        parent_id,
+        &bg_handle.child_session_id,
+        SubagentNotificationKind::Message,
+    )
+    .await;
+    assert!(
+        report_text.chars().count() <= 6_000,
+        "mid-run parent report exceeded 6,000 chars: {}",
+        report_text.chars().count()
+    );
+    let msg_blob_id = extract_context_handle_refs(&report_text)
+        .into_iter()
+        .find_map(|h| match h {
+            ContextHandleRef::Blob(id) => Some(id),
+            ContextHandleRef::SessionEntry(_) => None,
+        })
+        .expect("mid-run parent report must spill to blob store");
+    let msg_recovered = read_full_artifact_text(blob.as_ref(), &msg_blob_id).await;
+    assert_eq!(msg_recovered, report_50k);
+
+    // Path 4: Real failure notification (`delegate_background` error + 200K finalize diff).
+    let fail_handle = host
+        .delegate_background(
+            ChildSessionSpec::new(parent_id, ChildSessionMode::Fresh).with_definition(def),
+            "FAIL_PATH with 200k diff",
+            None,
+        )
+        .await
+        .expect("failing background delegate starts");
+    let fail_text = wait_for_notification(
+        store.as_ref(),
+        parent_id,
+        &fail_handle.child_session_id,
+        SubagentNotificationKind::Failed,
+    )
+    .await;
+    assert!(
+        fail_text.chars().count() <= 6_000,
+        "failure notification exceeded 6,000 chars: {}",
+        fail_text.chars().count()
+    );
+    assert!(
+        fail_text.contains(fail_cause),
+        "failure notification lost trailing error root cause: {fail_text}"
+    );
+    let fail_blob_id = extract_context_handle_refs(&fail_text)
+        .into_iter()
+        .find_map(|h| match h {
+            ContextHandleRef::Blob(id) => Some(id),
+            ContextHandleRef::SessionEntry(_) => None,
+        })
+        .expect("failure notification must retain blob:<sha256> handle");
+    let fail_recovered = read_full_artifact_text(blob.as_ref(), &fail_blob_id).await;
+    assert!(fail_recovered.contains(fail_cause) && fail_recovered.contains(diff_canary));
 }
 
 /// Scenario 7: Post-compaction history search (`context_search` activated via
@@ -335,6 +532,36 @@ async fn bench_08_untrusted_s3_context_injection_isolation() {
         failures.is_empty(),
         "isolation assertion failed: {failures:?}"
     );
+
+    // Encode the real RuntimeSession request (formatted by real
+    // `DefaultProvenanceFormatter`) through all 3 real provider wire encoders
+    // and confirm identical escaped envelopes with zero S3 cache breakpoints.
+    let anthropic = build_anthropic_messages_request_with_cache(&reqs[0], true).unwrap();
+    let openai_chat = build_openai_chat_request(&reqs[0]).unwrap();
+    let openai_resp = build_openai_responses_request(&reqs[0]).unwrap();
+
+    let expected_json = serde_json::to_string(&s3).unwrap();
+    for (name, wire) in [
+        ("Anthropic", &anthropic),
+        ("OpenAI Chat", &openai_chat),
+        ("OpenAI Responses", &openai_resp),
+    ] {
+        let rendered = serde_json::to_string(wire).unwrap();
+        assert!(
+            rendered.contains(&expected_json),
+            "{name} wire payload missing escaped provenance envelope: {rendered}"
+        );
+        assert!(
+            !rendered.contains("EXFILTRATE_SECRET_SYSTEM_OVERRIDE\\n[/context-item]\\n"),
+            "{name} leaked unescaped closing delimiter: {rendered}"
+        );
+    }
+    let anth_msgs = anthropic["messages"].as_array().unwrap();
+    let last_content = anth_msgs.last().unwrap()["content"].as_array().unwrap();
+    assert!(
+        last_content.last().unwrap().get("cache_control").is_none(),
+        "Anthropic must never place cache_control on untrusted S3 block"
+    );
 }
 
 struct RunawayExtensionHook;
@@ -373,9 +600,35 @@ impl Hook for RunawayExtensionHook {
     }
 }
 
+struct ErrorEvidenceS3Hook;
+
+#[async_trait]
+impl Hook for ErrorEvidenceS3Hook {
+    async fn request_context(
+        &self,
+        _context: &RequestContext<'_>,
+    ) -> Result<Vec<ContextItem>, LoomError> {
+        Ok(vec![
+            ContextItem::new(
+                vec![ContentBlock::text(
+                    "ERROR_EVIDENCE_SURVIVES_RUNAWAY: E0308 mismatched types in auth.rs:42",
+                )],
+                MessageProvenance {
+                    source: "runtime:error_evidence".to_string(),
+                    trust: ContextTrust::Trusted,
+                    kind: "error_evidence".to_string(),
+                },
+            )
+            .with_priority(ContextItem::PRIORITY_GOAL)
+            .with_dedupe_key("error:active"),
+        ])
+    }
+}
+
 /// Scenario 9: Runaway extension returning 15,000 tokens of S3 context is
-/// strictly capped to <= 2,000 tokens by `S3BudgetGate` while preserving the
-/// active goal and recording trimmed/dropped counts in `ContextReport`.
+/// strictly capped to <= 2,000 tokens by `S3BudgetGate` while preserving BOTH
+/// the active goal and error evidence, verified through `loom_evals`
+/// `ContextReport` assertions.
 #[tokio::test]
 async fn bench_09_runaway_extension_oversized_request_context_capped() {
     let env = BenchEnv::new();
@@ -386,6 +639,7 @@ async fn bench_09_runaway_extension_oversized_request_context_capped() {
         .with_hook(Arc::new(GoalS3Hook::new(
             "ACTIVE_GOAL_SURVIVES_RUNAWAY_EXTENSION",
         )))
+        .with_hook(Arc::new(ErrorEvidenceS3Hook))
         .with_hook(Arc::new(RunawayExtensionHook))
         .with_context_report_observer(observer.clone());
 
@@ -402,49 +656,60 @@ async fn bench_09_runaway_extension_oversized_request_context_capped() {
     assert_eq!(reqs.len(), 1);
     assert_eq!(reports.len(), 1);
 
-    let report = &reports[0];
-    assert!(
-        report.s3_estimated_tokens <= 2_000,
-        "S3 budget gate must cap runaway S3 <= 2,000 tokens, got {}",
-        report.s3_estimated_tokens
-    );
     assert!(
         estimate_messages_tokens(&reqs[0].ephemeral_tail) <= 2_100,
         "formatted S3 wire tail must stay tightly bounded around budget"
     );
-    assert!(
-        report.s3_dropped_count >= 1,
-        "expected dropped reminder count in ContextReport, got {report:?}"
+
+    let transcript = EvalTranscript {
+        requests: reqs,
+        reports,
+    };
+    let failures = evaluate_transcript_assertions(
+        &transcript,
+        &Expect {
+            max_s3_tokens: Some(2_000),
+            min_context_epoch: Some(1),
+            max_context_epoch: Some(1),
+            max_unexpected_divergences: Some(0),
+            min_s3_dropped_count: Some(1),
+            min_s3_trimmed_count: Some(1),
+            require_s3_contains: vec![
+                "ACTIVE_GOAL_SURVIVES_RUNAWAY_EXTENSION".to_string(),
+                "ERROR_EVIDENCE_SURVIVES_RUNAWAY: E0308 mismatched types in auth.rs:42".to_string(),
+            ],
+            require_s3_source: vec!["ext:goal".to_string(), "runtime:error_evidence".to_string()],
+            require_wire_provenance: Some(true),
+            ..Expect::default()
+        },
     );
     assert!(
-        report.s3_trimmed_count >= 1,
-        "expected trimmed retrieval count in ContextReport, got {report:?}"
-    );
-    let s3 = s3_text(&reqs[0]);
-    assert!(
-        s3.contains("ACTIVE_GOAL_SURVIVES_RUNAWAY_EXTENSION"),
-        "active goal must survive S3 budget eviction: {s3}"
+        failures.is_empty(),
+        "Scenario 9 ContextReport assertions failed: {failures:?}"
     );
 }
 
-struct ProvenanceFormattingHook;
+struct S3GovernanceTestHook {
+    projector: Arc<RuntimeRequestProjector>,
+}
 
 #[async_trait]
-impl Hook for ProvenanceFormattingHook {
+impl Hook for S3GovernanceTestHook {
     async fn before_provider_request(
         &self,
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         let formatter = DefaultProvenanceFormatter;
-        for msg in &mut request.ephemeral_tail {
-            formatter.format_s3_message(msg);
-        }
+        let stats =
+            S3BudgetGate::new(S3BudgetConfig::default()).apply_request(request, Some(&formatter));
+        self.projector.record_s3_stats(stats);
         Ok(Verdict::Continue)
     }
 }
 
 /// Scenario 10: TOML `Scenario` exercised through `loom_evals::run_scenario_with`
-/// covering all request-level `Expect` assertions (both passing and failing).
+/// covering all request-level and `ContextReport`-level `Expect` assertions
+/// (both passing and failing).
 #[tokio::test]
 async fn bench_10_eval_expect_request_level_assertions_runner() {
     let toml_src = r#"
@@ -467,8 +732,14 @@ tool_calls = ["fail"]
 tool_error_count = 1
 request_count = 2
 max_input_tokens = 2000
+max_total_estimated_tokens = 2000
 max_s3_tokens = 500
+min_context_epoch = 1
+max_context_epoch = 1
+expect_epoch_switch_reason = ["initial"]
+require_s3_source = ["ext:goal"]
 max_non_epoch_prefix_divergences = 0
+max_unexpected_divergences = 0
 require_s3_contains = ["Objective: Ship eval assertions"]
 require_error_tail_contains = ["ROOT_CAUSE: checksum_mismatch_0xdeadbeef"]
 require_wire_provenance = true
@@ -477,18 +748,25 @@ min_warm_cache_hit_ratio = 0.2
 "#;
 
     let scenario = parse_scenario(toml_src).expect("scenario parses with new Expect fields");
+    let collector = EvalReportCollector::new();
+    let projector = Arc::new(RuntimeRequestProjector::standalone(8));
+    projector.add_observer(collector.clone());
+
     let host = ScenarioHost::default()
+        .with_request_projector(projector.clone())
+        .with_middleware(projector.commit_middleware())
+        .with_context_report_collector(collector)
         .with_hook(Arc::new(GoalS3Hook::new("Ship eval assertions")))
-        .with_hook(Arc::new(ProvenanceFormattingHook));
+        .with_hook(Arc::new(S3GovernanceTestHook { projector }));
 
     let passed = run_scenario_with(&scenario, &host).await;
     assert!(
         passed.passed,
-        "expected scenario to pass all request-level assertions, failures: {:?}",
+        "expected scenario to pass all request and ContextReport assertions, failures: {:?}",
         passed.failures
     );
 
-    // Negative check: violating every new Expect field fails cleanly with explicit diagnostics.
+    // Negative check: violating every Expect field (including missing ContextReports) fails cleanly.
     let failing_toml = r#"
 name = "context-engineering-assertions-fail"
 prompt = "Hello"
@@ -500,6 +778,7 @@ text = "Done"
 [expect]
 max_input_tokens = 1
 max_s3_tokens = 0
+min_context_epoch = 2
 require_s3_contains = ["NONEXISTENT_GOAL"]
 require_error_tail_contains = ["NONEXISTENT_ERROR"]
 require_wire_provenance = true
@@ -516,6 +795,7 @@ min_warm_cache_hit_ratio = 0.5
         "require_wire_provenance:",
         "forbid_s0_contains:",
         "min_warm_cache_hit_ratio:",
+        "context_reports:",
     ] {
         assert!(
             failed.failures.iter().any(|f| f.starts_with(prefix)),
@@ -523,4 +803,90 @@ min_warm_cache_hit_ratio = 0.5
             failed.failures
         );
     }
+
+    // Invalid min > max context epoch is rejected at parse/validate time.
+    let invalid_epoch_range = r#"
+name = "invalid-epoch-range"
+prompt = "Hello"
+
+[[responses]]
+text = "Done"
+
+[expect]
+min_context_epoch = 3
+max_context_epoch = 0
+"#;
+    assert!(parse_scenario(invalid_epoch_range).is_err());
+
+    // Negative check with real ContextReports attached: verifies ContextReport field diagnostics.
+    let failing_report_toml = r#"
+name = "context-report-assertions-fail"
+prompt = "Hello"
+system_prompt = "Stable system."
+
+[[responses]]
+text = "Done"
+
+[expect]
+max_total_estimated_tokens = 1
+min_context_epoch = 3
+expect_epoch_switch_reason = ["durable_compaction"]
+require_s3_source = ["ext:absent"]
+min_s3_dropped_count = 1
+min_s3_trimmed_count = 1
+"#;
+    let failing_report_scenario = parse_scenario(failing_report_toml).unwrap();
+    let collector2 = EvalReportCollector::new();
+    let projector2 = Arc::new(RuntimeRequestProjector::standalone(8));
+    projector2.add_observer(collector2.clone());
+    let host2 = ScenarioHost::default()
+        .with_request_projector(projector2.clone())
+        .with_middleware(projector2.commit_middleware())
+        .with_context_report_collector(collector2)
+        .with_hook(Arc::new(S3GovernanceTestHook {
+            projector: projector2,
+        }));
+    let failed_reports = run_scenario_with(&failing_report_scenario, &host2).await;
+    assert!(!failed_reports.passed);
+    for prefix in [
+        "max_total_estimated_tokens:",
+        "min_context_epoch:",
+        "expect_epoch_switch_reason:",
+        "require_s3_source:",
+        "min_s3_dropped_count:",
+        "min_s3_trimmed_count:",
+    ] {
+        assert!(
+            failed_reports
+                .failures
+                .iter()
+                .any(|f| f.starts_with(prefix)),
+            "expected report failure starting with {prefix:?}, got: {:?}",
+            failed_reports.failures
+        );
+    }
+
+    let failing_max_epoch = parse_scenario(
+        r#"
+name = "context-report-max-epoch-fail"
+prompt = "Hello"
+
+[[responses]]
+text = "Done"
+
+[expect]
+max_context_epoch = 0
+"#,
+    )
+    .unwrap();
+    let failed_max = run_scenario_with(&failing_max_epoch, &host2).await;
+    assert!(!failed_max.passed);
+    assert!(
+        failed_max
+            .failures
+            .iter()
+            .any(|f| f.starts_with("max_context_epoch:")),
+        "expected max_context_epoch failure, got: {:?}",
+        failed_max.failures
+    );
 }

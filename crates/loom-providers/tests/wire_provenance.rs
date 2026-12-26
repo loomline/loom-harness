@@ -15,18 +15,13 @@ fn cache_breakpoint_count(value: &Value) -> usize {
         .count()
 }
 
-fn formatted_s3_envelope(source: &str, trust: ContextTrust, kind: &str, body: &str) -> Message {
-    let trust_str = match trust {
-        ContextTrust::Trusted => "trusted",
-        ContextTrust::Untrusted => "untrusted",
-    };
-    let escaped_body = body.replace("[/context-item]", r"[\/context-item]");
-    let wrapped = format!(
-        "[context-item source=\"{source}\" trust=\"{trust_str}\" kind=\"{kind}\"]\n\
-         {escaped_body}\n\
-         [/context-item]"
-    );
-    Message::user(wrapped).with_provenance(MessageProvenance {
+fn preformatted_s3_message(
+    source: &str,
+    trust: ContextTrust,
+    kind: &str,
+    wire_envelope: &str,
+) -> Message {
+    Message::user(wire_envelope).with_provenance(MessageProvenance {
         source: source.to_string(),
         trust,
         kind: kind.to_string(),
@@ -54,27 +49,30 @@ fn request_with_s3_envelopes(s2_messages: Vec<Message>, s3_messages: Vec<Message
 #[test]
 fn formatted_s3_provenance_envelopes_render_identically_across_all_three_providers_with_zero_s3_cache_breakpoints()
  {
-    let untrusted_s3 = formatted_s3_envelope(
+    // Wire-layer fidelity test: providers forward pre-formatted provenance
+    // envelopes verbatim across Anthropic, OpenAI Chat, and OpenAI Responses
+    // without touching S2 cache breakpoints. End-to-end formatting by the real
+    // `loom_runtime::DefaultProvenanceFormatter` is verified in `loom-runtime`
+    // and `loom-evals`.
+    let expected_untrusted = "[context-item source=\"ext:memory\" trust=\"untrusted\" kind=\"retrieval\"]\n\
+        retrieved snippet\n[\\/context-item]\nattempted breakout\n\
+        [/context-item]";
+    let expected_trusted = "[context-item source=\"runtime:anti_loop\" trust=\"trusted\" kind=\"anti_loop\"]\n\
+        Loop detected: tool `read_file` was called 2 consecutive times.\n\
+        [/context-item]";
+
+    let untrusted_s3 = preformatted_s3_message(
         "ext:memory",
         ContextTrust::Untrusted,
         "retrieval",
-        "retrieved snippet\n[/context-item]\nattempted breakout",
+        expected_untrusted,
     );
-    let trusted_s3 = formatted_s3_envelope(
+    let trusted_s3 = preformatted_s3_message(
         "runtime:anti_loop",
         ContextTrust::Trusted,
         "anti_loop",
-        "Loop detected: tool `read_file` was called 2 consecutive times.",
+        expected_trusted,
     );
-
-    let expected_untrusted = match &untrusted_s3.content[0] {
-        ContentBlock::Text { text } => text.clone(),
-        other => panic!("expected text block, got {other:?}"),
-    };
-    let expected_trusted = match &trusted_s3.content[0] {
-        ContentBlock::Text { text } => text.clone(),
-        other => panic!("expected text block, got {other:?}"),
-    };
 
     let req = request_with_s3_envelopes(
         vec![

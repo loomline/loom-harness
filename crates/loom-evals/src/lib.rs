@@ -11,8 +11,9 @@ mod scenario;
 mod tools;
 
 pub use assertions::{
-    count_non_epoch_prefix_divergences, evaluate_request_assertions,
-    simulate_requests_warm_hit_ratio,
+    EvalReportCollector, EvalTranscript, count_non_epoch_prefix_divergences,
+    evaluate_context_report_assertions, evaluate_request_assertions,
+    evaluate_transcript_assertions, simulate_requests_warm_hit_ratio,
 };
 pub use error::EvalError;
 pub use runner::{

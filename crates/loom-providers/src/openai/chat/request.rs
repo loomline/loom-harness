@@ -252,6 +252,19 @@ fn append_openai_messages(
                     _ => false,
                 };
                 if !empty {
+                    // Enforce `assistant_after_tool_result` at wire-emission
+                    // time so `tool -> user` transitions across S2 -> S3 (and
+                    // across skipped empty/system messages) always receive the
+                    // separator without adding a spurious trailing assistant.
+                    if compat.assistant_after_tool_result
+                        && messages
+                            .last()
+                            .and_then(|msg| msg.get("role"))
+                            .and_then(Value::as_str)
+                            == Some("tool")
+                    {
+                        messages.push(json!({"role": "assistant", "content": ""}));
+                    }
                     messages.push(json!({"role": "user", "content": content}));
                 }
                 index += 1;
@@ -349,15 +362,19 @@ fn append_openai_messages(
                     index += 1;
                 }
                 if !collected_media.is_empty() {
+                    if compat.assistant_after_tool_result
+                        && messages
+                            .last()
+                            .and_then(|msg| msg.get("role"))
+                            .and_then(Value::as_str)
+                            == Some("tool")
+                    {
+                        messages.push(json!({"role": "assistant", "content": ""}));
+                    }
                     let mut parts = Vec::with_capacity(collected_media.len() + 1);
                     parts.push(json!({"type": "text", "text": TOOL_MEDIA_CAPTION}));
                     parts.extend(collected_media);
                     messages.push(json!({"role": "user", "content": parts}));
-                } else if compat.assistant_after_tool_result
-                    && index < input.len()
-                    && input[index].role == Role::User
-                {
-                    messages.push(json!({"role": "assistant", "content": ""}));
                 }
             }
         }

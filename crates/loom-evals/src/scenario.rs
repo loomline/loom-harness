@@ -2,6 +2,7 @@ use std::path::Path;
 
 use loom_core::event::{AgentEndReason, ModelEvent};
 use loom_core::message::{ContentBlock, Message, StopReason};
+use loom_runtime::EpochSwitchReason;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -94,6 +95,30 @@ pub struct Expect {
     /// recorded requests via `loom_testing::cache_sim`.
     #[serde(default)]
     pub min_warm_cache_hit_ratio: Option<f64>,
+    /// Maximum `ContextReport::total_estimated_tokens` allowed on any recorded report.
+    #[serde(default)]
+    pub max_total_estimated_tokens: Option<usize>,
+    /// Minimum `ContextReport::context_epoch` that must be reached across recorded reports.
+    #[serde(default)]
+    pub min_context_epoch: Option<u64>,
+    /// Maximum `ContextReport::context_epoch` allowed on any recorded report.
+    #[serde(default)]
+    pub max_context_epoch: Option<u64>,
+    /// `EpochSwitchReason` variants that must appear in at least one recorded report.
+    #[serde(default)]
+    pub expect_epoch_switch_reason: Vec<EpochSwitchReason>,
+    /// `ContextReport::s3_sources` entries that must appear in at least one recorded report.
+    #[serde(default)]
+    pub require_s3_source: Vec<String>,
+    /// Maximum number of recorded reports allowed to carry `first_unexpected_divergence`.
+    #[serde(default)]
+    pub max_unexpected_divergences: Option<usize>,
+    /// Minimum cumulative `ContextReport::s3_dropped_count` across recorded reports.
+    #[serde(default)]
+    pub min_s3_dropped_count: Option<usize>,
+    /// Minimum cumulative `ContextReport::s3_trimmed_count` across recorded reports.
+    #[serde(default)]
+    pub min_s3_trimmed_count: Option<usize>,
 }
 
 /// Load and validate a scenario from a TOML file.
@@ -166,6 +191,14 @@ impl Scenario {
         {
             return Err(format!(
                 "expect.min_warm_cache_hit_ratio must be finite and within 0.0..=1.0, got {ratio}"
+            ));
+        }
+        if let (Some(min_epoch), Some(max_epoch)) =
+            (self.expect.min_context_epoch, self.expect.max_context_epoch)
+            && min_epoch > max_epoch
+        {
+            return Err(format!(
+                "expect.min_context_epoch ({min_epoch}) must not exceed expect.max_context_epoch ({max_epoch})"
             ));
         }
         Ok(())

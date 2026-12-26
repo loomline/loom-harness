@@ -4,7 +4,7 @@ English | [中文](zh/context-engineering.md)
 
 > Companion design record: [2026-12-23-context-engineering-system.md](../.agents/notes/proposed/architecture/2026-12-23-context-engineering-system.md) | Cross-cutting plan: [System Optimization Plan](system-optimization-plan.md)
 >
-> Status: **Mostly Implemented** (landed on `main`: `ephemeral_tail`, `S3BudgetGate`, `ContextBudget`, `ResultCompactability`, `ContextHandle`, `context_read`/`context_search`, batch microcompact, `ProvenanceFormatter`, `AntiLoopHook`, `ContextReportObserver` and `SkillLoadCache` compaction/epoch invalidation, `ChildContextManifest`, `ScopedBlobStore`, 6,000-char subagent return budget, wire-level cache simulator, and 10 offline evals). Remaining target items: `S3ContextSource` external plugin wiring, `ScopedHandleReader` adding `entry:` support on top of `ScopedBlobStore`, and unified `ContextReport` diagnostic export. Execution-time identity, state, services, control, and delegation are covered separately by [Execution Context](execution-context.md).
+> Status: **Implemented (Core & Harness)** (landed on `main`: `ephemeral_tail`, `S3BudgetGate`, `ContextBudget` with fail-closed validation and unified epoch-scoped pressure/anchor, `ResultCompactability`, `ContextHandle`, `context_read`/`context_search`, batch `microcompact`, `ProvenanceFormatter` across S2 untrusted + S3, `AntiLoopHook`, Tier 4 Security Erasure (`erase_for_security`), `MediaMiddleware` in `loom-runtime`, `ContextReport` & `ContextReportObserver` + `ObservabilityRecord::ContextSummary` / `DiagnosticSnapshot::context_report` + `loom-evals` `Expect` report assertions, `SkillLoadCache` compaction/epoch/erasure invalidation, `ChildContextManifest`, `ScopedBlobStore` + `ScopedHandleReader` (`blob:` + `entry:`), 6,000-char subagent return budget across all 4 return paths, wire-level cache simulator, and 10 offline evals). Remaining target items: `S3ContextSource` external plugin wiring and optional app-server diagnostic RPC export for `ContextReport`. Execution-time identity, state, services, control, and delegation are covered separately by [Execution Context](execution-context.md).
 
 Modern language models are remarkably capable inside a clean, well-framed window — and surprisingly brittle inside a cluttered one. Give an agent forty turns of raw shell dumps, buried instructions, shifting tool lists, and stale reminders, and it begins to repeat failed commands, ignore early constraints, lose root-cause error lines, and burn far more tokens and latency than the task warrants.
 
@@ -87,11 +87,13 @@ Because logical boundaries must survive translation across all three wire format
 
 ```rust
 pub struct ModelRequest {
-    pub system: SystemPrompt,            // S0 text sections
-    pub tools: Vec<ToolSpec>,            // S0 tool schemas (append-only inside epoch)
-    pub messages: Vec<Message>,          // S1 + S2 only
-    pub ephemeral_tail: Vec<Message>,    // S3 only (never anchored by history cache)
+    pub model: String,
+    pub system: Option<String>,                      // S0 rendered system prompt
+    pub messages: Vec<Message>,                      // S1 + S2 only
+    pub ephemeral_tail: Vec<Message>,                // S3 only (never anchored by history cache)
+    pub ephemeral_tail_meta: Vec<EphemeralItemMeta>, // S3 scheduling metadata (not sent on wire)
     pub prompt_cache_key: Option<String>,
+    pub tools: Vec<ToolDefinition>,                  // S0 tool schemas (append-only inside epoch)
     // ...
 }
 ```
@@ -100,7 +102,7 @@ Every dynamic item contributed by hooks, extensions, or external retrieval carri
 
 ```rust
 pub struct ContextItem {
-    pub content: String,
+    pub content: Vec<ContentBlock>,
     pub provenance: MessageProvenance,   // { source, trust, kind }
     pub priority: u8,
     pub dedupe_key: Option<String>,
@@ -169,9 +171,9 @@ Normalized wire messages:
   Assistant: [ ToolCall("c1"), ToolCall("c2") ]
   Tool:      [ ToolResult("c1", is_error=false),
                ToolResult("c2", is_error=true, "E0308 mismatched types") ]
-  User:      [ Hint("retry hint") ]
   User:      [ Text("also inspect auth.rs") ]
   User:      [ Text("hook note") ]
+  User:      [ Hint("retry hint") ]
 ```
 
 ---
@@ -188,11 +190,16 @@ A **`ContextEpoch`** is a span of model requests during which previously sent `S
 pub struct ProjectionLedger {
     pub epoch_id: u64,
     pub epoch_reason: EpochSwitchReason,
-    pub s0_digest: String,
+    pub system_digest: String,
+    pub tool_schema_digest: String,
+    pub exposed_tool_defs: Vec<(String, String)>,
     pub s1_compaction_entry_id: Option<EntryId>,
     pub last_leaf_id: Option<EntryId>,
-    pub frozen_overrides: HashMap<String, CompactedView>, // keyed by tool_call_id or entry_id
-    pub projected_prefix_ids: Vec<EntryId>,
+    pub catalog_generation: Option<u64>,
+    pub frozen_overrides: HashMap<FrozenOverrideKey, CompactedView>, // keyed by (entry_id, block_path)
+    pub last_stable_prefix_bytes: Vec<u8>,
+    pub last_request_at: Option<Instant>,
+    // ... internal epoch anchor & initialization state
 }
 ```
 
@@ -235,7 +242,7 @@ Because Anthropic requires alternating `"user"` and `"assistant"` turns, `Role::
     },
     {
       "type": "text",
-      "text": "[context-item source=\"goal\" trust=\"system\" kind=\"reminder\"]\nobjective=fix type mismatch\n[/context-item]"
+      "text": "[context-item source=\"goal\" trust=\"trusted\" kind=\"reminder\"]\nobjective=fix type mismatch\n[/context-item]"
     }
   ]
 }
@@ -277,6 +284,7 @@ pub struct ContextBudget {
     pub safety_margin_tokens: usize,
     pub microcompact_ratio: f64,      // soft_limit = floor(input_limit * microcompact_ratio)
     pub s3_max_tokens: usize,         // default 2_000
+    pub s3_retrieval_max_tokens: usize, // default 600
 }
 ```
 
@@ -402,7 +410,7 @@ Execution-time identity, state, services, cancellation, and budget derivation ar
 `loom-subagent` uses **`ChildSessionMode::Fresh` only** — children never inherit an implicit fork of the parent's transcript, dynamic `S3` plan/goal reminders, or ambient handles. Every spawn passes a focused `ChildContextManifest`:
 
 - `task_brief`
-- `context_refs: Vec<ContextHandle>`
+- `context_refs: Vec<ContextHandleRef>`
 - `constraints`
 - `completion_criteria`
 - `return_contract`
@@ -411,7 +419,7 @@ Execution-time identity, state, services, cancellation, and budget derivation ar
 
 ### Child-Side Security and Tool Discipline
 
-- **`ScopedHandleReader` allowlist** (target evolution of **`ScopedBlobStore`**, currently implemented on `main` for `blob:` handles): the child's `context_read` backend permits reading *only* handles explicitly granted in `ChildContextManifest.context_refs` plus handles created inside the child session itself. Unauthorized parent `blob:<sha256>` (implemented) or `entry:<entry_id>` (target `ScopedHandleReader`) references are rejected.
+- **`ScopedHandleReader` + `ScopedBlobStore` allowlist**: the child's `context_read` and artifact backends permit reading *only* handles explicitly granted in `ChildContextManifest.context_refs` plus handles created inside the child session itself. Unauthorized parent `blob:<sha256>` or `entry:<entry_id>` references are rejected fail-closed.
 - **On-demand deferred tool discipline**: child subagents activate only tools explicitly listed in the subagent's `tools` allowlist or marked `default_active`; remaining `ToolExposure::Deferred` tools stay behind `tool_search` when present.
 
 ### Structured Return Envelope and Unified Budget
@@ -421,7 +429,7 @@ Every child return follows one structured envelope: `summary`, `key_findings`, `
 A unified **return budget** (default **6,000 chars**, host-configurable) applies identically across all four return paths:
 1. Foreground `delegate` results.
 2. Background `ChildNotification` deliveries.
-3. `RespondToCoordinatorTool` messages.
+3. Mid-run child-to-parent `send_message` / `report_to_parent` (`SubagentNotificationKind::Message`, replacing retired `RespondToCoordinatorTool`).
 4. Failure notifications (always retaining trailing error root cause, `child_session_id`, and spilled artifact handle).
 
 Oversized investigation reports (e.g., 50 KB) or diffs (e.g., 200 KB) spill in full to `BlobStore`, leaving a concise structured summary and `blob:<sha256>` handle in the parent context. Background persisted notifications (`SubagentNotification` and `TaskNotification`) stay in **`S2`** and never advance the parent's `microcompact` batch eviction window.
@@ -437,12 +445,12 @@ Context regressions rarely throw runtime errors — a non-deterministic map iter
 Every model call emits a structured, metadata-only `ContextReport` (via tracing, runtime observer, or app-server diagnostics — never duplicating sensitive message bodies):
 
 - `context_epoch`, `epoch_switch_reason`
-- Estimated tokens by segment: `s0`, `s1`, `s2`, `s3`, `total`, `input_limit`, `soft_limit`
+- Estimated tokens by segment: `s0_estimated_tokens`, `s1_estimated_tokens`, `s2_estimated_tokens`, `s3_estimated_tokens`, `total_estimated_tokens`, `input_limit`, `soft_limit`
 - Prefix digests: `system_digest`, `tool_schema_digest`, `stable_prefix_hash`
-- Stability diagnostics: `lcp_bytes` (longest common prefix vs. previous request) and `first_unexpected_divergence`
-- `S3` accounting: `s3_sources` and trimmed/dropped item counts
-- Compression accounting: externalized artifact count and chars saved, microcompacted/compacted entry counts
-- Provider telemetry: `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cache_hit_ratio`, and cold-start/TTL flag
+- Stability diagnostics: `lcp_bytes` (longest common prefix vs. previous request), `prefix_lcp_ratio` (pre-send `lcp_bytes / prefix_bytes`, distinct from provider `cache_hit_ratio`), `first_unexpected_divergence`, and `tool_activation_extended`
+- `S3` accounting: `s3_sources`, `s3_trimmed_count`, and `s3_dropped_count`
+- Projection compression accounting: `microcompacted_count` and `omitted_media_count`
+- Provider telemetry: `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cache_hit_ratio` (computed strictly from provider `Usage`), and `cold_start_or_ttl` (plus optional `hook_summary` and `middleware_report`)
 
 ### Wire-Level Offline Prefix Cache Simulator (`loom-testing`)
 
@@ -482,7 +490,7 @@ Rather than asserting only against abstract `ModelRequest` structs, the determin
 | `loom-compaction` | `ContextBudget`, epoch-aware token estimation, `CompactionHandler` / trigger contracts | Replace `TokenEstimator`/`CompactionHandler` or disable compaction entirely |
 | `loom-runtime` | `ContextEpoch`, `ProjectionLedger`, projector, `ContextReportObserver`, `S3BudgetGate`, `ProvenanceFormatter`, anti-loop contributor, `context_read` / deferred `context_search`, optional `MediaMiddleware` (`Artifact -> Base64` dereferencing only), `ContextReport`, `ToolSearchIndex`, `AGENTS.md` truncation, `ProviderSummarizer`, `CacheClearingCompactionHandler` | Every feature toggled or injected via runtime config (`Option<...>`) |
 | `loom-providers` | Anthropic `S2`-anchored `cache_control`, OpenAI `prompt_cache_key`, `ephemeral_tail` encoding, `Role::Tool` hygiene, model media capability & protocol limit validation (`UnsupportedMedia` before network I/O) | Per-provider caching flags; strictly wire-only |
-| `loom-subagent` | `ChildContextManifest`, structured return envelope, 6,000-char cap + spill, `ScopedBlobStore` (implemented, `blob:`) evolving to `ScopedHandleReader` (`blob:` + `entry:`), deferred tool discipline | Configurable `return_budget` / `BlobStore`; crate itself is optional |
+| `loom-subagent` | `ChildContextManifest`, structured return envelope, 6,000-char cap + spill across all 4 return paths, `ScopedBlobStore` + `ScopedHandleReader` (`blob:` + `entry:`), deferred tool discipline | Configurable `return_budget` / `BlobStore`; crate itself is optional |
 | `loom-resources` | 16 KiB fair-degradation `SkillIndexRenderer`, verified 24,000 B paged `SkillTool`, 4 KiB bundle manifests, `ResourceSnapshotHandle`, `BoundedSkillLoadCache` deduplication | Optional capability crate; renderer, reader, provider, and cache are all replaceable or disableable |
 | `loom-coding-agent` | Reference-host wiring: live plan summary in `S3`, default `output_budget_chars` (24–32 KiB), `ResultCompactability::Compactable` on noisy tools such as `bash` | Reference host only; never depended on by harness crates |
 

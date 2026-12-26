@@ -537,3 +537,352 @@ fn cross_provider_wire_prompt_cache_hit_ratio_exceeds_ninety_percent() {
         );
     }
 }
+
+struct DynamicS3CounterHook {
+    step: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl loom_core::Hook for DynamicS3CounterHook {
+    async fn request_context(
+        &self,
+        _ctx: &loom_core::RequestContext<'_>,
+    ) -> Result<Vec<loom_core::ContextItem>, LoomError> {
+        let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        Ok(vec![
+            loom_core::ContextItem::new(
+                vec![ContentBlock::text(format!(
+                    "[runtime-s3-tail] step={step} goal=preserve-cache-key-continuity"
+                ))],
+                loom_core::MessageProvenance {
+                    source: "eval:goal".to_string(),
+                    trust: loom_core::ContextTrust::Trusted,
+                    kind: "goal".to_string(),
+                },
+            )
+            .with_priority(loom_core::ContextItem::PRIORITY_GOAL)
+            .with_dedupe_key("eval:goal"),
+        ])
+    }
+}
+
+struct FixedTool {
+    name: &'static str,
+    description: &'static str,
+    output: String,
+    exposure: loom_core::ToolExposure,
+}
+
+#[async_trait]
+impl Tool for FixedTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        self.description
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {"id": {"type": "string"}}})
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn exposure(&self) -> loom_core::ToolExposure {
+        self.exposure
+    }
+
+    fn annotations(&self) -> loom_core::ToolAnnotations {
+        loom_core::ToolAnnotations {
+            read_only_hint: true,
+            ..loom_core::ToolAnnotations::default()
+        }
+    }
+
+    async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text(self.output.clone())
+    }
+}
+
+struct DeterministicSummarizer;
+
+#[async_trait]
+impl loom_session::Summarizer for DeterministicSummarizer {
+    async fn summarize(&self, _messages: &[Message]) -> Result<String, LoomError> {
+        Ok("## Goal\nVerify runtime prompt_cache_key continuity.\n\
+            ## Failed Approaches & Error Evidence\nNone.\n\
+            ## Recovery Handles\nentry:initial"
+            .to_string())
+    }
+}
+
+/// Drives a real `RuntimeSession` across S3 mutations, sticky deferred tool
+/// activation, request-only microcompaction, and durable compaction, then
+/// encodes every real request through Anthropic, OpenAI Chat, and OpenAI
+/// Responses wire encoders and verifies:
+/// - runtime-derived `prompt_cache_key` stays constant across BOTH microcompact
+///   and durable compaction epoch switches;
+/// - Anthropic keeps all 3 `cache_control` breakpoints strictly on tools,
+///   system, and final S2 block (never S3) across the entire trajectory.
+#[tokio::test]
+async fn runtime_session_prompt_cache_key_and_breakpoints_hold_across_sticky_tools_microcompact_and_compaction()
+ {
+    use loom_evals::EvalReportCollector;
+    use loom_runtime::{
+        CompactionSettings, EnvKeys, EpochSwitchReason, PromptParts, ProviderModelConfig,
+        ProviderSettings, RuntimeSession, SessionOptions, SessionPaths, build_catalog,
+        deterministic_session_cache_key, no_env, resolve_model,
+    };
+    use loom_session::MicroCompactionConfig;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    let clock_now = Arc::new(Mutex::new(Instant::now()));
+    let clock_reader = Arc::clone(&clock_now);
+    let collector = EvalReportCollector::new();
+
+    // Scripted turns:
+    // Turn 1: call `read_chunk` (large read-only result) -> reply.
+    // Turn 2: call `tool_search` to activate deferred `trace_inspector` -> reply.
+    // Turn 3 (after idle TTL advance -> Microcompact epoch): steady reply.
+    // Durable compaction (`session.compact()`) -> DurableCompaction epoch.
+    // Turn 4 & 5: post-compaction steady turns.
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_reply("c1", "read_chunk", json!({"id": "chunk-1"})),
+        text_reply("read chunk 1"),
+        tool_call_reply("ts1", "tool_search", json!({"query": "trace_inspector"})),
+        text_reply("activated trace_inspector"),
+        text_reply("microcompacted epoch reply"),
+        text_reply("post-compaction reply 1"),
+        text_reply("post-compaction reply 2"),
+    ]));
+
+    let mut config = RuntimeConfig {
+        model: Some("cache-e2e-model".to_string()),
+        permission_mode: Some("bypass".to_string()),
+        prompt_cache: Some(true),
+        compaction: Some(CompactionSettings {
+            reserve_ratio: Some(0.2),
+            keep_turns: Some(1),
+            keep_recent_tokens: Some(0),
+        }),
+        ..RuntimeConfig::default()
+    };
+    config.providers.insert(
+        "eval-provider".to_string(),
+        ProviderSettings {
+            kind: "anthropic".to_string(),
+            base_url: Some("http://localhost:1".to_string()),
+            api_key_env: Some("EVAL_API_KEY".to_string()),
+            prompt_cache: Some(true),
+            api: None,
+            request_flavor: None,
+            compat: None,
+            models: vec![ProviderModelConfig {
+                id: "cache-e2e-model".to_string(),
+                context_window: Some(64_000),
+                max_output_tokens: Some(4_096),
+                ..ProviderModelConfig::default()
+            }],
+        },
+    );
+
+    let catalog = build_catalog(&config);
+    let resolved = resolve_model(
+        &config,
+        &catalog,
+        &EnvKeys::new("EVAL_MODEL", "EVAL_PROVIDER", "EVAL_BASE_URL"),
+        "cache-e2e-model",
+        &no_env,
+    )
+    .unwrap();
+    let paths = SessionPaths::new(&workspace, ".eval-state").with_config_dir(&config_dir);
+    let options = SessionOptions::new()
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .with_summarizer(Arc::new(DeterministicSummarizer));
+
+    let hooks = RuntimeHooks::new()
+        .with_prompt_parts(
+            PromptParts::new().with_guidelines(loom_core::PromptSection::new(
+                "rules",
+                "Rules",
+                "Stable S0 rules for deterministic prompt cache verification.\n".repeat(20),
+            )),
+        )
+        .with_tool(Arc::new(FixedTool {
+            name: "read_chunk",
+            description: "Read a chunk of deterministic test data.",
+            output: "CHUNK_BODY_".repeat(400),
+            exposure: loom_core::ToolExposure::Direct,
+        }))
+        .with_tool(Arc::new(FixedTool {
+            name: "trace_inspector",
+            description: "Deferred trace_inspector tool activated on demand.",
+            output: "trace ok".to_string(),
+            exposure: loom_core::ToolExposure::Deferred,
+        }))
+        .with_hook(Arc::new(DynamicS3CounterHook {
+            step: std::sync::atomic::AtomicUsize::new(0),
+        }))
+        .with_session_compaction(true)
+        .with_microcompact_config(MicroCompactionConfig {
+            keep_batches: 0,
+            max_tool_result_chars: 180,
+            min_savings_tokens: 100,
+            ..MicroCompactionConfig::default()
+        })
+        .with_idle_cache_ttl(Some(Duration::from_secs(60)))
+        .with_projector_clock(Arc::new(move || *clock_reader.lock().unwrap()))
+        .with_context_report_observer(collector.clone());
+
+    let mut session = RuntimeSession::new(
+        paths,
+        config,
+        resolved,
+        Some(provider.clone()),
+        options,
+        hooks,
+    )
+    .unwrap();
+    let expected_key = deterministic_session_cache_key(session.session_id());
+
+    // Turn 1: initial read_chunk tool call + reply.
+    session
+        .run_turn("read chunk 1", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    // Turn 2: activate deferred `trace_inspector` via tool_search (sticky tail append).
+    session
+        .run_turn(
+            "activate trace_inspector",
+            CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    // Advance clock past idle TTL so Turn 3 opens a Microcompact epoch.
+    *clock_now.lock().unwrap() += Duration::from_secs(120);
+    session
+        .run_turn(
+            "trigger microcompact epoch",
+            CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    // Run durable compaction so Turn 4 opens a DurableCompaction epoch.
+    session.compact(true).await.unwrap();
+    session
+        .run_turn(
+            "post-compaction turn 1",
+            CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    session
+        .run_turn(
+            "post-compaction turn 2",
+            CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+
+    let requests = provider.requests();
+    let reports = collector.reports();
+    assert_eq!(requests.len(), 7);
+    assert_eq!(reports.len(), 7);
+
+    // Real runtime reports confirm all 3 lifecycle events occurred.
+    assert!(
+        reports.iter().any(|r| r.tool_activation_extended),
+        "expected sticky deferred tool activation in reports: {reports:?}"
+    );
+    assert!(
+        reports
+            .iter()
+            .any(|r| r.epoch_switch_reason == Some(EpochSwitchReason::Microcompact)),
+        "expected Microcompact epoch switch in reports: {reports:?}"
+    );
+    assert!(
+        reports
+            .iter()
+            .any(|r| r.epoch_switch_reason == Some(EpochSwitchReason::DurableCompaction)),
+        "expected DurableCompaction epoch switch in reports: {reports:?}"
+    );
+
+    // Every single request carries the exact runtime-derived session cache key.
+    for (idx, req) in requests.iter().enumerate() {
+        assert_eq!(
+            req.prompt_cache_key.as_deref(),
+            Some(expected_key.as_str()),
+            "request {idx} drifted from session-scoped prompt_cache_key"
+        );
+    }
+
+    let anthropic: Vec<Value> = requests
+        .iter()
+        .map(|req| build_anthropic_messages_request_with_cache(req, true).unwrap())
+        .collect();
+    let openai_chat: Vec<Value> = requests
+        .iter()
+        .map(|req| build_openai_chat_request(req).unwrap())
+        .collect();
+    let openai_responses: Vec<Value> = requests
+        .iter()
+        .map(|req| build_openai_responses_request(req).unwrap())
+        .collect();
+
+    let anth_sim = simulate_wire_cache(
+        WireProviderFormat::Anthropic,
+        &anthropic,
+        &["[runtime-s3-tail]"],
+    );
+    assert_eq!(
+        anth_sim.total_s3_breakpoint_violations, 0,
+        "Anthropic must never place cache_control on S3 across any epoch"
+    );
+    for stats in &anth_sim.turns {
+        assert_eq!(
+            stats.breakpoint_positions.len(),
+            3,
+            "turn {} expected 3 Anthropic breakpoints (tools, system, S2)",
+            stats.turn
+        );
+    }
+
+    for (name, format, wire) in [
+        ("OpenAI Chat", WireProviderFormat::OpenAiChat, &openai_chat),
+        (
+            "OpenAI Responses",
+            WireProviderFormat::OpenAiResponses,
+            &openai_responses,
+        ),
+    ] {
+        let sim = simulate_wire_cache(format, wire, &["[runtime-s3-tail]"]);
+        assert_eq!(
+            sim.cache_key_changes, 0,
+            "{name} prompt_cache_key must stay constant across microcompact and durable compaction"
+        );
+        for stats in &sim.turns {
+            assert_eq!(stats.cache_key.as_deref(), Some(expected_key.as_str()));
+        }
+        // Final steady post-compaction turn reuses S0 + S1 + prior S2 prefix cleanly.
+        assert!(
+            sim.turns[6].hit_ratio >= 0.85,
+            "{name} final steady post-compaction hit ratio {:.4} unexpectedly low",
+            sim.turns[6].hit_ratio
+        );
+    }
+}

@@ -5,19 +5,19 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, estimate_messages_tokens};
+use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, CompactionHandler, estimate_messages_tokens};
 use loom_core::{
-    AgentEndReason, CancellationToken, ContentBlock, ContextItem, ContextTrust, Hook,
-    IdentityRequestProjector, LoomError, Message, MessageProvenance, ModelEvent, ProjectionInput,
-    RequestContext, RequestProjector, Role, SearchOutcome, StopReason, Tool, ToolContext,
-    ToolResult, Toolkit,
+    AgentEndReason, CancellationToken, CompactionTrigger, ContentBlock, ContextItem, ContextTrust,
+    Hook, IdentityRequestProjector, LoomError, Message, MessageProvenance, ModelEvent,
+    ProjectionInput, RequestContext, RequestProjector, Role, SearchOutcome, StopReason, Tool,
+    ToolContext, ToolResult, Toolkit, Usage,
 };
 use loom_runtime::{
-    AntiLoopConfig, ContextHandleRef, ContextReport, ContextReportObserver, ContextToolsConfig,
-    HandleAccessPolicy, ProvenanceFormatter, RuntimeHooks, S3BudgetConfig, ToolSearchIndex,
-    deterministic_session_cache_key,
+    AntiLoopConfig, CompactionSettings, ContextHandleRef, ContextReport, ContextReportObserver,
+    ContextToolsConfig, HandleAccessPolicy, ProvenanceFormatter, RuntimeHooks, S3BudgetConfig,
+    ToolSearchIndex, deterministic_session_cache_key,
 };
-use loom_session::EntryKind;
+use loom_session::{EntryKind, Summarizer};
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 use support::{HostEnv, host_config};
@@ -168,6 +168,33 @@ struct CustomToolSearchIndex {
     calls: Arc<AtomicUsize>,
 }
 
+struct StubSummarizer {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Summarizer for StubSummarizer {
+    async fn summarize(&self, _messages: &[Message]) -> Result<String, LoomError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok("## Goal\nSecondary host summary.\n## Recovery Handles\nnone".to_string())
+    }
+}
+
+struct CustomCompactionHandler {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl CompactionHandler for CustomCompactionHandler {
+    async fn compact(
+        &self,
+        _trigger: CompactionTrigger,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    }
+}
+
 impl ToolSearchIndex for CustomToolSearchIndex {
     fn search_and_activate(&self, toolkit: &Toolkit, query: &str, _limit: usize) -> SearchOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -258,12 +285,19 @@ async fn secondary_host_enables_full_context_engineering_stack_without_coding_ag
         call_tool("e1", "failing_op", json!({})),
         call_tool("e2", "failing_op", json!({})),
         vec![ModelEvent::Message(Message::assistant_text("stack active"))],
+        vec![ModelEvent::Message(Message::assistant_text("turn 2 ok"))],
     ]));
 
     let mut config = host_config("host-model", Some("bypass"));
     config.output_budget_chars = Some(600);
     config.prompt_cache = Some(true);
+    config.compaction = Some(CompactionSettings {
+        reserve_ratio: Some(0.2),
+        keep_turns: Some(1),
+        keep_recent_tokens: Some(0),
+    });
 
+    let summarizer_calls = Arc::new(AtomicUsize::new(0));
     let hooks = RuntimeHooks::new()
         .with_tool(Arc::new(OversizedOutputTool {
             name: "big_tool",
@@ -273,16 +307,14 @@ async fn secondary_host_enables_full_context_engineering_stack_without_coding_ag
         .with_hook(Arc::new(SecondaryGoalAndRetrievalHook {
             retrieval_tokens: 1_200,
         }))
+        .with_session_compaction(true)
         .with_context_tools(ContextToolsConfig::enabled())
         .with_context_report_observer(observer.clone());
 
-    let mut session = env.start(
-        config,
-        "host-model",
-        Some(provider.clone()),
-        env.options(),
-        hooks,
-    );
+    let options = env.options().with_summarizer(Arc::new(StubSummarizer {
+        calls: summarizer_calls.clone(),
+    }));
+    let mut session = env.start(config, "host-model", Some(provider.clone()), options, hooks);
     assert!(session.toolkit().is_tool_active("context_read"));
     assert!(!session.toolkit().is_tool_active("context_search"));
     assert!(session.toolkit().is_tool_active("tool_search"));
@@ -343,20 +375,36 @@ async fn secondary_host_enables_full_context_engineering_stack_without_coding_ag
             .iter()
             .all(|r| r.first_unexpected_divergence.is_none())
     );
+
+    // 6. Durable compaction enabled and invokes the host-supplied Summarizer
+    //    once a second turn gives compactable prior history.
+    let reason2 = session
+        .run_turn("second turn", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(reason2, AgentEndReason::Completed);
+    session
+        .compact(true)
+        .await
+        .expect("compaction succeeds when enabled");
+    assert_eq!(summarizer_calls.load(Ordering::SeqCst), 1);
 }
 
 /// Proof 2 (Replace): Standalone secondary host replaces every optional context
 /// policy (RequestProjector, ProvenanceFormatter, ToolSearchIndex,
-/// HandleAccessPolicy, S3BudgetConfig, AntiLoopConfig).
+/// HandleAccessPolicy, S3BudgetConfig, AntiLoopConfig, CompactionHandler, and
+/// OutputBudget threshold).
 #[tokio::test]
 async fn secondary_host_replaces_every_optional_context_policy_without_coding_agent() {
     let env = HostEnv::new();
     let projector_calls = Arc::new(AtomicUsize::new(0));
     let search_calls = Arc::new(AtomicUsize::new(0));
+    let compaction_calls = Arc::new(AtomicUsize::new(0));
 
     let provider = Arc::new(ScriptedProvider::new(vec![
         call_tool("r1", "context_read", json!({"handle": "entry:denied_id"})),
         call_tool("s1", "tool_search", json!({"query": "find-history"})),
+        call_tool("b1", "custom_big", json!({})),
         call_tool("f1", "failing_op", json!({})),
         call_tool("f2", "failing_op", json!({})),
         call_tool("f3", "failing_op", json!({})),
@@ -366,7 +414,17 @@ async fn secondary_host_replaces_every_optional_context_policy_without_coding_ag
     let allow_blobs_only: HandleAccessPolicy =
         Arc::new(|handle: &ContextHandleRef| matches!(handle, ContextHandleRef::Blob(_)));
 
+    let mut config = host_config("host-model", Some("bypass"));
+    config.output_budget_chars = Some(400);
+    let model_cfg = &mut config.providers.get_mut("host-openai").unwrap().models[0];
+    model_cfg.context_window = Some(2_000);
+    model_cfg.max_output_tokens = Some(500);
+
     let hooks = RuntimeHooks::new()
+        .with_tool(Arc::new(OversizedOutputTool {
+            name: "custom_big",
+            payload: "Q".repeat(2_000),
+        }))
         .with_tool(Arc::new(FailingTool))
         .with_hook(Arc::new(SecondaryGoalAndRetrievalHook {
             retrieval_tokens: 400,
@@ -378,6 +436,9 @@ async fn secondary_host_replaces_every_optional_context_policy_without_coding_ag
         .with_tool_search_index(Arc::new(CustomToolSearchIndex {
             calls: search_calls.clone(),
         }))
+        .with_compaction_handler(Arc::new(CustomCompactionHandler {
+            calls: compaction_calls.clone(),
+        }))
         .with_context_tools(
             ContextToolsConfig::enabled().with_handle_access_policy(allow_blobs_only),
         )
@@ -385,7 +446,7 @@ async fn secondary_host_replaces_every_optional_context_policy_without_coding_ag
         .with_anti_loop(AntiLoopConfig::default().with_error_threshold(3));
 
     let mut session = env.start(
-        host_config("host-model", Some("bypass")),
+        config,
         "host-model",
         Some(provider.clone()),
         env.options(),
@@ -412,10 +473,10 @@ async fn secondary_host_replaces_every_optional_context_policy_without_coding_ag
     assert_eq!(reason, AgentEndReason::Completed);
 
     let reqs = provider.requests();
-    assert_eq!(reqs.len(), 6);
+    assert_eq!(reqs.len(), 7);
 
     // Custom RequestProjector ran on every request (and default projector did not).
-    assert_eq!(projector_calls.load(Ordering::SeqCst), 6);
+    assert_eq!(projector_calls.load(Ordering::SeqCst), 7);
     assert!(session.last_context_report().is_none());
     assert!(reqs[0].messages.iter().any(|m| {
         m.content
@@ -431,6 +492,14 @@ async fn secondary_host_replaces_every_optional_context_policy_without_coding_ag
     assert_eq!(search_calls.load(Ordering::SeqCst), 1);
     assert!(session.toolkit().is_tool_active("context_search"));
 
+    // Custom OutputBudget threshold (400 chars) truncated custom_big with blob handle.
+    let (b1_text, b1_err) = tool_result_text(&reqs[3].messages, "b1").unwrap();
+    assert!(!b1_err && b1_text.contains("handle blob:"), "{b1_text}");
+    assert!(
+        b1_text.len() < 1_200,
+        "custom output budget did not cap payload"
+    );
+
     // Custom ProvenanceFormatter + custom S3BudgetConfig governed S3.
     let s3_0 = s3_joined(&reqs[0].ephemeral_tail);
     assert!(s3_0.contains("<host-envelope>"), "{s3_0}");
@@ -442,12 +511,18 @@ async fn secondary_host_replaces_every_optional_context_policy_without_coding_ag
 
     // Custom AntiLoopConfig (threshold = 3): silent at 2 errors, fires at 3 errors.
     assert!(
-        !s3_joined(&reqs[4].ephemeral_tail).contains("consecutive times"),
+        !s3_joined(&reqs[5].ephemeral_tail).contains("consecutive times"),
         "must stay silent at 2 errors when threshold=3"
     );
     assert!(
-        s3_joined(&reqs[5].ephemeral_tail).contains("3 consecutive times"),
+        s3_joined(&reqs[6].ephemeral_tail).contains("3 consecutive times"),
         "must fire at 3 errors when threshold=3"
+    );
+
+    // Custom CompactionHandler replaced the built-in session compaction handler.
+    assert!(
+        compaction_calls.load(Ordering::SeqCst) >= 1,
+        "custom CompactionHandler must be invoked under tight context window"
     );
 }
 
@@ -458,18 +533,26 @@ async fn secondary_host_disables_every_optional_context_policy_cleanly() {
     let env = HostEnv::new();
     let big_payload = "RAW_UNTRUNCATED_PAYLOAD_".repeat(250);
 
+    let mut config = host_config("host-model", Some("bypass"));
+    config.output_budget_chars = None;
+    config.prompt_cache = Some(false);
+    let model_cfg = &mut config.providers.get_mut("host-openai").unwrap().models[0];
+    model_cfg.context_window = Some(2_000);
+    model_cfg.max_output_tokens = Some(500);
+
+    let summarizer_calls = Arc::new(AtomicUsize::new(0));
+    let mut final_msg = Message::assistant_text("all disabled ok");
+    final_msg.usage = Some(Usage {
+        input_tokens: 1_900,
+        output_tokens: 20,
+        ..Usage::default()
+    });
     let provider = Arc::new(ScriptedProvider::new(vec![
         call_tool("b1", "big_tool", json!({})),
         call_tool("f1", "failing_op", json!({})),
         call_tool("f2", "failing_op", json!({})),
-        vec![ModelEvent::Message(Message::assistant_text(
-            "all disabled ok",
-        ))],
+        vec![ModelEvent::Message(final_msg)],
     ]));
-
-    let mut config = host_config("host-model", Some("bypass"));
-    config.output_budget_chars = None;
-    config.prompt_cache = Some(false);
 
     let hooks = RuntimeHooks::new()
         .with_tool(Arc::new(OversizedOutputTool {
@@ -481,18 +564,16 @@ async fn secondary_host_disables_every_optional_context_policy_cleanly() {
             retrieval_tokens: 2_500,
         }))
         .with_request_projector(Arc::new(IdentityRequestProjector))
+        .with_session_compaction(false)
         .without_s3_budget()
         .without_provenance_formatter()
         .without_anti_loop()
         .with_context_tools(ContextToolsConfig::disabled());
 
-    let mut session = env.start(
-        config,
-        "host-model",
-        Some(provider.clone()),
-        env.options(),
-        hooks,
-    );
+    let options = env.options().with_summarizer(Arc::new(StubSummarizer {
+        calls: summarizer_calls.clone(),
+    }));
+    let mut session = env.start(config, "host-model", Some(provider.clone()), options, hooks);
     assert!(!session.s3_budget().enabled);
     assert!(session.provenance_formatter().is_none());
     assert!(!session.anti_loop().enabled);
@@ -535,4 +616,7 @@ async fn secondary_host_disables_every_optional_context_policy_cleanly() {
     // 4. without_anti_loop -> no anti-loop nudge after 2 consecutive failures.
     let s3_3 = s3_joined(&reqs[3].ephemeral_tail);
     assert!(!s3_3.contains("consecutive times"), "{s3_3}");
+
+    // 5. with_session_compaction(false) -> compaction never triggers even past context window.
+    assert_eq!(summarizer_calls.load(Ordering::SeqCst), 0);
 }

@@ -8,9 +8,12 @@ use loom_core::{
     AgentEndReason, CancellationToken, ContentBlock, Hook, LoomError, Message,
     ResultCompactability, Role, ToolExposure, ToolLoadout,
 };
-use loom_evals::{count_non_epoch_prefix_divergences, simulate_requests_warm_hit_ratio};
-use loom_runtime::{ContextToolsConfig, EpochSwitchReason, RuntimeHooks};
-use loom_session::{MicroCompactionConfig, microcompact_tool_batches};
+use loom_evals::{
+    EvalTranscript, Expect, count_non_epoch_prefix_divergences, evaluate_transcript_assertions,
+    simulate_requests_warm_hit_ratio,
+};
+use loom_runtime::{ContextToolsConfig, EpochSwitchReason, ProviderSummarizer, RuntimeHooks};
+use loom_session::{MicroCompactionConfig, SessionStore, Summarizer, microcompact_tool_batches};
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 
@@ -42,9 +45,10 @@ async fn bench_01_50_step_long_tool_chain_with_goal_retention() {
 
     let hooks = RuntimeHooks::new()
         .with_tool(Arc::new(StepEchoTool))
-        .with_hook(Arc::new(GoalS3Hook::new(
-            "Deliver migration v2 with zero regressions",
-        )))
+        .with_hook(Arc::new(
+            GoalS3Hook::new("Deliver migration v2 with zero regressions")
+                .with_blocker("awaiting schema lock on replica-2"),
+        ))
         .with_context_report_observer(observer.clone());
 
     let mut session = env.start(config, provider.clone(), hooks);
@@ -71,6 +75,10 @@ async fn bench_01_50_step_long_tool_chain_with_goal_retention() {
             "turn {idx} missing current S3 next step: {s3}"
         );
         assert!(
+            s3.contains("Blocker: awaiting schema lock on replica-2"),
+            "turn {idx} missing active S3 blocker: {s3}"
+        );
+        assert!(
             s3.contains("[context-item source=\"ext:goal\" trust=\"trusted\" kind=\"goal\"]"),
             "turn {idx} missing trusted wire provenance envelope: {s3}"
         );
@@ -95,6 +103,30 @@ async fn bench_01_50_step_long_tool_chain_with_goal_retention() {
     assert!(
         warm_hit >= 0.85,
         "expected strong warm prefix cache hit ratio over 50 append-only turns, got {warm_hit:.4}"
+    );
+
+    let transcript = EvalTranscript { requests, reports };
+    let failures = evaluate_transcript_assertions(
+        &transcript,
+        &Expect {
+            max_s3_tokens: Some(2_000),
+            min_context_epoch: Some(1),
+            max_context_epoch: Some(1),
+            max_non_epoch_prefix_divergences: Some(0),
+            max_unexpected_divergences: Some(0),
+            require_s3_contains: vec![
+                "Deliver migration v2 with zero regressions".to_string(),
+                "Blocker: awaiting schema lock on replica-2".to_string(),
+            ],
+            require_s3_source: vec!["ext:goal".to_string()],
+            require_wire_provenance: Some(true),
+            min_warm_cache_hit_ratio: Some(0.85),
+            ..Expect::default()
+        },
+    );
+    assert!(
+        failures.is_empty(),
+        "Scenario 1 transcript assertions failed: {failures:?}"
     );
 }
 
@@ -353,6 +385,125 @@ async fn bench_03_trailing_error_root_cause_preservation_and_fix() {
         })
         .collect();
     assert!(preserved_str.contains(root_cause));
+
+    // Tier 3 (Durable Compaction summary): verify `ProviderSummarizer` receives
+    // the trailing root cause and blob handle even for an oversized error result
+    // (> 2,000 chars), and that the durable compaction summary preserves the
+    // root cause into the post-compaction S1 model request.
+    let err_handle = extract_context_handle_refs(&err_text)[0].canonical();
+    let summarizer_provider =
+        Arc::new(ScriptedProvider::new(vec![assistant_text_event(&format!(
+            "## Goal\nFix migration failure.\n\n\
+         ## Failed Approaches & Error Evidence\n- run_check failed: {root_cause} ({err_handle})\n\n\
+         ## Recovery Handles\n- {err_handle}"
+        ))]));
+    let summarizer = ProviderSummarizer::new(
+        summarizer_provider.clone(),
+        "eval-model",
+        loom_core::ModelParams::default(),
+    );
+    let tier3_messages = vec![
+        Message::user("diagnose migration failure"),
+        Message::assistant(vec![ContentBlock::tool_call(
+            "err_1",
+            "run_check",
+            json!({}),
+        )]),
+        Message::new(
+            Role::Tool,
+            vec![ContentBlock::ToolResult {
+                tool_call_id: "err_1".to_string(),
+                tool_name: Some("run_check".to_string()),
+                content: vec![ContentBlock::text(format!(
+                    "{}\n{root_cause}\n[output truncated; handle {err_handle}]",
+                    "verbose build output line\n".repeat(250)
+                ))],
+                is_error: true,
+                synthetic: false,
+            }],
+        ),
+    ];
+    let summary_text = summarizer
+        .summarize(&tier3_messages)
+        .await
+        .expect("tier-3 summarizer succeeds");
+    let summ_req = &summarizer_provider.requests()[0];
+    let summ_prompt = summ_req
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        summ_prompt.contains(root_cause),
+        "Tier 3 ProviderSummarizer transcript lost trailing root cause: {summ_prompt}"
+    );
+    assert!(
+        summ_prompt.contains(&err_handle),
+        "Tier 3 ProviderSummarizer transcript lost blob handle: {summ_prompt}"
+    );
+    assert!(summary_text.contains("## Failed Approaches & Error Evidence"));
+    assert!(summary_text.contains(root_cause));
+
+    // Persist the durable compaction entry and verify the resumed post-compaction
+    // session projects the root cause in S1 so the model can act on it.
+    let session_id = session.session_id().to_string();
+    let leaf_id = env
+        .store
+        .load(&session_id)
+        .unwrap()
+        .leaf
+        .expect("session has leaf");
+    drop(session);
+    env.store
+        .append(
+            &session_id,
+            loom_session::EntryKind::Compaction {
+                summary: summary_text,
+                replaces_up_to: leaf_id.clone(),
+                tokens_before: Some(4_000),
+                first_kept_entry_id: Some(leaf_id),
+            },
+        )
+        .unwrap();
+
+    let post_compact_provider = Arc::new(ScriptedProvider::new(vec![assistant_text_event(
+        "applied tenant_id migration fix from compacted summary",
+    )]));
+    let mut resumed = env.resume(
+        bench_config(),
+        &session_id,
+        post_compact_provider.clone(),
+        RuntimeHooks::new(),
+    );
+    let post_reason = ensure_ok_reason(
+        resumed
+            .run_turn(
+                "confirm root cause and fix",
+                CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await,
+    );
+    assert_eq!(post_reason, AgentEndReason::Completed);
+    let s1_text = post_compact_provider.requests()[0]
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        s1_text.contains(root_cause),
+        "post-compaction S1 request must retain Tier 3 root cause: {s1_text}"
+    );
 }
 
 /// Scenario 4: Tiered `AntiLoopHook` fires after 2 identical error calls and
