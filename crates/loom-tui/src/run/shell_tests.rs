@@ -172,6 +172,7 @@ fn busy_outcome(
         session_id: session_id.to_string(),
         is_watcher,
         wait_on_busy,
+        cancel_pending: false,
         result: Err(busy_error()),
     }
 }
@@ -187,6 +188,7 @@ fn success_outcome(
         session_id: session_id.to_string(),
         is_watcher,
         wait_on_busy,
+        cancel_pending: false,
         result: Ok(SessionUnsubscribeResult {
             session_id: session_id.to_string(),
             unsubscribed: true,
@@ -593,7 +595,7 @@ async fn execute_unsubscribe_cancel_sends_cancel_before_unsubscribe() {
     peer.send(&json!({
         "jsonrpc": "2.0",
         "id": cancel["id"],
-        "result": {"status": "Cancelling"}
+        "result": {"status": "cancelling"}
     }))
     .await;
     let unsubscribe = peer.read_line().await.expect("session/unsubscribe request");
@@ -754,4 +756,332 @@ async fn shutdown_resolves_pending_extension_ui_and_unsubscribes_sessions() {
     task.await.expect("shutdown task");
     methods.sort();
     assert_eq!(methods, vec!["extension/ui/resolve", "session/unsubscribe"]);
+}
+
+#[tokio::test]
+async fn transient_unsubscribe_error_retains_watcher_and_terminal_error_removes_it() {
+    let (client, _events, _peer) = connect_pair().await;
+    let mut shell = Shell::new(
+        vec![runtime("conn-a", "local", client)],
+        vec![tab(1, "conn-a", "s-open", Some("open"))],
+    );
+    shell.remove_tab(1);
+    assert!(shell.tabs.is_empty());
+
+    // Transient error on initial close with keep_watching_if_busy=true installs
+    // a watcher that retries after backoff.
+    shell.apply_unsubscribe_outcome(
+        UnsubscribeOutcome {
+            connection_id: "conn-a".to_string(),
+            session_id: "s-open".to_string(),
+            is_watcher: false,
+            wait_on_busy: true,
+            cancel_pending: false,
+            result: Err(ClientError::Transport("temporary glitch".to_string())),
+        },
+        true,
+    );
+    assert!(
+        shell.has_watchers(),
+        "transient transport error must retain a detach watcher"
+    );
+    assert!(
+        shell.due_watcher_tasks().is_empty(),
+        "transient retry should wait for backoff ticks"
+    );
+    let mut spawned = Vec::new();
+    for _ in 0..5 {
+        spawned = shell.due_watcher_tasks();
+        if !spawned.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(spawned.len(), 1);
+    assert!(spawned[0].is_watcher);
+
+    // Exhaust remaining transient retries (failures 2, 3, then 4 removes it).
+    for _ in 0..2 {
+        shell.apply_unsubscribe_outcome(
+            UnsubscribeOutcome {
+                connection_id: "conn-a".to_string(),
+                session_id: "s-open".to_string(),
+                is_watcher: true,
+                wait_on_busy: true,
+                cancel_pending: false,
+                result: Err(ClientError::Transport("still flaky".to_string())),
+            },
+            true,
+        );
+        assert!(shell.has_watchers());
+    }
+    shell.apply_unsubscribe_outcome(
+        UnsubscribeOutcome {
+            connection_id: "conn-a".to_string(),
+            session_id: "s-open".to_string(),
+            is_watcher: true,
+            wait_on_busy: true,
+            cancel_pending: false,
+            result: Err(ClientError::Transport("still flaky".to_string())),
+        },
+        true,
+    );
+    assert!(
+        !shell.has_watchers(),
+        "watcher must stop after bounded transient retries"
+    );
+
+    // Terminal RPC error removes an active watcher immediately.
+    shell.install_watcher("conn-a".to_string(), "s-gone".to_string());
+    assert!(shell.has_watchers());
+    shell.apply_unsubscribe_outcome(
+        UnsubscribeOutcome {
+            connection_id: "conn-a".to_string(),
+            session_id: "s-gone".to_string(),
+            is_watcher: true,
+            wait_on_busy: true,
+            cancel_pending: false,
+            result: Err(ClientError::Rpc(RpcError::new(
+                error_codes::SESSION_NOT_FOUND,
+                "gone",
+            ))),
+        },
+        true,
+    );
+    assert!(!shell.has_watchers());
+}
+
+#[tokio::test]
+async fn unsubscribe_client_stays_available_while_sibling_tab_resubscribes_and_is_none_when_disconnected()
+ {
+    let (old_client, _old_events, _old_peer) = connect_pair().await;
+    let (new_client, _new_events, mut new_peer) = connect_pair().await;
+    let mut shell = Shell::new(
+        vec![runtime("conn-a", "local", old_client)],
+        vec![
+            tab(1, "conn-a", "s-a", Some("alpha")),
+            tab(2, "conn-a", "s-b", Some("beta")),
+        ],
+    );
+    shell.handle_connection_event("conn-a", ClientEvent::Disconnected(None));
+    assert!(
+        shell.unsubscribe_client("conn-a").is_none(),
+        "disconnected connection must not expose a client"
+    );
+    assert!(shell.unsubscribe_client("missing").is_none());
+
+    let _requests = shell
+        .attach_reconnected("conn-a", new_client)
+        .expect("reconnected");
+    assert!(
+        shell.connection_effect_error("conn-a").is_some(),
+        "connection is still resubscribing"
+    );
+    let client = shell
+        .unsubscribe_client("conn-a")
+        .expect("live client must stay available while sibling tab resubscribes");
+
+    let handle = tokio::spawn(async move {
+        execute_unsubscribe(
+            Some(&client),
+            UnsubscribeTask {
+                connection_id: "conn-a".to_string(),
+                session_id: "s-a".to_string(),
+                is_watcher: false,
+                wait_on_busy: true,
+                cancel: true,
+            },
+        )
+        .await
+    });
+    let cancel = timeout(Duration::from_secs(5), new_peer.read_line())
+        .await
+        .expect("cancel timeout")
+        .expect("cancel request");
+    assert_eq!(cancel["method"], "session/cancel");
+    new_peer
+        .send(&json!({"jsonrpc": "2.0", "id": cancel["id"], "result": {"status": "cancelling"}}))
+        .await;
+    let unsubscribe = timeout(Duration::from_secs(5), new_peer.read_line())
+        .await
+        .expect("unsubscribe timeout")
+        .expect("unsubscribe request");
+    assert_eq!(unsubscribe["method"], "session/unsubscribe");
+    new_peer
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": unsubscribe["id"],
+            "result": {"session_id": "s-a", "unsubscribed": true}
+        }))
+        .await;
+    let outcome = handle.await.expect("join");
+    assert!(outcome.result.is_ok());
+    assert!(!outcome.cancel_pending);
+}
+
+#[tokio::test]
+async fn unsubscribe_watcher_retries_cancel_after_transient_cancel_failure() {
+    let (client, _events, mut peer) = connect_pair().await;
+    let handle = tokio::spawn({
+        let client = client.clone();
+        async move {
+            execute_unsubscribe(
+                Some(&client),
+                UnsubscribeTask {
+                    connection_id: "conn-a".to_string(),
+                    session_id: "s-busy".to_string(),
+                    is_watcher: false,
+                    wait_on_busy: true,
+                    cancel: true,
+                },
+            )
+            .await
+        }
+    });
+    let cancel = timeout(Duration::from_secs(5), peer.read_line())
+        .await
+        .expect("cancel timeout")
+        .expect("cancel request");
+    assert_eq!(cancel["method"], "session/cancel");
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": cancel["id"],
+        "error": {"code": error_codes::TIMED_OUT, "message": "cancel timed out"}
+    }))
+    .await;
+    let unsubscribe = timeout(Duration::from_secs(5), peer.read_line())
+        .await
+        .expect("unsubscribe timeout")
+        .expect("unsubscribe request");
+    assert_eq!(unsubscribe["method"], "session/unsubscribe");
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": unsubscribe["id"],
+        "error": {"code": error_codes::INVALID_STATE, "message": "session busy"}
+    }))
+    .await;
+    let outcome = handle.await.expect("join");
+    assert!(outcome.cancel_pending);
+
+    let mut shell = Shell::new(vec![runtime("conn-a", "local", client)], Vec::new());
+    shell.apply_unsubscribe_outcome(outcome, true);
+    assert!(shell.has_watchers());
+
+    // TurnEnd does not clear cancel_pending; backoff retry re-sends cancel.
+    let turn_end = shell.handle_connection_event(
+        "conn-a",
+        session_client_event(
+            "s-busy",
+            1,
+            SessionEvent::TurnEnd {
+                turn_id: "t1".to_string(),
+                index: 0,
+                usage: None,
+                stop_reason: None,
+                reason: None,
+                context: None,
+            },
+        ),
+    );
+    assert!(turn_end.unsubscribe_tasks.is_empty());
+
+    let mut due = Vec::new();
+    for _ in 0..5 {
+        due = shell.due_watcher_tasks();
+        if !due.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(due.len(), 1);
+    assert!(
+        due[0].cancel,
+        "retry must re-send transiently failed cancel"
+    );
+
+    // Returning busy with cancel_pending=true keeps retrying on backoff; AgentEnd
+    // clears cancel_pending once the run actually finishes.
+    shell.apply_unsubscribe_outcome(
+        UnsubscribeOutcome {
+            connection_id: "conn-a".to_string(),
+            session_id: "s-busy".to_string(),
+            is_watcher: true,
+            wait_on_busy: true,
+            cancel_pending: true,
+            result: Err(busy_error()),
+        },
+        true,
+    );
+    let _ = shell.handle_connection_event(
+        "conn-a",
+        session_client_event(
+            "s-busy",
+            2,
+            SessionEvent::AgentEnd {
+                reason: AgentEndReason::Cancelled,
+            },
+        ),
+    );
+    let mut after_end = Vec::new();
+    for _ in 0..10 {
+        after_end = shell.due_watcher_tasks();
+        if !after_end.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(after_end.len(), 1);
+    assert!(!after_end[0].cancel, "AgentEnd must clear cancel_pending");
+}
+
+#[tokio::test]
+async fn disconnected_unsubscribe_never_installs_or_retains_watcher() {
+    let (client, _events, _peer) = connect_pair().await;
+    let mut shell = Shell::new(vec![runtime("conn-a", "local", client)], Vec::new());
+    shell.install_watcher("conn-a".to_string(), "s-1".to_string());
+    assert!(shell.has_watchers());
+    shell.handle_connection_event("conn-a", ClientEvent::Disconnected(None));
+    assert!(!shell.has_watchers());
+
+    shell.apply_unsubscribe_outcome(
+        UnsubscribeOutcome {
+            connection_id: "conn-a".to_string(),
+            session_id: "s-1".to_string(),
+            is_watcher: false,
+            wait_on_busy: true,
+            cancel_pending: true,
+            result: Err(ClientError::Protocol(
+                "connection unavailable: conn-a".to_string(),
+            )),
+        },
+        true,
+    );
+    assert!(!shell.has_watchers());
+}
+
+#[tokio::test]
+async fn zero_tab_draining_state_allows_ctrl_c_and_ctrl_d_force_exit() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    use crate::input::KeyStroke;
+
+    use super::shell_loop::{should_exit_after_close_state, zero_tab_draining_key_requests_exit};
+
+    let (client, _events, _peer) = connect_pair().await;
+    let mut shell = Shell::new(vec![runtime("conn-a", "local", client)], Vec::new());
+    assert!(should_exit_after_close_state(&shell, 0, 0));
+    assert!(!should_exit_after_close_state(&shell, 0, 1));
+    assert!(!should_exit_after_close_state(&shell, 1, 0));
+
+    shell.install_watcher("conn-a".to_string(), "s-busy".to_string());
+    assert!(!should_exit_after_close_state(&shell, 0, 0));
+
+    assert!(zero_tab_draining_key_requests_exit(KeyStroke::ctrl('c')));
+    assert!(zero_tab_draining_key_requests_exit(KeyStroke::ctrl('d')));
+    assert!(!zero_tab_draining_key_requests_exit(KeyStroke::ctrl('w')));
+    assert!(!zero_tab_draining_key_requests_exit(KeyStroke::new(
+        KeyCode::Char('C'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )));
+    assert!(!zero_tab_draining_key_requests_exit(KeyStroke::new(
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+    )));
 }

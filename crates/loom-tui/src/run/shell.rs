@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use loom_app_client::{
     AppClient, ClientError, ClientEvent, ExtensionUiShowParams, SessionEvent, SessionEventParams,
-    SessionUnsubscribeResult,
+    SessionUnsubscribeResult, error_codes,
 };
 
 use crate::app::{AppState, Effect, OpenedSession, TabBarState, TabSummary};
@@ -64,6 +64,7 @@ pub(crate) struct UnsubscribeOutcome {
     pub session_id: String,
     pub is_watcher: bool,
     pub wait_on_busy: bool,
+    pub cancel_pending: bool,
     pub result: Result<SessionUnsubscribeResult, ClientError>,
 }
 
@@ -81,11 +82,17 @@ pub(crate) struct ShellEventResult {
     pub changed: bool,
 }
 
+const MAX_WATCHER_TRANSIENT_RETRIES: u32 = 3;
+const WATCHER_TRANSIENT_RETRY_TICKS: u32 = 5;
+
 /// Background unsubscribe watcher for a session whose tab has closed.
 struct DetachWatcher {
     in_flight: bool,
     retry_due: bool,
     idle_seen: bool,
+    transient_failures: u32,
+    retry_after_ticks: u32,
+    cancel_pending: bool,
 }
 
 /// Multi-tab shell state owned by the async runner.
@@ -130,6 +137,17 @@ impl Shell {
 
     pub(crate) fn connection_client(&self, id: &str) -> Option<AppClient> {
         self.connection(id)
+            .map(|connection| connection.client.clone())
+    }
+
+    /// Live client for `session/cancel` and `session/unsubscribe`.
+    ///
+    /// Unlike [`Self::connection_effect_error`], this stays available while
+    /// sibling tabs on the same connection are still resubscribing because
+    /// the connection already holds a fresh live client.
+    pub(crate) fn unsubscribe_client(&self, connection_id: &str) -> Option<AppClient> {
+        self.connection(connection_id)
+            .filter(|connection| connection.connected)
             .map(|connection| connection.client.clone())
     }
 
@@ -226,6 +244,31 @@ impl Shell {
                 in_flight: false,
                 retry_due: true,
                 idle_seen: false,
+                transient_failures: 0,
+                retry_after_ticks: 0,
+                cancel_pending: false,
+            },
+        );
+    }
+
+    fn install_transient_watcher(
+        &mut self,
+        connection_id: String,
+        session_id: String,
+        cancel_pending: bool,
+    ) {
+        if !self.connection_connected(&connection_id) {
+            return;
+        }
+        self.detach_watchers.insert(
+            (connection_id, session_id),
+            DetachWatcher {
+                in_flight: false,
+                retry_due: false,
+                idle_seen: false,
+                transient_failures: 1,
+                retry_after_ticks: WATCHER_TRANSIENT_RETRY_TICKS,
+                cancel_pending,
             },
         );
     }
@@ -262,10 +305,20 @@ impl Shell {
             .collect();
         let mut tasks = Vec::new();
         for ((connection_id, session_id), watcher) in self.detach_watchers.iter_mut() {
-            if watcher.in_flight || !watcher.retry_due {
+            if watcher.in_flight {
                 continue;
             }
             if !connected.get(connection_id).copied().unwrap_or(false) {
+                continue;
+            }
+            if watcher.retry_after_ticks > 0 {
+                watcher.retry_after_ticks -= 1;
+                if watcher.retry_after_ticks > 0 {
+                    continue;
+                }
+                watcher.retry_due = true;
+            }
+            if !watcher.retry_due {
                 continue;
             }
             watcher.in_flight = true;
@@ -276,7 +329,7 @@ impl Shell {
                 session_id: session_id.clone(),
                 is_watcher: true,
                 wait_on_busy: true,
-                cancel: false,
+                cancel: watcher.cancel_pending,
             });
         }
         tasks
@@ -284,22 +337,56 @@ impl Shell {
 
     /// Apply the result of an unsubscribe task.
     ///
-    /// A watcher stays installed only while its connection is live and the
-    /// session is still busy. An initial close attempt installs a watcher on a
-    /// busy error when `keep_watching_if_busy` is set.
+    /// A watcher stays installed while its connection is live and either the
+    /// session is still busy or a transient error remains within the retry
+    /// budget. Terminal outcomes (success, disconnect, session-not-found, and
+    /// other non-transient RPC errors) remove the watcher immediately.
     pub(crate) fn apply_unsubscribe_outcome(
         &mut self,
         outcome: UnsubscribeOutcome,
         keep_watching_if_busy: bool,
     ) {
-        let busy = is_invalid_state(&outcome.result);
         let key = (outcome.connection_id.clone(), outcome.session_id.clone());
+        let connected = self.connection_connected(&outcome.connection_id);
+        let disposition = classify_unsubscribe_result(&outcome.result);
+        // A busy unsubscribe whose cancel failed transiently must retry on
+        // backoff instead of waiting forever for an idle event that may never
+        // arrive on an uncancelled turn.
+        let needs_transient_retry = matches!(disposition, UnsubscribeDisposition::Transient)
+            || (matches!(disposition, UnsubscribeDisposition::Busy) && outcome.cancel_pending);
         if outcome.is_watcher {
-            if busy
-                && self.connection_connected(&outcome.connection_id)
+            if !connected {
+                self.detach_watchers.remove(&key);
+                return;
+            }
+            if needs_transient_retry {
+                let remove = match self.detach_watchers.get_mut(&key) {
+                    Some(watcher) => {
+                        watcher.transient_failures = watcher.transient_failures.saturating_add(1);
+                        if watcher.transient_failures > MAX_WATCHER_TRANSIENT_RETRIES {
+                            true
+                        } else {
+                            watcher.in_flight = false;
+                            watcher.retry_due = false;
+                            watcher.idle_seen = false;
+                            watcher.cancel_pending = outcome.cancel_pending;
+                            let shift = (watcher.transient_failures - 1).min(4);
+                            watcher.retry_after_ticks = WATCHER_TRANSIENT_RETRY_TICKS << shift;
+                            false
+                        }
+                    }
+                    None => false,
+                };
+                if remove {
+                    self.detach_watchers.remove(&key);
+                }
+            } else if matches!(disposition, UnsubscribeDisposition::Busy)
                 && let Some(watcher) = self.detach_watchers.get_mut(&key)
             {
                 watcher.in_flight = false;
+                watcher.transient_failures = 0;
+                watcher.retry_after_ticks = 0;
+                watcher.cancel_pending = false;
                 // Retry only when an idle event was missed while the attempt
                 // was in flight; otherwise wait for the next one.
                 watcher.retry_due = watcher.idle_seen;
@@ -307,8 +394,16 @@ impl Shell {
             } else {
                 self.detach_watchers.remove(&key);
             }
-        } else if busy && keep_watching_if_busy {
-            self.install_watcher(outcome.connection_id, outcome.session_id);
+        } else if keep_watching_if_busy && connected {
+            if needs_transient_retry {
+                self.install_transient_watcher(
+                    outcome.connection_id,
+                    outcome.session_id,
+                    outcome.cancel_pending,
+                );
+            } else if matches!(disposition, UnsubscribeDisposition::Busy) {
+                self.install_watcher(outcome.connection_id, outcome.session_id);
+            }
         }
     }
 
@@ -440,9 +535,14 @@ impl Shell {
         );
         if let Some(watcher) = self.detach_watchers.get_mut(&key) {
             if idle_signal {
+                // Only AgentEnd guarantees the entire run stopped; intermediate
+                // TurnEnd/CompactionEnd events must not drop a pending cancel.
+                if matches!(params.event, SessionEvent::AgentEnd { .. }) {
+                    watcher.cancel_pending = false;
+                }
                 if watcher.in_flight {
                     watcher.idle_seen = true;
-                } else {
+                } else if watcher.retry_after_ticks == 0 {
                     watcher.in_flight = true;
                     watcher.retry_due = false;
                     watcher.idle_seen = false;
@@ -451,7 +551,7 @@ impl Shell {
                         session_id: params.session_id.clone(),
                         is_watcher: true,
                         wait_on_busy: true,
-                        cancel: false,
+                        cancel: watcher.cancel_pending,
                     });
                 }
             }
@@ -611,22 +711,32 @@ pub(crate) async fn execute_unsubscribe(
         wait_on_busy,
         cancel,
     } = task;
-    let result = match client {
+    let (result, cancel_pending) = match client {
         Some(client) => {
-            if cancel {
-                let _ = client.session_cancel(&session_id).await;
-            }
-            client.session_unsubscribe(&session_id).await
+            let cancel_failed = if cancel {
+                match client.session_cancel(&session_id).await {
+                    Ok(_) => false,
+                    Err(error) => is_transient_unsubscribe_error(&error),
+                }
+            } else {
+                false
+            };
+            let result = client.session_unsubscribe(&session_id).await;
+            (result, cancel_failed)
         }
-        None => Err(ClientError::Protocol(format!(
-            "connection unavailable: {connection_id}"
-        ))),
+        None => (
+            Err(ClientError::Protocol(format!(
+                "connection unavailable: {connection_id}"
+            ))),
+            cancel,
+        ),
     };
     UnsubscribeOutcome {
         connection_id,
         session_id,
         is_watcher,
         wait_on_busy,
+        cancel_pending,
         result,
     }
 }
@@ -637,11 +747,44 @@ fn push_tab_effects(result: &mut ShellEventResult, tab_id: u64, effects: Vec<Eff
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnsubscribeDisposition {
+    Done,
+    Busy,
+    Transient,
+}
+
+fn is_transient_unsubscribe_error(error: &ClientError) -> bool {
+    match error {
+        ClientError::Transport(_) => true,
+        ClientError::Protocol(_) | ClientError::Disconnected => false,
+        ClientError::Rpc(rpc) => matches!(
+            rpc.code,
+            error_codes::TIMED_OUT
+                | error_codes::INTERNAL_ERROR
+                | error_codes::CANCELLED
+                | error_codes::CONFLICT
+                | error_codes::STORAGE_ERROR
+        ),
+    }
+}
+
+fn classify_unsubscribe_result(
+    result: &Result<SessionUnsubscribeResult, ClientError>,
+) -> UnsubscribeDisposition {
+    match result {
+        Ok(_) => UnsubscribeDisposition::Done,
+        Err(_) if is_invalid_state(result) => UnsubscribeDisposition::Busy,
+        Err(error) if is_transient_unsubscribe_error(error) => UnsubscribeDisposition::Transient,
+        Err(_) => UnsubscribeDisposition::Done,
+    }
+}
+
 pub(crate) fn is_invalid_state(result: &Result<SessionUnsubscribeResult, ClientError>) -> bool {
     matches!(
         result,
         Err(ClientError::Rpc(error))
-            if error.code == loom_app_client::error_codes::INVALID_STATE
+            if error.code == error_codes::INVALID_STATE
     )
 }
 

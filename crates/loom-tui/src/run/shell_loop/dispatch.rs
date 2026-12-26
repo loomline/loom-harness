@@ -107,15 +107,7 @@ impl Runner<'_> {
     }
 
     pub(super) fn spawn_unsubscribe(&mut self, task: UnsubscribeTask) {
-        let client = if self
-            .shell
-            .connection_effect_error(&task.connection_id)
-            .is_none()
-        {
-            self.shell.connection_client(&task.connection_id)
-        } else {
-            None
-        };
+        let client = self.shell.unsubscribe_client(&task.connection_id);
         let tx = self.shell_tx.clone();
         self.pending_unsubscribes += 1;
         self.unsubscribe_tasks.spawn(async move {

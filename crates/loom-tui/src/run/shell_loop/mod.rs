@@ -9,12 +9,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::EventStream as TermEventStream;
+use crossterm::event::{EventStream as TermEventStream, KeyCode, KeyModifiers};
 use futures::StreamExt;
 use loom_app_client::{
     AppClient, ClientError, ClientEvent, EventStream as ClientEventStream, ExtensionUiAction,
     SessionSubscribeResult,
 };
+use ratatui::widgets::Paragraph;
 use tokio::sync::{RwLock, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval_at, sleep_until};
@@ -25,7 +26,7 @@ use crate::error::TuiError;
 use crate::frame::FrameCoalescer;
 use crate::input::{KeyStroke, TermInput, convert_event};
 use crate::mouse::MouseSettings;
-use crate::term::TerminalSession;
+use crate::term::{TerminalMode, TerminalSession};
 use crate::theme::Theme;
 
 use super::shell::{Shell, ShellEventResult, TabEffects, UnsubscribeOutcome};
@@ -33,6 +34,23 @@ use super::{
     FRAME_INTERVAL, RunOptions, TICK_INTERVAL, WORKER_SHUTDOWN_TIMEOUT, drain_copy_requests,
 };
 use scheduler::EffectScheduler;
+
+const CLOSING_SESSION_TEXT: &str = "Closing session... press Ctrl+C or Ctrl+D to exit";
+
+pub(in crate::run) fn should_exit_after_close_state(
+    shell: &Shell,
+    pending_opens: usize,
+    pending_unsubscribes: usize,
+) -> bool {
+    shell.tabs.is_empty()
+        && pending_opens == 0
+        && pending_unsubscribes == 0
+        && !shell.has_watchers()
+}
+
+pub(in crate::run) fn zero_tab_draining_key_requests_exit(key: KeyStroke) -> bool {
+    key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('c' | 'd'))
+}
 
 pub(super) struct EffectRequest {
     pub(super) tab_id: u64,
@@ -316,6 +334,11 @@ impl Runner<'_> {
                 if let Some(tab) = self.shell.active_tab_mut() {
                     let effective = tab.state.resolved_theme(base_theme);
                     session.draw_state(&mut tab.state, &effective)?;
+                } else if session.mode() == TerminalMode::Fullscreen {
+                    session.draw(|frame| {
+                        let text = Paragraph::new(CLOSING_SESSION_TEXT).style(base_theme.dim);
+                        frame.render_widget(text, frame.area());
+                    })?;
                 }
             }
             self.emit_notifications()?;
@@ -333,10 +356,7 @@ impl Runner<'_> {
     }
 
     fn should_exit_after_close(&self) -> bool {
-        self.shell.tabs.is_empty()
-            && self.pending_opens == 0
-            && self.pending_unsubscribes == 0
-            && !self.shell.has_watchers()
+        should_exit_after_close_state(&self.shell, self.pending_opens, self.pending_unsubscribes)
     }
 
     fn handle_term(&mut self, input: TermInput) -> Result<(), TuiError> {
@@ -379,6 +399,12 @@ impl Runner<'_> {
     }
 
     fn handle_key(&mut self, key: KeyStroke) -> Result<(), TuiError> {
+        if self.shell.tabs.is_empty() {
+            if zero_tab_draining_key_requests_exit(key) {
+                self.quit_requested = true;
+            }
+            return Ok(());
+        }
         let action = self
             .shell
             .active_tab()
