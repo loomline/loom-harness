@@ -592,7 +592,13 @@ fn child_pending_params(
         json!({"path": format!("{interaction_id}.txt")}),
         None,
     )
-    .with_session_id(child_session_id);
+    .with_session_id(child_session_id)
+    .with_execution_correlation(
+        Some(format!("inv-{interaction_id}")),
+        Some(format!("op-{interaction_id}")),
+        Some(3),
+    )
+    .with_argument_digest(format!("sha256:{interaction_id}"));
     if let Some(parent_session_id) = parent_session_id {
         interaction = interaction.with_parent_session_id(parent_session_id);
     }
@@ -897,9 +903,11 @@ async fn child_approval_routes_to_its_parent_with_two_active_prompts() {
 }
 
 #[tokio::test]
-async fn child_approval_with_unmatched_parent_is_not_shown_on_unrelated_prompt() {
+async fn unroutable_child_approvals_are_denied_on_child_sessions_without_disturbing_parent() {
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let (read, mut write) = tokio::io::split(server_io);
+    let resolved = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let resolved_task = resolved.clone();
 
     let server = tokio::spawn(async move {
         let mut lines = BufReader::new(read).lines();
@@ -925,7 +933,7 @@ async fn child_approval_with_unmatched_parent_is_not_shown_on_unrelated_prompt()
                         }),
                     )
                     .await;
-                    let orphan_parent = child_pending_params(
+                    let unmatched_parent = child_pending_params(
                         "int-unrelated",
                         "child-other",
                         Some("parent-unsubscribed"),
@@ -933,10 +941,33 @@ async fn child_approval_with_unmatched_parent_is_not_shown_on_unrelated_prompt()
                     );
                     let missing_parent =
                         child_pending_params("int-orphan", "child-orphan", None, 51);
-                    write_json_line(&mut write, &session_event_notification(orphan_parent)).await;
+                    write_json_line(&mut write, &session_event_notification(unmatched_parent))
+                        .await;
                     write_json_line(&mut write, &session_event_notification(missing_parent)).await;
-                    for params in parent_turn_events("parent-1", 2) {
-                        write_json_line(&mut write, &session_event_notification(params)).await;
+                }
+                "interaction/resolve" => {
+                    let params = req.get("params").cloned().unwrap();
+                    let count = {
+                        let mut resolved = resolved_task.lock().unwrap();
+                        resolved.push(params.clone());
+                        resolved.len()
+                    };
+                    write_json_line(
+                        &mut write,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "interaction_id": params["interaction_id"],
+                                "status": "resolved"
+                            }
+                        }),
+                    )
+                    .await;
+                    if count == 2 {
+                        for params in parent_turn_events("parent-1", 2) {
+                            write_json_line(&mut write, &session_event_notification(params)).await;
+                        }
                     }
                 }
                 _ => {
@@ -966,10 +997,33 @@ async fn child_approval_with_unmatched_parent_is_not_shown_on_unrelated_prompt()
         ),
     )
     .await
-    .expect("prompt completes without child routing")
+    .expect("unroutable child approvals must be denied so prompt can finish")
     .expect("prompt succeeds");
     assert_eq!(stop, AcpStopReason::EndTurn);
     assert!(permission_ids(&recorded_events).is_empty());
+
+    let resolved = resolved.lock().unwrap();
+    assert_eq!(resolved.len(), 2);
+    for (interaction_id, child_session_id) in [
+        ("int-unrelated", "child-other"),
+        ("int-orphan", "child-orphan"),
+    ] {
+        let params = resolved
+            .iter()
+            .find(|params| params["interaction_id"] == interaction_id)
+            .unwrap_or_else(|| panic!("denied resolution for {interaction_id}"));
+        assert_eq!(params["session_id"], child_session_id);
+        assert_ne!(params["session_id"], "parent-1");
+        assert_eq!(params["resolution"]["type"], "denied");
+        assert!(params["resolution"]["reason"].is_string());
+        assert_eq!(params["invocation_id"], format!("inv-{interaction_id}"));
+        assert_eq!(params["operation_id"], format!("op-{interaction_id}"));
+        assert_eq!(params["attempt"], 3);
+        assert_eq!(
+            params["argument_digest"],
+            format!("sha256:{interaction_id}")
+        );
+    }
 
     server.abort();
 }

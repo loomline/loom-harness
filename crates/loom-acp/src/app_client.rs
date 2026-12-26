@@ -323,6 +323,40 @@ fn find_parent_subscription(
     subscriptions.get(parent_id).cloned()
 }
 
+/// Settles a pending interaction that no active prompt could receive, such as
+/// a child approval whose parent prompt is absent or closed. Removes the
+/// correlation (as InteractionResolved does) and denies against the owning
+/// session so the broker waiter never blocks indefinitely.
+fn deny_unroutable_interaction(
+    shared: &RouterShared,
+    client: &AppClient,
+    interaction: &loom_core::PendingInteraction,
+) {
+    let correlation = shared
+        .interactions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&interaction.id);
+    let Some(correlation) = correlation else {
+        return;
+    };
+    let client = client.clone();
+    let params = InteractionResolveParams {
+        session_id: correlation.session_id,
+        interaction_id: interaction.id.clone(),
+        resolution: loom_app_client::InteractionResolution::denied(Some(
+            "no active prompt can surface this permission request".to_string(),
+        )),
+        invocation_id: correlation.invocation_id,
+        operation_id: correlation.operation_id,
+        attempt: correlation.attempt,
+        argument_digest: correlation.argument_digest,
+    };
+    tokio::spawn(async move {
+        let _ = client.interaction_resolve_params(params).await;
+    });
+}
+
 async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client: AppClient) {
     while let Some(event) = events.recv().await {
         match event {
@@ -349,11 +383,7 @@ async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client
                                     argument_digest: interaction.argument_digest.clone(),
                                 },
                             );
-                        child_interaction = Some((
-                            target_session,
-                            interaction.parent_session_id.clone(),
-                            interaction.clone(),
-                        ));
+                        child_interaction = Some((target_session, interaction.clone()));
                     }
                     loom_app_client::SessionEvent::InteractionResolved {
                         interaction_id, ..
@@ -367,15 +397,23 @@ async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client
                     _ => {}
                 }
                 if !send_to_session(&shared, &session_id, PromptEvent::Session(Box::new(params)))
-                    && let Some((child_session_id, parent_session_id, interaction)) =
-                        child_interaction
-                    && let Some(parent_sender) =
-                        find_parent_subscription(&shared, parent_session_id.as_deref())
+                    && let Some((child_session_id, interaction)) = child_interaction
                 {
-                    let _ = parent_sender.send(PromptEvent::ChildInteractionPending {
-                        child_session_id,
-                        interaction: Box::new(interaction),
-                    });
+                    let delivered = match find_parent_subscription(
+                        &shared,
+                        interaction.parent_session_id.as_deref(),
+                    ) {
+                        Some(parent_sender) => parent_sender
+                            .send(PromptEvent::ChildInteractionPending {
+                                child_session_id,
+                                interaction: Box::new(interaction.clone()),
+                            })
+                            .is_ok(),
+                        None => false,
+                    };
+                    if !delivered {
+                        deny_unroutable_interaction(&shared, &client, &interaction);
+                    }
                 }
             }
             ClientEvent::ExtensionUiShow(params) => {
