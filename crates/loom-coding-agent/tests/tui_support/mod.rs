@@ -263,12 +263,12 @@ impl PtyChild {
     }
 
     /// True when `needle` appears in the emulated terminal scrollback or
-    /// visible screen. Offsets stay within the viewport height because vt100
-    /// exposes scrollback only through relative scroll offsets.
+    /// visible screen. Steps across the full configured scrollback window and
+    /// stops as soon as vt100 clamps the offset to the actual scrollback depth.
     pub fn history_contains(&mut self, needle: &str) -> bool {
         let mut found = false;
         let mut offset = 0usize;
-        while offset <= usize::from(ROWS) {
+        while offset <= 2000 {
             self.parser.set_scrollback(offset);
             if self.screen_text().contains(needle) {
                 found = true;

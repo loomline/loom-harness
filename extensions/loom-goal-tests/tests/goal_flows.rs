@@ -408,12 +408,12 @@ async fn cancelled_active_turn_pauses_goal_and_explicit_resume_clears_gate() {
     let created = create_goal(&session, "cancel me").await;
     let goal_id = created["id"].as_str().unwrap().to_string();
 
-    let dropped = provider.push_turn_pending();
+    let (started, dropped) = provider.push_turn_pending_with_started();
     let cancel = CancellationToken::new();
     let trigger_cancel = {
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = started.await;
             cancel.cancel();
         })
     };

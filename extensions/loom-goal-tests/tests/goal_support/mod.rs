@@ -166,12 +166,17 @@ pub enum VerifierReply {
     Pending(Arc<AtomicBool>),
 }
 
+struct PendingTurn {
+    started: Option<tokio::sync::oneshot::Sender<()>>,
+    dropped: Arc<AtomicBool>,
+}
+
 /// Provider that separates tool-bearing agent turns from tool-less auxiliary
 /// model jobs (the goal verifier) into independent scripted queues.
 pub struct GoalProvider {
     name: String,
     turn: Mutex<VecDeque<Vec<ModelEvent>>>,
-    turn_pending: Mutex<VecDeque<Arc<AtomicBool>>>,
+    turn_pending: Mutex<VecDeque<PendingTurn>>,
     verifier: Mutex<VecDeque<VerifierReply>>,
     requests: Mutex<Vec<ModelRequest>>,
 }
@@ -209,8 +214,25 @@ impl GoalProvider {
     /// stream is dropped (for example when the turn is cancelled).
     pub fn push_turn_pending(&self) -> Arc<AtomicBool> {
         let dropped = Arc::new(AtomicBool::new(false));
-        self.turn_pending.lock().unwrap().push_back(dropped.clone());
+        self.turn_pending.lock().unwrap().push_back(PendingTurn {
+            started: None,
+            dropped: dropped.clone(),
+        });
         dropped
+    }
+
+    /// Script a pending agent turn stream that signals `started` as soon as
+    /// `ModelProvider::stream` is entered and sets `dropped` when cancelled.
+    pub fn push_turn_pending_with_started(
+        &self,
+    ) -> (tokio::sync::oneshot::Receiver<()>, Arc<AtomicBool>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        self.turn_pending.lock().unwrap().push_back(PendingTurn {
+            started: Some(tx),
+            dropped: dropped.clone(),
+        });
+        (rx, dropped)
     }
 
     pub fn push_verifier(&self, events: Vec<ModelEvent>) {
@@ -314,8 +336,13 @@ impl ModelProvider for GoalProvider {
                 )))),
             }
         } else {
-            if let Some(dropped) = self.turn_pending.lock().unwrap().pop_front() {
-                return Box::pin(PendingStream { dropped });
+            if let Some(pending) = self.turn_pending.lock().unwrap().pop_front() {
+                if let Some(tx) = pending.started {
+                    let _ = tx.send(());
+                }
+                return Box::pin(PendingStream {
+                    dropped: pending.dropped,
+                });
             }
             let events =
                 self.turn.lock().unwrap().pop_front().unwrap_or_else(|| {

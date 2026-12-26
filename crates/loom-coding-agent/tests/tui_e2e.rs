@@ -99,6 +99,9 @@ async fn inline_tui_scrolls_committed_history_into_scrollback() {
     pty.wait_for_screen("mock-model");
     pty.send(b"scrolling prompt\r");
     pty.wait_for_screen("SCROLL_LINE_35");
+    // Wait for the turn to settle so the full assistant response commits from
+    // the live streaming region into native terminal scrollback.
+    pty.wait_for_idle();
 
     // The first committed rows leave the visible screen and stay in native
     // scrollback instead of being rewritten by the live region.
