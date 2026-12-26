@@ -1,5 +1,6 @@
 //! Structured output helper built on the generic agent loop.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -21,12 +22,12 @@ const FINAL_ANSWER_TOOL: &str = "final_answer";
 
 struct FinalAnswerTool {
     schema: Value,
-    captured: Arc<Mutex<Option<Value>>>,
+    delivered: Arc<Mutex<HashMap<String, Value>>>,
 }
 
 impl FinalAnswerTool {
-    fn new(schema: Value, captured: Arc<Mutex<Option<Value>>>) -> Self {
-        Self { schema, captured }
+    fn new(schema: Value, delivered: Arc<Mutex<HashMap<String, Value>>>) -> Self {
+        Self { schema, delivered }
     }
 }
 
@@ -57,10 +58,27 @@ impl Tool for FinalAnswerTool {
         false
     }
 
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
-        let mut slot = self.captured.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(args);
-        ToolResult::text("final answer recorded")
+    async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
+        let delivered = Arc::clone(&self.delivered);
+        let call_id = ctx.call_id.clone();
+        // Defer adoption until post-middleware, post-`after_tool_call`
+        // delivery so blocked, errored, timed-out, cancelled, or redacted
+        // results cannot leak pre-hook arguments as a successful answer.
+        let deferred = ctx.on_result_delivered(move |final_result| {
+            if let Some(value) = extract_delivered_answer(final_result) {
+                delivered
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(call_id, value);
+            }
+        });
+        if !deferred && !ctx.is_cancelled() {
+            self.delivered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(ctx.call_id, args.clone());
+        }
+        ToolResult::structured("final answer recorded", args)
     }
 }
 
@@ -82,8 +100,8 @@ where
             format!("failed to serialize response schema: {error}"),
         )
     })?;
-    let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-    let tool = Arc::new(FinalAnswerTool::new(schema.clone(), captured.clone()));
+    let delivered: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let tool = Arc::new(FinalAnswerTool::new(schema.clone(), delivered.clone()));
     let mut params = agent.params().clone();
     params.response_schema = Some(schema.clone());
     let derived = agent.with_params(params).with_replaced_tool(tool);
@@ -101,7 +119,7 @@ where
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }
-        *captured.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        delivered.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
         let mut collected_messages: Vec<Message> = Vec::new();
         let mut pending_tool_results: Vec<ContentBlock> = Vec::new();
@@ -131,17 +149,21 @@ where
                     tool_call_id,
                     tool_name,
                     result,
-                    ..
+                    is_error,
                 } => {
-                    if tool_name == FINAL_ANSWER_TOOL {
-                        let args = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        if let Some(args) = args {
-                            captured_answer = Some(args);
-                            // Finish the current batch (including ToolCallEnd,
-                            // TurnEnd, and AgentEnd hooks), then exit without
-                            // starting another model turn.
-                            run.stop_after_batch();
-                        }
+                    let delivered_value = delivered
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&tool_call_id);
+                    if !is_error
+                        && !result.is_error
+                        && let Some(value) = delivered_value
+                    {
+                        captured_answer = Some(value);
+                        // Finish the current batch (including ToolCallEnd,
+                        // TurnEnd, and AgentEnd hooks), then exit without
+                        // starting another model turn.
+                        run.stop_after_batch();
                     }
                     pending_tool_results.push(ContentBlock::tool_result(
                         tool_call_id,
@@ -157,7 +179,6 @@ where
                 }
                 AgentEvent::AgentEnd { reason } => {
                     end_reason = Some(reason);
-                    break;
                 }
                 _ => {}
             }
@@ -186,38 +207,43 @@ where
             return Err(error);
         }
 
+        // Require a clean Completed termination even when a final_answer call
+        // already delivered, so sibling cancellation, suspension, or error
+        // endings cannot be masked as a successful structured result.
+        match end_reason {
+            Some(AgentEndReason::Completed) => {}
+            Some(AgentEndReason::Cancelled) => return Err(LoomError::cancel()),
+            Some(AgentEndReason::MaxTurns) => {
+                return Err(LoomError::new(
+                    ErrorKind::ToolError,
+                    "structured output did not complete within max turns",
+                ));
+            }
+            Some(AgentEndReason::Error) => {
+                return Err(LoomError::new(
+                    ErrorKind::Internal,
+                    "agent run ended with an error",
+                ));
+            }
+            Some(AgentEndReason::Suspended) => {
+                return Err(LoomError::new(
+                    ErrorKind::Internal,
+                    "agent run suspended awaiting resolution",
+                ));
+            }
+            None => {
+                return Err(LoomError::new(
+                    ErrorKind::Internal,
+                    "agent run ended without a terminal event",
+                ));
+            }
+        }
+
         let parsed = match captured_answer {
             Some(value) => Ok(value),
-            None => match end_reason {
-                Some(AgentEndReason::Completed) => match last_assistant_text(&collected_messages) {
-                    Some(text) => parse_candidate(&text),
-                    None => Err("response contained no text".to_string()),
-                },
-                Some(AgentEndReason::Cancelled) => return Err(LoomError::cancel()),
-                Some(AgentEndReason::MaxTurns) => {
-                    return Err(LoomError::new(
-                        ErrorKind::ToolError,
-                        "structured output did not complete within max turns",
-                    ));
-                }
-                Some(AgentEndReason::Error) => {
-                    return Err(LoomError::new(
-                        ErrorKind::Internal,
-                        "agent run ended with an error",
-                    ));
-                }
-                Some(AgentEndReason::Suspended) => {
-                    return Err(LoomError::new(
-                        ErrorKind::Internal,
-                        "agent run suspended awaiting resolution",
-                    ));
-                }
-                None => {
-                    return Err(LoomError::new(
-                        ErrorKind::Internal,
-                        "agent run ended without a terminal event",
-                    ));
-                }
+            None => match last_assistant_text(&collected_messages) {
+                Some(text) => parse_candidate(&text),
+                None => Err("response contained no text".to_string()),
             },
         };
 
@@ -289,26 +315,49 @@ fn fill_unanswered_tool_calls(assistant: &Message, results: &mut Vec<ContentBloc
     }
 }
 
+fn extract_delivered_answer(result: &ToolResult) -> Option<Value> {
+    if result.is_error {
+        return None;
+    }
+    if let Some(value) = result.structured_output() {
+        return Some(value.clone());
+    }
+    let text = extract_text_blocks(&result.content)?;
+    parse_candidate(&text).ok()
+}
+
+fn extract_text_blocks(content: &[ContentBlock]) -> Option<String> {
+    let text: String = content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
 fn last_assistant_text(messages: &[Message]) -> Option<String> {
-    messages.iter().rev().find_map(|message| {
-        if message.role != loom_core::message::Role::Assistant {
-            return None;
-        }
-        let text: String = message
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("");
-        if text.trim().is_empty() {
-            None
-        } else {
-            Some(text)
-        }
-    })
+    let message = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant)?;
+    // Never fall back to companion text from a tool-calling turn (such as a
+    // blocked `final_answer` paired with `request_end_invocation()`), and
+    // never walk backwards past a textless final assistant turn.
+    if message
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
+    {
+        return None;
+    }
+    extract_text_blocks(&message.content)
 }
 
 /// Accepts raw JSON, fenced code blocks anywhere in the text (any or no
