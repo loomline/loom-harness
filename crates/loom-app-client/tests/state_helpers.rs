@@ -263,6 +263,27 @@ fn cursor_adopts_authoritative_snapshot_regardless_of_replayed() {
 }
 
 #[test]
+fn cursor_ignores_older_snapshot_in_same_epoch() {
+    let mut newer = snapshot("sess-1", 4, 12, Vec::new());
+    newer.head = Some("e-12".to_string());
+    let mut cursor = SessionCursor::from_snapshot(&newer);
+    let mut older = snapshot("sess-1", 4, 7, Vec::new());
+    older.head = Some("e-7".to_string());
+
+    assert!(cursor.is_stale_snapshot(&older));
+    assert!(!cursor.adopt_snapshot(&older));
+    assert_eq!((cursor.log_epoch, cursor.seq), (4, 12));
+    assert_eq!(cursor.head.as_deref(), Some("e-12"));
+
+    // Equal sequence, another epoch, or another session stays authoritative.
+    assert!(!cursor.is_stale_snapshot(&snapshot("sess-1", 4, 12, Vec::new())));
+    assert!(cursor.adopt_snapshot(&snapshot("sess-1", 5, 1, Vec::new())));
+    assert_eq!((cursor.log_epoch, cursor.seq), (5, 1));
+    assert!(cursor.adopt_snapshot(&snapshot("sess-2", 5, 0, Vec::new())));
+    assert_eq!(cursor.session_id, "sess-2");
+}
+
+#[test]
 fn pending_interactions_filter_by_session_and_parent() {
     let mut pending = PendingInteractions::default();
     let root_int = PendingInteraction::user_input("i-root", "root?").with_session_id("parent-1");

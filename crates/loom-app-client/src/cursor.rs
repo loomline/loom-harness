@@ -84,10 +84,28 @@ impl SessionCursor {
         }
     }
 
+    /// True when `snapshot` describes an older point of the same durable log
+    /// than this cursor: same session and log epoch but a lower `seq`.
+    /// Snapshot responses can arrive out of order (for example a reload issued
+    /// before a resubscribe), so an older one must not rewind the cursor or
+    /// replace newer state built from later events. Another epoch or session
+    /// is always authoritative because sequence numbers are not comparable
+    /// across logs.
+    pub fn is_stale_snapshot(&self, snapshot: &Snapshot) -> bool {
+        snapshot.session_id == self.session_id
+            && snapshot.log_epoch == self.log_epoch
+            && snapshot.seq < self.seq
+    }
+
     /// Replaces the cursor with an authoritative snapshot. Reconnect and
     /// resubscribe paths must adopt the snapshot even when the response also
-    /// reported `replayed: true`.
-    pub fn adopt_snapshot(&mut self, snapshot: &Snapshot) {
+    /// reported `replayed: true`. A stale snapshot (see
+    /// [`Self::is_stale_snapshot`]) is ignored; returns whether the snapshot
+    /// was adopted.
+    pub fn adopt_snapshot(&mut self, snapshot: &Snapshot) -> bool {
+        if self.is_stale_snapshot(snapshot) {
+            return false;
+        }
         self.session_id = snapshot.session_id.clone();
         self.log_epoch = snapshot.log_epoch;
         self.seq = snapshot.seq;
@@ -96,11 +114,13 @@ impl SessionCursor {
         self.branch_id = snapshot.branch_id.clone();
         self.head = snapshot.head.clone();
         self.active_work = snapshot.active_work;
+        true
     }
 
-    /// Replaces the cursor from an authoritative subscribe/resume result.
-    pub fn adopt_subscribe_result(&mut self, result: &SessionSubscribeResult) {
-        self.adopt_snapshot(&result.snapshot);
+    /// Replaces the cursor from an authoritative subscribe/resume result;
+    /// returns whether the snapshot was adopted.
+    pub fn adopt_subscribe_result(&mut self, result: &SessionSubscribeResult) -> bool {
+        self.adopt_snapshot(&result.snapshot)
     }
 
     /// Offers an event to the cursor.
