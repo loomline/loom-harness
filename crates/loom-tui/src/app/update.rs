@@ -2,9 +2,8 @@
 //! RPC outcomes.
 
 use loom_app_client::{
-    ActiveTurn, ClientError, ClientEvent, CommandOutputAction, ContextUsage, ExtensionListResult,
-    PendingInteractions, PromptContent, SessionCursor, SessionEvent, SessionEventParams,
-    SessionStatus, Snapshot, StreamingBehavior, methods,
+    ActiveTurn, ClientError, ClientEvent, ContextUsage, ExtensionListResult, PendingInteractions,
+    SessionCursor, SessionEvent, SessionEventParams, SessionStatus, Snapshot, methods,
 };
 use loom_protocol::SessionListEntry;
 
@@ -478,47 +477,11 @@ impl AppState {
                     Vec::new()
                 }
             },
-            RpcOutcome::CommandRun { name, result } => {
-                match result {
-                    Ok(outcome) => {
-                        if outcome.output_action == CommandOutputAction::SubmitToModel {
-                            if !outcome.output.trim().is_empty() {
-                                let behavior = if self.running {
-                                    StreamingBehavior::Steer
-                                } else {
-                                    StreamingBehavior::FollowUp
-                                };
-                                return vec![Effect::Prompt {
-                                    content: vec![PromptContent::Text {
-                                        text: outcome.output,
-                                    }],
-                                    behavior,
-                                }];
-                            }
-                            return Vec::new();
-                        }
-                        let text = if outcome.output.is_empty() {
-                            "command completed".to_string()
-                        } else {
-                            outcome.output
-                        };
-                        self.transcript.push_notice(text, NoticeLevel::Dim);
-                        // Server commands may mutate session metadata (permission
-                        // mode, extensions); refresh both the
-                        // snapshot and command list so the header, palette, and
-                        // dispatch table stay current.
-                        let mut effects = vec![Effect::RefreshSnapshot];
-                        if self.method_supported(methods::COMMAND_LIST) {
-                            effects.push(Effect::RefreshCommands);
-                        }
-                        return effects;
-                    }
-                    Err(error) => {
-                        self.report_error(&format!("/{name}"), &error);
-                    }
-                }
-                Vec::new()
-            }
+            RpcOutcome::CommandRun {
+                session_id,
+                name,
+                result,
+            } => self.apply_command_run_outcome(&session_id, &name, result),
             RpcOutcome::Extensions(result) => {
                 match result {
                     Ok(list) => {

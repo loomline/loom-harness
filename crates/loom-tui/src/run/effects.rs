@@ -319,6 +319,7 @@ pub(crate) async fn execute_effect(
             }
         }
         Effect::RunCommand { name, arguments } => RpcOutcome::CommandRun {
+            session_id: session_id.to_string(),
             name: name.clone(),
             result: client.command_run(session_id, &name, &arguments).await,
         },
@@ -467,6 +468,7 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
             result: Err(error),
         },
         Effect::RunCommand { name, .. } => RpcOutcome::CommandRun {
+            session_id: session_id.to_string(),
             name,
             result: Err(error),
         },

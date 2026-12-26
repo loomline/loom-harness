@@ -549,6 +549,7 @@ fn resolved_error_reopens_pending_interaction_modal() {
 fn command_run_success_pushes_notice_or_fallback() {
     let mut state = new_state();
     let effects = state.apply_rpc(RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
         name: "deploy".to_string(),
         result: Ok(CommandRunResult::display("deployed ok")),
     });
@@ -560,6 +561,7 @@ fn command_run_success_pushes_notice_or_fallback() {
 
     let mut state = new_state();
     let effects = state.apply_rpc(RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
         name: "deploy".to_string(),
         result: Ok(CommandRunResult::display("")),
     });
@@ -573,6 +575,7 @@ fn command_run_success_pushes_notice_or_fallback() {
     let mut no_cmd_list = new_state();
     no_cmd_list.set_capabilities(ServerCapabilities::default());
     let effects = no_cmd_list.apply_rpc(RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
         name: "deploy".to_string(),
         result: Ok(CommandRunResult::display("ok")),
     });
@@ -583,6 +586,7 @@ fn command_run_success_pushes_notice_or_fallback() {
 fn command_run_error_is_reported_with_slash_name() {
     let mut state = new_state();
     state.apply_rpc(RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
         name: "deploy".to_string(),
         result: Err(rpc_error()),
     });
@@ -595,6 +599,7 @@ fn command_run_output_action_drives_submit_to_model_vs_display() {
     // directly drives SubmitToModel vs Display.
     let mut state = new_state();
     let effects = state.apply_rpc(RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
         name: "review".to_string(),
         result: Ok(CommandRunResult {
             output: "Please review the latest diff".to_string(),
@@ -614,6 +619,7 @@ fn command_run_output_action_drives_submit_to_model_vs_display() {
 
     // Empty/whitespace SubmitToModel output is skipped rather than submitted.
     let empty_submit = state.apply_rpc(RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
         name: "review".to_string(),
         result: Ok(CommandRunResult {
             output: "   \n ".to_string(),
@@ -625,6 +631,7 @@ fn command_run_output_action_drives_submit_to_model_vs_display() {
 
     state.running = true;
     let effects = state.apply_rpc(RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
         name: "brief".to_string(),
         result: Ok(CommandRunResult {
             output: "Summarize today's changes".to_string(),
@@ -643,6 +650,7 @@ fn command_run_output_action_drives_submit_to_model_vs_display() {
     );
 
     let effects = state.apply_rpc(RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
         name: "deploy".to_string(),
         result: Ok(CommandRunResult {
             output: "deployed ok".to_string(),
@@ -671,6 +679,7 @@ fn hidden_submit_to_model_command_submits_output_to_model() {
     );
 
     let effects = state.apply_rpc(RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
         name: "SECRET".to_string(),
         result: Ok(CommandRunResult {
             output: "Generated prompt body".to_string(),
@@ -688,6 +697,54 @@ fn hidden_submit_to_model_command_submits_output_to_model() {
         }]
     );
     assert!(!render(&mut state).contains("Generated prompt body"));
+}
+
+#[test]
+fn command_run_result_from_previous_session_is_not_applied_after_switch() {
+    // The command was queued on SESSION while an OpenSession to session-b was
+    // in flight; the switch completes before the command result arrives.
+    let mut state = new_state();
+    let mut snap = snapshot();
+    snap.session_id = "session-b".to_string();
+    state.apply_rpc(opened_ok("session-b", snap));
+    assert_eq!(state.session_id, "session-b");
+
+    let effects = state.apply_rpc(RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
+        name: "review".to_string(),
+        result: Ok(CommandRunResult {
+            output: "Please review the latest diff".to_string(),
+            command: None,
+            output_action: CommandOutputAction::SubmitToModel,
+        }),
+    });
+    assert!(
+        effects.is_empty(),
+        "a stale submit-to-model result must never prompt another session: {effects:?}"
+    );
+
+    let effects = state.apply_rpc(RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
+        name: "deploy".to_string(),
+        result: Ok(CommandRunResult::display("deployed ok")),
+    });
+    assert!(effects.is_empty(), "{effects:?}");
+    state.apply_rpc(RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
+        name: "deploy".to_string(),
+        result: Err(rpc_error()),
+    });
+    let rendered = render(&mut state);
+    assert!(!rendered.contains("deployed ok"), "{rendered}");
+    assert!(!rendered.contains("/deploy: rpc error"), "{rendered}");
+    assert!(
+        state
+            .status_hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("/deploy")),
+        "{:?}",
+        state.status_hint
+    );
 }
 
 #[test]

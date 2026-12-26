@@ -503,6 +503,8 @@ pub enum RpcOutcome {
     },
     /// Result of [`Effect::RunCommand`].
     CommandRun {
+        /// Session the command ran against when the effect was queued.
+        session_id: String,
         /// Command name that was run.
         name: String,
         /// Success or failure.

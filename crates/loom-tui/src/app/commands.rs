@@ -4,18 +4,80 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use loom_app_client::methods;
-use loom_app_client::{CommandAction, CommandActionKind, PromptContent, StreamingBehavior};
+use loom_app_client::{
+    ClientError, CommandAction, CommandActionKind, CommandOutputAction, CommandRunResult,
+    PromptContent, StreamingBehavior,
+};
 
 use crate::editor::Composer;
 use crate::keymap_config::keymap_report;
 use crate::slash::{SlashCommand, parse_slash};
 use crate::term::TerminalMode;
+use crate::transcript::NoticeLevel;
 
 use super::effects::{Effect, ForkChoice, SessionTarget};
 use super::modals::{Modal, PickerMode};
 use super::state::AppState;
 
 impl AppState {
+    /// Apply a `command/run` result for the session it was queued against.
+    ///
+    /// A command queued while a session switch was in flight can complete
+    /// after the tab already shows another session. Its output belongs to the
+    /// originating session: a submit-to-model result must never be prompted
+    /// into the new session, and display output or errors must not appear in
+    /// the new session's transcript, so only a status hint records the drop.
+    pub(crate) fn apply_command_run_outcome(
+        &mut self,
+        session_id: &str,
+        name: &str,
+        result: Result<CommandRunResult, ClientError>,
+    ) -> Vec<Effect> {
+        if session_id != self.session_id {
+            self.status_hint = Some(format!(
+                "/{name} finished in session {session_id}; result not shown"
+            ));
+            return Vec::new();
+        }
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.report_error(&format!("/{name}"), &error);
+                return Vec::new();
+            }
+        };
+        if outcome.output_action == CommandOutputAction::SubmitToModel {
+            if outcome.output.trim().is_empty() {
+                return Vec::new();
+            }
+            let behavior = if self.running {
+                StreamingBehavior::Steer
+            } else {
+                StreamingBehavior::FollowUp
+            };
+            return vec![Effect::Prompt {
+                content: vec![PromptContent::Text {
+                    text: outcome.output,
+                }],
+                behavior,
+            }];
+        }
+        let text = if outcome.output.is_empty() {
+            "command completed".to_string()
+        } else {
+            outcome.output
+        };
+        self.transcript.push_notice(text, NoticeLevel::Dim);
+        // Server commands may mutate session metadata (permission mode,
+        // extensions); refresh both the snapshot and command list so the
+        // header, palette, and dispatch table stay current.
+        let mut effects = vec![Effect::RefreshSnapshot];
+        if self.method_supported(methods::COMMAND_LIST) {
+            effects.push(Effect::RefreshCommands);
+        }
+        effects
+    }
+
     /// Submit the composer contents (or run a slash command).
     ///
     /// `follow_up` is true for Alt+Enter: the prompt is always sent with
