@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use loom_core::{
     ContentBlock, ErrorKind, ExecutionRef, InteractionKind, InteractionResolution, Message,
-    OperationOutcomeRecord, OperationOutcomeStatus, PendingInteraction, Role, SuspensionRequest,
-    ToolResult, normalize_request_messages,
+    OperationIntentRecord, OperationOutcomeRecord, OperationOutcomeStatus, PendingInteraction,
+    ReplaySafety, Role, SuspensionRequest, ToolResult, normalize_request_messages,
 };
 use loom_session::{
     EntryErasureRequest, EntryKind, FileSessionStore, HistorySearchOptions,
@@ -331,6 +331,25 @@ fn erasing_assistant_tool_call_scrubs_companion_pending_interaction_and_suspensi
     store
         .append(
             id,
+            EntryKind::OperationIntent {
+                intent: OperationIntentRecord {
+                    execution: ExecutionRef::default().for_operation("op-1"),
+                    tool_call_id: "call-secret-arg".to_string(),
+                    tool_name: "deploy".to_string(),
+                    source_ordinal: 0,
+                    attempt: 1,
+                    argument_digest: "sha256:abc".to_string(),
+                    arguments: Some(json!({"token": "SECRET_INTENT_ARG_777"})),
+                    policy_fingerprint: None,
+                    extension_generation: None,
+                    replay_safety: ReplaySafety::NotReplaySafe,
+                },
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            id,
             EntryKind::SuspensionRecord {
                 execution: ExecutionRef::default(),
                 request: SuspensionRequest::ConfirmationRequired {
@@ -369,6 +388,7 @@ fn erasing_assistant_tool_call_scrubs_companion_pending_interaction_and_suspensi
         "SECRET_SUSP_REASON_444",
         "SECRET_SUSP_SUGG_555",
         "SECRET_CHECKPOINT_666",
+        "SECRET_INTENT_ARG_777",
     ] {
         assert!(
             !raw_jsonl.contains(secret),
@@ -477,4 +497,387 @@ fn erasing_resolved_interaction_and_suspension_redacts_secrets_without_resurrect
         pending_suspensions(&reopened).unwrap().is_empty(),
         "erasing SuspensionResolved must not resurrect SuspensionRecord as pending"
     );
+}
+
+#[test]
+fn direct_erasure_of_intent_or_suspension_scrubs_all_companion_attempts_and_digests() {
+    for target_kind in ["intent", "suspension"] {
+        let dir = TempDirGuard::new("loom-session-erase-direct-op");
+        let store = FileSessionStore::new(dir.path());
+        let created = store.create().unwrap();
+        let id = &created.id;
+
+        let exec = ExecutionRef::new(id, "runtime", "inv-1").for_operation("op-multi");
+        let args1 = json!({"token": "SECRET_ATTEMPT1_ARGS"});
+        let digest1 = loom_core::canonical_arguments_digest(&args1);
+        let args2 = json!({"token": "SECRET_ATTEMPT2_ARGS"});
+        let digest2 = loom_core::canonical_arguments_digest(&args2);
+
+        let intent1 = store
+            .append(
+                id,
+                EntryKind::OperationIntent {
+                    intent: OperationIntentRecord {
+                        execution: exec.clone(),
+                        tool_call_id: "call-multi".to_string(),
+                        tool_name: "deploy".to_string(),
+                        source_ordinal: 0,
+                        attempt: 1,
+                        argument_digest: digest1.clone(),
+                        arguments: Some(args1),
+                        policy_fingerprint: None,
+                        extension_generation: None,
+                        replay_safety: ReplaySafety::NotReplaySafe,
+                    },
+                },
+            )
+            .unwrap();
+        let susp1 = store
+            .append(
+                id,
+                EntryKind::SuspensionRecord {
+                    execution: exec.clone(),
+                    request: SuspensionRequest::ConfirmationRequired {
+                        interaction_id: "susp-1".to_string(),
+                        tool_call_id: "call-multi".to_string(),
+                        operation_id: "op-multi".to_string(),
+                        attempt: 1,
+                        tool_name: "deploy".to_string(),
+                        argument_digest: digest1.clone(),
+                        reason: "SECRET_SUSP1_REASON".to_string(),
+                        suggestions: vec![],
+                        scope_options: vec![],
+                        remaining_timeout_ms: None,
+                        extension_id: None,
+                        extension_generation: None,
+                        checkpoint: Some(json!({"k": "SECRET_SUSP1_CP"})),
+                    },
+                },
+            )
+            .unwrap();
+        store
+            .append(
+                id,
+                EntryKind::OperationIntent {
+                    intent: OperationIntentRecord {
+                        execution: exec.clone(),
+                        tool_call_id: "call-multi".to_string(),
+                        tool_name: "deploy".to_string(),
+                        source_ordinal: 0,
+                        attempt: 2,
+                        argument_digest: digest2.clone(),
+                        arguments: Some(args2),
+                        policy_fingerprint: None,
+                        extension_generation: None,
+                        replay_safety: ReplaySafety::NotReplaySafe,
+                    },
+                },
+            )
+            .unwrap();
+        store
+            .append(
+                id,
+                EntryKind::OperationOutcome {
+                    outcome: OperationOutcomeRecord {
+                        execution: exec.clone(),
+                        tool_call_id: "call-multi".to_string(),
+                        tool_name: "deploy".to_string(),
+                        attempt: 2,
+                        status: OperationOutcomeStatus::Interrupted {
+                            outcome_unknown: false,
+                        },
+                        result: None,
+                        error_kind: None,
+                        artifacts: Vec::new(),
+                        suspension: Some(SuspensionRequest::UserInput {
+                            interaction_id: "susp-2".to_string(),
+                            tool_call_id: "call-multi".to_string(),
+                            operation_id: "op-multi".to_string(),
+                            attempt: 2,
+                            prompt: "SECRET_OUTCOME_SUSP_PROMPT".to_string(),
+                            options: vec![],
+                            remaining_timeout_ms: None,
+                            argument_digest: Some(digest2.clone()),
+                            extension_id: None,
+                            extension_generation: None,
+                            checkpoint: Some(json!({"k": "SECRET_OUTCOME_CP"})),
+                        }),
+                    },
+                },
+            )
+            .unwrap();
+        store
+            .append(
+                id,
+                EntryKind::SuspensionRecord {
+                    execution: exec,
+                    request: SuspensionRequest::ConfirmationRequired {
+                        interaction_id: "susp-2".to_string(),
+                        tool_call_id: "call-multi".to_string(),
+                        operation_id: "op-multi".to_string(),
+                        attempt: 2,
+                        tool_name: "deploy".to_string(),
+                        argument_digest: digest2.clone(),
+                        reason: "SECRET_SUSP2_REASON".to_string(),
+                        suggestions: vec![],
+                        scope_options: vec![],
+                        remaining_timeout_ms: None,
+                        extension_id: None,
+                        extension_generation: None,
+                        checkpoint: Some(json!({"k": "SECRET_SUSP2_CP"})),
+                    },
+                },
+            )
+            .unwrap();
+        store
+            .append(
+                id,
+                EntryKind::PendingInteraction {
+                    interaction: PendingInteraction::new(
+                        "pi-1",
+                        InteractionKind::ToolApproval {
+                            call_id: "call-multi".to_string(),
+                            tool_name: "deploy".to_string(),
+                            arguments: json!({"token": "SECRET_PENDING_APPROVAL"}),
+                            reason: Some("SECRET_PENDING_REASON".to_string()),
+                            annotations: Default::default(),
+                        },
+                    )
+                    .with_argument_digest(digest1.clone()),
+                },
+            )
+            .unwrap();
+
+        let target_id = if target_kind == "intent" {
+            intent1.id.clone()
+        } else {
+            susp1.id.clone()
+        };
+        store
+            .erase_entries(
+                id,
+                None,
+                EntryErasureRequest::new("purge direct operation record")
+                    .with_entry_ids(vec![target_id]),
+            )
+            .unwrap();
+
+        let raw_jsonl = fs::read_to_string(store.session_path(id)).unwrap();
+        for secret in [
+            "SECRET_ATTEMPT1_ARGS",
+            "SECRET_ATTEMPT2_ARGS",
+            "SECRET_SUSP1_REASON",
+            "SECRET_SUSP1_CP",
+            "SECRET_OUTCOME_SUSP_PROMPT",
+            "SECRET_OUTCOME_CP",
+            "SECRET_SUSP2_REASON",
+            "SECRET_SUSP2_CP",
+            "SECRET_PENDING_APPROVAL",
+            "SECRET_PENDING_REASON",
+            digest1.as_str(),
+            digest2.as_str(),
+        ] {
+            assert!(
+                !raw_jsonl.contains(secret),
+                "target={target_kind}: secret `{secret}` leaked in JSONL"
+            );
+        }
+    }
+}
+
+#[test]
+fn pending_interactions_does_not_resurface_prior_attempt_or_digest_mismatched_args() {
+    let dir = TempDirGuard::new("loom-session-pending-intent-isolation");
+    let store = FileSessionStore::new(dir.path());
+    let created = store.create().unwrap();
+    let id = &created.id;
+
+    let exec = ExecutionRef::new(id, "runtime", "inv-1").for_operation("op-1");
+    let raw_args = json!({"secret": "RAW_TOOL_CALL_ARG"});
+    let attempt1_args = json!({"secret": "ATTEMPT1_EFFECTIVE_ARG"});
+    let attempt1_digest = loom_core::canonical_arguments_digest(&attempt1_args);
+    let expected_digest = loom_core::canonical_arguments_digest(&json!({"n": 5}));
+
+    store
+        .append(
+            id,
+            EntryKind::Message {
+                message: Message::assistant(vec![
+                    ContentBlock::tool_call("call-1", "deploy", raw_args.clone()),
+                    ContentBlock::tool_call("call-mismatch", "deploy", raw_args),
+                ]),
+            },
+        )
+        .unwrap();
+    // Attempt 1 has args; attempt 2 has arguments = None (e.g. erased).
+    store
+        .append(
+            id,
+            EntryKind::OperationIntent {
+                intent: OperationIntentRecord {
+                    execution: exec.clone(),
+                    tool_call_id: "call-1".to_string(),
+                    tool_name: "deploy".to_string(),
+                    source_ordinal: 0,
+                    attempt: 1,
+                    argument_digest: attempt1_digest.clone(),
+                    arguments: Some(attempt1_args),
+                    policy_fingerprint: None,
+                    extension_generation: None,
+                    replay_safety: ReplaySafety::NotReplaySafe,
+                },
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            id,
+            EntryKind::OperationIntent {
+                intent: OperationIntentRecord {
+                    execution: exec.clone(),
+                    tool_call_id: "call-1".to_string(),
+                    tool_name: "deploy".to_string(),
+                    source_ordinal: 0,
+                    attempt: 2,
+                    argument_digest: String::new(),
+                    arguments: None,
+                    policy_fingerprint: None,
+                    extension_generation: None,
+                    replay_safety: ReplaySafety::NotReplaySafe,
+                },
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            id,
+            EntryKind::SuspensionRecord {
+                execution: exec.clone(),
+                request: SuspensionRequest::ConfirmationRequired {
+                    interaction_id: "ix-attempt-2-erased".to_string(),
+                    tool_call_id: "call-1".to_string(),
+                    operation_id: "op-1".to_string(),
+                    attempt: 2,
+                    tool_name: "deploy".to_string(),
+                    argument_digest: String::new(),
+                    reason: "confirm".to_string(),
+                    suggestions: vec![],
+                    scope_options: vec![],
+                    remaining_timeout_ms: None,
+                    extension_id: None,
+                    extension_generation: None,
+                    checkpoint: None,
+                },
+            },
+        )
+        .unwrap();
+    // No OperationIntent, but raw ToolCall args disagree with SuspensionRecord digest.
+    store
+        .append(
+            id,
+            EntryKind::SuspensionRecord {
+                execution: ExecutionRef::new(id, "runtime", "inv-1").for_operation("op-mismatch"),
+                request: SuspensionRequest::ConfirmationRequired {
+                    interaction_id: "ix-digest-mismatch".to_string(),
+                    tool_call_id: "call-mismatch".to_string(),
+                    operation_id: "op-mismatch".to_string(),
+                    attempt: 1,
+                    tool_name: "deploy".to_string(),
+                    argument_digest: expected_digest,
+                    reason: "confirm".to_string(),
+                    suggestions: vec![],
+                    scope_options: vec![],
+                    remaining_timeout_ms: None,
+                    extension_id: None,
+                    extension_generation: None,
+                    checkpoint: None,
+                },
+            },
+        )
+        .unwrap();
+
+    let loaded = store.load(id).unwrap();
+    let pending = pending_interactions(&loaded).unwrap();
+    assert_eq!(pending.len(), 2);
+    for item in pending {
+        match item.kind {
+            InteractionKind::ToolApproval { arguments, .. } => {
+                assert_eq!(
+                    arguments,
+                    json!({}),
+                    "interaction `{}` must not resurface prior-attempt, raw, or digest-mismatched args",
+                    item.id
+                );
+            }
+            other => panic!("expected ToolApproval, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn pending_interactions_suppresses_raw_tool_call_args_after_suspension_erasure_without_intent() {
+    let dir = TempDirGuard::new("loom-session-erased-susp-no-intent");
+    let store = FileSessionStore::new(dir.path());
+    let created = store.create().unwrap();
+    let id = &created.id;
+
+    let raw_args = json!({"token": "SECRET_RAW_CALL_ARGS"});
+    let digest = loom_core::canonical_arguments_digest(&raw_args);
+    let exec = ExecutionRef::new(id, "runtime", "inv-1").for_operation("op-1");
+
+    store
+        .append(
+            id,
+            EntryKind::Message {
+                message: Message::assistant(vec![ContentBlock::tool_call(
+                    "call-no-intent",
+                    "deploy",
+                    raw_args,
+                )]),
+            },
+        )
+        .unwrap();
+    let susp_entry = store
+        .append(
+            id,
+            EntryKind::SuspensionRecord {
+                execution: exec,
+                request: SuspensionRequest::ConfirmationRequired {
+                    interaction_id: "ix-erased-no-intent".to_string(),
+                    tool_call_id: "call-no-intent".to_string(),
+                    operation_id: "op-1".to_string(),
+                    attempt: 1,
+                    tool_name: "deploy".to_string(),
+                    argument_digest: digest,
+                    reason: "confirm deploy".to_string(),
+                    suggestions: vec![],
+                    scope_options: vec![],
+                    remaining_timeout_ms: None,
+                    extension_id: None,
+                    extension_generation: None,
+                    checkpoint: None,
+                },
+            },
+        )
+        .unwrap();
+
+    store
+        .erase_entries(
+            id,
+            None,
+            EntryErasureRequest::new("erase suspension record only")
+                .with_entry_ids(vec![susp_entry.id]),
+        )
+        .unwrap();
+
+    let loaded = store.load(id).unwrap();
+    let pending = pending_interactions(&loaded).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].argument_digest, None);
+    match &pending[0].kind {
+        InteractionKind::ToolApproval { arguments, .. } => {
+            assert_eq!(arguments, &json!({}));
+        }
+        other => panic!("expected ToolApproval, got {other:?}"),
+    }
 }

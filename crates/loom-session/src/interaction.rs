@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use loom_core::{
     ContentBlock, ExecutionRef, InteractionKind, InteractionResolution, LoomError,
-    PendingInteraction, SuspensionRequest, ToolAnnotations,
+    PendingInteraction, SuspensionRequest, ToolAnnotations, canonical_arguments_digest,
 };
 use serde_json::Value;
 
@@ -41,6 +41,18 @@ pub fn suspension_to_pending_interaction(
     request: &SuspensionRequest,
     tool_calls: &BTreeMap<String, (String, Value)>,
 ) -> PendingInteraction {
+    let fallback_args = tool_calls
+        .get(request.tool_call_id())
+        .map(|(_, args)| args.clone());
+    suspension_to_pending_interaction_with_args(session_id, execution, request, fallback_args)
+}
+
+fn suspension_to_pending_interaction_with_args(
+    session_id: &str,
+    execution: &ExecutionRef,
+    request: &SuspensionRequest,
+    effective_args: Option<Value>,
+) -> PendingInteraction {
     let interaction_id = request.interaction_id().to_string();
     let kind = match request {
         SuspensionRequest::ConfirmationRequired {
@@ -49,10 +61,7 @@ pub fn suspension_to_pending_interaction(
             reason,
             ..
         } => {
-            let arguments = tool_calls
-                .get(tool_call_id)
-                .map(|(_, args)| args.clone())
-                .unwrap_or_else(|| serde_json::json!({}));
+            let arguments = effective_args.unwrap_or_else(|| serde_json::json!({}));
             InteractionKind::ToolApproval {
                 call_id: tool_call_id.clone(),
                 tool_name: tool_name.clone(),
@@ -94,7 +103,9 @@ pub fn suspension_to_pending_interaction(
             Some(request.operation_id().to_string()),
             Some(request.attempt()),
         );
-    if let Some(digest) = request.argument_digest() {
+    if let Some(digest) = request.argument_digest()
+        && !digest.trim().is_empty()
+    {
         pending = pending.with_argument_digest(digest.to_string());
     }
     if let SuspensionRequest::ConfirmationRequired {
@@ -133,6 +144,10 @@ pub fn pending_interactions(session: &Session) -> Result<Vec<PendingInteraction>
     let path = session.current_path()?;
     let mut pending: Vec<PendingInteraction> = Vec::new();
     let mut tool_calls: BTreeMap<String, (String, Value)> = BTreeMap::new();
+    let mut intents_by_op_attempt: BTreeMap<(String, u32), (String, Option<Value>)> =
+        BTreeMap::new();
+    let mut ops_with_intent: BTreeSet<String> = BTreeSet::new();
+    let mut call_ids_with_intent: BTreeSet<String> = BTreeSet::new();
     for entry in path {
         match &entry.kind {
             EntryKind::Message { message } => {
@@ -148,6 +163,18 @@ pub fn pending_interactions(session: &Session) -> Result<Vec<PendingInteraction>
                     }
                 }
             }
+            EntryKind::OperationIntent { intent } => {
+                if !intent.tool_call_id.is_empty() {
+                    call_ids_with_intent.insert(intent.tool_call_id.clone());
+                }
+                if let Some(op_id) = &intent.execution.operation_id {
+                    ops_with_intent.insert(op_id.clone());
+                    intents_by_op_attempt.insert(
+                        (op_id.clone(), intent.attempt),
+                        (intent.tool_call_id.clone(), intent.arguments.clone()),
+                    );
+                }
+            }
             EntryKind::PendingInteraction { interaction } => {
                 pending.push(interaction.clone());
             }
@@ -155,11 +182,37 @@ pub fn pending_interactions(session: &Session) -> Result<Vec<PendingInteraction>
                 pending.retain(|interaction| interaction.id != *interaction_id);
             }
             EntryKind::SuspensionRecord { execution, request } => {
-                pending.push(suspension_to_pending_interaction(
+                let op_id = request.operation_id().to_string();
+                let call_id = request.tool_call_id();
+                let has_intent_record =
+                    ops_with_intent.contains(&op_id) || call_ids_with_intent.contains(call_id);
+                let candidate_args = if let Some((intent_call_id, intent_args)) =
+                    intents_by_op_attempt.get(&(op_id, request.attempt()))
+                {
+                    if intent_call_id == call_id {
+                        intent_args.clone()
+                    } else {
+                        None
+                    }
+                } else if has_intent_record {
+                    None
+                } else {
+                    tool_calls.get(call_id).map(|(_, args)| args.clone())
+                };
+                let effective_args = match (candidate_args, request.argument_digest()) {
+                    (Some(args), Some(digest))
+                        if !digest.trim().is_empty()
+                            && canonical_arguments_digest(&args) == digest =>
+                    {
+                        Some(args)
+                    }
+                    _ => None,
+                };
+                pending.push(suspension_to_pending_interaction_with_args(
                     &session.id,
                     execution,
                     request,
-                    &tool_calls,
+                    effective_args,
                 ));
             }
             EntryKind::SuspensionResolved { interaction_id, .. } => {

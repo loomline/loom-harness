@@ -915,3 +915,90 @@ fn execute_resumed_tool_commits_cancelled_outcome_when_cancelled() {
         assert_eq!(outcomes[0].error_kind, Some(ErrorKind::Cancelled));
     });
 }
+
+#[test]
+fn execute_resumed_tool_rejects_schema_coercion_mutation_changing_digest() {
+    use loom_core::{
+        ExecutionRef, InteractionResolution, SuspensionResolutionEntry, ToolResumeContext,
+    };
+
+    struct IntSchemaTool {
+        ran: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Tool for IntSchemaTool {
+        fn name(&self) -> &str {
+            "int_tool"
+        }
+
+        fn description(&self) -> &str {
+            "coerces string integer to number"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            json!({
+                "type": "object",
+                "properties": {"n": {"type": "integer"}},
+                "required": ["n"]
+            })
+        }
+
+        async fn execute(&self, _args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
+            self.ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            ToolResult::text("should not run")
+        }
+    }
+
+    futures::executor::block_on(async {
+        let port = Arc::new(RecordingCommitPort::new(false));
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tool = Arc::new(IntSchemaTool {
+            ran: Arc::clone(&ran),
+        });
+        let (provider, _) = RecordingProvider::new(vec![]);
+        let agent = Agent::builder(Arc::new(provider), "m")
+            .tool(tool)
+            .operation_commit_port(port.clone())
+            .build();
+
+        let exec = ExecutionRef::new("s1", "a1", "inv-1").for_operation("op-1");
+        let resume = ToolResumeContext {
+            suspension_id: "ix-1".to_string(),
+            attempt: 2,
+            resolutions: vec![SuspensionResolutionEntry {
+                interaction_id: "ix-1".to_string(),
+                resolution: InteractionResolution::approved(),
+            }],
+            checkpoint: None,
+        };
+        let err = agent
+            .execute_resumed_tool(
+                "call-coerce-drift".to_string(),
+                "int_tool".to_string(),
+                json!({"n": "5"}),
+                exec,
+                resume,
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect_err("coercion changing approved argument digest must fail closed");
+        assert_eq!(err.kind, ErrorKind::Conflict);
+        assert_eq!(
+            err.details
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(serde_json::Value::as_str),
+            Some("argument_digest_mismatch")
+        );
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::SeqCst),
+            "tool body must not run after coercion digest drift"
+        );
+        assert!(
+            port.intents.lock().unwrap().is_empty(),
+            "no OperationIntent may commit after coercion digest drift"
+        );
+    });
+}

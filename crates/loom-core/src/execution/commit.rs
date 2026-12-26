@@ -30,6 +30,10 @@ pub struct OperationIntentRecord {
     pub source_ordinal: usize,
     pub attempt: u32,
     pub argument_digest: String,
+    /// Effective tool arguments after preflight coercion and `before_tool_call`
+    /// rewrites, bound to `argument_digest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

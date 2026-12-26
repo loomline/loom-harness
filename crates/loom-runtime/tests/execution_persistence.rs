@@ -523,6 +523,7 @@ async fn sibling_outcome_persists_and_resume_load_closes_only_orphan() {
                         source_ordinal: 0,
                         attempt: 1,
                         argument_digest: "sha256:aaa".to_string(),
+                        arguments: None,
                         policy_fingerprint: None,
                         extension_generation: None,
                         replay_safety: ReplaySafety::NotReplaySafe,
@@ -536,6 +537,7 @@ async fn sibling_outcome_persists_and_resume_load_closes_only_orphan() {
                         source_ordinal: 1,
                         attempt: 1,
                         argument_digest: "sha256:bbb".to_string(),
+                        arguments: None,
                         policy_fingerprint: None,
                         extension_generation: None,
                         replay_safety: ReplaySafety::ReplaySafe {

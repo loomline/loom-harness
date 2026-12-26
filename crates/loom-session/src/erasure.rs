@@ -285,6 +285,7 @@ fn redact_pending_interaction(mut interaction: PendingInteraction) -> PendingInt
     interaction.source_label = None;
     interaction.reason = None;
     interaction.suggestions.clear();
+    interaction.argument_digest = None;
     interaction
 }
 
@@ -309,7 +310,6 @@ fn redact_suspension_request(request: SuspensionRequest) -> SuspensionRequest {
             operation_id,
             attempt,
             tool_name,
-            argument_digest,
             scope_options,
             remaining_timeout_ms,
             extension_id,
@@ -321,7 +321,7 @@ fn redact_suspension_request(request: SuspensionRequest) -> SuspensionRequest {
             operation_id,
             attempt,
             tool_name,
-            argument_digest,
+            argument_digest: String::new(),
             reason: REDACTED_CONTENT_PLACEHOLDER.to_string(),
             suggestions: Vec::new(),
             scope_options,
@@ -336,7 +336,6 @@ fn redact_suspension_request(request: SuspensionRequest) -> SuspensionRequest {
             operation_id,
             attempt,
             remaining_timeout_ms,
-            argument_digest,
             extension_id,
             extension_generation,
             ..
@@ -349,7 +348,7 @@ fn redact_suspension_request(request: SuspensionRequest) -> SuspensionRequest {
             scopes: Vec::new(),
             reason: REDACTED_CONTENT_PLACEHOLDER.to_string(),
             remaining_timeout_ms,
-            argument_digest,
+            argument_digest: None,
             extension_id,
             extension_generation,
             checkpoint: None,
@@ -360,7 +359,6 @@ fn redact_suspension_request(request: SuspensionRequest) -> SuspensionRequest {
             operation_id,
             attempt,
             remaining_timeout_ms,
-            argument_digest,
             extension_id,
             extension_generation,
             ..
@@ -372,7 +370,7 @@ fn redact_suspension_request(request: SuspensionRequest) -> SuspensionRequest {
             prompt: REDACTED_CONTENT_PLACEHOLDER.to_string(),
             options: Vec::new(),
             remaining_timeout_ms,
-            argument_digest,
+            argument_digest: None,
             extension_id,
             extension_generation,
             checkpoint: None,
@@ -523,6 +521,8 @@ fn redact_entry_kind(kind: EntryKind) -> EntryKind {
             EntryKind::InvocationEnded { execution, status }
         }
         EntryKind::OperationIntent { mut intent } => {
+            intent.arguments = None;
+            intent.argument_digest.clear();
             intent.replay_safety = ReplaySafety::NotReplaySafe;
             EntryKind::OperationIntent { intent }
         }
@@ -596,6 +596,28 @@ pub fn apply_erasure_in_memory(
             EntryKind::Message { message } | EntryKind::ExtensionInput { message, .. } => {
                 collect_related_call_ids(&message.content, &mut related_call_ids);
             }
+            EntryKind::OperationIntent { intent } => {
+                if !intent.tool_call_id.is_empty() {
+                    related_call_ids.insert(intent.tool_call_id.clone());
+                }
+            }
+            EntryKind::OperationOutcome { outcome } => {
+                if !outcome.tool_call_id.is_empty() {
+                    related_call_ids.insert(outcome.tool_call_id.clone());
+                }
+            }
+            EntryKind::SuspensionRecord { request, .. } => {
+                if !request.tool_call_id().is_empty() {
+                    related_call_ids.insert(request.tool_call_id().to_string());
+                }
+            }
+            EntryKind::PendingInteraction { interaction } => {
+                if let InteractionKind::ToolApproval { call_id, .. } = &interaction.kind
+                    && !call_id.is_empty()
+                {
+                    related_call_ids.insert(call_id.clone());
+                }
+            }
             _ => {}
         }
         let old_kind = std::mem::replace(
@@ -615,6 +637,13 @@ pub fn apply_erasure_in_memory(
     if !related_call_ids.is_empty() || !erased_blobs.is_empty() {
         for entry in entries.iter_mut() {
             match &mut entry.kind {
+                EntryKind::OperationIntent { intent }
+                    if related_call_ids.contains(&intent.tool_call_id) =>
+                {
+                    intent.arguments = None;
+                    intent.argument_digest.clear();
+                    intent.replay_safety = ReplaySafety::NotReplaySafe;
+                }
                 EntryKind::OperationOutcome { outcome } => {
                     if related_call_ids.contains(&outcome.tool_call_id) {
                         outcome.result = outcome.result.take().map(redact_tool_result_struct);

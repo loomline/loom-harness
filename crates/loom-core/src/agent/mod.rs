@@ -538,10 +538,25 @@ impl Agent {
                 ),
             });
         };
+        let pre_digest = canonical_arguments_digest(&arguments);
         if let Some(result) = coerce_and_validate(&tool, &tool_name, &mut arguments) {
             return Ok(ResumedToolOutcome::Completed { result });
         }
         let digest = canonical_arguments_digest(&arguments);
+        if digest != pre_digest {
+            return Err(LoomError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "resumed tool `{tool_name}` arguments changed during schema validation (argument digest mismatch)"
+                ),
+            )
+            .with_retryable(false)
+            .with_details(serde_json::json!({
+                "code": "argument_digest_mismatch",
+                "expected": pre_digest,
+                "actual": digest,
+            })));
+        }
         let attempt = resume.attempt;
         let approved = ApprovedCall {
             tool_name: tool_name.clone(),
@@ -555,6 +570,7 @@ impl Agent {
                 source_ordinal: 0,
                 attempt,
                 argument_digest: digest,
+                arguments: Some(arguments.clone()),
                 policy_fingerprint: None,
                 extension_generation: None,
                 replay_safety: ReplaySafety::NotReplaySafe,

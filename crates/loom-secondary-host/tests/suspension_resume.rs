@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentEndReason, CancellationToken, ContentBlock, ErrorKind, ExecutionRef,
-    InteractionResolution, Message, ModelEvent, PermissionMode, SuspensionRequest, Tool,
-    ToolContext, ToolResult, canonical_arguments_digest,
+    AgentEndReason, CancellationToken, ContentBlock, ErrorKind, ExecutionRef, Hook, HookRegistry,
+    InteractionResolution, LoomError, Message, ModelEvent, PermissionMode, SuspensionRequest, Tool,
+    ToolCallPayload, ToolContext, ToolGate, ToolResult, canonical_arguments_digest,
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, AdapterGeneration, AdapterPreview,
@@ -374,4 +374,131 @@ async fn all_suspension_kinds_reject_stale_generation_and_missing_extension() {
             .and_then(Value::as_str),
         Some("stale_extension_generation")
     );
+}
+
+struct CoercedSecondaryTool {
+    seen_args: Arc<Mutex<Vec<(u32, Value)>>>,
+}
+
+#[async_trait]
+impl Tool for CoercedSecondaryTool {
+    fn name(&self) -> &str {
+        "secondary_coerced"
+    }
+
+    fn description(&self) -> &str {
+        "suspends once with integer parameter"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "n": {"type": "integer"},
+                "tag": {"type": "string"}
+            },
+            "required": ["n"]
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
+        self.seen_args
+            .lock()
+            .unwrap()
+            .push((ctx.attempt, args.clone()));
+        if ctx.resume.is_none() {
+            ctx.request_confirmation(
+                "sec-coerced-ix",
+                canonical_arguments_digest(&args),
+                "confirm secondary action",
+                vec![],
+                vec![],
+                Some(15_000),
+                None,
+                None,
+            )
+            .unwrap();
+            return ToolResult::text("suspended");
+        }
+        ToolResult::text("secondary-coerced-done")
+    }
+}
+
+struct SecondaryRewriteHook;
+
+#[async_trait]
+impl Hook for SecondaryRewriteHook {
+    async fn before_tool_call(
+        &self,
+        _payload: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
+        Ok(ToolGate::Rewrite {
+            arguments: json!({"n": "12", "tag": "rewritten"}),
+        })
+    }
+}
+
+#[tokio::test]
+async fn secondary_host_resumes_coerced_and_rewritten_suspended_tool_without_coding_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let store = Arc::new(MemorySessionStore::new());
+    let seen_args = Arc::new(Mutex::new(Vec::new()));
+    let tool = Arc::new(CoercedSecondaryTool {
+        seen_args: Arc::clone(&seen_args),
+    });
+    let mut hook_registry = HookRegistry::new();
+    hook_registry.add(Arc::new(SecondaryRewriteHook));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("c-sec-rw", "secondary_coerced", json!({"n": "5"})),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("all done"))],
+    ]));
+
+    let cfg = RuntimeConfig::default();
+    let paths = SessionPaths::new(&ws, ".secondary-state");
+    let options = SessionOptions::new()
+        .with_session_store(store)
+        .without_extensions();
+    let mut session = RuntimeSession::new(
+        paths,
+        cfg,
+        resolved_stub(),
+        Some(provider.clone()),
+        options,
+        RuntimeHooks::new()
+            .with_default_permission_mode(PermissionMode::BYPASS)
+            .with_base_tools(vec![tool as Arc<dyn Tool>])
+            .with_hooks(hook_registry),
+    )
+    .unwrap();
+
+    assert_eq!(
+        session
+            .run_turn("run", CancellationToken::new(), &mut |_| {})
+            .await
+            .unwrap(),
+        AgentEndReason::Suspended
+    );
+    assert_eq!(
+        session
+            .resume_suspension(
+                "sec-coerced-ix",
+                InteractionResolution::approved(),
+                CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await
+            .unwrap(),
+        AgentEndReason::Completed
+    );
+    assert_eq!(provider.requests().len(), 2);
+
+    let expected = json!({"n": 12, "tag": "rewritten"});
+    let calls = seen_args.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], (1, expected.clone()));
+    assert_eq!(calls[1], (2, expected));
 }
