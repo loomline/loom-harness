@@ -3,12 +3,14 @@
 use std::collections::BTreeMap;
 
 use loom_app_client::{
-    ExtensionUiAction, ExtensionUiCloseParams, ExtensionUiShowParams, ExtensionUiUpdateParams,
-    UiDocument, UiListItem, UiNode, validate_ui_document,
+    ClientError, ExtensionUiAction, ExtensionUiCloseParams, ExtensionUiResolveResult,
+    ExtensionUiShowParams, ExtensionUiUpdateParams, UiDocument, UiListItem, UiNode,
+    validate_ui_document,
 };
 use serde_json::Value as JsonValue;
 
 use crate::editor::Composer;
+use crate::transcript::NoticeLevel;
 use crate::width::{sanitize_text, truncate_with_ellipsis};
 
 use super::effects::Effect;
@@ -141,6 +143,7 @@ pub(crate) fn replace_extension_ui_document(modal: &mut Modal, new_document: UiD
         document,
         controls,
         focus,
+        follow_focus,
         ..
     } = modal
     else {
@@ -194,9 +197,13 @@ pub(crate) fn replace_extension_ui_document(modal: &mut Modal, new_document: UiD
             _ => {}
         }
     }
-    *focus = old_focus
-        .and_then(|id| next.iter().position(|control| control.id() == id))
-        .unwrap_or(0);
+    let next_focus = old_focus
+        .as_deref()
+        .and_then(|id| next.iter().position(|control| control.id() == id));
+    if next_focus != Some(*focus) {
+        *follow_focus = true;
+    }
+    *focus = next_focus.unwrap_or(0);
     *controls = next;
     *document = new_document;
 }
@@ -341,6 +348,9 @@ impl AppState {
             controls,
             focus: 0,
             scroll: 0,
+            follow_focus: true,
+            submitting: false,
+            error: None,
         });
         self.pending_extension_ui.insert(
             request_id.clone(),
@@ -393,6 +403,49 @@ impl AppState {
         }
         self.pending_extension_ui.remove(&params.request_id);
         self.modals.remove_extension_ui(&params.request_id);
+    }
+
+    pub(crate) fn apply_extension_ui_resolved(
+        &mut self,
+        session_id: String,
+        request_id: String,
+        result: Result<ExtensionUiResolveResult, ClientError>,
+    ) {
+        let tracked = self
+            .pending_extension_ui
+            .get(&request_id)
+            .is_some_and(|pending| pending.session_id == session_id);
+        match result {
+            Ok(resolved) => {
+                if !tracked {
+                    return;
+                }
+                self.pending_extension_ui.remove(&request_id);
+                self.modals.remove_extension_ui(&request_id);
+                if !resolved.resolved {
+                    let message = "extension UI request is no longer active";
+                    self.transcript.push_notice(message, NoticeLevel::Warning);
+                    self.status_hint = Some(message.to_string());
+                }
+            }
+            Err(error) => {
+                self.report_error("resolve extension UI", &error);
+                if !tracked {
+                    return;
+                }
+                if let Some(Modal::ExtensionUi {
+                    session_id: modal_session,
+                    submitting,
+                    error: modal_error,
+                    ..
+                }) = self.modals.extension_ui_mut(&request_id)
+                    && *modal_session == session_id
+                {
+                    *submitting = false;
+                    *modal_error = Some(error.to_string());
+                }
+            }
+        }
     }
 
     pub(crate) fn cancel_pending_extension_ui(&mut self, session_id: &str) -> Vec<Effect> {

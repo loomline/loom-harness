@@ -16,7 +16,6 @@ use super::format::sanitize_inline;
 use super::pickers;
 use super::tree;
 
-const MAX_MODAL_WIDTH: u16 = 80;
 const MAX_BODY_LINES: usize = 12;
 
 /// Cursor position relative to the modal inner content area.
@@ -37,12 +36,7 @@ pub(crate) struct ModalView {
 /// Modal width for an area: up to 80 columns, inset by two on each side when
 /// the terminal allows it, and never wider than the area.
 pub(crate) fn modal_width(area: Rect) -> u16 {
-    if area.width == 0 {
-        return 0;
-    }
-    MAX_MODAL_WIDTH
-        .min(area.width.saturating_sub(4).max(20))
-        .min(area.width)
+    crate::app::modal_outer_width(area.width as usize) as u16
 }
 
 /// Maximum modal height for an area: inset by one row top and bottom when
@@ -72,6 +66,7 @@ pub(crate) struct ModalScene {
     pub area: Rect,
     pub lines: Vec<Line<'static>>,
     pub cursor: Option<Position>,
+    pub extension_ui_scroll: Option<usize>,
 }
 
 /// Compose the topmost modal centered over `area`.
@@ -86,12 +81,13 @@ pub(crate) fn compose_modal(
     if width == 0 || max_height == 0 {
         return None;
     }
-    let content_width = width.saturating_sub(4).max(1) as usize;
+    let content_width = crate::app::modal_content_width(area.width as usize);
     let max_inner = max_height.saturating_sub(2);
     let hints_reserve = usize::from(max_inner >= 2);
     let body_cap = (max_inner as usize).saturating_sub(hints_reserve);
 
-    let view = build_modal(modal, queue_position, content_width, body_cap, theme);
+    let (view, extension_ui_scroll) =
+        build_modal(modal, queue_position, content_width, body_cap, theme);
     let mut body: Vec<Line<'static>> = view.lines;
     body.truncate(body_cap);
     let hint_line = (hints_reserve == 1 && !view.hints.is_empty()).then(|| {
@@ -136,6 +132,7 @@ pub(crate) fn compose_modal(
         area: rect,
         lines,
         cursor: cursor_position,
+        extension_ui_scroll,
     })
 }
 
@@ -145,13 +142,13 @@ fn build_modal(
     width: usize,
     body_cap: usize,
     theme: &Theme,
-) -> ModalView {
+) -> (ModalView, Option<usize>) {
     let picker_area = pickers::PickerArea {
         width,
         body_cap,
         theme,
     };
-    match modal {
+    let view = match modal {
         Modal::Approval {
             interaction,
             selected,
@@ -244,20 +241,29 @@ fn build_modal(
             controls,
             focus,
             scroll,
+            follow_focus,
+            submitting,
+            error,
             ..
-        } => super::extension_ui::extension_ui_view(
-            super::extension_ui::ExtensionUiViewState {
-                extension,
-                document,
-                controls,
-                focus: *focus,
-                scroll: *scroll,
-            },
-            width,
-            body_cap,
-            theme,
-        ),
-    }
+        } => {
+            return super::extension_ui::extension_ui_view(
+                super::extension_ui::ExtensionUiViewState {
+                    extension,
+                    document,
+                    controls,
+                    focus: *focus,
+                    scroll: *scroll,
+                    follow_focus: *follow_focus,
+                    submitting: *submitting,
+                    error: error.as_deref(),
+                },
+                width,
+                body_cap,
+                theme,
+            );
+        }
+    };
+    (view, None)
 }
 
 fn line_with_style(text: String, style: Style) -> Line<'static> {

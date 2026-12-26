@@ -2,8 +2,10 @@ mod app_support;
 
 use app_support::*;
 use crossterm::event::KeyCode;
-use loom_app_client::{ClientEvent, ExtensionUiShowParams, UiDocument, UiListItem, UiNode};
-use loom_tui::{AppState, Theme, display_width, render_frame};
+use loom_app_client::{
+    ClientEvent, ExtensionUiResolveResult, ExtensionUiShowParams, UiDocument, UiListItem, UiNode,
+};
+use loom_tui::{AppState, RpcOutcome, Theme, display_width, render_frame};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -234,8 +236,19 @@ fn form_focus_editing_and_secret_masking() {
     assert!(!text.contains("hunter2"), "{text}");
     type_text(&mut state, "!");
     press(&mut state, key(KeyCode::Enter));
-    // The submit effect is emitted by the app layer; this test only verifies
-    // rendering stayed masked through focus changes.
+    // Submit waits for server confirmation; this test verifies rendering
+    // stayed masked through focus changes and submit.
+    assert!(state.modals.has_extension_ui(REQUEST));
+    let text = render_snapshot(&mut state, 80, 16);
+    assert!(!text.contains("hunter2"), "{text}");
+    state.apply_rpc(RpcOutcome::ExtensionUiResolved {
+        session_id: SESSION.to_string(),
+        request_id: REQUEST.to_string(),
+        result: Ok(ExtensionUiResolveResult {
+            request_id: REQUEST.to_string(),
+            resolved: true,
+        }),
+    });
     assert!(state.modals.is_empty());
 }
 
@@ -370,4 +383,163 @@ fn tiny_terminals_render_extension_ui_without_panicking() {
             assert!(display_width(text.lines().next().unwrap_or_default()) <= width as usize);
         }
     }
+}
+
+#[test]
+fn modal_editor_cursor_navigation_matches_rendered_modal_width() {
+    let theme = Theme::dark();
+
+    // At viewport width 120, composer_width is 116 while modal_content_width is 76.
+    // An 80-char single-line draft wraps to row 1 at width 76 (col 4), so pressing Up
+    // must move the cursor back to row 0.
+    let mut state = new_state();
+    state.handle_client_event(show(
+        REQUEST,
+        UiDocument {
+            title: Some("Wrap check".to_string()),
+            body: vec![UiNode::Input {
+                id: "note".to_string(),
+                label: "Note".to_string(),
+                placeholder: None,
+                default: None,
+                secret: false,
+                multiline: false,
+            }],
+        },
+    ));
+    let _ = draw(&mut state, 120, 24, &theme);
+    type_text(&mut state, &"a".repeat(80));
+    let before = draw(&mut state, 120, 24, &theme)
+        .get_cursor_position()
+        .expect("cursor before Up");
+    press(&mut state, key(KeyCode::Up));
+    let after = draw(&mut state, 120, 24, &theme)
+        .get_cursor_position()
+        .expect("cursor after Up");
+    assert_eq!(
+        after.y + 1,
+        before.y,
+        "expected Up to move cursor one wrapped row up at width 120 (before={before:?}, after={after:?})"
+    );
+
+    // Same check for AskUser modal at viewport width 40 (composer_width 36 vs modal content width 32).
+    let mut ask_state = new_state();
+    ask_state
+        .modals
+        .push(loom_tui::app::modal_for_interaction(&user_input(
+            "ask-1",
+            "enter text",
+        )));
+    let _ = draw(&mut ask_state, 40, 24, &theme);
+    type_text(&mut ask_state, &"b".repeat(34));
+    let before = draw(&mut ask_state, 40, 24, &theme)
+        .get_cursor_position()
+        .expect("ask cursor before Up");
+    press(&mut ask_state, key(KeyCode::Up));
+    let after = draw(&mut ask_state, 40, 24, &theme)
+        .get_cursor_position()
+        .expect("ask cursor after Up");
+    assert_eq!(
+        after.y + 1,
+        before.y,
+        "expected Up to move cursor one wrapped row up at width 40 (before={before:?}, after={after:?})"
+    );
+}
+
+#[test]
+fn tab_and_backtab_scroll_focused_extension_form_control_into_view() {
+    let input_fields: Vec<UiNode> = (1..=12)
+        .map(|index| UiNode::Input {
+            id: format!("field_{index}"),
+            label: format!("Field {index}"),
+            placeholder: None,
+            default: Some(format!("val-{index}")),
+            secret: false,
+            multiline: false,
+        })
+        .collect();
+    let mut state = new_state();
+    state.handle_client_event(show(
+        REQUEST,
+        UiDocument {
+            title: Some("Tall form".to_string()),
+            body: vec![UiNode::Form {
+                fields: input_fields,
+                submit_label: Some("Save".to_string()),
+            }],
+        },
+    ));
+    let theme = Theme::dark();
+
+    let text = render_snapshot(&mut state, 80, 10);
+    assert!(text.contains("› Field 1:"), "{text}");
+    assert!(!text.contains("Field 12:"), "{text}");
+
+    for _ in 0..11 {
+        press(&mut state, key(KeyCode::Tab));
+    }
+    let terminal = draw(&mut state, 80, 10, &theme);
+    let text = buffer_lines(&terminal, 80, 10).join("\n");
+    assert!(
+        text.contains("› Field 12:"),
+        "expected Tab to scroll Field 12 into view:\n{text}"
+    );
+    assert!(
+        terminal.backend().cursor_visible(),
+        "expected cursor visible for focused Field 12:\n{text}"
+    );
+
+    // Manual PageUp after Tab scrolls up relative to the synced offset, not from 0.
+    press(&mut state, key(KeyCode::PageUp));
+    let after_page_up = render_snapshot(&mut state, 80, 10);
+    assert!(!after_page_up.contains("› Field 12:"), "{after_page_up}");
+    assert!(
+        !after_page_up.contains("Field 1:"),
+        "expected PageUp from bottom to land in the middle, not top:\n{after_page_up}"
+    );
+
+    // Wrapping Tab from Field 12 back to Field 1 scrolls back to the top.
+    press(&mut state, key(KeyCode::Tab));
+    let text = render_snapshot(&mut state, 80, 10);
+    assert!(
+        text.contains("› Field 1:"),
+        "expected Tab wrap to scroll Field 1 into view:\n{text}"
+    );
+
+    // BackTab from Field 1 wraps to Field 12 and scrolls back to the bottom.
+    press(&mut state, key(KeyCode::BackTab));
+    let text = render_snapshot(&mut state, 80, 10);
+    assert!(
+        text.contains("› Field 12:"),
+        "expected BackTab wrap to scroll Field 12 into view:\n{text}"
+    );
+
+    // Non-input controls (Confirm, no cursor) also scroll into view on Tab/BackTab.
+    let confirm_fields: Vec<UiNode> = (1..=16)
+        .map(|index| UiNode::Confirm {
+            id: format!("opt_{index}"),
+            label: format!("Option {index}"),
+            default: Some(false),
+        })
+        .collect();
+    let mut confirm_state = new_state();
+    confirm_state.handle_client_event(show(
+        "req-confirm",
+        UiDocument {
+            title: Some("Many toggles".to_string()),
+            body: confirm_fields,
+        },
+    ));
+    let text = render_snapshot(&mut confirm_state, 80, 10);
+    assert!(text.contains("› Option 1:"), "{text}");
+    assert!(!text.contains("Option 16:"), "{text}");
+
+    for _ in 0..15 {
+        press(&mut confirm_state, key(KeyCode::Tab));
+    }
+    let text = render_snapshot(&mut confirm_state, 80, 10);
+    assert!(
+        text.contains("› Option 16:"),
+        "expected Tab to scroll Option 16 into view:\n{text}"
+    );
 }

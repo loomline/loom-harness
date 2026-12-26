@@ -390,6 +390,14 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         )
     {
         modal_cursor = modal_scene.cursor;
+        if let Some(scroll) = modal_scene.extension_ui_scroll
+            && let Some(crate::app::Modal::ExtensionUi {
+                scroll: state_scroll,
+                ..
+            }) = state.modals.top_mut()
+        {
+            *state_scroll = scroll;
+        }
         overlays.push(SceneOverlay {
             kind: OverlayKind::Modal,
             area: modal_scene.area,

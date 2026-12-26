@@ -497,13 +497,14 @@ impl AppState {
                     Vec::new()
                 }
             },
-            RpcOutcome::ExtensionUiResolved { result, .. } => match result {
-                Ok(_) => Vec::new(),
-                Err(error) => {
-                    self.report_error("resolve extension UI", &error);
-                    Vec::new()
-                }
-            },
+            RpcOutcome::ExtensionUiResolved {
+                session_id,
+                request_id,
+                result,
+            } => {
+                self.apply_extension_ui_resolved(session_id, request_id, result);
+                Vec::new()
+            }
             RpcOutcome::CommandRun {
                 session_id,
                 name,

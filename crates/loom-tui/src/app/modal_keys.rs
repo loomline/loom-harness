@@ -163,15 +163,23 @@ impl Modal {
                 controls,
                 focus,
                 scroll,
+                follow_focus,
+                submitting,
+                error,
                 ..
             } => super::extension_ui_keys::extension_ui_key(
                 super::extension_ui_keys::ExtensionUiBindings {
                     session_id,
                     request_id,
                 },
-                controls,
-                focus,
-                scroll,
+                super::extension_ui_keys::ExtensionUiKeyState {
+                    controls,
+                    focus,
+                    scroll,
+                    follow_focus,
+                    submitting,
+                    error,
+                },
                 key,
                 action,
                 width,
@@ -236,8 +244,15 @@ impl Modal {
                 }
             }
             Self::ExtensionUi {
-                controls, focus, ..
-            } => super::extension_ui_keys::extension_ui_paste(controls, *focus, text),
+                controls,
+                focus,
+                follow_focus,
+                submitting,
+                ..
+            } if !*submitting => {
+                super::extension_ui_keys::extension_ui_paste(controls, *focus, text);
+                *follow_focus = true;
+            }
             _ => {}
         }
     }

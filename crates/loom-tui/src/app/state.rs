@@ -581,6 +581,12 @@ impl AppState {
             .max(1)
     }
 
+    /// Width in cells passed to modal editors for wrapping and cursor
+    /// movement, matching the inner width rendered by centered modals.
+    pub fn modal_content_width(&self) -> usize {
+        super::modals::modal_content_width(self.viewport_width)
+    }
+
     /// Recompute slash-palette state from the composer display text.
     pub fn sync_palette(&mut self) {
         self.palette

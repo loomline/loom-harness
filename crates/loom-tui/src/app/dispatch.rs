@@ -76,7 +76,7 @@ impl AppState {
             return DispatchOutcome::Declined;
         }
         let action = self.keymap.resolve(&[Context::Modal], key);
-        let width = self.composer_width();
+        let width = self.modal_content_width();
         let outcome = {
             let Some(modal) = self.modals.top_mut() else {
                 return DispatchOutcome::Declined;

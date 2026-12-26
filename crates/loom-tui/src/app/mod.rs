@@ -87,6 +87,7 @@ pub use modals::{
     ApprovalChoice, CloseTabChoice, MODAL_SCROLL_PAGE, Modal, ModalStack, PickerMode,
     filter_models, filter_sessions, modal_for_interaction,
 };
+pub(crate) use modals::{modal_content_width, modal_outer_width};
 pub use shell::{TabBarState, TabSummary};
 pub use side_panel::{SUBAGENT_HISTORY_LIMIT, SidePanelStatus, SubagentSidePanel};
 pub use state::{AppState, COMPOSER_CHROME_WIDTH, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};

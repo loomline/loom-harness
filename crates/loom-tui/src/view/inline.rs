@@ -295,6 +295,14 @@ pub(crate) fn compose_inline_live(
         )
     {
         modal_cursor = modal_scene.cursor;
+        if let Some(scroll) = modal_scene.extension_ui_scroll
+            && let Some(crate::app::Modal::ExtensionUi {
+                scroll: state_scroll,
+                ..
+            }) = state.modals.top_mut()
+        {
+            *state_scroll = scroll;
+        }
         Clear.render(modal_scene.area, &mut buffer);
         Paragraph::new(modal_scene.lines)
             .style(theme.base)

@@ -17,6 +17,30 @@ use super::subsession_modal::SubsessionsModalState;
 
 /// Rows moved by PageUp and PageDown inside scrollable modals.
 pub const MODAL_SCROLL_PAGE: usize = 10;
+/// Maximum outer width in columns of centered modal dialogs.
+pub(crate) const MAX_MODAL_WIDTH: usize = 80;
+/// Horizontal columns reserved by a modal frame (borders and padding).
+pub(crate) const MODAL_CHROME_WIDTH: usize = 4;
+
+/// Outer width in columns of a centered modal for `viewport_width`.
+///
+/// Uses up to 80 columns, inset by two columns on each side when the terminal
+/// allows it, with a floor of 20 columns and never wider than the viewport.
+pub(crate) fn modal_outer_width(viewport_width: usize) -> usize {
+    if viewport_width == 0 {
+        return 0;
+    }
+    MAX_MODAL_WIDTH
+        .min(viewport_width.saturating_sub(MODAL_CHROME_WIDTH).max(20))
+        .min(viewport_width)
+}
+
+/// Inner content width in columns for a centered modal at `viewport_width`.
+pub(crate) fn modal_content_width(viewport_width: usize) -> usize {
+    modal_outer_width(viewport_width)
+        .saturating_sub(MODAL_CHROME_WIDTH)
+        .max(1)
+}
 
 /// Choice highlighted in an approval dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +247,12 @@ pub enum Modal {
         focus: usize,
         /// Top content line offset.
         scroll: usize,
+        /// Keep the focused control within the visible window on render.
+        follow_focus: bool,
+        /// True while a non-cancel resolve RPC is in flight.
+        submitting: bool,
+        /// Inline error from the latest failed submit attempt, if any.
+        error: Option<String>,
     },
 }
 

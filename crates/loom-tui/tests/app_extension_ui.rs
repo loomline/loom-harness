@@ -230,6 +230,15 @@ fn submit_collects_select_confirm_and_input_values() {
             ("name".to_string(), json!("Ada!")),
         ])
     );
+    assert!(state.modals.has_extension_ui(REQUEST));
+    state.apply_rpc(RpcOutcome::ExtensionUiResolved {
+        session_id: SESSION.to_string(),
+        request_id: REQUEST.to_string(),
+        result: Ok(ExtensionUiResolveResult {
+            request_id: REQUEST.to_string(),
+            resolved: true,
+        }),
+    });
     assert!(state.modals.is_empty());
 
     // Resolved requests do not notify on focus loss.
@@ -682,6 +691,15 @@ fn non_interactive_document_submits_or_cancels() {
     let effects = press(&mut state, key(crossterm::event::KeyCode::Enter));
     let (_, _, values) = submitted(effects);
     assert!(values.is_empty());
+    assert!(state.modals.has_extension_ui(REQUEST));
+    state.apply_rpc(RpcOutcome::ExtensionUiResolved {
+        session_id: SESSION.to_string(),
+        request_id: REQUEST.to_string(),
+        result: Ok(ExtensionUiResolveResult {
+            request_id: REQUEST.to_string(),
+            resolved: true,
+        }),
+    });
     assert!(state.modals.is_empty());
 
     state.handle_client_event(show("req-2", document));

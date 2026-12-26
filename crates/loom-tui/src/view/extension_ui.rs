@@ -16,6 +16,7 @@ const MAX_EXTENSION_UI_LINES: usize = 512;
 const HINTS_CONTROLS: &str =
     "Tab/Shift+Tab focus · ↑/↓ adjust · ←/→ cycle/toggle · Enter submit · Esc cancel";
 const HINTS_PLAIN: &str = "↑/↓ PgUp/PgDn scroll · Enter submit · Esc cancel";
+const HINTS_SUBMITTING: &str = "submitting… · Esc cancel";
 
 struct RenderContext<'a> {
     controls: &'a [ExtensionUiControlState],
@@ -26,6 +27,7 @@ struct RenderContext<'a> {
 struct Block {
     lines: Vec<Line<'static>>,
     cursor: Option<CursorSpec>,
+    focus_range: Option<(usize, usize)>,
 }
 
 fn line_width(line: &Line<'_>) -> usize {
@@ -72,6 +74,7 @@ fn render_text(text: &str, link: Option<&str>, ctx: &RenderContext<'_>, width: u
     Block {
         lines,
         cursor: None,
+        focus_range: None,
     }
 }
 
@@ -99,6 +102,7 @@ fn render_list(items: &[UiListItem], ctx: &RenderContext<'_>, width: usize) -> B
     Block {
         lines,
         cursor: None,
+        focus_range: None,
     }
 }
 
@@ -138,6 +142,7 @@ fn render_progress(
     Block {
         lines: vec![fit_line(Line::from(spans), width)],
         cursor: None,
+        focus_range: None,
     }
 }
 
@@ -170,6 +175,7 @@ fn render_select(
     Block {
         lines: vec![selectable_line(text, focused, width, ctx.theme)],
         cursor: None,
+        focus_range: focused.then_some((0, 1)),
     }
 }
 
@@ -194,6 +200,7 @@ fn render_confirm(
     Block {
         lines: vec![selectable_line(text, focused, width, ctx.theme)],
         cursor: None,
+        focus_range: focused.then_some((0, 1)),
     }
 }
 
@@ -260,9 +267,11 @@ fn render_input(
                 truncate_with_ellipsis(&placeholder, width),
                 ctx.theme.dim,
             )));
+            let focus_range = focused.then_some((0, lines.len()));
             return Block {
                 lines,
                 cursor: None,
+                focus_range,
             };
         }
         let (content_lines, cursor_row, cursor_col) = if secret {
@@ -283,7 +292,12 @@ fn render_input(
                 col: cursor_col.min(width.saturating_sub(1)),
             });
         }
-        return Block { lines, cursor };
+        let focus_range = focused.then_some((0, lines.len()));
+        return Block {
+            lines,
+            cursor,
+            focus_range,
+        };
     }
 
     let fallback = default.unwrap_or("");
@@ -313,7 +327,12 @@ fn render_input(
             });
         }
     }
-    Block { lines, cursor }
+    let focus_range = focused.then_some((0, lines.len()));
+    Block {
+        lines,
+        cursor,
+        focus_range,
+    }
 }
 
 fn render_form(
@@ -324,13 +343,18 @@ fn render_form(
 ) -> Block {
     let mut lines = Vec::new();
     let mut cursor = None;
+    let mut focus_range = None;
     for field in fields {
+        let offset = lines.len();
         let child = render_node(field, ctx, width);
         if let Some(child_cursor) = child.cursor {
             cursor = Some(CursorSpec {
-                row: lines.len() + child_cursor.row,
+                row: offset + child_cursor.row,
                 col: child_cursor.col,
             });
+        }
+        if let Some((start, end)) = child.focus_range {
+            focus_range = Some((offset + start, offset + end));
         }
         lines.extend(child.lines);
     }
@@ -345,7 +369,11 @@ fn render_form(
             )));
         }
     }
-    Block { lines, cursor }
+    Block {
+        lines,
+        cursor,
+        focus_range,
+    }
 }
 
 fn render_row(children: &[UiNode], ctx: &RenderContext<'_>, width: usize) -> Block {
@@ -354,6 +382,7 @@ fn render_row(children: &[UiNode], ctx: &RenderContext<'_>, width: usize) -> Blo
         return Block {
             lines: Vec::new(),
             cursor: None,
+            focus_range: None,
         };
     }
     let blocks: Vec<Block> = children
@@ -406,20 +435,37 @@ fn render_row(children: &[UiNode], ctx: &RenderContext<'_>, width: usize) -> Blo
             }
             lines.push(fit_line(Line::from(spans), width));
         }
-        return Block { lines, cursor };
+        let focus_range = blocks
+            .iter()
+            .find_map(|block| block.focus_range)
+            .map(|(start, end)| (start, end.min(height)));
+        return Block {
+            lines,
+            cursor,
+            focus_range,
+        };
     }
     let mut lines = Vec::new();
     let mut cursor = None;
+    let mut focus_range = None;
     for block in blocks {
+        let offset = lines.len();
         if let Some(child_cursor) = block.cursor {
             cursor = Some(CursorSpec {
-                row: lines.len() + child_cursor.row,
+                row: offset + child_cursor.row,
                 col: child_cursor.col,
             });
         }
+        if let Some((start, end)) = block.focus_range {
+            focus_range = Some((offset + start, offset + end));
+        }
         lines.extend(block.lines);
     }
-    Block { lines, cursor }
+    Block {
+        lines,
+        cursor,
+        focus_range,
+    }
 }
 
 fn render_node(node: &UiNode, ctx: &RenderContext<'_>, width: usize) -> Block {
@@ -465,6 +511,9 @@ pub(crate) struct ExtensionUiViewState<'a> {
     pub controls: &'a [ExtensionUiControlState],
     pub focus: usize,
     pub scroll: usize,
+    pub follow_focus: bool,
+    pub submitting: bool,
+    pub error: Option<&'a str>,
 }
 
 pub(crate) fn extension_ui_view(
@@ -472,13 +521,16 @@ pub(crate) fn extension_ui_view(
     width: usize,
     body_cap: usize,
     theme: &Theme,
-) -> ModalView {
+) -> (ModalView, Option<usize>) {
     let ExtensionUiViewState {
         extension,
         document,
         controls,
         focus,
         scroll,
+        follow_focus,
+        submitting,
+        error,
     } = state;
     let width = width.max(1);
     let focused_id = controls.get(focus).map(|control| control.id());
@@ -495,74 +547,172 @@ pub(crate) fn extension_ui_view(
                 extension.to_string()
             }
         });
-    let hints = if controls.is_empty() {
+    let hints = if submitting {
+        HINTS_SUBMITTING
+    } else if controls.is_empty() {
         HINTS_PLAIN
     } else {
         HINTS_CONTROLS
     };
     if body_cap == 0 {
-        return ModalView {
-            title,
-            lines: Vec::new(),
-            hints,
-            cursor: None,
+        return (
+            ModalView {
+                title,
+                lines: Vec::new(),
+                hints,
+                cursor: None,
+            },
+            None,
+        );
+    }
+    let banner = status_banner(submitting, error, width, body_cap, theme);
+    let body_rows_cap = body_cap.saturating_sub(banner.len());
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    let mut synced_scroll = None;
+    if body_rows_cap > 0 {
+        let ctx = RenderContext {
+            controls,
+            focused_id,
+            theme,
         };
-    }
-    let ctx = RenderContext {
-        controls,
-        focused_id,
-        theme,
-    };
-    let mut block = render_node_document(&document.body, &ctx, width);
-    if block.lines.len() > MAX_EXTENSION_UI_LINES {
-        block.lines.truncate(MAX_EXTENSION_UI_LINES - 1);
-        block.lines.push(Line::from(Span::styled(
-            truncate_with_ellipsis("… (content truncated)", width),
-            theme.dim,
-        )));
-        if block
-            .cursor
-            .as_ref()
-            .is_some_and(|cursor| cursor.row >= block.lines.len())
-        {
-            block.cursor = None;
+        let mut block = render_node_document(&document.body, &ctx, width);
+        if block.lines.len() > MAX_EXTENSION_UI_LINES {
+            block.lines.truncate(MAX_EXTENSION_UI_LINES - 1);
+            block.lines.push(Line::from(Span::styled(
+                truncate_with_ellipsis("… (content truncated)", width),
+                theme.dim,
+            )));
+            if block
+                .cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.row >= block.lines.len())
+            {
+                block.cursor = None;
+            }
+            if let Some((start, end)) = block.focus_range {
+                block.focus_range = if start >= block.lines.len() {
+                    None
+                } else {
+                    Some((start, end.min(block.lines.len())))
+                };
+            }
         }
-    }
-    let total = block.lines.len();
-    let max_scroll = total.saturating_sub(body_cap);
-    let start = scroll.min(max_scroll);
-    let visible = block.lines.len().saturating_sub(start).min(body_cap);
-    let cursor = block.cursor.and_then(|cursor| {
-        if cursor.row >= start && cursor.row < start + visible {
-            Some(CursorSpec {
-                row: cursor.row - start,
-                col: cursor.col,
-            })
+        let total = block.lines.len();
+        let max_scroll = total.saturating_sub(body_rows_cap);
+        let start = if follow_focus {
+            scroll_for_focus(
+                scroll,
+                body_rows_cap,
+                max_scroll,
+                block.focus_range,
+                block.cursor,
+            )
         } else {
-            None
+            scroll.min(max_scroll)
+        };
+        synced_scroll = Some(start);
+        let visible = block.lines.len().saturating_sub(start).min(body_rows_cap);
+        if !submitting {
+            cursor = block.cursor.and_then(|cursor| {
+                if cursor.row >= start && cursor.row < start + visible {
+                    Some(CursorSpec {
+                        row: cursor.row - start,
+                        col: cursor.col,
+                    })
+                } else {
+                    None
+                }
+            });
         }
-    });
-    let lines = block.lines.into_iter().skip(start).take(body_cap).collect();
-    ModalView {
-        title,
-        lines,
-        hints,
-        cursor,
+        lines.extend(block.lines.into_iter().skip(start).take(body_rows_cap));
     }
+    lines.extend(banner);
+    (
+        ModalView {
+            title,
+            lines,
+            hints,
+            cursor,
+        },
+        synced_scroll,
+    )
+}
+
+fn status_banner(
+    submitting: bool,
+    error: Option<&str>,
+    width: usize,
+    body_cap: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    if let Some(message) = error {
+        let mut lines = wrapped_styled(&format!("error: {message}"), width, theme.error);
+        lines.truncate(body_cap.min(3));
+        lines
+    } else if submitting {
+        vec![fit_line(
+            Line::from(Span::styled("submitting…", theme.accent)),
+            width,
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+fn scroll_for_focus(
+    scroll: usize,
+    body_rows_cap: usize,
+    max_scroll: usize,
+    focus_range: Option<(usize, usize)>,
+    cursor: Option<CursorSpec>,
+) -> usize {
+    let mut start = scroll.min(max_scroll);
+    let Some((f_start, f_end)) = focus_range else {
+        return start;
+    };
+    let fits = f_end.saturating_sub(f_start) <= body_rows_cap;
+    if fits {
+        if f_start < start {
+            start = f_start;
+        } else if f_end > start + body_rows_cap {
+            start = f_end - body_rows_cap;
+        }
+    } else if let Some(cursor) = cursor {
+        if cursor.row < start {
+            start = cursor.row;
+        } else if cursor.row >= start + body_rows_cap {
+            start = cursor.row + 1 - body_rows_cap;
+        }
+    } else if f_start < start {
+        start = f_start;
+    } else if f_end > start + body_rows_cap {
+        start = f_end.saturating_sub(body_rows_cap).min(f_start);
+    }
+    start.min(max_scroll)
 }
 
 fn render_node_document(nodes: &[UiNode], ctx: &RenderContext<'_>, width: usize) -> Block {
     let mut lines = Vec::new();
     let mut cursor = None;
+    let mut focus_range = None;
     for node in nodes {
+        let offset = lines.len();
         let block = render_node(node, ctx, width);
         if let Some(child_cursor) = block.cursor {
             cursor = Some(CursorSpec {
-                row: lines.len() + child_cursor.row,
+                row: offset + child_cursor.row,
                 col: child_cursor.col,
             });
         }
+        if let Some((start, end)) = block.focus_range {
+            focus_range = Some((offset + start, offset + end));
+        }
         lines.extend(block.lines);
     }
-    Block { lines, cursor }
+    Block {
+        lines,
+        cursor,
+        focus_range,
+    }
 }

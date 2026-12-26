@@ -24,6 +24,15 @@ pub(crate) struct ExtensionUiBindings<'a> {
     pub request_id: &'a str,
 }
 
+pub(crate) struct ExtensionUiKeyState<'a> {
+    pub controls: &'a mut [ExtensionUiControlState],
+    pub focus: &'a mut usize,
+    pub scroll: &'a mut usize,
+    pub follow_focus: &'a mut bool,
+    pub submitting: &'a mut bool,
+    pub error: &'a mut Option<String>,
+}
+
 fn resolve_effect(
     bindings: ExtensionUiBindings<'_>,
     action: ExtensionUiAction,
@@ -88,22 +97,34 @@ fn is_confirm(controls: &[ExtensionUiControlState], focus: usize) -> bool {
 
 pub(crate) fn extension_ui_key(
     bindings: ExtensionUiBindings<'_>,
-    controls: &mut [ExtensionUiControlState],
-    focus: &mut usize,
-    scroll: &mut usize,
+    state: ExtensionUiKeyState<'_>,
     key: KeyStroke,
     action: Option<Action>,
     width: usize,
 ) -> ModalKeyOutcome {
+    let ExtensionUiKeyState {
+        controls,
+        focus,
+        scroll,
+        follow_focus,
+        submitting,
+        error,
+    } = state;
     if action == Some(Action::ModalCancel) {
         return resolve_effect(bindings, ExtensionUiAction::Cancelled, BTreeMap::new());
     }
+    if *submitting {
+        return ModalKeyOutcome::None;
+    }
     if action == Some(Action::ModalConfirm) {
-        return resolve_effect(
-            bindings,
-            ExtensionUiAction::Submitted,
-            extension_ui_values(controls),
-        );
+        *submitting = true;
+        *error = None;
+        return ModalKeyOutcome::Effect(Effect::ExtensionUiResolve {
+            session_id: bindings.session_id.to_string(),
+            request_id: bindings.request_id.to_string(),
+            action: ExtensionUiAction::Submitted,
+            values: extension_ui_values(controls),
+        });
     }
     if action == Some(Action::ModalNewline) {
         if let Some(ExtensionUiControlState::Input {
@@ -113,6 +134,7 @@ pub(crate) fn extension_ui_key(
         }) = controls.get_mut(*focus)
         {
             composer.newline();
+            *follow_focus = true;
         }
         return ModalKeyOutcome::None;
     }
@@ -125,15 +147,18 @@ pub(crate) fn extension_ui_key(
     // Tab/Shift+Tab always move between controls, including while editing.
     if !ctrl_or_alt(key) && key.code == KeyCode::Tab {
         step_focus(focus, controls.len(), 1);
+        *follow_focus = true;
         return ModalKeyOutcome::None;
     }
     if key.code == KeyCode::BackTab {
         step_focus(focus, controls.len(), -1);
+        *follow_focus = true;
         return ModalKeyOutcome::None;
     }
 
     if let Some(ExtensionUiControlState::Input { composer, .. }) = controls.get_mut(*focus) {
         if composer.handle_edit_key(key, width) {
+            *follow_focus = true;
             return ModalKeyOutcome::None;
         }
         if !matches!(
@@ -156,6 +181,7 @@ pub(crate) fn extension_ui_key(
                     cycle_select(controls, *focus, -1);
                 } else {
                     step_focus(focus, controls.len(), -1);
+                    *follow_focus = true;
                 }
                 return ModalKeyOutcome::None;
             }
@@ -164,6 +190,7 @@ pub(crate) fn extension_ui_key(
                     cycle_select(controls, *focus, 1);
                 } else {
                     step_focus(focus, controls.len(), 1);
+                    *follow_focus = true;
                 }
                 return ModalKeyOutcome::None;
             }
@@ -176,6 +203,7 @@ pub(crate) fn extension_ui_key(
                             toggle_confirm(controls, *focus);
                         } else {
                             step_focus(focus, controls.len(), -1);
+                            *follow_focus = true;
                         }
                     }
                     KeyCode::Right => {
@@ -185,17 +213,21 @@ pub(crate) fn extension_ui_key(
                             toggle_confirm(controls, *focus);
                         } else {
                             step_focus(focus, controls.len(), 1);
+                            *follow_focus = true;
                         }
                     }
-                    _ => step_focus(
-                        focus,
-                        controls.len(),
-                        if action == Some(Action::ModalNext) {
-                            1
-                        } else {
-                            -1
-                        },
-                    ),
+                    _ => {
+                        step_focus(
+                            focus,
+                            controls.len(),
+                            if action == Some(Action::ModalNext) {
+                                1
+                            } else {
+                                -1
+                            },
+                        );
+                        *follow_focus = true;
+                    }
                 }
                 return ModalKeyOutcome::None;
             }
@@ -233,10 +265,12 @@ pub(crate) fn extension_ui_key(
         match action {
             Some(Action::ModalUp | Action::ModalPrev) => {
                 *scroll = scroll.saturating_sub(1);
+                *follow_focus = false;
                 return ModalKeyOutcome::None;
             }
             Some(Action::ModalDown | Action::ModalNext) => {
                 *scroll = scroll.saturating_add(1);
+                *follow_focus = false;
                 return ModalKeyOutcome::None;
             }
             _ => {}
@@ -244,12 +278,30 @@ pub(crate) fn extension_ui_key(
     }
 
     match action {
-        Some(Action::ModalUp) => *scroll = scroll.saturating_sub(1),
-        Some(Action::ModalDown) => *scroll = scroll.saturating_add(1),
-        Some(Action::ModalPageUp) => *scroll = scroll.saturating_sub(MODAL_SCROLL_PAGE),
-        Some(Action::ModalPageDown) => *scroll = scroll.saturating_add(MODAL_SCROLL_PAGE),
-        Some(Action::ModalTop) => *scroll = 0,
-        Some(Action::ModalBottom) => *scroll = usize::MAX,
+        Some(Action::ModalUp) => {
+            *scroll = scroll.saturating_sub(1);
+            *follow_focus = false;
+        }
+        Some(Action::ModalDown) => {
+            *scroll = scroll.saturating_add(1);
+            *follow_focus = false;
+        }
+        Some(Action::ModalPageUp) => {
+            *scroll = scroll.saturating_sub(MODAL_SCROLL_PAGE);
+            *follow_focus = false;
+        }
+        Some(Action::ModalPageDown) => {
+            *scroll = scroll.saturating_add(MODAL_SCROLL_PAGE);
+            *follow_focus = false;
+        }
+        Some(Action::ModalTop) => {
+            *scroll = 0;
+            *follow_focus = false;
+        }
+        Some(Action::ModalBottom) => {
+            *scroll = usize::MAX;
+            *follow_focus = false;
+        }
         _ => {}
     }
     ModalKeyOutcome::None
