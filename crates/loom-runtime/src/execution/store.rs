@@ -1,12 +1,13 @@
 //! Lease-scoped [`SessionStore`] adapter ensuring every internal
-//! `RuntimeSession` write carries the session's active [`WriterLease`].
+//! `RuntimeSession` write carries the session's active [`WriterLease`] while
+//! delegating active-branch resolution atomically to the inner store.
 
 use std::sync::{Arc, Mutex};
 
 use loom_core::{CommitSeq, LoomError};
 use loom_session::{
-    CommitReceipt, DEFAULT_BRANCH_ID, DurabilityLevel, EntryErasureRequest, EntryErasureResult,
-    EntryId, EntryKind, Session, SessionEntry, SessionStore, SessionSummary, WriterLease,
+    CommitReceipt, DurabilityLevel, EntryErasureRequest, EntryErasureResult, EntryId, EntryKind,
+    Session, SessionEntry, SessionStore, SessionSummary, WriterLease,
 };
 
 /// Shared slot holding a session's currently owned [`WriterLease`].
@@ -14,6 +15,10 @@ pub type SharedWriterLease = Arc<Mutex<Option<WriterLease>>>;
 
 /// Wraps a raw [`SessionStore`] and stamps the active [`WriterLease`] onto
 /// mutations targeting the leased session id via `commit_batch`.
+///
+/// Active-branch resolution is delegated to `inner` via `branch_id = ""`, so
+/// the underlying store resolves `session.branch_id` atomically under its own
+/// mutation lock with zero cached branch drift or split-lock races.
 ///
 /// External callers holding the raw underlying store remain subject to
 /// single-writer fencing and fail with `session_active` while the lease is
@@ -48,7 +53,7 @@ impl LeasedSessionStore {
         let mut receipt = self.inner.commit_batch(
             id,
             Some(lease),
-            DEFAULT_BRANCH_ID,
+            "",
             vec![kind],
             parent_id,
             expected_revision,
@@ -99,7 +104,7 @@ impl SessionStore for LeasedSessionStore {
                 self.inner.commit_batch(
                     id,
                     Some(&lease),
-                    DEFAULT_BRANCH_ID,
+                    "",
                     Vec::new(),
                     Some(leaf),
                     None,
@@ -121,7 +126,7 @@ impl SessionStore for LeasedSessionStore {
                 self.inner.commit_batch(
                     id,
                     Some(&lease),
-                    DEFAULT_BRANCH_ID,
+                    "",
                     Vec::new(),
                     Some(entry_id),
                     Some(session.commit_seq),
@@ -168,7 +173,7 @@ impl SessionStore for LeasedSessionStore {
                 let mut receipt = self.inner.commit_batch(
                     id,
                     Some(&lease),
-                    DEFAULT_BRANCH_ID,
+                    "",
                     entries,
                     Some(entry_id),
                     Some(session.commit_seq),
@@ -282,5 +287,183 @@ impl SessionStore for LeasedSessionStore {
 
     fn delete(&self, id: &str) -> Result<(), LoomError> {
         self.inner.delete(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::Message;
+    use loom_session::{DEFAULT_BRANCH_ID, FileSessionStore, project_client, project_model};
+
+    fn msg(text: &str) -> EntryKind {
+        EntryKind::Message {
+            message: Message::user(text),
+        }
+    }
+
+    #[test]
+    fn leased_store_follows_commit_batch_branch_switch_and_isolates_other_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = Arc::new(FileSessionStore::new(dir.path().join("sessions")));
+        let primary = raw.create().unwrap();
+        let other = raw.create().unwrap();
+
+        let lease = raw.acquire_writer(&primary.id).unwrap();
+        let shared_lease: SharedWriterLease = Arc::new(Mutex::new(Some(lease)));
+        let leased = LeasedSessionStore::new(raw.clone(), Arc::clone(&shared_lease));
+
+        let m1 = leased.append(&primary.id, msg("main-1")).unwrap();
+        let m2 = leased.append(&primary.id, msg("main-2")).unwrap();
+
+        // Switch primary to `feature` directly via leased.commit_batch.
+        let f1 = leased
+            .commit_batch(
+                &primary.id,
+                None,
+                "feature",
+                vec![msg("feature-1")],
+                Some(&m1.id),
+                None,
+                DurabilityLevel::Process,
+            )
+            .unwrap()
+            .entries
+            .pop()
+            .unwrap();
+        assert_eq!(f1.parent_id.as_deref(), Some(m1.id.as_str()));
+
+        // Every subsequent mutation through the leased adapter must stay on `feature`.
+        let f2 = leased.append(&primary.id, msg("feature-2")).unwrap();
+        assert_eq!(f2.parent_id.as_deref(), Some(f1.id.as_str()));
+
+        let f3 = leased
+            .append_transaction(&primary.id, &mut |loaded| {
+                assert_eq!(loaded.branch_id, "feature");
+                assert_eq!(loaded.leaf.as_deref(), Some(f2.id.as_str()));
+                Ok(Some(msg("feature-3")))
+            })
+            .unwrap()
+            .expect("tx entry");
+        assert_eq!(f3.parent_id.as_deref(), Some(f2.id.as_str()));
+
+        let forked = leased.fork(&primary.id, &f1.id).unwrap();
+        assert_eq!(forked.branch_id, "feature");
+        assert_eq!(forked.leaf.as_deref(), Some(f1.id.as_str()));
+
+        let f4 = leased
+            .fork_and_append(&primary.id, &f1.id, msg("feature-4"))
+            .unwrap();
+        assert_eq!(f4.parent_id.as_deref(), Some(f1.id.as_str()));
+
+        let f5 = leased
+            .fork_checked(&primary.id, Some(&f4.id), &f4.id, Some(msg("feature-5")))
+            .unwrap()
+            .expect("fork_checked entry");
+        assert_eq!(f5.parent_id.as_deref(), Some(f4.id.as_str()));
+
+        leased.set_leaf(&primary.id, &f4.id).unwrap();
+        let f6 = leased
+            .append_from(&primary.id, &f4.id, msg("feature-6"))
+            .unwrap();
+        assert_eq!(f6.parent_id.as_deref(), Some(f4.id.as_str()));
+
+        let f7 = leased
+            .commit_batch(
+                &primary.id,
+                None,
+                "",
+                vec![msg("feature-7")],
+                None,
+                None,
+                DurabilityLevel::Process,
+            )
+            .unwrap()
+            .entries
+            .pop()
+            .unwrap();
+        assert_eq!(f7.parent_id.as_deref(), Some(f6.id.as_str()));
+
+        // Mutations targeting a different session must not inherit primary's lease or branch.
+        let other_root = leased.append(&other.id, msg("other-main")).unwrap();
+        let other_next = leased.append(&other.id, msg("other-next")).unwrap();
+        assert_eq!(
+            other_next.parent_id.as_deref(),
+            Some(other_root.id.as_str())
+        );
+        assert_eq!(raw.load(&other.id).unwrap().branch_id, DEFAULT_BRANCH_ID);
+
+        let loaded = raw.load(&primary.id).unwrap();
+        assert_eq!(loaded.branch_id, "feature");
+        assert_eq!(loaded.leaf.as_deref(), Some(f7.id.as_str()));
+        assert_eq!(loaded.branches.get(DEFAULT_BRANCH_ID), Some(&Some(m2.id)));
+        assert_eq!(loaded.branches.get("feature"), Some(&Some(f7.id)));
+        assert_eq!(
+            project_model(&loaded).unwrap().messages,
+            vec![
+                Message::user("main-1"),
+                Message::user("feature-1"),
+                Message::user("feature-4"),
+                Message::user("feature-6"),
+                Message::user("feature-7"),
+            ]
+        );
+        assert_eq!(project_client(&loaded).unwrap().branch_id, "feature");
+        for commit in &loaded.commits[2..] {
+            assert_eq!(commit.branch_id, "feature");
+        }
+    }
+
+    #[test]
+    fn explicit_takeover_lease_with_empty_branch_preserves_canonical_active_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = Arc::new(FileSessionStore::new(dir.path().join("sessions")));
+        let created = raw.create().unwrap();
+        let m1 = raw.append(&created.id, msg("main-1")).unwrap();
+        let m2 = raw.append(&created.id, msg("main-2")).unwrap();
+
+        let lease1 = raw.acquire_writer(&created.id).unwrap();
+        let shared_lease: SharedWriterLease = Arc::new(Mutex::new(Some(lease1)));
+        let leased = LeasedSessionStore::new(raw.clone(), Arc::clone(&shared_lease));
+
+        // Another owner takes over and switches the session to `feature`.
+        let takeover = raw.takeover_writer(&created.id).unwrap();
+        let f1 = raw
+            .commit_batch(
+                &created.id,
+                Some(&takeover),
+                "feature",
+                vec![msg("feature-takeover")],
+                Some(&m1.id),
+                None,
+                DurabilityLevel::Process,
+            )
+            .unwrap()
+            .entries
+            .pop()
+            .unwrap();
+
+        // Calling leased.commit_batch with explicit `Some(&takeover)` and `""`
+        // must preserve canonical `feature` without stamping stale state.
+        let f2 = leased
+            .commit_batch(
+                &created.id,
+                Some(&takeover),
+                "",
+                vec![msg("feature-after-takeover")],
+                None,
+                None,
+                DurabilityLevel::Process,
+            )
+            .unwrap()
+            .entries
+            .pop()
+            .unwrap();
+        assert_eq!(f2.parent_id.as_deref(), Some(f1.id.as_str()));
+
+        let loaded = raw.load(&created.id).unwrap();
+        assert_eq!(loaded.branch_id, "feature");
+        assert_eq!(loaded.branches.get(DEFAULT_BRANCH_ID), Some(&Some(m2.id)));
+        assert_eq!(loaded.branches.get("feature"), Some(&Some(f2.id)));
     }
 }

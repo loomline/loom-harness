@@ -154,6 +154,9 @@ pub trait SessionStore: Send + Sync {
         expected_revision: Option<CommitSeq>,
         _durability: DurabilityLevel,
     ) -> Result<CommitReceipt, LoomError> {
+        if !branch_id.is_empty() && branch_id.trim().is_empty() {
+            return Err(LoomError::session("commit branch_id must not be blank"));
+        }
         let session = self.load(id)?;
         if let Some(expected) = expected_revision
             && session.commit_seq != expected
@@ -184,7 +187,11 @@ pub trait SessionStore: Send + Sync {
             commit_seq: reloaded.commit_seq,
             writer_epoch: reloaded.writer_epoch,
             branch_id: if branch_id.is_empty() {
-                DEFAULT_BRANCH_ID.to_string()
+                if reloaded.branch_id.trim().is_empty() {
+                    DEFAULT_BRANCH_ID.to_string()
+                } else {
+                    reloaded.branch_id
+                }
             } else {
                 branch_id.to_string()
             },

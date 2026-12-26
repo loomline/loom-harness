@@ -12,16 +12,19 @@ use std::sync::Arc;
 use loom_core::Tool;
 #[cfg(feature = "mcp")]
 use loom_core::ToolOrigin;
-use loom_core::{ErrorKind, LoomError, Toolkit};
+use loom_core::{ErrorKind, LoomError, SystemPrompt, Toolkit};
 #[cfg(feature = "extensions")]
 use loom_ext::abi::{LifecycleEvent, SessionMutation, SessionStartReason};
 use loom_policy::PermissionRule;
+use loom_session::{
+    BranchId, DEFAULT_BRANCH_ID, DurabilityLevel, EntryKind, SessionStore, record_prompt_snapshot,
+};
 
+use crate::catalog::ResolvedModel;
 #[cfg(feature = "mcp")]
 use crate::mcp::{McpConfig, McpManager};
 
 use super::RuntimeSession;
-use super::append_initial_entries;
 use super::build::tool_names_from_definitions;
 
 fn normalize_permission_rule(mut rule: PermissionRule) -> Result<PermissionRule, LoomError> {
@@ -282,6 +285,7 @@ impl RuntimeSession {
         if let Err(error) = append_initial_entries(
             self.store.as_ref(),
             &new_id,
+            &self.branch_id,
             &self.resolved,
             &self.system_prompt,
             &tool_names_from_definitions(&definitions),
@@ -338,6 +342,32 @@ impl RuntimeSession {
         Ok(new_id)
     }
 
+    /// Update `self.branch_id` from a loaded session snapshot's active branch.
+    pub(crate) fn update_branch_from_snapshot(&mut self, branch_id: &str) -> BranchId {
+        let normalized = if branch_id.trim().is_empty() {
+            DEFAULT_BRANCH_ID.to_string()
+        } else {
+            branch_id.to_string()
+        };
+        self.branch_id = normalized.clone();
+        normalized
+    }
+
+    /// Synchronize `self.branch_id` with the canonical store's active branch.
+    pub(crate) fn sync_branch_from_store(&mut self) -> Result<BranchId, LoomError> {
+        let loaded = self.load_session()?;
+        Ok(self.update_branch_from_snapshot(&loaded.branch_id))
+    }
+
+    /// Read the canonical active branch from the store (falling back to
+    /// `self.branch_id` only if the store cannot be loaded).
+    pub(crate) fn live_branch_id(&self) -> BranchId {
+        match self.load_session() {
+            Ok(loaded) if !loaded.branch_id.trim().is_empty() => loaded.branch_id,
+            _ => self.branch_id.clone(),
+        }
+    }
+
     fn restore_failed_reset(
         &mut self,
         old_id: &str,
@@ -358,4 +388,54 @@ impl RuntimeSession {
         self.toolkit = old_toolkit;
         self.refresh_extension_scope();
     }
+}
+
+pub(crate) fn append_initial_entries(
+    store: &dyn SessionStore,
+    session_id: &str,
+    branch_id: &str,
+    resolved: &ResolvedModel,
+    system_prompt: &SystemPrompt,
+    tools: &[String],
+) -> Result<(), LoomError> {
+    let prompt = system_prompt.render();
+    let entries = vec![
+        EntryKind::ModelChange {
+            model: resolved.model.clone(),
+            provider: Some(resolved.provider.clone()),
+        },
+        EntryKind::PromptSnapshot {
+            prompt,
+            sections: system_prompt.sections.clone(),
+            tools: tools.to_vec(),
+            changed_sections: None,
+            tools_changed: false,
+        },
+    ];
+    if store.supports_writer_leases() {
+        let target_branch = if branch_id.trim().is_empty() {
+            DEFAULT_BRANCH_ID
+        } else {
+            branch_id
+        };
+        store.commit_batch(
+            session_id,
+            None,
+            target_branch,
+            entries,
+            None,
+            None,
+            DurabilityLevel::Process,
+        )?;
+        return Ok(());
+    }
+    store.append(session_id, entries[0].clone())?;
+    record_prompt_snapshot(
+        store,
+        session_id,
+        &system_prompt.render(),
+        &system_prompt.sections,
+        tools,
+    )?;
+    Ok(())
 }

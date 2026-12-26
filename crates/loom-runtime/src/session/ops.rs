@@ -465,6 +465,7 @@ impl RuntimeSession {
         }
         if !summarize {
             let outcome = switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?;
+            let _ = self.sync_branch_from_store();
             self.skill_load_cache.clear();
             self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
             self.restore_activation_from_store_and_rebuild()?;
@@ -506,6 +507,7 @@ impl RuntimeSession {
             summarizer.as_ref(),
         )
         .await?;
+        let _ = self.sync_branch_from_store();
         self.skill_load_cache.clear();
         self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
         self.restore_activation_from_store_and_rebuild()?;
@@ -576,6 +578,7 @@ impl RuntimeSession {
             summarizer.as_ref(),
         )
         .await?;
+        let _ = self.sync_branch_from_store();
         self.skill_load_cache.clear();
         self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
         self.restore_activation_from_store_and_rebuild()?;

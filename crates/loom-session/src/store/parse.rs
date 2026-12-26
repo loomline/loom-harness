@@ -128,6 +128,11 @@ fn validate_and_apply_commit(
             commit.schema_version
         )));
     }
+    if commit.branch_id.trim().is_empty() {
+        return Err(LoomError::session(format!(
+            "invalid session record at line {line_number}: commit branch_id must not be empty"
+        )));
+    }
     if commit.commit_seq <= *last_commit_seq {
         return Err(LoomError::session(format!(
             "invalid session record at line {line_number}: non-monotonic commit_seq {} (previous {})",

@@ -241,11 +241,12 @@ impl RuntimeSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
-        if let Some(ref req_id) = client_request_id {
-            let loaded = self.load_session()?;
-            if let Some(existing_reason) = find_admitted_request_outcome(&loaded, req_id)? {
-                return Ok(existing_reason);
-            }
+        let loaded = self.load_session()?;
+        let branch_id = self.update_branch_from_snapshot(&loaded.branch_id);
+        if let Some(ref req_id) = client_request_id
+            && let Some(existing_reason) = find_admitted_request_outcome(&loaded, req_id)?
+        {
+            return Ok(existing_reason);
         }
         let identity = InvocationIdentity::root(
             self.session_id.clone(),
@@ -253,7 +254,7 @@ impl RuntimeSession {
             format!("inv-{}", uuid::Uuid::new_v4().simple()),
             ExecutionTrigger::UserInput,
         )
-        .with_branch(Some(self.branch_id.clone()));
+        .with_branch(Some(branch_id));
         self.run_turn_with_identity(input, identity, client_request_id, cancel, on_event)
             .await
     }
@@ -347,13 +348,14 @@ impl RuntimeSession {
                 sink.on_event(event);
             }
         };
+        let branch_id = self.sync_branch_from_store()?;
         let identity = InvocationIdentity::root(
             self.session_id.clone(),
             "runtime",
             format!("inv-{}", uuid::Uuid::new_v4().simple()),
             ExecutionTrigger::BackgroundWake,
         )
-        .with_branch(Some(self.branch_id.clone()));
+        .with_branch(Some(branch_id));
         let result = self
             .run_turn_inner(
                 AgentInput::default(),
@@ -421,6 +423,8 @@ impl RuntimeSession {
             self.abandon_pending_suspensions()?;
         }
         let loaded_session = self.load_session()?;
+        let branch_id = self.update_branch_from_snapshot(&loaded_session.branch_id);
+        let identity = identity.with_branch(Some(branch_id.clone()));
         let context = loaded_session.project()?;
         let (replayed_state, replayed_rev) = replay_branch_state(&loaded_session)?;
         let invocation_state = InvocationStateStore::new();
@@ -447,13 +451,13 @@ impl RuntimeSession {
         let op_port: Arc<dyn OperationCommitPort> = Arc::new(RuntimeOperationCommitPort::new(
             Arc::clone(&self.raw_store),
             self.session_id.clone(),
-            self.branch_id.clone(),
+            branch_id.clone(),
             lease.clone(),
         ));
         let effect_port: Arc<dyn EffectCommitPort> = Arc::new(RuntimeEffectCommitPort::new(
             Arc::clone(&self.raw_store),
             self.session_id.clone(),
-            self.branch_id.clone(),
+            branch_id.clone(),
             lease.clone(),
             state_accessor,
             self.services.host_state_backend(),
@@ -463,7 +467,6 @@ impl RuntimeSession {
         let store = Arc::clone(&self.store);
         let raw_store = Arc::clone(&self.raw_store);
         let session_id = self.session_id.clone();
-        let branch_id = self.branch_id.clone();
         // Do not persist raw `TurnMode::Prompt` input before `agent.start()`:
         // wait for turn 1's echoed `MessageEnd` after `Hook::transform_input`
         // succeeds (and before `start_model_stream` / compaction), then commit

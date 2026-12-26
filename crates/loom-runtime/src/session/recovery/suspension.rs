@@ -671,6 +671,7 @@ impl RuntimeSession {
                 }
             }
             let loaded_session = self.load_session()?;
+            let branch_id = self.update_branch_from_snapshot(&loaded_session.branch_id);
             let (replayed_state, replayed_rev) = replay_branch_state(&loaded_session)?;
             let invocation_state = InvocationStateStore::new();
             let state_accessor = Arc::new(RuntimeStateAccessor::new(
@@ -689,7 +690,7 @@ impl RuntimeSession {
                 plan.execution.invocation_id.clone(),
                 ExecutionTrigger::Custom("resume_suspension".to_string()),
             )
-            .with_branch(Some(self.branch_id.clone()));
+            .with_branch(Some(branch_id.clone()));
             let invocation_ctx = InvocationContext::new(
                 identity,
                 ExecutionControl::new(cancel.clone()),
@@ -701,13 +702,13 @@ impl RuntimeSession {
             let op_port: Arc<dyn OperationCommitPort> = Arc::new(RuntimeOperationCommitPort::new(
                 Arc::clone(&self.raw_store),
                 self.session_id.clone(),
-                self.branch_id.clone(),
+                branch_id.clone(),
                 lease.clone(),
             ));
             let effect_port: Arc<dyn EffectCommitPort> = Arc::new(RuntimeEffectCommitPort::new(
                 Arc::clone(&self.raw_store),
                 self.session_id.clone(),
-                self.branch_id.clone(),
+                branch_id,
                 lease,
                 state_accessor,
                 self.services.host_state_backend(),
@@ -791,6 +792,7 @@ impl RuntimeSession {
         // If sibling suspensions from the same batch are still unresolved, stay
         // suspended until every pending call has settled.
         let reloaded = self.load_session()?;
+        let branch_id = self.update_branch_from_snapshot(&reloaded.branch_id);
         if !loom_session::pending_suspensions(&reloaded)?.is_empty() {
             emit(&AgentEvent::AgentEnd {
                 reason: AgentEndReason::Suspended,
@@ -804,7 +806,7 @@ impl RuntimeSession {
             format!("inv-{}", uuid::Uuid::new_v4().simple()),
             ExecutionTrigger::Custom("resume_suspension".to_string()),
         )
-        .with_branch(Some(self.branch_id.clone()))
+        .with_branch(Some(branch_id))
         .with_parent(
             plan.execution.invocation_id.clone(),
             plan.execution.invocation_id,

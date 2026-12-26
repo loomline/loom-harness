@@ -114,8 +114,15 @@ impl StoredSession {
         explicit_parent: Option<&EntryId>,
         durability: DurabilityLevel,
     ) -> Result<CommitReceipt, LoomError> {
+        if !branch_id.is_empty() && branch_id.trim().is_empty() {
+            return Err(LoomError::session("commit branch_id must not be blank"));
+        }
         let effective_branch = if branch_id.is_empty() {
-            self.branch_id.clone()
+            if self.branch_id.is_empty() {
+                DEFAULT_BRANCH_ID.to_string()
+            } else {
+                self.branch_id.clone()
+            }
         } else {
             branch_id.to_string()
         };
@@ -384,7 +391,7 @@ impl SessionStore for MemorySessionStore {
         let mut receipt = self.commit_batch(
             id,
             None,
-            DEFAULT_BRANCH_ID,
+            "",
             vec![kind],
             None,
             None,

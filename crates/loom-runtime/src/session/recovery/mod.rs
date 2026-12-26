@@ -218,7 +218,7 @@ impl RuntimeSession {
         self.raw_store.commit_batch(
             &self.session_id,
             lease.as_ref(),
-            &self.branch_id,
+            "",
             entries,
             None,
             None,
@@ -417,6 +417,7 @@ impl RuntimeSession {
         on_event: &mut F,
     ) -> Result<(InvocationIdentity, AgentEndReason), LoomError> {
         let loaded = self.load_session()?;
+        let branch_id = self.update_branch_from_snapshot(&loaded.branch_id);
         let scan = scan_branch_for_recovery(&loaded)?;
         let new_inv_id = format!("inv-{}", uuid::Uuid::new_v4().simple());
 
@@ -434,7 +435,7 @@ impl RuntimeSession {
                 new_inv_id,
                 ExecutionTrigger::Custom("continue_work".to_string()),
             )
-            .with_branch(Some(self.branch_id.clone()))
+            .with_branch(Some(branch_id))
             .with_parent(abandoned_exec.invocation_id, root_id)
         } else {
             InvocationIdentity::root(
@@ -443,7 +444,7 @@ impl RuntimeSession {
                 new_inv_id,
                 ExecutionTrigger::Custom("continue_work".to_string()),
             )
-            .with_branch(Some(self.branch_id.clone()))
+            .with_branch(Some(branch_id))
         };
 
         let note = policy
@@ -477,7 +478,7 @@ impl RuntimeSession {
             "runtime",
             format!("priv-inv-{}", uuid::Uuid::new_v4().simple()),
         )
-        .with_branch(Some(self.branch_id.clone()))
+        .with_branch(Some(self.live_branch_id()))
         .for_operation(operation_id.clone());
         let mut request = PermissionRequest::new(
             operation_id,

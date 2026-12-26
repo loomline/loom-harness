@@ -354,3 +354,124 @@ async fn disabled_durable_state_and_extensions_create_zero_files_or_locks() {
         "in-memory host mode must leave workspace untouched"
     );
 }
+
+#[tokio::test]
+async fn secondary_host_non_main_branch_turn_and_metadata_survive_reload() {
+    for acquire_lease in [true, false] {
+        let env = HostEnv::new();
+        let custom_store = Arc::new(CustomSecondarySessionStore::new());
+        let created = custom_store.create().unwrap();
+        let sid = created.id;
+        let m1 = custom_store
+            .append(
+                &sid,
+                EntryKind::Message {
+                    message: Message::user("shared root"),
+                },
+            )
+            .unwrap();
+        let m2 = custom_store
+            .append(
+                &sid,
+                EntryKind::Message {
+                    message: Message::assistant_text("main-head"),
+                },
+            )
+            .unwrap();
+        let feature_seed = custom_store
+            .commit_batch(
+                &sid,
+                None,
+                "feature",
+                vec![EntryKind::Message {
+                    message: Message::assistant_text("feature-base"),
+                }],
+                Some(&m1.id),
+                None,
+                DurabilityLevel::Process,
+            )
+            .unwrap();
+        let f1_id = feature_seed.entries[0].id.clone();
+        let baseline_commits = custom_store.load(&sid).unwrap().commits.len();
+
+        let host_state = Arc::new(SecondaryHostStateBackend::new());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ModelEvent::Message(Message::assistant(vec![
+                ContentBlock::tool_call("u1", "set_user_pref", json!({})),
+            ]))],
+            vec![ModelEvent::Message(Message::assistant_text(
+                "feature-answer",
+            ))],
+        ]));
+        let config = host_config("host-model", Some("bypass"));
+        let resolved = env.resolved(&config, "host-model");
+        let options = env
+            .options()
+            .with_session_store(custom_store.clone())
+            .with_host_state_backend(host_state)
+            .with_acquire_writer_lease(acquire_lease)
+            .without_extensions();
+
+        let mut session = RuntimeSession::resume(
+            env.paths(),
+            config.clone(),
+            resolved.clone(),
+            &sid,
+            Some(provider),
+            options.clone(),
+            RuntimeHooks::new()
+                .with_base_tools(vec![Arc::new(UserPreferenceTool) as Arc<dyn Tool>]),
+        )
+        .unwrap();
+        assert_eq!(session.branch_id(), "feature");
+
+        let reason = session
+            .run_turn("feature question", CancellationToken::new(), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(reason, AgentEndReason::Completed);
+        session
+            .set_session_metadata("secondary", "branch", json!("feature"))
+            .unwrap();
+
+        let after_turn = custom_store.load(&sid).unwrap();
+        assert_eq!(after_turn.branch_id, "feature");
+        assert_eq!(
+            after_turn.branches.get(loom_session::DEFAULT_BRANCH_ID),
+            Some(&Some(m2.id.clone()))
+        );
+        for commit in &after_turn.commits[baseline_commits..] {
+            assert_eq!(
+                commit.branch_id, "feature",
+                "acquire_lease={acquire_lease}: commit leaked off feature: {commit:?}"
+            );
+        }
+
+        session.switch_leaf(&f1_id, false).await.unwrap();
+        session
+            .set_session_metadata("secondary", "switched", json!(true))
+            .unwrap();
+        drop(session);
+
+        let reloaded = custom_store.load(&sid).unwrap();
+        assert_eq!(reloaded.branch_id, "feature");
+        assert_eq!(
+            reloaded.branches.get(loom_session::DEFAULT_BRANCH_ID),
+            Some(&Some(m2.id.clone()))
+        );
+        for commit in &reloaded.commits[baseline_commits..] {
+            assert_eq!(commit.branch_id, "feature");
+        }
+        assert_eq!(
+            loom_session::session_metadata_value(&reloaded, "secondary", "switched"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            reloaded.project().unwrap(),
+            vec![
+                Message::user("shared root"),
+                Message::assistant_text("feature-base"),
+            ]
+        );
+    }
+}

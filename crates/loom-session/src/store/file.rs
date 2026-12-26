@@ -170,8 +170,15 @@ impl FileSessionStore {
         explicit_parent: Option<&EntryId>,
         durability: DurabilityLevel,
     ) -> Result<CommitReceipt, LoomError> {
+        if !branch_id.is_empty() && branch_id.trim().is_empty() {
+            return Err(LoomError::session("commit branch_id must not be blank"));
+        }
         let effective_branch = if branch_id.is_empty() {
-            session.branch_id.as_str()
+            if session.branch_id.is_empty() {
+                DEFAULT_BRANCH_ID
+            } else {
+                session.branch_id.as_str()
+            }
         } else {
             branch_id
         };
@@ -473,7 +480,7 @@ impl SessionStore for FileSessionStore {
         let mut receipt = self.commit_batch(
             id,
             None,
-            DEFAULT_BRANCH_ID,
+            "",
             vec![kind],
             None,
             None,
@@ -594,7 +601,17 @@ impl SessionStore for FileSessionStore {
         session.leaf = Some(entry_id.clone());
         session.commit_seq = receipt.commit_seq;
         session.writer_epoch = receipt.writer_epoch;
-        session.branches.insert(branch, Some(entry_id.clone()));
+        session
+            .branches
+            .insert(branch.clone(), Some(entry_id.clone()));
+        session.commits.push(CommitRecord::new(
+            receipt.commit_seq,
+            receipt.writer_epoch,
+            branch,
+            receipt.head,
+            &[],
+            DurabilityLevel::Process,
+        ));
         Ok(session)
     }
 

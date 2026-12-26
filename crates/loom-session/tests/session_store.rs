@@ -635,3 +635,143 @@ fn generated_entry_ids_are_unique() {
     assert_eq!(loaded.entries.len(), 20);
     assert_eq!(loaded.project().unwrap().len(), 20);
 }
+
+#[test]
+fn non_main_branch_appends_and_reload_preserve_active_branch() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let session = store.create().unwrap();
+
+    let m1 = store.append(&session.id, user("main-root")).unwrap();
+    let m2 = store.append(&session.id, assistant("main-reply")).unwrap();
+
+    let feature_receipt = store
+        .commit_batch(
+            &session.id,
+            None,
+            "feature",
+            vec![user("feature-start")],
+            Some(&m1.id),
+            None,
+            loom_session::DurabilityLevel::Process,
+        )
+        .unwrap();
+    let f1 = feature_receipt.entries[0].clone();
+    assert_eq!(f1.parent_id.as_deref(), Some(m1.id.as_str()));
+
+    let f2 = store
+        .append(&session.id, assistant("feature-reply"))
+        .unwrap();
+    assert_eq!(f2.parent_id.as_deref(), Some(f1.id.as_str()));
+
+    let meta = loom_session::set_session_metadata(
+        &store,
+        &session.id,
+        "host",
+        "tag",
+        json!("feature-tag"),
+    )
+    .unwrap();
+    assert_eq!(meta.parent_id.as_deref(), Some(f2.id.as_str()));
+
+    let tx = store
+        .append_transaction(&session.id, &mut |latest| {
+            assert_eq!(latest.branch_id, "feature");
+            assert_eq!(latest.leaf.as_deref(), Some(meta.id.as_str()));
+            Ok(Some(user("feature-tx")))
+        })
+        .unwrap()
+        .expect("transaction entry");
+    assert_eq!(tx.parent_id.as_deref(), Some(meta.id.as_str()));
+
+    // Truncate a trailing partial line on `feature`, then append and verify
+    // crash recovery keeps the active branch on `feature`.
+    let path = store.session_path(&session.id);
+    let mut raw = fs::read_to_string(&path).unwrap();
+    raw.push_str("{\"id\":\"partial\",\"type\":\"message\",\"v\":2");
+    fs::write(&path, raw).unwrap();
+
+    let after_recovery = store
+        .append(&session.id, assistant("feature-recovered"))
+        .unwrap();
+    assert_eq!(after_recovery.parent_id.as_deref(), Some(tx.id.as_str()));
+
+    let reloaded = store.load(&session.id).unwrap();
+    assert_eq!(reloaded.branch_id, "feature");
+    assert_eq!(reloaded.leaf.as_deref(), Some(after_recovery.id.as_str()));
+    assert_eq!(
+        reloaded.branches.get(loom_session::DEFAULT_BRANCH_ID),
+        Some(&Some(m2.id.clone()))
+    );
+    assert_eq!(
+        reloaded.branches.get("feature"),
+        Some(&Some(after_recovery.id.clone()))
+    );
+    assert_eq!(
+        reloaded.project().unwrap(),
+        vec![
+            Message::user("main-root"),
+            Message::user("feature-start"),
+            Message::assistant_text("feature-reply"),
+            Message::user("feature-tx"),
+            Message::assistant_text("feature-recovered"),
+        ]
+    );
+    assert_eq!(
+        loom_session::session_metadata_value(&reloaded, "host", "tag"),
+        Some(json!("feature-tag"))
+    );
+    for commit in &reloaded.commits[2..] {
+        assert_eq!(
+            commit.branch_id, "feature",
+            "all post-branch commits must remain on feature: {commit:?}"
+        );
+    }
+}
+
+#[test]
+fn commit_with_empty_or_whitespace_branch_id_is_rejected_on_load_and_commit() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let session = store.create().unwrap();
+    let entry = store.append(&session.id, user("hello")).unwrap();
+    let before = store.load(&session.id).unwrap();
+
+    // Blank non-empty branch_id must fail closed on commit without mutating state.
+    assert_session_error_contains(
+        store.commit_batch(
+            &session.id,
+            None,
+            "   ",
+            vec![user("should-not-write")],
+            None,
+            None,
+            loom_session::DurabilityLevel::Process,
+        ),
+        "branch_id",
+    );
+    let after = store.load(&session.id).unwrap();
+    assert_eq!(after.commit_seq, before.commit_seq);
+    assert_eq!(after.branch_id, before.branch_id);
+    assert_eq!(after.leaf, before.leaf);
+    assert_eq!(after.entries.len(), before.entries.len());
+
+    for (name, bad_branch) in [("empty-branch", ""), ("whitespace-branch", "   \t ")] {
+        let bad_path = store.session_path(name);
+        let bad_commit = loom_session::CommitRecord::new(
+            loom_core::CommitSeq::new(1),
+            0,
+            bad_branch,
+            Some(entry.id.clone()),
+            std::slice::from_ref(&entry),
+            loom_session::DurabilityLevel::Process,
+        );
+        fs::write(
+            &bad_path,
+            format!("{}\n{}\n", entry.to_json_line(), bad_commit.to_json_line()),
+        )
+        .unwrap();
+
+        assert_session_error_contains(store.load(name), "branch_id");
+    }
+}

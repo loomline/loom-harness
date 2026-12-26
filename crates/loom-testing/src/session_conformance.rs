@@ -63,6 +63,7 @@ pub fn run_session_store_conformance<S: SessionStore, F: Fn() -> S>(factory: F) 
     assert_writer_ownership_and_fencing(&factory());
     assert_optimistic_concurrency_check(&factory());
     assert_branch_state_replay_survives_compaction_and_isolates_branches(&factory());
+    assert_non_main_branch_mutations_preserve_active_branch(&factory());
     assert_three_pure_projections_agree(&factory());
     assert_legacy_bare_jsonl_conversion(&factory());
 }
@@ -325,6 +326,107 @@ fn assert_branch_state_replay_survives_compaction_and_isolates_branches<S: Sessi
         main_state.get(&StateKey::new(StateScope::Session, "app", "items")),
         Some(&json!(["a"]))
     );
+}
+
+fn assert_non_main_branch_mutations_preserve_active_branch<S: SessionStore>(store: &S) {
+    let session = store.create().unwrap();
+    let m1 = store.append(&session.id, msg("main-1")).unwrap();
+    let m2 = store.append(&session.id, msg("main-2")).unwrap();
+
+    let feature_init = store
+        .commit_batch(
+            &session.id,
+            None,
+            "feature",
+            vec![msg("feature-1")],
+            Some(&m1.id),
+            None,
+            DurabilityLevel::Process,
+        )
+        .unwrap();
+    let f1 = feature_init.entries[0].clone();
+
+    let f2 = store.append(&session.id, msg("feature-2")).unwrap();
+    assert_eq!(f2.parent_id.as_deref(), Some(f1.id.as_str()));
+
+    let f3 = store
+        .append_transaction(&session.id, &mut |loaded| {
+            assert_eq!(loaded.branch_id, "feature");
+            assert_eq!(loaded.leaf.as_deref(), Some(f2.id.as_str()));
+            Ok(Some(msg("feature-3")))
+        })
+        .unwrap()
+        .expect("transaction entry");
+    assert_eq!(f3.parent_id.as_deref(), Some(f2.id.as_str()));
+
+    let commits_before_fork = store.load(&session.id).unwrap().commits.len();
+    let forked = store.fork(&session.id, &f1.id).unwrap();
+    assert_eq!(forked.branch_id, "feature");
+    assert_eq!(forked.leaf.as_deref(), Some(f1.id.as_str()));
+    assert_eq!(
+        forked.commits.len(),
+        commits_before_fork + 1,
+        "fork must include the new CommitRecord in the returned Session"
+    );
+    let fork_commit = forked.commits.last().expect("fork commit recorded");
+    assert_eq!(fork_commit.branch_id, "feature");
+    assert_eq!(fork_commit.head.as_deref(), Some(f1.id.as_str()));
+
+    let f4 = store
+        .fork_and_append(&session.id, &f1.id, msg("feature-4"))
+        .unwrap();
+    assert_eq!(f4.parent_id.as_deref(), Some(f1.id.as_str()));
+
+    let f5 = store
+        .fork_checked(&session.id, Some(&f4.id), &f4.id, Some(msg("feature-5")))
+        .unwrap()
+        .expect("fork_checked entry");
+    assert_eq!(f5.parent_id.as_deref(), Some(f4.id.as_str()));
+
+    store.set_leaf(&session.id, &f4.id).unwrap();
+    let f6 = store
+        .append_from(&session.id, &f4.id, msg("feature-6"))
+        .unwrap();
+    assert_eq!(f6.parent_id.as_deref(), Some(f4.id.as_str()));
+
+    let before_blank = store.load(&session.id).unwrap();
+    let blank_err = store
+        .commit_batch(
+            &session.id,
+            None,
+            "   ",
+            vec![msg("must-not-persist")],
+            None,
+            None,
+            DurabilityLevel::Process,
+        )
+        .unwrap_err();
+    assert_eq!(blank_err.kind, ErrorKind::Session);
+
+    let loaded = store.load(&session.id).unwrap();
+    assert_eq!(loaded.commit_seq, before_blank.commit_seq);
+    assert_eq!(loaded.entries.len(), before_blank.entries.len());
+    assert_eq!(loaded.branch_id, "feature");
+    assert_eq!(loaded.leaf.as_deref(), Some(f6.id.as_str()));
+    assert_eq!(
+        loaded.branches.get(DEFAULT_BRANCH_ID),
+        Some(&Some(m2.id.clone())),
+        "main branch head must remain untouched while mutating feature"
+    );
+    assert_eq!(loaded.branches.get("feature"), Some(&Some(f6.id.clone())));
+    assert_eq!(
+        project_model(&loaded).unwrap().messages,
+        vec![
+            Message::user("main-1"),
+            Message::user("feature-1"),
+            Message::user("feature-4"),
+            Message::user("feature-6"),
+        ]
+    );
+    assert_eq!(project_client(&loaded).unwrap().branch_id, "feature");
+    for commit in &loaded.commits[2..] {
+        assert_eq!(commit.branch_id, "feature");
+    }
 }
 
 fn assert_three_pure_projections_agree<S: SessionStore>(store: &S) {
