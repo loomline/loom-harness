@@ -558,6 +558,14 @@ const REPORT_CONTEXT_ORDER: [Context; 7] = [
     Context::Vim,
 ];
 
+/// Sanitize untrusted display text and flatten line breaks to single spaces.
+pub(crate) fn sanitize_single_line(text: &str) -> String {
+    crate::width::sanitize_text(text)
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
+}
+
 /// Render every effective binding grouped by context and action. Disabled
 /// actions and explicit unbind tombstones stay visible for `/keymap`.
 pub fn keymap_report(keymap: &KeyMap) -> String {
@@ -631,6 +639,21 @@ pub fn keymap_report(keymap: &KeyMap) -> String {
             lines.push("  (no bindings)".to_string());
         } else {
             lines.extend(section);
+        }
+    }
+    let hints = keymap.extension_hints();
+    if !hints.is_empty() {
+        lines.push("[extension hints]".to_string());
+        for hint in hints {
+            let chord = key_label(hint.key);
+            let command = sanitize_single_line(&hint.command);
+            match hint.description.as_deref() {
+                Some(description) => {
+                    let description = sanitize_single_line(description);
+                    lines.push(format!("  {chord}: /{command} - {description}"));
+                }
+                None => lines.push(format!("  {chord}: /{command}")),
+            }
         }
     }
     lines.join("\n")

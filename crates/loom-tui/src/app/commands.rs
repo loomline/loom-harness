@@ -9,8 +9,11 @@ use loom_app_client::{
     PromptContent, StreamingBehavior,
 };
 
+use crate::action::Action;
 use crate::editor::Composer;
-use crate::keymap_config::keymap_report;
+use crate::input::KeyStroke;
+use crate::keymap::{Context, KeyMap};
+use crate::keymap_config::{key_label, keymap_report, sanitize_single_line};
 use crate::slash::{SlashCommand, parse_slash};
 use crate::term::TerminalMode;
 use crate::transcript::NoticeLevel;
@@ -481,7 +484,7 @@ impl AppState {
     }
 
     pub(crate) fn open_help(&mut self) {
-        let body = help_text(&self.commands);
+        let body = help_text(&self.keymap, &self.commands);
         self.open_info("Help".to_string(), body);
     }
 
@@ -529,33 +532,131 @@ impl AppState {
     }
 }
 
-fn help_text(commands: &[SlashCommand]) -> String {
-    let mut out = String::from(
-        "Keybindings:\n\
-  Enter          Submit prompt (steer while a turn is running)\n\
-  Alt+Enter      Queue follow-up while a turn is running\n\
-  Esc            Cancel the active turn or close a dialog\n\
-  Ctrl+C         Clear input; press twice to quit\n\
-  Ctrl+D         Quit\n\
-  Ctrl+Z         Undo input; suspend when input is empty\n\
-  Ctrl+O         Toggle expanded tool output\n\
-  Alt+O          Toggle side panel\n\
-  Alt+Shift+O    Promote side panel to tab\n\
-  Alt+A          Jump to pending child approval\n\
-  Ctrl+T         Toggle thinking blocks\n\
-  Ctrl+F         Search transcript (fullscreen)\n\
-  Ctrl+N         New tab on the active connection\n\
-  Ctrl+W         Close the active tab\n\
-  Alt+Left/Right Previous / next tab\n\
-  F1 / Ctrl+?    Show help\n\
-  PgUp / PgDn    Scroll transcript\n\
-  Up / Down      History when input is empty; cursor rows otherwise\n\
-  Home / End     Cursor home/end; transcript top/bottom when input is empty\n\
-  Tab            Complete slash command\n\
-  Alt+V          Toggle Vim modal editing\n\
-  Ctrl+G         Edit composer in $VISUAL/$EDITOR\n\
-  Ctrl+K/U/W/Y   Kill to end/start/word and yank\n\
-\n\
+fn format_action_keys(keymap: &KeyMap, action: Action) -> Option<String> {
+    let mut keys: Vec<String> = keymap
+        .bindings_for_action(action)
+        .filter(|binding| {
+            matches!(
+                binding.context,
+                Context::Composer | Context::Transcript | Context::Global
+            )
+        })
+        .map(|binding| key_label(binding.key))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    (!keys.is_empty()).then(|| keys.join(" / "))
+}
+
+fn help_text(keymap: &KeyMap, commands: &[SlashCommand]) -> String {
+    const ACTION_DOCS: &[(Action, &str)] = &[
+        (
+            Action::Submit,
+            "Submit prompt (steer while a turn is running)",
+        ),
+        (Action::FollowUp, "Queue follow-up while a turn is running"),
+        (Action::Cancel, "Cancel the active turn or close a dialog"),
+        (Action::ClearOrQuit, "Clear input; press twice to quit"),
+        (Action::Quit, "Quit"),
+        (Action::Suspend, "Undo input; suspend when input is empty"),
+        (Action::ToggleTools, "Toggle expanded tool output"),
+        (Action::ToggleChildPanel, "Toggle side panel"),
+        (Action::PromoteSidePanel, "Promote side panel to tab"),
+        (
+            Action::JumpPendingApproval,
+            "Jump to pending child approval",
+        ),
+        (Action::ToggleThinking, "Toggle thinking blocks"),
+        (Action::FindInTranscript, "Search transcript (fullscreen)"),
+        (Action::NewTab, "New tab on the active connection"),
+        (Action::CloseTab, "Close the active tab"),
+        (Action::PreviousTab, "Previous tab"),
+        (Action::NextTab, "Next tab"),
+        (Action::Help, "Show help"),
+        (Action::ScrollUp, "Scroll transcript up"),
+        (Action::ScrollDown, "Scroll transcript down"),
+        (
+            Action::HistoryPrev,
+            "History previous when input is empty; cursor up otherwise",
+        ),
+        (
+            Action::HistoryNext,
+            "History next when input is empty; cursor down otherwise",
+        ),
+        (
+            Action::ScrollTop,
+            "Cursor home; transcript top when input is empty",
+        ),
+        (
+            Action::ScrollBottom,
+            "Cursor end; transcript bottom when input is empty",
+        ),
+        (Action::EnterSelectMode, "Enter select mode (fullscreen)"),
+        (Action::CopySelection, "Copy selection (fullscreen)"),
+        (Action::Complete, "Complete slash command"),
+        (Action::ToggleVim, "Toggle Vim modal editing"),
+        (
+            Action::OpenExternalEditor,
+            "Edit composer in $VISUAL/$EDITOR",
+        ),
+    ];
+    let mut rows: Vec<(String, &'static str)> = Vec::new();
+    for (action, description) in ACTION_DOCS {
+        if let Some(keys) = format_action_keys(keymap, action.clone()) {
+            rows.push((keys, *description));
+        }
+    }
+    for (ch, label, description) in [
+        ('k', "Ctrl+K", "Kill to end of line"),
+        ('u', "Ctrl+U", "Kill to start of line"),
+        ('w', "Ctrl+W", "Kill previous word"),
+        ('y', "Ctrl+Y", "Yank killed text"),
+    ] {
+        let key = KeyStroke::ctrl(ch);
+        let shadowed = keymap.action(Context::Composer, key).is_some()
+            || keymap.action(Context::Global, key).is_some();
+        if !shadowed {
+            rows.push((label.to_string(), description));
+        }
+    }
+    let key_width = rows
+        .iter()
+        .map(|(keys, _)| keys.len())
+        .max()
+        .unwrap_or(15)
+        .max(15);
+
+    let mut out = String::from("Keybindings:\n");
+    for (keys, description) in rows {
+        out.push_str(&format!("  {keys:<key_width$} {description}\n"));
+    }
+
+    let hints = keymap.extension_hints();
+    if !hints.is_empty() {
+        out.push_str("\nExtension keybindings (advisory):\n");
+        let hint_width = hints
+            .iter()
+            .map(|hint| key_label(hint.key).len())
+            .max()
+            .unwrap_or(key_width)
+            .max(15);
+        for hint in hints {
+            let chord = key_label(hint.key);
+            let command = sanitize_single_line(&hint.command);
+            match hint.description.as_deref() {
+                Some(description) => {
+                    let description = sanitize_single_line(description);
+                    out.push_str(&format!(
+                        "  {chord:<hint_width$} /{command} - {description}\n"
+                    ));
+                }
+                None => out.push_str(&format!("  {chord:<hint_width$} /{command}\n")),
+            }
+        }
+    }
+
+    out.push_str(
+        "\n\
 Vim mode (enabled with /vim or [ui] vim = true):\n\
   Normal Enter submits, Insert Enter inserts a newline; Esc returns to Normal.\n\
   Motions and operators are fixed in the composer state machine.\n\n\

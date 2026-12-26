@@ -478,9 +478,11 @@ impl AppState {
                 continue;
             };
             if let Ok(key) = crate::keymap_config::parse_key(&hint.chord) {
-                let _ = self
-                    .keymap
-                    .register_extension_hint(key, command.name.clone());
+                let _ = self.keymap.register_extension_hint(
+                    key,
+                    command.name.clone(),
+                    hint.description.clone(),
+                );
             }
         }
     }

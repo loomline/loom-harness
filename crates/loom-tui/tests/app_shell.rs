@@ -26,7 +26,7 @@ fn default_tab_actions_resolve_in_global_context() {
     let keymap = default_keymap();
     let cases = [
         (ctrl('n'), Action::NewTab),
-        (ctrl('w'), Action::CloseTab),
+        (alt(KeyCode::Char('w')), Action::CloseTab),
         (alt(KeyCode::Right), Action::NextTab),
         (alt(KeyCode::Left), Action::PreviousTab),
     ];
@@ -66,7 +66,10 @@ fn tab_actions_are_rebindable_through_keymap_settings() {
     );
     // Replacing a binding removes the default key for that action.
     assert_eq!(state.shell_tab_action(ctrl('n')), None);
-    assert_eq!(keymap.resolve(&[Context::Global], ctrl('w')), None);
+    assert_eq!(
+        keymap.resolve(&[Context::Global], alt(KeyCode::Char('w'))),
+        None
+    );
 }
 
 #[test]
@@ -76,7 +79,10 @@ fn tab_actions_work_while_modal_is_open_unless_modal_binds_the_key() {
         selected: CloseTabChoice::CancelRunAndClose,
     });
     assert_eq!(state.shell_tab_action(ctrl('n')), Some(Action::NewTab));
-    assert_eq!(state.shell_tab_action(ctrl('w')), Some(Action::CloseTab));
+    assert_eq!(
+        state.shell_tab_action(alt(KeyCode::Char('w'))),
+        Some(Action::CloseTab)
+    );
 
     let mut keymap = default_keymap();
     keymap
@@ -84,7 +90,10 @@ fn tab_actions_work_while_modal_is_open_unless_modal_binds_the_key() {
         .expect("bind modal");
     state.set_keymap(keymap);
     assert_eq!(state.shell_tab_action(ctrl('n')), None);
-    assert_eq!(state.shell_tab_action(ctrl('w')), Some(Action::CloseTab));
+    assert_eq!(
+        state.shell_tab_action(alt(KeyCode::Char('w'))),
+        Some(Action::CloseTab)
+    );
 }
 
 #[test]
@@ -96,7 +105,10 @@ fn higher_precedence_context_binding_shadows_tab_action() {
         .expect("bind composer");
     state.set_keymap(keymap);
     assert_eq!(state.shell_tab_action(ctrl('n')), None);
-    assert_eq!(state.shell_tab_action(ctrl('w')), Some(Action::CloseTab));
+    assert_eq!(
+        state.shell_tab_action(alt(KeyCode::Char('w'))),
+        Some(Action::CloseTab)
+    );
 }
 
 #[test]
@@ -109,9 +121,30 @@ fn select_mode_suppresses_tab_actions() {
     );
     assert!(state.select_mode.is_active());
     assert_eq!(state.shell_tab_action(ctrl('n')), None);
-    assert_eq!(state.shell_tab_action(ctrl('w')), None);
+    assert_eq!(state.shell_tab_action(alt(KeyCode::Char('w'))), None);
     assert_eq!(state.shell_tab_action(alt(KeyCode::Right)), None);
     assert_eq!(state.shell_tab_action(alt(KeyCode::Left)), None);
+}
+
+#[test]
+fn ctrl_w_kills_previous_word_instead_of_closing_tab() {
+    let mut state = new_state();
+    assert_eq!(state.shell_tab_action(ctrl('w')), None);
+    assert_eq!(
+        state.shell_tab_action(alt(KeyCode::Char('w'))),
+        Some(Action::CloseTab)
+    );
+
+    type_text(&mut state, "hello world");
+    assert!(press(&mut state, ctrl('w')).is_empty());
+    assert_eq!(state.composer.expanded_text(), "hello ");
+    assert_eq!(state.composer.kill_buffer(), "world");
+
+    state.vim.set_enabled(true);
+    state.composer.set_text("foo bar");
+    press(&mut state, key(KeyCode::Char('i')));
+    assert!(press(&mut state, ctrl('w')).is_empty());
+    assert_eq!(state.composer.expanded_text(), "foo ");
 }
 
 #[test]

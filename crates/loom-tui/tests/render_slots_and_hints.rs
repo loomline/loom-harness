@@ -594,6 +594,78 @@ fn keybinding_hints_reject_bare_and_shift_printable_keys_and_never_hijack_search
 }
 
 #[test]
+fn keybinding_hints_preserve_descriptions_and_appear_in_help_and_keymap_report() {
+    let mut state = AppState::from_snapshot(&empty_snapshot());
+    let mut user_keymap = KeyMap::default_keymap();
+    let user_key = KeyStroke::new(KeyCode::Char('y'), KeyModifiers::ALT);
+    user_keymap
+        .bind(Context::Global, user_key, Action::Help)
+        .expect("bind user key");
+    state.set_keymap(user_keymap);
+    state.set_commands(vec![
+        cmd(
+            "hijack_ctrl_c",
+            Some(KeybindingHint {
+                chord: "ctrl+c".to_string(),
+                description: Some("Blocked reserved".to_string()),
+            }),
+        ),
+        cmd(
+            "hijack_user",
+            Some(KeybindingHint {
+                chord: "alt+y".to_string(),
+                description: Some("Blocked user".to_string()),
+            }),
+        ),
+        cmd(
+            "ext_ping",
+            Some(KeybindingHint {
+                chord: "alt+k".to_string(),
+                description: Some("\x1b[31mPing extension\x1b[0m\nLine2".to_string()),
+            }),
+        ),
+        cmd(
+            "ext_bare",
+            Some(KeybindingHint {
+                chord: "alt+l".to_string(),
+                description: None,
+            }),
+        ),
+    ]);
+
+    state.composer.set_text("/help");
+    let _ = state.handle_term(TermInput::Key(KeyStroke::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    match state.modals.top() {
+        Some(loom_tui::Modal::Info { title, body, .. }) => {
+            assert_eq!(title, "Help");
+            assert!(body.contains("Alt+K"), "{body}");
+            assert!(body.contains("/ext_ping"), "{body}");
+            assert!(body.contains("Ping extension Line2"), "{body}");
+            assert!(!body.contains("\x1b[31m"), "ANSI escape leaked: {body}");
+            assert!(body.contains("Alt+L"), "{body}");
+            assert!(body.contains("/ext_bare"), "{body}");
+            assert!(!body.contains("Blocked reserved"), "{body}");
+            assert!(!body.contains("Blocked user"), "{body}");
+        }
+        other => panic!("expected Help modal, got {other:?}"),
+    }
+
+    let report = loom_tui::keymap_report(&state.keymap);
+    assert!(report.contains("[extension hints]"), "{report}");
+    assert!(report.contains("Alt+K"), "{report}");
+    assert!(report.contains("/ext_ping"), "{report}");
+    assert!(report.contains("Ping extension Line2"), "{report}");
+    assert!(!report.contains("\x1b[31m"), "ANSI escape leaked: {report}");
+    assert!(report.contains("Alt+L"), "{report}");
+    assert!(report.contains("/ext_bare"), "{report}");
+    assert!(!report.contains("Blocked reserved"), "{report}");
+    assert!(!report.contains("Blocked user"), "{report}");
+}
+
+#[test]
 fn empty_and_whitespace_only_render_slots_fall_back_to_descriptor_defaults() {
     for slots in [
         UiRenderSlots {

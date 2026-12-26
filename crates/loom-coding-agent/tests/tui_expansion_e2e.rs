@@ -131,8 +131,8 @@ async fn multi_workspace_tabs_create_switch_close_and_quit() {
             && !screen.contains("delta")
     });
 
-    // Ctrl+W closes the idle active tab and updates the tab bar.
-    pty.send(&[0x17]);
+    // Alt+W closes the idle active tab and updates the tab bar.
+    pty.send(b"\x1bw");
     pty.wait_until("idle tab closed and next tab active", |screen| {
         let top = screen.lines().next().unwrap_or("");
         top.matches(" │ ").count() == 1
@@ -172,7 +172,7 @@ async fn close_running_tab_confirmation_escape_keeps_and_confirm_cancels() {
     pty.send(b"slow tab prompt\r");
     pty.wait_for_screen("working");
 
-    pty.send(&[0x17]);
+    pty.send(b"\x1bw");
     pty.wait_for_screen("Close tab");
     pty.wait_for_screen("Cancel run and close");
     pty.wait_for_screen("Leave running");
@@ -189,7 +189,7 @@ async fn close_running_tab_confirmation_escape_keeps_and_confirm_cancels() {
     // which is the only tab so the TUI exits cleanly.
     pty.send(b"slow tab prompt two\r");
     pty.wait_for_screen("working");
-    pty.send(&[0x17]);
+    pty.send(b"\x1bw");
     pty.wait_for_screen("Close tab");
     pty.wait_for_screen("Cancel run and close");
     pty.send(b"\r");
@@ -350,12 +350,12 @@ async fn configured_f6_keybinding_closes_tab() {
     );
     pty.wait_for_screen("mock-model");
 
-    // The override replaces the default Ctrl+W binding.
-    pty.send(&[0x17]);
+    // The override replaces the default Alt+W binding.
+    pty.send(b"\x1bw");
     pty.drain(Duration::from_millis(200));
     assert!(
         pty.is_running(),
-        "Ctrl+W closed the tab after close_tab was rebound to F6"
+        "Alt+W closed the tab after close_tab was rebound to F6"
     );
 
     pty.send(b"\x1b[17~");

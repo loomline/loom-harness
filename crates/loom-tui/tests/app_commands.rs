@@ -436,6 +436,76 @@ fn help_lists_commands_including_server_commands() {
 }
 
 #[test]
+fn help_reflects_rebound_and_disabled_keybindings() {
+    let mut state = new_state();
+    let settings: KeymapSettings = serde_json::from_value(serde_json::json!({
+        "global": {
+            "toggle_tools": "ctrl+k",
+            "toggle_thinking": [],
+            "close_tab": "f6",
+            "next_tab": "alt+n",
+            "help": "f2",
+        }
+    }))
+    .expect("settings");
+    state.set_keymap(settings.resolve().expect("resolves"));
+    assert!(run_slash(&mut state, "/help").is_empty());
+    match state.modals.top() {
+        Some(Modal::Info { title, body, .. }) => {
+            assert_eq!(title, "Help");
+            assert!(
+                body.lines()
+                    .any(|line| line.contains("Ctrl+K") && line.contains("tool output")),
+                "{body}"
+            );
+            assert!(
+                !body
+                    .lines()
+                    .any(|line| line.contains("Ctrl+O") && line.contains("tool output")),
+                "{body}"
+            );
+            assert!(
+                !body
+                    .lines()
+                    .any(|line| line.contains("Kill to end of line")),
+                "shadowed Ctrl+K must not advertise editor kill: {body}"
+            );
+            assert!(
+                !body.lines().any(|line| line.contains("thinking blocks")),
+                "disabled action should be omitted from Help: {body}"
+            );
+            assert!(
+                body.lines()
+                    .any(|line| line.contains("F6") && line.contains("Close the active tab")),
+                "{body}"
+            );
+            assert!(
+                !body
+                    .lines()
+                    .any(|line| line.contains("Ctrl+W") && line.contains("Close the active tab")),
+                "{body}"
+            );
+            assert!(
+                body.lines()
+                    .any(|line| line.contains("Alt+N") && line.contains("Next tab")),
+                "{body}"
+            );
+            assert!(
+                body.lines()
+                    .any(|line| line.contains("F2") && line.contains("Show help")),
+                "{body}"
+            );
+            assert!(
+                body.lines()
+                    .any(|line| line.contains("Ctrl+W") && line.contains("Kill previous word")),
+                "{body}"
+            );
+        }
+        other => panic!("expected help modal, got {other:?}"),
+    }
+}
+
+#[test]
 fn unknown_command_forwards_when_command_run_supported_and_reports_error_otherwise() {
     // When server advertises `command/run`, unmatched slash commands forward
     // preserving original case so the server resolves them authoritatively.

@@ -1391,7 +1391,7 @@ frontends.
   unfocused for notifications, and emits queued notifications from every tab
   between frames. Opening a session already open on the same connection
   focuses that tab instead of duplicating it. Tab actions are global and
-  rebindable (`new_tab` Ctrl+N, `close_tab` Ctrl+W, `next_tab` Alt+Right,
+  rebindable (`new_tab` Ctrl+N, `close_tab` Alt+W, `next_tab` Alt+Right,
   `previous_tab` Alt+Left); the runner intercepts them unless select mode is
   active or a higher-precedence context binds the key. The tab bar renders in
   fullscreen and inline views only when at least two tabs exist, showing the

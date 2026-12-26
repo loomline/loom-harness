@@ -67,8 +67,8 @@ pub use frame::FrameCoalescer;
 pub use highlight::highlight_code;
 pub use input::{KeyAction, KeyStroke, TermInput, TermKey, convert_event, default_action};
 pub use keymap::{
-    BindingTarget, Context, KeyBinding, KeyMap, KeymapConflict, KeymapError, default_bindings,
-    default_keymap,
+    BindingTarget, Context, ExtensionKeybindingHint, KeyBinding, KeyMap, KeymapConflict,
+    KeymapError, default_bindings, default_keymap,
 };
 pub use keymap_config::{
     KeyParseError, KeymapConfigError, KeymapSettings, KeymapValue, is_reserved_key, key_label,

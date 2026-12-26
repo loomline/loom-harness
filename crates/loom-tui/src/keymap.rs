@@ -177,6 +177,17 @@ impl fmt::Display for KeymapError {
 
 impl std::error::Error for KeymapError {}
 
+/// One advisory keybinding hint advertised by a command descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionKeybindingHint {
+    /// Suggested key combination.
+    pub key: KeyStroke,
+    /// Slash command name invoked when the hint fires.
+    pub command: String,
+    /// Optional human-readable description from the command descriptor.
+    pub description: Option<String>,
+}
+
 /// Editable mapping from contextual key strokes to [`Action`] values.
 ///
 /// A keymap can hold several bindings for one action (for example aliases) and
@@ -189,7 +200,7 @@ impl std::error::Error for KeymapError {}
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KeyMap {
     bindings: Vec<KeyBinding>,
-    extension_hints: Vec<(KeyStroke, String)>,
+    extension_hints: Vec<ExtensionKeybindingHint>,
 }
 
 impl KeyMap {
@@ -392,8 +403,13 @@ impl KeyMap {
     /// Returns `false` without mutating when `command` is blank, `key` is
     /// reserved/built-in navigation, `key` is already bound (including explicit
     /// unbind tombstones) in any context, or an earlier extension hint already
-    /// claimed `key`.
-    pub fn register_extension_hint(&mut self, key: KeyStroke, command: impl Into<String>) -> bool {
+    /// claimed `key`. Blank descriptions normalize to `None`.
+    pub fn register_extension_hint(
+        &mut self,
+        key: KeyStroke,
+        command: impl Into<String>,
+        description: Option<String>,
+    ) -> bool {
         let command = command.into();
         let trimmed = command.trim();
         if trimmed.is_empty() || is_protected_hint_key(key) {
@@ -402,14 +418,19 @@ impl KeyMap {
         if self.bindings.iter().any(|binding| binding.key == key) {
             return false;
         }
-        if self
-            .extension_hints
-            .iter()
-            .any(|(existing, _)| *existing == key)
-        {
+        if self.extension_hints.iter().any(|hint| hint.key == key) {
             return false;
         }
-        self.extension_hints.push((key, trimmed.to_string()));
+        let description = description
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        self.extension_hints.push(ExtensionKeybindingHint {
+            key,
+            command: trimmed.to_string(),
+            description,
+        });
         true
     }
 
@@ -419,7 +440,7 @@ impl KeyMap {
     }
 
     /// Registered advisory extension keybinding hints in registration order.
-    pub fn extension_hints(&self) -> &[(KeyStroke, String)] {
+    pub fn extension_hints(&self) -> &[ExtensionKeybindingHint] {
         &self.extension_hints
     }
 
@@ -463,12 +484,9 @@ impl KeyMap {
             && active_contexts.contains(&Context::Global)
             && !is_protected_hint_key(key)
             && !self.bindings.iter().any(|binding| binding.key == key)
-            && let Some((_, command)) = self
-                .extension_hints
-                .iter()
-                .find(|(hint_key, _)| *hint_key == key)
+            && let Some(hint) = self.extension_hints.iter().find(|hint| hint.key == key)
         {
-            return Some(Action::RunCommand(command.clone()));
+            return Some(Action::RunCommand(hint.command.clone()));
         }
         None
     }
@@ -586,9 +604,11 @@ pub fn default_bindings() -> Vec<KeyBinding> {
             KeyStroke::new(KeyCode::Char('n'), ctrl),
             Action::NewTab,
         ),
+        // Ctrl+W is owned by the composer editor's kill-previous-word action,
+        // so closing the active tab uses the free Alt+W binding.
         KeyBinding::action(
             Context::Global,
-            KeyStroke::new(KeyCode::Char('w'), ctrl),
+            KeyStroke::new(KeyCode::Char('w'), alt),
             Action::CloseTab,
         ),
         KeyBinding::action(
