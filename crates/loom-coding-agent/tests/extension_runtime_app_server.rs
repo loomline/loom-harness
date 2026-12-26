@@ -305,7 +305,11 @@ end)
     assert_eq!(
         wake_turn_messages
             .iter()
-            .filter(|text| text.as_str() == "queued extension input")
+            .filter(|text| {
+                text.contains("[context-item source=\"extension:queuer\" trust=\"untrusted\" kind=\"extension_input\"]")
+                    && text.contains("queued extension input")
+                    && text.contains("[/context-item]")
+            })
             .count(),
         1,
         "{wake_turn_messages:?}"
@@ -415,7 +419,11 @@ end)
     assert_eq!(
         wake_messages
             .iter()
-            .filter(|text| text.as_str() == "auto continue")
+            .filter(|text| {
+                text.contains("[context-item source=\"extension:settler\" trust=\"untrusted\" kind=\"extension_input\"]")
+                    && text.contains("auto continue")
+                    && text.contains("[/context-item]")
+            })
             .count(),
         1,
         "{wake_messages:?}"
