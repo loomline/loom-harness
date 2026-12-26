@@ -30,6 +30,9 @@ use loom_session::{
     Summarizer,
 };
 
+use crate::context::pressure::{AnchorState, delta_since_anchor};
+use crate::context::projector::RuntimeRequestProjector;
+
 /// Resolves the live middleware registry applied to compaction summarization.
 pub type MiddlewareRegistryResolver = Arc<dyn Fn() -> MiddlewareRegistry + Send + Sync>;
 
@@ -99,16 +102,67 @@ pub fn should_compact_for_threshold(
     config: &CompactionConfig,
     estimated_tokens: usize,
 ) -> Result<bool, LoomError> {
-    let (usage, delta_tokens) = latest_relevant_usage_and_delta(session)?;
-    if usage.is_none() && has_unattempted_compaction(session)? {
+    should_compact_for_threshold_with_anchor(
+        session,
+        config,
+        estimated_tokens,
+        &AnchorState::SeedFromSession,
+        None,
+    )
+}
+
+/// Like [`should_compact_for_threshold`], honoring an epoch-scoped
+/// [`AnchorState`] so a microcompact / security-erasure / branch-switch epoch
+/// bump clears stale pre-transition provider usage anchors instead of falsely
+/// triggering durable compaction.
+pub fn should_compact_for_threshold_with_anchor(
+    session: &Session,
+    config: &CompactionConfig,
+    estimated_tokens: usize,
+    anchor_state: &AnchorState,
+    max_output_tokens: Option<usize>,
+) -> Result<bool, LoomError> {
+    let mut budget =
+        ContextBudget::new(config.context_window).with_reserve_ratio(config.reserve_ratio);
+    if let Some(max_out) = max_output_tokens {
+        budget = budget.with_max_output_tokens(Some(max_out));
+    }
+
+    let (anchor_prompt_tokens, delta_tokens, has_usage) = match anchor_state {
+        AnchorState::Cleared => (None, 0, false),
+        AnchorState::Anchored(anchor) => {
+            let projected = session.project()?;
+            let delta = delta_since_anchor(
+                anchor,
+                anchor.anchor_s0_tokens,
+                &projected,
+                anchor.anchor_s3_tokens,
+            );
+            (Some(anchor.prompt_tokens), delta, true)
+        }
+        AnchorState::SeedFromSession => {
+            let (usage, delta) = latest_relevant_usage_and_delta(session)?;
+            let prompt_tokens =
+                usage.map(|u| usize::try_from(u.prompt_tokens()).unwrap_or(usize::MAX));
+            (prompt_tokens, delta, usage.is_some())
+        }
+    };
+
+    if !has_usage && has_unattempted_compaction(session)? {
         return Ok(false);
     }
-    let projected = session.project()?;
-    let projected_estimate = estimate_messages_tokens(&projected);
-    let full_request_estimate = estimated_tokens.max(projected_estimate);
-    let anchor_prompt_tokens =
-        usage.map(|u| usize::try_from(u.prompt_tokens()).unwrap_or(usize::MAX));
-    let budget = ContextBudget::new(config.context_window).with_reserve_ratio(config.reserve_ratio);
+
+    // Prefer `estimated_tokens` supplied by `CompactionMiddleware` over the
+    // actual projected `ModelRequest` (`S0 + tools + S1 + S2 + S3`, after
+    // microcompaction and S3 budgeting); fall back to `session.project()` only
+    // when a direct caller passes `0`.
+    let full_request_estimate = if estimated_tokens > 0 {
+        estimated_tokens
+    } else {
+        let projected = session.project()?;
+        estimate_messages_tokens(&projected)
+    };
+
     let effective_tokens =
         budget.effective_input_tokens(full_request_estimate, anchor_prompt_tokens, delta_tokens);
     Ok(budget.needs_compaction(effective_tokens))
@@ -345,6 +399,8 @@ pub struct RuntimeCompactionHandler {
     middlewares: Option<MiddlewareRegistryResolver>,
     hooks: Option<HookRegistry>,
     skill_load_cache: Option<Arc<dyn SkillLoadCache>>,
+    request_projector: Option<Arc<RuntimeRequestProjector>>,
+    max_output_tokens: Option<usize>,
     run_before_hook: bool,
 }
 
@@ -363,8 +419,24 @@ impl RuntimeCompactionHandler {
             middlewares: None,
             hooks: None,
             skill_load_cache: None,
+            request_projector: None,
+            max_output_tokens: None,
             run_before_hook: true,
         }
+    }
+
+    /// Attach the session's [`RuntimeRequestProjector`] so threshold checks
+    /// read epoch-scoped usage anchors that reset on microcompact and other
+    /// epoch transitions.
+    pub fn with_request_projector(mut self, projector: Arc<RuntimeRequestProjector>) -> Self {
+        self.request_projector = Some(projector);
+        self
+    }
+
+    /// Optional explicit output token reserve passed into [`ContextBudget`].
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<usize>) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
     }
 
     /// Clear `cache` immediately after an `EntryKind::Compaction` entry is
@@ -530,7 +602,18 @@ impl CompactionHandler for RuntimeCompactionHandler {
         match trigger {
             CompactionTrigger::Threshold { estimated_tokens } => {
                 let session = self.store.load(&self.session_id)?;
-                if !should_compact_for_threshold(&session, &self.config, estimated_tokens)? {
+                let anchor_state = self
+                    .request_projector
+                    .as_ref()
+                    .map(|projector| projector.anchor_state_for_pressure())
+                    .unwrap_or(AnchorState::SeedFromSession);
+                if !should_compact_for_threshold_with_anchor(
+                    &session,
+                    &self.config,
+                    estimated_tokens,
+                    &anchor_state,
+                    self.max_output_tokens,
+                )? {
                     return Ok(None);
                 }
                 self.compact_forced(instructions, cancel).await

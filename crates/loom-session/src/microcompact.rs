@@ -320,20 +320,22 @@ fn compact_tool_result_text(
     entry_id: Option<String>,
 ) -> Option<String> {
     let existing_blobs = blob_handles_in(full_text);
-    let recovery = if !existing_blobs.is_empty() {
-        Some(existing_blobs.join(", "))
+    // Recoverable compression invariant: never emit handle-less lossy
+    // microcompact output. Skip the tool result verbatim when neither a
+    // `blob:<sha256>` receipt nor a valid `entry:<id>` handle exists.
+    let handles = if !existing_blobs.is_empty() {
+        existing_blobs.join(", ")
     } else {
-        entry_id
-            .filter(|id| !id.trim().is_empty())
-            .map(|id| format!("entry:{}", id.trim()))
+        let valid_id = entry_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?;
+        format!("entry:{valid_id}")
     };
 
-    let footer = match recovery {
-        Some(handles) => format!(
-            "\n[microcompacted: showing preview of {original_chars} chars; full output recoverable via {handles}]"
-        ),
-        None => format!("\n[microcompacted: showing preview of {original_chars} chars]"),
-    };
+    let footer = format!(
+        "\n[microcompacted: showing preview of {original_chars} chars; full output recoverable via {handles}]"
+    );
     let footer_chars = footer.chars().count();
 
     let preview_source = if existing_blobs.is_empty() {
@@ -366,10 +368,11 @@ fn compact_tool_result_text(
 }
 
 fn compact_message_tool_results<F>(
+    msg_idx: usize,
     message: &Message,
     config: &MicroCompactionConfig,
     is_compactable: &F,
-    entry_id_for_call: &impl Fn(&str) -> Option<String>,
+    entry_id_for_result: &impl Fn(usize, &str, &str) -> Option<String>,
     compacted_count: &mut usize,
 ) -> Message
 where
@@ -379,7 +382,8 @@ where
     cloned.content = message
         .content
         .iter()
-        .map(|block| match block {
+        .enumerate()
+        .map(|(blk_idx, block)| match block {
             ContentBlock::ToolResult {
                 tool_call_id,
                 tool_name,
@@ -399,13 +403,14 @@ where
                     return block.clone();
                 }
 
+                let block_path = blk_idx.to_string();
                 let mut full_text = String::new();
                 collect_text(content, &mut full_text);
                 let Some(compacted_text) = compact_tool_result_text(
                     &full_text,
                     original_chars,
                     config.max_tool_result_chars,
-                    entry_id_for_call(tool_call_id),
+                    entry_id_for_result(msg_idx, &block_path, tool_call_id),
                 ) else {
                     return block.clone();
                 };
@@ -482,6 +487,27 @@ pub fn microcompact_tool_batches<F>(
 where
     F: Fn(&str) -> bool,
 {
+    microcompact_tool_batches_with_positions(
+        messages,
+        config,
+        is_compactable,
+        |_msg_idx, _block_path, call_id| entry_id_for_call(call_id),
+    )
+}
+
+/// Like [`microcompact_tool_batches`], supplying `(message_index, block_path,
+/// tool_call_id)` to `entry_id_for_result` so distinct `ToolResult` entries
+/// that reuse the same `tool_call_id` resolve their own exact `entry:<id>`
+/// recovery handles without collision.
+pub fn microcompact_tool_batches_with_positions<F>(
+    messages: &[Message],
+    config: &MicroCompactionConfig,
+    is_compactable: F,
+    entry_id_for_result: impl Fn(usize, &str, &str) -> Option<String>,
+) -> MicroCompactionOutcome
+where
+    F: Fn(&str) -> bool,
+{
     let batches = collect_tool_batches(messages);
     if batches.len() <= config.keep_batches {
         return MicroCompactionOutcome {
@@ -505,10 +531,11 @@ where
         .map(|(idx, message)| {
             if eligible_indices.contains(&idx) {
                 compact_message_tool_results(
+                    idx,
                     message,
                     config,
                     &is_compactable,
-                    &entry_id_for_call,
+                    &entry_id_for_result,
                     &mut compacted_count,
                 )
             } else {

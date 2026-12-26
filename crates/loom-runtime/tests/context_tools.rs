@@ -499,6 +499,7 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
             messages: &messages,
             system_prompt: &prompt,
             tools: &[],
+            tool_specs: &[],
             params: &params,
             compaction_attempt: 0,
         })
@@ -529,6 +530,7 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
             messages: &messages,
             system_prompt: &prompt,
             tools: &[],
+            tool_specs: &[],
             params: &params,
             compaction_attempt: 0,
         })
@@ -550,6 +552,7 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
             messages: &messages,
             system_prompt: &prompt,
             tools: &[],
+            tool_specs: &[],
             params: &params,
             compaction_attempt: 0,
         })
@@ -587,6 +590,7 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
             messages: &messages,
             system_prompt: &prompt,
             tools: &[],
+            tool_specs: &[],
             params: &params,
             compaction_attempt: 0,
         })
@@ -616,6 +620,7 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
             messages: &messages,
             system_prompt: &prompt,
             tools: &[],
+            tool_specs: &[],
             params: &params,
             compaction_attempt: 0,
         })
@@ -629,10 +634,26 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
 
     // Now add a genuinely large batch (4,000 chars) + 2 small batches -> soft_limit triggers epoch 3!
     for msg in make_tool_batch("call-big-2", "reader_tool", &"b".repeat(4_000)) {
+        store
+            .append(
+                &session_id,
+                EntryKind::Message {
+                    message: msg.clone(),
+                },
+            )
+            .unwrap();
         messages.push(msg);
     }
     for id in ["call-8", "call-9"] {
         for msg in make_tool_batch(id, "reader_tool", "tiny") {
+            store
+                .append(
+                    &session_id,
+                    EntryKind::Message {
+                        message: msg.clone(),
+                    },
+                )
+                .unwrap();
             messages.push(msg);
         }
     }
@@ -642,6 +663,7 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
             messages: &messages,
             system_prompt: &prompt,
             tools: &[],
+            tool_specs: &[],
             params: &params,
             compaction_attempt: 0,
         })
@@ -749,8 +771,8 @@ async fn runtime_session_wires_soft_limit_and_toolkit_compactability_for_batch_m
     let mut config = bypass_config("small-win");
     config.provider = Some("openai".to_string());
     let model_cfg = &mut config.providers.get_mut("openai").unwrap().models[0];
-    // context_window = 2_000, reserve = 0.2 -> input_limit = 1_600 -> soft_limit = 1_200 tokens.
-    model_cfg.context_window = Some(2_000);
+    // context_window = 2_400, reserve = 0.2 -> input_limit = 1_920 -> soft_limit = 1_440 tokens.
+    model_cfg.context_window = Some(2_400);
     model_cfg.max_output_tokens = Some(500);
     let hooks = RuntimeHooks::new()
         .with_tool(Arc::new(

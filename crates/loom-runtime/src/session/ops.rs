@@ -90,6 +90,7 @@ impl RuntimeSession {
         if let Some(validator) = &self.hook_config.model_config_validator {
             validator.validate(&new_config, &new_catalog, &new_resolved)?;
         }
+        let _ = new_config.validated_context_budget(&new_resolved.info)?;
         let new_provider = match &self.provider_override {
             Some(provider) => Arc::clone(provider),
             None => select_provider(
@@ -131,6 +132,9 @@ impl RuntimeSession {
             let _ = self.rebuild_agent();
             self.refresh_extension_scope();
             return Err(error);
+        }
+        if target_changed {
+            self.request_projector.clear_epoch_anchor();
         }
         let _ = self.model_switch_slot.take();
         Ok(())
@@ -263,7 +267,6 @@ impl RuntimeSession {
             let trigger = if force {
                 CompactionTrigger::Manual
             } else {
-                let (relevant_usage, delta_tokens) = latest_relevant_usage_and_delta(&session)?;
                 let rendered_system = self.system_prompt.render();
                 let request = loom_core::ModelRequest {
                     model: self.resolved.model.clone(),
@@ -273,15 +276,25 @@ impl RuntimeSession {
                     params: self.resolved.params.clone(),
                     ..Default::default()
                 };
-                let local_estimate = loom_compaction::estimate_request_tokens(&request);
-                let anchored_estimate = relevant_usage.map_or(0, |usage| {
-                    usize::try_from(usage.prompt_tokens())
-                        .unwrap_or(usize::MAX)
-                        .saturating_add(delta_tokens)
-                });
-                CompactionTrigger::Threshold {
-                    estimated_tokens: local_estimate.max(anchored_estimate),
-                }
+                let estimated_tokens = match self.request_projector.anchor_state_for_pressure() {
+                    crate::context::AnchorState::Cleared
+                    | crate::context::AnchorState::Anchored(_) => {
+                        self.request_projector.effective_request_pressure(&request)
+                    }
+                    crate::context::AnchorState::SeedFromSession => {
+                        let local_estimate =
+                            self.request_projector.effective_request_pressure(&request);
+                        let (relevant_usage, delta_tokens) =
+                            latest_relevant_usage_and_delta(&session)?;
+                        let anchored_estimate = relevant_usage.map_or(0, |usage| {
+                            usize::try_from(usage.prompt_tokens())
+                                .unwrap_or(usize::MAX)
+                                .saturating_add(delta_tokens)
+                        });
+                        local_estimate.max(anchored_estimate)
+                    }
+                };
+                CompactionTrigger::Threshold { estimated_tokens }
             };
             Ok((prev_compaction_id, projected, trigger))
         })();
@@ -362,6 +375,8 @@ impl RuntimeSession {
                     .with_middlewares(resolver)
                     .with_hooks(self.hooks.clone())
                     .with_skill_cache(Arc::clone(&self.skill_load_cache))
+                    .with_request_projector(Arc::clone(&self.request_projector))
+                    .with_max_output_tokens(self.config.params.max_tokens.map(|v| v as usize))
                     .with_before_hook(false),
                 )
             };
@@ -384,6 +399,8 @@ impl RuntimeSession {
             return Ok(None);
         };
         self.skill_load_cache.clear();
+        self.request_projector
+            .reset_epoch(EpochSwitchReason::DurableCompaction);
         self.request_projector.sync_session_leaf();
         let summary_len: usize = messages
             .iter()

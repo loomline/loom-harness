@@ -9,6 +9,7 @@
 
 pub mod activation;
 pub mod build;
+mod capture;
 pub mod commands;
 pub mod compaction;
 pub mod erasure;
@@ -65,9 +66,10 @@ use crate::paths::SessionPaths;
 use crate::services::{SessionOptions, SessionServices};
 
 use build::{
-    PromptCapture, collect_custom_permission_modes, is_allowed_permission_mode, session_scope,
+    collect_custom_permission_modes, is_allowed_permission_mode, session_scope,
     tool_names_from_definitions,
 };
+use capture::PromptCapture;
 
 pub use activation::{TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE};
 pub use commands::{
@@ -439,6 +441,7 @@ impl RuntimeSession {
         if let Some(validator) = &hooks.model_config_validator {
             validator.validate(&config, &catalog, &resolved)?;
         }
+        let _ = config.validated_context_budget(&resolved.info)?;
         let last_extension_fingerprint = hooks
             .extension_load_policy
             .as_ref()
@@ -504,7 +507,8 @@ impl RuntimeSession {
                 hooks.skills_config.enabled,
             )));
         let request_projector = Arc::new(projector);
-        request_projector.set_defer_observer_notify(true);
+        request_projector.set_staged_commit(true);
+        request_projector.set_hard_input_limit(hooks.hard_input_limit);
         if let Some(observer) = services.context_report_observer() {
             request_projector.add_observer(observer);
         }
@@ -889,6 +893,12 @@ impl RuntimeSession {
         self.request_projector.context_epoch()
     }
 
+    /// Runtime request projector backing this session's epoch ledger and
+    /// pressure anchor tracking.
+    pub fn request_projector(&self) -> &Arc<RuntimeRequestProjector> {
+        &self.request_projector
+    }
+
     /// Explicitly start a new context epoch on the runtime request projector.
     pub fn reset_context_epoch(&self, reason: EpochSwitchReason) {
         self.request_projector.reset_epoch(reason);
@@ -923,6 +933,12 @@ impl RuntimeSession {
     /// (pass [`S3BudgetConfig::disabled`] to disable S3 budgeting).
     pub fn set_s3_budget(&self, config: S3BudgetConfig) {
         *self.s3_budget.lock().unwrap_or_else(|e| e.into_inner()) = config;
+    }
+
+    /// Enable or disable Step-5 fail-closed hard `input_limit` enforcement at
+    /// the pre-provider send boundary.
+    pub fn set_hard_input_limit(&self, enabled: bool) {
+        self.request_projector.set_hard_input_limit(enabled);
     }
 
     /// Current [`ProvenanceFormatter`] applied to surviving S3 items before
@@ -1058,6 +1074,7 @@ pub(crate) fn prepare_construction(
     let permission_mode =
         config.resolved_permission_mode_with_custom(default_mode, &custom_modes)?;
     let permission_rules = config.permission_rules()?;
+    let _ = config.validated_context_budget(&resolved.info)?;
     Ok((
         config.clone(),
         resolved,

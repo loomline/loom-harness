@@ -50,6 +50,7 @@ struct ActiveTurnGuard {
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
     turn_cancel: CancellationToken,
     steer_router: SteerRouter,
+    request_projector: Option<Arc<crate::context::RuntimeRequestProjector>>,
     #[cfg(feature = "extensions")]
     ext: Option<(Arc<crate::extensions::RuntimeExtensionController>, String)>,
     finished: bool,
@@ -60,6 +61,7 @@ impl ActiveTurnGuard {
         active_cancel: Arc<Mutex<Option<CancellationToken>>>,
         steer_router: SteerRouter,
         cancel: CancellationToken,
+        request_projector: Option<Arc<crate::context::RuntimeRequestProjector>>,
         #[cfg(feature = "extensions")] ext: Option<(
             Arc<crate::extensions::RuntimeExtensionController>,
             String,
@@ -80,6 +82,7 @@ impl ActiveTurnGuard {
             active_cancel,
             turn_cancel: cancel,
             steer_router,
+            request_projector,
             #[cfg(feature = "extensions")]
             ext,
             finished: false,
@@ -103,6 +106,9 @@ impl ActiveTurnGuard {
             return;
         }
         self.finished = true;
+        if let Some(projector) = &self.request_projector {
+            projector.discard_staged();
+        }
         self.steer_router.close_and_stash();
         {
             let mut slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,6 +180,7 @@ impl RuntimeSession {
         if let Some(validator) = &self.hook_config.model_config_validator {
             validator.validate(&candidate_config, &self.catalog, &candidate_resolved)?;
         }
+        let _ = candidate_config.validated_context_budget(&candidate_resolved.info)?;
         let target_changed = candidate_resolved.provider != self.resolved.provider
             || candidate_resolved.model != self.resolved.model;
         let candidate_provider = if target_changed && self.provider_override.is_none() {
@@ -202,6 +209,9 @@ impl RuntimeSession {
             }
             self.refresh_extension_scope();
             return Err(error);
+        }
+        if target_changed {
+            self.request_projector.clear_epoch_anchor();
         }
         Ok(())
     }
@@ -370,6 +380,7 @@ impl RuntimeSession {
             Arc::clone(&self.active_cancel),
             self.steer_router.clone(),
             cancel.clone(),
+            Some(Arc::clone(&self.request_projector)),
             #[cfg(feature = "extensions")]
             self.extension_controller
                 .as_ref()
@@ -747,6 +758,7 @@ impl RuntimeSession {
                         ..
                     } => {
                         self.skill_load_cache.clear();
+                        self.request_projector.discard_staged();
                     }
                     AgentEvent::AgentEnd { reason } => {
                         end_reason = Some(reason.clone());
@@ -1032,6 +1044,7 @@ mod tests {
             Arc::clone(&active_cancel),
             steer_router.clone(),
             cancel.clone(),
+            None,
             #[cfg(feature = "extensions")]
             None,
         );

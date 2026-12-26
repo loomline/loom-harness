@@ -95,11 +95,13 @@ impl S3BudgetConfig {
 }
 
 /// Telemetry emitted by [`S3BudgetGate`] after governing one request's S3 tail.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct S3GateStats {
     pub estimated_tokens: usize,
     pub trimmed_count: usize,
     pub dropped_count: usize,
+    #[serde(default)]
+    pub sources: Vec<String>,
 }
 
 /// Deterministic budget gate for S3 ephemeral context items.
@@ -188,6 +190,7 @@ impl S3BudgetGate {
                 estimated_tokens,
                 trimmed_count: 0,
                 dropped_count: 0,
+                sources: super::projector_commit::extract_s3_sources(messages),
             };
         }
 
@@ -287,6 +290,7 @@ impl S3BudgetGate {
         stats.estimated_tokens = estimate_messages_tokens(messages);
         stats.trimmed_count = surviving_trimmed;
         stats.dropped_count = initial_count.saturating_sub(messages.len());
+        stats.sources = super::projector_commit::extract_s3_sources(messages);
         stats
     }
 
@@ -304,10 +308,18 @@ impl S3BudgetGate {
                         .unwrap_or_else(|| estimate_content_tokens(&item.content))
                 })
                 .sum();
+            let sources: Vec<String> = items
+                .iter()
+                .map(|item| item.provenance.source.trim().to_string())
+                .filter(|source| !source.is_empty())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
             return S3GateStats {
                 estimated_tokens,
                 trimmed_count: 0,
                 dropped_count: 0,
+                sources,
             };
         }
 
@@ -337,7 +349,7 @@ impl S3BudgetGate {
             })
             .collect();
 
-        let (kept, stats) = run_gate(
+        let (kept, mut stats) = run_gate(
             entries,
             self.config,
             |item, target| truncate_blocks_to_tokens(&mut item.content, target),
@@ -348,6 +360,13 @@ impl S3BudgetGate {
             },
         );
         *items = kept.into_iter().map(|entry| entry.payload).collect();
+        stats.sources = items
+            .iter()
+            .map(|item| item.provenance.source.trim().to_string())
+            .filter(|source| !source.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
         stats
     }
 }
@@ -552,6 +571,7 @@ where
                 estimated_tokens: 0,
                 trimmed_count: 0,
                 dropped_count: initial_count,
+                sources: Vec::new(),
             },
         );
     }
@@ -645,6 +665,7 @@ where
             estimated_tokens,
             trimmed_count,
             dropped_count,
+            sources: Vec::new(),
         },
     )
 }

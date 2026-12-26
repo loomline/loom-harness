@@ -8,6 +8,32 @@ use loom_core::ContentBlock;
 use loom_session::EntryId;
 
 use super::epoch::EpochSwitchReason;
+use super::pressure::AnchorState;
+
+/// Stable identity key for a frozen microcompact override, scoped to a
+/// specific backing entry (or standalone message index) and nested block path
+/// so reused `tool_call_id`s across distinct batches never collide.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FrozenOverrideKey {
+    pub entry_id: String,
+    pub block_path: String,
+}
+
+impl FrozenOverrideKey {
+    pub fn for_entry(entry_id: &str, block_path: impl Into<String>) -> Self {
+        Self {
+            entry_id: format!("entry:{entry_id}"),
+            block_path: block_path.into(),
+        }
+    }
+
+    pub fn for_message_index(msg_idx: usize, block_path: impl Into<String>) -> Self {
+        Self {
+            entry_id: format!("msg:{msg_idx}"),
+            block_path: block_path.into(),
+        }
+    }
+}
 
 /// Frozen request-time tool result content preserved unchanged for the rest of
 /// the active context epoch.
@@ -37,9 +63,11 @@ pub struct ProjectionLedger {
     pub last_leaf_id: Option<EntryId>,
     /// Last observed monotonic `Toolkit::catalog_generation()` (C9).
     pub catalog_generation: Option<u64>,
-    pub frozen_overrides: HashMap<String, CompactedView>,
+    pub frozen_overrides: HashMap<FrozenOverrideKey, CompactedView>,
     pub last_stable_prefix_bytes: Vec<u8>,
+    pub(crate) last_messages_prefix_bytes: Vec<u8>,
     pub last_request_at: Option<Instant>,
+    pub(crate) epoch_anchor: AnchorState,
     pub(crate) initialized: bool,
     pub(crate) pending_switch_reason: Option<EpochSwitchReason>,
     pub(crate) last_omitted_media_count: usize,
@@ -64,7 +92,9 @@ impl ProjectionLedger {
             catalog_generation: None,
             frozen_overrides: HashMap::new(),
             last_stable_prefix_bytes: Vec::new(),
+            last_messages_prefix_bytes: Vec::new(),
             last_request_at: None,
+            epoch_anchor: AnchorState::SeedFromSession,
             initialized: false,
             pending_switch_reason: None,
             last_omitted_media_count: 0,
@@ -79,11 +109,13 @@ impl ProjectionLedger {
         self.pending_switch_reason = Some(reason);
         self.frozen_overrides.clear();
         self.last_stable_prefix_bytes.clear();
+        self.last_messages_prefix_bytes.clear();
         self.last_leaf_id = None;
         self.s1_compaction_entry_id = None;
         self.catalog_generation = None;
         self.last_omitted_media_count = 0;
         self.last_request_at = None;
+        self.epoch_anchor = AnchorState::Cleared;
         self.initialized = false;
     }
 
@@ -220,6 +252,7 @@ impl ProjectionLedger {
         self.epoch_reason = reason;
         self.frozen_overrides.clear();
         self.last_omitted_media_count = 0;
+        self.epoch_anchor = AnchorState::Cleared;
     }
 }
 

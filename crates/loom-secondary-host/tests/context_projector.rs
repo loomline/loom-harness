@@ -623,3 +623,89 @@ async fn secondary_host_can_replace_or_disable_provenance_formatter_and_anti_loo
         "{nudge}"
     );
 }
+
+#[tokio::test]
+async fn secondary_host_observes_enriched_context_report_and_controls_hard_input_limit() {
+    use loom_core::{PromptSection, Usage};
+    use loom_runtime::PromptParts;
+
+    let env = HostEnv::new();
+    let mut reply_msg = Message::assistant_text("ok");
+    reply_msg.usage = Some(Usage {
+        input_tokens: 200,
+        output_tokens: 10,
+        cache_read_input_tokens: Some(600),
+        cache_creation_input_tokens: Some(200),
+        budget_units: None,
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        reply_msg,
+    )]]));
+
+    let mut cfg = host_config("host-tight", Some("bypass"));
+    let model = &mut cfg.providers.get_mut("host-openai").unwrap().models[0];
+    model.context_window = Some(1_000);
+    model.max_output_tokens = Some(200);
+
+    // 1. Default hard_input_limit=true fails closed on oversized S0 without calling provider.
+    let oversized_s0 = "S".repeat(1_200 * CHARS_PER_TOKEN_ESTIMATE);
+    let mut guarded_session = env.start(
+        cfg.clone(),
+        "host-tight",
+        Some(provider.clone()),
+        env.options(),
+        RuntimeHooks::new().with_prompt_parts(PromptParts::new().with_role(PromptSection::new(
+            "role",
+            "Role",
+            oversized_s0.clone(),
+        ))),
+    );
+    let reason = guarded_session
+        .run_turn("hello", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Error);
+    assert!(provider.requests().is_empty());
+
+    // 2. Secondary host can disable hard_input_limit and inspect enriched ContextReport telemetry.
+    let mut unguarded_session = env.start(
+        cfg,
+        "host-tight",
+        Some(provider.clone()),
+        env.options(),
+        RuntimeHooks::new()
+            .without_hard_input_limit()
+            .with_hook(Arc::new(OversizedS3Hook { tokens: 50 }))
+            .with_prompt_parts(PromptParts::new().with_role(PromptSection::new(
+                "role",
+                "Role",
+                oversized_s0,
+            ))),
+    );
+    let reason2 = unguarded_session
+        .run_turn("hello", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(reason2, AgentEndReason::Completed);
+    assert_eq!(provider.requests().len(), 1);
+
+    let report = unguarded_session
+        .last_context_report()
+        .expect("enriched report");
+    assert_eq!(
+        report.total_estimated_tokens,
+        report.s0_estimated_tokens
+            + report.s1_estimated_tokens
+            + report.s2_estimated_tokens
+            + report.s3_estimated_tokens
+    );
+    assert_eq!(report.input_limit, Some(800));
+    assert_eq!(report.soft_limit, Some(600));
+    assert_eq!(report.s3_sources, vec!["secondary:context".to_string()]);
+    assert!(report.cold_start_or_ttl);
+    assert_eq!(report.prefix_lcp_ratio, None);
+    assert_eq!(report.input_tokens, Some(200));
+    assert_eq!(report.cache_read_tokens, Some(600));
+    assert_eq!(report.cache_write_tokens, Some(200));
+    assert!((report.cache_hit_ratio.unwrap() - 0.6).abs() < 1e-9);
+}

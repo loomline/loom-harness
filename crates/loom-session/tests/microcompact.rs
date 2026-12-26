@@ -555,3 +555,48 @@ fn microcompact_tool_batches_protects_errors_media_non_compactable_and_preserves
         "existing blob handle takes precedence over entry handle: {blob_text}"
     );
 }
+
+#[test]
+fn microcompact_tool_batches_skips_results_without_blob_or_entry_handle() {
+    let mut messages = vec![Message::user("start")];
+    for batch_idx in 0..6 {
+        let call_id = format!("call-{batch_idx}");
+        let payload = format!("HEAD_{batch_idx}_{}_TAIL_{batch_idx}", "x".repeat(4_000));
+        messages.push(Message::assistant(vec![ContentBlock::tool_call(
+            &call_id,
+            "inspect",
+            serde_json::json!({}),
+        )]));
+        messages.push(Message::tool_results(vec![ContentBlock::tool_result(
+            &call_id,
+            Some("inspect".to_string()),
+            vec![ContentBlock::text(payload)],
+            false,
+        )]));
+    }
+
+    let config = MicroCompactionConfig {
+        keep_batches: 2,
+        max_tool_result_chars: 250,
+        min_savings_tokens: 1,
+        ..MicroCompactionConfig::default()
+    };
+
+    // Neither a `blob:<sha256>` handle nor an `entry:<id>` handle is available:
+    // microcompact must skip those results verbatim rather than producing
+    // handle-less lossy output.
+    let outcome = microcompact_tool_batches(&messages, &config, |_| true, |_| None);
+    assert!(
+        !outcome.applied,
+        "handle-less tool results must not be microcompacted"
+    );
+    assert_eq!(outcome.compacted_count, 0);
+    assert_eq!(outcome.messages, messages);
+
+    // Whitespace-only entry id is also invalid and must be skipped.
+    let whitespace_outcome =
+        microcompact_tool_batches(&messages, &config, |_| true, |_| Some("   ".to_string()));
+    assert!(!whitespace_outcome.applied);
+    assert_eq!(whitespace_outcome.compacted_count, 0);
+    assert_eq!(whitespace_outcome.messages, messages);
+}

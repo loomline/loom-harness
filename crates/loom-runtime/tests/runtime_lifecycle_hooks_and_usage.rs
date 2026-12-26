@@ -325,6 +325,7 @@ async fn auto_and_manual_compaction_invoke_before_and_summary_hooks() {
     let summarizer_calls = Arc::new(AtomicUsize::new(0));
     let hooks = RuntimeHooks::new()
         .with_session_compaction(true)
+        .without_hard_input_limit()
         .with_hook(Arc::new(RecordingCompactionHook {
             before_calls: Arc::clone(&before_calls),
             summary_calls: Arc::clone(&summary_calls),
@@ -769,6 +770,7 @@ async fn compaction_events_fire_once_extension_handler_persists_and_cache_clears
     let events = Arc::new(Mutex::new(Vec::new()));
     let hooks = RuntimeHooks::new()
         .with_session_compaction(true)
+        .without_hard_input_limit()
         .with_hook(Arc::new(RecordingCompactionHook {
             before_calls: Arc::new(AtomicUsize::new(0)),
             summary_calls: Arc::new(AtomicUsize::new(0)),

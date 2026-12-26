@@ -12,7 +12,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use loom_compaction::CHARS_PER_TOKEN_ESTIMATE;
 use loom_core::{
     ApprovalAuditEvent, CommitSeq, DecisionSource, ErrorKind, ExecutionFrame, HookDispatchSummary,
     LoomError, MiddlewareReport, ObservabilityRecord, ObservabilitySink, OperationKind,
@@ -163,11 +162,6 @@ impl ContextReportObserver for ObservabilityContextObserver {
         let Some(sink) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
             return;
         };
-        let prefix_bytes =
-            (report.s0_estimated_tokens + report.s1_estimated_tokens + report.s2_estimated_tokens)
-                .saturating_mul(CHARS_PER_TOKEN_ESTIMATE);
-        let cache_hit_ratio = (prefix_bytes > 0)
-            .then(|| (report.lcp_bytes as f64 / prefix_bytes as f64).clamp(0.0, 1.0));
         sink.record(
             ObservabilityRecord::ContextSummary {
                 context_epoch: report.context_epoch,
@@ -178,8 +172,10 @@ impl ContextReportObserver for ObservabilityContextObserver {
                 s1_tokens: report.s1_estimated_tokens,
                 s2_tokens: report.s2_estimated_tokens,
                 s3_tokens: report.s3_estimated_tokens,
+                total_tokens: report.total_estimated_tokens,
                 lcp_bytes: report.lcp_bytes,
-                cache_hit_ratio,
+                prefix_lcp_ratio: report.prefix_lcp_ratio,
+                cache_hit_ratio: report.cache_hit_ratio,
             }
             .redacted(),
         );

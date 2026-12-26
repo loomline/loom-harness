@@ -19,7 +19,7 @@ use crate::middleware::MiddlewareRegistry;
 use crate::permission::{PermissionBroker, PermissionDecision, PermissionMode, PermissionRequest};
 use crate::prompt::SystemPrompt;
 use crate::provider::{EphemeralItemMeta, ModelParams, ModelProvider, ModelRequest, ModelStream};
-use crate::tool::ToolDefinition;
+use crate::tool::{ToolDefinition, ToolSpec};
 
 /// Default upper bound on compaction-triggered re-projections within a single
 /// turn so a misbehaving middleware cannot loop forever.
@@ -30,6 +30,11 @@ pub struct ProjectionInput<'a> {
     pub messages: &'a [Message],
     pub system_prompt: &'a SystemPrompt,
     pub tools: &'a [ToolDefinition],
+    /// Full host-side tool specifications (including `annotations` and
+    /// `result_compactability`) for the active tools. Providers never see
+    /// `tool_specs`; projectors use it to honor `ResultCompactability` even
+    /// when used standalone without `RuntimeSession`.
+    pub tool_specs: &'a [ToolSpec],
     pub params: &'a ModelParams,
     /// Zero on the initial attempt in a turn; incremented on each
     /// compaction-triggered re-projection within the same turn.
@@ -65,6 +70,7 @@ pub(crate) struct AssembleRequestArgs<'a> {
     pub prompt: &'a SystemPrompt,
     pub rendered_system: &'a str,
     pub tool_definitions: &'a [ToolDefinition],
+    pub tool_specs: &'a [ToolSpec],
     pub params: &'a ModelParams,
     pub attempt: &'a ModelAttemptContext,
     pub projector: &'a dyn RequestProjector,
@@ -89,6 +95,7 @@ pub(crate) async fn assemble_model_request(
         messages: args.messages,
         system_prompt: args.prompt,
         tools: args.tool_definitions,
+        tool_specs: args.tool_specs,
         params: args.params,
         compaction_attempt: args.reprojection_attempt,
     };
@@ -186,6 +193,7 @@ pub(crate) async fn assemble_model_request(
         attempt: args.attempt.clone(),
         reprojection_attempt: args.reprojection_attempt,
         overflow_compaction_attempt: args.overflow_compaction_attempt,
+        retry_attempt: 0,
     };
 
     match guard_hook(

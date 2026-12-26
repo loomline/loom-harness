@@ -607,6 +607,7 @@ async fn compaction_middleware_runs_on_manual_threshold_and_overflow_compaction(
         )]]));
         let hooks = RuntimeHooks::new()
             .with_session_compaction(true)
+            .without_hard_input_limit()
             .with_extra_middleware(Arc::new(RecordingCompactionMiddleware {
                 calls: mw_calls.clone(),
                 marker: "mw",
@@ -656,6 +657,7 @@ async fn compaction_middleware_runs_on_manual_threshold_and_overflow_compaction(
         ]));
         let hooks = RuntimeHooks::new()
             .with_session_compaction(true)
+            .without_hard_input_limit()
             .with_extra_middleware(Arc::new(RecordingCompactionMiddleware {
                 calls: mw_calls.clone(),
                 marker: "mw",
@@ -698,6 +700,7 @@ async fn compaction_middleware_runs_on_manual_threshold_and_overflow_compaction(
         let provider = Arc::new(ScriptedProvider::new(vec![]));
         let hooks = RuntimeHooks::new()
             .with_session_compaction(true)
+            .without_hard_input_limit()
             .with_extra_middleware(Arc::new(RecordingCompactionMiddleware {
                 calls: mw_calls.clone(),
                 marker: "mw",

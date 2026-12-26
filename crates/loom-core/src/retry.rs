@@ -182,6 +182,7 @@ impl Middleware for RetryMiddleware {
                 'retry: loop {
                     if attempt > 0 {
                         request.attempt = request.attempt.next_attempt();
+                        request.retry_attempt = attempt;
                     }
                     let mut stream = next(request.clone()).await;
                     // Compaction lifecycle notices can precede the provider's

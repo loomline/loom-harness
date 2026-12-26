@@ -944,10 +944,11 @@ impl RuntimeSession {
             self.refresh_extension_scope();
             return Err(error);
         }
-        if session_id != old_id
-            && let Some(lease) = old_lease
-        {
-            let _ = self.raw_store.release_writer(&lease);
+        if session_id != old_id {
+            self.request_projector.reset_for_session_switch();
+            if let Some(lease) = old_lease {
+                let _ = self.raw_store.release_writer(&lease);
+            }
         }
         #[cfg(feature = "mcp")]
         if let Some(mcp) = &mut self.mcp

@@ -17,6 +17,7 @@ pub enum EpochSwitchReason {
     BranchSwitch,
     SecurityErasure,
     ExplicitReset,
+    PrefixDiverged,
 }
 
 /// Lowercase hex-encoded SHA-256 digest of `bytes`.

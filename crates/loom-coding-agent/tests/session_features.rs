@@ -243,14 +243,21 @@ async fn microcompaction_truncates_old_tool_results_in_request_only() {
     assert_eq!(intra_epoch_results.len(), 6);
     assert!(!intra_epoch_results[0].1.contains("[microcompacted:"));
 
-    // Starting a new epoch (resuming the session) computes and freezes
-    // request-only batch microcompaction for older compactable tool results
-    // while keeping the canonical session store intact.
+    // Resuming under soft_limit pressure (context_window=9_000 -> input_limit=7_200,
+    // soft_limit=5_400; S0 + 5000-char bash output exceeds soft_limit) computes
+    // and freezes request-only batch microcompaction for older compactable tool
+    // results while keeping the canonical session store intact.
     let session_id = session.session_id().to_string();
     drop(session);
+    let mut resume_config = test_config();
+    resume_config
+        .models
+        .get_mut("test-model")
+        .unwrap()
+        .context_window = Some(9_000);
     let mut resumed = CodingSession::resume_with_provider(
         &workspace,
-        test_config(),
+        resume_config,
         &session_id,
         provider.clone(),
     )

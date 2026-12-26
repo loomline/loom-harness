@@ -106,4 +106,67 @@ fn zero_context_window_disables_thresholds() {
     assert!(!budget.needs_microcompact(100_000));
     assert!(!budget.needs_compaction(0));
     assert!(!budget.needs_compaction(100_000));
+    assert!(budget.validate().is_ok());
+}
+
+#[test]
+fn context_budget_validate_rejects_invalid_ratios_and_zero_input_limit() {
+    use loom_core::ErrorKind;
+
+    for invalid_reserve in [1.0, 1.5, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let budget = ContextBudget::new(10_000).with_reserve_ratio(invalid_reserve);
+        let err = budget
+            .validate()
+            .expect_err(&format!("reserve_ratio {invalid_reserve} must fail closed"));
+        assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    }
+
+    for invalid_micro in [0.0, -0.25, 1.01, f64::NAN, f64::INFINITY] {
+        let budget = ContextBudget::new(10_000).with_microcompact_ratio(invalid_micro);
+        let err = budget.validate().expect_err(&format!(
+            "microcompact_ratio {invalid_micro} must fail closed"
+        ));
+        assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    }
+
+    // max_output_tokens + safety_margin >= context_window -> input_limit == 0 -> fail closed
+    let exact_zero = ContextBudget::new(1_000)
+        .with_max_output_tokens(Some(488))
+        .with_safety_margin_tokens(512);
+    assert_eq!(exact_zero.input_limit(), 0);
+    assert_eq!(exact_zero.soft_limit(), 0);
+    assert_eq!(
+        exact_zero.validate().unwrap_err().kind,
+        ErrorKind::InvalidRequest
+    );
+    // Unvalidated zero-limit budget must not trigger compaction/microcompact thrash.
+    assert!(!exact_zero.needs_compaction(1));
+    assert!(!exact_zero.needs_microcompact(1));
+
+    let over_window = ContextBudget::new(1_000).with_max_output_tokens(Some(2_000));
+    assert_eq!(
+        over_window.validate().unwrap_err().kind,
+        ErrorKind::InvalidRequest
+    );
+
+    // Valid edge boundaries succeed.
+    assert!(
+        ContextBudget::new(10_000)
+            .with_reserve_ratio(0.0)
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        ContextBudget::new(10_000)
+            .with_microcompact_ratio(1.0)
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        ContextBudget::new(1_000)
+            .with_max_output_tokens(Some(487))
+            .with_safety_margin_tokens(512)
+            .validate()
+            .is_ok()
+    );
 }

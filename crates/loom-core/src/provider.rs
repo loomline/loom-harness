@@ -130,6 +130,9 @@ pub struct ModelRequest {
     pub reprojection_attempt: usize,
     /// Number of overflow-triggered compactions already performed in this turn.
     pub overflow_compaction_attempt: usize,
+    /// Number of transient retries already performed by `RetryMiddleware` for
+    /// this logical model call (`0` on the initial attempt).
+    pub retry_attempt: u32,
 }
 
 impl ModelRequest {

@@ -123,7 +123,7 @@ async fn oversized_tool_output_triggers_proactive_compaction_despite_small_prior
     let mut config = bypass_config("small-win");
     config.provider = Some("openai".to_string());
     let model_cfg = &mut config.providers.get_mut("openai").unwrap().models[0];
-    model_cfg.context_window = Some(2_000);
+    model_cfg.context_window = Some(4_000);
     model_cfg.max_output_tokens = Some(500);
     config.compaction = Some(CompactionSettings {
         reserve_ratio: Some(0.2),
@@ -131,7 +131,7 @@ async fn oversized_tool_output_triggers_proactive_compaction_despite_small_prior
         keep_recent_tokens: Some(0),
     });
     let resolved = env.resolved(&config, "small-win");
-    assert_eq!(resolved.info.effective.context_window, 2_000);
+    assert_eq!(resolved.info.effective.context_window, 4_000);
     let options = env.options().with_summarizer(Arc::new(StubSummarizer));
     let hooks = RuntimeHooks::new()
         .with_session_compaction(true)
@@ -150,13 +150,15 @@ async fn oversized_tool_output_triggers_proactive_compaction_despite_small_prior
     )
     .unwrap();
 
-    // Seed an earlier turn so compaction has history before keep_turns=1 to summarize.
+    // Seed an earlier turn (~1,000 tokens) so `turn 0 + giant_tool (2,500)`
+    // exceeds `input_limit = 3,200`, while post-compaction `summary + giant_tool`
+    // fits within `input_limit = 3,200`.
     let session_store = session.store();
     session_store
         .append(
             session.session_id(),
             EntryKind::Message {
-                message: Message::user("turn 0"),
+                message: Message::user(tokens_text(1_000, 'h')),
             },
         )
         .unwrap();
@@ -219,10 +221,11 @@ impl Tool for GiantSchemaTool {
     }
 
     fn parameters(&self) -> Value {
-        // ~2,000 tokens of schema text
+        // ~1,300 tokens of schema text: fits inside input_limit=1,600 once
+        // prior turns are compacted, while pushing S0 + prior turns over 1,600.
         json!({
             "type": "object",
-            "description": tokens_text(2_000, 's')
+            "description": tokens_text(1_300, 's')
         })
     }
 
@@ -265,9 +268,11 @@ async fn oversized_tool_schema_triggers_proactive_compaction_despite_small_usage
     )
     .unwrap();
 
-    // Seed two tiny turns and tiny prior usage (30 tokens).
+    // Seed two turns (~400 tokens total, well under 1,600 on their own) and
+    // tiny prior usage (30 tokens); only S0 tool schema (1,300) + messages (400)
+    // crosses input_limit (1,600), and post-compaction fits within 1,600.
     let session_store = session.store();
-    for (u, a) in [("u1", "a1"), ("u2", "a2")] {
+    for (u, a) in [(tokens_text(200, 'u'), "a1"), (tokens_text(200, 'v'), "a2")] {
         session_store
             .append(
                 session.session_id(),
@@ -344,6 +349,7 @@ async fn unattempted_compaction_guard_prevents_double_compaction_loop() {
     let options = env.options().with_summarizer(Arc::new(StubSummarizer));
     let hooks = RuntimeHooks::new()
         .with_session_compaction(true)
+        .without_hard_input_limit()
         .with_tool(Arc::new(GiantSchemaTool));
     let mut session = loom_runtime::RuntimeSession::new(
         env.paths(),
@@ -356,7 +362,8 @@ async fn unattempted_compaction_guard_prevents_double_compaction_loop() {
     .unwrap();
 
     // Seed two turns and manually compact so `has_unattempted_compaction` is
-    // true and `usage.is_none()`.
+    // true and `usage.is_none()`. Send a 400-token follow-up so total (1,700)
+    // exceeds input_limit (1,600) and specifically exercises the guard.
     let session_store = session.store();
     for (u, a) in [("u1", "a1"), ("u2", "a2")] {
         session_store
@@ -380,9 +387,13 @@ async fn unattempted_compaction_guard_prevents_double_compaction_loop() {
 
     let mut events = Vec::new();
     let reason = session
-        .run_turn("u3", CancellationToken::new(), &mut |event| {
-            events.push(event.clone());
-        })
+        .run_turn(
+            tokens_text(400, 'q'),
+            CancellationToken::new(),
+            &mut |event| {
+                events.push(event.clone());
+            },
+        )
         .await
         .unwrap();
     assert_eq!(reason, AgentEndReason::Completed);

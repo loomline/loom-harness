@@ -274,6 +274,10 @@ pub struct RuntimeHooks {
     /// Optional deterministic monotonic clock injected into the default
     /// [`crate::RuntimeRequestProjector`].
     pub projector_clock: Option<ClockFn>,
+    /// Enforce Step-5 fail-closed hard `input_limit` checks at the pre-provider
+    /// send boundary when a positive context window is configured. Defaults to
+    /// `true`; secondary hosts may disable via [`Self::without_hard_input_limit`].
+    pub hard_input_limit: bool,
 }
 
 impl Default for RuntimeHooks {
@@ -331,6 +335,7 @@ impl Default for RuntimeHooks {
             microcompact_config: None,
             idle_cache_ttl: None,
             projector_clock: None,
+            hard_input_limit: true,
         }
     }
 }
@@ -776,6 +781,19 @@ impl RuntimeHooks {
     /// Inject a deterministic monotonic clock into the default runtime projector.
     pub fn with_projector_clock(mut self, clock: ClockFn) -> Self {
         self.projector_clock = Some(clock);
+        self
+    }
+
+    /// Enable or disable Step-5 fail-closed hard `input_limit` enforcement at
+    /// the pre-provider send boundary.
+    pub fn with_hard_input_limit(mut self, enabled: bool) -> Self {
+        self.hard_input_limit = enabled;
+        self
+    }
+
+    /// Disable Step-5 fail-closed hard `input_limit` enforcement.
+    pub fn without_hard_input_limit(mut self) -> Self {
+        self.hard_input_limit = false;
         self
     }
 }

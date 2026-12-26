@@ -288,6 +288,17 @@ impl CompactionMiddleware {
     }
 }
 
+fn is_lifecycle_metadata(event: &ModelEvent) -> bool {
+    matches!(
+        event,
+        ModelEvent::RetryStart { .. }
+            | ModelEvent::RetryEnd { .. }
+            | ModelEvent::CompactionStart { .. }
+            | ModelEvent::CompactionEnd { .. }
+            | ModelEvent::ContextReplaced { .. }
+    )
+}
+
 #[async_trait]
 impl Middleware for CompactionMiddleware {
     fn name(&self) -> &str {
@@ -304,10 +315,15 @@ impl Middleware for CompactionMiddleware {
 
         Box::pin(
             async_stream::stream! {
-                // Only run the proactive threshold check on the initial attempt
-                // of a turn; re-projected attempts after compaction skip straight
-                // to the model call (with overflow recovery still active).
-                if check_before_call && request.reprojection_attempt == 0 {
+                // Only run the proactive threshold check on the initial physical
+                // attempt of a turn; re-projected attempts after compaction and
+                // transient retry attempts driven by an outer RetryMiddleware
+                // skip straight to the model call (with overflow recovery still
+                // active).
+                if check_before_call
+                    && request.reprojection_attempt == 0
+                    && request.retry_attempt == 0
+                {
                     let trigger = CompactionTrigger::Threshold {
                         estimated_tokens: estimator.estimate_request_tokens(&request),
                     };
@@ -410,10 +426,16 @@ impl Middleware for CompactionMiddleware {
                 let overflow_attempt = request.overflow_compaction_attempt;
                 let overflow_messages = request.messages.clone();
                 let mut stream = next(request).await;
-                // Only the first event is inspected: once content has been
-                // emitted the caller has seen it, so a retry would duplicate it.
-                if let Some(first) = stream.next().await {
-                    match first {
+                // Scan past all leading non-content lifecycle/metadata notices
+                // (forwarding them cleanly) until either a terminal error or
+                // actual assistant content arrives. Once content has been
+                // emitted the caller has seen it, disarming overflow recovery.
+                while let Some(event) = stream.next().await {
+                    if is_lifecycle_metadata(&event) {
+                        yield event;
+                        continue;
+                    }
+                    match event {
                         ModelEvent::Error(err)
                             if err.is_context_overflow() && overflow_attempt < max_retries =>
                         {
@@ -477,8 +499,8 @@ impl Middleware for CompactionMiddleware {
                                     }
                                     if cancel.is_cancelled() {
                                         yield ModelEvent::Error(LoomError::cancel());
-                                        return;
                                     }
+                                    return;
                                 }
                                 Ok(None) => {
                                     yield ModelEvent::CompactionEnd {
@@ -491,6 +513,7 @@ impl Middleware for CompactionMiddleware {
                                     } else {
                                         err
                                     });
+                                    return;
                                 }
                                 Err(e) => {
                                     let cancelled = cancel.is_cancelled()
@@ -512,14 +535,16 @@ impl Middleware for CompactionMiddleware {
                                     } else {
                                         err
                                     });
+                                    return;
                                 }
                             }
                         }
                         other => {
                             yield other;
-                            while let Some(event) = stream.next().await {
-                                yield event;
+                            while let Some(remaining) = stream.next().await {
+                                yield remaining;
                             }
+                            return;
                         }
                     }
                 }

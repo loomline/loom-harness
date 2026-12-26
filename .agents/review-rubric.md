@@ -172,6 +172,16 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   mixes per block (`format_unformatted_s2_message`). In `context_files.rs`,
   traverse every relative directory via `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
   with bounded `Read::take(cap + 1)`.
+- **Projector commit, epoch anchors & `ContextBudget` validation `[hits: 1]`**:
+  In `ProjectionCommitMiddleware`, take fresh `staged_projection` before
+  `retry_attempt > 0` fallback, commit `ProjectionLedger` and emit `ContextReport`
+  once on provider acceptance (setting `notified = true` before observer calls),
+  defer S0 comparison to commit in staged mode, preserve `frozen_overrides` on
+  post-projector S0 bumps, and call `discard_staged()` / `clear_epoch_anchor()` /
+  `reset_for_session_switch()` on turn end, compaction, model switch, and session
+  switch. Enforce `validated_context_budget()` on serde load + every rebuild /
+  `switch_model` / reload path, and wire projector anchor + `max_tokens` into
+  manual `ops.rs::compact_with_options_and_cancel`.
 
 ## Feature Gates & Build Hygiene
 

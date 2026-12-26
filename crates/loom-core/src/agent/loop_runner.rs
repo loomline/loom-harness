@@ -22,7 +22,7 @@ use crate::projector::{
     record_model_error, start_model_stream,
 };
 use crate::run::{RunControl, SteerHandle};
-use crate::tool::{Tool, ToolDefinition};
+use crate::tool::{Tool, ToolDefinition, ToolSpec};
 use crate::tool_batch::{ToolBatchEvent, ToolCallSpec, run_tool_batch};
 use crate::tool_exec::ToolExec;
 use crate::toolkit::TurnToolkitGuard;
@@ -312,12 +312,18 @@ pub(super) fn run_agent_loop(
                 Arc::clone(&active_turn_toolkit),
                 turn_toolkit.clone(),
             );
-            let tool_definitions = match &turn_toolkit {
+            let (tool_definitions, tool_specs) = match &turn_toolkit {
                 Some(toolkit) => {
                     match guard_sync(ErrorPhase::Tool, "tool definitions", || {
-                        toolkit.active_definitions()
+                        let defs = toolkit.active_definitions();
+                        let specs = toolkit
+                            .all_tools()
+                            .iter()
+                            .map(|t| t.spec())
+                            .collect::<Vec<ToolSpec>>();
+                        (defs, specs)
                     }) {
-                        Ok(definitions) => definitions,
+                        Ok(pair) => pair,
                         Err(error) => {
                             yield AgentEvent::Error { error };
                             break 'run AgentEndReason::Error;
@@ -326,12 +332,11 @@ pub(super) fn run_agent_loop(
                 }
                 None => {
                     match guard_sync(ErrorPhase::Tool, "tool definitions", || {
-                        tools
-                            .iter()
-                            .map(|t| ToolDefinition::from(&t.spec()))
-                            .collect::<Vec<_>>()
+                        let specs = tools.iter().map(|t| t.spec()).collect::<Vec<ToolSpec>>();
+                        let defs = specs.iter().map(ToolDefinition::from).collect::<Vec<_>>();
+                        (defs, specs)
                     }) {
-                        Ok(definitions) => definitions,
+                        Ok(pair) => pair,
                         Err(error) => {
                             yield AgentEvent::Error { error };
                             break 'run AgentEndReason::Error;
@@ -356,6 +361,7 @@ pub(super) fn run_agent_loop(
                     prompt: &prompt,
                     rendered_system: &rendered_system,
                     tool_definitions: &tool_definitions,
+                    tool_specs: &tool_specs,
                     params: &config.params,
                     attempt: &model_attempt,
                     projector: projector.as_ref(),

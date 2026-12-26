@@ -412,6 +412,9 @@ impl RuntimeSession {
         if let Some(validator) = &self.hook_config.model_config_validator {
             validator.validate(&self.config, &candidate_catalog, &candidate_resolved)?;
         }
+        let _ = self
+            .config
+            .validated_context_budget(&candidate_resolved.info)?;
         let candidate_provider = if reselect_provider && self.provider_override.is_none() {
             Some(select_provider_with_contributions(
                 &self.services,

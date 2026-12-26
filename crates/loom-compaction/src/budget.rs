@@ -5,6 +5,8 @@
 //! delta so newly added tool outputs, tool schemas, or ephemeral S3 items
 //! trigger microcompaction or durable compaction before hitting the provider.
 
+use loom_core::error::{ErrorKind, LoomError};
+
 /// Default fraction of `context_window` reserved for output when
 /// `max_output_tokens` is unset.
 pub const DEFAULT_RESERVE_RATIO: f64 = 0.2;
@@ -128,15 +130,55 @@ impl ContextBudget {
         full_request_local_estimate.max(anchored)
     }
 
+    /// Validate budget ratios and derived limits fail-closed so invalid
+    /// configurations cannot produce `input_limit == 0` / compaction thrash.
+    pub fn validate(&self) -> Result<(), LoomError> {
+        if !self.reserve_ratio.is_finite() || self.reserve_ratio < 0.0 || self.reserve_ratio >= 1.0
+        {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "invalid context budget reserve_ratio {}: must be finite and in [0.0, 1.0)",
+                    self.reserve_ratio
+                ),
+            ));
+        }
+        if !self.microcompact_ratio.is_finite()
+            || self.microcompact_ratio <= 0.0
+            || self.microcompact_ratio > 1.0
+        {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "invalid context budget microcompact_ratio {}: must be finite and in (0.0, 1.0]",
+                    self.microcompact_ratio
+                ),
+            ));
+        }
+        if self.context_window > 0 && self.input_limit() == 0 {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "invalid context budget: output_reserve ({}) >= context_window ({}), leaving input_limit = 0",
+                    self.output_reserve(),
+                    self.context_window
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// True when `effective_tokens` reaches or exceeds `soft_limit()` for a
-    /// non-zero context window.
+    /// non-zero context window with a positive soft limit.
     pub fn needs_microcompact(&self, effective_tokens: usize) -> bool {
-        self.context_window > 0 && effective_tokens >= self.soft_limit()
+        let soft = self.soft_limit();
+        self.context_window > 0 && soft > 0 && effective_tokens >= soft
     }
 
     /// True when `effective_tokens` reaches or exceeds `input_limit()` for a
-    /// non-zero context window.
+    /// non-zero context window with a positive input limit.
     pub fn needs_compaction(&self, effective_tokens: usize) -> bool {
-        self.context_window > 0 && effective_tokens >= self.input_limit()
+        let limit = self.input_limit();
+        self.context_window > 0 && limit > 0 && effective_tokens >= limit
     }
 }

@@ -323,6 +323,7 @@ impl ContextReportObserver for SkillCacheInvalidationObserver {
                     | EpochSwitchReason::Microcompact
                     | EpochSwitchReason::BranchSwitch
                     | EpochSwitchReason::SecurityErasure
+                    | EpochSwitchReason::PrefixDiverged
             )
         );
         // Microcompaction can also apply at the start of a non-Microcompact

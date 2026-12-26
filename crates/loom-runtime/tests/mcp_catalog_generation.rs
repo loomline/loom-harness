@@ -80,6 +80,7 @@ fn c9_catalog_generation_and_context_epoch_dichotomy() {
                 messages: &[],
                 system_prompt: &prompt,
                 tools: &defs,
+                tool_specs: &[],
                 params: &params,
                 compaction_attempt: 0,
             })

@@ -757,18 +757,21 @@ async fn post_compaction_reprojection_still_applies_limit_context_media() {
         "post-compaction re-projection must still enforce limit_context_media"
     );
 
+    // Attempt 0 was rejected with ContextOverflow before content, so it must
+    // not commit the ledger or emit an intermediate observer report; only the
+    // accepted post-compaction re-projection emits a report.
     let reports = observer.reports();
-    assert_eq!(reports.len(), 2);
+    assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].context_epoch, 1);
-    assert_eq!(reports[0].omitted_media_count, 3);
-    assert_eq!(reports[1].context_epoch, 2);
     assert_eq!(
-        reports[1].epoch_switch_reason,
+        reports[0].epoch_switch_reason,
         Some(EpochSwitchReason::DurableCompaction)
     );
+    assert!(reports[0].cold_start_or_ttl);
+    assert_eq!(reports[0].prefix_lcp_ratio, None);
     assert!(
-        reports[1].omitted_media_count >= 1,
+        reports[0].omitted_media_count >= 1,
         "post-compaction report must reflect omitted images, got {:?}",
-        reports[1]
+        reports[0]
     );
 }

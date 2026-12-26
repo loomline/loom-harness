@@ -60,7 +60,11 @@ pub enum ObservabilityRecord {
         s1_tokens: usize,
         s2_tokens: usize,
         s3_tokens: usize,
+        #[serde(default)]
+        total_tokens: usize,
         lcp_bytes: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix_lcp_ratio: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_hit_ratio: Option<f64>,
     },

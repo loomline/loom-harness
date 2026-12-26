@@ -9,21 +9,28 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, media_token_estimate};
+use loom_compaction::estimate_messages_tokens;
 use loom_core::{
-    ContentBlock, HookDispatchSummary, HookRegistry, LoomError, Message, MiddlewareReport,
-    ProjectionInput, RequestProjector, Role, SystemPrompt, ToolDefinition, Toolkit,
+    HookDispatchSummary, HookRegistry, LoomError, Message, Middleware, MiddlewareReport,
+    ModelRequest, ProjectionInput, RequestProjector, Toolkit,
 };
 use loom_session::{
     EntryId, EntryKind, MicroCompactionConfig, SessionStore, limit_context_media,
-    microcompact_tool_batches,
+    microcompact_tool_batches_with_positions,
 };
 
 use super::epoch::{
-    EpochSwitchReason, sha256_hex, system_prompt_digest, tool_definitions_with_digests,
-    tool_schema_digest,
+    EpochSwitchReason, system_prompt_digest, tool_definitions_with_digests, tool_schema_digest,
 };
-use super::ledger::{CompactedView, ProjectionLedger};
+use super::ledger::ProjectionLedger;
+use super::pressure::{AnchorState, EpochUsageAnchor, effective_pressure, estimate_s0_tokens};
+use super::projector_commit::{
+    CommittedCallContext, PendingCallContext, ProjectionCommitMiddleware, StagedProjection,
+    commit_staged_into_ledger,
+};
+use super::projector_overrides::{
+    align_message_entry_ids, apply_frozen_overrides, capture_microcompact_overrides,
+};
 use super::provenance::{ProvenanceFormatter, record_newly_formatted_s2_digests};
 use super::report::{ContextReport, ContextReportObserver};
 use super::s3_budget::S3GateStats;
@@ -44,7 +51,7 @@ struct SessionAnchors {
     leaf_id: Option<EntryId>,
     path_ids: Vec<EntryId>,
     latest_compaction_id: Option<EntryId>,
-    call_entry_ids: HashMap<String, EntryId>,
+    effective_entries: Vec<(Option<EntryId>, Message)>,
 }
 
 /// Reader callback supplying aggregate [`HookDispatchSummary`] counters.
@@ -67,12 +74,16 @@ pub struct RuntimeRequestProjector {
     clock: ClockFn,
     idle_cache_ttl: Arc<Mutex<Option<Duration>>>,
     soft_limit_tokens: Arc<Mutex<Option<usize>>>,
+    input_limit_tokens: Arc<Mutex<Option<usize>>>,
+    hard_input_limit_enabled: AtomicBool,
+    compaction_middleware_disabled: AtomicBool,
     tool_compactability: Arc<Mutex<HashMap<String, bool>>>,
     tool_compactability_configured: AtomicBool,
     observers: Arc<Mutex<Vec<Arc<dyn ContextReportObserver>>>>,
     last_report: Arc<Mutex<Option<ContextReport>>>,
-    defer_observer_notify: AtomicBool,
-    pending_observer_report: Arc<Mutex<Option<ContextReport>>>,
+    staged_commit: AtomicBool,
+    staged_projection: Arc<Mutex<Option<StagedProjection>>>,
+    pending_call: Arc<Mutex<Option<PendingCallContext>>>,
     hook_summary_reader: Arc<Mutex<Option<HookSummaryReader>>>,
     middleware_report_reader: Arc<Mutex<Option<MiddlewareReportReader>>>,
     last_middleware_report: Arc<Mutex<Option<MiddlewareReport>>>,
@@ -88,21 +99,43 @@ impl RuntimeRequestProjector {
         session_id: Arc<Mutex<String>>,
         max_context_images: usize,
     ) -> Self {
+        Self::construct(Some(store), session_id, max_context_images)
+    }
+
+    /// Build a standalone projector without a backing `SessionStore` (useful
+    /// for unit tests and in-memory secondary hosts).
+    pub fn standalone(max_context_images: usize) -> Self {
+        Self::construct(
+            None,
+            Arc::new(Mutex::new(String::new())),
+            max_context_images,
+        )
+    }
+
+    fn construct(
+        store: Option<Arc<dyn SessionStore>>,
+        session_id: Arc<Mutex<String>>,
+        max_context_images: usize,
+    ) -> Self {
         Self {
             ledger: Arc::new(Mutex::new(ProjectionLedger::new())),
-            store: Some(store),
+            store,
             session_id,
             max_context_images: Arc::new(AtomicUsize::new(max_context_images)),
             microcompact_config: MicroCompactionConfig::default(),
             clock: default_clock(),
             idle_cache_ttl: Arc::new(Mutex::new(Some(DEFAULT_IDLE_CACHE_TTL))),
             soft_limit_tokens: Arc::new(Mutex::new(None)),
+            input_limit_tokens: Arc::new(Mutex::new(None)),
+            hard_input_limit_enabled: AtomicBool::new(false),
+            compaction_middleware_disabled: AtomicBool::new(false),
             tool_compactability: Arc::new(Mutex::new(HashMap::new())),
             tool_compactability_configured: AtomicBool::new(false),
             observers: Arc::new(Mutex::new(Vec::new())),
             last_report: Arc::new(Mutex::new(None)),
-            defer_observer_notify: AtomicBool::new(false),
-            pending_observer_report: Arc::new(Mutex::new(None)),
+            staged_commit: AtomicBool::new(false),
+            staged_projection: Arc::new(Mutex::new(None)),
+            pending_call: Arc::new(Mutex::new(None)),
             hook_summary_reader: Arc::new(Mutex::new(None)),
             middleware_report_reader: Arc::new(Mutex::new(None)),
             last_middleware_report: Arc::new(Mutex::new(None)),
@@ -112,31 +145,11 @@ impl RuntimeRequestProjector {
         }
     }
 
-    /// Build a standalone projector without a backing `SessionStore` (useful
-    /// for unit tests and in-memory secondary hosts).
-    pub fn standalone(max_context_images: usize) -> Self {
-        Self {
-            ledger: Arc::new(Mutex::new(ProjectionLedger::new())),
-            store: None,
-            session_id: Arc::new(Mutex::new(String::new())),
-            max_context_images: Arc::new(AtomicUsize::new(max_context_images)),
-            microcompact_config: MicroCompactionConfig::default(),
-            clock: default_clock(),
-            idle_cache_ttl: Arc::new(Mutex::new(Some(DEFAULT_IDLE_CACHE_TTL))),
-            soft_limit_tokens: Arc::new(Mutex::new(None)),
-            tool_compactability: Arc::new(Mutex::new(HashMap::new())),
-            tool_compactability_configured: AtomicBool::new(false),
-            observers: Arc::new(Mutex::new(Vec::new())),
-            last_report: Arc::new(Mutex::new(None)),
-            defer_observer_notify: AtomicBool::new(false),
-            pending_observer_report: Arc::new(Mutex::new(None)),
-            hook_summary_reader: Arc::new(Mutex::new(None)),
-            middleware_report_reader: Arc::new(Mutex::new(None)),
-            last_middleware_report: Arc::new(Mutex::new(None)),
-            catalog_generation_reader: Arc::new(Mutex::new(None)),
-            provenance_formatter: Arc::new(Mutex::new(None)),
-            last_formatted_s2_digests: Arc::new(Mutex::new(HashSet::new())),
-        }
+    /// Build an innermost [`ProjectionCommitMiddleware`] paired with this
+    /// projector for hosts composing `Agent` directly without `RuntimeSession`.
+    pub fn commit_middleware(self: &Arc<Self>) -> Arc<dyn Middleware> {
+        self.set_staged_commit(true);
+        Arc::new(ProjectionCommitMiddleware::new(Arc::clone(self)))
     }
 
     /// Configure the [`ProvenanceFormatter`] applied to explicitly untrusted S2
@@ -196,6 +209,20 @@ impl RuntimeRequestProjector {
         self
     }
 
+    /// Configure the hard input token limit enforced at Step-5 fail-closed
+    /// when `hard_input_limit_enabled` is active.
+    pub fn with_input_limit_tokens(self, input_limit_tokens: Option<usize>) -> Self {
+        self.set_input_limit_tokens(input_limit_tokens);
+        self
+    }
+
+    /// Toggle Step-5 fail-closed hard `input_limit` enforcement at the
+    /// pre-provider send boundary.
+    pub fn with_hard_input_limit(self, enabled: bool) -> Self {
+        self.set_hard_input_limit(enabled);
+        self
+    }
+
     pub fn set_idle_cache_ttl(&self, ttl: Option<Duration>) {
         *self
             .idle_cache_ttl
@@ -208,6 +235,42 @@ impl RuntimeRequestProjector {
             .soft_limit_tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = soft_limit_tokens;
+    }
+
+    pub fn set_input_limit_tokens(&self, input_limit_tokens: Option<usize>) {
+        *self
+            .input_limit_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = input_limit_tokens;
+    }
+
+    pub fn set_hard_input_limit(&self, enabled: bool) {
+        self.hard_input_limit_enabled
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_compaction_middleware_disabled(&self, disabled: bool) {
+        self.compaction_middleware_disabled
+            .store(disabled, Ordering::SeqCst);
+    }
+
+    pub(crate) fn hard_input_limit_enabled(&self) -> bool {
+        self.hard_input_limit_enabled.load(Ordering::SeqCst)
+            && !self.compaction_middleware_disabled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn input_limit_tokens(&self) -> Option<usize> {
+        *self
+            .input_limit_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn soft_limit_tokens(&self) -> Option<usize> {
+        *self
+            .soft_limit_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Explicitly set per-tool result compactability flags (`true` = eligible
@@ -339,47 +402,206 @@ impl RuntimeRequestProjector {
             .clone()
     }
 
-    /// When enabled, `project()` stashes the report until
-    /// [`Self::record_s3_stats`] finalizes S3 token/trim/drop metrics so
-    /// observers receive a single complete [`ContextReport`] per request.
-    pub(crate) fn set_defer_observer_notify(&self, defer: bool) {
-        self.defer_observer_notify.store(defer, Ordering::SeqCst);
+    /// When enabled, `project()` stages its candidate ledger transition without
+    /// mutating the committed baseline or emitting reports until
+    /// [`ProjectionCommitMiddleware`] reaches the actual pre-provider boundary.
+    pub(crate) fn set_staged_commit(&self, staged: bool) {
+        self.staged_commit.store(staged, Ordering::SeqCst);
     }
 
-    /// Record S3 budget-gate statistics onto the current request's
-    /// [`ContextReport`] and flush any deferred observer notification.
-    pub fn record_s3_stats(&self, stats: S3GateStats) {
+    pub(crate) fn take_staged_projection(&self) -> Option<StagedProjection> {
+        self.staged_projection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub(crate) fn set_pending_call(&self, pending: PendingCallContext) {
+        *self.pending_call.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
+    }
+
+    pub(crate) fn pending_call(
+        &self,
+        model_call_id: &str,
+        reprojection_attempt: usize,
+    ) -> Option<PendingCallContext> {
+        let guard = self.pending_call.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|ctx| {
+                ctx.model_call_id == model_call_id
+                    && ctx.reprojection_attempt == reprojection_attempt
+            })
+            .cloned()
+    }
+
+    pub(crate) fn clear_pending_call_if(&self, model_call_id: &str, reprojection_attempt: usize) {
+        let mut guard = self.pending_call.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|ctx| {
+            ctx.model_call_id == model_call_id && ctx.reprojection_attempt == reprojection_attempt
+        }) {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn commit_pending_call(&self, pending: PendingCallContext) -> CommittedCallContext {
+        let input_limit = self.input_limit_tokens();
+        let soft_limit = self.soft_limit_tokens();
         let hook_summary = self.current_hook_summary();
         let middleware_report = self.current_middleware_report();
-        {
-            let mut last = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(report) = last.as_mut() {
-                report.s3_estimated_tokens = stats.estimated_tokens;
-                report.s3_trimmed_count = stats.trimmed_count;
-                report.s3_dropped_count = stats.dropped_count;
-                report.hook_summary = hook_summary.clone();
-                report.middleware_report = middleware_report.clone();
-            }
+        let report = {
+            let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+            commit_staged_into_ledger(
+                &mut ledger,
+                pending.staged,
+                &pending.rendered_system,
+                &pending.tools,
+                &pending.messages,
+                &pending.ephemeral_tail,
+                input_limit,
+                soft_limit,
+                hook_summary,
+                middleware_report,
+            )
+        };
+        *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
+        self.clear_pending_call_if(&pending.model_call_id, pending.reprojection_attempt);
+        CommittedCallContext {
+            attempt_num: pending.attempt_num,
+            s0_tokens: report.s0_estimated_tokens,
+            message_count: pending.messages.len(),
+            s3_tokens: report.s3_estimated_tokens,
+            report,
         }
-        let pending = self
-            .pending_observer_report
+    }
+
+    /// Discard any staged (uncommitted) projection candidate and uncommitted
+    /// pending model-call context without mutating the committed ledger baseline.
+    pub fn discard_staged(&self) {
+        self.staged_projection
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(mut report) = pending {
+        self.pending_call
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    /// Clear the cached epoch-scoped provider usage anchor (for example after
+    /// switching models so the previous model's `prompt_tokens` cannot bias
+    /// pressure checks for the new model).
+    pub fn clear_epoch_anchor(&self) {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epoch_anchor = AnchorState::Cleared;
+        if let Some(staged) = self
+            .staged_projection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            staged.candidate_ledger.epoch_anchor = AnchorState::Cleared;
+        }
+    }
+
+    /// Reset all per-session projection state when switching to a different
+    /// persisted session so the prior session's ledger, frozen overrides, and
+    /// provider usage anchor never bleed into the target session.
+    pub fn reset_for_session_switch(&self) {
+        self.discard_staged();
+        *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger.reset(EpochSwitchReason::ExplicitReset);
+        ledger.epoch_anchor = AnchorState::SeedFromSession;
+    }
+
+    pub(crate) fn finalize_and_notify(&self, report: &ContextReport) {
+        *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
+        let observers = self
+            .observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for observer in observers {
+            observer.on_report(report);
+        }
+    }
+
+    /// Record a provider-reported usage anchor bound strictly to
+    /// `anchor.epoch_id` (ignored if the ledger has already moved to a newer
+    /// epoch).
+    pub fn record_epoch_usage_anchor(&self, anchor: EpochUsageAnchor) {
+        let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        if ledger.initialized && ledger.epoch_id == anchor.epoch_id {
+            ledger.epoch_anchor = AnchorState::Anchored(anchor);
+        }
+    }
+
+    /// Inspect the active epoch-scoped pressure anchor, preferring the staged
+    /// candidate epoch when a projection is in flight (so a microcompact epoch
+    /// bump clears the anchor immediately before `CompactionMiddleware` runs).
+    pub fn anchor_state_for_pressure(&self) -> AnchorState {
+        if let Some(staged) = self
+            .staged_projection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return staged.candidate_ledger.epoch_anchor.clone();
+        }
+        self.ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epoch_anchor
+            .clone()
+    }
+
+    /// Compute the unified full-request effective pressure for `request`:
+    /// `max(local_estimate(S0 + S1 + S2 + S3), epoch_anchor_usage + delta(S0 + S1 + S2 + S3))`.
+    pub fn effective_request_pressure(&self, request: &ModelRequest) -> usize {
+        let s0 =
+            super::pressure::estimate_s0_rendered_tokens(request.system.as_deref(), &request.tools);
+        let (s1, s2) = super::pressure::estimate_s1_s2_tokens(&request.messages);
+        let s3 = estimate_messages_tokens(&request.ephemeral_tail);
+        let local_full = s0.saturating_add(s1).saturating_add(s2).saturating_add(s3);
+        match self.anchor_state_for_pressure() {
+            AnchorState::Anchored(anchor) => {
+                effective_pressure(local_full, Some(&anchor), s0, &request.messages, s3)
+            }
+            AnchorState::SeedFromSession | AnchorState::Cleared => local_full,
+        }
+    }
+
+    /// Record S3 budget-gate statistics onto the current staged projection (or
+    /// the last standalone report when staged commit is disabled).
+    pub fn record_s3_stats(&self, stats: S3GateStats) {
+        if self.staged_commit.load(Ordering::SeqCst) {
+            let mut staged = self
+                .staged_projection
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(candidate) = staged.as_mut() {
+                candidate.s3_stats = Some(stats);
+            }
+            return;
+        }
+        let hook_summary = self.current_hook_summary();
+        let middleware_report = self.current_middleware_report();
+        let mut last = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(report) = last.as_mut() {
             report.s3_estimated_tokens = stats.estimated_tokens;
+            report.total_estimated_tokens = report
+                .s0_estimated_tokens
+                .saturating_add(report.s1_estimated_tokens)
+                .saturating_add(report.s2_estimated_tokens)
+                .saturating_add(stats.estimated_tokens);
+            report.s3_sources = stats.sources;
             report.s3_trimmed_count = stats.trimmed_count;
             report.s3_dropped_count = stats.dropped_count;
             report.hook_summary = hook_summary;
             report.middleware_report = middleware_report;
-            let observers = self
-                .observers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            for observer in observers {
-                observer.on_report(&report);
-            }
         }
     }
 
@@ -398,6 +620,7 @@ impl RuntimeRequestProjector {
     }
 
     pub fn reset_epoch(&self, reason: EpochSwitchReason) {
+        self.discard_staged();
         self.ledger
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -428,7 +651,7 @@ impl RuntimeRequestProjector {
             leaf_id: None,
             path_ids: Vec::new(),
             latest_compaction_id: None,
-            call_entry_ids: HashMap::new(),
+            effective_entries: Vec::new(),
         };
         let Some(store) = &self.store else {
             return empty();
@@ -446,7 +669,7 @@ impl RuntimeRequestProjector {
                 leaf_id: session.leaf,
                 path_ids: Vec::new(),
                 latest_compaction_id: None,
-                call_entry_ids: HashMap::new(),
+                effective_entries: Vec::new(),
             };
         };
         let path_ids: Vec<EntryId> = path.iter().map(|entry| entry.id.clone()).collect();
@@ -455,17 +678,12 @@ impl RuntimeRequestProjector {
             .rev()
             .find(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
             .map(|entry| entry.id.clone());
-        let mut call_entry_ids = HashMap::new();
-        for entry in path {
-            if let EntryKind::Message { message } = &entry.kind {
-                index_tool_result_entry_ids(&message.content, &entry.id, &mut call_entry_ids);
-            }
-        }
+        let effective_entries = session.project_entries().unwrap_or_default();
         SessionAnchors {
             leaf_id: session.leaf,
             path_ids,
             latest_compaction_id,
-            call_entry_ids,
+            effective_entries,
         }
     }
 }
@@ -474,6 +692,7 @@ impl RequestProjector for RuntimeRequestProjector {
     fn project(&self, input: &ProjectionInput<'_>) -> Result<Vec<Message>, LoomError> {
         let now = (self.clock)();
         let anchors = self.inspect_session_anchors();
+        let entry_ids = align_message_entry_ids(input.messages, &anchors.effective_entries);
         let sys_digest = system_prompt_digest(input.system_prompt);
         let tool_defs = tool_definitions_with_digests(input.tools);
         let tools_digest = tool_schema_digest(input.tools);
@@ -486,481 +705,287 @@ impl RequestProjector for RuntimeRequestProjector {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let is_compactable = |tool_name: &str| -> bool {
-            if !compactability_configured {
-                return true;
+            if compactability_configured && let Some(&allowed) = compactability_map.get(tool_name) {
+                return allowed;
             }
-            compactability_map.get(tool_name).copied().unwrap_or(false)
+            if let Some(spec) = input.tool_specs.iter().find(|spec| spec.name == tool_name) {
+                return spec.is_result_compactable();
+            }
+            false
         };
         let current_catalog_gen = self.current_catalog_generation();
-        let entry_id_for_call = |tool_call_id: &str| -> Option<String> {
-            anchors.call_entry_ids.get(tool_call_id).cloned()
+        let soft_limit = self.soft_limit_tokens();
+        let idle_ttl = *self
+            .idle_cache_ttl
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry_id_for_result = |msg_idx: usize, _block_path: &str, _call_id: &str| {
+            entry_ids.get(msg_idx).and_then(|id| id.clone())
         };
 
-        let (projected, report) = {
-            let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-            let prev_prefix_bytes = ledger.last_stable_prefix_bytes.clone();
-            let prev_omitted_media_count = ledger.last_omitted_media_count;
+        // Stage all ledger mutations on a clone so aborted post-projector hooks
+        // (`Err`/`Deny`/`Ask`) or proactive compactions never pollute the
+        // committed prefix baseline.
+        let mut candidate_ledger = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let prev_last_request_at = candidate_ledger.last_request_at;
+        let ttl_triggered = match (idle_ttl, prev_last_request_at) {
+            (Some(ttl), Some(last)) => now.saturating_duration_since(last) >= ttl,
+            _ => false,
+        };
 
-            let mut epoch_switch_reason: Option<EpochSwitchReason> = None;
-            let mut tool_activation_extended = false;
+        let staged_commit = self.staged_commit.load(Ordering::SeqCst);
+        let mut epoch_switch_reason: Option<EpochSwitchReason> = None;
+        let mut tool_activation_extended = false;
 
-            if !ledger.initialized {
-                let reason = ledger
-                    .pending_switch_reason
-                    .take()
-                    .unwrap_or(EpochSwitchReason::Initial);
-                if ledger.epoch_id == 0 {
-                    ledger.epoch_id = 1;
-                }
-                ledger.epoch_reason = reason;
-                ledger.system_digest = sys_digest.clone();
-                ledger.tool_schema_digest = tools_digest.clone();
-                ledger.exposed_tool_defs = tool_defs;
-                ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
-                ledger.last_leaf_id = anchors.leaf_id;
-                ledger.catalog_generation = current_catalog_gen;
-                ledger.frozen_overrides.clear();
-                ledger.last_omitted_media_count = 0;
-                ledger.initialized = true;
-                epoch_switch_reason = Some(reason);
-            } else {
-                // Priority order for epoch transitions:
-                // BranchSwitch > DurableCompaction > SystemPromptChanged > ToolSchemaChanged.
-                let branch_switched =
-                    ledger.invalidate_if_leaf_diverged(anchors.leaf_id.as_ref(), &anchors.path_ids);
-                if branch_switched {
-                    epoch_switch_reason = Some(EpochSwitchReason::BranchSwitch);
-                }
-
-                let compacted = input.compaction_attempt > 0
-                    || anchors.latest_compaction_id != ledger.s1_compaction_entry_id;
-                if compacted && epoch_switch_reason.is_none() {
-                    ledger.bump_epoch(EpochSwitchReason::DurableCompaction);
-                    epoch_switch_reason = Some(EpochSwitchReason::DurableCompaction);
-                }
-
-                if epoch_switch_reason.is_none() && sys_digest != ledger.system_digest {
-                    ledger.bump_epoch(EpochSwitchReason::SystemPromptChanged);
-                    epoch_switch_reason = Some(EpochSwitchReason::SystemPromptChanged);
-                }
-
-                if epoch_switch_reason.is_none()
-                    && ledger.evaluate_catalog_generation(current_catalog_gen)
-                {
-                    epoch_switch_reason = Some(EpochSwitchReason::ToolSchemaChanged);
-                }
-
-                if epoch_switch_reason.is_some() {
-                    // Already starting a new epoch: refresh all S0/S1/leaf
-                    // baselines without double-bumping epoch_id.
-                    ledger.system_digest = sys_digest.clone();
-                    ledger.tool_schema_digest = tools_digest.clone();
-                    ledger.exposed_tool_defs = tool_defs;
-                    ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
-                    ledger.last_leaf_id = anchors.leaf_id;
-                    ledger.catalog_generation = current_catalog_gen;
+        if !candidate_ledger.initialized {
+            let reason = candidate_ledger.pending_switch_reason.take().unwrap_or(
+                if input.compaction_attempt > 0 {
+                    EpochSwitchReason::DurableCompaction
                 } else {
-                    let s0 =
-                        ledger.evaluate_s0(sys_digest.clone(), tools_digest.clone(), tool_defs);
+                    EpochSwitchReason::Initial
+                },
+            );
+            if candidate_ledger.epoch_id == 0 {
+                candidate_ledger.epoch_id = 1;
+            }
+            candidate_ledger.epoch_reason = reason;
+            candidate_ledger.system_digest = sys_digest.clone();
+            candidate_ledger.tool_schema_digest = tools_digest.clone();
+            candidate_ledger.exposed_tool_defs = tool_defs;
+            candidate_ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
+            candidate_ledger.last_leaf_id = anchors.leaf_id;
+            candidate_ledger.catalog_generation = current_catalog_gen;
+            candidate_ledger.frozen_overrides.clear();
+            candidate_ledger.last_omitted_media_count = 0;
+            if reason == EpochSwitchReason::DurableCompaction {
+                candidate_ledger.epoch_anchor = AnchorState::Cleared;
+            }
+            candidate_ledger.initialized = true;
+            epoch_switch_reason = Some(reason);
+        } else {
+            let branch_switched = candidate_ledger
+                .invalidate_if_leaf_diverged(anchors.leaf_id.as_ref(), &anchors.path_ids);
+            if branch_switched {
+                epoch_switch_reason = Some(EpochSwitchReason::BranchSwitch);
+            }
+
+            let compacted = input.compaction_attempt > 0
+                || anchors.latest_compaction_id != candidate_ledger.s1_compaction_entry_id;
+            if compacted && epoch_switch_reason.is_none() {
+                candidate_ledger.bump_epoch(EpochSwitchReason::DurableCompaction);
+                epoch_switch_reason = Some(EpochSwitchReason::DurableCompaction);
+            }
+
+            // In staged-commit mode, defer S0 (system prompt + tool schema)
+            // comparison to `commit_staged_into_ledger` so deterministic
+            // `before_provider_request` hooks appending fixed system footers or
+            // stable tools compare post-hook against post-hook without thrashing.
+            if !staged_commit
+                && epoch_switch_reason.is_none()
+                && sys_digest != candidate_ledger.system_digest
+            {
+                candidate_ledger.bump_epoch(EpochSwitchReason::SystemPromptChanged);
+                epoch_switch_reason = Some(EpochSwitchReason::SystemPromptChanged);
+            }
+
+            if epoch_switch_reason.is_none()
+                && candidate_ledger.evaluate_catalog_generation(current_catalog_gen)
+            {
+                epoch_switch_reason = Some(EpochSwitchReason::ToolSchemaChanged);
+            }
+
+            if epoch_switch_reason.is_some() {
+                candidate_ledger.system_digest = sys_digest.clone();
+                candidate_ledger.tool_schema_digest = tools_digest.clone();
+                candidate_ledger.exposed_tool_defs = tool_defs;
+                candidate_ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
+                candidate_ledger.last_leaf_id = anchors.leaf_id;
+                candidate_ledger.catalog_generation = current_catalog_gen;
+            } else {
+                if !staged_commit {
+                    let s0 = candidate_ledger.evaluate_s0(
+                        sys_digest.clone(),
+                        tools_digest.clone(),
+                        tool_defs,
+                    );
                     if s0.epoch_bumped {
                         epoch_switch_reason = s0.reason;
                     }
                     tool_activation_extended = s0.tool_activation_extended;
-                    ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
-                    ledger.last_leaf_id = anchors.leaf_id;
-                    ledger.catalog_generation = current_catalog_gen;
                 }
+                candidate_ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
+                candidate_ledger.last_leaf_id = anchors.leaf_id;
+                candidate_ledger.catalog_generation = current_catalog_gen;
             }
+        }
 
-            // Apply epoch-consistent batch microcompaction:
-            // - At epoch start, evaluate `microcompact_tool_batches` once and
-            //   freeze any applied overrides in `ledger.frozen_overrides`.
-            // - Within an active epoch, replay `ledger.frozen_overrides`
-            //   unchanged unless token pressure (`soft_limit_tokens`) or idle
-            //   cache TTL triggers `microcompact_tool_batches` with sufficient
-            //   savings (`applied == true`), in which case bump to a new
-            //   `Microcompact` epoch and freeze the updated overrides.
-            let (mut projected, microcompacted_count) = if epoch_switch_reason.is_some() {
-                let outcome = microcompact_tool_batches(
+        // Batch microcompaction triggers ONLY when an explicit trigger fires:
+        // explicit `EpochSwitchReason::Microcompact`, `soft_limit` pressure
+        // exceeded, or idle cache TTL expired — never unconditionally at epoch
+        // start when both triggers are disabled/unmet.
+        let (mut projected, microcompacted_count) = if epoch_switch_reason.is_some() {
+            let local_tokens =
+                s0_estimated_tokens.saturating_add(estimate_messages_tokens(input.messages));
+            let pressure_triggered = soft_limit.is_some_and(|limit| {
+                limit > 0
+                    && effective_pressure(
+                        local_tokens,
+                        candidate_ledger
+                            .epoch_anchor
+                            .active_for_epoch(candidate_ledger.epoch_id),
+                        s0_estimated_tokens,
+                        input.messages,
+                        0,
+                    ) >= limit
+            });
+            let explicit_microcompact =
+                epoch_switch_reason == Some(EpochSwitchReason::Microcompact);
+            if explicit_microcompact || pressure_triggered || ttl_triggered {
+                let outcome = microcompact_tool_batches_with_positions(
                     input.messages,
                     &self.microcompact_config,
                     is_compactable,
-                    entry_id_for_call,
+                    entry_id_for_result,
                 );
                 if outcome.applied {
-                    let overrides =
-                        capture_microcompact_overrides(input.messages, &outcome.messages);
+                    let overrides = capture_microcompact_overrides(
+                        input.messages,
+                        &outcome.messages,
+                        &entry_ids,
+                    );
                     let count = overrides.len();
-                    ledger.frozen_overrides = overrides;
+                    candidate_ledger.frozen_overrides = overrides;
+                    candidate_ledger.epoch_anchor = AnchorState::Cleared;
                     (outcome.messages, count)
                 } else {
-                    ledger.frozen_overrides.clear();
+                    candidate_ledger.frozen_overrides.clear();
                     (input.messages.to_vec(), 0)
                 }
             } else {
-                let mut current = input.messages.to_vec();
-                let mut count = apply_frozen_overrides(&mut current, &ledger.frozen_overrides);
-                let current_request_tokens =
-                    s0_estimated_tokens.saturating_add(estimate_messages_tokens(&current));
-                let soft_limit = *self
-                    .soft_limit_tokens
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let pressure_triggered =
-                    soft_limit.is_some_and(|limit| limit > 0 && current_request_tokens >= limit);
-                let idle_ttl = *self
-                    .idle_cache_ttl
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let ttl_triggered = match (idle_ttl, ledger.last_request_at) {
-                    (Some(ttl), Some(last)) => now.saturating_duration_since(last) >= ttl,
-                    _ => false,
-                };
-                if pressure_triggered || ttl_triggered {
-                    let outcome = microcompact_tool_batches(
-                        &current,
-                        &self.microcompact_config,
-                        is_compactable,
-                        entry_id_for_call,
+                candidate_ledger.frozen_overrides.clear();
+                (input.messages.to_vec(), 0)
+            }
+        } else {
+            let mut current = input.messages.to_vec();
+            let mut count = apply_frozen_overrides(
+                &mut current,
+                &candidate_ledger.frozen_overrides,
+                &entry_ids,
+            );
+            let local_tokens =
+                s0_estimated_tokens.saturating_add(estimate_messages_tokens(&current));
+            let pressure = effective_pressure(
+                local_tokens,
+                candidate_ledger
+                    .epoch_anchor
+                    .active_for_epoch(candidate_ledger.epoch_id),
+                s0_estimated_tokens,
+                &current,
+                0,
+            );
+            let pressure_triggered = soft_limit.is_some_and(|limit| limit > 0 && pressure >= limit);
+            if pressure_triggered || ttl_triggered {
+                let outcome = microcompact_tool_batches_with_positions(
+                    &current,
+                    &self.microcompact_config,
+                    is_compactable,
+                    entry_id_for_result,
+                );
+                if outcome.applied {
+                    let overrides = capture_microcompact_overrides(
+                        input.messages,
+                        &outcome.messages,
+                        &entry_ids,
                     );
-                    if outcome.applied {
-                        let overrides =
-                            capture_microcompact_overrides(input.messages, &outcome.messages);
-                        count = overrides.len();
-                        ledger.epoch_id = ledger.epoch_id.saturating_add(1);
-                        ledger.epoch_reason = EpochSwitchReason::Microcompact;
-                        ledger.frozen_overrides = overrides;
-                        epoch_switch_reason = Some(EpochSwitchReason::Microcompact);
-                        current = outcome.messages;
-                    }
-                }
-                (current, count)
-            };
-
-            // Media capping always runs on every attempt, including
-            // post-compaction re-projections.
-            let omitted_media_count = limit_context_media(&mut projected, max_images);
-
-            // Apply the session ProvenanceFormatter to explicitly untrusted S2
-            // messages before hashing `S0 + S1 + S2` so prefix stability and S2
-            // token estimates reflect the actual formatted bytes.
-            let mut formatted_s2_digests = HashSet::new();
-            if let Some(formatter) = self
-                .provenance_formatter
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-            {
-                for message in &mut projected {
-                    let before = message.clone();
-                    formatter.format_s2_message(message);
-                    if *message != before {
-                        record_newly_formatted_s2_digests(
-                            &before,
-                            message,
-                            &mut formatted_s2_digests,
-                        );
-                    }
+                    count = overrides.len();
+                    candidate_ledger.epoch_id = candidate_ledger.epoch_id.saturating_add(1);
+                    candidate_ledger.epoch_reason = EpochSwitchReason::Microcompact;
+                    candidate_ledger.epoch_anchor = AnchorState::Cleared;
+                    candidate_ledger.frozen_overrides = overrides;
+                    epoch_switch_reason = Some(EpochSwitchReason::Microcompact);
+                    current = outcome.messages;
                 }
             }
-            *self
-                .last_formatted_s2_digests
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = formatted_s2_digests;
-
-            let current_prefix_bytes =
-                encode_stable_prefix(input.system_prompt, input.tools, &projected);
-            let stable_prefix_hash = sha256_hex(&current_prefix_bytes);
-            let lcp_bytes = longest_common_prefix_len(&prev_prefix_bytes, &current_prefix_bytes);
-
-            let first_unexpected_divergence = if epoch_switch_reason.is_some() {
-                None
-            } else if !tool_activation_extended && lcp_bytes < prev_prefix_bytes.len() {
-                if omitted_media_count > prev_omitted_media_count {
-                    // Request-only media cap replaced an image in previously
-                    // sent history: promote to an explicit Microcompact epoch
-                    // while preserving `frozen_overrides` already applied to
-                    // `projected` so the next turn does not revert compacted
-                    // tool results back to raw text.
-                    ledger.epoch_id = ledger.epoch_id.saturating_add(1);
-                    ledger.epoch_reason = EpochSwitchReason::Microcompact;
-                    epoch_switch_reason = Some(EpochSwitchReason::Microcompact);
-                    None
-                } else {
-                    Some(lcp_bytes)
-                }
-            } else {
-                None
-            };
-
-            ledger.last_stable_prefix_bytes = current_prefix_bytes;
-            ledger.last_omitted_media_count = omitted_media_count;
-            ledger.last_request_at = Some(now);
-
-            let (s1_estimated_tokens, s2_estimated_tokens) = estimate_s1_s2_tokens(&projected);
-
-            let report = ContextReport {
-                context_epoch: ledger.epoch_id,
-                epoch_switch_reason,
-                s0_estimated_tokens,
-                s1_estimated_tokens,
-                s2_estimated_tokens,
-                s3_estimated_tokens: 0,
-                s3_trimmed_count: 0,
-                s3_dropped_count: 0,
-                system_digest: sys_digest,
-                tool_schema_digest: tools_digest,
-                stable_prefix_hash,
-                lcp_bytes,
-                first_unexpected_divergence,
-                tool_activation_extended,
-                microcompacted_count,
-                omitted_media_count,
-                hook_summary: self.current_hook_summary(),
-                middleware_report: self.current_middleware_report(),
-            };
-            (projected, report)
+            (current, count)
         };
 
-        *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
-        if self.defer_observer_notify.load(Ordering::SeqCst) {
-            *self
-                .pending_observer_report
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(report);
-        } else {
-            let observers = self
-                .observers
+        // Media capping runs on every attempt, including post-compaction
+        // re-projections.
+        let omitted_media_count = limit_context_media(&mut projected, max_images);
+
+        // Apply the session ProvenanceFormatter to explicitly untrusted S2
+        // messages before prefix hashing so stability and S2 token estimates
+        // reflect the actual formatted bytes.
+        let mut formatted_s2_digests = HashSet::new();
+        if let Some(formatter) = self
+            .provenance_formatter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            for message in &mut projected {
+                let before = message.clone();
+                formatter.format_s2_message(message);
+                if *message != before {
+                    record_newly_formatted_s2_digests(&before, message, &mut formatted_s2_digests);
+                }
+            }
+        }
+        *self
+            .last_formatted_s2_digests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = formatted_s2_digests;
+
+        let staged = StagedProjection {
+            candidate_ledger,
+            epoch_switch_reason,
+            tool_activation_extended,
+            microcompacted_count,
+            omitted_media_count,
+            now,
+            ttl_triggered,
+            s3_stats: None,
+        };
+
+        if self.staged_commit.load(Ordering::SeqCst) {
+            // A fresh projection always supersedes any prior uncommitted call
+            // context (including standalone `Agent` runs reusing a call id).
+            self.pending_call
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            for observer in observers {
-                observer.on_report(&report);
-            }
+                .take();
+            *self
+                .staged_projection
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(staged);
+        } else {
+            let rendered_system = input.system_prompt.render();
+            let input_limit = self.input_limit_tokens();
+            let hook_summary = self.current_hook_summary();
+            let middleware_report = self.current_middleware_report();
+            let report = {
+                let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                commit_staged_into_ledger(
+                    &mut ledger,
+                    staged,
+                    &rendered_system,
+                    input.tools,
+                    &projected,
+                    &[],
+                    input_limit,
+                    soft_limit,
+                    hook_summary,
+                    middleware_report,
+                )
+            };
+            self.finalize_and_notify(&report);
         }
 
         Ok(projected)
-    }
-}
-
-fn index_tool_result_entry_ids(
-    blocks: &[ContentBlock],
-    entry_id: &EntryId,
-    out: &mut HashMap<String, EntryId>,
-) {
-    for block in blocks {
-        if let ContentBlock::ToolResult {
-            tool_call_id,
-            content,
-            ..
-        } = block
-        {
-            if !tool_call_id.is_empty() {
-                out.insert(tool_call_id.clone(), entry_id.clone());
-            }
-            index_tool_result_entry_ids(content, entry_id, out);
-        }
-    }
-}
-
-fn tool_result_key(tool_call_id: &str, msg_idx: usize, path: &str) -> String {
-    if !tool_call_id.is_empty() {
-        tool_call_id.to_string()
-    } else {
-        format!("msg:{msg_idx}:{path}")
-    }
-}
-
-fn capture_block_overrides(
-    msg_idx: usize,
-    prefix: &str,
-    canonical: &[ContentBlock],
-    compacted: &[ContentBlock],
-    out: &mut HashMap<String, CompactedView>,
-) {
-    for (blk_idx, (orig, comp)) in canonical.iter().zip(compacted.iter()).enumerate() {
-        if let (
-            ContentBlock::ToolResult {
-                tool_call_id,
-                content: orig_content,
-                ..
-            },
-            ContentBlock::ToolResult {
-                content: comp_content,
-                ..
-            },
-        ) = (orig, comp)
-        {
-            let path = if prefix.is_empty() {
-                blk_idx.to_string()
-            } else {
-                format!("{prefix}.{blk_idx}")
-            };
-            if orig_content != comp_content {
-                let key = tool_result_key(tool_call_id, msg_idx, &path);
-                out.insert(
-                    key,
-                    CompactedView {
-                        content: comp_content.clone(),
-                    },
-                );
-            } else {
-                capture_block_overrides(msg_idx, &path, orig_content, comp_content, out);
-            }
-        }
-    }
-}
-
-fn capture_microcompact_overrides(
-    canonical: &[Message],
-    compacted: &[Message],
-) -> HashMap<String, CompactedView> {
-    let mut overrides = HashMap::new();
-    for (msg_idx, (orig, comp)) in canonical.iter().zip(compacted.iter()).enumerate() {
-        capture_block_overrides(msg_idx, "", &orig.content, &comp.content, &mut overrides);
-    }
-    overrides
-}
-
-fn apply_block_overrides(
-    msg_idx: usize,
-    prefix: &str,
-    blocks: &mut [ContentBlock],
-    overrides: &HashMap<String, CompactedView>,
-) -> usize {
-    let mut applied = 0usize;
-    for (blk_idx, block) in blocks.iter_mut().enumerate() {
-        if let ContentBlock::ToolResult {
-            tool_call_id,
-            content,
-            ..
-        } = block
-        {
-            let path = if prefix.is_empty() {
-                blk_idx.to_string()
-            } else {
-                format!("{prefix}.{blk_idx}")
-            };
-            let key = tool_result_key(tool_call_id, msg_idx, &path);
-            if let Some(view) = overrides.get(&key) {
-                *content = view.content.clone();
-                applied += 1;
-            } else {
-                applied += apply_block_overrides(msg_idx, &path, content, overrides);
-            }
-        }
-    }
-    applied
-}
-
-fn apply_frozen_overrides(
-    messages: &mut [Message],
-    overrides: &HashMap<String, CompactedView>,
-) -> usize {
-    if overrides.is_empty() {
-        return 0;
-    }
-    let mut applied = 0usize;
-    for (msg_idx, message) in messages.iter_mut().enumerate() {
-        applied += apply_block_overrides(msg_idx, "", &mut message.content, overrides);
-    }
-    applied
-}
-
-/// Encode `S0 + S1 + S2` as an append-only canonical byte stream (one JSON
-/// record per line) so appending messages to `S2` preserves every preceding
-/// byte without closing-bracket divergence.
-fn encode_stable_prefix(
-    system_prompt: &SystemPrompt,
-    tools: &[ToolDefinition],
-    messages: &[Message],
-) -> Vec<u8> {
-    let rendered_system = system_prompt.render();
-    let mut bytes = Vec::with_capacity(rendered_system.len() + 256);
-    bytes.extend_from_slice(b"S0:");
-    if let Ok(encoded) = serde_json::to_vec(&rendered_system) {
-        bytes.extend_from_slice(&encoded);
-    }
-    bytes.push(b'\n');
-    for tool in tools {
-        bytes.extend_from_slice(b"T:");
-        if let Ok(encoded) = serde_json::to_vec(tool) {
-            bytes.extend_from_slice(&encoded);
-        }
-        bytes.push(b'\n');
-    }
-    for message in messages {
-        bytes.extend_from_slice(b"M:");
-        if let Ok(encoded) = serde_json::to_vec(message) {
-            bytes.extend_from_slice(&encoded);
-        }
-        bytes.push(b'\n');
-    }
-    bytes
-}
-
-fn longest_common_prefix_len(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
-}
-
-fn estimate_s0_tokens(system_prompt: &SystemPrompt, tools: &[ToolDefinition]) -> usize {
-    let mut chars = system_prompt.render().chars().count();
-    for tool in tools {
-        chars = chars.saturating_add(
-            tool.name.chars().count()
-                + tool.description.chars().count()
-                + tool.parameters.to_string().chars().count(),
-        );
-    }
-    chars.div_ceil(CHARS_PER_TOKEN_ESTIMATE)
-}
-
-fn estimate_blocks_chars(blocks: &[ContentBlock]) -> usize {
-    blocks.iter().fold(0usize, |acc, block| {
-        let block_chars = match block {
-            ContentBlock::Text { text } => text.chars().count(),
-            ContentBlock::Thinking { thinking, .. } => thinking.chars().count(),
-            ContentBlock::ToolCall {
-                name, arguments, ..
-            } => name.chars().count() + arguments.to_string().chars().count(),
-            ContentBlock::ToolResult { content, .. } => estimate_blocks_chars(content),
-            ContentBlock::Media { kind, .. } => {
-                media_token_estimate(kind).saturating_mul(CHARS_PER_TOKEN_ESTIMATE)
-            }
-            ContentBlock::Hint { hint } => hint.chars().count(),
-            ContentBlock::Custom { kind, data } => {
-                kind.chars().count() + data.to_string().chars().count()
-            }
-        };
-        acc.saturating_add(block_chars)
-    })
-}
-
-fn estimate_messages_tokens(messages: &[Message]) -> usize {
-    let chars = messages.iter().fold(0usize, |acc, msg| {
-        acc.saturating_add(estimate_blocks_chars(&msg.content))
-    });
-    chars.div_ceil(CHARS_PER_TOKEN_ESTIMATE)
-}
-
-fn is_compaction_summary(message: &Message) -> bool {
-    message.role == Role::User
-        && message.content.iter().any(|block| {
-            matches!(
-                block,
-                ContentBlock::Text { text } if text.starts_with("[compaction summary]\n")
-            )
-        })
-}
-
-fn estimate_s1_s2_tokens(messages: &[Message]) -> (usize, usize) {
-    if messages.first().is_some_and(is_compaction_summary) {
-        (
-            estimate_messages_tokens(&messages[..1]),
-            estimate_messages_tokens(&messages[1..]),
-        )
-    } else {
-        (0, estimate_messages_tokens(messages))
     }
 }
 
@@ -968,7 +993,8 @@ fn estimate_s1_s2_tokens(messages: &[Message]) -> (usize, usize) {
 mod tests {
     use loom_core::{
         ContentBlock, MediaKind, MediaSource, Message, ModelParams, ProjectionInput,
-        RequestProjector, Role, SystemPrompt,
+        RequestProjector, ResultCompactability, Role, SystemPrompt, ToolAnnotations, ToolExposure,
+        ToolSpec,
     };
     use loom_session::MicroCompactionConfig;
 
@@ -991,22 +1017,45 @@ mod tests {
         )
     }
 
+    fn read_tool_spec() -> ToolSpec {
+        ToolSpec {
+            name: "read".to_string(),
+            description: "read file".to_string(),
+            parameters: serde_json::json!({"type": "object"}),
+            timeout: None,
+            execution_mode: loom_core::ExecutionMode::Parallel,
+            exposure: ToolExposure::Direct,
+            namespace: None,
+            default_active: true,
+            annotations: ToolAnnotations {
+                read_only_hint: true,
+                ..ToolAnnotations::default()
+            },
+            result_compactability: ResultCompactability::Default,
+        }
+    }
+
     #[test]
     fn media_cap_epoch_promotion_preserves_frozen_microcompact_overrides() {
-        let projector = RuntimeRequestProjector::standalone(1).with_microcompact_config(
-            MicroCompactionConfig {
+        let projector = RuntimeRequestProjector::standalone(1)
+            .with_soft_limit_tokens(Some(1))
+            .with_microcompact_config(MicroCompactionConfig {
                 keep_batches: 0,
                 max_tool_result_chars: 32,
                 min_savings_tokens: 1,
                 ..MicroCompactionConfig::default()
-            },
-        );
+            });
         let prompt = SystemPrompt::default();
         let params = ModelParams::default();
+        let specs = [read_tool_spec()];
 
-        // Turn 1 (epoch 1): 2 user turns so the older tool result is frozen
-        // in `frozen_overrides`, plus 1 image (within max_images = 1).
-        let big_output = "x".repeat(200);
+        // Turn 1 (epoch 1): blob-backed tool output exceeds soft_limit so it is
+        // frozen in `frozen_overrides`, plus 1 image (within max_images = 1).
+        let sha = "ab".repeat(32);
+        let big_output = format!(
+            "{}\n[output truncated: showing 200 of 900 chars; handle blob:{sha}]",
+            "x".repeat(200)
+        );
         let mut messages = vec![
             image_user_message("turn-1"),
             Message::assistant(vec![ContentBlock::tool_call(
@@ -1028,6 +1077,7 @@ mod tests {
                 messages: &messages,
                 system_prompt: &prompt,
                 tools: &[],
+                tool_specs: &specs,
                 params: &params,
                 compaction_attempt: 0,
             })
@@ -1046,6 +1096,7 @@ mod tests {
                 messages: &messages,
                 system_prompt: &prompt,
                 tools: &[],
+                tool_specs: &specs,
                 params: &params,
                 compaction_attempt: 0,
             })
@@ -1061,7 +1112,7 @@ mod tests {
         assert_eq!(second[2], first[2]);
 
         // Turn 3: append plain text. Frozen override from call-1 MUST remain
-        // active (no revert to raw 200-char output, zero unexpected divergence).
+        // active (no revert to raw output, zero unexpected divergence).
         messages.push(Message::assistant(vec![ContentBlock::text("ack-2")]));
         messages.push(Message::user("turn-4"));
         let third = projector
@@ -1069,6 +1120,7 @@ mod tests {
                 messages: &messages,
                 system_prompt: &prompt,
                 tools: &[],
+                tool_specs: &specs,
                 params: &params,
                 compaction_attempt: 0,
             })

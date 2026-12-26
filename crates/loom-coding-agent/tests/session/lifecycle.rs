@@ -292,8 +292,8 @@ async fn compact_forced_summarizes_and_projects() {
     assert!(transcript.contains("[user]\nu1"));
     assert!(transcript.contains("[assistant]\none"));
 
-    let (reason, _events) = run(&mut session, "u3").await;
-    assert_eq!(reason, AgentEndReason::Completed);
+    let (reason, events) = run(&mut session, "u3").await;
+    assert_eq!(reason, AgentEndReason::Completed, "events: {events:?}");
     let requests = provider.requests();
     assert_eq!(requests.len(), 4);
     assert!(
@@ -325,13 +325,14 @@ async fn compact_forced_summarizes_and_projects() {
 async fn run_turn_auto_compacts_before_model_request() {
     let (_dir, workspace) = make_workspace();
     let mut config = test_config();
-    // The projected transcript no longer carries the system prompt, so pick a
-    // window small enough that the four seeded messages exceed the threshold.
-    config.models.get_mut("test-model").unwrap().context_window = Some(4);
+    // Pick a window large enough for S0 (~4_700 tokens) + post-compaction
+    // summary + u3 while small enough that S0 + the two seeded turns exceed
+    // input_limit (6_400).
+    config.models.get_mut("test-model").unwrap().context_window = Some(8_000);
     config.compaction = Some(CompactionSettings {
         reserve_ratio: None,
         keep_turns: Some(1),
-        keep_recent_tokens: None,
+        keep_recent_tokens: Some(0),
     });
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_text("summary text"),
@@ -344,8 +345,8 @@ async fn run_turn_auto_compacts_before_model_request() {
     let store = session.store();
     let id = session.session_id().to_string();
     for message in [
-        Message::user("u1"),
-        Message::assistant_text("a1"),
+        Message::user("u1 ".repeat(2_000)),
+        Message::assistant_text("a1 ".repeat(2_000)),
         Message::user("u2"),
         Message::assistant_text("a2"),
     ] {
@@ -353,8 +354,8 @@ async fn run_turn_auto_compacts_before_model_request() {
     }
     assert_eq!(session.project().unwrap().len(), 4);
 
-    let (reason, _events) = run(&mut session, "u3").await;
-    assert_eq!(reason, AgentEndReason::Completed);
+    let (reason, events) = run(&mut session, "u3").await;
+    assert_eq!(reason, AgentEndReason::Completed, "events: {events:?}");
 
     let loaded = session.load_session().unwrap();
     assert!(

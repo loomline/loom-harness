@@ -58,8 +58,9 @@ pub use config::{
     ToolsSettings, load_config_file, load_config_layers, load_layered_toml, merge_params,
 };
 pub use context::{
-    AntiLoopConfig, AntiLoopHook, ClockFn, CompactedView, ContextReport, ContextReportObserver,
-    DEFAULT_IDLE_CACHE_TTL, DefaultProvenanceFormatter, EpochSwitchReason, PRIORITY_ANTI_LOOP,
+    AnchorState, AntiLoopConfig, AntiLoopHook, ClockFn, CompactedView, ContextReport,
+    ContextReportObserver, DEFAULT_IDLE_CACHE_TTL, DefaultProvenanceFormatter, EpochSwitchReason,
+    EpochUsageAnchor, FrozenOverrideKey, PRIORITY_ANTI_LOOP, ProjectionCommitMiddleware,
     ProjectionLedger, ProvenanceFormatter, RuntimeRequestProjector, S0Evaluation, S3BudgetConfig,
     S3BudgetGate, S3GateStats, deterministic_session_cache_key, priority_for_provenance,
     sha256_hex, system_prompt_digest, tool_definition_digest, tool_schema_digest,

@@ -4,13 +4,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
-use async_trait::async_trait;
 use loom_artifacts::{OutputBudgetConfig, OutputBudgetMiddleware};
 use loom_compaction::CompactionMiddleware;
 use loom_core::{
-    Agent, LoomError, Middleware, ModelCallNext, ModelProvider, ModelRequest, ModelStream,
-    PermissionDecision, PermissionPolicy, PermissionRequest, PromptSection, RetryMiddleware,
-    SystemPrompt, SystemPromptNext, Tool, ToolDefinition, ToolGroup, ToolOrigin,
+    Agent, LoomError, Middleware, ModelProvider, PermissionDecision, PermissionPolicy,
+    PermissionRequest, RetryMiddleware, SystemPrompt, Tool, ToolDefinition, ToolGroup, ToolOrigin,
 };
 use loom_ext::abi::AbiExecutionScope;
 use loom_policy::PolicyEngine;
@@ -18,6 +16,7 @@ use loom_policy::PolicyEngine;
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
 use crate::context::anti_loop::RuntimeAntiLoopHook;
+use crate::context::projector_commit::{ProjectionCommitMiddleware, ProjectorPressureEstimator};
 use crate::context::s3_budget::RuntimeRequestHook;
 use crate::context_files::load_context_files;
 #[cfg(feature = "mcp")]
@@ -30,110 +29,10 @@ use crate::services::SessionServices;
 use crate::tools::{ContextReadTool, ContextSearchTool, ToolOverlayPolicy, overlay_tools};
 
 use super::RuntimeSession;
+use super::capture::{ModelRequestCaptureMiddleware, SystemPromptCaptureMiddleware};
 use super::compaction::RuntimeCompactionHandler;
 use super::hooks::{PromptContext, RuntimeHooks};
 use super::seams::RebuildView;
-
-#[derive(Clone, Default)]
-pub(crate) struct PromptCapture {
-    state: Arc<Mutex<PromptCaptureState>>,
-}
-
-#[derive(Default)]
-struct PromptCaptureState {
-    system_prompt: Option<SystemPrompt>,
-    request_system: Option<Option<String>>,
-    request_tools: Option<Vec<String>>,
-}
-
-pub(crate) struct CapturedPrompt {
-    pub(crate) prompt: String,
-    pub(crate) sections: Vec<PromptSection>,
-    pub(crate) tools: Option<Vec<String>>,
-}
-
-impl PromptCapture {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn reset(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        *state = PromptCaptureState::default();
-    }
-
-    fn set_system_prompt(&self, prompt: SystemPrompt) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.system_prompt = Some(prompt);
-    }
-
-    fn set_request(&self, system: Option<String>, tools: Vec<String>) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.request_system = Some(system);
-        state.request_tools = Some(tools);
-    }
-
-    pub(crate) fn snapshot(&self) -> Option<CapturedPrompt> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let system_prompt = state.system_prompt.clone()?;
-        let prompt = match &state.request_system {
-            Some(Some(system)) => system.clone(),
-            Some(None) => String::new(),
-            None => system_prompt.render(),
-        };
-        Some(CapturedPrompt {
-            prompt,
-            sections: system_prompt.sections,
-            tools: state.request_tools.clone(),
-        })
-    }
-}
-
-/// Outermost middleware: captures the prompt after all `on_system_prompt`
-/// hooks and inner system-prompt middleware have run.
-pub(crate) struct SystemPromptCaptureMiddleware {
-    capture: PromptCapture,
-}
-
-impl SystemPromptCaptureMiddleware {
-    pub(crate) fn new(capture: PromptCapture) -> Self {
-        Self { capture }
-    }
-}
-
-#[async_trait]
-impl Middleware for SystemPromptCaptureMiddleware {
-    async fn system_prompt(
-        &self,
-        prompt: SystemPrompt,
-        next: SystemPromptNext,
-    ) -> Result<SystemPrompt, LoomError> {
-        let prompt = next(prompt).await?;
-        self.capture.set_system_prompt(prompt.clone());
-        Ok(prompt)
-    }
-}
-
-/// Innermost middleware: captures the final request right before the provider
-/// call.
-pub(crate) struct ModelRequestCaptureMiddleware {
-    capture: PromptCapture,
-}
-
-impl ModelRequestCaptureMiddleware {
-    pub(crate) fn new(capture: PromptCapture) -> Self {
-        Self { capture }
-    }
-}
-
-#[async_trait]
-impl Middleware for ModelRequestCaptureMiddleware {
-    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
-        let tools = request.tools.iter().map(|tool| tool.name.clone()).collect();
-        self.capture.set_request(request.system.clone(), tools);
-        next(request).await
-    }
-}
 
 /// Base policy plus optional host overlay.
 pub(crate) struct RuntimePermissionPolicy {
@@ -415,6 +314,9 @@ impl RuntimeSession {
             });
             #[cfg(not(feature = "extensions"))]
             let ext_compaction: Option<()> = None;
+            let pressure_estimator: Arc<dyn loom_compaction::TokenEstimator> = Arc::new(
+                ProjectorPressureEstimator::new(Arc::clone(&self.request_projector)),
+            );
             if let Some(handler) = &self.hook_config.compaction_handler {
                 let wrapped = Arc::new(super::skills::CacheClearingCompactionHandler::new(
                     Arc::clone(handler),
@@ -423,7 +325,11 @@ impl RuntimeSession {
                 layers.push(MiddlewareLayer::new(
                     MiddlewareSlot::Compaction,
                     "compaction",
-                    Arc::new(CompactionMiddleware::new(wrapped).with_hooks(merged_hooks.clone())),
+                    Arc::new(
+                        CompactionMiddleware::new(wrapped)
+                            .with_estimator(Arc::clone(&pressure_estimator))
+                            .with_hooks(merged_hooks.clone()),
+                    ),
                 ));
             } else if let Some(_ext_handler) = ext_compaction {
                 #[cfg(feature = "extensions")]
@@ -444,7 +350,9 @@ impl RuntimeSession {
                         MiddlewareSlot::Compaction,
                         "compaction",
                         Arc::new(
-                            CompactionMiddleware::new(wrapped).with_hooks(merged_hooks.clone()),
+                            CompactionMiddleware::new(wrapped)
+                                .with_estimator(Arc::clone(&pressure_estimator))
+                                .with_hooks(merged_hooks.clone()),
                         ),
                     ));
                 }
@@ -471,6 +379,8 @@ impl RuntimeSession {
                     .with_middlewares(resolver)
                     .with_hooks(merged_hooks.clone())
                     .with_skill_cache(Arc::clone(&self.skill_load_cache))
+                    .with_request_projector(Arc::clone(&self.request_projector))
+                    .with_max_output_tokens(self.config.params.max_tokens.map(|v| v as usize))
                     .with_before_hook(false),
                 );
                 let wrapped = Arc::new(super::skills::CacheClearingCompactionHandler::new(
@@ -480,7 +390,11 @@ impl RuntimeSession {
                 layers.push(MiddlewareLayer::new(
                     MiddlewareSlot::Compaction,
                     "compaction",
-                    Arc::new(CompactionMiddleware::new(wrapped).with_hooks(merged_hooks.clone())),
+                    Arc::new(
+                        CompactionMiddleware::new(wrapped)
+                            .with_estimator(pressure_estimator)
+                            .with_hooks(merged_hooks.clone()),
+                    ),
                 ));
             }
         }
@@ -537,6 +451,9 @@ impl RuntimeSession {
         let effective_catalog = overrides.candidate_catalog.unwrap_or(&self.catalog);
         let effective_resolved = overrides.candidate_resolved.unwrap_or(&self.resolved);
         let effective_provider = overrides.candidate_provider.unwrap_or(&self.provider);
+        let _ = self
+            .config
+            .validated_context_budget(&effective_resolved.info)?;
         let effective_snapshot = candidate_snapshot
             .clone()
             .unwrap_or_else(|| self.resource_snapshot.current());
@@ -885,6 +802,9 @@ impl RuntimeSession {
         mw_registry.add(Arc::new(ModelRequestCaptureMiddleware::new(
             self.prompt_capture.clone(),
         )));
+        mw_registry.add(Arc::new(ProjectionCommitMiddleware::new(Arc::clone(
+            &self.request_projector,
+        ))));
         let mw_report_reader = Arc::new(mw_registry.weak_last_report_reader());
         let hook_summary_reader: crate::context::projector::HookSummaryReader =
             Arc::new(agent_hooks.weak_summary_reader());
@@ -984,11 +904,19 @@ impl RuntimeSession {
                 gen_toolkit.catalog_generation()
             })));
         let compaction_cfg = self.config.compaction_config(&self.resolved.info);
-        let soft_limit = loom_compaction::ContextBudget::new(compaction_cfg.context_window)
-            .with_reserve_ratio(compaction_cfg.reserve_ratio)
-            .soft_limit();
+        let mut budget = loom_compaction::ContextBudget::new(compaction_cfg.context_window)
+            .with_reserve_ratio(compaction_cfg.reserve_ratio);
+        if let Some(max_tokens) = self.config.params.max_tokens {
+            budget = budget.with_max_output_tokens(Some(max_tokens as usize));
+        }
+        let input_limit = budget.input_limit();
+        let soft_limit = budget.soft_limit();
+        self.request_projector
+            .set_input_limit_tokens((input_limit > 0).then_some(input_limit));
         self.request_projector
             .set_soft_limit_tokens((soft_limit > 0).then_some(soft_limit));
+        self.request_projector
+            .set_compaction_middleware_disabled(self.config.is_middleware_disabled("compaction"));
         #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
         let mut next_activated_groups =
             super::activation::normalize_names(prepared.toolkit.active_groups());

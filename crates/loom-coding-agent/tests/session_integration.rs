@@ -570,11 +570,11 @@ async fn compaction_handler_records_first_kept_and_propagates_summarizer_error()
 async fn usage_above_threshold_triggers_pre_turn_compaction() {
     let (_dir, workspace) = make_workspace();
     let mut config = test_config();
-    config.models.get_mut("test-model").unwrap().context_window = Some(100);
+    config.models.get_mut("test-model").unwrap().context_window = Some(8_000);
     config.compaction = Some(CompactionSettings {
         reserve_ratio: None,
         keep_turns: Some(1),
-        keep_recent_tokens: None,
+        keep_recent_tokens: Some(0),
     });
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_text("summary text"),
@@ -598,7 +598,7 @@ async fn usage_above_threshold_triggers_pre_turn_compaction() {
         .append(
             &id,
             EntryKind::Usage {
-                usage: sample_usage(95),
+                usage: sample_usage(7_000),
                 model: Some("test-model".to_string()),
             },
         )

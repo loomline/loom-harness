@@ -438,8 +438,24 @@ impl ProviderModelConfig {
     }
 }
 
+fn deserialize_reserve_ratio<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<f64> = serde::Deserialize::deserialize(deserializer)?;
+    if let Some(ratio) = value
+        && (!ratio.is_finite() || !(0.0..1.0).contains(&ratio))
+    {
+        return Err(serde::de::Error::custom(format!(
+            "compaction.reserve_ratio must be finite and in [0.0, 1.0), got {ratio}"
+        )));
+    }
+    Ok(value)
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CompactionSettings {
+    #[serde(default, deserialize_with = "deserialize_reserve_ratio")]
     pub reserve_ratio: Option<f64>,
     pub keep_turns: Option<usize>,
     pub keep_recent_tokens: Option<usize>,
@@ -645,6 +661,24 @@ impl RuntimeConfig {
                 .and_then(|settings| settings.keep_recent_tokens)
                 .unwrap_or(20_000),
         }
+    }
+
+    /// Derive and validate a [`loom_compaction::ContextBudget`] from this
+    /// config and `info`. Fails closed when `reserve_ratio` is invalid
+    /// (non-finite, `< 0.0`, or `>= 1.0`) or when `output_reserve >=
+    /// context_window` leaves `input_limit == 0`.
+    pub fn validated_context_budget(
+        &self,
+        info: &ModelInfo,
+    ) -> Result<loom_compaction::ContextBudget, LoomError> {
+        let compaction = self.compaction_config(info);
+        let mut budget = loom_compaction::ContextBudget::new(compaction.context_window)
+            .with_reserve_ratio(compaction.reserve_ratio);
+        if let Some(max_tokens) = self.params.max_tokens {
+            budget = budget.with_max_output_tokens(Some(max_tokens as usize));
+        }
+        budget.validate()?;
+        Ok(budget)
     }
 
     /// Raw per-extension config tables passed to the extension host and
