@@ -126,7 +126,26 @@ fn spawn_child_server(
     hooks: Arc<ChildHooks>,
     requests: Arc<Mutex<Vec<BackendRequest>>>,
 ) -> (TestClient, JoinHandle<Result<(), LoomError>>) {
-    let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
+    let config = ServerConfig::new(Arc::new(MemoryBlobStore::default()));
+    serve_connection(config, child_factory(root, hooks, requests))
+}
+
+fn serve_connection(
+    config: ServerConfig,
+    factory: BackendFactory,
+) -> (TestClient, JoinHandle<Result<(), LoomError>>) {
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(server_io);
+    let handle = tokio::spawn(async move { serve(read, write, config, factory).await });
+    (TestClient::new(client_io), handle)
+}
+
+fn child_factory(
+    root: std::path::PathBuf,
+    hooks: Arc<ChildHooks>,
+    requests: Arc<Mutex<Vec<BackendRequest>>>,
+) -> BackendFactory {
+    Arc::new(move |request: BackendRequest| {
         requests.lock().unwrap().push(request.clone());
         let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(root.clone()));
         let session_id = match &request.session_id {
@@ -141,12 +160,7 @@ fn spawn_child_server(
             store,
             hooks: hooks.clone(),
         }))
-    });
-    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-    let (read, write) = tokio::io::split(server_io);
-    let config = ServerConfig::new(Arc::new(MemoryBlobStore::default()));
-    let handle = tokio::spawn(async move { serve(read, write, config, factory).await });
-    (TestClient::new(client_io), handle)
+    })
 }
 
 fn child_event_stream(view: &[SessionEventParams], child_id: &str) -> Vec<SessionEventParams> {
@@ -519,6 +533,55 @@ async fn session_history_reports_forwarded_child_event_cursor() {
     assert!(
         parent_page.get("child_event_cursor").is_none(),
         "parent history has no child event cursor: {parent_page}"
+    );
+}
+
+#[tokio::test]
+async fn session_history_cursor_matches_forwarded_child_seq_on_another_connection() {
+    let dir = TempDir::new().unwrap();
+    let sessions_root = dir.path().join("sessions");
+    let hooks = Arc::new(ChildHooks::default());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let factory = child_factory(sessions_root.clone(), hooks.clone(), requests);
+    let config = ServerConfig::new(Arc::new(MemoryBlobStore::default()));
+    let (mut first, _first_handle) = serve_connection(config.clone(), factory.clone());
+    let (mut second, _second_handle) = serve_connection(config, factory);
+    first.initialize().await;
+    second.initialize().await;
+    let parent_id = first.call("session/create", json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    first
+        .call("session/subscribe", json!({"session_id": parent_id}))
+        .await;
+    // The second connection attaches to the runtime the first one created,
+    // as a reconnecting or additional client does.
+    second
+        .call("session/subscribe", json!({"session_id": parent_id}))
+        .await;
+    let child_id = FileSessionStore::new(sessions_root).create().unwrap().id;
+
+    hooks.emit(&child_id, AgentEvent::AgentStart);
+    hooks.emit(&child_id, AgentEvent::TurnStart { turn: 0 });
+    let seen = second
+        .events_until(|params| {
+            params.session_id == child_id && matches!(params.event, SessionEvent::TurnStart { .. })
+        })
+        .await;
+    let forwarded: Vec<u64> = child_event_stream(&seen, &child_id)
+        .iter()
+        .map(|params| params.seq)
+        .collect();
+    assert_eq!(forwarded, vec![1, 2]);
+
+    let page = second
+        .call("session/history", json!({"session_id": child_id}))
+        .await;
+    assert_eq!(
+        page["child_event_cursor"].as_u64(),
+        Some(2),
+        "history cursor must use the forwarded events' sequence namespace: {page}"
     );
 }
 

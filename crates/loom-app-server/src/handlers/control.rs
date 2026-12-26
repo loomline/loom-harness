@@ -508,7 +508,7 @@ pub(super) async fn session_history(
         .await
         .map_err(|_| RpcError::session_not_found(&params.session_id))?;
     // The persistence + forwarding critical section and this snapshot share
-    // the connection's child-event serializer lock, so history observes each
+    // the server-wide child-event serializer lock, so history observes each
     // child message and its forwarded-event cursor together or not at all.
     let (session, child_event_cursor) = {
         let _serialize = state

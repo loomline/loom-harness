@@ -430,11 +430,13 @@ pub struct SessionTreeResult {
 /// leaf, in chronological order. `next_cursor` is the oldest page entry id
 /// when older projected messages exist and can be passed as `before_entry_id`.
 ///
-/// `child_event_cursor` is the connection's forwarded child-session-event
-/// sequence watermark for this session when child events are forwarded over
-/// the same connection. A child session event whose `seq` is less than or
-/// equal to this cursor is already represented in `messages` and must not be
-/// applied again. Absent when no child events have been forwarded for the
+/// `child_event_cursor` is the server's forwarded child-session-event
+/// sequence watermark for this session: the same per-child sequence stamped on
+/// forwarded child `session/event` notifications on every connection. A
+/// forwarded child event whose `seq` is less than or equal to this cursor is
+/// already represented in `messages` and must not be applied again. The
+/// sequence lives as long as the server process; a client that reconnects
+/// must reload history to reseed it. Absent when no child events have been forwarded for the
 /// session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionHistoryResult {

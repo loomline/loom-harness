@@ -528,11 +528,14 @@ or compacted-away entry fails with `-32602` (`kind: "invalid_request"`).
 projected messages exist and can be passed as `before_entry_id` for the next
 page; it is omitted when the page reaches the start, including pages that
 contain the synthetic compaction summary (which has no `entry_id`). `leaf` is
-omitted when the session has no leaf. `child_event_cursor` is the connection's
-per-child forwarded-event sequence watermark for this session when child
-events are forwarded over the same connection; child `session/event`
-notifications whose `seq` is at or below it are already represented in
-`messages` and must not be applied again. It is omitted when no child events
+omitted when the session has no leaf. `child_event_cursor` is the server's
+per-child forwarded-event sequence watermark for this session: the same
+sequence stamped on forwarded child `session/event` notifications on every
+connection (forwarded events carry the forwarding parent runtime's
+`log_epoch`). Forwarded child events whose `seq` is at or below it are already
+represented in `messages` and must not be applied again. The sequence lives as
+long as the server process, so a client that reconnects must reload child
+history to reseed it. It is omitted when no child events
 have been forwarded for the session. This is a read-only store query that can
 run while a turn or compaction is active and emits no events.
 

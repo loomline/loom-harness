@@ -412,8 +412,8 @@ impl RuntimeShared {
         }
     }
 
-    /// Shares the connection's per-child forwarded-event sequence map so
-    /// `session/history` and every runtime on the connection observe the same
+    /// Shares the server-wide per-child forwarded-event sequence map so
+    /// `session/history` on any connection and every runtime observe the same
     /// cursor watermark.
     pub(crate) fn with_child_event_seqs(
         mut self,
@@ -425,7 +425,7 @@ impl RuntimeShared {
 
     /// Assigns the next per-child forwarded-event sequence synchronously and
     /// builds the notification params without sending it yet. Callers run this
-    /// under the connection's child-event serializer lock together with the
+    /// under the server-wide child-event serializer lock together with the
     /// message persistence it covers, so a `session/history` snapshot cannot
     /// observe the message without the cursor or vice versa.
     pub fn prepare_child_event(

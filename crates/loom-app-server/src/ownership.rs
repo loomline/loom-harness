@@ -90,6 +90,14 @@ pub struct SessionOwnershipRegistry {
     deleting_sessions: AsyncMutex<HashSet<String>>,
     subscribers: StdMutex<HashMap<String, HashMap<u64, SubscriberHandle>>>,
     next_subscriber_id: AtomicU64,
+    /// Per-child forwarded-event sequence watermarks. Server-level because a
+    /// parent runtime outlives the connection that created it and fans its
+    /// forwarded child events out to every subscribed connection, so
+    /// `session/history` on any connection must read the same namespace.
+    child_event_seqs: Arc<StdMutex<HashMap<String, u64>>>,
+    /// Serializes child-event persistence/forwarding with `session/history`
+    /// snapshots across every connection sharing this registry.
+    child_event_sync: Arc<StdMutex<()>>,
 }
 
 impl Default for SessionOwnershipRegistry {
@@ -106,7 +114,19 @@ impl SessionOwnershipRegistry {
             deleting_sessions: AsyncMutex::new(HashSet::new()),
             subscribers: StdMutex::new(HashMap::new()),
             next_subscriber_id: AtomicU64::new(1),
+            child_event_seqs: Arc::new(StdMutex::new(HashMap::new())),
+            child_event_sync: Arc::new(StdMutex::new(())),
         }
+    }
+
+    /// Shared forwarded child-event sequence map (see the field docs).
+    pub(crate) fn child_event_seqs(&self) -> Arc<StdMutex<HashMap<String, u64>>> {
+        self.child_event_seqs.clone()
+    }
+
+    /// Shared child-event serializer lock (see the field docs).
+    pub(crate) fn child_event_sync(&self) -> Arc<StdMutex<()>> {
+        self.child_event_sync.clone()
     }
 
     pub async fn lock_owners(

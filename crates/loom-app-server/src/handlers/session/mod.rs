@@ -178,7 +178,7 @@ async fn create_runtime(
     let translators = Arc::new(StdMutex::new(HashMap::<String, Translator>::new()));
     {
         let mut backend = runtime.backend.lock().await;
-        backend.set_child_event_serializer(Arc::new(ConnectionChildEventSerializer {
+        backend.set_child_event_serializer(Arc::new(SharedChildEventSerializer {
             lock: state.child_event_sync.clone(),
         }));
         let sink_translators = Arc::clone(&translators);
@@ -244,11 +244,11 @@ async fn create_runtime(
     Ok(runtime)
 }
 
-struct ConnectionChildEventSerializer {
+struct SharedChildEventSerializer {
     lock: Arc<StdMutex<()>>,
 }
 
-impl ChildEventSerializer for ConnectionChildEventSerializer {
+impl ChildEventSerializer for SharedChildEventSerializer {
     fn serialize(&self, run: &mut dyn FnMut()) {
         let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
         run();

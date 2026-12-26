@@ -304,11 +304,12 @@ pub struct ConnectionState {
     /// Client extension-UI capability and pending request registry shared by
     /// all runtimes on this connection.
     pub extension_ui: Arc<ExtensionUiShared>,
-    /// Per-child forwarded-event sequence watermarks shared by all runtimes on
-    /// this connection.
+    /// Per-child forwarded-event sequence watermarks, shared server-wide via
+    /// the ownership registry.
     pub(crate) child_event_seqs: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     /// Serializes child-event persistence/forwarding with `session/history`
-    /// snapshots so messages and forwarded-event cursors are observed together.
+    /// snapshots so messages and forwarded-event cursors are observed
+    /// together; shared server-wide via the ownership registry.
     pub(crate) child_event_sync: Arc<std::sync::Mutex<()>>,
     /// Registered JSON-RPC method handlers: built-ins plus host-provided
     /// custom registrations.
@@ -328,6 +329,8 @@ impl ConnectionState {
     ) -> Self {
         let outbound_close = CancellationToken::new();
         let ownership = config.ownership.clone();
+        let child_event_seqs = ownership.child_event_seqs();
+        let child_event_sync = ownership.child_event_sync();
         let extension_ui = Arc::new(
             ExtensionUiShared::new(
                 outbound.clone(),
@@ -347,8 +350,8 @@ impl ConnectionState {
             searches: std::sync::Mutex::new(HashMap::new()),
             next_search_id: AtomicU64::new(0),
             extension_ui,
-            child_event_seqs: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            child_event_sync: Arc::new(std::sync::Mutex::new(())),
+            child_event_seqs,
+            child_event_sync,
             method_handlers,
             initialized: AtomicBool::new(false),
             outbound_close,
