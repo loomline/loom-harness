@@ -36,6 +36,18 @@
 //! | `FileSearch` / `FileSearchCancel` | `files/search` / `files/search/cancel` spawned concurrently | `RpcOutcome::FileSearch` / `RpcOutcome::FileSearchCancelled` |
 //! | `OpenExternalEditor` | restore terminal, run external editor, re-enter, apply result | none |
 //! | `Suspend` / `Quit` | terminal lifecycle owned by the runner | none |
+//!
+//! Scheduling: `Cancel`, `CancelSession`, `ResolveInteraction`, and
+//! `ExtensionUiResolve` must never wait behind another request, because a
+//! pending request (for example `command/run` awaiting an extension UI
+//! answer) may be blocked on them. Other app-server effects of one state run
+//! one at a time in emission order, so their outcomes keep that order; only
+//! the control outcomes above may interleave out of order, and their handlers
+//! touch only still-pending state or report errors. A request queued before a
+//! session switch can still complete after it, so session-scoped outcomes
+//! (`CommandRun`, `Commands`, `History`, `Tree`, `SwitchLeaf`, and snapshot
+//! loads) identify their session and [`AppState::apply_rpc`] drops them once
+//! that session is no longer current.
 
 mod artifact_modal;
 mod board_modal;

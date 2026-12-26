@@ -45,6 +45,7 @@ impl Runner<'_> {
         let connection_id = self.shell.tabs[index].connection_id.clone();
         let session_id = self.shell.tabs[index].state.session_id.clone();
         self.shell.remove_tab(tab_id);
+        self.effects.close_lane(tab_id);
         let (cancel, wait_on_busy) = match choice {
             Some(CloseTabChoice::CancelRunAndClose) => (busy, true),
             Some(CloseTabChoice::LeaveRunning) => (false, false),
@@ -436,7 +437,7 @@ impl Runner<'_> {
     }
 
     fn send_effect(
-        &self,
+        &mut self,
         tab_id: u64,
         connection_id: String,
         session_id: String,
@@ -449,14 +450,13 @@ impl Runner<'_> {
                 .send(OutcomeEnvelope { tab_id, outcome })
                 .map_err(|_| TuiError::terminal("effect worker stopped"));
         }
-        self.effect_tx
-            .send(EffectRequest {
-                tab_id,
-                connection_id,
-                session_id,
-                effect,
-            })
-            .map_err(|_| TuiError::terminal("effect worker stopped"))
+        self.effects.submit(EffectRequest {
+            tab_id,
+            connection_id,
+            session_id,
+            effect,
+        });
+        Ok(())
     }
 
     fn spawn_search_effect(&mut self, tab_id: u64, connection_id: &str, effect: Effect) {

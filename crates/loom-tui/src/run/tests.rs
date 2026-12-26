@@ -341,7 +341,7 @@ async fn attach_file_read_failure_reports_transport_error_without_server_call() 
     }
 }
 
-struct Peer {
+pub(in crate::run) struct Peer {
     reader: BufReader<ReadHalf<DuplexStream>>,
     writer: WriteHalf<DuplexStream>,
 }
@@ -355,7 +355,7 @@ impl Peer {
         }
     }
 
-    async fn read_line(&mut self) -> Option<Value> {
+    pub(in crate::run) async fn read_line(&mut self) -> Option<Value> {
         let frame = read_frame(&mut self.reader, 4 * 1024 * 1024)
             .await
             .expect("frame read")?;
@@ -363,7 +363,7 @@ impl Peer {
         Some(serde_json::from_str(line).expect("json frame"))
     }
 
-    async fn send(&mut self, value: &Value) {
+    pub(in crate::run) async fn send(&mut self, value: &Value) {
         let line = serde_json::to_string(value).expect("serialize frame");
         write_frame(&mut self.writer, &line)
             .await
@@ -371,7 +371,7 @@ impl Peer {
     }
 }
 
-async fn connect_pair() -> (AppClient, EventStream, Peer) {
+pub(in crate::run) async fn connect_pair() -> (AppClient, EventStream, Peer) {
     let (client_io, peer_io) = tokio::io::duplex(1024 * 1024);
     let (client, events) = connect_stream(client_io, ClientConfig::new("test-client", "0.4.0"))
         .await
@@ -512,7 +512,7 @@ async fn file_search_and_cancel_spawn_concurrently() {
     );
 
     // Both requests must reach the peer before either response is written; a
-    // cancel sent through the sequential effect worker would stay queued.
+    // cancel queued behind the search on a serial effect lane would stay unsent.
     let mut seen = std::collections::HashMap::new();
     for _ in 0..2 {
         let request = timeout(Duration::from_secs(5), peer.read_line())

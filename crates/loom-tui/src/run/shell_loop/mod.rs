@@ -1,6 +1,9 @@
 //! Event loop for the multi-tab shell runner.
 
 mod dispatch;
+mod scheduler;
+#[cfg(test)]
+mod scheduler_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -25,11 +28,11 @@ use crate::mouse::MouseSettings;
 use crate::term::TerminalSession;
 use crate::theme::Theme;
 
-use super::effects::execute_effect;
 use super::shell::{Shell, ShellEventResult, TabEffects, UnsubscribeOutcome};
 use super::{
     FRAME_INTERVAL, RunOptions, TICK_INTERVAL, WORKER_SHUTDOWN_TIMEOUT, drain_copy_requests,
 };
+use scheduler::EffectScheduler;
 
 pub(super) struct EffectRequest {
     pub(super) tab_id: u64,
@@ -69,35 +72,6 @@ pub(crate) enum ShellOutcome {
     Unsubscribe(UnsubscribeOutcome),
     Reconnected(ReconnectedOutcome),
     Resubscribed(Box<ResubscribeOutcome>),
-}
-
-async fn effect_worker(
-    clients: Arc<RwLock<HashMap<String, AppClient>>>,
-    mut rx: mpsc::UnboundedReceiver<EffectRequest>,
-    tx: mpsc::UnboundedSender<OutcomeEnvelope>,
-) {
-    while let Some(request) = rx.recv().await {
-        let client = clients.read().await.get(&request.connection_id).cloned();
-        let outcome = match client {
-            Some(client) => execute_effect(request.effect, &client, &request.session_id).await,
-            None => RpcOutcome::Error {
-                context: "effect",
-                error: ClientError::Protocol(format!(
-                    "connection unavailable: {}",
-                    request.connection_id
-                )),
-            },
-        };
-        if tx
-            .send(OutcomeEnvelope {
-                tab_id: request.tab_id,
-                outcome,
-            })
-            .is_err()
-        {
-            break;
-        }
-    }
 }
 
 pub(super) async fn forward_connection_events(
@@ -141,7 +115,6 @@ pub(crate) async fn run_shell_loop(
     streams: Vec<(String, ClientEventStream)>,
 ) -> Result<(), TuiError> {
     let (rpc_tx, rpc_rx) = mpsc::unbounded_channel::<OutcomeEnvelope>();
-    let (effect_tx, effect_rx) = mpsc::unbounded_channel::<EffectRequest>();
     let (shell_tx, shell_rx) = mpsc::unbounded_channel::<ShellOutcome>();
     let (event_tx, event_rx) = mpsc::unbounded_channel::<(String, ClientEvent)>();
 
@@ -152,7 +125,7 @@ pub(crate) async fn run_shell_loop(
             .map(|connection| (connection.id.clone(), connection.client.clone()))
             .collect(),
     ));
-    let mut worker = tokio::spawn(effect_worker(clients.clone(), effect_rx, rpc_tx.clone()));
+    let effects = EffectScheduler::new(clients.clone(), rpc_tx.clone());
 
     let mut forwarders = JoinSet::new();
     for (connection_id, mut stream) in streams {
@@ -169,7 +142,7 @@ pub(crate) async fn run_shell_loop(
         shell,
         options,
         mouse_settings,
-        effect_tx,
+        effects,
         rpc_rx,
         outcome_tx: rpc_tx,
         shell_tx,
@@ -202,15 +175,8 @@ pub(crate) async fn run_shell_loop(
     abort_tasks(&mut runner.open_tasks).await;
     abort_tasks(&mut runner.unsubscribe_tasks).await;
     abort_tasks(&mut runner.forwarders).await;
-    drop(runner);
-
-    if tokio::time::timeout(WORKER_SHUTDOWN_TIMEOUT, &mut worker)
-        .await
-        .is_err()
-    {
-        worker.abort();
-        let _ = worker.await;
-    }
+    let effects = runner.into_effects();
+    effects.shutdown(WORKER_SHUTDOWN_TIMEOUT).await;
     result
 }
 
@@ -267,7 +233,7 @@ pub(super) struct Runner<'a> {
     pub(super) shell: Shell,
     pub(super) options: RunOptions,
     pub(super) mouse_settings: MouseSettings,
-    pub(super) effect_tx: mpsc::UnboundedSender<EffectRequest>,
+    pub(super) effects: EffectScheduler,
     pub(super) rpc_rx: mpsc::UnboundedReceiver<OutcomeEnvelope>,
     pub(super) outcome_tx: mpsc::UnboundedSender<OutcomeEnvelope>,
     pub(super) shell_tx: mpsc::UnboundedSender<ShellOutcome>,
@@ -292,6 +258,12 @@ pub(super) struct Runner<'a> {
 }
 
 impl Runner<'_> {
+    /// Release the terminal borrow and every runner channel, keeping only the
+    /// effect scheduler for a bounded shutdown.
+    fn into_effects(self) -> EffectScheduler {
+        self.effects
+    }
+
     async fn run(&mut self) -> Result<(), TuiError> {
         let mut ticker = interval_at(tokio::time::Instant::now() + TICK_INTERVAL, TICK_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -332,6 +304,7 @@ impl Runner<'_> {
                     }
                 }
                 Some(_) = self.search_tasks.join_next(), if !self.search_tasks.is_empty() => {}
+                Some(_) = self.effects.join_next(), if self.effects.has_tasks() => {}
                 _ = wait_for_frame(frame_target) => {}
                 _ = ticker.tick() => self.handle_tick()?,
             }

@@ -471,7 +471,7 @@ pub(crate) fn copy_status_hint(outcome: ControlOutcome) -> &'static str {
 }
 
 /// Spawn a file-search or cancel effect concurrently so cancels never queue
-/// behind an in-flight search on the sequential mutation worker.
+/// behind an in-flight search on a per-tab effect lane.
 #[cfg(test)]
 fn spawn_file_search_effect(
     effect: Effect,

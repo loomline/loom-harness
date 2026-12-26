@@ -1,0 +1,209 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use loom_app_client::{AppClient, EventStream, ExtensionUiAction};
+use loom_protocol::{PromptContent, StreamingBehavior};
+use serde_json::{Value, json};
+use tokio::sync::{RwLock, mpsc};
+use tokio::time::timeout;
+
+use super::scheduler::EffectScheduler;
+use super::{EffectRequest, OutcomeEnvelope};
+use crate::app::{Effect, RpcOutcome};
+use crate::run::tests::{Peer, connect_pair};
+
+const CONNECTION: &str = "c1";
+
+struct Fixture {
+    scheduler: EffectScheduler,
+    outcomes: mpsc::UnboundedReceiver<OutcomeEnvelope>,
+    peer: Peer,
+    _events: EventStream,
+    _client: AppClient,
+}
+
+async fn fixture() -> Fixture {
+    let (client, events, peer) = connect_pair().await;
+    let clients = Arc::new(RwLock::new(HashMap::from([(
+        CONNECTION.to_string(),
+        client.clone(),
+    )])));
+    let (tx, outcomes) = mpsc::unbounded_channel();
+    Fixture {
+        scheduler: EffectScheduler::new(clients, tx),
+        outcomes,
+        peer,
+        _events: events,
+        _client: client,
+    }
+}
+
+fn request(tab_id: u64, session_id: &str, effect: Effect) -> EffectRequest {
+    EffectRequest {
+        tab_id,
+        connection_id: CONNECTION.to_string(),
+        session_id: session_id.to_string(),
+        effect,
+    }
+}
+
+fn prompt(text: &str) -> Effect {
+    Effect::Prompt {
+        content: vec![PromptContent::Text {
+            text: text.to_string(),
+        }],
+        behavior: StreamingBehavior::FollowUp,
+    }
+}
+
+async fn next_request(peer: &mut Peer) -> Value {
+    timeout(Duration::from_secs(5), peer.read_line())
+        .await
+        .expect("request was not sent while another request is pending")
+        .expect("request frame")
+}
+
+async fn assert_no_request(peer: &mut Peer) {
+    if let Ok(frame) = timeout(Duration::from_millis(200), peer.read_line()).await {
+        panic!("unexpected request while the lane is busy: {frame:?}");
+    }
+}
+
+async fn reply(peer: &mut Peer, request: &Value, result: Value) {
+    peer.send(&json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+        .await;
+}
+
+async fn next_outcome(outcomes: &mut mpsc::UnboundedReceiver<OutcomeEnvelope>) -> OutcomeEnvelope {
+    timeout(Duration::from_secs(5), outcomes.recv())
+        .await
+        .expect("outcome timeout")
+        .expect("outcome")
+}
+
+#[tokio::test]
+async fn extension_ui_resolve_is_sent_while_command_run_awaits_it() {
+    let mut fx = fixture().await;
+    fx.scheduler.submit(request(
+        1,
+        "s1",
+        Effect::RunCommand {
+            name: "pick".to_string(),
+            arguments: String::new(),
+        },
+    ));
+    let run = next_request(&mut fx.peer).await;
+    assert_eq!(run["method"], "command/run");
+
+    // The server holds command/run open until the extension UI answer
+    // arrives; the resolve must reach the wire while it is still pending.
+    fx.scheduler.submit(request(
+        1,
+        "s1",
+        Effect::ExtensionUiResolve {
+            session_id: "s1".to_string(),
+            request_id: "ui-1".to_string(),
+            action: ExtensionUiAction::Submitted,
+            values: BTreeMap::new(),
+        },
+    ));
+    let resolve = next_request(&mut fx.peer).await;
+    assert_eq!(resolve["method"], "extension/ui/resolve");
+    assert_eq!(resolve["params"]["request_id"], "ui-1");
+
+    reply(
+        &mut fx.peer,
+        &resolve,
+        json!({"request_id": "ui-1", "resolved": true}),
+    )
+    .await;
+    reply(&mut fx.peer, &run, json!({"output": "picked"})).await;
+
+    let mut resolved = false;
+    let mut ran = false;
+    for _ in 0..2 {
+        let envelope = next_outcome(&mut fx.outcomes).await;
+        assert_eq!(envelope.tab_id, 1);
+        match envelope.outcome {
+            RpcOutcome::ExtensionUiResolved { result, .. } => {
+                assert!(matches!(result, Ok(ack) if ack.resolved));
+                resolved = true;
+            }
+            RpcOutcome::CommandRun {
+                session_id,
+                name,
+                result,
+            } => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(name, "pick");
+                assert_eq!(result.expect("command result").output, "picked");
+                ran = true;
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    assert!(resolved && ran);
+}
+
+#[tokio::test]
+async fn other_tab_effects_are_not_blocked_by_slow_request() {
+    let mut fx = fixture().await;
+    fx.scheduler.submit(request(1, "s1", Effect::Compact));
+    let compact = next_request(&mut fx.peer).await;
+    assert_eq!(compact["method"], "session/compact");
+
+    fx.scheduler.submit(request(2, "s2", Effect::Cancel));
+    let cancel = next_request(&mut fx.peer).await;
+    assert_eq!(cancel["method"], "session/cancel");
+    assert_eq!(cancel["params"]["session_id"], "s2");
+
+    fx.scheduler.submit(request(2, "s2", prompt("hello")));
+    let prompt = next_request(&mut fx.peer).await;
+    assert_eq!(prompt["method"], "session/prompt");
+    assert_eq!(prompt["params"]["session_id"], "s2");
+
+    reply(
+        &mut fx.peer,
+        &prompt,
+        json!({"turn_id": "t1", "queued": false}),
+    )
+    .await;
+    let envelope = next_outcome(&mut fx.outcomes).await;
+    assert_eq!(envelope.tab_id, 2);
+    assert!(matches!(envelope.outcome, RpcOutcome::Prompt(Ok(_))));
+}
+
+#[tokio::test]
+async fn same_tab_effects_run_in_submission_order() {
+    let mut fx = fixture().await;
+    fx.scheduler.submit(request(1, "s1", prompt("first")));
+    fx.scheduler.submit(request(1, "s1", prompt("second")));
+
+    let first = next_request(&mut fx.peer).await;
+    assert_eq!(first["params"]["content"][0]["text"], "first");
+    assert_no_request(&mut fx.peer).await;
+
+    reply(&mut fx.peer, &first, json!({"queued": false})).await;
+    let second = next_request(&mut fx.peer).await;
+    assert_eq!(second["params"]["content"][0]["text"], "second");
+    reply(&mut fx.peer, &second, json!({"queued": true})).await;
+
+    for _ in 0..2 {
+        let envelope = next_outcome(&mut fx.outcomes).await;
+        assert!(matches!(envelope.outcome, RpcOutcome::Prompt(Ok(_))));
+    }
+}
+
+#[tokio::test]
+async fn closed_lane_still_completes_queued_request() {
+    let mut fx = fixture().await;
+    fx.scheduler.submit(request(1, "s1", prompt("queued")));
+    fx.scheduler.close_lane(1);
+    let sent = next_request(&mut fx.peer).await;
+    assert_eq!(sent["method"], "session/prompt");
+    reply(&mut fx.peer, &sent, json!({"queued": false})).await;
+    let envelope = next_outcome(&mut fx.outcomes).await;
+    assert_eq!(envelope.tab_id, 1);
+    fx.scheduler.shutdown(Duration::from_secs(5)).await;
+}
