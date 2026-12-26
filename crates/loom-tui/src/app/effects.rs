@@ -120,7 +120,8 @@ pub enum Effect {
     /// [`RpcOutcome::Reloaded`].
     ReloadTranscript,
     /// Load the current session and refresh metadata, usage, context, and fork
-    /// choices while keeping the transcript. Report [`RpcOutcome::Refreshed`].
+    /// choices while keeping the transcript and durable event cursor. Report
+    /// [`RpcOutcome::Refreshed`].
     RefreshSnapshot,
     /// Reload the current session's slash-command list via `command/list`.
     /// Report [`RpcOutcome::Commands`].

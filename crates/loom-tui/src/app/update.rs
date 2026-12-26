@@ -307,10 +307,10 @@ impl AppState {
                     self.set_themes(snapshot.themes.clone());
                     let item_renderers = self.transcript.item_renderers().clone();
                     self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
-                    match self.cursor.as_mut() {
-                        Some(cursor) => cursor.adopt_snapshot(snapshot),
-                        None => self.cursor = Some(SessionCursor::from_snapshot(snapshot)),
-                    }
+                    // Metadata-only refresh keeps the local transcript and
+                    // pending interactions; advancing the durable cursor to
+                    // snapshot.seq here would drop still-arriving events as
+                    // duplicates and skip them on reconnect.
                 }
                 Vec::new()
             }

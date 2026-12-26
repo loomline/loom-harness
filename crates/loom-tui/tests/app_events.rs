@@ -550,3 +550,76 @@ fn snapshot_pending_interactions_queue_in_fifo_order() {
     assert_eq!(state.interaction_queue_position("int-a"), Some((2, 2)));
     assert!(matches!(state.modals.top(), Some(Modal::Approval { .. })));
 }
+
+#[test]
+fn refreshed_after_agent_end_keeps_event_cursor_for_late_durable_events() {
+    use loom_app_client::SessionLoadResult;
+    use loom_tui::RpcOutcome;
+
+    let mut state = new_state();
+    assert!(
+        state
+            .handle_session_event(&event(11, SessionEvent::AgentStart))
+            .is_empty()
+    );
+    assert_eq!(
+        state.handle_session_event(&event(
+            12,
+            SessionEvent::AgentEnd {
+                reason: loom_app_client::AgentEndReason::Completed,
+            },
+        )),
+        vec![Effect::RefreshSnapshot]
+    );
+    assert_eq!(state.cursor().unwrap().seq, 12);
+
+    // Snapshot observed at seq 14 returns before the seq 13/14 event
+    // notifications arrive; refresh keeps transcript/pending local state.
+    let mut snap = snapshot();
+    snap.seq = 14;
+    snap.info.model = Some("refreshed-model".to_string());
+    snap.messages = vec![entry("e13", assistant_message("late reply"))];
+    snap.pending_interactions = vec![approval("int-late")];
+    state.apply_rpc(RpcOutcome::Refreshed(Ok(SessionLoadResult {
+        snapshot: snap,
+    })));
+
+    assert_eq!(state.info.model.as_deref(), Some("refreshed-model"));
+    assert_eq!(
+        state.cursor().unwrap().seq,
+        12,
+        "metadata-only refresh must not advance the event cursor"
+    );
+    assert_eq!(state.cursor().unwrap().subscribe().after_seq, Some(12));
+    assert_eq!(state.cursor().unwrap().resume().after_seq, 12);
+
+    // Late durable notifications arriving via another delivery path still apply.
+    assert!(
+        state
+            .handle_session_event(&event(
+                13,
+                SessionEvent::MessageEnd {
+                    message_id: "m-late".to_string(),
+                    message: assistant_message("late reply"),
+                    context: None,
+                },
+            ))
+            .is_empty()
+    );
+    assert!(
+        state
+            .handle_session_event(&event(
+                14,
+                SessionEvent::InteractionPending {
+                    interaction: approval("int-late"),
+                },
+            ))
+            .is_empty()
+    );
+
+    assert_eq!(state.cursor().unwrap().seq, 14);
+    assert!(render(&mut state).contains("late reply"));
+    assert!(state.modals.has_interaction("int-late"));
+    assert!(state.pending.get("int-late").is_some());
+    assert_eq!(state.cursor().unwrap().subscribe().after_seq, Some(14));
+}
