@@ -898,10 +898,10 @@ impl Transcript {
             }
             let cell_start = total;
             total += len;
-            if let Some(target) = self.pending_scroll
+            if let Some(target) = self.pending_scroll.as_ref()
                 && cell.id() == target.cell_id
             {
-                let row = cell_start + target.line_index.min(len - 1);
+                let row = cell_start + target.resolve_line(cell.cached_lines());
                 target_row = Some(if target.before {
                     row.saturating_sub(1)
                 } else {

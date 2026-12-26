@@ -19,6 +19,7 @@ pub use items::{TranscriptItem, TranscriptItemRenderer, TranscriptItemRendererRe
 pub use view::TranscriptRow;
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use loom_app_client::{ContentBlock, MediaKind, Message, Role};
 use loom_protocol::ui_descriptors::{UiRenderDescriptor, UiRenderKind};
@@ -57,14 +58,55 @@ struct Viewport {
     total: usize,
 }
 
+static NEXT_TRANSCRIPT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_TRANSCRIPT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// How a [`ScrollTarget`] locates its destination row once cell lines are
+/// rendered at the active viewport width and render options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ScrollLineHint {
+    Line(usize),
+    SearchMatch {
+        query: String,
+        case_sensitive: bool,
+        ordinal_in_cell: usize,
+        fallback_line: usize,
+    },
+}
+
 /// Requested viewport adjustment resolved on the next render once cell rows
 /// are known for the current width and render options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ScrollTarget {
     pub(super) cell_id: CellId,
-    pub(super) line_index: usize,
+    pub(super) hint: ScrollLineHint,
     pub(super) center: bool,
     pub(super) before: bool,
+}
+
+impl ScrollTarget {
+    pub(super) fn resolve_line(&self, lines: &[ratatui::text::Line<'_>]) -> usize {
+        let max_line = lines.len().saturating_sub(1);
+        let line_index = match &self.hint {
+            ScrollLineHint::Line(index) => *index,
+            ScrollLineHint::SearchMatch {
+                query,
+                case_sensitive,
+                ordinal_in_cell,
+                fallback_line,
+            } => crate::view::search::rendered_match_line(
+                lines,
+                query,
+                *case_sensitive,
+                *ordinal_in_cell,
+            )
+            .unwrap_or(*fallback_line),
+        };
+        line_index.min(max_line)
+    }
 }
 
 /// Ordered transcript cells plus streaming and viewport scroll state.
@@ -104,7 +146,7 @@ impl Transcript {
             top: 0,
             unseen_output: false,
             viewport: Viewport::default(),
-            generation: 0,
+            generation: next_generation(),
             pending_scroll: None,
             top_anchor: None,
             render_descriptors: BTreeMap::new(),
@@ -244,14 +286,15 @@ impl Transcript {
         self.viewport.total = 0;
         self.pending_scroll = None;
         self.top_anchor = None;
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = next_generation();
         for entry in &snapshot.messages {
             self.push_snapshot_message(&entry.message);
         }
     }
 
-    /// Monotonic counter incremented whenever the transcript is replaced from
-    /// a snapshot; inline rendering starts a new scrollback segment on change.
+    /// Globally unique monotonic id assigned to each transcript and refreshed
+    /// whenever replaced from a snapshot; inline rendering starts a new
+    /// scrollback segment on change.
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -505,7 +548,36 @@ impl Transcript {
         self.follow = false;
         self.pending_scroll = Some(ScrollTarget {
             cell_id,
-            line_index,
+            hint: ScrollLineHint::Line(line_index),
+            center: true,
+            before: false,
+        });
+    }
+
+    /// Scroll so the `ordinal_in_cell`-th rendered occurrence of `query` within
+    /// `cell_id` is visible on the next render, leaving follow mode.
+    ///
+    /// Resolution runs inside rendering after the cell's lines are wrapped and
+    /// formatted for the current width, theme, and render options. When the
+    /// match is hidden (for example in collapsed tool output) or spans a wrap
+    /// boundary, `fallback_line` is used and clamped to the rendered row count.
+    pub(crate) fn scroll_to_cell_match(
+        &mut self,
+        cell_id: CellId,
+        query: String,
+        case_sensitive: bool,
+        ordinal_in_cell: usize,
+        fallback_line: usize,
+    ) {
+        self.follow = false;
+        self.pending_scroll = Some(ScrollTarget {
+            cell_id,
+            hint: ScrollLineHint::SearchMatch {
+                query,
+                case_sensitive,
+                ordinal_in_cell,
+                fallback_line,
+            },
             center: true,
             before: false,
         });

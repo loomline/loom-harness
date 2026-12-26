@@ -123,6 +123,29 @@ pub(crate) fn highlight_rows(rows: &mut [TranscriptRow], state: &AppState, theme
     }
 }
 
+/// Locate the rendered line index containing the `ordinal_in_cell`-th visible
+/// match of `query` within a cell's rendered lines.
+///
+/// Returns `None` when the match is hidden (for example in collapsed tool
+/// output or hidden thinking) or spans a line-wrap boundary.
+pub(crate) fn rendered_match_line(
+    lines: &[Line<'_>],
+    query: &str,
+    case_sensitive: bool,
+    ordinal_in_cell: usize,
+) -> Option<usize> {
+    let mut seen = 0usize;
+    for (index, line) in lines.iter().enumerate() {
+        let text = line_text(line);
+        let count = find_match_ranges(&text, query, case_sensitive).len();
+        if ordinal_in_cell < seen + count {
+            return Some(index);
+        }
+        seen += count;
+    }
+    None
+}
+
 fn line_text(line: &Line<'_>) -> String {
     let mut text = String::new();
     for span in &line.spans {

@@ -19,7 +19,7 @@ mod modal;
 mod palette;
 mod pickers;
 mod scene;
-mod search;
+pub(crate) mod search;
 mod selection;
 pub(crate) mod side_panel;
 mod subsession_modal;

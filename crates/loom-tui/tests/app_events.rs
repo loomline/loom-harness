@@ -329,8 +329,36 @@ fn compaction_activity_lifecycle() {
             context: None,
         },
     ));
-    assert_eq!(state.context, None);
-    assert_eq!(state.info.context, None);
+    assert_eq!(state.context, Some(context(50, 1000)));
+    assert_eq!(state.info.context, Some(context(50, 1000)));
+}
+
+#[test]
+fn compaction_end_without_context_preserves_existing_context() {
+    let mut state = new_state();
+    state.handle_session_event(&event(
+        11,
+        SessionEvent::MessageEnd {
+            message_id: "m1".to_string(),
+            message: assistant_message("hi"),
+            context: Some(context(750, 1000)),
+        },
+    ));
+    assert_eq!(state.context, Some(context(750, 1000)));
+
+    state.handle_session_event(&event(
+        12,
+        SessionEvent::CompactionEnd {
+            trigger: CompactionTrigger::Threshold {
+                estimated_tokens: 750,
+            },
+            outcome: CompactionOutcome::Compacted,
+            error: None,
+            context: None,
+        },
+    ));
+    assert_eq!(state.context, Some(context(750, 1000)));
+    assert_eq!(state.info.context, Some(context(750, 1000)));
 }
 
 #[test]

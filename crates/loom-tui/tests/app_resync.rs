@@ -237,3 +237,74 @@ fn side_panel_ignores_events_outside_the_forwarded_child_stream() {
         .len();
     assert_eq!(cells, 2, "history + forwarded live only");
 }
+
+struct PrefixItemRenderer;
+
+impl loom_tui::TranscriptItemRenderer for PrefixItemRenderer {
+    fn classify(&self, message: &Message) -> Option<loom_tui::TranscriptItem> {
+        let text = message.content.iter().find_map(|block| match block {
+            loom_app_client::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })?;
+        let body = text.strip_prefix("[custom] ")?;
+        Some(loom_tui::TranscriptItem {
+            custom_type: "custom".to_string(),
+            header: "custom header".to_string(),
+            meta: Vec::new(),
+            text: body.to_string(),
+            child_session_id: None,
+        })
+    }
+}
+
+#[test]
+fn open_resync_and_reload_classify_snapshot_with_item_renderers() {
+    let mut item_renderers = loom_tui::TranscriptItemRendererRegistry::new();
+    item_renderers.register(std::sync::Arc::new(PrefixItemRenderer));
+    let mut state = new_state();
+    state.set_item_renderers(item_renderers);
+
+    let custom_snapshot = |seq: u64, body: &str| {
+        let mut snap = snapshot_with(vec![entry("u1", user_message(&format!("[custom] {body}")))]);
+        snap.seq = seq;
+        snap
+    };
+
+    state.apply_rpc(RpcOutcome::Opened(Ok(loom_tui::OpenedSession {
+        session_id: SESSION.to_string(),
+        snapshot: Box::new(custom_snapshot(10, "opened")),
+        commands: Vec::new(),
+        models: Vec::new(),
+        capabilities: test_capabilities(),
+    })));
+    assert!(
+        matches!(
+            state.transcript.cells()[0].kind(),
+            loom_tui::CellKind::CustomItem { text, .. } if text == "opened"
+        ),
+        "opened cell: {:?}",
+        state.transcript.cells()[0].kind()
+    );
+
+    state.apply_rpc(resynced(custom_snapshot(11, "resynced")));
+    assert!(
+        matches!(
+            state.transcript.cells()[0].kind(),
+            loom_tui::CellKind::CustomItem { text, .. } if text == "resynced"
+        ),
+        "resynced cell: {:?}",
+        state.transcript.cells()[0].kind()
+    );
+
+    state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
+        snapshot: custom_snapshot(12, "reloaded"),
+    })));
+    assert!(
+        matches!(
+            state.transcript.cells()[0].kind(),
+            loom_tui::CellKind::CustomItem { text, .. } if text == "reloaded"
+        ),
+        "reloaded cell: {:?}",
+        state.transcript.cells()[0].kind()
+    );
+}

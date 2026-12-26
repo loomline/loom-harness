@@ -128,7 +128,9 @@ impl AppState {
                 self.activity = Activity::Compacting;
             }
             SessionEvent::CompactionEnd { context, .. } => {
-                self.set_context(context.clone());
+                if let Some(context) = context {
+                    self.set_context(Some(context.clone()));
+                }
                 self.activity = if self.running {
                     Activity::Working
                 } else {
@@ -598,12 +600,12 @@ impl AppState {
         self.set_themes(snapshot.themes.clone());
         let renderers = self.transcript.tool_renderers().clone();
         let item_renderers = self.transcript.item_renderers().clone();
-        self.transcript = crate::transcript::Transcript::from_snapshot_with_render_descriptors(
+        self.transcript = crate::transcript::Transcript::from_snapshot_with_renderers(
             snapshot,
+            item_renderers,
             self.ui_render_descriptors.clone(),
         )
-        .with_tool_renderers(renderers)
-        .with_item_renderers(item_renderers);
+        .with_tool_renderers(renderers);
         self.side_panel = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
@@ -692,12 +694,12 @@ impl AppState {
         self.set_themes(snapshot.themes.clone());
         let renderers = self.transcript.tool_renderers().clone();
         let item_renderers = self.transcript.item_renderers().clone();
-        self.transcript = crate::transcript::Transcript::from_snapshot_with_render_descriptors(
+        self.transcript = crate::transcript::Transcript::from_snapshot_with_renderers(
             snapshot,
+            item_renderers,
             self.ui_render_descriptors.clone(),
         )
-        .with_tool_renderers(renderers)
-        .with_item_renderers(item_renderers);
+        .with_tool_renderers(renderers);
         if let Some((top, width, height, unseen)) = saved_scroll {
             self.transcript
                 .restore_scroll_offset(top, width, height, unseen);
@@ -768,12 +770,12 @@ impl AppState {
         self.set_themes(snapshot.themes.clone());
         let renderers = self.transcript.tool_renderers().clone();
         let item_renderers = self.transcript.item_renderers().clone();
-        self.transcript = crate::transcript::Transcript::from_snapshot_with_render_descriptors(
+        self.transcript = crate::transcript::Transcript::from_snapshot_with_renderers(
             snapshot,
+            item_renderers,
             self.ui_render_descriptors.clone(),
         )
-        .with_tool_renderers(renderers)
-        .with_item_renderers(item_renderers);
+        .with_tool_renderers(renderers);
         self.side_panel = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();

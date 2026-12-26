@@ -9,7 +9,7 @@
 use loom_app_client::Message;
 use loom_protocol::SnapshotMessage;
 
-use super::{Cell, CellId, CellKind, ScrollTarget, Transcript};
+use super::{Cell, CellId, CellKind, ScrollLineHint, ScrollTarget, Transcript};
 
 impl Transcript {
     /// Prepend a page of older snapshot messages in chronological order.
@@ -32,6 +32,8 @@ impl Transcript {
             return;
         }
         let mut older = Transcript::new();
+        older.render_descriptors = self.render_descriptors.clone();
+        older.item_renderers = self.item_renderers.clone();
         for message in messages {
             older.push_snapshot_message(message);
         }
@@ -72,7 +74,7 @@ impl Transcript {
             // Keep the previously visible row stable above the prepended page.
             self.pending_scroll = Some(ScrollTarget {
                 cell_id,
-                line_index,
+                hint: ScrollLineHint::Line(line_index),
                 center: false,
                 before,
             });
@@ -103,6 +105,7 @@ fn merge_tool_cell(existing: &mut Cell, older: &Cell) {
         is_error: older_error,
         duration_ms: older_duration,
         truncated: older_truncated,
+        render_text: older_render_text,
         ..
     } = &older.kind
     else {
@@ -116,6 +119,7 @@ fn merge_tool_cell(existing: &mut Cell, older: &Cell) {
         is_error,
         duration_ms,
         truncated,
+        render_text,
         ..
     } = &mut existing.kind
     else {
@@ -126,6 +130,9 @@ fn merge_tool_cell(existing: &mut Cell, older: &Cell) {
     }
     if arguments.is_null() && !older_arguments.is_null() {
         *arguments = older_arguments.clone();
+    }
+    if render_text.is_none() && older_render_text.is_some() {
+        *render_text = older_render_text.clone();
     }
     if output.is_empty() && !older_output.is_empty() {
         *output = older_output.clone();

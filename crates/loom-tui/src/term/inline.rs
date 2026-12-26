@@ -768,4 +768,49 @@ mod tests {
             "user marker should carry a resolved foreground color"
         );
     }
+
+    #[test]
+    fn switching_between_different_transcripts_resets_committed_cells() {
+        let mut tab_a = state_from(vec![
+            Message::user("TAB_A_ONE"),
+            Message::assistant_text("TAB_A_TWO"),
+        ]);
+        let mut tab_b = state_from(vec![
+            Message::user("TAB_B_ONE"),
+            Message::assistant_text("TAB_B_TWO"),
+        ]);
+        let mut renderer = InlineRenderer::default();
+
+        let first_a = frame(&mut renderer, &mut tab_a, 80, 24);
+        assert!(first_a.contains("TAB_A_ONE"), "{first_a}");
+        assert!(first_a.contains("TAB_A_TWO"), "{first_a}");
+        assert_eq!(renderer.committed_cells, 2);
+
+        let to_b = frame(&mut renderer, &mut tab_b, 80, 24);
+        assert!(to_b.contains("TAB_B_ONE"), "{to_b}");
+        assert!(to_b.contains("TAB_B_TWO"), "{to_b}");
+        assert_eq!(renderer.committed_cells, 2);
+
+        let back_to_a = frame(&mut renderer, &mut tab_a, 80, 24);
+        assert!(back_to_a.contains("TAB_A_ONE"), "{back_to_a}");
+        assert!(back_to_a.contains("TAB_A_TWO"), "{back_to_a}");
+        assert_eq!(renderer.committed_cells, 2);
+
+        // Reloading via a fresh empty live-only transcript also resets.
+        let mut live_a = state_from(Vec::new());
+        live_a.transcript = Transcript::new();
+        live_a
+            .transcript
+            .push_notice("LIVE_A", crate::transcript::NoticeLevel::Dim);
+        let mut live_b = state_from(Vec::new());
+        live_b.transcript = Transcript::new();
+        live_b
+            .transcript
+            .push_notice("LIVE_B", crate::transcript::NoticeLevel::Dim);
+
+        let out_live_a = frame(&mut renderer, &mut live_a, 80, 24);
+        assert!(out_live_a.contains("LIVE_A"), "{out_live_a}");
+        let out_live_b = frame(&mut renderer, &mut live_b, 80, 24);
+        assert!(out_live_b.contains("LIVE_B"), "{out_live_b}");
+    }
 }

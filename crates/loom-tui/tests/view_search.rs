@@ -271,3 +271,70 @@ fn tiny_terminals_compose_search_safely() {
         }
     }
 }
+
+#[test]
+fn search_jump_lands_on_wrapped_rendered_row_not_raw_newline_offset() {
+    let body = format!("{} target_needle", "filler ".repeat(30));
+    let snap = snapshot_with(vec![entry("u1", user_message(&body))]);
+    let mut state = state_with(&snap);
+    press(&mut state, ctrl('f'));
+    type_text(&mut state, "target_needle");
+    assert_eq!(state.search.match_count(), 1);
+
+    let scene = compose_scene(&mut state, 24, 8);
+    let visible: Vec<String> = scene
+        .transcript
+        .rows
+        .iter()
+        .map(|row| line_text(&row.line))
+        .collect();
+    assert!(
+        visible.iter().any(|text| text.contains("target_needle")),
+        "wrapped match should be scrolled into view: {visible:?}"
+    );
+}
+
+#[test]
+fn search_jump_accounts_for_rendered_headers_and_multiple_matches() {
+    let summary = format!(
+        "[compaction summary]\n{} first_hit {} second_hit",
+        "alpha ".repeat(20),
+        "beta ".repeat(25)
+    );
+    let snap = snapshot_with(vec![entry("u1", user_message(&summary))]);
+    let mut state = state_with(&snap);
+    press(&mut state, ctrl('f'));
+    type_text(&mut state, "hit");
+    assert_eq!(state.search.match_count(), 2);
+
+    let scene = compose_scene(&mut state, 24, 8);
+    let visible_first: Vec<String> = scene
+        .transcript
+        .rows
+        .iter()
+        .map(|row| line_text(&row.line))
+        .collect();
+    assert!(
+        visible_first.iter().any(|text| text.contains("first_hit")),
+        "first match in wrapped summary should be visible: {visible_first:?}"
+    );
+
+    press(&mut state, key(crossterm::event::KeyCode::Enter));
+    let scene = compose_scene(&mut state, 24, 8);
+    let visible_second: Vec<String> = scene
+        .transcript
+        .rows
+        .iter()
+        .map(|row| line_text(&row.line))
+        .collect();
+    assert!(
+        visible_second
+            .iter()
+            .any(|text| text.contains("second_hit")),
+        "second match in wrapped summary should be visible: {visible_second:?}"
+    );
+    assert!(
+        !visible_second.iter().any(|text| text.contains("first_hit")),
+        "viewport should advance past first match: {visible_second:?}"
+    );
+}

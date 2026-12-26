@@ -257,3 +257,127 @@ fn prepend_keeps_viewport_stable_when_top_row_is_a_separator() {
     assert_eq!(rows[1].cell_id, Some(anchored_id));
     assert_eq!(rows[1].line_index, Some(0));
 }
+
+struct PrefixItemRenderer;
+
+impl loom_tui::TranscriptItemRenderer for PrefixItemRenderer {
+    fn classify(&self, message: &Message) -> Option<loom_tui::TranscriptItem> {
+        let text = message.content.iter().find_map(|block| match block {
+            loom_app_client::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })?;
+        let body = text.strip_prefix("[custom] ")?;
+        Some(loom_tui::TranscriptItem {
+            custom_type: "custom".to_string(),
+            header: "custom header".to_string(),
+            meta: Vec::new(),
+            text: body.to_string(),
+            child_session_id: None,
+        })
+    }
+}
+
+#[test]
+fn prepend_preserves_item_renderers_and_render_descriptors() {
+    use loom_app_client::{ContentBlock, MessageProvenance, Role};
+    use loom_protocol::ui_descriptors::{UiRenderDescriptor, UiRenderKind};
+    use std::collections::BTreeMap;
+
+    let mut descriptors = BTreeMap::new();
+    descriptors.insert(
+        (
+            "demo".to_string(),
+            UiRenderKind::Message,
+            "card".to_string(),
+        ),
+        UiRenderDescriptor {
+            extension: "demo".to_string(),
+            kind: UiRenderKind::Message,
+            custom_type: "card".to_string(),
+            title: Some("Card".to_string()),
+            label: None,
+            accent: None,
+            fallback_text: "descriptor body".to_string(),
+            structured_content: None,
+            slots: None,
+        },
+    );
+    descriptors.insert(
+        (
+            "demo".to_string(),
+            UiRenderKind::Tool,
+            "custom_tool".to_string(),
+        ),
+        UiRenderDescriptor {
+            extension: "demo".to_string(),
+            kind: UiRenderKind::Tool,
+            custom_type: "custom_tool".to_string(),
+            title: None,
+            label: None,
+            accent: None,
+            fallback_text: "tool fallback".to_string(),
+            structured_content: None,
+            slots: None,
+        },
+    );
+    let mut item_renderers = loom_tui::TranscriptItemRendererRegistry::new();
+    item_renderers.register(std::sync::Arc::new(PrefixItemRenderer));
+
+    let mut transcript = Transcript::from_snapshot_with_renderers(
+        &snapshot(vec![Message::user("newest")]),
+        item_renderers,
+        descriptors,
+    );
+
+    let mut ext_message = Message::new(
+        Role::Assistant,
+        vec![ContentBlock::Custom {
+            kind: "card".to_string(),
+            data: json!({"ok": true}),
+        }],
+    );
+    ext_message.provenance = Some(MessageProvenance {
+        source: "extension:demo".to_string(),
+        trust: loom_app_client::ContextTrust::Trusted,
+        kind: "card".to_string(),
+    });
+
+    transcript.prepend_snapshot_messages(&[
+        entry("c1", Message::user("[custom] older item")),
+        entry("m1", ext_message),
+        entry(
+            "t1",
+            Message::tool_results(vec![tool_result(
+                "call-1",
+                Some("custom_tool"),
+                vec![text_block("ok")],
+                false,
+            )]),
+        ),
+    ]);
+
+    assert!(
+        matches!(
+            transcript.cells()[0].kind(),
+            CellKind::CustomItem { text, .. } if text == "older item"
+        ),
+        "prepended custom item: {:?}",
+        transcript.cells()[0].kind()
+    );
+    assert!(
+        matches!(
+            transcript.cells()[1].kind(),
+            CellKind::Rendered { text, .. } if text == "descriptor body"
+        ),
+        "prepended rendered descriptor: {:?}",
+        transcript.cells()[1].kind()
+    );
+    assert!(
+        matches!(
+            transcript.cells()[2].kind(),
+            CellKind::Tool { render_text: Some(text), .. } if text == "tool fallback"
+        ),
+        "prepended tool descriptor: {:?}",
+        transcript.cells()[2].kind()
+    );
+}

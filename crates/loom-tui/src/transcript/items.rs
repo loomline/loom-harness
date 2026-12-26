@@ -135,7 +135,6 @@ impl Transcript {
         for entry in messages {
             transcript.push_snapshot_message(&entry.message);
         }
-        transcript.generation = transcript.generation.wrapping_add(1);
         transcript
     }
 

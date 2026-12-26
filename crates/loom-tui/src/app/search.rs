@@ -166,7 +166,7 @@ impl AppState {
         let Some(matched) = self.search.selected_match().copied() else {
             return;
         };
-        let line_hint = self
+        let fallback_line = self
             .transcript
             .cell(matched.cell_id)
             .map(|cell| {
@@ -177,8 +177,14 @@ impl AppState {
                     .count()
             })
             .unwrap_or(0);
-        self.transcript
-            .scroll_to_cell_line(matched.cell_id, line_hint);
+        let ordinal_in_cell = self.search.ordinal_in_cell(&matched);
+        self.transcript.scroll_to_cell_match(
+            matched.cell_id,
+            self.search.query().to_string(),
+            self.search.case_sensitive(),
+            ordinal_in_cell,
+            fallback_line,
+        );
     }
 
     pub(crate) fn apply_history_outcome(
