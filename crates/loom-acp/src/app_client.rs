@@ -311,23 +311,16 @@ fn send_to_session(shared: &RouterShared, session_id: &str, event: PromptEvent) 
 
 fn find_parent_subscription(
     shared: &RouterShared,
-    child_session_id: &str,
-    execution_session_id: Option<&str>,
+    parent_session_id: Option<&str>,
 ) -> Option<mpsc::UnboundedSender<PromptEvent>> {
+    let parent_id = parent_session_id?;
     let subscriptions = shared
         .subscriptions
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(exec_session) = execution_session_id
-        && exec_session != child_session_id
-        && let Some(sender) = subscriptions.get(exec_session)
-    {
-        return Some(sender.clone());
-    }
-    if subscriptions.len() == 1 {
-        return subscriptions.values().next().cloned();
-    }
-    None
+    // Route only to the interaction's declared parent prompt; falling back to
+    // the sole active prompt can surface another session's approval.
+    subscriptions.get(parent_id).cloned()
 }
 
 async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client: AppClient) {
@@ -356,7 +349,11 @@ async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client
                                     argument_digest: interaction.argument_digest.clone(),
                                 },
                             );
-                        child_interaction = Some((target_session, interaction.clone()));
+                        child_interaction = Some((
+                            target_session,
+                            interaction.parent_session_id.clone(),
+                            interaction.clone(),
+                        ));
                     }
                     loom_app_client::SessionEvent::InteractionResolved {
                         interaction_id, ..
@@ -369,17 +366,11 @@ async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client
                     }
                     _ => {}
                 }
-                let execution_session_id = params
-                    .execution
-                    .as_ref()
-                    .map(|exec| exec.session_id.clone());
                 if !send_to_session(&shared, &session_id, PromptEvent::Session(Box::new(params)))
-                    && let Some((child_session_id, interaction)) = child_interaction
-                    && let Some(parent_sender) = find_parent_subscription(
-                        &shared,
-                        &session_id,
-                        execution_session_id.as_deref(),
-                    )
+                    && let Some((child_session_id, parent_session_id, interaction)) =
+                        child_interaction
+                    && let Some(parent_sender) =
+                        find_parent_subscription(&shared, parent_session_id.as_deref())
                 {
                     let _ = parent_sender.send(PromptEvent::ChildInteractionPending {
                         child_session_id,
