@@ -889,3 +889,140 @@ async fn security_erasure_rejects_busy_session_without_mutating_blobs_or_entries
     done.notify_waiters();
     session.shutdown();
 }
+
+#[tokio::test]
+async fn security_erasure_clears_cache_bumps_epoch_and_reports_erased_blobs_when_entry_erasure_fails()
+ {
+    struct FailEraseEntriesStore {
+        inner: Arc<loom_testing::MemorySessionStore>,
+    }
+    impl SessionStore for FailEraseEntriesStore {
+        fn create(&self) -> Result<loom_session::Session, loom_core::LoomError> {
+            self.inner.create()
+        }
+        fn load(&self, id: &str) -> Result<loom_session::Session, loom_core::LoomError> {
+            self.inner.load(id)
+        }
+        fn list(&self) -> Result<Vec<loom_session::SessionSummary>, loom_core::LoomError> {
+            self.inner.list()
+        }
+        fn append(
+            &self,
+            id: &str,
+            kind: EntryKind,
+        ) -> Result<loom_session::SessionEntry, loom_core::LoomError> {
+            self.inner.append(id, kind)
+        }
+        fn append_from(
+            &self,
+            id: &str,
+            parent_id: &loom_session::EntryId,
+            kind: EntryKind,
+        ) -> Result<loom_session::SessionEntry, loom_core::LoomError> {
+            self.inner.append_from(id, parent_id, kind)
+        }
+        fn set_leaf(
+            &self,
+            id: &str,
+            leaf: &loom_session::EntryId,
+        ) -> Result<(), loom_core::LoomError> {
+            self.inner.set_leaf(id, leaf)
+        }
+        fn fork(
+            &self,
+            id: &str,
+            entry_id: &loom_session::EntryId,
+        ) -> Result<loom_session::Session, loom_core::LoomError> {
+            self.inner.fork(id, entry_id)
+        }
+        fn preflight_erasure(
+            &self,
+            id: &str,
+            lease: Option<&loom_session::WriterLease>,
+            request: &loom_session::EntryErasureRequest,
+        ) -> Result<(), loom_core::LoomError> {
+            self.inner.preflight_erasure(id, lease, request)
+        }
+        fn erase_entries(
+            &self,
+            _id: &str,
+            _lease: Option<&loom_session::WriterLease>,
+            _request: loom_session::EntryErasureRequest,
+        ) -> Result<loom_session::EntryErasureResult, loom_core::LoomError> {
+            Err(
+                loom_core::LoomError::new(ErrorKind::Conflict, "simulated fenced lease race")
+                    .with_details(json!({ "code": "writer_fenced" })),
+            )
+        }
+    }
+
+    let env = session_support::TestEnv::new();
+    let store = Arc::new(FailEraseEntriesStore {
+        inner: env.store.clone(),
+    });
+    let b1 = env
+        .blob
+        .put(b"ERASED_BEFORE_STORE_FAIL".to_vec())
+        .await
+        .unwrap();
+    let missing_blob = "a".repeat(64);
+    let skill_cache = Arc::new(BoundedSkillLoadCache::new());
+    skill_cache.record(SkillCacheKey::new("demo", "2".repeat(64), 0, 24_000));
+
+    let cfg = bypass_config("mock-model");
+    let resolved = env.resolved(&cfg, "mock-model");
+    let mut session = RuntimeSession::new(
+        env.paths(),
+        cfg,
+        resolved,
+        Some(Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]))),
+        SessionOptions::new()
+            .with_session_store(store)
+            .with_blob_store(env.blob.clone())
+            .with_api_key_store(env.api_keys.clone()),
+        RuntimeHooks::new().with_skill_load_cache(skill_cache.clone()),
+    )
+    .unwrap();
+    let epoch_before = session.context_epoch();
+
+    let err = session
+        .erase_for_security(
+            SecurityErasureRequest::new("fenced race after blob delete")
+                .with_blob_id(&b1.id)
+                .unwrap()
+                .with_blob_id(&missing_blob)
+                .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Conflict);
+    let details = err
+        .details
+        .as_ref()
+        .expect("error details must be populated");
+    assert_eq!(details["code"], "writer_fenced");
+    assert_eq!(details["erased_blob_ids"], json!([b1.id]));
+    assert_eq!(details["missing_blob_ids"], json!([missing_blob]));
+    assert_eq!(
+        skill_cache.len(),
+        0,
+        "SkillLoadCache must be cleared when blobs were already deleted"
+    );
+    assert!(
+        session.context_epoch() > epoch_before,
+        "ContextEpoch must bump when blobs were already deleted"
+    );
+    assert_eq!(
+        env.blob.read(&b1, 0, 1024).await.unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+
+    session
+        .run_turn("post-failure turn", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        session.last_context_report().unwrap().epoch_switch_reason,
+        Some(EpochSwitchReason::SecurityErasure)
+    );
+}

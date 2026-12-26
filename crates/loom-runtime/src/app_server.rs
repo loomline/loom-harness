@@ -270,6 +270,7 @@ struct SessionModelSwitchHandle {
     services: SessionServices,
     hook_config: RuntimeHooks,
     provider_override: Option<Arc<dyn ModelProvider>>,
+    request_projector: Arc<crate::context::RuntimeRequestProjector>,
     #[cfg(feature = "extensions")]
     composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
     applied: SharedAppliedSwitch,
@@ -337,6 +338,7 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
         if let Some(validator) = &self.hook_config.model_config_validator {
             validator.validate(&new_config, &new_catalog, &new_resolved)?;
         }
+        let _ = new_config.validated_context_budget(&new_resolved.info)?;
         let new_provider = match &self.provider_override {
             Some(provider) => Arc::clone(provider),
             None => select_provider(
@@ -360,9 +362,11 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
         let store = Arc::clone(&self.store);
         let session_id_shared = Arc::clone(&self.session_id_shared);
         let applied_slot = Arc::clone(&self.applied);
+        let request_projector = Arc::clone(&self.request_projector);
         let applied_state = Arc::new(std::sync::Mutex::new(Some(applied_state)));
         let pending = PendingModelSwitch::new(new_provider, effective_model.clone(), params)
             .with_on_applied(Arc::new(move |applied_model: &str| {
+                request_projector.clear_epoch_anchor();
                 let session_id = session_id_shared
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -436,6 +440,8 @@ impl RuntimeSessionBackend {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(state) = applied {
+            let target_changed = state.resolved.model != self.session.resolved.model
+                || state.resolved.provider != self.session.resolved.provider;
             let prev_config = std::mem::replace(&mut self.session.config, state.config);
             let prev_catalog = std::mem::replace(&mut self.session.catalog, state.catalog);
             let prev_resolved = std::mem::replace(&mut self.session.resolved, state.resolved);
@@ -450,6 +456,8 @@ impl RuntimeSessionBackend {
                 self.session.resolved = prev_resolved;
                 self.session.provider = prev_provider;
                 self.session.refresh_extension_scope();
+            } else if target_changed {
+                self.session.request_projector.clear_epoch_anchor();
             }
         }
     }
@@ -575,6 +583,7 @@ impl SessionBackend for RuntimeSessionBackend {
             services: self.session.services.clone(),
             hook_config: self.session.hook_config.clone(),
             provider_override: self.session.provider_override.clone(),
+            request_projector: self.session.request_projector().clone(),
             #[cfg(feature = "extensions")]
             composite_host: self.session.composite_host.clone(),
             applied: Arc::clone(&self.applied_model_switch),

@@ -203,9 +203,37 @@ impl RuntimeSession {
             })));
         }
 
-        let outcome = self
+        let outcome = match self
             .store
-            .erase_entries(&self.session_id, None, entry_request)?;
+            .erase_entries(&self.session_id, None, entry_request)
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if !erased_blob_ids.is_empty() {
+                    self.skill_load_cache.clear();
+                    self.reset_context_epoch(EpochSwitchReason::SecurityErasure);
+                    let _ = self.restore_activation_from_store_and_rebuild();
+                    let details = match err.details.clone() {
+                        Some(serde_json::Value::Object(mut map)) => {
+                            map.insert("erased_blob_ids".to_string(), json!(erased_blob_ids));
+                            map.insert("missing_blob_ids".to_string(), json!(missing_blob_ids));
+                            serde_json::Value::Object(map)
+                        }
+                        Some(other) => json!({
+                            "cause_details": other,
+                            "erased_blob_ids": erased_blob_ids,
+                            "missing_blob_ids": missing_blob_ids,
+                        }),
+                        None => json!({
+                            "erased_blob_ids": erased_blob_ids,
+                            "missing_blob_ids": missing_blob_ids,
+                        }),
+                    };
+                    return Err(err.with_details(details));
+                }
+                return Err(err);
+            }
+        };
 
         // Invalidate caches and force the SecurityErasure epoch BEFORE
         // rebuilding so a rebuild-hook rejection cannot leave stale overrides

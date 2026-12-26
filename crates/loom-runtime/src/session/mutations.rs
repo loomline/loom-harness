@@ -17,7 +17,6 @@ use loom_core::{ErrorKind, LoomError, Toolkit};
 use loom_ext::abi::{LifecycleEvent, SessionMutation, SessionStartReason};
 use loom_policy::PermissionRule;
 
-use crate::context::EpochSwitchReason;
 #[cfg(feature = "mcp")]
 use crate::mcp::{McpConfig, McpManager};
 
@@ -303,8 +302,9 @@ impl RuntimeSession {
         }
         self.skill_load_cache.clear();
         self.steer_router.reset();
+        let _ = self.model_switch_slot.take();
         self.settled_wake_continuations = 0;
-        self.reset_context_epoch(EpochSwitchReason::ExplicitReset);
+        self.request_projector.reset_for_session_switch();
         self.set_last_trigger("user");
         #[cfg(feature = "extensions")]
         {

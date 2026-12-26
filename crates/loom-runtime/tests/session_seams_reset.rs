@@ -578,3 +578,193 @@ async fn switch_session_resets_settle_budget_and_self_switch_preserves_state() {
     assert_eq!(session.settled_wake_continuations(), 0);
     session.shutdown();
 }
+
+struct DeferredTestTool {
+    name: &'static str,
+}
+
+#[async_trait::async_trait]
+impl loom_core::Tool for DeferredTestTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        "deferred test tool"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+
+    fn exposure(&self) -> loom_core::ToolExposure {
+        loom_core::ToolExposure::Deferred
+    }
+
+    async fn execute(
+        &self,
+        _args: serde_json::Value,
+        _ctx: loom_core::ToolContext,
+    ) -> loom_core::ToolResult {
+        loom_core::ToolResult::text(format!("{}:ok", self.name))
+    }
+}
+
+#[tokio::test]
+async fn switch_session_isolates_toolkit_state_restores_target_activation_and_rolls_back_on_rebuild_failure()
+ {
+    let env = TestEnv::new();
+    let hook = Arc::new(RecordingRebuildHook::new("switch-guard", shared_log()));
+    let hooks = RuntimeHooks::new()
+        .with_tool(Arc::new(TestTool::new("tool_a")))
+        .with_tool(Arc::new(TestTool::new("tool_b")))
+        .with_tool(Arc::new(DeferredTestTool { name: "extra_a" }))
+        .with_tool(Arc::new(DeferredTestTool { name: "extra_b" }))
+        .with_tool_groups([
+            ToolGroup::new("group_a", "group A", ["tool_a"], false),
+            ToolGroup::new("group_b", "group B", ["tool_b"], false),
+        ])
+        .with_rebuild_hook(hook.clone());
+    let config = bypass_config("gpt-4o-mini");
+    let resolved = env.resolved(&config, "gpt-4o-mini");
+    let mut session = RuntimeSession::new(
+        env.paths(),
+        config,
+        resolved,
+        Some(Arc::new(ScriptedProvider::new(Vec::new()))),
+        env.options().without_extensions(),
+        hooks,
+    )
+    .unwrap();
+    let session_a_id = session.session_id().to_string();
+
+    // Session A activates group_a, extra_a, and registers a dynamic tool group.
+    assert_eq!(session.toolkit().activate_group("group_a"), Ok(true));
+    assert_eq!(session.toolkit().activate_tool("extra_a"), Ok(true));
+    session.toolkit().register_dynamic_group(
+        ToolGroup::new("dyn_a_group", "dynamic A", ["dyn_a"], true),
+        vec![(
+            Arc::new(TestTool::new("dyn_a")) as Arc<dyn loom_core::Tool>,
+            loom_core::ToolOrigin::Builtin,
+        )],
+    );
+    // Replacing an active dynamic tool with a different origin bumps catalog_generation.
+    session.toolkit().register_dynamic_group(
+        ToolGroup::new("dyn_a_group", "dynamic A", ["dyn_a"], true),
+        vec![(
+            Arc::new(TestTool::new("dyn_a")) as Arc<dyn loom_core::Tool>,
+            loom_core::ToolOrigin::Custom("v2".to_string()),
+        )],
+    );
+    assert!(session.sync_toolkit_activation().unwrap());
+    let session_a_gen = session.toolkit().catalog_generation();
+    assert!(session_a_gen > 1);
+
+    // Session B has its own persisted activation (group_b + extra_b).
+    let session_b_id = env.store.create().unwrap().id;
+    loom_session::set_session_metadata(
+        env.store.as_ref(),
+        &session_b_id,
+        loom_runtime::session::TOOLKIT_METADATA_NAMESPACE,
+        loom_runtime::session::TOOLKIT_ACTIVATION_KEY,
+        json!({ "groups": ["group_b"], "tools": ["extra_b"] }),
+    )
+    .unwrap();
+
+    // Session C has no persisted activation.
+    let session_c_id = env.store.create().unwrap().id;
+
+    // A rebuild failure during switch must roll back cleanly to Session A's full toolkit state.
+    hook.set_reject(Some("switch rebuild rejected"));
+    let err = session.switch_session(&session_b_id).await.unwrap_err();
+    assert!(err.to_string().contains("switch rebuild rejected"), "{err}");
+    assert_eq!(session.session_id(), session_a_id);
+    assert_eq!(
+        session.toolkit().active_groups(),
+        vec!["group_a".to_string(), "dyn_a_group".to_string()]
+    );
+    assert_eq!(
+        session.toolkit().extra_active_tools(),
+        vec!["extra_a".to_string()]
+    );
+    let active_after_rollback: Vec<String> = session
+        .toolkit()
+        .active_definitions()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert!(active_after_rollback.contains(&"tool_a".to_string()));
+    assert!(active_after_rollback.contains(&"extra_a".to_string()));
+    assert!(active_after_rollback.contains(&"dyn_a".to_string()));
+    assert!(!active_after_rollback.contains(&"tool_b".to_string()));
+
+    // Successful switch A -> B drops A's active groups, extra tools, and dynamic tools,
+    // and restores B's persisted activation.
+    hook.set_reject(None);
+    session.switch_session(&session_b_id).await.unwrap();
+    assert_eq!(session.session_id(), session_b_id);
+    assert_eq!(
+        session.toolkit().active_groups(),
+        vec!["group_b".to_string()]
+    );
+    assert_eq!(
+        session.toolkit().extra_active_tools(),
+        vec!["extra_b".to_string()]
+    );
+    let active_b: Vec<String> = session
+        .toolkit()
+        .active_definitions()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert!(active_b.contains(&"tool_b".to_string()));
+    assert!(active_b.contains(&"extra_b".to_string()));
+    assert!(!active_b.contains(&"tool_a".to_string()));
+    assert!(!active_b.contains(&"extra_a".to_string()));
+    assert!(!active_b.contains(&"dyn_a".to_string()));
+    assert!(
+        !session
+            .toolkit()
+            .all_tools()
+            .iter()
+            .any(|tool| tool.name() == "dyn_a"),
+        "Session A's dynamic tool must not leak into Session B"
+    );
+
+    // Switching B -> C (no persisted activation) starts with clean activation and baseline generation 1.
+    session.switch_session(&session_c_id).await.unwrap();
+    assert_eq!(session.session_id(), session_c_id);
+    assert!(session.toolkit().active_groups().is_empty());
+    assert!(session.toolkit().extra_active_tools().is_empty());
+    assert_eq!(session.toolkit().catalog_generation(), 1);
+    assert!(session.toolkit().catalog_generation() < session_a_gen);
+    let active_c: Vec<String> = session
+        .toolkit()
+        .active_definitions()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert!(!active_c.contains(&"tool_a".to_string()));
+    assert!(!active_c.contains(&"tool_b".to_string()));
+    assert!(!active_c.contains(&"extra_a".to_string()));
+    assert!(!active_c.contains(&"extra_b".to_string()));
+
+    // Self-switch preserves live toolkit state including dynamic tools.
+    session.toolkit().register_dynamic_group(
+        ToolGroup::new("dyn_c_group", "dynamic C", ["dyn_c"], true),
+        vec![(
+            Arc::new(TestTool::new("dyn_c")) as Arc<dyn loom_core::Tool>,
+            loom_core::ToolOrigin::Builtin,
+        )],
+    );
+    session.switch_session(&session_c_id).await.unwrap();
+    assert!(
+        session
+            .toolkit()
+            .active_definitions()
+            .iter()
+            .any(|d| d.name == "dyn_c"),
+        "self-switch must preserve live dynamic tools"
+    );
+    session.shutdown();
+}

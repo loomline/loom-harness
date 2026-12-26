@@ -883,7 +883,7 @@ impl RuntimeSession {
         let new_branch_id = if target_session.branch_id.is_empty() {
             loom_session::DEFAULT_BRANCH_ID.to_string()
         } else {
-            target_session.branch_id
+            target_session.branch_id.clone()
         };
         let old_branch_id = self.branch_id.clone();
         let old_lease = self
@@ -903,6 +903,7 @@ impl RuntimeSession {
         };
         let old_trigger = self.last_trigger();
         let old_groups = self.activated_groups.clone();
+        let old_tools = self.activated_tools.clone();
         let old_toolkit = self.toolkit.clone();
         let old_settled_wake_continuations = self.settled_wake_continuations;
         if let Some(hook) = &self.hook_config.session_switch_hook {
@@ -916,8 +917,12 @@ impl RuntimeSession {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = self.session_id.clone();
         self.set_last_trigger("resume");
-        self.activated_groups.clear();
         if session_id != old_id {
+            let (target_groups, target_tools) =
+                super::activation::read_persisted_activation(&target_session);
+            self.activated_groups = target_groups;
+            self.activated_tools = target_tools;
+            self.toolkit = loom_core::Toolkit::new(Vec::new(), Vec::new());
             self.settled_wake_continuations = 0;
         }
         if let Err(error) = self.rebuild_agent() {
@@ -934,6 +939,7 @@ impl RuntimeSession {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = old_id.clone();
             self.activated_groups = old_groups;
+            self.activated_tools = old_tools;
             self.toolkit = old_toolkit;
             self.settled_wake_continuations = old_settled_wake_continuations;
             self.set_last_trigger(old_trigger);

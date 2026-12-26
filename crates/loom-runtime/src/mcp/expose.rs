@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::{
-    ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolExposure, ToolGroup, ToolResult,
-    ToolScope,
+    ExecutionMode, ResultCompactability, Tool, ToolAnnotations, ToolContext, ToolExposure,
+    ToolGroup, ToolResult, ToolScope,
 };
 use loom_mcp::{MAX_TOOL_NAME_LENGTH, create_mcp_tool_name};
 use serde_json::Value;
@@ -57,6 +57,10 @@ impl Tool for DisambiguatedTool {
 
     fn annotations(&self) -> ToolAnnotations {
         self.inner.annotations()
+    }
+
+    fn result_compactability(&self) -> ResultCompactability {
+        self.inner.result_compactability()
     }
 
     fn is_read_only(&self) -> bool {
@@ -244,6 +248,98 @@ mod tests {
                 (colliding.to_string(), ToolOrigin::mcp("alpha")),
                 (names[1].to_string(), ToolOrigin::mcp("beta")),
             ]
+        );
+    }
+
+    struct CompactabilityTool {
+        name: String,
+        read_only_hint: bool,
+        compactability: loom_core::ResultCompactability,
+    }
+
+    #[async_trait]
+    impl Tool for CompactabilityTool {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn description(&self) -> &str {
+            "compactability test"
+        }
+
+        fn parameters(&self) -> Value {
+            json!({})
+        }
+
+        fn annotations(&self) -> ToolAnnotations {
+            ToolAnnotations {
+                read_only_hint: self.read_only_hint,
+                ..ToolAnnotations::default()
+            }
+        }
+
+        fn result_compactability(&self) -> loom_core::ResultCompactability {
+            self.compactability
+        }
+
+        async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+            ToolResult::text("ok")
+        }
+    }
+
+    #[test]
+    fn disambiguated_tool_forwards_result_compactability() {
+        use loom_core::ResultCompactability;
+
+        let mut server_tools: BTreeMap<String, Vec<Arc<dyn Tool>>> = BTreeMap::new();
+        server_tools.insert(
+            "alpha".to_string(),
+            vec![
+                Arc::new(StaticTool {
+                    name: "shared_protected".to_string(),
+                }),
+                Arc::new(StaticTool {
+                    name: "shared_compactable".to_string(),
+                }),
+            ],
+        );
+        server_tools.insert(
+            "beta".to_string(),
+            vec![
+                Arc::new(CompactabilityTool {
+                    name: "shared_protected".to_string(),
+                    read_only_hint: true,
+                    compactability: ResultCompactability::Protected,
+                }),
+                Arc::new(CompactabilityTool {
+                    name: "shared_compactable".to_string(),
+                    read_only_hint: false,
+                    compactability: ResultCompactability::Compactable,
+                }),
+            ],
+        );
+
+        let exposed = build_exposed_tools(&server_tools, &BTreeMap::new());
+        let beta = exposed.by_server.get("beta").expect("beta server tools");
+        assert_eq!(beta.len(), 2);
+        assert_ne!(beta[0].name(), "shared_protected");
+        assert_eq!(
+            beta[0].result_compactability(),
+            ResultCompactability::Protected
+        );
+        assert!(
+            !beta[0].spec().is_result_compactable(),
+            "Protected must override read_only_hint == true through DisambiguatedTool"
+        );
+
+        assert_ne!(beta[1].name(), "shared_compactable");
+        assert_eq!(
+            beta[1].result_compactability(),
+            ResultCompactability::Compactable
+        );
+        assert!(
+            beta[1].spec().is_result_compactable(),
+            "Compactable must override read_only_hint == false through DisambiguatedTool"
         );
     }
 }
