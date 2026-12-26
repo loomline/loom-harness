@@ -309,3 +309,55 @@ fn delegate_description_lists_definitions_and_parallel_guidance() {
     assert_eq!(parameters["properties"]["subagent"]["type"], "string");
     assert_eq!(parameters["required"], json!(["prompt", "subagent"]));
 }
+
+#[test]
+fn resolve_subagent_model_rejects_mismatched_wire_api_on_pinned_provider() {
+    let mut config = test_config();
+    config.providers.insert(
+        "gw".to_string(),
+        loom_coding_agent::config::ProviderSettings {
+            kind: String::new(),
+            api: Some("openai-responses".to_string()),
+            ..Default::default()
+        },
+    );
+    let mut catalog = loom_providers::ModelCatalog::builtin();
+    catalog.insert(
+        loom_providers::ModelInfo::new(
+            "gpt-4o",
+            "gw",
+            loom_providers::ModelCapabilities {
+                context_window: 32_000,
+                max_output_tokens: 4_000,
+                input_modalities: vec![loom_providers::Modality::Text],
+                output_modalities: vec![loom_providers::Modality::Text],
+                tool_call: true,
+                reasoning: false,
+                prompt_caching: false,
+                structured_output: loom_providers::StructuredOutputSupport::Tool,
+                pricing: None,
+            },
+        )
+        .with_api(loom_providers::WireApi::OpenAiChat),
+    );
+    let error =
+        loom_coding_agent::config::resolve_subagent_model(&config, &catalog, "openai", "gw/gpt-4o")
+            .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(error.message.contains("belongs to provider"), "{error}");
+
+    // Valid builtin composite entry `openai-responses/gpt-4o` succeeds.
+    let resolved = loom_coding_agent::config::resolve_subagent_model(
+        &config,
+        &catalog,
+        "openai",
+        "openai-responses/gpt-4o",
+    )
+    .expect("openai-responses/gpt-4o must resolve cleanly");
+    assert_eq!(resolved.provider, "openai-responses");
+    assert_eq!(resolved.model, "gpt-4o");
+    assert_eq!(
+        resolved.info.api,
+        Some(loom_providers::WireApi::OpenAiResponses)
+    );
+}

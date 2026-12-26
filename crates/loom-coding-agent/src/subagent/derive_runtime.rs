@@ -211,9 +211,19 @@ pub(crate) fn resolve_child_model_and_thinking(
                 )
             }
             None => {
+                let runtime = parent.config.runtime_config();
                 let model_info = parent
                     .model_info
                     .clone()
+                    .or_else(|| {
+                        loom_runtime::lookup_model_for_provider(
+                            &runtime,
+                            catalog,
+                            &parent.provider_name,
+                            &parent.model,
+                        )
+                        .cloned()
+                    })
                     .or_else(|| catalog.get(&parent.model).cloned())
                     .unwrap_or_else(|| {
                         config::fallback_model_info(&parent.model, &parent.provider_name)
@@ -315,9 +325,19 @@ pub(crate) fn child_runtime_middlewares(
         Some(services) => services.build_model_catalog(&context.config),
         None => crate::config::build_catalog(&context.config),
     };
+    let runtime = context.config.runtime_config();
     let model_info = context
         .model_info
         .clone()
+        .or_else(|| {
+            loom_runtime::lookup_model_for_provider(
+                &runtime,
+                &catalog,
+                &context.provider_name,
+                &context.model,
+            )
+            .cloned()
+        })
         .or_else(|| catalog.get(&context.model).cloned())
         .unwrap_or_else(|| config::fallback_model_info(&context.model, &context.provider_name));
     let media_caps = Arc::new(std::sync::RwLock::new(

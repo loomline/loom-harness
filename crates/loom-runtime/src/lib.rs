@@ -15,6 +15,7 @@ pub mod app_server;
 mod app_server_complete;
 pub mod catalog;
 mod catalog_ext;
+mod catalog_overlay;
 pub mod config;
 pub mod context;
 pub mod context_files;
@@ -40,15 +41,16 @@ pub mod tools;
 #[cfg(feature = "app-server")]
 pub use app_server::{
     RuntimeSessionBackend, app_server_factory, app_server_factory_with_default_model,
-    apply_persisted_model, model_list_summaries,
+    model_list_summaries,
 };
 pub use catalog::{
-    EnvKeys, ResolvedModel, build_catalog, build_catalog_with_base,
+    EnvKeys, ResolvedModel, apply_persisted_model, build_catalog, build_catalog_with_base,
     extension_catalog_models_from_contributions, fallback_model_info, infer_provider_from_id,
-    no_env, parse_extension_catalog_model, resolve_definition_model,
-    resolve_definition_model_with_providers, resolve_explicit_model, resolve_model,
-    resolve_requested_model, resolved_thinking, try_build_catalog, try_build_catalog_with_base,
-    try_build_catalog_with_extensions, validate_providers, validate_providers_with_factory,
+    lookup_model_for_provider, no_env, parse_extension_catalog_model, resolve_catalog_model_info,
+    resolve_definition_model, resolve_definition_model_with_providers, resolve_explicit_model,
+    resolve_model, resolve_requested_model, resolved_thinking, split_model_reference,
+    try_build_catalog, try_build_catalog_with_base, try_build_catalog_with_extensions,
+    validate_providers, validate_providers_with_factory,
 };
 pub use config::{
     CompactionSettings, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BASE64_BYTES,

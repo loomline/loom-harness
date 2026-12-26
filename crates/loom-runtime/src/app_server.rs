@@ -21,8 +21,9 @@ use loom_protocol::results::{
 use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
 
+pub use crate::catalog::apply_persisted_model;
 use crate::catalog::{
-    EnvKeys, ResolvedModel, resolve_explicit_model, resolve_requested_model, resolved_thinking,
+    EnvKeys, ResolvedModel, resolve_requested_model, resolve_switched_model, resolved_thinking,
     try_build_catalog_with_base, try_build_catalog_with_extensions,
 };
 use crate::config::RuntimeConfig;
@@ -278,7 +279,8 @@ struct SessionModelSwitchHandle {
 
 impl ModelSwitchHandle for SessionModelSwitchHandle {
     fn request_model_switch(&self, model: &str) -> Result<ModelSwitchOutcome, LoomError> {
-        let (mut new_config, live_hooks) = self.live_state.config_and_hooks();
+        let (mut new_config, active_provider, live_hooks) = self.live_state.config_and_hooks();
+        new_config.provider = Some(active_provider);
         new_config.model = Some(model.to_string());
         #[cfg(feature = "extensions")]
         let ext_models = self
@@ -295,13 +297,6 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
             self.services.base_model_catalog().clone(),
             &ext_models,
         )?;
-        if new_catalog.get(model).is_none() {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!("unknown model: {model}"),
-            ));
-        }
-        new_config.provider = None;
         let env_keys = self
             .hook_config
             .env_keys
@@ -316,12 +311,7 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
             }
         };
         let mut new_resolved =
-            resolve_explicit_model(&new_config, &new_catalog, &env_keys, model, &env)?;
-        let mut new_config = RuntimeConfig {
-            model: Some(new_resolved.model.clone()),
-            provider: Some(new_resolved.provider.clone()),
-            ..new_config
-        };
+            resolve_switched_model(&mut new_config, &new_catalog, &env_keys, model, true, &env)?;
         new_resolved.params.thinking = resolved_thinking(&new_config)?;
         crate::session::selection::apply_selection_hooks_sync(
             &live_hooks,
@@ -1064,31 +1054,5 @@ fn map_missing_session(error: LoomError) -> LoomError {
         LoomError::new(ErrorKind::NotFound, error.message)
     } else {
         error
-    }
-}
-
-/// Map a recorded persisted `ModelChange` onto a resumed config so callers
-/// that do not request an explicit model continue with the last active model.
-pub fn apply_persisted_model(
-    config: &mut RuntimeConfig,
-    catalog: &ModelCatalog,
-    session: &loom_session::Session,
-) -> bool {
-    let Some((model, provider)) = session.current_path().ok().and_then(|path| {
-        path.iter().rev().find_map(|entry| match &entry.kind {
-            loom_session::EntryKind::ModelChange { model, provider } => {
-                Some((model.clone(), provider.clone()))
-            }
-            _ => None,
-        })
-    }) else {
-        return false;
-    };
-    if catalog.get(&model).is_some() {
-        config.model = Some(model);
-        config.provider = provider;
-        true
-    } else {
-        false
     }
 }

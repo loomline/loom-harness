@@ -386,12 +386,7 @@ impl RuntimeSession {
                     services.base_model_catalog().clone(),
                     &ext_models,
                 )?;
-                if let Some(info) = catalog
-                    .get_for_provider(&resolved.provider, &resolved.model)
-                    .or_else(|| catalog.get(&resolved.model))
-                {
-                    resolved.info = info.clone();
-                }
+                crate::catalog::refresh_resolved_model_info(&config, &catalog, &mut resolved);
             }
             host.set_active_scope(initial_scope.clone());
         }
@@ -760,7 +755,8 @@ impl RuntimeSession {
     }
 
     pub fn model_info_for(&self, model: &str) -> Option<&ModelInfo> {
-        self.catalog.get(model)
+        let provider = Some(self.resolved.provider.as_str());
+        crate::catalog::resolve_catalog_model_info(&self.config, &self.catalog, provider, model)
     }
 
     pub fn model(&self) -> &str {

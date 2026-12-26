@@ -92,10 +92,12 @@ impl ChildModelHandles {
             Some(services) => services.build_model_catalog(&self.config),
             None => config::build_catalog(&self.config),
         };
-        let model_info = catalog
-            .get(model)
-            .cloned()
-            .unwrap_or_else(|| config::fallback_model_info(model, &provider_name));
+        let runtime = self.config.runtime_config();
+        let model_info =
+            loom_runtime::lookup_model_for_provider(&runtime, &catalog, &provider_name, model)
+                .or_else(|| catalog.get(model))
+                .cloned()
+                .unwrap_or_else(|| config::fallback_model_info(model, &provider_name));
         *self
             .media_capabilities
             .write()

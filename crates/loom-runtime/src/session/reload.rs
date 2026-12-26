@@ -403,12 +403,11 @@ impl RuntimeSession {
         };
 
         let mut candidate_resolved = self.resolved.clone();
-        if let Some(info) = candidate_catalog
-            .get_for_provider(&candidate_resolved.provider, &candidate_resolved.model)
-            .or_else(|| candidate_catalog.get(&candidate_resolved.model))
-        {
-            candidate_resolved.info = info.clone();
-        }
+        crate::catalog::refresh_resolved_model_info(
+            &self.config,
+            &candidate_catalog,
+            &mut candidate_resolved,
+        );
         if let Some(validator) = &self.hook_config.model_config_validator {
             validator.validate(&self.config, &candidate_catalog, &candidate_resolved)?;
         }

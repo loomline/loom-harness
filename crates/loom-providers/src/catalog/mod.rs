@@ -413,6 +413,25 @@ impl ModelCatalog {
         })
     }
 
+    /// Lookup a model matching the most specific composite constraints
+    /// supplied (`api`, `provider`, `id`). When `api` is omitted and
+    /// `provider` is given, prefers the canonical wire API inferred from
+    /// `provider` before matching any entry owned by `provider`.
+    pub fn get_matching(
+        &self,
+        api: Option<&WireApi>,
+        provider: Option<&str>,
+        id: &str,
+    ) -> Option<&ModelInfo> {
+        match (api, provider) {
+            (Some(api), provider) => self.get_by_key(api, provider, id),
+            (None, Some(provider)) => self
+                .get_by_key(&WireApi::from_provider_kind(provider), Some(provider), id)
+                .or_else(|| self.get_for_provider(provider, id)),
+            (None, None) => self.get(id),
+        }
+    }
+
     /// Insert a model, silently skipping entries whose capabilities fail
     /// [`validate_model_capabilities`]. Use [`Self::try_insert`] when the
     /// caller needs the validation error.
@@ -457,17 +476,25 @@ impl ModelCatalog {
         }
     }
 
-    pub(crate) fn replace_entry_by_id(&mut self, id: &str, info: ModelInfo) {
-        if let Some(existing) = self.models.iter_mut().find(|model| model.id == id) {
-            *existing = info;
-        } else {
-            self.models.push(info);
-        }
+    pub(crate) fn upsert_entry(&mut self, info: ModelInfo) -> Option<ModelInfo> {
+        self.upsert_unchecked(info)
+    }
+
+    pub(crate) fn models_mut(&mut self) -> &mut Vec<ModelInfo> {
+        &mut self.models
     }
 
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.models.len();
         self.models.retain(|model| model.id != id);
+        self.models.len() != before
+    }
+
+    /// Remove entries matching both provider name and model id.
+    pub fn remove_for_provider(&mut self, provider: &str, id: &str) -> bool {
+        let before = self.models.len();
+        self.models
+            .retain(|model| !(model.provider == provider && model.id == id));
         self.models.len() != before
     }
 

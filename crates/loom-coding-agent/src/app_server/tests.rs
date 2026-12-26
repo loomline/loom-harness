@@ -356,3 +356,63 @@ fn factory_validates_requested_cwd_against_workspace() {
     .expect("matching cwd is accepted");
     drop(backend);
 }
+
+#[tokio::test]
+async fn factory_provider_override_and_switch_handle_ignore_env_hijack_on_prefixed_models() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    let keys = loom_providers::MemoryApiKeyStore::new();
+    keys.insert("OPENAI_API_KEY", "o-key");
+    keys.insert("ANTHROPIC_API_KEY", "a-key");
+    keys.insert("LOOM_PROVIDER", "openai");
+    keys.insert("LOOM_MODEL", "claude-sonnet-4-5");
+
+    let config = Config {
+        model: Some("gpt-4o".to_string()),
+        provider: Some("openai".to_string()),
+        ..Config::default()
+    };
+    let options = crate::session::SessionOptions::new()
+        .with_session_store(Arc::new(loom_testing::MemorySessionStore::new()))
+        .with_blob_store(Arc::new(loom_testing::MemoryBlobStore::new()))
+        .with_api_key_store(Arc::new(keys))
+        .without_extensions();
+
+    let provider = Arc::new(loom_testing::ScriptedProvider::new(vec![]));
+    let factory =
+        app_server_factory_with_options(workspace.clone(), config, Some(provider), options);
+    let mut backend = factory(BackendRequest {
+        session_id: None,
+        model: Some("openai-responses/gpt-4o".to_string()),
+        cwd: Some(workspace.to_string_lossy().into_owned()),
+        profile: None,
+        capabilities: loom_app_server::BackendCapabilities::default(),
+    })
+    .expect("prefixed request.model with provider_override must resolve");
+    assert_eq!(backend.model().as_deref(), Some("gpt-4o"));
+
+    // Idle set_model accepts prefixed model and rejects mismatched provider/model.
+    backend
+        .set_model("openai-responses/gpt-4o-mini")
+        .await
+        .expect("idle set_model accepts openai-responses/gpt-4o-mini");
+    assert_eq!(backend.model().as_deref(), Some("gpt-4o-mini"));
+    let err = backend.set_model("anthropic/gpt-4o").await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+
+    // Mid-turn handle switches without env hijack and normalizes bare model id.
+    let handle = backend
+        .model_switch_handle()
+        .expect("coding backend exposes ParentModelSwitchHandle");
+    let outcome = handle
+        .request_model_switch("openai-responses/gpt-4o")
+        .expect("handle switch accepts openai-responses/gpt-4o");
+    match outcome {
+        loom_app_server::ModelSwitchOutcome::Applied { model, .. }
+        | loom_app_server::ModelSwitchOutcome::Queued { model } => assert_eq!(model, "gpt-4o"),
+    }
+    let err = handle.request_model_switch("anthropic/gpt-4o").unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+}

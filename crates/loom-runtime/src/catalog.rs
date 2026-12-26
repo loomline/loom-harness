@@ -8,17 +8,16 @@
 
 use loom_core::{ErrorKind, ErrorPhase, LoomError, ModelParams, ThinkingConfig};
 use loom_providers::{
-    Modality, ModelCapabilities, ModelCatalog, ModelCatalogOverlay, ModelInfo,
-    ModelOverride as CatalogModelOverride, ProviderConfig, ProviderFactory,
-    StructuredOutputSupport, VirtualModelDefinition, WireApi,
+    Modality, ModelCapabilities, ModelCatalog, ModelInfo, ProviderConfig, ProviderFactory,
+    StructuredOutputSupport, WireApi,
 };
 
 pub use crate::catalog_ext::{
     extension_catalog_models_from_contributions, parse_extension_catalog_model,
 };
+use crate::catalog_overlay::catalog_overlay_for_config;
 use crate::config::{
-    FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, ModelOverride, ProviderModelConfig,
-    RuntimeConfig,
+    FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, ProviderModelConfig, RuntimeConfig,
 };
 
 /// Environment variable names a host chooses for model/provider/base-url
@@ -59,7 +58,10 @@ pub fn no_env(_key: &str) -> Option<String> {
 }
 
 /// Conservative capabilities for models absent from the catalog and config.
-fn fallback_capabilities(context_window: usize, max_output_tokens: usize) -> ModelCapabilities {
+pub(crate) fn fallback_capabilities(
+    context_window: usize,
+    max_output_tokens: usize,
+) -> ModelCapabilities {
     ModelCapabilities {
         context_window,
         max_output_tokens,
@@ -162,204 +164,13 @@ pub fn try_build_catalog_with_extensions(
     let mut catalog = seed_catalog_with_base(config, base, extension_models);
     let overlay = catalog_overlay_for_config(config, &catalog)?;
     if !overlay.removals.is_empty()
+        || !overlay.remove_keys.is_empty()
         || !overlay.virtual_models.is_empty()
         || !overlay.overrides.is_empty()
     {
         catalog.apply_overlay(&overlay)?;
     }
     Ok(catalog)
-}
-
-fn catalog_overlay_for_config(
-    config: &RuntimeConfig,
-    catalog: &ModelCatalog,
-) -> Result<ModelCatalogOverlay, LoomError> {
-    let mut overlay = ModelCatalogOverlay::default();
-    let mut virtual_ids: Vec<String> = Vec::new();
-    for (id, item) in &config.models {
-        let virtual_model = item.base_model.is_some() || catalog.get(id).is_none();
-        if virtual_model {
-            define_virtual_model(
-                id,
-                config,
-                catalog,
-                &mut overlay.virtual_models,
-                &mut virtual_ids,
-                &mut Vec::new(),
-            )?;
-        } else {
-            let existing = catalog.get(id).expect("checked above");
-            overlay
-                .overrides
-                .push(existing_override(id, item, existing)?);
-        }
-    }
-    Ok(overlay)
-}
-
-fn define_virtual_model(
-    id: &str,
-    config: &RuntimeConfig,
-    catalog: &ModelCatalog,
-    virtuals: &mut Vec<VirtualModelDefinition>,
-    defined: &mut Vec<String>,
-    visiting: &mut Vec<String>,
-) -> Result<(), LoomError> {
-    if defined.iter().any(|existing| existing == id) {
-        return Ok(());
-    }
-    if visiting.iter().any(|active| active == id) {
-        return Err(LoomError::config(format!("model `{id}` base_model cycle")));
-    }
-    let Some(item) = config.models.get(id) else {
-        return Err(LoomError::config(format!("model `{id}` is not configured")));
-    };
-    visiting.push(id.to_string());
-    let base_info = match &item.base_model {
-        Some(base_model) => {
-            let base = base_model.trim();
-            if base.is_empty() {
-                return Err(LoomError::config(format!(
-                    "model `{id}` base_model must not be empty"
-                )));
-            }
-            if let Some(info) = catalog.get(base) {
-                Some(info.clone())
-            } else if config.models.contains_key(base) {
-                define_virtual_model(base, config, catalog, virtuals, defined, visiting)?;
-                virtuals
-                    .iter()
-                    .find(|virtual_model| virtual_model.id == base)
-                    .map(|virtual_model| {
-                        ModelInfo::new(
-                            base.to_string(),
-                            virtual_model.provider.clone(),
-                            virtual_model.capabilities.clone(),
-                        )
-                    })
-            } else {
-                return Err(LoomError::config(format!(
-                    "model `{id}` base_model `{base}` is not in the model catalog"
-                )));
-            }
-        }
-        None => None,
-    };
-    visiting.pop();
-    let mut capabilities = match (&item.capabilities, &base_info) {
-        (Some(caps), _) => caps.clone(),
-        (None, Some(base)) => base.declared.clone(),
-        (None, None) => fallback_capabilities(
-            item.context_window.unwrap_or(FALLBACK_CONTEXT_WINDOW),
-            item.max_output_tokens.unwrap_or_else(|| {
-                FALLBACK_MAX_OUTPUT_TOKENS
-                    .min(item.context_window.unwrap_or(FALLBACK_CONTEXT_WINDOW))
-            }),
-        ),
-    };
-    if item.capabilities.is_none() {
-        if let Some(context_window) = item.context_window {
-            capabilities.context_window = context_window;
-            if item.max_output_tokens.is_none()
-                && capabilities.max_output_tokens > capabilities.context_window
-            {
-                // Catalog capabilities require max_output_tokens <=
-                // context_window; an unspecified max follows a lowered context.
-                capabilities.max_output_tokens = capabilities.context_window;
-            }
-        }
-        if let Some(max_output_tokens) = item.max_output_tokens {
-            capabilities.max_output_tokens = max_output_tokens;
-        }
-    }
-    apply_capability_overrides(&mut capabilities, item);
-    let provider = item
-        .provider
-        .clone()
-        .or_else(|| base_info.as_ref().map(|base| base.provider.clone()))
-        .or_else(|| infer_provider_from_id(id))
-        .unwrap_or_else(|| "unknown".to_string());
-    virtuals.push(VirtualModelDefinition {
-        id: id.to_string(),
-        provider,
-        base_model: item.base_model.clone(),
-        capabilities,
-    });
-    defined.push(id.to_string());
-    Ok(())
-}
-
-fn apply_capability_overrides(capabilities: &mut ModelCapabilities, item: &ModelOverride) {
-    if let Some(supports_images) = item.supports_images {
-        capabilities
-            .input_modalities
-            .retain(|modality| *modality != Modality::Image);
-        if supports_images {
-            if !capabilities.input_modalities.contains(&Modality::Text) {
-                capabilities.input_modalities.insert(0, Modality::Text);
-            }
-            capabilities.input_modalities.push(Modality::Image);
-        }
-    }
-    if let Some(modalities) = &item.input_modalities {
-        capabilities.input_modalities = modalities.clone();
-    }
-    if let Some(modalities) = &item.output_modalities {
-        capabilities.output_modalities = modalities.clone();
-    }
-    if let Some(tool_call) = item.supports_tool_call {
-        capabilities.tool_call = tool_call;
-    }
-    if let Some(reasoning) = item.reasoning {
-        capabilities.reasoning = reasoning;
-    }
-    if let Some(prompt_caching) = item.prompt_caching {
-        capabilities.prompt_caching = prompt_caching;
-    }
-    if let Some(pricing) = &item.pricing {
-        capabilities.pricing = Some(pricing.clone());
-    }
-}
-
-fn existing_override(
-    id: &str,
-    item: &ModelOverride,
-    existing: &ModelInfo,
-) -> Result<CatalogModelOverride, LoomError> {
-    let mut declared = existing.declared.clone();
-    let mut effective = existing.effective.clone();
-    if let Some(context_window) = item.context_window {
-        effective.context_window = context_window.min(existing.declared.context_window);
-        if item.max_output_tokens.is_none()
-            && effective.max_output_tokens > effective.context_window
-        {
-            // Catalog capabilities require max_output_tokens <= context_window;
-            // an unspecified max follows a lowered context.
-            effective.max_output_tokens = effective.context_window;
-        }
-    }
-    if let Some(max_output_tokens) = item.max_output_tokens {
-        effective.max_output_tokens = max_output_tokens.min(existing.declared.max_output_tokens);
-    }
-    if let Some(caps) = &item.capabilities {
-        declared = caps.clone();
-        effective = caps.clone();
-    }
-    apply_capability_overrides(&mut declared, item);
-    apply_capability_overrides(&mut effective, item);
-    // Legacy context/max clamps stay effective-only over the declared values.
-    if let Some(context_window) = item.context_window {
-        effective.context_window = context_window.min(declared.context_window);
-    }
-    if let Some(max_output_tokens) = item.max_output_tokens {
-        effective.max_output_tokens = max_output_tokens.min(declared.max_output_tokens);
-    }
-    Ok(CatalogModelOverride {
-        id: id.to_string(),
-        provider: item.provider.clone(),
-        declared: (declared != existing.declared).then_some(declared),
-        effective: (effective != existing.effective).then_some(effective),
-    })
 }
 
 /// Validate configured provider kinds against `factory` before a session
@@ -423,14 +234,271 @@ pub fn validate_providers(config: &RuntimeConfig) -> Result<(), LoomError> {
     validate_providers_with_factory(config, &ProviderFactory::builtin())
 }
 
+/// Effective wire protocol for `provider` under `config`, checking
+/// `[providers.<name>]` before falling back to [`WireApi::from_provider_kind`].
+pub(crate) fn effective_provider_api(config: &RuntimeConfig, provider: &str) -> WireApi {
+    config.providers.get(provider).map_or_else(
+        || WireApi::from_provider_kind(provider),
+        |settings| settings.effective_api(provider),
+    )
+}
+
 /// Whether `provider` resolves to the Anthropic Messages wire protocol under
 /// `config` (checking `[providers.<name>]` `api`/`kind` before falling back to
 /// the provider name).
 pub(crate) fn is_anthropic_messages_provider(config: &RuntimeConfig, provider: &str) -> bool {
-    config.providers.get(provider).map_or_else(
-        || WireApi::from_provider_kind(provider),
-        |settings| settings.effective_api(provider),
-    ) == WireApi::AnthropicMessages
+    effective_provider_api(config, provider) == WireApi::AnthropicMessages
+}
+
+fn is_known_provider(config: &RuntimeConfig, catalog: &ModelCatalog, provider: &str) -> bool {
+    matches!(provider, "anthropic" | "openai" | "openai-responses")
+        || config.providers.contains_key(provider)
+        || catalog.iter().any(|info| info.provider == provider)
+}
+
+/// Lookup a model in `catalog` using the composite `(api, provider, model_id)`
+/// key derived from `config`. Only falls back to 2-axis `(provider, model_id)`
+/// lookup when `provider`'s wire API is not pinned by `config.providers` or a
+/// builtin provider name (such as extension-contributed providers whose
+/// `WireApi` is carried by their catalog entries).
+pub fn lookup_model_for_provider<'a>(
+    config: &RuntimeConfig,
+    catalog: &'a ModelCatalog,
+    provider: &str,
+    model: &str,
+) -> Option<&'a ModelInfo> {
+    let api = effective_provider_api(config, provider);
+    if let Some(info) = catalog.get_by_key(&api, Some(provider), model) {
+        return Some(info);
+    }
+    let api_is_pinned = config.providers.contains_key(provider)
+        || matches!(
+            api,
+            WireApi::AnthropicMessages | WireApi::OpenAiChat | WireApi::OpenAiResponses
+        );
+    if api_is_pinned {
+        None
+    } else {
+        catalog.get_for_provider(provider, model)
+    }
+}
+
+/// Look up catalog metadata for a bare model id or `provider/model` reference.
+///
+/// When `reference` carries a known `provider/` prefix (and is not itself a
+/// literal catalog id), resolves strictly within that provider (returning
+/// `None` for invalid pairs like `anthropic/gpt-4o`). For bare ids, prefers
+/// `active_provider` when supplied and owning the model before falling back to
+/// `catalog.get`.
+pub fn resolve_catalog_model_info<'a>(
+    config: &RuntimeConfig,
+    catalog: &'a ModelCatalog,
+    active_provider: Option<&str>,
+    reference: &str,
+) -> Option<&'a ModelInfo> {
+    let (prefixed_provider, bare_model) = split_model_reference(config, catalog, reference);
+    if let Some(provider) = prefixed_provider {
+        return lookup_model_for_provider(config, catalog, &provider, &bare_model);
+    }
+    if let Some(provider) = active_provider
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+        && let Some(info) = lookup_model_for_provider(config, catalog, provider, &bare_model)
+    {
+        return Some(info);
+    }
+    catalog.get(&bare_model)
+}
+
+fn resolve_info_for_provider(
+    config: &RuntimeConfig,
+    catalog: &ModelCatalog,
+    provider: &str,
+    model: &str,
+) -> Option<ModelInfo> {
+    let api = effective_provider_api(config, provider);
+    lookup_model_for_provider(config, catalog, provider, model)
+        .cloned()
+        .or_else(|| {
+            catalog
+                .get_by_key(&api, None, model)
+                .or_else(|| catalog.get(model))
+                .cloned()
+                .map(|mut info| {
+                    info.provider = provider.to_string();
+                    info.api = Some(api);
+                    info
+                })
+        })
+}
+
+/// Refresh `resolved.info` from `catalog` using the same composite lookup and
+/// custom-gateway fallback chain as model resolution.
+#[cfg(feature = "extensions")]
+pub(crate) fn refresh_resolved_model_info(
+    config: &RuntimeConfig,
+    catalog: &ModelCatalog,
+    resolved: &mut ResolvedModel,
+) {
+    if let Some(info) =
+        resolve_info_for_provider(config, catalog, &resolved.provider, &resolved.model)
+    {
+        resolved.info = info;
+    }
+}
+
+/// Split an optional `provider/model` reference when `reference` is not itself
+/// a literal catalog id and the prefix names a known provider.
+pub fn split_model_reference(
+    config: &RuntimeConfig,
+    catalog: &ModelCatalog,
+    reference: &str,
+) -> (Option<String>, String) {
+    let trimmed = reference.trim();
+    if catalog.get(trimmed).is_none()
+        && let Some((provider, model)) = trimmed.split_once('/')
+    {
+        let provider = provider.trim();
+        let model = model.trim();
+        if !provider.is_empty() && !model.is_empty() && is_known_provider(config, catalog, provider)
+        {
+            return (Some(provider.to_string()), model.to_string());
+        }
+    }
+    (None, trimmed.to_string())
+}
+
+fn prepare_model_switch_config(
+    config: &mut RuntimeConfig,
+    catalog: &ModelCatalog,
+    requested: &str,
+    require_catalog_entry: bool,
+) -> Result<bool, LoomError> {
+    let (prefixed_provider, bare_model) = split_model_reference(config, catalog, requested);
+    if let Some(provider) = prefixed_provider {
+        if require_catalog_entry
+            && lookup_model_for_provider(config, catalog, &provider, &bare_model).is_none()
+        {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown model: {requested}"),
+            ));
+        }
+        config.provider = Some(provider);
+        config.model = Some(requested.trim().to_string());
+        return Ok(true);
+    }
+    let exists_in_catalog = catalog.get(&bare_model).is_some();
+    if require_catalog_entry && !exists_in_catalog {
+        return Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!("unknown model: {requested}"),
+        ));
+    }
+    if exists_in_catalog {
+        let active_owns_target = config
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty())
+            .is_some_and(|provider| {
+                lookup_model_for_provider(config, catalog, provider, &bare_model).is_some()
+            });
+        if !active_owns_target {
+            config.provider = None;
+        }
+    }
+    config.model = Some(bare_model);
+    Ok(false)
+}
+
+/// Resolve an explicit runtime model switch (`switch_model` / `set_model`).
+/// Preserves `provider/model` prefixes and active-provider ownership for bare
+/// sibling switches, while ignoring startup model/provider env vars so they
+/// cannot hijack an explicit switch target (only `env_keys.base_url` applies).
+pub(crate) fn resolve_switched_model(
+    config: &mut RuntimeConfig,
+    catalog: &ModelCatalog,
+    env_keys: &EnvKeys,
+    requested: &str,
+    require_catalog_entry: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<ResolvedModel, LoomError> {
+    if requested.trim().is_empty() {
+        return Err(LoomError::config("model must not be empty"));
+    }
+    let had_prefix =
+        prepare_model_switch_config(config, catalog, requested, require_catalog_entry)?;
+    let switch_env_keys = EnvKeys::new("", "", env_keys.base_url.clone());
+    let model = config
+        .model
+        .clone()
+        .unwrap_or_else(|| requested.trim().to_string());
+    let resolved =
+        resolve_for_model_inner(config, catalog, &switch_env_keys, model, env, had_prefix)?;
+    config.model = Some(resolved.model.clone());
+    config.provider = Some(resolved.provider.clone());
+    Ok(resolved)
+}
+
+/// Map a recorded persisted `ModelChange` onto a resumed config so callers
+/// that do not request an explicit model continue with the last active model.
+/// Validates persisted `(provider, model)` pairs against the composite catalog
+/// so stale or mismatched providers are not blindly restored.
+pub fn apply_persisted_model(
+    config: &mut RuntimeConfig,
+    catalog: &ModelCatalog,
+    session: &loom_session::Session,
+) -> bool {
+    let Some((raw_model, persisted_provider)) = session.current_path().ok().and_then(|path| {
+        path.iter().rev().find_map(|entry| match &entry.kind {
+            loom_session::EntryKind::ModelChange { model, provider } => {
+                Some((model.clone(), provider.clone()))
+            }
+            _ => None,
+        })
+    }) else {
+        return false;
+    };
+    let trimmed_provider = persisted_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty());
+    if let Some(provider) = trimmed_provider {
+        let (prefixed_provider, bare_model) = split_model_reference(config, catalog, &raw_model);
+        let model_id = if prefixed_provider.as_deref() == Some(provider) {
+            bare_model
+        } else {
+            raw_model.trim().to_string()
+        };
+        if lookup_model_for_provider(config, catalog, provider, &model_id).is_some() {
+            config.model = Some(model_id);
+            config.provider = Some(provider.to_string());
+            return true;
+        }
+        return false;
+    }
+    let (prefixed_provider, bare_model) = split_model_reference(config, catalog, &raw_model);
+    match prefixed_provider {
+        Some(provider) => {
+            if lookup_model_for_provider(config, catalog, &provider, &bare_model).is_some() {
+                config.model = Some(bare_model);
+                config.provider = Some(provider);
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            if catalog.get(&bare_model).is_some() {
+                config.model = Some(bare_model);
+                config.provider = None;
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 /// Prefix heuristic only.
@@ -470,38 +538,64 @@ fn default_model_or_error(
         .ok_or_else(|| LoomError::config("no model configured and no default model provided"))
 }
 
-fn resolve_for_model(
+fn resolve_for_model_inner(
     config: &RuntimeConfig,
     catalog: &ModelCatalog,
     env_keys: &EnvKeys,
     model: String,
     env: &dyn Fn(&str) -> Option<String>,
+    allow_prefix_provider_override: bool,
 ) -> Result<ResolvedModel, LoomError> {
-    let provider = non_empty(env, &env_keys.provider)
-        .or_else(|| {
-            config
-                .provider
-                .clone()
-                .filter(|provider| !provider.trim().is_empty())
-        })
-        .or_else(|| catalog.get(&model).map(|info| info.provider.clone()))
-        .or_else(|| infer_provider_from_id(&model))
-        .ok_or_else(|| {
-            LoomError::config(format!(
-                "cannot determine provider for model `{model}`; set `provider` in config or `{}`",
-                env_keys.provider
-            ))
-        })?;
+    let explicit_provider = non_empty(env, &env_keys.provider).or_else(|| {
+        config
+            .provider
+            .clone()
+            .filter(|provider| !provider.trim().is_empty())
+    });
+    let (prefixed_provider, bare_model) = split_model_reference(config, catalog, &model);
+    let (provider, model) = if allow_prefix_provider_override
+        && let Some(prefixed) = prefixed_provider
+    {
+        (prefixed, bare_model)
+    } else if let Some(explicit) = explicit_provider {
+        // When an explicit provider is already configured (for example a
+        // gateway like `openrouter` using slash-containing upstream ids such
+        // as `openai/gpt-4o`), keep the literal model id unless the prefix
+        // redundantly repeats that same provider for a catalog-known model.
+        if prefixed_provider.as_deref() == Some(explicit.as_str())
+            && lookup_model_for_provider(config, catalog, &explicit, &bare_model).is_some()
+        {
+            (explicit, bare_model)
+        } else {
+            (explicit, model.trim().to_string())
+        }
+    } else if let Some(prefixed) = prefixed_provider {
+        (prefixed, bare_model)
+    } else {
+        let inferred = catalog
+            .get(&model)
+            .map(|info| info.provider.clone())
+            .or_else(|| infer_provider_from_id(&model))
+            .ok_or_else(|| {
+                LoomError::config(format!(
+                    "cannot determine provider for model `{model}`; set `provider` in config or `{}`",
+                    env_keys.provider
+                ))
+            })?;
+        (inferred, model)
+    };
 
     let base_url = non_empty(env, &env_keys.base_url)
         .or_else(|| config.base_url.clone().filter(|url| !url.trim().is_empty()));
 
-    let info = catalog.get(&model).cloned().unwrap_or_else(|| {
+    let api = effective_provider_api(config, &provider);
+    let info = resolve_info_for_provider(config, catalog, &provider, &model).unwrap_or_else(|| {
         ModelInfo::new(
             model.clone(),
             provider.clone(),
             fallback_capabilities(FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS),
         )
+        .with_api(api)
     });
 
     let mut params = config.params.clone();
@@ -542,7 +636,7 @@ pub fn resolve_model(
         })
         .map(Ok)
         .unwrap_or_else(|| default_model_or_error(config, default_model))?;
-    resolve_for_model(config, catalog, env_keys, model, env)
+    resolve_for_model_inner(config, catalog, env_keys, model, env, false)
 }
 
 /// Resolve the configured model while ignoring the model env override.
@@ -555,13 +649,14 @@ pub fn resolve_explicit_model(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ResolvedModel, LoomError> {
     let model = default_model_or_error(config, default_model)?;
-    resolve_for_model(config, catalog, env_keys, model, env)
+    resolve_for_model_inner(config, catalog, env_keys, model, env, false)
 }
 
 /// Resolve a caller-requested model (for example from a CLI flag). A requested
 /// model must exist in the catalog and masks only the model env override; when
 /// absent, [`resolve_model`] applies. The resolved model is stored back into
-/// `config.model`.
+/// `config.model`, and `config.provider` is populated when resolved from a
+/// `provider/model` prefix or when previously unset.
 pub fn resolve_requested_model(
     config: &mut RuntimeConfig,
     catalog: &ModelCatalog,
@@ -571,8 +666,17 @@ pub fn resolve_requested_model(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ResolvedModel, LoomError> {
     let explicit_requested = requested_model.map(str::trim).filter(|m| !m.is_empty());
+    let mut requested_had_prefix = false;
     if let Some(requested) = explicit_requested {
-        if catalog.get(requested).is_none() {
+        let (prefixed_provider, bare_model) = split_model_reference(config, catalog, requested);
+        let found = match prefixed_provider.as_deref() {
+            Some(provider) => {
+                requested_had_prefix = true;
+                lookup_model_for_provider(config, catalog, provider, &bare_model).is_some()
+            }
+            None => catalog.get(&bare_model).is_some(),
+        };
+        if !found {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
                 format!("unknown model: {requested}"),
@@ -582,12 +686,20 @@ pub fn resolve_requested_model(
         }
         config.model = Some(requested.to_string());
     }
-    let resolved = if explicit_requested.is_some() {
-        resolve_explicit_model(config, catalog, env_keys, default_model, env)?
+    let resolved = if let Some(requested) = explicit_requested {
+        resolve_for_model_inner(
+            config,
+            catalog,
+            env_keys,
+            requested.to_string(),
+            env,
+            requested_had_prefix,
+        )?
     } else {
         resolve_model(config, catalog, env_keys, default_model, env)?
     };
     config.model = Some(resolved.model.clone());
+    config.provider = Some(resolved.provider.clone());
     Ok(resolved)
 }
 
@@ -667,15 +779,18 @@ pub fn resolve_definition_model_with_providers(
             (provider.to_string(), reference.to_string())
         }
     };
-    let info: ModelInfo = catalog.get(&model).cloned().ok_or_else(|| {
-        LoomError::config(format!("unknown model `{model}` for provider `{provider}`"))
-    })?;
-    if info.provider != provider {
-        return Err(LoomError::config(format!(
-            "model `{model}` belongs to provider `{}` not `{provider}`",
-            info.provider
-        )));
-    }
+    let info: ModelInfo = lookup_model_for_provider(config, catalog, &provider, &model)
+        .cloned()
+        .ok_or_else(|| {
+            if let Some(other) = catalog.get(&model) {
+                LoomError::config(format!(
+                    "model `{model}` belongs to provider `{}` not `{provider}`",
+                    other.provider
+                ))
+            } else {
+                LoomError::config(format!("unknown model `{model}` for provider `{provider}`"))
+            }
+        })?;
     let mut params = config.params.clone();
     if params.max_tokens.is_none() && is_anthropic_messages_provider(config, &provider) {
         let max_output = info.effective_capabilities().max_output_tokens;

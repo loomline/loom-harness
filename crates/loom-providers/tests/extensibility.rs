@@ -171,14 +171,17 @@ fn catalog_overlay_applies_removals_virtual_models_and_overrides() {
     let mut catalog = ModelCatalog::builtin();
     let overlay = ModelCatalogOverlay {
         removals: vec!["gpt-4o".into()],
+        remove_keys: vec![],
         virtual_models: vec![VirtualModelDefinition {
             id: "sonnet-fast".into(),
             provider: "anthropic".into(),
+            api: None,
             base_model: Some("claude-sonnet-4-5".into()),
             capabilities: caps(64_000, 8_000),
         }],
         overrides: vec![ModelOverride {
             id: "claude-haiku-4-5".into(),
+            api: None,
             provider: Some("partner".into()),
             declared: Some(caps(100_000, 4_000)),
             effective: Some(caps(50_000, 2_000)),
@@ -209,9 +212,11 @@ fn catalog_overlay_applies_removals_virtual_models_and_overrides() {
 fn catalog_overlay_serializes_and_from_overlay_starts_from_builtin() {
     let overlay = ModelCatalogOverlay {
         removals: vec!["gpt-4.1".into()],
+        remove_keys: vec![],
         virtual_models: vec![VirtualModelDefinition {
             id: "claude-sonnet-preview".into(),
             provider: "anthropic".into(),
+            api: None,
             base_model: Some("claude-sonnet-4-5".into()),
             capabilities: caps(100_000, 10_000),
         }],
@@ -233,6 +238,7 @@ fn catalog_overlay_fails_closed_without_partial_mutation() {
     let before = catalog.list();
     let base_overlay = |virtual_models, overrides| ModelCatalogOverlay {
         removals: vec!["gpt-4o".into()],
+        remove_keys: vec![],
         virtual_models,
         overrides,
     };
@@ -241,6 +247,7 @@ fn catalog_overlay_fails_closed_without_partial_mutation() {
         vec![VirtualModelDefinition {
             id: "virtual".into(),
             provider: "anthropic".into(),
+            api: None,
             base_model: Some("removed-or-missing".into()),
             capabilities: caps(10_000, 1_000),
         }],
@@ -254,6 +261,7 @@ fn catalog_overlay_fails_closed_without_partial_mutation() {
         vec![VirtualModelDefinition {
             id: "virtual".into(),
             provider: "  ".into(),
+            api: None,
             base_model: None,
             capabilities: caps(10_000, 1_000),
         }],
@@ -267,6 +275,7 @@ fn catalog_overlay_fails_closed_without_partial_mutation() {
         vec![VirtualModelDefinition {
             id: "virtual".into(),
             provider: "anthropic".into(),
+            api: None,
             base_model: None,
             capabilities: caps(1_000, 2_000),
         }],
@@ -280,6 +289,7 @@ fn catalog_overlay_fails_closed_without_partial_mutation() {
         vec![],
         vec![ModelOverride {
             id: "missing-model".into(),
+            api: None,
             provider: Some("anthropic".into()),
             declared: None,
             effective: None,
@@ -293,6 +303,7 @@ fn catalog_overlay_fails_closed_without_partial_mutation() {
         vec![],
         vec![ModelOverride {
             id: "gpt-4o".into(),
+            api: None,
             provider: None,
             declared: Some(caps(100, 200)),
             effective: None,
@@ -308,27 +319,51 @@ fn catalog_overlay_last_duplicate_definition_wins() {
     let mut catalog = ModelCatalog::new();
     let overlay = ModelCatalogOverlay {
         removals: vec![],
+        remove_keys: vec![],
         virtual_models: vec![
             VirtualModelDefinition {
                 id: "dup".into(),
                 provider: "first".into(),
+                api: None,
                 base_model: None,
                 capabilities: caps(1_000, 100),
             },
             VirtualModelDefinition {
                 id: "dup".into(),
-                provider: "second".into(),
+                provider: "first".into(),
+                api: None,
                 base_model: None,
                 capabilities: caps(2_000, 200),
+            },
+            VirtualModelDefinition {
+                id: "dup".into(),
+                provider: "second".into(),
+                api: None,
+                base_model: None,
+                capabilities: caps(3_000, 300),
             },
         ],
         overrides: vec![],
     };
     let stats = catalog.apply_overlay(&overlay).unwrap();
-    assert_eq!(stats.added, 1);
+    assert_eq!(stats.added, 2);
     assert_eq!(stats.replaced, 1);
-    assert_eq!(catalog.get("dup").unwrap().provider, "second");
-    assert_eq!(catalog.get("dup").unwrap().declared.context_window, 2_000);
+    assert_eq!(
+        catalog
+            .get_for_provider("first", "dup")
+            .unwrap()
+            .declared
+            .context_window,
+        2_000
+    );
+    assert_eq!(
+        catalog
+            .get_for_provider("second", "dup")
+            .unwrap()
+            .declared
+            .context_window,
+        3_000
+    );
 }
 
 #[test]
@@ -337,6 +372,7 @@ fn catalog_overlay_virtual_base_model_inherits_provider_and_capabilities() {
     let base = base_catalog.get("claude-sonnet-4-5").cloned().unwrap();
     let overlay = ModelCatalogOverlay {
         removals: vec![],
+        remove_keys: vec![],
         virtual_models: vec![VirtualModelDefinition::inheriting(
             "sonnet-alias",
             "claude-sonnet-4-5",
@@ -354,9 +390,11 @@ fn catalog_overlay_virtual_base_model_inherits_provider_and_capabilities() {
     // overlay inheritance must produce the same entry.
     let runtime_style = ModelCatalogOverlay {
         removals: vec![],
+        remove_keys: vec![],
         virtual_models: vec![VirtualModelDefinition {
             id: "sonnet-alias".into(),
             provider: base.provider.clone(),
+            api: base.api.clone(),
             base_model: Some("claude-sonnet-4-5".into()),
             capabilities: base.declared.clone(),
         }],
@@ -377,6 +415,7 @@ fn catalog_overlay_virtual_base_model_inherits_provider_and_capabilities() {
 
     let explicit_overlay = ModelCatalogOverlay {
         removals: vec![],
+        remove_keys: vec![],
         virtual_models: vec![
             VirtualModelDefinition::inheriting("explicit", "claude-sonnet-4-5")
                 .with_provider("partner")

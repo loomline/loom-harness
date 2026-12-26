@@ -129,22 +129,27 @@ pub fn resolve_subagent_model(
             (provider.to_string(), reference.to_string())
         }
     };
-    let info: ModelInfo = catalog.get(&model).cloned().ok_or_else(|| {
-        LoomError::config(format!(
-            "unknown model `{model}` for subagent provider `{provider}`"
-        ))
-    })?;
-    if info.provider != provider {
-        return Err(LoomError::config(format!(
-            "model `{model}` belongs to provider `{}` not `{provider}`",
-            info.provider
-        )));
-    }
-    let mut params = config.params.clone();
     let api = config.providers.get(&provider).map_or_else(
         || WireApi::from_provider_kind(&provider),
         |settings| settings.effective_api(&provider),
     );
+    let runtime = config.runtime_config();
+    let info: ModelInfo =
+        loom_runtime::lookup_model_for_provider(&runtime, catalog, &provider, &model)
+            .cloned()
+            .ok_or_else(|| {
+                if let Some(other) = catalog.get(&model) {
+                    LoomError::config(format!(
+                        "model `{model}` belongs to provider `{}` not `{provider}`",
+                        other.provider
+                    ))
+                } else {
+                    LoomError::config(format!(
+                        "unknown model `{model}` for subagent provider `{provider}`"
+                    ))
+                }
+            })?;
+    let mut params = config.params.clone();
     if params.max_tokens.is_none() && api == WireApi::AnthropicMessages {
         let max_output = info.effective_capabilities().max_output_tokens;
         if max_output > 0 {

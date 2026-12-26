@@ -60,18 +60,19 @@ pub fn resolve_requested_model_with_env(
     requested_model: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ResolvedModel, LoomError> {
-    if let Some(model) = requested_model {
-        if catalog.get(model).is_none() {
-            return Err(LoomError::new(
-                loom_core::ErrorKind::InvalidRequest,
-                format!("unknown model: {model}"),
-            ));
-        }
-        config.model = Some(model.to_string());
-        return resolve_explicit_model_with_env(config, catalog, env);
+    let mut runtime = config.runtime_config();
+    let resolved = loom_runtime::resolve_requested_model(
+        &mut runtime,
+        catalog,
+        &loom_runtime::EnvKeys::new("LOOM_MODEL", "LOOM_PROVIDER", "LOOM_BASE_URL"),
+        crate::config::DEFAULT_MODEL,
+        requested_model,
+        env,
+    )?;
+    config.model = runtime.model;
+    if runtime.provider != config.provider {
+        config.provider = runtime.provider;
     }
-    let resolved = config::resolve_model_with_env(config, catalog, env)?;
-    config.model = Some(resolved.model.clone());
     Ok(resolved)
 }
 
@@ -161,12 +162,22 @@ impl CodingSession {
     ) -> Result<(), LoomError> {
         self.host.state().set_profile(Some(profile.clone()));
         if override_model && let Some(model_spec) = profile.model.as_deref() {
-            let model_id = model_spec
-                .split_once('/')
-                .map(|(_, id)| id)
-                .unwrap_or(model_spec);
-            if self.model_info_for(model_id).is_some() {
-                self.host.session_mut().switch_model(model_id)?;
+            let runtime = self.config.runtime_config();
+            let catalog = self.model_catalog();
+            let (prefixed_provider, bare_model) =
+                loom_runtime::split_model_reference(&runtime, catalog, model_spec);
+            let exists = match prefixed_provider.as_deref() {
+                Some(provider) => loom_runtime::lookup_model_for_provider(
+                    &runtime,
+                    catalog,
+                    provider,
+                    &bare_model,
+                )
+                .is_some(),
+                None => catalog.get(&bare_model).is_some(),
+            };
+            if exists {
+                self.host.session_mut().switch_model(model_spec)?;
             }
         }
         if let Some(level) = profile.thought_level.as_deref() {

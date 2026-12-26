@@ -354,11 +354,13 @@ impl SessionBackend for CodingSessionBackend {
     }
 
     fn model_switch_handle(&self) -> Option<Arc<dyn ModelSwitchHandle>> {
+        let mut config = self.session.config().clone();
+        config.provider = Some(self.session.provider_name().to_string());
         Some(Arc::new(ParentModelSwitchHandle::new(
             self.session.session_id().to_string(),
             self.session.model_switch_slot(),
             self.session.store(),
-            self.session.config().clone(),
+            config,
             self.session.model_catalog().clone(),
             self.session.services().clone(),
             self.session.provider_override(),
@@ -713,37 +715,32 @@ pub fn app_server_factory_with_registry(
         };
 
         let mut session = if let Some(provider) = &provider_override {
-            if let Some(model) = &request.model
-                && catalog.get(model).is_none()
-            {
-                return Err(LoomError::new(
-                    ErrorKind::InvalidRequest,
-                    format!("unknown model: {model}"),
-                ));
-            }
-            if let Some(model) = &request.model {
-                session_config.model = Some(model.clone());
-            }
+            let resolved = crate::session::resolve_requested_model_with_env(
+                &mut session_config,
+                &catalog,
+                request.model.as_deref(),
+                &|key| {
+                    if key == "LOOM_MODEL" {
+                        None
+                    } else {
+                        env_store.get(key)
+                    }
+                },
+            )?;
             match request.session_id {
-                Some(session_id) if request.model.is_some() => {
-                    CodingSession::resume_with_provider_explicit_model_and_options(
-                        workspace.clone(),
-                        session_config,
-                        &session_id,
-                        provider.clone(),
-                        options.clone(),
-                    )
-                }
-                Some(session_id) => CodingSession::resume_with_provider_and_options(
+                Some(session_id) => CodingSession::resume_with_provider_and_resolved_and_options(
                     workspace.clone(),
                     session_config,
                     &session_id,
+                    resolved,
                     provider.clone(),
+                    request.model.is_none(),
                     options.clone(),
                 ),
-                None => CodingSession::new_with_options(
+                None => CodingSession::new_with_provider_and_resolved_and_options(
                     workspace.clone(),
                     session_config,
+                    resolved,
                     provider.clone(),
                     options.clone(),
                 ),

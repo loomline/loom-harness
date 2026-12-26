@@ -71,9 +71,13 @@ impl LiveSessionState {
     }
 
     #[cfg(feature = "app-server")]
-    pub(crate) fn config_and_hooks(&self) -> (RuntimeConfig, HookRegistry) {
+    pub(crate) fn config_and_hooks(&self) -> (RuntimeConfig, String, HookRegistry) {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        (guard.config.clone(), guard.hooks.clone())
+        (
+            guard.config.clone(),
+            guard.resolved.provider.clone(),
+            guard.hooks.clone(),
+        )
     }
 
     #[cfg(feature = "extensions")]

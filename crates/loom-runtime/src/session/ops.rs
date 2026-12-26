@@ -20,7 +20,7 @@ use loom_session::{
 };
 use serde_json::Value;
 
-use crate::catalog::{EnvKeys, resolve_explicit_model, resolved_thinking};
+use crate::catalog::{EnvKeys, resolve_switched_model, resolved_thinking};
 use crate::context::EpochSwitchReason;
 
 use super::RuntimeSession;
@@ -33,6 +33,7 @@ impl RuntimeSession {
     /// `ModelChange` entry when the resolved model or provider changed.
     pub fn switch_model(&mut self, model: &str) -> Result<(), LoomError> {
         let mut new_config = self.config.clone();
+        new_config.provider = Some(self.resolved.provider.clone());
         new_config.model = Some(model.to_string());
         #[cfg(feature = "extensions")]
         let ext_models = self
@@ -49,11 +50,6 @@ impl RuntimeSession {
             self.services.base_model_catalog().clone(),
             &ext_models,
         )?;
-        // Catalog-known models carry their own provider; a configured or
-        // persisted provider is only a fallback for ids the catalog lacks.
-        if new_catalog.get(model).is_some() {
-            new_config.provider = None;
-        }
         let env_keys = self
             .hook_config
             .env_keys
@@ -68,12 +64,7 @@ impl RuntimeSession {
             }
         };
         let mut new_resolved =
-            resolve_explicit_model(&new_config, &new_catalog, &env_keys, model, &env)?;
-        let mut new_config = crate::config::RuntimeConfig {
-            model: Some(new_resolved.model.clone()),
-            provider: Some(new_resolved.provider.clone()),
-            ..new_config
-        };
+            resolve_switched_model(&mut new_config, &new_catalog, &env_keys, model, false, &env)?;
         new_resolved.params.thinking = resolved_thinking(&new_config)?;
         selection::apply_selection_hooks_sync(
             &self.hooks,

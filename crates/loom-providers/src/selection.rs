@@ -59,18 +59,21 @@ pub fn validate_model_selection(
     if model_id.is_empty() {
         return Err(selection_error("model selection model must not be empty"));
     }
-    let Some(model) = catalog.get(model_id) else {
-        return Err(selection_error(format!(
-            "selected model `{model_id}` is not in the model catalog"
-        )));
-    };
-    if model.provider != provider {
+    if catalog
+        .get_matching(None, Some(provider), model_id)
+        .is_some()
+    {
+        return Ok(());
+    }
+    if let Some(model) = catalog.get(model_id) {
         return Err(selection_error(format!(
             "selected model `{model_id}` belongs to provider `{}`, not `{provider}`",
             model.provider
         )));
     }
-    Ok(())
+    Err(selection_error(format!(
+        "selected model `{model_id}` is not in the model catalog"
+    )))
 }
 
 /// Run selection hooks in order. Replacements mutate the selection and are

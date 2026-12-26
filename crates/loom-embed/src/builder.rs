@@ -21,7 +21,6 @@ use loom_resources::{
 };
 #[cfg(feature = "packages")]
 use loom_runtime::PackageValidator;
-#[cfg(feature = "app-server")]
 use loom_runtime::apply_persisted_model;
 use loom_runtime::catalog::{EnvKeys, resolve_model};
 #[cfg(feature = "mcp")]
@@ -918,10 +917,7 @@ impl EmbeddingBuilder {
         if let Some(session_id) = session_id
             && let Ok(existing) = services.session_store().load(session_id)
         {
-            #[cfg(feature = "app-server")]
             apply_persisted_model(&mut config, &catalog, &existing);
-            #[cfg(not(feature = "app-server"))]
-            apply_persisted_model_local(&mut config, &catalog, &existing);
         }
         let env_keys = self
             .hooks
@@ -972,31 +968,6 @@ impl EmbeddingBuilder {
         )?;
         self.install_broker(&mut session);
         Ok(EmbeddedSession::new(session))
-    }
-}
-
-#[cfg(not(feature = "app-server"))]
-fn apply_persisted_model_local(
-    config: &mut RuntimeConfig,
-    catalog: &ModelCatalog,
-    session: &loom_session::Session,
-) -> bool {
-    let Some((model, provider)) = session.current_path().ok().and_then(|path| {
-        path.iter().rev().find_map(|entry| match &entry.kind {
-            loom_session::EntryKind::ModelChange { model, provider } => {
-                Some((model.clone(), provider.clone()))
-            }
-            _ => None,
-        })
-    }) else {
-        return false;
-    };
-    if catalog.get(&model).is_some() {
-        config.model = Some(model);
-        config.provider = provider;
-        true
-    } else {
-        false
     }
 }
 

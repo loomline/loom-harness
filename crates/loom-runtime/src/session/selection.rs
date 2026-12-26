@@ -119,7 +119,14 @@ pub(crate) fn apply_selection(
         return Ok(false);
     }
     validate_model_selection(catalog, &selection)?;
-    let info = catalog.get(&selection.model).cloned().ok_or_else(|| {
+    let info = crate::catalog::lookup_model_for_provider(
+        config,
+        catalog,
+        &selection.provider,
+        &selection.model,
+    )
+    .cloned()
+    .ok_or_else(|| {
         LoomError::new(
             ErrorKind::InvalidRequest,
             format!(

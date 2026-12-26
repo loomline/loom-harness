@@ -330,7 +330,9 @@ pub fn build_provider(
         let api = resolved
             .info
             .api
-            .clone()
+            .as_ref()
+            .filter(|_| resolved.info.provider == resolved.provider)
+            .cloned()
             .unwrap_or_else(|| WireApi::from_provider_kind(&resolved.provider));
         let adapter = factory
             .adapter(&api)

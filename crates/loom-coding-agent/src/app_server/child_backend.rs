@@ -53,8 +53,33 @@ fn resolve_model_provider(
     catalog: &ModelCatalog,
     services: &SessionServices,
     provider_override: Option<&Arc<dyn ModelProvider>>,
-) -> Result<(Arc<dyn ModelProvider>, loom_core::ModelParams, String), LoomError> {
-    let info = catalog.get(model_id).ok_or_else(|| {
+) -> Result<
+    (
+        Arc<dyn ModelProvider>,
+        loom_core::ModelParams,
+        String,
+        String,
+    ),
+    LoomError,
+> {
+    let runtime = config.runtime_config();
+    let (prefixed_provider, bare_model) =
+        loom_runtime::split_model_reference(&runtime, catalog, model_id);
+    let info = match prefixed_provider.as_deref() {
+        Some(provider) => {
+            loom_runtime::lookup_model_for_provider(&runtime, catalog, provider, &bare_model)
+        }
+        None => config
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty())
+            .and_then(|provider| {
+                loom_runtime::lookup_model_for_provider(&runtime, catalog, provider, &bare_model)
+            })
+            .or_else(|| catalog.get(&bare_model)),
+    }
+    .ok_or_else(|| {
         LoomError::new(
             ErrorKind::InvalidRequest,
             format!("unknown model: {model_id}"),
@@ -62,19 +87,30 @@ fn resolve_model_provider(
     })?;
     let provider_name = info.provider.clone();
     if let Some(provider) = provider_override {
-        return Ok((Arc::clone(provider), config.params.clone(), provider_name));
+        return Ok((
+            Arc::clone(provider),
+            config.params.clone(),
+            provider_name,
+            bare_model,
+        ));
     }
     let mut temp_config = config.clone();
-    temp_config.model = Some(model_id.to_string());
+    temp_config.model = Some(bare_model.clone());
     temp_config.provider = Some(provider_name.clone());
     let api_keys = services.api_key_store();
     let resolved =
-        crate::config::resolve_model_with_env(&temp_config, catalog, &|key| api_keys.get(key))?;
+        crate::session::resolve_explicit_model_with_env(&temp_config, catalog, &|key| {
+            if key == "LOOM_PROVIDER" {
+                None
+            } else {
+                api_keys.get(key)
+            }
+        })?;
     let request = crate::config::ProviderBuildRequest::from_keys(api_keys.as_ref())
         .with_header_hook(Some(services.header_hook()))
         .with_factory(services.provider_factory());
     let provider = crate::config::build_provider(&temp_config, &resolved, request)?;
-    Ok((provider, resolved.params, resolved.provider))
+    Ok((provider, resolved.params, resolved.provider, resolved.model))
 }
 
 /// Lock-free model-switch handle for root `CodingSessionBackend` instances.
@@ -119,7 +155,7 @@ impl ParentModelSwitchHandle {
 
 impl ModelSwitchHandle for ParentModelSwitchHandle {
     fn request_model_switch(&self, model: &str) -> Result<ModelSwitchOutcome, LoomError> {
-        let (provider, params, provider_name) = resolve_model_provider(
+        let (provider, params, provider_name, resolved_model) = resolve_model_provider(
             model,
             &self.config,
             &self.catalog,
@@ -128,39 +164,41 @@ impl ModelSwitchHandle for ParentModelSwitchHandle {
         )?;
         let store = self.store.clone();
         let session_id = self.session_id.clone();
-        let switch =
-            PendingModelSwitch::new(provider, model, params).with_on_applied(Arc::new(move |m| {
+        let on_applied_provider = provider_name.clone();
+        let switch = PendingModelSwitch::new(provider, &resolved_model, params).with_on_applied(
+            Arc::new(move |m| {
                 let _ = store.append(
                     &session_id,
                     EntryKind::ModelChange {
                         model: m.to_string(),
-                        provider: Some(provider_name.clone()),
+                        provider: Some(on_applied_provider.clone()),
                     },
                 );
-            }));
+            }),
+        );
         if self.paused.swap(false, Ordering::SeqCst) {
             self.slot.request_switch(switch);
             let _ = self.store.append(
                 &self.session_id,
                 EntryKind::ModelChange {
-                    model: model.to_string(),
-                    provider: self.catalog.get(model).map(|info| info.provider.clone()),
+                    model: resolved_model.clone(),
+                    provider: Some(provider_name),
                 },
             );
             return Ok(ModelSwitchOutcome::Applied {
-                model: model.to_string(),
+                model: resolved_model,
                 woke_paused: true,
             });
         }
         if self.running.load(Ordering::SeqCst) {
             self.slot.request_switch(switch);
             return Ok(ModelSwitchOutcome::Queued {
-                model: model.to_string(),
+                model: resolved_model,
             });
         }
         self.slot.request_switch(switch);
         Ok(ModelSwitchOutcome::Applied {
-            model: model.to_string(),
+            model: resolved_model,
             woke_paused: false,
         })
     }
@@ -200,24 +238,24 @@ impl ModelSwitchHandle for ChildModelSwitchHandle {
         {
             return Err(session_killed_error(&self.child_session_id));
         }
-        let (provider, params, _provider_name) = resolve_model_provider(
+        let (provider, params, _provider_name, resolved_model) = resolve_model_provider(
             model,
             &self.config,
             &self.catalog,
             &self.services,
             self.provider_override.as_ref(),
         )?;
-        let switch = PendingModelSwitch::new(provider, model, params);
+        let switch = PendingModelSwitch::new(provider, &resolved_model, params);
         match host.request_child_model_switch(
             &self.parent_session_id,
             &self.child_session_id,
             switch,
         )? {
             loom_subagent::ModelSwitchOutcome::Queued => Ok(ModelSwitchOutcome::Queued {
-                model: model.to_string(),
+                model: resolved_model,
             }),
             loom_subagent::ModelSwitchOutcome::Applied => Ok(ModelSwitchOutcome::Applied {
-                model: model.to_string(),
+                model: resolved_model,
                 woke_paused: false,
             }),
             loom_subagent::ModelSwitchOutcome::AppliedAndWoke => {
@@ -235,7 +273,7 @@ impl ModelSwitchHandle for ChildModelSwitchHandle {
                     }
                 }
                 Ok(ModelSwitchOutcome::Applied {
-                    model: model.to_string(),
+                    model: resolved_model,
                     woke_paused: true,
                 })
             }
