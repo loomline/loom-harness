@@ -911,8 +911,16 @@ loom.register_middleware{
         assistant_tool_call("call_1", "ext_echo", json!({"text": "hi"})),
         assistant_text("done"),
     ]));
+    let mut config = test_config();
+    config.models.insert(
+        "mw-model".to_string(),
+        loom_coding_agent::config::ModelOverride {
+            provider: Some("anthropic".to_string()),
+            ..Default::default()
+        },
+    );
     let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
 
     let (reason, _events) = run(&mut session, "call echo").await;
     assert_eq!(reason, AgentEndReason::Completed);

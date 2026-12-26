@@ -33,7 +33,6 @@ impl RuntimeSession {
     /// `ModelChange` entry when the resolved model or provider changed.
     pub fn switch_model(&mut self, model: &str) -> Result<(), LoomError> {
         let mut new_config = self.config.clone();
-        new_config.provider = Some(self.resolved.provider.clone());
         new_config.model = Some(model.to_string());
         #[cfg(feature = "extensions")]
         let ext_models = self
@@ -63,8 +62,15 @@ impl RuntimeSession {
                 api_key_store.get(key)
             }
         };
-        let mut new_resolved =
-            resolve_switched_model(&mut new_config, &new_catalog, &env_keys, model, false, &env)?;
+        let mut new_resolved = resolve_switched_model(
+            &mut new_config,
+            &new_catalog,
+            &env_keys,
+            Some(&self.resolved.provider),
+            model,
+            false,
+            &env,
+        )?;
         new_resolved.params.thinking = resolved_thinking(&new_config)?;
         selection::apply_selection_hooks_sync(
             &self.hooks,

@@ -280,7 +280,6 @@ struct SessionModelSwitchHandle {
 impl ModelSwitchHandle for SessionModelSwitchHandle {
     fn request_model_switch(&self, model: &str) -> Result<ModelSwitchOutcome, LoomError> {
         let (mut new_config, active_provider, live_hooks) = self.live_state.config_and_hooks();
-        new_config.provider = Some(active_provider);
         new_config.model = Some(model.to_string());
         #[cfg(feature = "extensions")]
         let ext_models = self
@@ -310,8 +309,15 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
                 api_key_store.get(key)
             }
         };
-        let mut new_resolved =
-            resolve_switched_model(&mut new_config, &new_catalog, &env_keys, model, true, &env)?;
+        let mut new_resolved = resolve_switched_model(
+            &mut new_config,
+            &new_catalog,
+            &env_keys,
+            Some(&active_provider),
+            model,
+            true,
+            &env,
+        )?;
         new_resolved.params.thinking = resolved_thinking(&new_config)?;
         crate::session::selection::apply_selection_hooks_sync(
             &live_hooks,

@@ -371,6 +371,7 @@ pub fn split_model_reference(
 fn prepare_model_switch_config(
     config: &mut RuntimeConfig,
     catalog: &ModelCatalog,
+    active_provider: Option<&str>,
     requested: &str,
     require_catalog_entry: bool,
 ) -> Result<bool, LoomError> {
@@ -396,15 +397,21 @@ fn prepare_model_switch_config(
         ));
     }
     if exists_in_catalog {
-        let active_owns_target = config
-            .provider
-            .as_deref()
+        let preferred_provider = active_provider
             .map(str::trim)
             .filter(|provider| !provider.is_empty())
-            .is_some_and(|provider| {
-                lookup_model_for_provider(config, catalog, provider, &bare_model).is_some()
+            .or_else(|| {
+                config
+                    .provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|provider| !provider.is_empty())
             });
-        if !active_owns_target {
+        if let Some(provider) = preferred_provider
+            && lookup_model_for_provider(config, catalog, provider, &bare_model).is_some()
+        {
+            config.provider = Some(provider.to_string());
+        } else {
             config.provider = None;
         }
     }
@@ -420,6 +427,7 @@ pub(crate) fn resolve_switched_model(
     config: &mut RuntimeConfig,
     catalog: &ModelCatalog,
     env_keys: &EnvKeys,
+    active_provider: Option<&str>,
     requested: &str,
     require_catalog_entry: bool,
     env: &dyn Fn(&str) -> Option<String>,
@@ -427,8 +435,13 @@ pub(crate) fn resolve_switched_model(
     if requested.trim().is_empty() {
         return Err(LoomError::config("model must not be empty"));
     }
-    let had_prefix =
-        prepare_model_switch_config(config, catalog, requested, require_catalog_entry)?;
+    let had_prefix = prepare_model_switch_config(
+        config,
+        catalog,
+        active_provider,
+        requested,
+        require_catalog_entry,
+    )?;
     let switch_env_keys = EnvKeys::new("", "", env_keys.base_url.clone());
     let model = config
         .model
