@@ -532,7 +532,10 @@ pub(crate) fn build_runtime_hooks(
     hooks = hooks
         .with_mcp_command(false)
         .with_command_specs(coding_command_specs(state, &disabled));
-    hooks.env_keys = Some(EnvKeys::new("LOOM_MODEL", "LOOM_PROVIDER", "LOOM_BASE_URL"));
+    hooks.env_keys = Some(
+        EnvKeys::new("LOOM_MODEL", "LOOM_PROVIDER", "LOOM_BASE_URL")
+            .with_provider_base_url("anthropic", "ANTHROPIC_BASE_URL"),
+    );
     hooks.background_input_hook = Some(Arc::new(CodingBackgroundInputHook {
         state: state.clone(),
     }));

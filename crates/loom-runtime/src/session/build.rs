@@ -189,9 +189,13 @@ pub(crate) fn select_provider_with_contributions(
     if let Some(observer) = &hooks.response_observer {
         response_observers.push(Arc::clone(observer));
     }
+    let base_url_key = hooks
+        .env_keys
+        .as_ref()
+        .map(|env_keys| env_keys.base_url_key_for(&resolved.provider, &|k| keys.get(k)));
     let request = ProviderBuildRequest::from_keys(keys.as_ref())
         .with_header_hook(Some(header_hook))
-        .with_base_url_env_key_opt(hooks.env_keys.as_ref().map(|keys| keys.base_url.as_str()))
+        .with_base_url_env_key_opt(base_url_key)
         .with_factory(services.provider_factory())
         .with_response_observers(response_observers);
     crate::provider::build_provider(config, resolved, request)

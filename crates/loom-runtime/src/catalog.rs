@@ -27,6 +27,9 @@ pub struct EnvKeys {
     pub model: String,
     pub provider: String,
     pub base_url: String,
+    /// Optional provider-scoped fallback env keys for base URL overrides,
+    /// consulted only when `base_url` is unset or empty.
+    pub provider_base_urls: Vec<(String, String)>,
 }
 
 impl EnvKeys {
@@ -39,7 +42,37 @@ impl EnvKeys {
             model: model.into(),
             provider: provider.into(),
             base_url: base_url.into(),
+            provider_base_urls: Vec::new(),
         }
+    }
+
+    /// Register a provider-specific fallback env key for base URL overrides.
+    pub fn with_provider_base_url(
+        mut self,
+        provider: impl Into<String>,
+        env_key: impl Into<String>,
+    ) -> Self {
+        self.provider_base_urls
+            .push((provider.into(), env_key.into()));
+        self
+    }
+
+    /// Return the effective base URL env key for `provider`, preferring
+    /// `self.base_url` whenever it resolves to a non-empty value.
+    pub fn base_url_key_for<'a>(
+        &'a self,
+        provider: &str,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> &'a str {
+        if non_empty(env, &self.base_url).is_some() {
+            return &self.base_url;
+        }
+        for (p, key) in &self.provider_base_urls {
+            if p == provider && non_empty(env, key).is_some() {
+                return key;
+            }
+        }
+        &self.base_url
     }
 }
 
@@ -520,7 +553,8 @@ pub(crate) fn resolve_switched_model_with_provider(
         explicit_provider,
         require_catalog_entry,
     )?;
-    let switch_env_keys = EnvKeys::new("", "", env_keys.base_url.clone());
+    let mut switch_env_keys = EnvKeys::new("", "", env_keys.base_url.clone());
+    switch_env_keys.provider_base_urls = env_keys.provider_base_urls.clone();
     let model = config
         .model
         .clone()
@@ -699,7 +733,8 @@ fn resolve_for_model_inner(
         (inferred, model)
     };
 
-    let base_url = non_empty(env, &env_keys.base_url)
+    let base_url_key = env_keys.base_url_key_for(&provider, env);
+    let base_url = non_empty(env, base_url_key)
         .or_else(|| config.base_url.clone().filter(|url| !url.trim().is_empty()));
 
     let api = effective_provider_api(config, &provider);
@@ -941,4 +976,48 @@ pub fn resolve_definition_model_with_providers(
         params,
         info,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_keys_base_url_key_for_prefers_primary_then_matching_provider_fallback() {
+        let keys = EnvKeys::new("APP_MODEL", "APP_PROVIDER", "APP_BASE_URL")
+            .with_provider_base_url("anthropic", "ANTHROPIC_BASE_URL");
+
+        let fallback_only = |k: &str| match k {
+            "ANTHROPIC_BASE_URL" => Some("https://compat.example.test".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            keys.base_url_key_for("anthropic", &fallback_only),
+            "ANTHROPIC_BASE_URL"
+        );
+        assert_eq!(
+            keys.base_url_key_for("openai", &fallback_only),
+            "APP_BASE_URL"
+        );
+
+        let both_set = |k: &str| match k {
+            "APP_BASE_URL" => Some("https://primary.example.test".to_string()),
+            "ANTHROPIC_BASE_URL" => Some("https://compat.example.test".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            keys.base_url_key_for("anthropic", &both_set),
+            "APP_BASE_URL"
+        );
+
+        let primary_blank = |k: &str| match k {
+            "APP_BASE_URL" => Some("   ".to_string()),
+            "ANTHROPIC_BASE_URL" => Some("https://compat.example.test".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            keys.base_url_key_for("anthropic", &primary_blank),
+            "ANTHROPIC_BASE_URL"
+        );
+    }
 }
