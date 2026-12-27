@@ -17,6 +17,7 @@ use crate::frontend::connections::{LocalWorkspace, TuiLaunch, resolve_tui_settin
 use crate::frontend::ext_cli;
 use crate::frontend::headless;
 use crate::frontend::repl::{self, CliArgs};
+use crate::frontend::setup_cli;
 use crate::frontend::tui;
 use crate::session::CodingSession;
 
@@ -69,6 +70,21 @@ pub async fn run(args: Vec<String>) -> i32 {
                     return 2;
                 }
                 agents_cli::AgentsCliError::Failed(message) => {
+                    eprintln!("error: {message}");
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    if args.first().map(String::as_str) == Some("setup") {
+        if let Err(error) = setup_cli::run_setup(&args[1..]).await {
+            match error {
+                setup_cli::SetupCliError::Usage(message) => {
+                    eprintln!("error: {message}\n\n{}", setup_cli::usage());
+                    return 2;
+                }
+                setup_cli::SetupCliError::Failed(message) => {
                     eprintln!("error: {message}");
                     return 1;
                 }

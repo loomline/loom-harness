@@ -15,6 +15,7 @@ pub mod headless;
 pub mod render;
 pub mod repl;
 pub(crate) mod repl_ui;
+pub mod setup_cli;
 pub mod tui;
 
 pub mod tool_renderers;

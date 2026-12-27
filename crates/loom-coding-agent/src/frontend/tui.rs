@@ -109,18 +109,36 @@ pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
     let settings = launch.settings.clone();
     let mut opened = open_connections(&launch).await?;
     let connections = opened.take_connections();
+    let creds = crate::config::CredentialsFile::default_path()
+        .and_then(|path| crate::config::CredentialsFile::load_from(&path).ok())
+        .unwrap_or_default();
     let welcome_ctx = launch
         .local_workspaces
         .first()
         .map(|local| {
+            let readiness = crate::config::detect_provider_readiness(
+                &local.config,
+                &|key| std::env::var(key).ok(),
+                &creds,
+            );
             crate::frontend::welcome::WelcomeContext::from_workspace(
                 Some(local.workspace.as_path()),
                 &local.config,
-                true,
+                readiness.is_ready(),
             )
         })
         .unwrap_or_else(|| {
-            crate::frontend::welcome::WelcomeContext::from_workspace(None, &Config::default(), true)
+            let default_cfg = Config::default();
+            let readiness = crate::config::detect_provider_readiness(
+                &default_cfg,
+                &|key| std::env::var(key).ok(),
+                &creds,
+            );
+            crate::frontend::welcome::WelcomeContext::from_workspace(
+                None,
+                &default_cfg,
+                readiness.is_ready(),
+            )
         });
     let mut options = RunOptions::new(SessionTarget::New { model: None })
         .with_theme_mode(settings.theme_mode)
