@@ -805,3 +805,55 @@ fn anthropic_messages_api_without_kind_defaults_max_tokens() {
     assert_eq!(def_resolved.provider, "anth");
     assert_eq!(def_resolved.params.max_tokens, Some(9_001));
 }
+
+#[test]
+fn resolve_catalog_model_info_with_provider_rejects_blank_explicit_provider() {
+    let mut config = RuntimeConfig::default();
+    config.providers.insert(
+        "prov-a".into(),
+        ProviderSettings {
+            kind: "openai-compatible".into(),
+            api: Some("openai-chat".into()),
+            base_url: Some("http://127.0.0.1:1/a".into()),
+            models: vec![ProviderModelConfig {
+                id: "shared-model".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let catalog = build_catalog(&config);
+    assert!(
+        loom_runtime::resolve_catalog_model_info_with_provider(
+            &config,
+            &catalog,
+            Some("prov-a"),
+            "shared-model",
+            Some(""),
+        )
+        .is_none(),
+        "empty explicit_provider must be rejected instead of falling through"
+    );
+    assert!(
+        loom_runtime::resolve_catalog_model_info_with_provider(
+            &config,
+            &catalog,
+            Some("prov-a"),
+            "shared-model",
+            Some("   "),
+        )
+        .is_none(),
+        "whitespace-only explicit_provider must be rejected instead of falling through"
+    );
+    assert_eq!(
+        loom_runtime::resolve_catalog_model_info_with_provider(
+            &config,
+            &catalog,
+            Some("prov-a"),
+            "shared-model",
+            None,
+        )
+        .map(|info| info.provider.as_str()),
+        Some("prov-a")
+    );
+}

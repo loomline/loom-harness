@@ -232,3 +232,66 @@ async fn session_log_append_content_notifies_waker_only_for_client_visible_entri
         vec![ContentBlock::text("for other session")]
     );
 }
+
+#[tokio::test]
+async fn session_log_content_updates_queue_is_bounded_dropping_oldest() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let root = store.create().unwrap();
+
+    let adapter = Arc::new(StaticRustAdapter::new());
+    let ext = MinimalExtension::new();
+    adapter.register(ext.clone());
+
+    let controller = RuntimeExtensionController::builder(Arc::clone(&store))
+        .with_adapter(adapter)
+        .with_cache_root(None)
+        .build();
+    let source = InMemoryExtensionSource::new(vec![ExtensionLoadSpec {
+        id: ext.id().to_string(),
+        origin: ext.origin(),
+        manifest: ext.manifest(),
+        root_dir: None,
+        config: json!({}),
+        consented_capabilities: None,
+    }]);
+    let root_scope = AbiExecutionScope::root(&root.id);
+    let report = controller
+        .host
+        .load(&source, root_scope.clone())
+        .await
+        .unwrap();
+    let generation = report.generation;
+
+    let cap = 512usize;
+    let total = cap + 5;
+    let mut ids = Vec::with_capacity(total);
+    for i in 0..total {
+        let id = invoke_append_content(
+            &controller,
+            generation,
+            root_scope.clone(),
+            json!({
+                "custom_type": "note",
+                "visibility": "both",
+                "text": format!("msg-{i}")
+            }),
+        )
+        .await;
+        ids.push(id);
+    }
+
+    let drained = controller
+        .session_log
+        .take_content_updates_for_session(&root.id);
+    assert_eq!(
+        drained.len(),
+        cap,
+        "pending content_updates queue must stay bounded at {cap}"
+    );
+    assert_eq!(
+        drained.first().unwrap().0,
+        ids[5],
+        "oldest content updates must be evicted first"
+    );
+    assert_eq!(drained.last().unwrap().0, ids[total - 1]);
+}

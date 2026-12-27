@@ -1,5 +1,6 @@
 //! Session-log ABI service (`session_log`) routed strictly by `scope.session_id`.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -16,12 +17,16 @@ use serde_json::{Value, json};
 
 type WakerFn = Arc<dyn Fn() + Send + Sync>;
 
+/// Maximum number of undrained client-visible content updates buffered per
+/// session log service; oldest entries are evicted when exceeded.
+pub const MAX_PENDING_CONTENT_UPDATES: usize = 512;
+
 /// Host [`ServiceHandler`] implementing `SERVICE_SESSION_LOG` against a
 /// [`SessionStore`], isolating every read and write to `call.scope.session_id`.
 pub struct RuntimeSessionLogService {
     store: Arc<dyn SessionStore>,
     state_updates: Mutex<Vec<(String, ExtensionStateSnapshot)>>,
-    content_updates: Mutex<Vec<(String, String, Message)>>,
+    content_updates: Mutex<VecDeque<(String, String, Message)>>,
     waker: RwLock<Option<WakerFn>>,
 }
 
@@ -30,7 +35,7 @@ impl RuntimeSessionLogService {
         Self {
             store,
             state_updates: Mutex::new(Vec::new()),
-            content_updates: Mutex::new(Vec::new()),
+            content_updates: Mutex::new(VecDeque::new()),
             waker: RwLock::new(None),
         }
     }
@@ -73,12 +78,12 @@ impl RuntimeSessionLogService {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut taken = Vec::new();
-        let mut remaining = Vec::with_capacity(queue.len());
+        let mut remaining = VecDeque::with_capacity(queue.len());
         for item in queue.drain(..) {
             if item.0 == session_id {
                 taken.push((item.1, item.2));
             } else {
-                remaining.push(item);
+                remaining.push_back(item);
             }
         }
         *queue = remaining;
@@ -191,10 +196,16 @@ impl RuntimeSessionLogService {
         )
         .map_err(map_loom_error)?;
         if let Some(message) = live_message {
-            self.content_updates
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((call.scope.session_id.clone(), entry.id.clone(), message));
+            {
+                let mut queue = self
+                    .content_updates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while queue.len() >= MAX_PENDING_CONTENT_UPDATES {
+                    queue.pop_front();
+                }
+                queue.push_back((call.scope.session_id.clone(), entry.id.clone(), message));
+            }
             self.notify_waker();
         }
         Ok(json!({ "entry_id": entry.id }))

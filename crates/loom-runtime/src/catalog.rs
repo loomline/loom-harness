@@ -382,10 +382,11 @@ pub fn resolve_catalog_model_info_with_provider<'a>(
     reference: &str,
     explicit_provider: Option<&str>,
 ) -> Option<&'a ModelInfo> {
-    if let Some(provider) = explicit_provider
-        .map(str::trim)
-        .filter(|provider| !provider.is_empty())
-    {
+    if let Some(raw_provider) = explicit_provider {
+        let provider = raw_provider.trim();
+        if provider.is_empty() {
+            return None;
+        }
         let trimmed = reference.trim();
         if let Some(info) = lookup_model_for_provider(config, catalog, provider, trimmed) {
             return Some(info);
