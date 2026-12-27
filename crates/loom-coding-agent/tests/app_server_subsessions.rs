@@ -543,11 +543,10 @@ async fn trigger_list_is_lock_free_disambiguates_duplicates_and_excludes_killed(
     assert_eq!(sub_items[1]["disambiguator"], "#2");
     assert_eq!(sub_items[1]["insert_text"], "@worker#2 ");
 
-    let prof_group = groups
-        .iter()
-        .find(|g| g["kind"] == "profile")
-        .expect("profile group");
-    assert!(!prof_group["items"].as_array().unwrap().is_empty());
+    assert!(
+        groups.iter().all(|g| g["kind"] != "profile"),
+        "built-in subagent-only definitions must not appear as main-agent profiles: {groups:?}"
+    );
 
     gate.notify_one();
     let _ = client.until_agent_end().await;
@@ -951,4 +950,83 @@ async fn child_approval_resolves_when_both_parent_and_child_are_subscribed() {
         "expected InteractionResolved event before AgentEnd"
     );
     assert!(workspace.join("both.txt").exists());
+}
+
+#[tokio::test]
+async fn trigger_list_profile_group_filters_main_agent_definitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let config_dir = dir.path().join("cfg");
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    write_agent_md(
+        &workspace,
+        "main-only",
+        "name: main-only\ndescription: root profile only\nmainAgent: true\nsubagent: false",
+        "You are a main-only profile.",
+    );
+    write_agent_md(
+        &workspace,
+        "sub-only",
+        "name: sub-only\ndescription: delegated only\nmainAgent: false\nsubagent: true",
+        "You are a subagent-only definition.",
+    );
+    write_agent_md(
+        &workspace,
+        "disabled-main",
+        "name: disabled-main\ndescription: disabled profile\nmainAgent: true\nenabled: false",
+        "Disabled profile.",
+    );
+
+    let mut config = test_config();
+    config.trust_project = true;
+    let provider = Arc::new(RecordingProvider::new(vec![]));
+    let options = SessionOptions::new().with_config_dir(config_dir);
+    let (mut client, _handle, _registry, _store) =
+        spawn_with_registry(&workspace, config, Some(provider), options);
+    client.initialize().await;
+
+    let session_id = client.call(methods::SESSION_CREATE, json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let triggers = client
+        .call(
+            methods::TRIGGER_LIST,
+            json!({"session_id": session_id, "prefix": "@"}),
+        )
+        .await;
+    let groups = triggers["groups"].as_array().unwrap();
+    let prof_group = groups
+        .iter()
+        .find(|g| g["kind"] == "profile")
+        .expect("profile group should include main-only");
+    let ids: Vec<&str> = prof_group["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["main-only"], "unexpected profile items: {ids:?}");
+
+    let created = client
+        .call(methods::SESSION_CREATE, json!({"profile": "main-only"}))
+        .await;
+    assert!(created["session_id"].as_str().is_some());
+    let _ = client
+        .call(
+            methods::SESSION_FORK,
+            json!({"session_id": session_id, "profile": "main-only"}),
+        )
+        .await;
+    let _ = client
+        .call_err(methods::SESSION_CREATE, json!({"profile": "sub-only"}))
+        .await;
+    let _ = client
+        .call_err(
+            methods::SESSION_FORK,
+            json!({"session_id": session_id, "profile": "sub-only"}),
+        )
+        .await;
 }

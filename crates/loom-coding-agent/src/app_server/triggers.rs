@@ -1,8 +1,8 @@
 //! Lock-free `@` trigger completion provider over [`SubagentHostRegistry`].
 //!
 //! Exposes live non-`Killed` children (disambiguating duplicate names by spawn
-//! order with `#1`, `#2`, ...) and enabled runnable subagent definitions
-//! without acquiring `backend.lock()`.
+//! order with `#1`, `#2`, ...) and enabled runnable main-agent profile
+//! definitions without acquiring `backend.lock()`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -154,10 +154,10 @@ pub fn trigger_groups_for_session(
         });
     }
 
-    // 2. Enabled runnable subagent definitions.
+    // 2. Enabled runnable main-agent profile definitions.
     let mut profile_items = Vec::new();
     for loaded in host.registry().iter_loaded() {
-        if !loaded.is_runnable_subagent() {
+        if !loaded.is_runnable_main_agent() {
             continue;
         }
         let def = &loaded.definition;
