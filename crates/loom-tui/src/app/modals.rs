@@ -368,8 +368,12 @@ impl std::io::Write for BoundedStringWriter {
     }
 }
 
-/// Format pretty-printed tool approval arguments wrapped to `width` columns,
-/// bounding large payloads so rendering and navigation stay responsive.
+/// Format tool approval arguments for human review wrapped to `width` columns.
+///
+/// Common structured argument shapes (shell command, single/multi edit diffs,
+/// and raw text/plan payloads) are rendered directly without JSON escaping so
+/// reviewers can see the target path and changes immediately. Unrecognized
+/// shapes fall back to bounded pretty-printed JSON.
 pub(crate) fn format_approval_arg_lines(
     interaction: &PendingInteraction,
     width: usize,
@@ -377,6 +381,31 @@ pub(crate) fn format_approval_arg_lines(
     let InteractionKind::ToolApproval { arguments, .. } = &interaction.kind else {
         return Vec::new();
     };
+    let wrap_width = width.max(1);
+    if let Some(lines) = format_structured_approval_args(arguments) {
+        let mut writer = BoundedStringWriter::new(MAX_APPROVAL_ARGS_BYTES);
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                let _ = std::io::Write::write_all(&mut writer, b"\n");
+            }
+            let _ = std::io::Write::write_all(&mut writer, line.as_bytes());
+            if writer.truncated {
+                break;
+            }
+        }
+        let (bounded, truncated) = writer.finish();
+        let mut rows = Vec::new();
+        for line in bounded.lines() {
+            rows.extend(crate::width::wrap_text(
+                &crate::width::sanitize_text(line),
+                wrap_width,
+            ));
+        }
+        if truncated {
+            rows.push("... (arguments truncated)".to_string());
+        }
+        return rows;
+    }
     let mut writer = BoundedStringWriter::new(MAX_APPROVAL_ARGS_BYTES);
     let result = serde_json::to_writer_pretty(&mut writer, arguments);
     let (pretty, truncated) = if result.is_err() && !writer.truncated {
@@ -384,7 +413,6 @@ pub(crate) fn format_approval_arg_lines(
     } else {
         writer.finish()
     };
-    let wrap_width = width.max(1);
     let mut rows = Vec::new();
     for line in pretty.lines() {
         rows.extend(crate::width::wrap_text(
@@ -396,6 +424,115 @@ pub(crate) fn format_approval_arg_lines(
         rows.push("... (arguments truncated)".to_string());
     }
     rows
+}
+
+fn format_structured_approval_args(arguments: &serde_json::Value) -> Option<Vec<String>> {
+    let obj = arguments.as_object()?;
+    if let Some(command) = obj.get("command").and_then(serde_json::Value::as_str) {
+        let mut out = Vec::new();
+        if let Some(workdir) = obj
+            .get("workdir")
+            .and_then(serde_json::Value::as_str)
+            .filter(|w| !w.trim().is_empty())
+        {
+            out.push(format!("workdir: {workdir}"));
+        }
+        for (i, line) in command.lines().enumerate() {
+            if i == 0 {
+                out.push(format!("$ {line}"));
+            } else {
+                out.push(format!("  {line}"));
+            }
+        }
+        if command.is_empty() {
+            out.push("$".to_string());
+        }
+        return Some(out);
+    }
+
+    let path = obj.get("path").and_then(serde_json::Value::as_str);
+    if let Some(edits) = obj.get("edits").and_then(serde_json::Value::as_array)
+        && !edits.is_empty()
+    {
+        let mut out = Vec::new();
+        if let Some(p) = path {
+            out.push(format!("path: {p}"));
+        }
+        let mut matched = false;
+        for (idx, edit) in edits.iter().enumerate() {
+            let Some(item) = edit.as_object() else {
+                continue;
+            };
+            let old = item
+                .get("old_string")
+                .or_else(|| item.get("old_text"))
+                .and_then(serde_json::Value::as_str);
+            let new = item
+                .get("new_string")
+                .or_else(|| item.get("new_text"))
+                .and_then(serde_json::Value::as_str);
+            if old.is_some() || new.is_some() {
+                matched = true;
+                if idx > 0 {
+                    out.push("---".to_string());
+                }
+                if let Some(old) = old {
+                    for line in old.lines() {
+                        out.push(format!("-{line}"));
+                    }
+                }
+                if let Some(new) = new {
+                    for line in new.lines() {
+                        out.push(format!("+{line}"));
+                    }
+                }
+            }
+        }
+        if matched {
+            return Some(out);
+        }
+    }
+
+    let old = obj
+        .get("old_string")
+        .or_else(|| obj.get("old_text"))
+        .and_then(serde_json::Value::as_str);
+    let new = obj
+        .get("new_string")
+        .or_else(|| obj.get("new_text"))
+        .and_then(serde_json::Value::as_str);
+    if old.is_some() || new.is_some() {
+        let mut out = Vec::new();
+        if let Some(p) = path {
+            out.push(format!("path: {p}"));
+        }
+        if let Some(old) = old {
+            for line in old.lines() {
+                out.push(format!("-{line}"));
+            }
+        }
+        if let Some(new) = new {
+            for line in new.lines() {
+                out.push(format!("+{line}"));
+            }
+        }
+        return Some(out);
+    }
+
+    if let Some(text) = obj
+        .get("plan")
+        .or_else(|| obj.get("content"))
+        .and_then(serde_json::Value::as_str)
+    {
+        let mut out = Vec::new();
+        if let Some(p) = path {
+            out.push(format!("path: {p}"));
+        }
+        out.extend(text.lines().map(str::to_string));
+        return Some(out);
+    }
+
+    None
 }
 
 /// Reuse cached wrapped approval argument lines when `width` matches.

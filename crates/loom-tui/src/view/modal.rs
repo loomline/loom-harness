@@ -299,6 +299,18 @@ fn build_modal(
     (view, None, None, None)
 }
 
+fn approval_arg_style(row: &str, theme: &Theme) -> Style {
+    if row.starts_with('+') && !row.starts_with("+++") {
+        theme.tool_diff_add
+    } else if row.starts_with('-') && row != "---" && !row.starts_with("---") {
+        theme.tool_diff_del
+    } else if row.starts_with("$ ") || row.starts_with("path: ") {
+        theme.base
+    } else {
+        theme.dim
+    }
+}
+
 fn line_with_style(text: String, style: Style) -> Line<'static> {
     Line::from(Span::styled(text, style))
 }
@@ -581,13 +593,13 @@ fn approval_view(
                     theme.dim,
                 ));
                 for row in arg_lines.iter().skip(start).take(arg_window) {
-                    lines.push(line_with_style(row.clone(), theme.dim));
+                    lines.push(line_with_style(row.clone(), approval_arg_style(row, theme)));
                 }
             } else {
                 approval_scroll = Some(0);
                 lines.push(line_with_style("arguments:".to_string(), theme.dim));
                 for row in arg_lines {
-                    lines.push(line_with_style(row.clone(), theme.dim));
+                    lines.push(line_with_style(row.clone(), approval_arg_style(row, theme)));
                 }
             }
         }

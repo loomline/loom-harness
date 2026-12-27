@@ -821,3 +821,62 @@ fn usage_without_cost_hides_cost_segment() {
     assert!(footer.contains("ctx 100/1k 10%"));
     assert!(!footer.contains('$'));
 }
+
+#[test]
+fn approval_modal_formats_command_edit_and_plan_arguments_without_json_escaping() {
+    let snapshot = snapshot_with(vec![]);
+
+    let cases = [
+        (
+            "bash",
+            json!({"command": "python3 -m unittest", "workdir": "/repo"}),
+            vec!["workdir: /repo", "$ python3 -m unittest"],
+            vec!["\"command\""],
+        ),
+        (
+            "edit",
+            json!({
+                "path": "calc.py",
+                "edits": [
+                    {"old_string": "a = 1", "new_string": "a = 2"},
+                    {"old_string": "b = 1", "new_string": "b = 3"}
+                ]
+            }),
+            vec!["path: calc.py", "-a = 1", "+a = 2", "-b = 1", "+b = 3"],
+            vec!["\"old_string\""],
+        ),
+        (
+            "exit_plan_mode",
+            json!({"plan": "# Plan\n\n1. Add test\n2. Run unittest"}),
+            vec!["# Plan", "1. Add test", "2. Run unittest"],
+            vec!["\\n"],
+        ),
+    ];
+
+    for (tool_name, arguments, must_contain, must_not_contain) in cases {
+        let mut state = state_with(&snapshot);
+        let mut interaction = approval_interaction();
+        interaction.id = format!("int-{tool_name}");
+        interaction.kind = InteractionKind::ToolApproval {
+            call_id: format!("call-{tool_name}"),
+            tool_name: tool_name.to_string(),
+            arguments,
+            reason: None,
+            annotations: Default::default(),
+        };
+        state.modals.push(modal_for_interaction(&interaction));
+        let text = render_snapshot(&mut state, 80, 24);
+        for needle in must_contain {
+            assert!(
+                text.contains(needle),
+                "expected {needle:?} for {tool_name}, got:\n{text}"
+            );
+        }
+        for forbidden in must_not_contain {
+            assert!(
+                !text.contains(forbidden),
+                "did not expect {forbidden:?} for {tool_name}, got:\n{text}"
+            );
+        }
+    }
+}
