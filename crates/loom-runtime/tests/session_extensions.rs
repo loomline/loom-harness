@@ -302,3 +302,91 @@ async fn extension_supplies_tools_provider_hooks_commands_and_reload() {
             .any(|tool| tool.name() == "reloaded-tool")
     );
 }
+
+#[tokio::test]
+async fn extension_content_drainer_reads_live_session_updates_without_locking_backend() {
+    use loom_app_server::SessionBackend;
+    use loom_ext::abi::SERVICE_SESSION_LOG;
+
+    let env = TestEnv::new();
+    env.api_keys.insert("CUSTOM_API_KEY", "test-key");
+    let mut config = custom_provider_config("custom", "anthropic", &["model-a"]);
+    config.model = Some("model-a".into());
+    config.permission_mode = Some("bypass".into());
+    let ext = Arc::new(TestExt::new("ext-drain"));
+    let options = env.options().with_extension_host_spec(spec_for_ext(ext));
+    let resolved = env.resolved(&config, "model-a");
+    let session = loom_runtime::RuntimeSession::new(
+        env.paths(),
+        config,
+        resolved,
+        None,
+        options,
+        RuntimeHooks::new(),
+    )
+    .unwrap();
+    let controller = session
+        .extension_controller()
+        .expect("extension controller")
+        .clone();
+    let generation = controller.host.current_generation();
+    let backend = loom_runtime::RuntimeSessionBackend::new(session);
+    let drainer = backend
+        .extension_content_drainer()
+        .expect("backend exposes lock-free extension content drainer");
+
+    let mut scope = backend.session().main_scope();
+    let old_id = scope.session_id.clone();
+
+    let entry_1 = invoke_service(
+        &controller.host,
+        "ext-drain",
+        generation,
+        scope.clone(),
+        SERVICE_SESSION_LOG,
+        "append_content",
+        json!({ "custom_type": "note", "visibility": "both", "text": "live-1" }),
+    )
+    .await
+    .expect("append_content")["entry_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Drain works via shared handle with no &mut backend access.
+    let drained_1 = drainer();
+    assert_eq!(drained_1.len(), 1);
+    assert_eq!(drained_1[0].0, entry_1);
+
+    // Updating the shared live session id makes the cached drainer follow the new session.
+    let new_session_id = backend.store().create().unwrap().id;
+    *backend.session().session_id_shared().lock().unwrap() = new_session_id.clone();
+    scope.session_id = new_session_id.clone();
+    let _old_entry = invoke_service(
+        &controller.host,
+        "ext-drain",
+        generation,
+        loom_ext::abi::AbiExecutionScope::root(&old_id),
+        SERVICE_SESSION_LOG,
+        "append_content",
+        json!({ "custom_type": "note", "visibility": "both", "text": "old" }),
+    )
+    .await
+    .expect("append_content old");
+    let entry_2 = invoke_service(
+        &controller.host,
+        "ext-drain",
+        generation,
+        scope,
+        SERVICE_SESSION_LOG,
+        "append_content",
+        json!({ "custom_type": "note", "visibility": "both", "text": "live-2" }),
+    )
+    .await
+    .expect("append_content new")["entry_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let drained_2 = drainer();
+    assert_eq!(drained_2.len(), 1);
+    assert_eq!(drained_2[0].0, entry_2);
+}

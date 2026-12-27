@@ -209,6 +209,17 @@ impl SubsessionIdempotency {
         }
     }
 
+    pub(crate) fn get(&self, child_session_id: &str, client_request_id: &str) -> Option<Value> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .entries
+            .get(&(child_session_id.to_string(), client_request_id.to_string()))
+            .cloned()
+    }
+
     pub(crate) fn claim(&self, key: SubsessionKey) -> SubsessionClaim {
         let mut inner = self
             .inner

@@ -25,6 +25,10 @@ pub(crate) use super::extensions_load::{ExtensionLoadInputs, load_session_extens
 mod live_state;
 pub(crate) use live_state::LiveSessionState;
 
+/// Lock-free callback draining client-visible extension content updates for
+/// the live session without locking [`RuntimeSession`].
+pub type ExtensionContentDrainer = Arc<dyn Fn() -> Vec<(String, loom_core::Message)> + Send + Sync>;
+
 pub(crate) fn protocol_resource_diagnostic(
     diag: loom_resources::ResourceDiagnostic,
 ) -> loom_protocol::results::ResourceDiagnosticInfo {
@@ -370,6 +374,25 @@ impl RuntimeSession {
                 .take_content_updates_for_session(&self.session_id);
         }
         Vec::new()
+    }
+
+    /// Returns a lock-free drainer for client-visible extension content updates
+    /// scoped to the session's live id (so it stays valid across session
+    /// switches and while a turn holds the backend lock).
+    pub fn extension_content_drainer(&self) -> Option<ExtensionContentDrainer> {
+        #[cfg(feature = "extensions")]
+        if let Some(controller) = &self.extension_controller {
+            let session_log = Arc::clone(&controller.session_log);
+            let session_id_shared = self.session_id_shared();
+            return Some(Arc::new(move || {
+                let session_id = session_id_shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                session_log.take_content_updates_for_session(&session_id)
+            }));
+        }
+        None
     }
 
     pub fn ui_descriptor_state(

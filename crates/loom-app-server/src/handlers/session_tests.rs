@@ -134,3 +134,141 @@ async fn resolve_interaction_routes_authoritatively_by_session_id() {
     let value = resolve_interaction(&state, &ok).await.unwrap();
     assert_eq!(value["status"], serde_json::json!("resolved"));
 }
+
+#[tokio::test]
+async fn compact_rejected_as_killed_clears_follow_ups_without_starting_wake_turn() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct KillableBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        killed: Arc<AtomicBool>,
+        turn_runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SessionBackend for KillableBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            None
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        fn is_killed(&self) -> bool {
+            self.killed.load(Ordering::SeqCst)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            self.turn_runs.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let session_id = store.create().unwrap().id;
+    let killed = Arc::new(AtomicBool::new(false));
+    let turn_runs = Arc::new(AtomicUsize::new(0));
+    let (outbound, _rx) = tokio::sync::mpsc::channel(16);
+    let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))));
+    let factory: crate::backend::BackendFactory = Arc::new(|_request: BackendRequest| {
+        Err(LoomError::new(loom_core::ErrorKind::Internal, "unused"))
+    });
+    let state = Arc::new(ConnectionState::new(config, factory, outbound.clone()));
+    let shared = Arc::new(RuntimeShared::new(
+        session_id.clone(),
+        store.clone(),
+        outbound,
+        8,
+    ));
+    let runtime = Arc::new(SessionRuntime {
+        shared: shared.clone(),
+        backend: AsyncMutex::new(Box::new(KillableBackend {
+            session_id: session_id.clone(),
+            store,
+            killed: killed.clone(),
+            turn_runs: turn_runs.clone(),
+        })),
+        extension_ui: None,
+        extensions_enabled: false,
+        background_tasks: StdMutex::new(Vec::new()),
+    });
+    state
+        .ownership
+        .insert(session_id.clone(), runtime.clone())
+        .await;
+
+    // Hold backend lock across compact's wait while transitioning to killed and
+    // queuing a wake follow-up during the compacting window.
+    let backend_guard = runtime.backend.lock().await;
+    let state_for_compact = state.clone();
+    let req_session_id = session_id.clone();
+    let compact_task = tokio::spawn(async move {
+        let req = Request::new(7, methods::SESSION_COMPACT).with_params(serde_json::json!({
+            "session_id": req_session_id,
+        }));
+        super::session::compact(&state_for_compact, &req).await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if shared.state.lock().await.compacting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("compact marked session compacting");
+    {
+        let mut runtime_state = shared.state.lock().await;
+        runtime_state
+            .follow_ups
+            .push_back(crate::runtime::QueuedTurn {
+                turn_id: "wake-queued".to_string(),
+                input: AgentInput::text("wake"),
+                wake: true,
+                entry_backed: false,
+            });
+    }
+    killed.store(true, Ordering::SeqCst);
+    drop(backend_guard);
+
+    let err = compact_task
+        .await
+        .expect("compact task joined")
+        .expect_err("compact must reject killed session");
+    assert_eq!(err.code, loom_protocol::error_codes::INVALID_STATE);
+    assert_eq!(
+        err.data
+            .as_ref()
+            .and_then(|d| d.details.as_ref())
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str),
+        Some("session_killed")
+    );
+    tokio::task::yield_now().await;
+    let runtime_state = shared.state.lock().await;
+    assert!(
+        runtime_state.active.is_none(),
+        "killed compact must not activate a wake follow-up turn"
+    );
+    assert!(
+        runtime_state.follow_ups.is_empty(),
+        "killed compact must clear queued follow-ups"
+    );
+    assert_eq!(turn_runs.load(Ordering::SeqCst), 0);
+}

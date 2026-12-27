@@ -591,3 +591,342 @@ async fn snapshot_before_wake_drain_does_not_duplicate_extension_content_updates
         "entry already included in snapshot must not be re-emitted with seq > snapshot.seq"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_during_turn_delivers_extension_content_live_to_existing_subscriber() {
+    struct GatedContentBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        pending: Arc<std::sync::Mutex<Vec<(String, Message)>>>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl SessionBackend for GatedContentBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            Some("test-model".to_string())
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
+            std::mem::take(&mut *self.pending.lock().unwrap())
+        }
+        async fn run_turn(
+            &mut self,
+            input: AgentInput,
+            _cancel: CancellationToken,
+            on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            self.store.append(
+                &self.session_id,
+                EntryKind::Message {
+                    message: input.to_user_message(),
+                },
+            )?;
+            let ext_msg = Message::user("ext-during-turn");
+            let entry = self.store.append(
+                &self.session_id,
+                EntryKind::Message {
+                    message: ext_msg.clone(),
+                },
+            )?;
+            self.pending.lock().unwrap().push((entry.id, ext_msg));
+            self.started.notify_one();
+            self.release.notified().await;
+            let mut emit = |event: AgentEvent| on_event(&event);
+            emit(AgentEvent::AgentStart);
+            emit(AgentEvent::TurnStart { turn: 0 });
+            emit(AgentEvent::TurnEnd { turn: 0 });
+            emit(AgentEvent::AgentEnd {
+                reason: AgentEndReason::Completed,
+            });
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let ownership = Arc::new(loom_app_server::SessionOwnershipRegistry::new());
+    let pending: Arc<std::sync::Mutex<Vec<(String, Message)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let store_ref = store.clone();
+    let pending_ref = pending.clone();
+    let started_ref = started.clone();
+    let release_ref = release.clone();
+    let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
+        let id = request
+            .session_id
+            .unwrap_or_else(|| store_ref.create().unwrap().id);
+        Ok(Box::new(GatedContentBackend {
+            session_id: id,
+            store: store_ref.clone(),
+            pending: pending_ref.clone(),
+            started: started_ref.clone(),
+            release: release_ref.clone(),
+        }))
+    });
+    let blobs = Arc::new(MemoryBlobStore::default());
+    let config_a = ServerConfig::new(blobs.clone())
+        .with_store(store.clone())
+        .with_ownership(ownership.clone());
+    let config_b = ServerConfig::new(blobs)
+        .with_store(store.clone())
+        .with_ownership(ownership);
+    let (client_a_io, server_a_io) = tokio::io::duplex(64 * 1024);
+    let (sr_a, sw_a) = tokio::io::split(server_a_io);
+    let factory_b = factory.clone();
+    let _task_a = tokio::spawn(serve(sr_a, sw_a, config_a, factory));
+    let (client_b_io, server_b_io) = tokio::io::duplex(64 * 1024);
+    let (sr_b, sw_b) = tokio::io::split(server_b_io);
+    let _task_b = tokio::spawn(serve(sr_b, sw_b, config_b, factory_b));
+
+    let mut client_a = TestClient::new(client_a_io);
+    let mut client_b = TestClient::new(client_b_io);
+    client_a.initialize().await;
+    client_b.initialize().await;
+
+    let session_id = create_session(&mut client_a).await;
+    client_a
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "start turn", "follow_up"),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn persisted extension entry and holds backend lock");
+
+    let loaded_b = client_b
+        .call("session/load", json!({ "session_id": session_id }))
+        .await;
+    assert!(
+        snapshot_has_text(&loaded_b["snapshot"], "user", "ext-during-turn"),
+        "client B snapshot should include persisted extension content: {loaded_b}"
+    );
+
+    release.notify_one();
+    let events_a = tokio::time::timeout(Duration::from_secs(2), client_a.until_agent_end())
+        .await
+        .expect("client A turn events");
+    // Barrier RPC flushes any extension content events emitted after turn end.
+    let _ = client_a
+        .call("session/cancel", json!({ "session_id": session_id }))
+        .await;
+    let mut all_events_a = events_a;
+    for raw in client_a.inbox.drain(..) {
+        if raw.get("method").and_then(serde_json::Value::as_str) == Some("session/event") {
+            all_events_a.push(common::parse_event(raw));
+        }
+    }
+    let live_count_a = all_events_a
+        .iter()
+        .filter(|ev| {
+            match &ev.event {
+            SessionEvent::MessageEnd { message, .. } => message.content.iter().any(|b| {
+                matches!(b, loom_core::ContentBlock::Text { text } if text == "ext-during-turn")
+            }),
+            _ => false,
+        }
+        })
+        .count();
+    assert_eq!(
+        live_count_a, 1,
+        "client A must receive ext-during-turn live exactly once despite client B snapshot"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_during_turn_drains_extension_content_live_without_duplicates() {
+    struct DrainerContentBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        pending: Arc<std::sync::Mutex<Vec<(String, Message)>>>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl SessionBackend for DrainerContentBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            Some("test-model".to_string())
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
+            std::mem::take(&mut *self.pending.lock().unwrap())
+        }
+        fn extension_content_drainer(&self) -> Option<loom_app_server::ExtensionContentDrainer> {
+            let pending = self.pending.clone();
+            Some(Arc::new(move || {
+                std::mem::take(&mut *pending.lock().unwrap())
+            }))
+        }
+        async fn run_turn(
+            &mut self,
+            input: AgentInput,
+            _cancel: CancellationToken,
+            on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            self.store.append(
+                &self.session_id,
+                EntryKind::Message {
+                    message: input.to_user_message(),
+                },
+            )?;
+            let ext_msg = Message::user("ext-drainer-live");
+            let entry = self.store.append(
+                &self.session_id,
+                EntryKind::Message {
+                    message: ext_msg.clone(),
+                },
+            )?;
+            self.pending.lock().unwrap().push((entry.id, ext_msg));
+            self.started.notify_one();
+            self.release.notified().await;
+            let mut emit = |event: AgentEvent| on_event(&event);
+            emit(AgentEvent::AgentStart);
+            emit(AgentEvent::TurnStart { turn: 0 });
+            emit(AgentEvent::TurnEnd { turn: 0 });
+            emit(AgentEvent::AgentEnd {
+                reason: AgentEndReason::Completed,
+            });
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let ownership = Arc::new(loom_app_server::SessionOwnershipRegistry::new());
+    let pending: Arc<std::sync::Mutex<Vec<(String, Message)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let store_ref = store.clone();
+    let pending_ref = pending.clone();
+    let started_ref = started.clone();
+    let release_ref = release.clone();
+    let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
+        let id = request
+            .session_id
+            .unwrap_or_else(|| store_ref.create().unwrap().id);
+        Ok(Box::new(DrainerContentBackend {
+            session_id: id,
+            store: store_ref.clone(),
+            pending: pending_ref.clone(),
+            started: started_ref.clone(),
+            release: release_ref.clone(),
+        }))
+    });
+    let blobs = Arc::new(MemoryBlobStore::default());
+    let config_a = ServerConfig::new(blobs.clone())
+        .with_store(store.clone())
+        .with_ownership(ownership.clone());
+    let config_b = ServerConfig::new(blobs)
+        .with_store(store.clone())
+        .with_ownership(ownership);
+    let (client_a_io, server_a_io) = tokio::io::duplex(64 * 1024);
+    let (sr_a, sw_a) = tokio::io::split(server_a_io);
+    let factory_b = factory.clone();
+    let _task_a = tokio::spawn(serve(sr_a, sw_a, config_a, factory));
+    let (client_b_io, server_b_io) = tokio::io::duplex(64 * 1024);
+    let (sr_b, sw_b) = tokio::io::split(server_b_io);
+    let _task_b = tokio::spawn(serve(sr_b, sw_b, config_b, factory_b));
+
+    let mut client_a = TestClient::new(client_a_io);
+    let mut client_b = TestClient::new(client_b_io);
+    client_a.initialize().await;
+    client_b.initialize().await;
+
+    let session_id = create_session(&mut client_a).await;
+    client_a
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "start turn", "follow_up"),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn persisted extension entry and holds backend lock");
+
+    let sub_b = client_b
+        .call("session/subscribe", json!({ "session_id": session_id }))
+        .await;
+    let snap_seq_b = sub_b["snapshot"]["seq"].as_u64().unwrap();
+    assert!(
+        snapshot_has_text(&sub_b["snapshot"], "user", "ext-drainer-live"),
+        "client B snapshot must include ext-drainer-live: {sub_b}"
+    );
+
+    release.notify_one();
+    let events_a = tokio::time::timeout(Duration::from_secs(2), client_a.until_agent_end())
+        .await
+        .expect("client A turn events");
+    let events_b = tokio::time::timeout(Duration::from_secs(2), client_b.until_agent_end())
+        .await
+        .expect("client B turn events");
+    let _ = client_a
+        .call("session/cancel", json!({ "session_id": session_id }))
+        .await;
+    let _ = client_b
+        .call("session/cancel", json!({ "session_id": session_id }))
+        .await;
+
+    let mut all_a = events_a;
+    for raw in client_a.inbox.drain(..) {
+        if raw.get("method").and_then(serde_json::Value::as_str) == Some("session/event") {
+            all_a.push(common::parse_event(raw));
+        }
+    }
+    let mut all_b = events_b;
+    for raw in client_b.inbox.drain(..) {
+        if raw.get("method").and_then(serde_json::Value::as_str) == Some("session/event") {
+            all_b.push(common::parse_event(raw));
+        }
+    }
+    let is_ext_end = |ev: &loom_protocol::SessionEventParams| match &ev.event {
+        SessionEvent::MessageEnd { message, .. } => message.content.iter().any(
+            |b| matches!(b, loom_core::ContentBlock::Text { text } if text == "ext-drainer-live"),
+        ),
+        _ => false,
+    };
+    let live_a = all_a.iter().filter(|ev| is_ext_end(ev)).count();
+    let dup_b = all_b
+        .iter()
+        .filter(|ev| ev.seq > snap_seq_b && is_ext_end(ev))
+        .count();
+    assert_eq!(
+        live_a, 1,
+        "client A must receive ext-drainer-live live exactly once"
+    );
+    assert_eq!(
+        dup_b, 0,
+        "client B must not receive ext-drainer-live again with seq > snapshot.seq"
+    );
+}

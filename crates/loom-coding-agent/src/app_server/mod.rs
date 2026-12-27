@@ -234,6 +234,10 @@ impl SessionBackend for CodingSessionBackend {
             .take_extension_content_updates()
     }
 
+    fn extension_content_drainer(&self) -> Option<loom_app_server::ExtensionContentDrainer> {
+        self.session.runtime_backend().extension_content_drainer()
+    }
+
     fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
         let (descriptors, render_descriptors) = self.session.runtime_backend().client_ui_state();
         self.merged_ui_state(descriptors, render_descriptors)

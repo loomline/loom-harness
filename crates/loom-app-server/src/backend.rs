@@ -480,6 +480,8 @@ impl BackendRequest {
     }
 }
 
+pub type ExtensionContentDrainer = Arc<dyn Fn() -> Vec<(String, loom_core::Message)> + Send + Sync>;
+
 pub type BackendFactory =
     Arc<dyn Fn(BackendRequest) -> Result<Box<dyn SessionBackend>, LoomError> + Send + Sync>;
 
@@ -548,6 +550,14 @@ pub trait SessionBackend: Send {
     /// subscribed clients receive live `message_start`/`message_end` events.
     fn take_extension_content_updates(&mut self) -> Vec<(String, loom_core::Message)> {
         Vec::new()
+    }
+
+    /// Optional lock-free handle allowing snapshot paths to drain queued
+    /// client-visible extension content updates while a turn holds the backend
+    /// lock so existing subscribers receive them live before a snapshot covers
+    /// them.
+    fn extension_content_drainer(&self) -> Option<ExtensionContentDrainer> {
+        None
     }
 
     /// Current declarative UI descriptors and structured render descriptors

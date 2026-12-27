@@ -118,6 +118,9 @@ pub struct RuntimeShared {
     command_completer: std::sync::RwLock<Option<Arc<dyn crate::backend::CommandCompleter>>>,
     /// Optional lock-free parent-hosted subsession control handle.
     subsession_control: std::sync::RwLock<Option<Arc<dyn crate::backend::SubsessionControl>>>,
+    /// Optional lock-free handle draining client-visible extension content
+    /// updates while a turn holds the backend lock.
+    extension_content_drainer: std::sync::RwLock<Option<crate::backend::ExtensionContentDrainer>>,
     /// Separate bounded idempotency cache and in-flight coalescer for
     /// parent-routed subsession prompts.
     pub(crate) subsession_idempotency: SubsessionIdempotency,
@@ -305,6 +308,7 @@ impl RuntimeShared {
             model_switch_handle: std::sync::RwLock::new(None),
             command_completer: std::sync::RwLock::new(None),
             subsession_control: std::sync::RwLock::new(None),
+            extension_content_drainer: std::sync::RwLock::new(None),
             subsession_idempotency: SubsessionIdempotency::default(),
             routing_to_subsession: tokio::sync::watch::channel(0).0,
             pending_ui_prompt_ids: std::sync::Mutex::new(BTreeSet::new()),
@@ -730,6 +734,23 @@ impl RuntimeShared {
             .subsession_control
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
+    }
+
+    pub fn extension_content_drainer(&self) -> Option<crate::backend::ExtensionContentDrainer> {
+        self.extension_content_drainer
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_extension_content_drainer(
+        &self,
+        drainer: Option<crate::backend::ExtensionContentDrainer>,
+    ) {
+        *self
+            .extension_content_drainer
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = drainer;
     }
 
     pub async fn has_interaction_waiter(&self, interaction_id: &str) -> bool {

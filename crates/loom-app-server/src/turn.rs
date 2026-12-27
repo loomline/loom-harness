@@ -208,6 +208,11 @@ pub(crate) async fn promote_follow_up_locked(
     runtime: &Arc<SessionRuntime>,
     state: &mut RuntimeState,
 ) -> bool {
+    if runtime.shared.is_killed() {
+        state.follow_ups.clear();
+        runtime.shared.sync_user_input_pending(state);
+        return false;
+    }
     let Some(queued) = state.follow_ups.pop_front() else {
         return false;
     };
@@ -245,11 +250,16 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
         if shared.is_closed() {
             return;
         }
+        shared.sync_from_backend(backend.as_ref());
         (
             backend.take_extension_state_updates(),
             backend.take_extension_content_updates(),
             backend.take_ui_descriptor_updates(),
-            backend.take_wake_inputs(),
+            if shared.is_killed() {
+                Vec::new()
+            } else {
+                backend.take_wake_inputs()
+            },
         )
     };
     if extension_updates.is_empty()
@@ -539,7 +549,7 @@ async fn run_turn_task(
         for input in &residual_steers {
             remove_matching_pending_user_message(&mut state.pending_user_messages, input);
         }
-        if shared.is_deleted() || shared.is_deleting() {
+        if shared.is_deleted() || shared.is_deleting() || shared.is_killed() {
             state.active = None;
             state.follow_ups.clear();
         } else {
@@ -660,7 +670,7 @@ async fn run_turn_task(
             ui_updates,
         )
         .await;
-        if shared.is_deleted() || shared.is_deleting() {
+        if shared.is_deleted() || shared.is_deleting() || shared.is_killed() {
             state.active = None;
             state.follow_ups.clear();
         } else {

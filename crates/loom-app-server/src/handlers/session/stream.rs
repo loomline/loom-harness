@@ -45,11 +45,11 @@ async fn try_load(
         if runtime.shared.is_unsubscribed() {
             return Err(RpcError::session_not_found(&params.session_id));
         }
-        runtime
+        let flushed = runtime
             .flush_backend_updates_locked(&mut runtime_state)
             .await;
         let snapshot = runtime
-            .snapshot_locked(&mut runtime_state)
+            .snapshot_locked_with_seen_seed(&mut runtime_state, flushed)
             .map_err(map_session_error)?;
         state.ensure_subscribed(&params.session_id).await;
         snapshot
@@ -150,11 +150,11 @@ async fn try_subscribe(
     if shared.is_unsubscribed() {
         return Err(RpcError::session_not_found(&session_id));
     }
-    runtime
+    let flushed = runtime
         .flush_backend_updates_locked(&mut runtime_state)
         .await;
     let snapshot = runtime
-        .snapshot_locked(&mut runtime_state)
+        .snapshot_locked_with_seen_seed(&mut runtime_state, flushed)
         .map_err(map_session_error)?;
     state.ensure_subscribed(&session_id).await;
     let replay = replay_events(&runtime_state, log_epoch, after_seq);

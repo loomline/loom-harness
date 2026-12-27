@@ -406,6 +406,10 @@ impl SessionBackend for RuntimeSessionBackend {
         self.session.take_extension_content_updates()
     }
 
+    fn extension_content_drainer(&self) -> Option<loom_app_server::ExtensionContentDrainer> {
+        self.session.extension_content_drainer()
+    }
+
     fn client_ui_state(
         &self,
     ) -> (
