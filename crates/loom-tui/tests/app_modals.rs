@@ -785,9 +785,10 @@ fn approval_modal_populates_and_reuses_cached_args_on_render_and_resize() {
 fn approval_modal_truncates_multibyte_payload_on_utf8_boundary() {
     use loom_app_client::PendingInteraction;
 
-    // 4-byte emoji repeated past MAX_APPROVAL_ARGS_BYTES (64 KiB) forces the
-    // bounded writer to stop mid-codepoint and trim cleanly on a char boundary.
-    let multibyte = "🦀".repeat(20_000);
+    // Prefix with 1 ASCII byte so `remaining` inside `BoundedStringWriter`
+    // (65536 - 16 - 1 = 65519, 3 mod 4) cuts mid-emoji and exercises the
+    // `valid_up_to()` UTF-8 char-boundary trim.
+    let multibyte = format!("x{}", "🦀".repeat(20_000));
     let interaction = PendingInteraction::tool_approval(
         "i-utf8",
         "call-utf8",
