@@ -250,19 +250,33 @@ async fn app_server_forwards_child_events_and_reads_child_history_without_runtim
         "child history missing answer: {texts:?}"
     );
 
-    // Reading history did not register a runtime for the child id.
-    let cancel = client
-        .call_err("session/cancel", json!({"session_id": child_id}))
+    // Reading history did not register a standalone runtime for the child id;
+    // cancel without parent_session_id routes through the live parent's
+    // SubsessionControl and reports no_active_turn without creating an owner.
+    let unsub = client
+        .call("session/unsubscribe", json!({"session_id": child_id}))
         .await;
-    assert_eq!(cancel["code"], -32002);
-    let prompt = client
-        .request(
+    assert_eq!(unsub["unsubscribed"], false);
+    let cancel = client
+        .call("session/cancel", json!({"session_id": child_id}))
+        .await;
+    assert_eq!(cancel["status"], "no_active_turn");
+    let wrong_parent = client
+        .call_err(
             "session/prompt",
-            app_server_support::text_prompt(&child_id, "nope", "follow_up"),
+            json!({
+                "session_id": child_id,
+                "parent_session_id": "nonexistent-parent",
+                "content": [{"type": "text", "text": "nope"}],
+                "streaming_behavior": "follow_up"
+            }),
         )
-        .await
-        .expect_err("child session is not a registered runtime");
-    assert_eq!(prompt["code"], -32002);
+        .await;
+    assert_eq!(wrong_parent["code"], -32002);
+    let unsub_after = client
+        .call("session/unsubscribe", json!({"session_id": child_id}))
+        .await;
+    assert_eq!(unsub_after["unsubscribed"], false);
 
     // The parent session remains usable after child history reads.
     client
