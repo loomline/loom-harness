@@ -199,6 +199,8 @@ pub struct AppState {
     pub terminal_mode: TerminalMode,
     /// Whether the footer renders the default session id/name prefix.
     pub show_session_id: bool,
+    /// Optional host-supplied empty-state welcome view and subtle brand label.
+    pub welcome: Option<crate::welcome::WelcomeSpec>,
     /// Last observed terminal focus state from focus reporting events.
     pub focus: FocusState,
     /// Notification settings used by the trigger/dedupe policy.
@@ -300,6 +302,7 @@ impl AppState {
             select_mode: SelectModeState::default(),
             mouse_settings: MouseSettings::default(),
             show_session_id: true,
+            welcome: None,
             history_cursor: snapshot.history_cursor.clone(),
             history_loading: false,
             search_resume: None,
@@ -443,6 +446,11 @@ impl AppState {
     /// Access the host transcript item renderer registry.
     pub fn item_renderers(&self) -> &TranscriptItemRendererRegistry {
         self.transcript.item_renderers()
+    }
+
+    /// Set the optional empty-state welcome view and subtle footer brand label.
+    pub fn set_welcome(&mut self, welcome: Option<crate::welcome::WelcomeSpec>) {
+        self.welcome = welcome;
     }
 
     /// Set the workspace label shown in the header.

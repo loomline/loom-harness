@@ -37,6 +37,7 @@ pub mod tool;
 pub mod transcript;
 pub mod view;
 pub mod vim;
+pub mod welcome;
 pub mod width;
 
 pub use action::Action;
@@ -120,6 +121,7 @@ pub use view::{
     render_frame,
 };
 pub use vim::{VimMode, VimSettings, VimState, validate_vim_escape_sequence};
+pub use welcome::{WelcomeCardLine, WelcomeLogoSpan, WelcomeShortcut, WelcomeSpec, WelcomeTone};
 pub use width::{
     display_width, sanitize_text, truncate_to_width, truncate_with_ellipsis, wrap_line, wrap_text,
 };

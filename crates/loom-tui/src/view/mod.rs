@@ -28,6 +28,7 @@ pub(crate) mod subsessions;
 mod tab_bar;
 mod tree;
 mod ui_descriptors;
+mod welcome;
 
 #[cfg(test)]
 mod inline_side_panel_tests;
@@ -81,10 +82,14 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &mut AppState, theme: &Theme) 
     if let Some(region) = scene.tab_bar {
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }
-    frame.render_widget(
-        Paragraph::new(transcript_lines).style(base_style),
-        transcript_area,
-    );
+    if let Some(region) = scene.welcome {
+        frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
+    } else {
+        frame.render_widget(
+            Paragraph::new(transcript_lines).style(base_style),
+            transcript_area,
+        );
+    }
     if let Some(panel) = scene.side_panel {
         frame.render_widget(
             Paragraph::new(panel.separator.lines).style(base_style),

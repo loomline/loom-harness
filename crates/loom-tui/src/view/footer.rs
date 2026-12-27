@@ -29,6 +29,17 @@ pub(crate) fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line
 /// descriptors rather than hardcoded frontend state.
 pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
+    if let Some(brand) = state
+        .welcome
+        .as_ref()
+        .and_then(|welcome| welcome.brand_label.as_deref())
+    {
+        let brand = sanitize_inline(brand);
+        let brand = brand.trim();
+        if !brand.is_empty() {
+            push_segment(&mut spans, brand, theme.accent, theme);
+        }
+    }
     if let Some(label) = state.vim.mode_label() {
         push_segment(&mut spans, label, theme.accent, theme);
     }

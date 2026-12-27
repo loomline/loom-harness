@@ -99,6 +99,8 @@ pub struct RunOptions {
     pub item_renderers: TranscriptItemRendererRegistry,
     /// Display-only Markdown transforms applied in registration order.
     pub markdown_transforms: MarkdownTransformPipeline,
+    /// Optional host-supplied empty-state welcome view and footer brand label.
+    pub welcome: Option<crate::welcome::WelcomeSpec>,
 }
 
 impl RunOptions {
@@ -120,6 +122,7 @@ impl RunOptions {
             tool_renderers: ToolRendererRegistry::new(),
             item_renderers: TranscriptItemRendererRegistry::new(),
             markdown_transforms: MarkdownTransformPipeline::new(),
+            welcome: None,
         }
     }
 
@@ -199,6 +202,12 @@ impl RunOptions {
     /// order before rendering assistant and summary Markdown.
     pub fn with_markdown_transform(mut self, transform: Arc<dyn MarkdownTransform>) -> Self {
         self.markdown_transforms.push(transform);
+        self
+    }
+
+    /// Set the optional empty-state welcome view and subtle footer brand label.
+    pub fn with_welcome(mut self, welcome: crate::welcome::WelcomeSpec) -> Self {
+        self.welcome = Some(welcome);
         self
     }
 }
@@ -308,6 +317,7 @@ pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
     state.set_item_renderers(options.item_renderers.clone());
     state.set_markdown_transforms(options.markdown_transforms.clone());
     state.set_theme_name(options.theme_name.clone());
+    state.set_welcome(options.welcome.clone());
 }
 
 /// Whether an initial model override request should be sent.

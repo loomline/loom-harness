@@ -52,6 +52,9 @@ pub struct Scene {
     pub tab_bar: Option<SceneRegion>,
     /// Transcript viewport and its rows.
     pub transcript: TranscriptScene,
+    /// Optional empty-state welcome view drawn inside the transcript area when
+    /// no transcript rows exist.
+    pub welcome: Option<SceneRegion>,
     /// Optional read-only child-session side panel shown beside the transcript.
     pub side_panel: Option<SidePanelScene>,
     /// Optional attachment summary row.
@@ -171,6 +174,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             capsule: None,
             tab_bar: None,
             transcript: empty_transcript_scene(Rect::new(area.x, area.y, 0, 0), state),
+            welcome: None,
             side_panel: None,
             attachments: None,
             composer: None,
@@ -346,6 +350,22 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         );
         empty_transcript_scene(transcript_area, state)
     };
+    let welcome = if transcript_area.height > 0 && transcript.total_rows == 0 {
+        state.welcome.as_ref().map(|spec| {
+            let lines = super::welcome::compose_welcome(
+                spec,
+                transcript_area,
+                theme,
+                super::welcome::env_allows_color(),
+            );
+            SceneRegion {
+                area: transcript_area,
+                lines,
+            }
+        })
+    } else {
+        None
+    };
     let side_panel = side_panel_area.and_then(|rect| compose_side_panel(state, rect, theme));
     state.record_side_panel_view(side_panel.as_ref().map(|panel| panel.area));
 
@@ -511,6 +531,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         capsule,
         tab_bar,
         transcript,
+        welcome,
         side_panel,
         attachments,
         composer,
