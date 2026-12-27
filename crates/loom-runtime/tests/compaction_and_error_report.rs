@@ -356,90 +356,92 @@ async fn hard_input_limit_error_emits_terminal_context_report() {
 }
 
 #[tokio::test]
-async fn context_overflow_reprojection_during_retry_does_not_double_count_retry_count() {
+async fn context_overflow_reprojection_tracks_retry_count_across_reprojections() {
+    use std::time::Duration;
+
     use futures::StreamExt;
-    use loom_core::{
-        ExecutionRef, ModelAttemptContext, ModelParams, ModelRequest, ProjectionInput,
-        RequestProjector, SystemPrompt,
-    };
+    use loom_compaction::{CompactionHandler, CompactionMiddleware};
+    use loom_core::{Agent, CompactionTrigger, MiddlewareRegistry, RetryConfig, RetryMiddleware};
     use loom_runtime::context::RuntimeRequestProjector;
 
-    let observer = Arc::new(CapturingObserver::default());
-    let projector = Arc::new(RuntimeRequestProjector::standalone(0));
-    projector.add_observer(observer.clone());
-    let middleware = projector.commit_middleware();
+    struct StaticCompactionHandler(Vec<Message>);
 
-    let messages = vec![Message::user("hello")];
-    let prompt = SystemPrompt::default();
-    let params = ModelParams::default();
-    let project_once = |compaction_attempt: usize| {
-        projector
-            .project(&ProjectionInput {
-                messages: &messages,
-                system_prompt: &prompt,
-                tools: &[],
-                tool_specs: &[],
-                params: &params,
-                compaction_attempt,
-            })
-            .unwrap()
-    };
+    #[async_trait::async_trait]
+    impl CompactionHandler for StaticCompactionHandler {
+        async fn compact(
+            &self,
+            _trigger: CompactionTrigger,
+        ) -> Result<Option<Vec<Message>>, LoomError> {
+            Ok(Some(self.0.clone()))
+        }
+    }
 
-    let make_req =
-        |projected: Vec<Message>, retry_attempt: u32, reprojection_attempt: usize| ModelRequest {
-            model: "m".to_string(),
-            messages: projected,
-            attempt: ModelAttemptContext::new(
-                ExecutionRef::new("sess-1", "runtime", "inv-1"),
-                "call-overflow",
-                retry_attempt.saturating_add(1),
-                CancellationToken::new(),
-            ),
-            retry_attempt,
-            reprojection_attempt,
-            ..Default::default()
-        };
+    async fn run_case(responses: Vec<Vec<ModelEvent>>, expected_retries: u32, label: &str) {
+        let observer = Arc::new(CapturingObserver::default());
+        let projector = Arc::new(RuntimeRequestProjector::standalone(0));
+        projector.add_observer(observer.clone());
+        let provider = Arc::new(ScriptedProvider::new(responses));
+        let mut middlewares = MiddlewareRegistry::new();
+        middlewares.add(Arc::new(RetryMiddleware::new(
+            RetryConfig::new(2, Duration::from_millis(1), Duration::from_millis(2))
+                .with_jitter(false),
+        )));
+        middlewares.add(Arc::new(CompactionMiddleware::new(Arc::new(
+            StaticCompactionHandler(vec![Message::user("compacted")]),
+        ))));
+        middlewares.add(projector.commit_middleware());
 
-    // Attempt 0 fails transiently with RateLimit.
-    let next_rate_limit: loom_core::ModelCallNext = Arc::new(|_| {
-        Box::pin(async {
-            Box::pin(futures::stream::iter(vec![ModelEvent::Error(
+        let agent = Agent::builder(provider.clone(), "m")
+            .projector(projector)
+            .middlewares(middlewares)
+            .build();
+        let (mut run_handle, _steer) = agent
+            .start(vec![], "hello", CancellationToken::new())
+            .expect("start agent");
+        let mut end_reason = None;
+        while let Some(event) = run_handle.next().await {
+            if let loom_core::AgentEvent::AgentEnd { reason } = event {
+                end_reason = Some(reason);
+            }
+        }
+        assert_eq!(end_reason, Some(AgentEndReason::Completed), "{label}");
+        let reports = observer.reports();
+        assert_eq!(reports.len(), 1, "{label}");
+        assert_eq!(reports[0].retry_count, expected_retries, "{label}");
+    }
+
+    // (a) RateLimit -> ContextOverflow (compact) -> OK => retry_count == 1
+    run_case(
+        vec![
+            vec![ModelEvent::Error(
                 LoomError::new(ErrorKind::RateLimit, "slow down").with_retryable(true),
-            )])) as loom_core::ModelStream
-        })
-    });
-    let mut s0 = middleware
-        .model_call(make_req(project_once(0), 0, 0), next_rate_limit)
-        .await;
-    assert!(matches!(s0.next().await, Some(ModelEvent::Error(_))));
-
-    // Retry attempt 1 hits non-retryable ContextOverflow before content.
-    let next_overflow: loom_core::ModelCallNext = Arc::new(|_| {
-        Box::pin(async {
-            Box::pin(futures::stream::iter(vec![ModelEvent::Error(
+            )],
+            vec![ModelEvent::Error(
                 LoomError::new(ErrorKind::ContextOverflow, "too long").with_retryable(false),
-            )])) as loom_core::ModelStream
-        })
-    });
-    let mut s1 = middleware
-        .model_call(make_req(messages.clone(), 1, 0), next_overflow)
-        .await;
-    assert!(matches!(s1.next().await, Some(ModelEvent::Error(_))));
+            )],
+            vec![ModelEvent::Message(Message::assistant_text("recovered"))],
+        ],
+        1,
+        "rate limit -> overflow (compact) -> ok",
+    )
+    .await;
 
-    // Re-projection attempt 1 under the same retry attempt succeeds.
-    let next_ok: loom_core::ModelCallNext = Arc::new(|_| {
-        Box::pin(async {
-            Box::pin(futures::stream::iter(vec![ModelEvent::Message(
-                Message::assistant_text("recovered"),
-            )])) as loom_core::ModelStream
-        })
-    });
-    let mut s2 = middleware
-        .model_call(make_req(project_once(1), 1, 1), next_ok)
-        .await;
-    assert!(matches!(s2.next().await, Some(ModelEvent::Message(_))));
-
-    let reports = observer.reports();
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].retry_count, 1);
+    // (b) RateLimit -> ContextOverflow (compact) -> RateLimit -> OK => retry_count == 2
+    run_case(
+        vec![
+            vec![ModelEvent::Error(
+                LoomError::new(ErrorKind::RateLimit, "slow down 1").with_retryable(true),
+            )],
+            vec![ModelEvent::Error(
+                LoomError::new(ErrorKind::ContextOverflow, "too long").with_retryable(false),
+            )],
+            vec![ModelEvent::Error(
+                LoomError::new(ErrorKind::RateLimit, "slow down 2").with_retryable(true),
+            )],
+            vec![ModelEvent::Message(Message::assistant_text("recovered"))],
+        ],
+        2,
+        "rate limit -> overflow (compact) -> rate limit -> ok",
+    )
+    .await;
 }

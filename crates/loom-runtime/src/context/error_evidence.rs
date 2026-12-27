@@ -18,7 +18,7 @@
 //! - Buffered records decay after `retain_turns` successful turns and are
 //!   purged immediately on `erase_for_security`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -44,6 +44,7 @@ pub const ERROR_EVIDENCE_KIND: &str = "error_evidence";
 pub const ERROR_EVIDENCE_SOURCE_TRUSTED: &str = "runtime:error_evidence";
 
 const MAX_TAIL_CHARS: usize = 240;
+const MAX_CONTEXT_HANDLE_CHARS: usize = 128;
 const TRUSTED_DEDUPE_KEY: &str = "runtime:error_evidence:trusted";
 
 /// Configuration for [`RuntimeErrorEvidenceHook`].
@@ -274,11 +275,14 @@ impl ErrorEvidenceStore {
 
         {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen_untrusted_sources: HashSet<&str> = HashSet::new();
             for entry in state.entries.iter().rev() {
                 if !entry.trusted_summary.is_empty() {
                     trusted_lines.push(entry.trusted_summary.clone());
                 }
-                if let Some(detail) = &entry.untrusted_detail {
+                if let Some(detail) = &entry.untrusted_detail
+                    && seen_untrusted_sources.insert(detail.source.as_str())
+                {
                     untrusted_items.push(detail.clone());
                 }
             }
@@ -622,8 +626,9 @@ pub fn extract_context_handle(text: &str) -> Option<String> {
             let token: String = rest
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'))
+                .take(MAX_CONTEXT_HANDLE_CHARS + 1)
                 .collect();
-            if token.len() > prefix.len() {
+            if token.len() > prefix.len() && token.len() <= MAX_CONTEXT_HANDLE_CHARS {
                 return Some(token);
             }
         }
