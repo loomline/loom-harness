@@ -23,6 +23,8 @@ pub use crate::frontend::cli_args::{CliArgs, parse_cli_args, usage};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandAction {
     Output(String),
+    /// Command completed without printing any output line.
+    Silent,
     Quit,
     /// Send the text as a normal user turn (prompt templates and `/init`).
     Input(String),
@@ -221,20 +223,52 @@ pub async fn handle_command(
             let report = session.cost_report()?;
             CommandAction::Output(format_cost_report(&report))
         }
+        "extensions" => {
+            let (generation, extensions) = session.extension_infos();
+            CommandAction::Output(crate::host::commands::format_extensions_report(
+                generation,
+                &extensions,
+            ))
+        }
+        "reload-extensions" => {
+            if session.try_reload_extensions()? {
+                CommandAction::Output("extensions reloaded".to_string())
+            } else {
+                CommandAction::Output("extensions unchanged".to_string())
+            }
+        }
+        "reload-resources" => {
+            let report = session.reload_resources()?;
+            CommandAction::Output(format!(
+                "reloaded resources (added={}, updated={}, removed={}, invalid={})",
+                report.added.len(),
+                report.updated.len(),
+                report.removed.len(),
+                report.invalid.len()
+            ))
+        }
+        "continue" => {
+            let note = if arg.is_empty() {
+                "Previous execution was interrupted. Inspect current state before repeating any action that may already have completed."
+            } else {
+                arg
+            };
+            CommandAction::Input(note.to_string())
+        }
         other => match session.run_command_outcome(other, arg).await {
-            Ok(outcome) => {
-                if outcome.output_action
-                    == loom_protocol::results::CommandOutputAction::SubmitToModel
-                {
+            Ok(outcome) => match outcome.output_action {
+                loom_protocol::results::CommandOutputAction::SubmitToModel => {
                     if outcome.output.trim().is_empty() {
                         CommandAction::Output(String::new())
                     } else {
                         CommandAction::Input(outcome.output)
                     }
-                } else {
+                }
+                loom_protocol::results::CommandOutputAction::Silent => CommandAction::Silent,
+                loom_protocol::results::CommandOutputAction::Display | _ => {
                     CommandAction::Output(outcome.output)
                 }
-            }
+            },
             Err(error) if error.kind == ErrorKind::NotFound => {
                 if loom_runtime::is_reserved_skill_prefix(other)
                     || session.resolve_command_info(other).is_some()
@@ -492,6 +526,7 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                     writeln_out(&out, &text);
                     continue;
                 }
+                Ok(CommandAction::Silent) => continue,
                 Ok(CommandAction::Quit) => break,
                 Ok(CommandAction::Input(text)) => text,
                 Err(error) => {

@@ -24,6 +24,16 @@ impl CodingSession {
         result
     }
 
+    /// Reload workspace/user resources (skills, prompts, themes) and return a
+    /// structured change report.
+    pub fn reload_resources(
+        &mut self,
+    ) -> Result<loom_runtime::session::resources::ResourceReloadReport, LoomError> {
+        let result = self.host.session_mut().reload_resources();
+        self.sync_config();
+        result
+    }
+
     /// Protocol command listing for extension commands, coding built-ins,
     /// skills, and templates.
     pub fn command_infos(&self) -> Vec<loom_protocol::results::CommandInfo> {

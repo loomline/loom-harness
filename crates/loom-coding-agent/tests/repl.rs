@@ -759,6 +759,7 @@ async fn command_quit_unknown_and_whitespace() {
             assert!(text.contains("/model"), "{text}");
         }
         CommandAction::Quit => panic!("unknown command must not quit"),
+        CommandAction::Silent => panic!("unknown command must not be silent"),
         CommandAction::Input(_) => panic!("unknown command must not run a turn"),
     }
 
@@ -974,4 +975,82 @@ loom.register_command{
         }
         other => panic!("expected CommandAction::Input, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn repl_handles_builtin_extension_resource_and_continue_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = session_in(&dir, vec![]);
+
+    match handle_command(&mut session, "/extensions").await.unwrap() {
+        CommandAction::Output(text) => assert!(text.contains("generation:"), "{text}"),
+        other => panic!("expected Output for /extensions, got {other:?}"),
+    }
+    match handle_command(&mut session, "/reload-extensions")
+        .await
+        .unwrap()
+    {
+        CommandAction::Output(text) => {
+            assert!(
+                text.contains("extensions reloaded") || text.contains("extensions unchanged"),
+                "{text}"
+            )
+        }
+        other => panic!("expected Output for /reload-extensions, got {other:?}"),
+    }
+    match handle_command(&mut session, "/reload-resources")
+        .await
+        .unwrap()
+    {
+        CommandAction::Output(text) => assert!(text.contains("resources"), "{text}"),
+        other => panic!("expected Output for /reload-resources, got {other:?}"),
+    }
+    match handle_command(&mut session, "/continue").await.unwrap() {
+        CommandAction::Input(note) => assert!(note.contains("interrupted"), "{note}"),
+        other => panic!("expected Input for /continue, got {other:?}"),
+    }
+    assert_eq!(
+        handle_command(&mut session, "/continue check step 2")
+            .await
+            .unwrap(),
+        CommandAction::Input("check step 2".to_string())
+    );
+}
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn repl_silent_command_output_action_prints_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ext_dir = dir.path().join(".loom").join("extensions");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("silent.lua"),
+        r#"
+loom.register_command{
+  name = "quiet",
+  output_mode = "silent",
+  execute = function(args, ctx) return "hidden" end,
+}
+"#,
+    )
+    .unwrap();
+    let mut config = test_config();
+    config.trust_project = true;
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let session = CodingSession::new_with_provider(dir.path(), config, provider).unwrap();
+    let out = SharedBuf::new();
+    let lines = stream::iter(vec!["/quiet".to_string(), "/quit".to_string()]);
+    run_repl_with_lines(session, lines, out.clone())
+        .await
+        .unwrap();
+    let output = out.contents();
+    assert!(
+        !output.contains("hidden"),
+        "silent command must not print output in REPL: {output}"
+    );
+    let after_prompt = output.split_once("> ").map(|(_, rest)| rest).unwrap_or("");
+    assert!(
+        !after_prompt.starts_with('\n'),
+        "silent command must not emit a blank line in REPL: {output:?}"
+    );
 }

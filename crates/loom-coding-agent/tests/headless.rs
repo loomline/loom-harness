@@ -700,3 +700,46 @@ async fn slash_command_empty_submit_to_model_skips_model_turn() {
         "empty SubmitToModel output must skip model request"
     );
 }
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn slash_command_silent_output_action_prints_nothing_in_text_and_json_modes() {
+    let (_dir, ws) = workspace();
+    write_workspace_resource(
+        &ws,
+        "extensions/silent.lua",
+        r#"
+loom.register_command{
+  name = "quiet",
+  output_mode = "silent",
+  execute = function(args, ctx) return "should not print: " .. args end,
+}
+"#,
+    );
+    let (mut session, provider) = session_with(&ws, trusted_config(), vec![]);
+
+    let mut out_text = Vec::new();
+    let outcome_text = run_headless(&mut session, "/quiet hi", OutputFormat::Text, &mut out_text)
+        .await
+        .unwrap();
+    assert_eq!(outcome_text.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome_text.final_text, "");
+    assert!(
+        out_text.is_empty(),
+        "silent command must print nothing in text mode, got {:?}",
+        String::from_utf8_lossy(&out_text)
+    );
+
+    let mut out_json = Vec::new();
+    let outcome_json = run_headless(&mut session, "/quiet hi", OutputFormat::Json, &mut out_json)
+        .await
+        .unwrap();
+    assert_eq!(outcome_json.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome_json.final_text, "");
+    assert!(
+        out_json.is_empty(),
+        "silent command must emit no command_result in json mode, got {:?}",
+        String::from_utf8_lossy(&out_json)
+    );
+    assert!(provider.requests().is_empty());
+}

@@ -8,7 +8,7 @@
 //! change wraps.
 
 mod approval;
-mod commands;
+pub(crate) mod commands;
 mod extension_policy;
 mod hooks;
 mod pinned_store;

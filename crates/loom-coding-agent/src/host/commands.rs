@@ -254,13 +254,12 @@ fn format_agents_report(state: &CodingHostState, session_id: &str) -> String {
         .join("\n")
 }
 
-fn extensions_report_for_session(session: &RuntimeSession) -> String {
-    let (generation, extensions) = host_extension_infos(session);
+pub(crate) fn format_extensions_report(generation: u64, extensions: &[ExtensionInfo]) -> String {
     let mut lines = vec![format!("generation: {generation}")];
     if extensions.is_empty() {
         lines.push("no extensions loaded".to_string());
     }
-    for extension in &extensions {
+    for extension in extensions {
         let mut header = extension.name.clone();
         if !extension.version.is_empty() {
             header.push_str(&format!(" {}", extension.version));
@@ -284,6 +283,11 @@ fn extensions_report_for_session(session: &RuntimeSession) -> String {
     }
     lines.push("Install, update, or remove packages with `loom ext`.".to_string());
     lines.join("\n")
+}
+
+fn extensions_report_for_session(session: &RuntimeSession) -> String {
+    let (generation, extensions) = host_extension_infos(session);
+    format_extensions_report(generation, &extensions)
 }
 
 /// Build all enabled coding-agent [`CommandSpec`] registrations (both stateful

@@ -92,6 +92,7 @@ pub(crate) fn parse_slash_command(prompt: &str) -> Option<(&str, &str)> {
 /// `SubmitToModel` commands (skills, prompt templates, `/init`, and
 /// `SubmitToModel` extension commands) expand and then run a model turn (empty
 /// `SubmitToModel` output completes without a model request).
+/// `Silent` commands execute their side effects and emit no output.
 /// In text mode display command output is written raw (plus a trailing
 /// newline); in json mode one line
 /// `{"type":"command_result","name":"...","output":"..."}` is emitted.
@@ -110,43 +111,53 @@ pub async fn run_headless(
     let session_id = session.session_id().to_string();
     let turn_prompt = if let Some((name, args)) = parse_slash_command(prompt) {
         let outcome = session.run_command_outcome(name, args).await?;
-        if outcome.output_action == CommandOutputAction::SubmitToModel {
-            if outcome.output.trim().is_empty() {
+        match outcome.output_action {
+            CommandOutputAction::SubmitToModel => {
+                if outcome.output.trim().is_empty() {
+                    return Ok(HeadlessOutcome {
+                        end_reason: AgentEndReason::Completed,
+                        final_text: String::new(),
+                        session_id,
+                    });
+                }
+                outcome.output
+            }
+            CommandOutputAction::Silent => {
                 return Ok(HeadlessOutcome {
                     end_reason: AgentEndReason::Completed,
                     final_text: String::new(),
                     session_id,
                 });
             }
-            outcome.output
-        } else {
-            let output = outcome.output;
-            match format {
-                OutputFormat::Text => {
-                    out.write_all(output.as_bytes()).map_err(write_error)?;
-                    if !output.ends_with('\n') {
-                        out.write_all(b"\n").map_err(write_error)?;
+            CommandOutputAction::Display | _ => {
+                let output = outcome.output;
+                match format {
+                    OutputFormat::Text => {
+                        out.write_all(output.as_bytes()).map_err(write_error)?;
+                        if !output.ends_with('\n') {
+                            out.write_all(b"\n").map_err(write_error)?;
+                        }
+                        out.flush().map_err(write_error)?;
                     }
-                    out.flush().map_err(write_error)?;
+                    OutputFormat::Json => {
+                        let line = serde_json::json!({
+                            "type": "command_result",
+                            "name": name,
+                            "output": output,
+                        })
+                        .to_string();
+                        out.write_all(line.as_bytes())
+                            .and_then(|()| out.write_all(b"\n"))
+                            .and_then(|()| out.flush())
+                            .map_err(write_error)?;
+                    }
                 }
-                OutputFormat::Json => {
-                    let line = serde_json::json!({
-                        "type": "command_result",
-                        "name": name,
-                        "output": output,
-                    })
-                    .to_string();
-                    out.write_all(line.as_bytes())
-                        .and_then(|()| out.write_all(b"\n"))
-                        .and_then(|()| out.flush())
-                        .map_err(write_error)?;
-                }
+                return Ok(HeadlessOutcome {
+                    end_reason: AgentEndReason::Completed,
+                    final_text: output,
+                    session_id,
+                });
             }
-            return Ok(HeadlessOutcome {
-                end_reason: AgentEndReason::Completed,
-                final_text: output,
-                session_id,
-            });
         }
     } else {
         prompt.to_string()
