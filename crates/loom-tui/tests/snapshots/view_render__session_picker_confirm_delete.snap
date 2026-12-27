@@ -5,6 +5,8 @@ expression: text
 
 
 
+
+
   ┌Sessions──────────────────────────────────────────────────────────────────┐
   │ Delete session session-2? (y/N)                                          │
   │ * Current · session-1 · msgs 4 · claude-sonnet · 2023-11-14 22:13        │
@@ -12,7 +14,5 @@ expression: text
   │   (unnamed) · session-3 · msgs 9                                         │
   │   Leap Day · session-4 · msgs 1 · gpt-4o · 2024-02-29 00:00              │
   │ Enter resume · n new · r rename · d delete · Esc close                   │
-┌─└──────────────────────────────────────────────────────────────────────────┘─┐
-│                                                                              │
-└──────────────────────────────────────────────────────────────────────────────┘
+  └──────────────────────────────────────────────────────────────────────────┘
 demo · claude-sonnet · default · thinking: off          ctx 100/1k 10% · $0.0123

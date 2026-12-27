@@ -3,14 +3,14 @@ source: crates/loom-tui/tests/view_render.rs
 expression: text
 ---
 
+
   ┌Approve tool call─────────────────┐
   │ tool: bash                       │
   │ reason: needs network access     │
-  │ arguments (lines 1-1 of 18):     │
-  │ {                                │
+  │ …                                │
   │                                  │
   │ [ Approve ]  [ Always allow ]  [ │
-┌─│ Deny ]                           │─┐
-│ │ y approve · a always · n deny ·… │ │
-└─└──────────────────────────────────┘─┘
+  │ Deny ]                           │
+  │ y approve · a always · n deny ·… │
+  └──────────────────────────────────┘
 demo · claude-… ctx 100/1k 10% · $0.0123

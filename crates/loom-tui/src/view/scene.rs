@@ -241,14 +241,61 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             })
         });
     let strip_rows = agent_strip_row_count(state);
-    let layout = compute_layout_full(
+    let modal_open = !state.modals.is_empty();
+    let mut modal_scene_opt = None;
+    let mut modal_dock_height = 0u16;
+    if modal_open {
+        let chrome_below = u16::from(body.height >= 1) + strip_rows as u16;
+        let tab_rows = u16::from(tab_bar_visible(state) && body.height > chrome_below + 1);
+        let max_modal_h = body.height.saturating_sub(chrome_below + tab_rows).max(1);
+        let dock_bounds = Rect::new(body.x, body.y, body.width, max_modal_h);
+        if let Some(modal) = state.modals.top()
+            && let Some(ms) = compose_modal(
+                dock_bounds,
+                modal,
+                modal
+                    .interaction()
+                    .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
+                state.capabilities.approval_recorder,
+                theme,
+            )
+        {
+            modal_dock_height = ms.area.height;
+            modal_scene_opt = Some(ms);
+        }
+    }
+    let mut layout = compute_layout_full(
         body,
         !state.attachments.is_empty(),
-        composer_render.lines.len(),
+        if modal_dock_height > 0 {
+            0
+        } else {
+            composer_render.lines.len()
+        },
         tab_bar_visible(state),
         strip_rows,
     );
-    let modal_open = !state.modals.is_empty();
+    let mut modal_dock_y = None;
+    if modal_dock_height > 0 {
+        let bottom_chrome_top = layout
+            .agent_strip
+            .or(layout.footer)
+            .map(|r| r.y)
+            .unwrap_or(body.y + body.height);
+        let tab_bottom = layout.tab_bar.map(|r| r.y + r.height).unwrap_or(body.y);
+        let avail = bottom_chrome_top.saturating_sub(tab_bottom);
+        let used = modal_dock_height.min(avail);
+        let dock_y = bottom_chrome_top.saturating_sub(used);
+        layout.composer = None;
+        layout.attachments = None;
+        layout.transcript = Rect::new(
+            body.x,
+            tab_bottom,
+            body.width,
+            dock_y.saturating_sub(tab_bottom),
+        );
+        modal_dock_y = Some(dock_y);
+    }
     let tab_bar = layout.tab_bar.and_then(|rect| {
         tab_bar_line(state, rect.width as usize, theme).map(|line| SceneRegion {
             area: rect,
@@ -385,17 +432,14 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         });
     }
     let mut modal_cursor = None;
-    if let Some(modal) = state.modals.top()
-        && let Some(modal_scene) = compose_modal(
-            area,
-            modal,
-            modal
-                .interaction()
-                .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
-            state.capabilities.approval_recorder,
-            theme,
-        )
-    {
+    if let Some(mut modal_scene) = modal_scene_opt {
+        if let Some(dock_y) = modal_dock_y {
+            let old_y = modal_scene.area.y;
+            modal_scene.area.y = dock_y;
+            if let Some(ref mut cur) = modal_scene.cursor {
+                cur.y = cur.y.saturating_sub(old_y).saturating_add(dock_y);
+            }
+        }
         modal_cursor = modal_scene.cursor;
         if let Some(scroll) = modal_scene.extension_ui_scroll
             && let Some(crate::app::Modal::ExtensionUi {

@@ -95,6 +95,35 @@ pub(crate) fn compose_inline_live(
         .map(|side| panel_desired_rows(state, side.width, theme, options))
         .unwrap_or(0);
     let modal_open = !state.modals.is_empty();
+    let mut modal_scene_opt = None;
+    let mut modal_dock_height = 0u16;
+    if modal_open {
+        let chrome_below = u16::from(max_height >= 1) + strip_rows as u16;
+        let tab_rows = u16::from(has_tab_bar && max_height > descriptor_rows + chrome_below + 1);
+        let max_modal_h = max_height
+            .saturating_sub(descriptor_rows + chrome_below + tab_rows)
+            .max(1);
+        let dock_bounds = Rect::new(0, 0, width, max_modal_h);
+        if let Some(modal) = state.modals.top()
+            && let Some(ms) = compose_modal(
+                dock_bounds,
+                modal,
+                modal
+                    .interaction()
+                    .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
+                state.capabilities.approval_recorder,
+                theme,
+            )
+        {
+            modal_dock_height = ms.area.height;
+            modal_scene_opt = Some(ms);
+        }
+    }
+    let eff_composer_lines = if modal_dock_height > 0 {
+        0
+    } else {
+        composer_lines
+    };
     let palette_active = !modal_open && !state.palette.matches().is_empty();
     let palette_height = if palette_active {
         (state.palette.matches().len().min(PALETTE_MAX_VISIBLE_ROWS) + 2) as u16
@@ -114,12 +143,20 @@ pub(crate) fn compose_inline_live(
         let body = Rect::new(0, content_top, width, live_height - content_top);
         let layout = compute_layout_full(
             body,
-            has_attachments,
-            composer_lines,
+            has_attachments && modal_dock_height == 0,
+            eff_composer_lines,
             has_tab_bar,
             strip_rows,
         );
-        let chrome = live_height.saturating_sub(layout.transcript.height);
+        let chrome = if modal_dock_height > 0 {
+            descriptor_rows
+                .saturating_add(u16::from(has_tab_bar))
+                .saturating_add(strip_rows as u16)
+                .saturating_add(u16::from(max_height >= 1))
+                .saturating_add(modal_dock_height)
+        } else {
+            live_height.saturating_sub(layout.transcript.height)
+        };
         let mut wanted_transcript = total.max(side_total).min(max_height as usize) as u16;
         if palette_active {
             wanted_transcript = wanted_transcript.max(palette_height);
@@ -129,7 +166,7 @@ pub(crate) fn compose_inline_live(
         }
         let wanted_transcript = wanted_transcript.min(max_height);
         let mut desired = chrome.saturating_add(wanted_transcript);
-        if modal_open {
+        if modal_open && modal_dock_height == 0 {
             desired = desired.max(MODAL_LIVE_MIN_HEIGHT.min(max_height));
         }
         let desired = desired.clamp(1, max_height);
@@ -142,13 +179,29 @@ pub(crate) fn compose_inline_live(
     let area = Rect::new(0, 0, width, live_height);
     let content_top = descriptor_rows.min(live_height);
     let body = Rect::new(0, content_top, width, live_height - content_top);
-    let layout = compute_layout_full(
+    let mut layout = compute_layout_full(
         body,
-        has_attachments,
-        composer_lines,
+        has_attachments && modal_dock_height == 0,
+        eff_composer_lines,
         has_tab_bar,
         strip_rows,
     );
+    let mut modal_dock_y = None;
+    if modal_dock_height > 0 {
+        let bottom_chrome_top = layout
+            .agent_strip
+            .or(layout.footer)
+            .map(|r| r.y)
+            .unwrap_or(body.y + body.height);
+        let tab_bottom = layout.tab_bar.map(|r| r.y + r.height).unwrap_or(body.y);
+        let avail = bottom_chrome_top.saturating_sub(tab_bottom);
+        let used = modal_dock_height.min(avail);
+        let dock_y = bottom_chrome_top.saturating_sub(used);
+        layout.composer = None;
+        layout.attachments = None;
+        layout.transcript = Rect::new(0, tab_bottom, width, dock_y.saturating_sub(tab_bottom));
+        modal_dock_y = Some(dock_y);
+    }
     let (main_area, side_panel_area) =
         split_transcript(layout.transcript, state.side_panel.is_some());
     let mut rows = if main_area.height > 0 {
@@ -316,17 +369,14 @@ pub(crate) fn compose_inline_live(
             .style(theme.base)
             .render(file_palette.area, &mut buffer);
     }
-    if let Some(modal) = state.modals.top()
-        && let Some(modal_scene) = compose_modal(
-            area,
-            modal,
-            modal
-                .interaction()
-                .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
-            state.capabilities.approval_recorder,
-            theme,
-        )
-    {
+    if let Some(mut modal_scene) = modal_scene_opt {
+        if let Some(dock_y) = modal_dock_y {
+            let old_y = modal_scene.area.y;
+            modal_scene.area.y = dock_y;
+            if let Some(ref mut cur) = modal_scene.cursor {
+                cur.y = cur.y.saturating_sub(old_y).saturating_add(dock_y);
+            }
+        }
         modal_cursor = modal_scene.cursor;
         if let Some(scroll) = modal_scene.extension_ui_scroll
             && let Some(crate::app::Modal::ExtensionUi {

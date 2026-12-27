@@ -3,6 +3,7 @@ source: crates/loom-tui/tests/view_render.rs
 expression: text
 ---
 
+
   ┌Help──────────────────────────────────────────────────────────────────────┐
   │ info line 4                                                              │
   │ info line 5                                                              │
@@ -18,7 +19,6 @@ expression: text
   │ info line 15                                                             │
   │ info line 16                                                             │
   │ info line 17                                                             │
-┌─│ info line 18                                                             │─┐
-│ │ ↑/↓ PgUp/PgDn scroll · Esc/Enter close                                   │ │
-└─└──────────────────────────────────────────────────────────────────────────┘─┘
+  │ ↑/↓ PgUp/PgDn scroll · Esc/Enter close                                   │
+  └──────────────────────────────────────────────────────────────────────────┘
 demo · claude-sonnet · default · thinking: off          ctx 100/1k 10% · $0.0123

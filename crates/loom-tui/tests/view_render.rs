@@ -232,8 +232,8 @@ fn approval_modal_snapshot() {
     assert!(text.contains("Approve tool call"));
     assert!(text.contains("tool: bash"));
     assert!(text.contains("reason: needs network access"));
-    assert!(text.contains("arguments (lines 1-14 of 18):"));
-    assert!(text.contains("\"key13\": \"value 13\""));
+    assert!(text.contains("arguments (lines 1-13 of 18):"));
+    assert!(text.contains("\"key12\": \"value 12\""));
     assert!(text.contains("[ Approve ]  [ Always allow ]  [ Deny ]"));
     assert!(text.contains("y approve · a always · n deny"));
     insta::assert_snapshot!("approval_modal", text);
@@ -267,7 +267,7 @@ fn ask_user_modals_snapshot() {
     insta::assert_snapshot!("ask_user_free_text", text);
     let terminal = draw(&mut free_text, 80, 16, &theme);
     assert!(terminal.backend().cursor_visible());
-    assert_eq!(terminal.backend().cursor_position(), Position::new(14, 8));
+    assert_eq!(terminal.backend().cursor_position(), Position::new(14, 12));
 
     let mut selected = with_modal(modal_for_interaction(&options_interaction()));
     press(&mut selected, key(KeyCode::Down));
@@ -289,7 +289,7 @@ fn ask_user_modals_snapshot() {
     insta::assert_snapshot!("ask_user_options_free_text", text);
     let terminal = draw(&mut typed, 80, 16, &theme);
     assert!(terminal.backend().cursor_visible());
-    assert_eq!(terminal.backend().cursor_position(), Position::new(10, 9));
+    assert_eq!(terminal.backend().cursor_position(), Position::new(10, 12));
 }
 
 fn rich_entry(
@@ -375,7 +375,7 @@ fn session_picker_modes_snapshot() {
     insta::assert_snapshot!("session_picker_rename", text);
     let terminal = draw(&mut rename, 80, 14, &theme);
     assert!(terminal.backend().cursor_visible());
-    assert_eq!(terminal.backend().cursor_position(), Position::new(18, 4));
+    assert_eq!(terminal.backend().cursor_position(), Position::new(18, 6));
 
     let mut delete = with_modal(session_picker_modal("", 0, PickerMode::Browse));
     press(&mut delete, key(KeyCode::Down));
