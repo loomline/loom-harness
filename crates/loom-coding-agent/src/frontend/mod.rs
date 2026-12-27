@@ -12,6 +12,7 @@ pub mod connections;
 pub mod ext_cli;
 pub use crate::ext_commands;
 pub mod headless;
+pub mod project_onboarding;
 pub mod render;
 pub mod repl;
 pub(crate) mod repl_ui;

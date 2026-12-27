@@ -24,6 +24,7 @@ pub struct WelcomeContext {
     pub provider_configured: bool,
     pub project_trusted: bool,
     pub has_agents_md: bool,
+    pub untrusted_items: Option<String>,
 }
 
 impl WelcomeContext {
@@ -33,6 +34,14 @@ impl WelcomeContext {
             .map(shorten_home)
             .unwrap_or_else(|| "(remote)".to_string());
         let has_agents_md = workspace.is_some_and(|dir| dir.join("AGENTS.md").is_file());
+        let untrusted_items = if !config.trust_project {
+            workspace.and_then(|dir| {
+                let inv = crate::frontend::project_onboarding::scan_project_trust_inventory(dir);
+                inv.has_any().then(|| inv.summary())
+            })
+        } else {
+            None
+        };
         let model_label = if has_provider {
             let model = config
                 .model
@@ -51,6 +60,7 @@ impl WelcomeContext {
             provider_configured: has_provider,
             project_trusted: config.trust_project,
             has_agents_md,
+            untrusted_items,
         }
     }
 }
@@ -62,14 +72,35 @@ pub fn build_welcome_spec(ctx: &WelcomeContext) -> WelcomeSpec {
     } else {
         WelcomeTone::Warning
     };
-    let project_status = match (ctx.project_trusted, ctx.has_agents_md) {
-        (true, true) => ("trusted · AGENTS.md found", WelcomeTone::Success),
-        (true, false) => (
-            "trusted · no AGENTS.md yet (run /init)",
+    let project_status: (String, WelcomeTone) = match (
+        ctx.project_trusted,
+        ctx.has_agents_md,
+        ctx.untrusted_items.as_deref(),
+    ) {
+        (true, true, _) => (
+            "trusted · AGENTS.md found".to_string(),
+            WelcomeTone::Success,
+        ),
+        (true, false, _) => (
+            "trusted · no AGENTS.md yet (run /init)".to_string(),
             WelcomeTone::Normal,
         ),
-        (false, true) => ("untrusted · AGENTS.md found", WelcomeTone::Warning),
-        (false, false) => ("untrusted · no AGENTS.md yet (run /init)", WelcomeTone::Dim),
+        (false, true, Some(items)) => (
+            format!("untrusted ({items}) · AGENTS.md found"),
+            WelcomeTone::Warning,
+        ),
+        (false, false, Some(items)) => (
+            format!("untrusted ({items}) · run /init for AGENTS.md"),
+            WelcomeTone::Warning,
+        ),
+        (false, true, None) => (
+            "untrusted · AGENTS.md found".to_string(),
+            WelcomeTone::Warning,
+        ),
+        (false, false, None) => (
+            "untrusted · no AGENTS.md yet (run /init)".to_string(),
+            WelcomeTone::Dim,
+        ),
     };
     let compact_hint = if ctx.provider_configured {
         format!("{} · Type / for commands", ctx.model_label)
@@ -240,6 +271,7 @@ mod tests {
             provider_configured: true,
             project_trusted: false,
             has_agents_md: false,
+            untrusted_items: None,
         };
         let spec = build_welcome_spec(&ctx);
         assert_eq!(spec.brand_label.as_deref(), Some("◆ loom"));
@@ -261,6 +293,7 @@ mod tests {
             provider_configured: false,
             project_trusted: false,
             has_agents_md: true,
+            untrusted_items: None,
         };
         let spec = build_welcome_spec(&ctx);
         assert_eq!(spec.card_lines[1].tone, WelcomeTone::Warning);

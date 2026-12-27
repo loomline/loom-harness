@@ -100,7 +100,20 @@ pub async fn run_tui_frontend(
 /// workspaces come first in listed order, then remote commands. On exit (or a
 /// startup failure) remote children are killed and in-process servers are
 /// awaited with a bounded timeout.
-pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
+pub async fn run_tui_frontend_with(mut launch: TuiLaunch) -> Result<(), LoomError> {
+    let state_path = crate::config::OnboardingState::default_path();
+    let mut onboarding_state = state_path
+        .as_deref()
+        .and_then(|path| crate::config::OnboardingState::load_from(path).ok())
+        .unwrap_or_default();
+    for local in &mut launch.local_workspaces {
+        crate::frontend::project_onboarding::resolve_project_trust(
+            &local.workspace,
+            &mut local.config,
+            &mut onboarding_state,
+            state_path.as_deref(),
+        );
+    }
     let initial_workspace = launch
         .local_workspaces
         .first()
