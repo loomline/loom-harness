@@ -2,9 +2,9 @@
 
 [English](../context-engineering.md) | 中文
 
-> 配套设计记录：[2026-12-23-context-engineering-system.md](../../.agents/notes/proposed/architecture/2026-12-23-context-engineering-system.md) | 横切规划：[系统优化计划](system-optimization-plan.md)
+> 配套设计记录：[2026-12-23-context-engineering-system.md](../../.agents/notes/proposed/architecture/2026-12-23-context-engineering-system.md) | 环境错误处理（Proposed）：[2026-12-27-environment-error-handling.md](../../.agents/notes/proposed/architecture/2026-12-27-environment-error-handling.md) | 横切规划：[系统优化计划](system-optimization-plan.md)
 >
-> 状态：**核心与 Harness 已实现（Implemented）**（已合入 `main`：`ephemeral_tail`、`S3BudgetGate`、带 fail-closed 校验与统一 Epoch 压力锚点的 `ContextBudget`、`ResultCompactability`、`ContextHandle`、`context_read`/`context_search`、批次 `microcompact`、覆盖 S2 不可信与 S3 的 `ProvenanceFormatter`、`AntiLoopHook`、Tier 4 安全擦除（`erase_for_security`）、位于 `loom-runtime` 的 `MediaMiddleware`、`ContextReport` 与 `ContextReportObserver` + `ObservabilityRecord::ContextSummary` / `DiagnosticSnapshot::context_report` + `loom-evals` `Expect` 报告断言、`SkillLoadCache` 压缩/Epoch/擦除失效联动、`ChildContextManifest`、`ScopedBlobStore` 与 `ScopedHandleReader`（`blob:` + `entry:`）、覆盖全部 4 条返回路径的 6,000 字符子 Agent 返回预算、wire 级缓存模拟器及 10 个离线评测场景）。剩余目标项：`S3ContextSource` 外部插件接线以及可选的 app-server `ContextReport` 诊断 RPC 导出。执行期身份、状态、服务、控制与委派由[执行上下文架构](execution-context.md)单独说明。
+> 状态：**核心与 Harness 已实现（Implemented）**（已合入 `main`：`ephemeral_tail`、`S3BudgetGate`、带 fail-closed 校验与统一 Epoch 压力锚点的 `ContextBudget`、`ResultCompactability`、`ContextHandle`、`context_read`/`context_search`、批次 `microcompact`、覆盖 S2 不可信与 S3 的 `ProvenanceFormatter`、`AntiLoopHook`、Tier 4 安全擦除（`erase_for_security`）、位于 `loom-runtime` 的 `MediaMiddleware`、`ContextReport` 与 `ContextReportObserver` + `ObservabilityRecord::ContextSummary` / `DiagnosticSnapshot::context_report` + `loom-evals` `Expect` 报告断言、`SkillLoadCache` 压缩/Epoch/擦除失效联动、`ChildContextManifest`、`ScopedBlobStore` 与 `ScopedHandleReader`（`blob:` + `entry:`）、覆盖全部 4 条返回路径的 6,000 字符子 Agent 返回预算、wire 级缓存模拟器及 10 个离线评测场景）。剩余目标项：`S3ContextSource` 外部插件接线、可选的 app-server `ContextReport` 诊断 RPC 导出，以及[第 8 节](#8-环境错误处理与恢复契约proposed)中的环境错误处理 **Proposed** 契约。执行期身份、状态、服务、控制与委派由[执行上下文架构](execution-context.md)单独说明。
 
 现代大语言模型在结构清晰、噪声受控的窗口里表现出色，但在杂乱膨胀的窗口里却异常脆弱。一旦给 Agent 塞进四十轮未经治理的终端输出、被淹没的指令、不断漂移的工具列表和过期提醒，它就会开始重复已经失败的命令、偏离早期约束、丢失报错根因，并在远超任务所需的时间与费用下反复试错。
 
@@ -261,7 +261,7 @@ OpenAI Chat 与 OpenAI Responses 适配器均使用稳定的 **`session_id`**（
 工具可用性变化来自三类截然不同的原因，分别对应清晰的缓存与安全契约：
 
 1. **安全/权限不可见工具**（权限撤销、卸载、扩展世代失效或 `Hook::tool_loadout` 移除）：**立即移除**并开启新 `context_epoch`（`SecurityRevocation` / `ToolSchemaChanged`）。安全边界永远优先于缓存复用。
-2. **暂时不可用工具**（例如只读或计划模式下的受限操作）：保持 `S0` 中的工具 Schema **逐字节稳定**，由 preflight 返回结构化 `tool_unavailable_in_state` 错误，并在 `S3` 附上 1 行当前模式提示。
+2. **暂时不可用工具**（例如只读或计划模式下的受限操作）：保持 `S0` 中的工具 Schema **逐字节稳定**，由 `ToolGate::Unavailable` 在 preflight 返回结构化 `ErrorKind::ToolUnavailable`（`details.code = "tool_unavailable_in_state"`、`SideEffectState::NotStarted`）错误，并在 `S3` 附上 1 行当前模式提示。（Proposed 升级：参考宿主 `plan_ext` 从 `PlanToolLoadoutHook` 隐藏 Schema 与 `S0` 指导改为 `ToolGate::Unavailable` 加 1 行 `S3` 提示，并统一执行 `read_only && read_only_hint && !destructive_hint`。）
 3. **延迟工具（Deferred Tools）**：`Toolkit` 在当前 Epoch 内维护显式的**尾部追加粘性激活顺序**——初始激活工具在前，新激活的延迟工具严格追加在尾部且不每轮自动停用抖动。`ToolSearchTool` 通过可插拔的 `ToolSearchIndex` trait（默认使用 `toolkit_search.rs` 中的确定性 BM25）按需检索激活。
 
 > **关于 Anthropic 报文顺序的权衡**：由于 Anthropic 将 `tools` 序列化在 `system` 与 `messages` 之前，尾部追加一个新激活的延迟工具仍会在该激活轮次使下游 `system` 和 `messages` 缓存失效一次（但先前的工具定义缓存仍保留）。粘性激活把这一成本限制为“每个新工具最多发生一次”，同时 `ContextReport` 会将其明确标为预期的工具前缀扩展。
@@ -371,7 +371,7 @@ pub enum ResultCompactability {
 2. 丢弃最低优先级的扩展提醒；
 3. 截短外部检索与参考条目；
 4. 将计划进度压缩为一行摘要 + 计划句柄；
-5. 保留最高优先级核心项：目标、1–3 个下一步、活跃阻塞项、错误证据与恢复句柄。
+5. 保留最高优先级核心项：目标、1–3 个下一步、活跃阻塞项、错误证据（优先级严格低于 `PRIORITY_GOAL`，确保紧预算下真实用户目标优先存活）与恢复句柄。
 
 这种受控的**注意力复述（Attention Recitation）**让关键目标紧贴生成位置保持清晰，同时不膨胀 `S0`、不破坏 `S1`+`S2` 缓存前缀。
 
@@ -391,11 +391,13 @@ pub enum ResultCompactability {
 
 ### 分层、错误感知的防死循环检测器
 
-一个可选、宿主可关闭的 `S3` 贡献器按 `(tool_name, canonical_args_hash, output_digest, is_error)` 跟踪近期工具调用：
+当前已落地实现为 `AntiLoopHook`（`"runtime:anti_loop"`）：一个可选、宿主可关闭的 `S3` 贡献器，按 `(tool_name, canonical_args_hash, output_digest, is_error)` 跟踪近期工具调用：
 - **`is_error == true`**：完全相同的重复达 **`>= 2`** 次触发；
 - **`is_error == false`**：完全相同的重复达 **`>= 4`** 次触发（兼容合法的轮询与翻页）。
 
 触发后向 `S3` 注入一条写明精确重复次数的建议性提醒，提示模型检查假设或调整策略。它从不硬拦截工具执行，也从不篡改历史消息。
+
+> **Proposed 目标（`FailureLoopGuard`，`"runtime:loop_guard"`）**：详见 [2026-12-27-environment-error-handling.md](../../.agents/notes/proposed/architecture/2026-12-27-environment-error-handling.md)。错误指纹去掉完整 `output_digest`，改用 `ToolFailure.{kind, phase, code}`（无结构化信息时取归一化首行），跳过 `synthetic == true`，在有界滑窗（默认 `16`）内检测交错 `A-B-A-B` 模式，限制 `max_nudges: 3`，并支持可选升级（默认 `NudgeOnly` | `DenyToModel` | `Ask` 复用 `ToolGate::Ask` / `PermissionBroker` | `AbortRun`）。
 
 ---
 
@@ -436,7 +438,38 @@ pub enum ResultCompactability {
 
 ---
 
-## 8. 可观测性、报文级缓存模拟与离线评测
+## 8. 环境错误处理与恢复契约（Proposed）
+
+> 状态：**Proposed** — 完整设计、已核实代码审计证据与 5 阶段落地计划见 [2026-12-27-environment-error-handling.md](../../.agents/notes/proposed/architecture/2026-12-27-environment-error-handling.md)。
+
+当失败退化成无类型文本、丢失 `synthetic` 标记、在压缩中擦除根因或盲目重放副作用操作时，上下文退化会迅速放大。Harness 将所有环境错误视为有类型、有路由、有界的上下文事实，同时保持 Provider 报文逐字节稳定。
+
+### 分段落点与报文不变性
+
+| 表面 | 错误表达 | 契约规则 |
+| :--- | :--- | :--- |
+| **Provider 报文（`S0`–`S2`）** | 仅 `content` + `is_error`（按配置含 `tool_name`） | 编码器忽略 `ToolFailure` 与 `synthetic`，报文与前缀缓存键不变。 |
+| **`S0` / `S1`** | 不放动态错误 | 临时状态限制走 `ToolGate::Unavailable` + 1 行 `S3` 提示，不改 `S0`（参考宿主 `plan_ext` 统一执行 `read_only && read_only_hint && !destructive_hint`）。 |
+| **`S2` 对话历史** | `ToolResult { synthetic, failure: Option<ToolFailure>, ... }` | 由 `tool_batch`、`AgentEvent::ToolExecutionEnd`、`turn.rs`、`child.rs`、`suspension.rs` 共享同一构造路径。真实失败 `synthetic: false`；harness 占位（`MaxTokens`/取消/中止/废弃挂起）`synthetic: true`。 |
+| **`S3` 临时工作尾** | `runtime:error_evidence` + 有界能力健康行 | 优先级设为 `PRIORITY_GOAL - 5`（`95`，仍属 `S3Category::GoalOrError`），紧预算下真实目标优先存活。按信任等级拆分：宿主/Provider 摘要标 `Trusted`；不可信工具/MCP/扩展错误文本与 hint 独立标 `Untrusted` 并走 `DefaultProvenanceFormatter`。 |
+| **持久日志与协议** | `EntryKind::InvocationEnded.error: Option<FailureRecord>` + 脱敏 `loom-protocol` 事件 | 落盘、投影与下发前先经 `redact_text`（含 URL userinfo 脱敏）与 `redact_json`。Tier 4 `erase_for_security` 擦除 `ToolResult.failure`、`InvocationEnded.error` 及内存态错误/循环/thrash 缓存。 |
+
+### 核心恢复契约
+
+- **统一分类与维度**：所有错误归入 `FailureOrigin`、`ErrorKind`（扩展 `ToolUnavailable`、`CompactionThrashing`、`PolicyUnavailable`、`ContentFiltered`、`ApprovalTimeout`、`UserRejected`、`SuspensionExpired`、`BudgetExhausted`）、`ErrorPhase`（扩展 `Policy`、`Budget`）、`ErrorDisposition`、`SideEffectState`（`NotStarted`、`None`、`Committed`、`Unknown`）与 `ErrorVisibility`，由 `FailureRecord` / `ToolFailure` 承载。
+- **副作用未知与禁止自动重放**：`SideEffectState` 对齐既有 `ReplaySafety` 与 `OperationOutcomeStatus::Interrupted { outcome_unknown }`。非只读调用进入工具体后发生失败/超时/取消/panic 且无显式结果确认时默认 `Unknown`，harness/recovery 严禁自动重放；模型再次发起调用默认不硬拦截，但通过 `S2`/`S3` 明确提示先检查状态（宿主可另加策略收紧）。
+- **Provider 分类与重试边界**：
+  - attempt-0 空流在 `!cancel.is_cancelled() && !attempt_replaced_context` 时重试；取消竞态在 `details.interrupted_error` 保留脱敏有界原错误摘要。
+  - `stream_protocol_error` 拆分为可重试的 pre-content 传输/解码错误，以及不可重试的 `ErrorKind::ContentFiltered`（`refusal`、`sensitive`、`content_filter`）和终态语义停止（`response.cancelled`、未知 stop/finish reason）。
+  - Anthropic `model_context_window_exceeded`：零内容阶段映射为 `ErrorKind::ContextOverflow`（`CompactAndRetry`）；已输出内容后映射为 `StopReason::MaxTokens`（保留 partial、拒绝 partial `tool_use` 并标记下轮检查压缩）。
+  - 从原始 `HeaderMap` 解析响应头：显式 quota/billing/spend-cap 即使带 `Retry-After` 仍为不可重试 `QuotaExhausted`；`x-should-retry: false` 禁止同请求瞬时重试，但允许改变请求态的单次 401 OAuth 刷新与 `ContextOverflow` 压缩重投影；退避顺序为 `retry-after-ms` -> `Retry-After` -> 厂商 reset 头（OpenAI Go duration、Anthropic RFC 3339 / epoch）。
+- **能力健康快照**：`CompositeExtensionHost` 提供非破坏性只读摘要（不消耗 `take_runtime_errors()`），按 `mcp`/`extensions` feature 门控。
+- **压缩韧性与 thrash 检测**：`ProviderSummarizer` 通过注入 `RetryConfig` 复用 `loom-core` 重试 helper，保留 `[synthetic]`、`arguments_error` 与 `ToolFailure` 元数据且总长受 `max_chars` 约束；`is_error == true` 嵌套截断保留结构不拍平；轮内与跨轮低收益压缩触发 `ErrorKind::CompactionThrashing`。
+- **主动审批超时与 turn 闭环**：`ProtocolPermissionBroker` 使用主动 `tokio::time::timeout_at` 产生 `ApprovalTimeout`（并行支持 `UserRejected` 与 `SuspensionExpired`）。`turn.rs` 仅在 assistant `store.append` 成功后登记 `pending_calls`，跳过活体 `SuspensionRecord`，并在 `loop_result.is_err()` 时尽力补齐结果与 `InvocationEnded.error`。
+
+---
+
+## 9. 可观测性、报文级缓存模拟与离线评测
 
 上下文退化极少抛出运行时异常——一次非确定性的集合遍历或一个偏移的断点就足以让缓存命中率悄然腰斩。`loom-harness` 从三个层次保障可验证性。
 
@@ -451,6 +484,7 @@ pub enum ResultCompactability {
 - `S3` 统计：`s3_sources`、`s3_trimmed_count` 与 `s3_dropped_count`
 - 投影压缩统计：`microcompacted_count` 与 `omitted_media_count`
 - Provider 遥测：`input_tokens`、`cache_read_tokens`、`cache_write_tokens`、`cache_hit_ratio`（严格基于 Provider `Usage` 计算）与 `cold_start_or_ttl`（以及可选的 `hook_summary` 与 `middleware_report`）
+- **Proposed 错误遥测**（在发送前失败与压缩失败时同样输出终态报告）：`error_evidence_count`、`last_error_kind`、`retry_count`、`loop_nudge_count`、`loop_escalation_count`、`synthetic_tool_result_count`、`compaction_failure_count` 与 `compaction_thrash_count`。
 
 ### 报文级离线前缀缓存模拟器（`loom-testing`）
 
@@ -478,7 +512,7 @@ pub enum ResultCompactability {
 
 ---
 
-## 9. 微内核分层与刻意的设计取舍
+## 10. 微内核分层与刻意的设计取舍
 
 `loom-harness` 是面向多种应用形态（编码 CLI、语音助手、个人助理、领域工具）的领域无关微内核。每项能力均落在最小归属层，外部宿主无需 fork 即可启用、替换或彻底关闭：
 
