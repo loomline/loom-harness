@@ -14,9 +14,10 @@ use loom_app_client::{
     CommandInfo, CommandListResult, CommandRunResult, ExtensionListResult, ExtensionReloadResult,
     ExtensionUiAction, ExtensionUiResolveResult, FileSearchCancelResult, FileSearchResult,
     InteractionResolution, InteractionResolveResult, ModelListResult, ModelSummary,
-    NamedArtifactEntry, ServerCapabilities, SessionDeleteResult, SessionForkResult,
-    SessionHistoryResult, SessionListResult, SessionLoadResult, SessionPromptResult,
-    SessionSwitchLeafResult, SessionTreeResult, Snapshot, TriggerListResult,
+    NamedArtifactEntry, ResourceDiagnosticInfo, ResourceReloadResult, ServerCapabilities,
+    SessionContinueResult, SessionDeleteResult, SessionForkResult, SessionHistoryResult,
+    SessionListResult, SessionLoadResult, SessionPromptResult, SessionSwitchLeafResult,
+    SessionTreeResult, Snapshot, TriggerListResult,
 };
 use loom_protocol::{PromptContent, StreamingBehavior};
 use serde_json::Value as JsonValue;
@@ -328,6 +329,15 @@ pub enum Effect {
     /// Reload host extensions via `extension/reload`. Report
     /// [`RpcOutcome::ExtensionsReloaded`].
     ReloadExtensions,
+    /// Reload session resources via `resource/reload`. Report
+    /// [`RpcOutcome::ResourcesReloaded`].
+    ReloadResources,
+    /// Explicitly continue an interrupted or paused session via
+    /// `session/continue`. Report [`RpcOutcome::Continued`].
+    ContinueSession {
+        /// Optional host/user recovery note passed to `session/continue`.
+        recovery_note: Option<String>,
+    },
     /// Read a local file, infer its media type, upload and commit it as an
     /// attachment, and report [`RpcOutcome::Attachment`].
     AttachFile {
@@ -373,6 +383,8 @@ pub struct OpenedSession {
     pub snapshot: Box<Snapshot>,
     /// Commands from `command/list` for the session.
     pub commands: Vec<CommandInfo>,
+    /// Resource diagnostics returned by `command/list` during open.
+    pub command_diagnostics: Vec<ResourceDiagnosticInfo>,
     /// Models from `model/list` for the session.
     pub models: Vec<ModelSummary>,
     /// Server capabilities negotiated on the connection.
@@ -531,6 +543,20 @@ pub enum RpcOutcome {
     Extensions(Result<ExtensionListResult, ClientError>),
     /// Result of [`Effect::ReloadExtensions`].
     ExtensionsReloaded(Result<ExtensionReloadResult, ClientError>),
+    /// Result of [`Effect::ReloadResources`].
+    ResourcesReloaded {
+        /// Session whose resources were reloaded when the effect was queued.
+        session_id: String,
+        /// Reload report or failure.
+        result: Result<ResourceReloadResult, ClientError>,
+    },
+    /// Result of [`Effect::ContinueSession`].
+    Continued {
+        /// Session targeted by `session/continue` when the effect was queued.
+        session_id: String,
+        /// Continuation acknowledgement or failure.
+        result: Result<SessionContinueResult, ClientError>,
+    },
     /// Result of [`Effect::AttachFile`].
     Attachment {
         /// Display name for the completed chip.

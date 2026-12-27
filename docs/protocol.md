@@ -229,7 +229,8 @@ effects.
 Params: `{"session_id": "<id>", "recovery_note": "...", "client_request_id": "...", "expected_revision": 42}`
 (`recovery_note`, `client_request_id`, and `expected_revision` optional).
 
-Result: `{"session_id": "<id>", "invocation_id": "<new id>", "started": true|false}`.
+Result: `{"session_id": "<id>", "invocation_id": "<new id>", "parent_invocation_id": "<prev id>"}`
+(`parent_invocation_id` optional).
 
 Explicit host-triggered crash continuation (C13/C14). Closes any abandoned
 invocation as `Interrupted` and starts a new linked invocation carrying
@@ -657,9 +658,10 @@ Result:
 }
 ```
 
-- `output_action` is `display` (show the returned text locally) or
-  `submit_to_model` (submit it as a user prompt); clients branch on this field
-  rather than on `kind`.
+- `output_action` is `display` (show the returned text locally),
+  `submit_to_model` (submit it as a user prompt), or `silent` (suppress
+  transcript output while letting the client refresh state); clients branch on
+  this field rather than on `kind`.
 - `kind` is an optional hint: `extension`, `skill`, `template`, or `builtin`.
 - `description` defaults to the empty string; `source` and `argument_hint` are
   optional and omitted when absent. `hidden: true` hides a descriptor from
@@ -686,9 +688,10 @@ Result:
   `kind` is `pick_model`, `pick_session`, `pick_thinking` (with `options` such
   as thinking levels), `pick_fork`, `pick_tree`, `attach`, `show_usage`,
   `new_session`, `rename_session`, `compact`, `inspect_subsessions`,
-  `jump_pending_approval`, `inspect_board`, or `inspect_artifacts`; frontends
-  implement only these generic actions and otherwise run the command through
-  `command/run`.
+  `jump_pending_approval`, `inspect_board`, `inspect_artifacts`,
+  `pick_permission_mode`, `list_extensions`, `reload_extensions`,
+  `reload_resources`, or `continue_session`; frontends implement only these
+  generic actions and otherwise run the command through `command/run`.
 - The coding-agent backend reports its built-in and extension-registered
   commands through the same unified listing — for example `skills`
   (`/skills list | show <name> | reload`, kind `builtin`, `output_action:
@@ -718,11 +721,14 @@ Result:
 - `command` is optional (omitted when absent) and carries the canonical
   `CommandInfo` that resolved the invocation (including when invoked via an
   alias).
-- `output_action` (`display` or `submit_to_model`, defaulting to `display`) is
-  the effective client action for `output`, incorporating any per-invocation
-  override such as an extension command's `CommandOutcome.output_mode`. When
-  `output_action` is `submit_to_model` and `output` is empty/whitespace,
-  clients complete without submitting an empty prompt to the model.
+- `output_action` (`display`, `submit_to_model`, or `silent`, defaulting to
+  `display`) is the effective client action for `output`, incorporating any
+  per-invocation override such as an extension command's
+  `CommandOutcome.output_mode`. When `output_action` is `submit_to_model` and
+  `output` is empty/whitespace, clients complete without submitting an empty
+  prompt to the model. When `output_action` is `silent`, clients do not append
+  output (or a completion placeholder) to the transcript, while still refreshing
+  snapshot/command state.
 - An empty or whitespace-only `name` fails with `-32602`.
 - Unknown commands and skills with `disable-slash-command: true` map the
   backend's `LoomError` kind `not_found` to `-32002` (with `error.data`
@@ -1402,6 +1408,7 @@ not leak into the next turn.
   "head": "<entry id>",
   "status": "idle",
   "pause_reason": "quota_exhausted",
+  "resumable": true,
   "subsession": {
     "child_session_id": "<id>",
     "parent_session_id": "<parent>",
@@ -1469,7 +1476,11 @@ not leak into the next turn.
   counts keeping the session busy while no turn is active.
 - `status` is `idle`, `running`, `paused`, or `killed`. `pause_reason`
   (optional) explains why a session is `paused` (for example
-  `"quota_exhausted"`). Permanently `killed` sessions reject mutating RPCs
+  `"quota_exhausted"`). `resumable` (boolean, omitted when `false`) is `true`
+  when the session can be explicitly continued via `session/continue` (paused,
+  resumable subsession error state, or an abandoned invocation on the active
+  branch), and always `false` while `running` or `killed`. Permanently `killed`
+  sessions reject mutating RPCs
   (`session/prompt`, `session/continue`, `session/set_model`,
   `session/set_permission_mode`, `session/set_thinking`, `session/compact`,
   `session/switch_leaf`) with `-32003` and

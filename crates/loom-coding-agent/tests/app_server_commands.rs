@@ -156,6 +156,15 @@ async fn command_methods_match_repl_resolution_over_app_server() {
     assert_eq!(mode["kind"], "extension");
     assert_eq!(mode["source"], "builtin");
     assert_eq!(mode["argument_hint"], "[name]");
+    assert_eq!(mode["action"]["kind"], "pick_permission_mode");
+    let extensions = entry("extensions");
+    assert_eq!(extensions["action"]["kind"], "list_extensions");
+    let reload_ext = entry("reload-extensions");
+    assert_eq!(reload_ext["action"]["kind"], "reload_extensions");
+    let reload_res = entry("reload-resources");
+    assert_eq!(reload_res["action"]["kind"], "reload_resources");
+    let cont = entry("continue");
+    assert_eq!(cont["action"]["kind"], "continue_session");
     let plan = entry("plan");
     assert_eq!(plan["kind"], "extension");
     assert_eq!(plan["argument_hint"], "[status|on|off|view]");

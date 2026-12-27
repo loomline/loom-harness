@@ -407,6 +407,7 @@ fn results_roundtrip_and_wire_names() {
         head: None,
         status: SessionStatus::Running,
         pause_reason: None,
+        resumable: false,
         subsession: None,
         subsessions: Vec::new(),
         active_turn: Some(ActiveTurn {
@@ -464,6 +465,7 @@ fn results_roundtrip_and_wire_names() {
         head: None,
         status: SessionStatus::Idle,
         pause_reason: None,
+        resumable: false,
         subsession: None,
         subsessions: Vec::new(),
         active_turn: None,

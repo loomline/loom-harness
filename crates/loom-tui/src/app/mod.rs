@@ -33,6 +33,8 @@
 //! | `ExtensionUiResolve` | `extension/ui/resolve` with the explicit owning session id | `RpcOutcome::ExtensionUiResolved` |
 //! | `RunCommand` | `command/run` | `RpcOutcome::CommandRun` |
 //! | `ListExtensions` / `ReloadExtensions` | `extension/list` / `extension/reload` | `RpcOutcome::Extensions` / `RpcOutcome::ExtensionsReloaded` |
+//! | `ReloadResources` | `resource/reload` | `RpcOutcome::ResourcesReloaded` |
+//! | `ContinueSession` | `session/continue` | `RpcOutcome::Continued` |
 //! | `AttachFile` | read file, infer mime, `upload_attachment` | `RpcOutcome::Attachment` |
 //! | `FileSearch` / `FileSearchCancel` | `files/search` / `files/search/cancel` spawned concurrently | `RpcOutcome::FileSearch` / `RpcOutcome::FileSearchCancelled` |
 //! | `OpenExternalEditor` | restore terminal, run external editor, re-enter, apply result | none |
@@ -56,6 +58,7 @@
 mod artifact_modal;
 mod board_modal;
 mod commands;
+mod diagnostics;
 mod dispatch;
 mod effects;
 mod extension_ui;

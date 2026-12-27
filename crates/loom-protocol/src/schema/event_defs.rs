@@ -379,7 +379,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
     );
     add(
         "CommandOutputAction",
-        enum_strings(&["display", "submit_to_model"]),
+        enum_strings(&["display", "submit_to_model", "silent"]),
     );
     add(
         "CommandActionKind",
@@ -398,6 +398,11 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
             "jump_pending_approval",
             "inspect_board",
             "inspect_artifacts",
+            "pick_permission_mode",
+            "list_extensions",
+            "reload_extensions",
+            "reload_resources",
+            "continue_session",
         ]),
     );
     add(

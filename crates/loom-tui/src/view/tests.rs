@@ -34,6 +34,7 @@ fn test_state() -> AppState {
         head: None,
         status: SessionStatus::Idle,
         pause_reason: None,
+        resumable: false,
         subsession: None,
         subsessions: Vec::new(),
         active_turn: None,

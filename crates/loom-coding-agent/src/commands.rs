@@ -23,6 +23,10 @@ pub const THINKING_LEVELS: &[&str] = &["off", "low", "medium", "high"];
 pub(crate) const INIT_DESCRIPTION: &str = "Ask the model to create or update AGENTS.md";
 pub(crate) const MODE_DESCRIPTION: &str = "Show or set the permission mode";
 pub(crate) const EXT_DESCRIPTION: &str = "Manage extension packages";
+pub(crate) const EXTENSIONS_DESCRIPTION: &str = "List loaded extensions";
+pub(crate) const RELOAD_EXTENSIONS_DESCRIPTION: &str = "Reload loaded extensions";
+pub(crate) const RELOAD_RESOURCES_DESCRIPTION: &str = "Reload skills, prompts, and themes";
+pub(crate) const CONTINUE_DESCRIPTION: &str = "Continue a paused or interrupted session";
 pub(crate) const SKILLS_DESCRIPTION: &str = "List, inspect, or reload skills";
 pub(crate) const TASKS_DESCRIPTION: &str = "List or stop background tasks";
 pub(crate) const AGENTS_DESCRIPTION: &str = "Inspect and manage subagents";
@@ -68,7 +72,7 @@ fn coding_commands() -> Vec<CodingCommand> {
             kind: CommandKind::Extension,
             hint: Some("[name]"),
             output_action: CommandOutputAction::Display,
-            action: None,
+            action: action(CommandActionKind::PickPermissionMode),
         },
         CodingCommand {
             name: "ext",
@@ -77,6 +81,38 @@ fn coding_commands() -> Vec<CodingCommand> {
             hint: Some("list|search|install|remove|update ..."),
             output_action: CommandOutputAction::Display,
             action: None,
+        },
+        CodingCommand {
+            name: "extensions",
+            description: EXTENSIONS_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: None,
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::ListExtensions),
+        },
+        CodingCommand {
+            name: "reload-extensions",
+            description: RELOAD_EXTENSIONS_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: None,
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::ReloadExtensions),
+        },
+        CodingCommand {
+            name: "reload-resources",
+            description: RELOAD_RESOURCES_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: None,
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::ReloadResources),
+        },
+        CodingCommand {
+            name: "continue",
+            description: CONTINUE_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("[note]"),
+            output_action: CommandOutputAction::Display,
+            action: action(CommandActionKind::ContinueSession),
         },
         CodingCommand {
             name: "skills",

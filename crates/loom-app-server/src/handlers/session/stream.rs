@@ -284,6 +284,7 @@ pub(in crate::handlers) async fn continue_work(
     let cancel = active.cancel.clone();
     let index = active.index.clone();
     runtime_state.active = Some(active);
+    shared.set_pause_reason(None);
     shared.sync_user_input_pending(&runtime_state);
     let result_value = to_value(SessionContinueResult {
         session_id: params.session_id,

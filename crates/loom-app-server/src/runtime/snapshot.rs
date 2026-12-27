@@ -138,6 +138,11 @@ impl SessionRuntime {
         } else {
             SessionStatus::Idle
         };
+        let resumable = is_resumable_state(
+            status,
+            subsession.as_ref(),
+            has_abandoned_invocation(&session),
+        );
         Ok(Snapshot {
             session_id: self.shared.session_id.clone(),
             log_epoch: state.log_epoch,
@@ -148,6 +153,7 @@ impl SessionRuntime {
             head: session.leaf.clone(),
             status,
             pause_reason,
+            resumable,
             subsession,
             subsessions,
             active_turn: state.active.as_ref().map(|active| ActiveTurn {
@@ -171,6 +177,53 @@ impl SessionRuntime {
             themes: state.themes.clone(),
         })
     }
+}
+
+/// Returns `true` when the active branch carries an unclosed
+/// `InvocationStarted` entry with no matching `InvocationEnded`.
+pub(crate) fn has_abandoned_invocation(session: &Session) -> bool {
+    let Ok(path) = session.current_path() else {
+        return false;
+    };
+    let mut open = std::collections::BTreeSet::new();
+    for entry in path {
+        match &entry.kind {
+            loom_session::EntryKind::InvocationStarted { execution, .. } => {
+                open.insert(execution.invocation_id.as_str());
+            }
+            loom_session::EntryKind::InvocationEnded { execution, .. } => {
+                open.remove(execution.invocation_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    !open.is_empty()
+}
+
+/// Computes whether a snapshot can be resumed via `session/continue`.
+pub(crate) fn is_resumable_state(
+    status: SessionStatus,
+    subsession: Option<&loom_protocol::subsession::SubsessionDescriptor>,
+    abandoned_invocation: bool,
+) -> bool {
+    if matches!(status, SessionStatus::Killed | SessionStatus::Running) {
+        return false;
+    }
+    if status == SessionStatus::Paused {
+        return true;
+    }
+    if subsession.is_some_and(|desc| {
+        matches!(
+            desc.state,
+            loom_protocol::subsession::SubsessionState::Paused
+                | loom_protocol::subsession::SubsessionState::Failed
+                | loom_protocol::subsession::SubsessionState::TimedOut
+                | loom_protocol::subsession::SubsessionState::Interrupted
+        )
+    }) {
+        return true;
+    }
+    abandoned_invocation
 }
 
 pub(crate) fn extension_state_snapshots(

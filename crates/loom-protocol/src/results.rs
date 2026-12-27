@@ -75,7 +75,8 @@ pub enum CommandKind {
 
 /// How a client should handle the text `command/run` returns for a command.
 /// `Display` shows the output locally; `SubmitToModel` submits it as a user
-/// prompt to the session.
+/// prompt to the session; `Silent` suppresses transcript output while letting
+/// the client refresh session state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +84,7 @@ pub enum CommandOutputAction {
     #[default]
     Display,
     SubmitToModel,
+    Silent,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -126,6 +128,16 @@ pub enum CommandActionKind {
     InspectBoard,
     /// Open or focus the named artifact index view.
     InspectArtifacts,
+    /// Open or apply a permission-mode selection.
+    PickPermissionMode,
+    /// List loaded extensions.
+    ListExtensions,
+    /// Reload loaded extensions.
+    ReloadExtensions,
+    /// Reload session resources (skills, prompts, themes).
+    ReloadResources,
+    /// Explicitly continue an interrupted or paused session.
+    ContinueSession,
 }
 
 /// Optional generic UI action descriptor carried by a [`CommandInfo`].
@@ -553,6 +565,10 @@ pub struct Snapshot {
     /// Optional reason describing why the session is in `SessionStatus::Paused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    /// True when the session can be explicitly continued via `session/continue`
+    /// (for example when paused or carrying an abandoned invocation).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub resumable: bool,
     /// Subsession descriptor when this snapshot describes a child session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subsession: Option<SubsessionDescriptor>,

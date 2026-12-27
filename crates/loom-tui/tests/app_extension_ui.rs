@@ -775,6 +775,7 @@ fn session_switch_cancels_pending_request_with_outgoing_session_id() {
         session_id: "session-2".to_string(),
         snapshot: Box::new(next),
         commands: Vec::new(),
+        command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
     })));

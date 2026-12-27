@@ -834,6 +834,7 @@ pub(crate) fn build_state_from_opened(
         session_id: _,
         snapshot,
         commands,
+        command_diagnostics,
         models,
         capabilities,
     } = opened;
@@ -847,6 +848,7 @@ pub(crate) fn build_state_from_opened(
         state.set_workspace(workspace);
     }
     state.set_commands(commands);
+    state.surface_resource_diagnostics(&command_diagnostics, false);
     state.set_models(models);
     apply_run_options(&mut state, options);
     state.set_notification_settings(notification_settings);

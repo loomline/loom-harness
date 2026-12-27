@@ -597,6 +597,7 @@ fn build_cold_snapshot(session: &Session) -> Result<Snapshot, RpcError> {
         head: session.leaf.clone(),
         status: SessionStatus::Idle,
         pause_reason: None,
+        resumable: crate::runtime::has_abandoned_invocation(session),
         subsession: None,
         subsessions: Vec::new(),
         active_turn: None,

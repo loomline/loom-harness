@@ -222,6 +222,7 @@ fn reopened_reloaded_and_refreshed_snapshots_replace_extension_states() {
         session_id: "session-2".to_string(),
         snapshot: Box::new(opened),
         commands: Vec::new(),
+        command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
     })));

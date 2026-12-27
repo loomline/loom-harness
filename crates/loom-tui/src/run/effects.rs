@@ -48,15 +48,16 @@ pub(crate) async fn open_session(
     let snapshot = subscribed.snapshot;
     let session_id = snapshot.session_id.clone();
     let capabilities = client.server_capabilities().unwrap_or_default();
-    let commands = if !read_only && capabilities.supports_method(methods::COMMAND_LIST) {
-        client
-            .command_list(&session_id)
-            .await
-            .map(|result| result.commands)
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let (commands, command_diagnostics) =
+        if !read_only && capabilities.supports_method(methods::COMMAND_LIST) {
+            client
+                .command_list(&session_id)
+                .await
+                .map(|result| (result.commands, result.diagnostics))
+                .unwrap_or_default()
+        } else {
+            (Vec::new(), Vec::new())
+        };
     let models = if !read_only && capabilities.supports_method(methods::MODEL_LIST) {
         client
             .model_list(Some(&session_id))
@@ -70,6 +71,7 @@ pub(crate) async fn open_session(
         session_id,
         snapshot: Box::new(snapshot),
         commands,
+        command_diagnostics,
         models,
         capabilities,
     })
@@ -359,6 +361,16 @@ pub(crate) async fn execute_effect_with_workspace(
         Effect::ReloadExtensions => {
             RpcOutcome::ExtensionsReloaded(client.extension_reload(session_id).await)
         }
+        Effect::ReloadResources => RpcOutcome::ResourcesReloaded {
+            session_id: session_id.to_string(),
+            result: client.reload_resources(session_id).await,
+        },
+        Effect::ContinueSession { recovery_note } => RpcOutcome::Continued {
+            session_id: session_id.to_string(),
+            result: client
+                .session_continue(session_id, recovery_note.as_deref())
+                .await,
+        },
         Effect::AttachFile { path } => attach_file(client, session_id, path, workspace).await,
         Effect::FileSearch { search_id, query } => {
             let result = client.files_search(&search_id, &query, None).await;
@@ -510,6 +522,14 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
         },
         Effect::ListExtensions => RpcOutcome::Extensions(Err(error)),
         Effect::ReloadExtensions => RpcOutcome::ExtensionsReloaded(Err(error)),
+        Effect::ReloadResources => RpcOutcome::ResourcesReloaded {
+            session_id: session_id.to_string(),
+            result: Err(error),
+        },
+        Effect::ContinueSession { .. } => RpcOutcome::Continued {
+            session_id: session_id.to_string(),
+            result: Err(error),
+        },
         Effect::AttachFile { path } => RpcOutcome::Attachment {
             name: attachment_name(&path),
             result: Err(error),

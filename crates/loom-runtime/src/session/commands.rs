@@ -271,9 +271,8 @@ pub(crate) fn protocol_command_output_action(
 ) -> CommandOutputAction {
     match mode {
         loom_ext::abi::CommandOutputMode::SubmitToModel => CommandOutputAction::SubmitToModel,
-        loom_ext::abi::CommandOutputMode::Display | loom_ext::abi::CommandOutputMode::Silent => {
-            CommandOutputAction::Display
-        }
+        loom_ext::abi::CommandOutputMode::Display => CommandOutputAction::Display,
+        loom_ext::abi::CommandOutputMode::Silent => CommandOutputAction::Silent,
     }
 }
 

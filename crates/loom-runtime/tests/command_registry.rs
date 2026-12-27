@@ -687,3 +687,88 @@ async fn command_registry_matches_ascii_case_insensitively_across_all_tiers_and_
         Some("Review")
     );
 }
+
+#[cfg(all(feature = "extensions", feature = "packages", feature = "app-server"))]
+#[tokio::test]
+async fn silent_command_output_mode_maps_to_protocol_silent() {
+    use extension_support::{RecordingAdapter, RecordingSource, TestExt, spec_with};
+    use loom_ext::abi::{
+        AbiCommand, CommandContext as AbiCommandContext, CommandOutcome, CommandOutputMode,
+        RichCommandSpec,
+    };
+
+    struct StaticExtCommand {
+        spec: RichCommandSpec,
+        outcome: CommandOutcome,
+    }
+
+    #[async_trait]
+    impl AbiCommand for StaticExtCommand {
+        fn spec(&self) -> RichCommandSpec {
+            self.spec.clone()
+        }
+
+        async fn execute(
+            &self,
+            _args: &str,
+            _ctx: AbiCommandContext,
+        ) -> Result<CommandOutcome, LoomError> {
+            Ok(self.outcome.clone())
+        }
+    }
+
+    let mut silent_spec = RichCommandSpec::new("quiet");
+    silent_spec.description = Some("Silent command".to_string());
+    silent_spec.output_mode = CommandOutputMode::Silent;
+
+    let mut override_spec = RichCommandSpec::new("override-quiet");
+    override_spec.description = Some("Display overridden to silent".to_string());
+    override_spec.output_mode = CommandOutputMode::Display;
+
+    let ext = TestExt::new("silent-ext")
+        .with_command(Arc::new(StaticExtCommand {
+            spec: silent_spec,
+            outcome: CommandOutcome {
+                output: Some("internal".to_string()),
+                output_mode: None,
+            },
+        }))
+        .with_command(Arc::new(StaticExtCommand {
+            spec: override_spec,
+            outcome: CommandOutcome {
+                output: Some("suppressed".to_string()),
+                output_mode: Some(CommandOutputMode::Silent),
+            },
+        }));
+
+    let adapter = Arc::new(RecordingAdapter::new(vec![Arc::new(ext)]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
+    let env = TestEnv::new();
+    let config = bypass_config("gpt-4o-mini");
+    let resolved = env.resolved(&config, "gpt-4o-mini");
+    let options = env
+        .options()
+        .with_extension_host_spec(spec_with(adapter, source));
+    let mut session = loom_runtime::RuntimeSession::new(
+        env.paths(),
+        config,
+        resolved,
+        Some(Arc::new(ScriptedProvider::new(vec![]))),
+        options,
+        RuntimeHooks::new(),
+    )
+    .unwrap();
+
+    let infos = session.command_infos();
+    let quiet_info = infos.iter().find(|c| c.name == "quiet").unwrap();
+    assert_eq!(quiet_info.output_action, CommandOutputAction::Silent);
+
+    let quiet_run = session.run_command_outcome("quiet", "").await.unwrap();
+    assert_eq!(quiet_run.output_action, CommandOutputAction::Silent);
+
+    let override_run = session
+        .run_command_outcome("override-quiet", "")
+        .await
+        .unwrap();
+    assert_eq!(override_run.output_action, CommandOutputAction::Silent);
+}

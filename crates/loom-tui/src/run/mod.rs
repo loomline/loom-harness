@@ -7,6 +7,8 @@ mod shell_loop;
 mod tab_sync;
 
 #[cfg(test)]
+mod effects_actions_tests;
+#[cfg(test)]
 mod effects_subagent_tests;
 #[cfg(test)]
 mod reconnect_tests;

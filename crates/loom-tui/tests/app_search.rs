@@ -369,6 +369,7 @@ fn search_clears_on_session_switch_and_reload_and_ignores_old_outcomes() {
         session_id: "session-2".to_string(),
         snapshot: Box::new(new_snapshot),
         commands: Vec::new(),
+        command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
     })));

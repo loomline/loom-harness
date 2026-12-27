@@ -274,6 +274,7 @@ fn open_resync_and_reload_classify_snapshot_with_item_renderers() {
         session_id: SESSION.to_string(),
         snapshot: Box::new(custom_snapshot(10, "opened")),
         commands: Vec::new(),
+        command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
     })));

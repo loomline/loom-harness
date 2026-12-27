@@ -185,6 +185,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
         head: None,
         status: SessionStatus::Running,
         pause_reason: None,
+        resumable: false,
         subsession: None,
         subsessions: Vec::new(),
         active_turn: Some(ActiveTurn {

@@ -275,6 +275,7 @@ fn session_switch_clears_queue_and_dedupe_and_queues_pending() {
         session_id: "session-2".to_string(),
         snapshot: Box::new(snapshot),
         commands: Vec::new(),
+        command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
     })));
@@ -292,6 +293,7 @@ fn session_switch_clears_queue_and_dedupe_and_queues_pending() {
         session_id: "session-3".to_string(),
         snapshot: Box::new(fresh),
         commands: Vec::new(),
+        command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
     })));

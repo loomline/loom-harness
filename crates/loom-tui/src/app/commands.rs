@@ -65,15 +65,21 @@ impl AppState {
                 behavior,
             }];
         }
+        if outcome.output_action == CommandOutputAction::Silent {
+            return self.command_refresh_effects();
+        }
         let text = if outcome.output.is_empty() {
             "command completed".to_string()
         } else {
             outcome.output
         };
         self.transcript.push_notice(text, NoticeLevel::Dim);
-        // Server commands may mutate session metadata (permission mode,
-        // extensions); refresh both the snapshot and command list so the
-        // header, palette, and dispatch table stay current.
+        self.command_refresh_effects()
+    }
+
+    /// Effects queued after a display or silent server command completes so
+    /// header metadata, palette commands, and model listings stay current.
+    fn command_refresh_effects(&self) -> Vec<Effect> {
         let mut effects = vec![Effect::RefreshSnapshot];
         if self.method_supported(methods::COMMAND_LIST) {
             effects.push(Effect::RefreshCommands);
@@ -465,6 +471,100 @@ impl AppState {
             CommandActionKind::InspectArtifacts => {
                 let scope_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
                 self.open_artifact_modal(scope_id)
+            }
+            CommandActionKind::PickPermissionMode => {
+                if !self.method_supported(methods::SESSION_SET_PERMISSION_MODE) {
+                    self.transcript.push_notice(
+                        "permission mode switching is not supported by this server",
+                        NoticeLevel::Warning,
+                    );
+                    return Vec::new();
+                }
+                if !trimmed.is_empty() {
+                    return vec![Effect::SetPermissionMode(trimmed.to_string())];
+                }
+                if self.capabilities.permission_modes.is_empty() {
+                    self.transcript
+                        .push_notice("no permission modes available", NoticeLevel::Warning);
+                    return Vec::new();
+                }
+                let modes = self.capabilities.permission_modes.clone();
+                let current = self.info.permission_mode.clone();
+                let selected = current
+                    .as_deref()
+                    .and_then(|mode| modes.iter().position(|candidate| candidate == mode))
+                    .unwrap_or(0);
+                self.modals.push(Modal::PermissionModePicker {
+                    modes,
+                    current,
+                    selected,
+                });
+                Vec::new()
+            }
+            CommandActionKind::ListExtensions => {
+                if !trimmed.is_empty() {
+                    self.transcript.push_error(usage(hint));
+                    return Vec::new();
+                }
+                if !self.method_supported(methods::EXTENSION_LIST) {
+                    self.transcript.push_notice(
+                        "extension listing is not supported by this server",
+                        NoticeLevel::Warning,
+                    );
+                    return Vec::new();
+                }
+                vec![Effect::ListExtensions]
+            }
+            CommandActionKind::ReloadExtensions => {
+                if !trimmed.is_empty() {
+                    self.transcript.push_error(usage(hint));
+                    return Vec::new();
+                }
+                if !self.method_supported(methods::EXTENSION_RELOAD) {
+                    self.transcript.push_notice(
+                        "extension reload is not supported by this server",
+                        NoticeLevel::Warning,
+                    );
+                    return Vec::new();
+                }
+                vec![Effect::ReloadExtensions]
+            }
+            CommandActionKind::ReloadResources => {
+                if !trimmed.is_empty() {
+                    self.transcript.push_error(usage(hint));
+                    return Vec::new();
+                }
+                if !self.method_supported(methods::RESOURCE_RELOAD) {
+                    self.transcript.push_notice(
+                        "resource reload is not supported by this server",
+                        NoticeLevel::Warning,
+                    );
+                    return Vec::new();
+                }
+                vec![Effect::ReloadResources]
+            }
+            CommandActionKind::ContinueSession => {
+                if !self.method_supported(methods::SESSION_CONTINUE) {
+                    self.transcript.push_notice(
+                        "session continuation is not supported by this server",
+                        NoticeLevel::Warning,
+                    );
+                    return Vec::new();
+                }
+                if self.status == loom_app_client::SessionStatus::Killed {
+                    self.transcript
+                        .push_notice("cannot continue a killed session", NoticeLevel::Warning);
+                    return Vec::new();
+                }
+                if self.running {
+                    self.transcript.push_notice(
+                        "cannot continue while a turn is running",
+                        NoticeLevel::Warning,
+                    );
+                    return Vec::new();
+                }
+                let recovery_note = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                vec![Effect::ContinueSession { recovery_note }]
             }
             _ => {
                 self.transcript

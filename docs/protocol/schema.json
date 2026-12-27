@@ -406,7 +406,12 @@
         "inspect_subsessions",
         "jump_pending_approval",
         "inspect_board",
-        "inspect_artifacts"
+        "inspect_artifacts",
+        "pick_permission_mode",
+        "list_extensions",
+        "reload_extensions",
+        "reload_resources",
+        "continue_session"
       ],
       "type": "string"
     },
@@ -527,7 +532,8 @@
     "CommandOutputAction": {
       "enum": [
         "display",
-        "submit_to_model"
+        "submit_to_model",
+        "silent"
       ],
       "type": "string"
     },
@@ -2699,6 +2705,9 @@
         "pending_ui_prompt_count": {
           "minimum": 0,
           "type": "integer"
+        },
+        "resumable": {
+          "type": "boolean"
         },
         "seq": {
           "minimum": 0,

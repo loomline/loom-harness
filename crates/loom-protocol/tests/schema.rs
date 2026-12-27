@@ -374,6 +374,7 @@ fn snapshot_sample_matches_definition() {
         head: Some("entry-1".to_string()),
         status: SessionStatus::Running,
         pause_reason: None,
+        resumable: false,
         subsession: None,
         subsessions: Vec::new(),
         active_turn: Some(ActiveTurn {

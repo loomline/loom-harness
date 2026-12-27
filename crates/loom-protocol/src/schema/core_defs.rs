@@ -795,6 +795,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                     enum_strings(&["idle", "running", "paused", "killed"]),
                 ),
                 ("pause_reason", string()),
+                ("resumable", boolean()),
                 ("subsession", reference("SubsessionDescriptor")),
                 ("subsessions", array(reference("SubsessionDescriptor"))),
                 ("active_turn", reference("ActiveTurn")),

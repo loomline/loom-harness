@@ -111,6 +111,9 @@ pub struct AppState {
     pub status: SessionStatus,
     /// Optional reason describing why the session is paused.
     pub pause_reason: Option<String>,
+    /// True when the snapshot indicates the session can be explicitly
+    /// continued via `session/continue`.
+    pub resumable: bool,
     /// Subsession descriptor when this tab views a child session.
     pub subsession: Option<SubsessionDescriptor>,
     /// Live or tracked child subsessions owned by this session.
@@ -169,6 +172,9 @@ pub struct AppState {
     pub active_work: Option<ActiveBackgroundWork>,
     /// Tool-output and thinking visibility options.
     pub options: RenderOptions,
+    /// Last observed resource diagnostics used to deduplicate repeated
+    /// `command/list` refreshes.
+    pub(crate) seen_diagnostics: Vec<loom_app_client::ResourceDiagnosticInfo>,
     /// Tick counter incremented by the animation timer.
     pub spinner_tick: u64,
     /// Quit requested; the runner should exit.
@@ -275,6 +281,7 @@ impl AppState {
             pending_ui_prompt_count: snapshot.pending_ui_prompt_count,
             status: snapshot.status,
             pause_reason: snapshot.pause_reason.clone(),
+            resumable: snapshot.resumable,
             subsession: snapshot.subsession.clone(),
             subsessions: snapshot.subsessions.clone(),
             read_only,
@@ -307,6 +314,7 @@ impl AppState {
             active_turn: snapshot.active_turn.clone(),
             active_work: snapshot.active_work,
             options: RenderOptions::default(),
+            seen_diagnostics: Vec::new(),
             spinner_tick: 0,
             quit: false,
             quit_armed: false,
@@ -996,6 +1004,7 @@ mod tests {
             head: None,
             status: SessionStatus::Idle,
             pause_reason: None,
+            resumable: false,
             subsession: None,
             subsessions: Vec::new(),
             active_turn: None,

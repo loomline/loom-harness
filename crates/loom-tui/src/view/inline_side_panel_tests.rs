@@ -16,6 +16,7 @@ fn state_with_panel() -> AppState {
         head: None,
         status: loom_app_client::SessionStatus::Idle,
         pause_reason: None,
+        resumable: false,
         subsession: None,
         subsessions: Vec::new(),
         active_turn: None,

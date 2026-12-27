@@ -77,6 +77,7 @@ impl AppState {
             SessionEvent::AgentStart => {
                 self.running = true;
                 self.status = SessionStatus::Running;
+                self.resumable = false;
                 self.activity = Activity::Working;
                 self.agent_run = self.agent_run.wrapping_add(1);
             }
@@ -318,6 +319,7 @@ impl AppState {
                     self.active_work = snapshot.active_work;
                     self.status = snapshot.status;
                     self.pause_reason = snapshot.pause_reason.clone();
+                    self.resumable = snapshot.resumable;
                     self.subsession = snapshot.subsession.clone();
                     self.subsessions = snapshot.subsessions.clone();
                     self.read_only = super::subsessions::compute_read_only(
@@ -349,6 +351,7 @@ impl AppState {
                     match result {
                         Ok(list) => {
                             self.set_commands(list.commands);
+                            self.surface_resource_diagnostics(&list.diagnostics, false);
                             return self.sync_mentions();
                         }
                         Err(error) => self.report_error("list commands", &error),
@@ -547,6 +550,7 @@ impl AppState {
                             "extensions unchanged"
                         };
                         self.transcript.push_notice(text, NoticeLevel::Dim);
+                        self.surface_resource_diagnostics(&reloaded.diagnostics, true);
                         if reloaded.reloaded {
                             let mut effects = Vec::new();
                             if self.method_supported(methods::COMMAND_LIST) {
@@ -561,6 +565,12 @@ impl AppState {
                     Err(error) => self.report_error("reload extensions", &error),
                 }
                 Vec::new()
+            }
+            RpcOutcome::ResourcesReloaded { session_id, result } => {
+                self.apply_resources_reloaded(&session_id, result)
+            }
+            RpcOutcome::Continued { session_id, result } => {
+                self.apply_continued(&session_id, result)
             }
             RpcOutcome::Attachment { name, result } => {
                 match result {
@@ -645,6 +655,7 @@ impl AppState {
         self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
         self.status = snapshot.status;
         self.pause_reason = snapshot.pause_reason.clone();
+        self.resumable = snapshot.resumable;
         self.subsession = snapshot.subsession.clone();
         self.subsessions = snapshot.subsessions.clone();
         self.read_only = super::subsessions::compute_read_only(
@@ -677,6 +688,8 @@ impl AppState {
         self.agent_run = 0;
         self.capabilities = opened.capabilities;
         self.set_commands(opened.commands);
+        self.seen_diagnostics.clear();
+        self.surface_resource_diagnostics(&opened.command_diagnostics, false);
         self.set_models(opened.models);
         self.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
         self.notify_pending_interactions();
@@ -760,6 +773,7 @@ impl AppState {
         self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
         self.status = snapshot.status;
         self.pause_reason = snapshot.pause_reason.clone();
+        self.resumable = snapshot.resumable;
         self.subsession = snapshot.subsession.clone();
         self.subsessions = snapshot.subsessions.clone();
         self.read_only = super::subsessions::compute_read_only(
@@ -825,6 +839,7 @@ impl AppState {
         self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
         self.status = snapshot.status;
         self.pause_reason = snapshot.pause_reason.clone();
+        self.resumable = snapshot.resumable;
         self.subsession = snapshot.subsession.clone();
         self.subsessions = snapshot.subsessions.clone();
         self.read_only = super::subsessions::compute_read_only(

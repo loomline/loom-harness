@@ -456,6 +456,7 @@ fn snapshot_replacement_and_session_switch_clear_selection() {
         session_id: SESSION.to_string(),
         snapshot: Box::new(snapshot),
         commands: Vec::new(),
+        command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
     })));

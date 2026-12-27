@@ -1,0 +1,144 @@
+//! Resource diagnostic surfacing/deduplication and reload/continuation RPC
+//! outcome handlers for [`AppState`].
+
+use loom_app_client::{
+    ClientError, DiagnosticSeverity, ResourceDiagnosticInfo, ResourceReloadResult,
+    SessionContinueResult, methods,
+};
+
+use crate::transcript::NoticeLevel;
+use crate::width::sanitize_text;
+
+use super::effects::Effect;
+use super::state::AppState;
+
+impl AppState {
+    /// Emit transcript notices for resource diagnostics and update the
+    /// per-session deduplication set.
+    ///
+    /// When `always_emit` is `false` (initial open and `command/list`
+    /// refreshes), only diagnostics absent from the previously observed set are
+    /// appended so repeated refreshes do not spam identical warnings. When
+    /// `always_emit` is `true` (explicit reload actions), every diagnostic is
+    /// emitted while still refreshing the seen set so the follow-up
+    /// `command/list` does not print the same entries twice.
+    pub(crate) fn surface_resource_diagnostics(
+        &mut self,
+        diagnostics: &[ResourceDiagnosticInfo],
+        always_emit: bool,
+    ) {
+        let mut next_seen = Vec::with_capacity(diagnostics.len());
+        for diag in diagnostics {
+            if next_seen.contains(diag) {
+                continue;
+            }
+            let already_seen = self.seen_diagnostics.contains(diag);
+            if always_emit || !already_seen {
+                let (text, level) = format_resource_diagnostic(diag);
+                self.transcript.push_notice(text, level);
+            }
+            next_seen.push(diag.clone());
+        }
+        self.seen_diagnostics = next_seen;
+    }
+
+    pub(crate) fn apply_resources_reloaded(
+        &mut self,
+        session_id: &str,
+        result: Result<ResourceReloadResult, ClientError>,
+    ) -> Vec<Effect> {
+        if session_id != self.session_id {
+            return Vec::new();
+        }
+        match result {
+            Ok(reloaded) => {
+                let summary = format_resource_reload_summary(&reloaded);
+                self.transcript.push_notice(summary, NoticeLevel::Dim);
+                self.surface_resource_diagnostics(&reloaded.diagnostics, true);
+                let mut effects = Vec::new();
+                if self.method_supported(methods::COMMAND_LIST) {
+                    effects.push(Effect::RefreshCommands);
+                }
+                if self.method_supported(methods::MODEL_LIST) {
+                    effects.push(Effect::LoadModels);
+                }
+                effects
+            }
+            Err(error) => {
+                self.report_error("reload resources", &error);
+                Vec::new()
+            }
+        }
+    }
+
+    pub(crate) fn apply_continued(
+        &mut self,
+        session_id: &str,
+        result: Result<SessionContinueResult, ClientError>,
+    ) -> Vec<Effect> {
+        if session_id != self.session_id {
+            return Vec::new();
+        }
+        match result {
+            Ok(continued) => {
+                self.resumable = false;
+                self.pause_reason = None;
+                self.transcript.push_notice(
+                    format!(
+                        "continuing session (invocation {})",
+                        continued.invocation_id
+                    ),
+                    NoticeLevel::Dim,
+                );
+                vec![Effect::RefreshSnapshot]
+            }
+            Err(error) => {
+                self.report_error("continue session", &error);
+                Vec::new()
+            }
+        }
+    }
+}
+
+fn format_resource_diagnostic(diag: &ResourceDiagnosticInfo) -> (String, NoticeLevel) {
+    let (severity_label, level) = match diag.severity {
+        DiagnosticSeverity::Error => ("error", NoticeLevel::Error),
+        DiagnosticSeverity::Warning => ("warning", NoticeLevel::Warning),
+        DiagnosticSeverity::Info => ("info", NoticeLevel::Dim),
+        _ => ("warning", NoticeLevel::Warning),
+    };
+    let code = sanitize_text(&diag.code);
+    let message = sanitize_text(&diag.message);
+    let path = sanitize_text(&diag.path);
+    let text = if path.is_empty() || message.contains(&path) {
+        format!("resource {severity_label} [{code}]: {message}")
+    } else {
+        format!("resource {severity_label} [{code}]: {message} ({path})")
+    };
+    (text, level)
+}
+
+fn format_resource_reload_summary(result: &ResourceReloadResult) -> String {
+    let mut parts = Vec::new();
+    if !result.added.is_empty() {
+        parts.push(format!("+{} added", result.added.len()));
+    }
+    if !result.updated.is_empty() {
+        parts.push(format!("~{} updated", result.updated.len()));
+    }
+    if !result.removed.is_empty() {
+        parts.push(format!("-{} removed", result.removed.len()));
+    }
+    if !result.invalid.is_empty() {
+        parts.push(format!("!{} invalid", result.invalid.len()));
+    }
+    if parts.is_empty() {
+        format!("resources unchanged (gen {})", result.generation)
+    } else {
+        format!(
+            "resources reloaded (gen {}): {}",
+            result.generation,
+            parts.join(", ")
+        )
+    }
+}

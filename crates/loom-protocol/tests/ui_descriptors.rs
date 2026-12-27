@@ -284,6 +284,7 @@ fn snapshot_and_event_carry_descriptor_fields_with_skip_empty() {
         head: None,
         status: SessionStatus::Idle,
         pause_reason: None,
+        resumable: false,
         subsession: None,
         subsessions: Vec::new(),
         active_turn: None,

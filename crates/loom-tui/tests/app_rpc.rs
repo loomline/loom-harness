@@ -23,6 +23,7 @@ fn opened_ok(state_id: &str, snapshot: Snapshot) -> RpcOutcome {
         session_id: state_id.to_string(),
         snapshot: Box::new(snapshot),
         commands: vec![command("deploy", "Deploy the app", CommandKind::Extension)],
+        command_diagnostics: Vec::new(),
         models: models(),
         capabilities: test_capabilities(),
     }))

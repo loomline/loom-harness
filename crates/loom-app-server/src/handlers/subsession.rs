@@ -77,6 +77,11 @@ pub(super) async fn enrich_cold_snapshot(state: &Arc<ConnectionState>, snapshot:
         } else {
             SessionStatus::Idle
         };
+        snapshot.resumable = crate::runtime::is_resumable_state(
+            snapshot.status,
+            snapshot.subsession.as_ref(),
+            snapshot.resumable,
+        );
         return;
     }
     let live = collect_live_subsessions(state).await;
@@ -89,6 +94,11 @@ pub(super) async fn enrich_cold_snapshot(state: &Arc<ConnectionState>, snapshot:
             _ => SessionStatus::Idle,
         };
         snapshot.subsession = Some(desc.clone());
+        snapshot.resumable = crate::runtime::is_resumable_state(
+            snapshot.status,
+            snapshot.subsession.as_ref(),
+            snapshot.resumable,
+        );
     }
 }
 

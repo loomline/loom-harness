@@ -43,6 +43,19 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
     if let Some(label) = state.read_only_label() {
         push_segment(&mut spans, label, theme.warning, theme);
     }
+    if let Some(reason) = trimmed_field(state.pause_reason.as_deref()) {
+        push_segment(
+            &mut spans,
+            &format!("paused: {reason}"),
+            theme.warning,
+            theme,
+        );
+    } else if state.status == loom_app_client::SessionStatus::Paused {
+        push_segment(&mut spans, "paused", theme.warning, theme);
+    }
+    if state.resumable {
+        push_segment(&mut spans, "resumable", theme.warning, theme);
+    }
     if let Some(badge) =
         super::subsessions::pending_approval_badge(state.child_pending_approval_count())
     {

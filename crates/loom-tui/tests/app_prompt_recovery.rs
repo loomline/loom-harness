@@ -95,6 +95,7 @@ fn prompt_failure_from_previous_session_does_not_overwrite_new_session() {
         session_id: "session-2".to_string(),
         snapshot: Box::new(next_snapshot),
         commands: Vec::new(),
+        command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: test_capabilities(),
     })));

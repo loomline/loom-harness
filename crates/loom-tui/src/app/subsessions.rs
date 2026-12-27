@@ -97,6 +97,13 @@ impl AppState {
         if descriptor.child_session_id == self.session_id {
             self.status = session_status_from_subsession(descriptor.state);
             self.pause_reason = descriptor.pause_reason.clone();
+            self.resumable = matches!(
+                descriptor.state,
+                SubsessionState::Paused
+                    | SubsessionState::Failed
+                    | SubsessionState::TimedOut
+                    | SubsessionState::Interrupted
+            );
             self.running = matches!(descriptor.state, SubsessionState::Running);
             self.activity = if self.running {
                 Activity::Working

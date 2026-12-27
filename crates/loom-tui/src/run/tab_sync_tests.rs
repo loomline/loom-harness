@@ -25,6 +25,7 @@ fn snapshot(session_id: &str, seq: u64) -> Snapshot {
         head: None,
         status: SessionStatus::Idle,
         pause_reason: None,
+        resumable: false,
         subsession: None,
         subsessions: Vec::new(),
         active_turn: None,
@@ -106,6 +107,7 @@ fn opened(session_id: &str, seq: u64) -> RpcOutcome {
         session_id: session_id.to_string(),
         snapshot: Box::new(snapshot(session_id, seq)),
         commands: Vec::new(),
+        command_diagnostics: Vec::new(),
         models: Vec::new(),
         capabilities: Default::default(),
     }))
