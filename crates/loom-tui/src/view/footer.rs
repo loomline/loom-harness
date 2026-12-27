@@ -134,8 +134,7 @@ pub(crate) fn footer_right_spans(state: &AppState, theme: &Theme) -> Vec<Span<'s
     }
     if state.is_waiting_for_input() {
         push_segment(&mut spans, "waiting for input", theme.warning, theme);
-    }
-    if state.activity.is_busy()
+    } else if state.activity.is_busy()
         && let Some(label) = activity_label(state.activity)
     {
         push_separator(&mut spans, theme);

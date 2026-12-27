@@ -86,6 +86,34 @@ fn footer_reflects_waiting_for_input_from_snapshot_and_ui_prompt_events() {
 }
 
 #[test]
+fn waiting_for_input_suppresses_busy_spinner() {
+    let mut snapshot = app_support::snapshot();
+    snapshot.pending_ui_prompt_count = 1;
+    let mut state = AppState::from_snapshot(&snapshot);
+    state.set_capabilities(app_support::test_capabilities());
+    state.activity = loom_tui::app::Activity::Working;
+
+    let theme = Theme::dark();
+    let area = Rect::new(0, 0, 80, 24);
+    let scene = view::compose(&mut state, area, &theme);
+    let footer_text: String = scene
+        .footer
+        .unwrap()
+        .lines
+        .iter()
+        .flat_map(|line| line.spans.iter().map(|s| s.content.as_ref()))
+        .collect();
+    assert!(
+        footer_text.contains("waiting for input"),
+        "expected waiting for input: {footer_text:?}"
+    );
+    assert!(
+        !footer_text.contains("working"),
+        "waiting for input must not render alongside working spinner: {footer_text:?}"
+    );
+}
+
+#[test]
 fn command_completion_ignores_stale_responses_and_accepts_selection() {
     let commands = vec![completable_command("deploy")];
     let mut state = CommandCompletionState::new();
