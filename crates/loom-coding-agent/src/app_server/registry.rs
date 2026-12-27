@@ -404,18 +404,25 @@ pub(crate) fn persisted_child_ids_in_spawn_order(
     out
 }
 
-fn latest_model(session: &Session) -> Option<String> {
+pub(crate) fn latest_model_identity(session: &Session) -> (Option<String>, Option<String>) {
     session
         .entries
         .iter()
         .rev()
         .find_map(|entry| match &entry.kind {
-            EntryKind::ModelChange { model, .. } => Some(model.clone()),
+            EntryKind::ModelChange { model, provider } => {
+                Some((Some(model.clone()), provider.clone()))
+            }
             EntryKind::Usage {
                 model: Some(model), ..
-            } => Some(model.clone()),
+            } => Some((Some(model.clone()), None)),
             _ => None,
         })
+        .unwrap_or((None, None))
+}
+
+fn latest_model(session: &Session) -> Option<String> {
+    latest_model_identity(session).0
 }
 
 pub(crate) fn build_subsession_descriptor(

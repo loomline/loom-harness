@@ -28,9 +28,23 @@ use crate::subagent::{SubagentHost, child_metadata};
 
 use super::registry::{
     SubagentHostRegistry, build_subsession_descriptor, emit_subsession_updated,
-    persisted_child_ids_in_spawn_order, persisted_child_status,
+    latest_model_identity, persisted_child_ids_in_spawn_order, persisted_child_status,
 };
 use super::triggers::trigger_groups_for_session;
+
+fn is_child_killed(
+    store: &dyn SessionStore,
+    host: Option<&SubagentHost>,
+    parent_session_id: &str,
+    child_session_id: &str,
+) -> bool {
+    if let Some(host) = host
+        && let Some(status) = host.runtime().child_status(child_session_id)
+    {
+        return status.state.is_killed();
+    }
+    persisted_child_status(store, parent_session_id, child_session_id).as_deref() == Some("killed")
+}
 
 fn session_killed_error(child_session_id: &str) -> LoomError {
     LoomError::new(
@@ -248,23 +262,24 @@ impl ModelSwitchHandle for ChildModelSwitchHandle {
         let host = self
             .host
             .clone()
-            .or_else(|| self.registry.host_for_parent(&self.parent_session_id))
-            .ok_or_else(|| {
-                LoomError::new(
-                    ErrorKind::InvalidRequest,
-                    format!(
-                        "parent host for child `{}` is not loaded",
-                        self.child_session_id
-                    ),
-                )
-            })?;
-        if host
-            .runtime()
-            .child_status(&self.child_session_id)
-            .is_some_and(|s| s.state.is_killed())
-        {
+            .or_else(|| self.registry.host_for_parent(&self.parent_session_id));
+        if is_child_killed(
+            self.store.as_ref(),
+            host.as_ref(),
+            &self.parent_session_id,
+            &self.child_session_id,
+        ) {
             return Err(session_killed_error(&self.child_session_id));
         }
+        let host = host.ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "parent host for child `{}` is not loaded",
+                    self.child_session_id
+                ),
+            )
+        })?;
         let (provider, params, provider_name, resolved_model) = resolve_model_provider(
             model,
             explicit_provider,
@@ -274,10 +289,11 @@ impl ModelSwitchHandle for ChildModelSwitchHandle {
             self.provider_override.as_ref(),
         )?;
         let switch = PendingModelSwitch::new(provider, &resolved_model, params);
-        match host.request_child_model_switch(
+        match host.request_child_model_switch_with_provider(
             &self.parent_session_id,
             &self.child_session_id,
             switch,
+            Some(provider_name.clone()),
         )? {
             loom_subagent::ModelSwitchOutcome::Queued => Ok(ModelSwitchOutcome::Queued {
                 model: resolved_model,
@@ -592,6 +608,44 @@ impl SessionBackend for ChildCodingSessionBackend {
         self.subsession_descriptor().and_then(|d| d.model)
     }
 
+    fn provider(&self) -> Option<String> {
+        let child_session = self.store.load(&self.child_session_id).ok();
+        let (persisted_model, persisted_provider) = child_session
+            .as_ref()
+            .map(latest_model_identity)
+            .unwrap_or((None, None));
+        if let Some(provider) = persisted_provider
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+        {
+            return Some(provider);
+        }
+        let model = persisted_model
+            .or_else(|| {
+                child_session
+                    .as_ref()
+                    .and_then(child_metadata)
+                    .and_then(|m| m.definition_spec)
+                    .and_then(|d| d.model)
+            })
+            .or_else(|| self.model())?;
+        let runtime = self.config.runtime_config();
+        let active_provider = self
+            .config
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        loom_runtime::resolve_catalog_model_info_with_provider(
+            &runtime,
+            &self.catalog,
+            active_provider,
+            &model,
+            None,
+        )
+        .map(|info| info.provider.clone())
+    }
+
     fn store(&self) -> Arc<dyn SessionStore> {
         self.store.clone()
     }
@@ -621,6 +675,7 @@ impl SessionBackend for ChildCodingSessionBackend {
     fn session_info(&self) -> SessionInfo {
         let mut info = SessionInfo::default();
         info.model = self.model();
+        info.provider = self.provider();
         info.metadata.insert(
             "parent_session_id".to_string(),
             serde_json::json!(self.parent_session_id),
@@ -632,23 +687,42 @@ impl SessionBackend for ChildCodingSessionBackend {
         loom_runtime::model_list_summaries(&self.catalog)
     }
 
+    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
+        self.set_model_with_provider(model, None).await
+    }
+
+    async fn set_model_with_provider(
+        &mut self,
+        model: &str,
+        provider: Option<&str>,
+    ) -> Result<(), LoomError> {
+        ChildModelSwitchHandle {
+            child_session_id: self.child_session_id.clone(),
+            parent_session_id: self.parent_session_id.clone(),
+            host: self.host.clone(),
+            registry: self.registry.clone(),
+            store: self.store.clone(),
+            config: self.config.clone(),
+            catalog: self.catalog.clone(),
+            services: self.services.clone(),
+            provider_override: self.provider_override.clone(),
+        }
+        .request_model_switch_with_provider(model, provider)
+        .map(|_| ())
+    }
+
     fn is_narrowed_child(&self) -> bool {
         true
     }
 
     fn is_killed(&self) -> bool {
-        if let Some(host) = self.resolve_host()
-            && let Some(status) = host.runtime().child_status(&self.child_session_id)
-        {
-            return status.state.is_killed();
-        }
-        persisted_child_status(
+        let host = self.resolve_host();
+        is_child_killed(
             self.store.as_ref(),
+            host.as_ref(),
             &self.parent_session_id,
             &self.child_session_id,
         )
-        .as_deref()
-            == Some("killed")
     }
 
     fn pause_reason(&self) -> Option<String> {

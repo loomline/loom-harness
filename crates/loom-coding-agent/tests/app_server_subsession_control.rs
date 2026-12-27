@@ -324,3 +324,212 @@ async fn cancel_stops_running_delegated_child_without_and_with_child_tab_open() 
     assert_eq!(killed_err["code"], -32003);
     assert_eq!(killed_err["data"]["details"]["reason"], "session_killed");
 }
+
+#[tokio::test]
+async fn child_backend_exposes_provider_switches_provider_and_rejects_persisted_killed() {
+    use loom_coding_agent::config::{ProviderModelConfig, ProviderSettings};
+    use loom_session::EntryKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let config_dir = dir.path().join("cfg");
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    let model = ProviderModelConfig {
+        id: "shared-model".to_string(),
+        context_window: Some(32_000),
+        max_output_tokens: Some(4_000),
+        supports_images: Some(false),
+        prompt_caching: Some(false),
+        reasoning: Some(false),
+        supports_tool_call: Some(true),
+        pricing: None,
+    };
+    let mut config = test_config();
+    config.model = Some("shared-model".to_string());
+    config.provider = Some("provider-a".to_string());
+    config.providers.insert(
+        "provider-a".to_string(),
+        ProviderSettings {
+            kind: "openai-compatible".to_string(),
+            api: Some("openai-chat".to_string()),
+            base_url: Some("http://127.0.0.1:1/a".to_string()),
+            api_key_env: None,
+            prompt_cache: None,
+            request_flavor: None,
+            compat: None,
+            models: vec![model.clone()],
+        },
+    );
+    config.providers.insert(
+        "provider-b".to_string(),
+        ProviderSettings {
+            kind: "openai-compatible".to_string(),
+            api: Some("anthropic-messages".to_string()),
+            base_url: Some("http://127.0.0.1:2/b".to_string()),
+            api_key_env: None,
+            prompt_cache: None,
+            request_flavor: None,
+            compat: None,
+            models: vec![model],
+        },
+    );
+
+    let on_first = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let gate_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider: Arc<dyn ModelProvider> = Arc::new(GatedProvider::new(
+        vec![vec![ModelEvent::Message(Message::assistant_text("ok"))]],
+        on_first,
+        release,
+        gate_enabled,
+    ));
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
+    let ownership = Arc::new(SessionOwnershipRegistry::new());
+    let registry = SubagentHostRegistry::new()
+        .with_ownership(ownership.clone())
+        .with_store(store.clone());
+    let options = SessionOptions::new()
+        .with_config_dir(config_dir.clone())
+        .with_session_store(store.clone());
+    let factory = app_server_factory_with_registry(
+        workspace.clone(),
+        config.clone(),
+        Some(provider.clone()),
+        options,
+        registry.clone(),
+    );
+
+    let parent_backend = factory(loom_app_server::BackendRequest {
+        session_id: None,
+        model: None,
+        cwd: None,
+        profile: None,
+        capabilities: loom_app_server::BackendCapabilities::default(),
+    })
+    .unwrap();
+    let parent_id = parent_backend.session_id();
+    let host = registry.host_for_parent(&parent_id).unwrap();
+
+    let mut def = SubagentDefinition::named("worker");
+    def.tools = Some(vec!["read".to_string()]);
+    let spec = ChildSessionSpec::new(&parent_id, ChildSessionMode::Fresh)
+        .with_name("worker")
+        .with_definition(def);
+    let child_id = host
+        .delegate_background(spec, "initial", false, None)
+        .await
+        .expect("delegate")
+        .child_session_id;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if host
+            .runtime()
+            .child_status(&child_id)
+            .is_some_and(|s| !s.state.is_running())
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "child hung");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Seed explicit ModelChange with provider-a on the child session.
+    store
+        .append(
+            &child_id,
+            EntryKind::ModelChange {
+                model: "shared-model".to_string(),
+                provider: Some("provider-a".to_string()),
+            },
+        )
+        .unwrap();
+
+    let mut child_backend = factory(loom_app_server::BackendRequest {
+        session_id: Some(child_id.clone()),
+        model: None,
+        cwd: None,
+        profile: None,
+        capabilities: loom_app_server::BackendCapabilities::default(),
+    })
+    .unwrap();
+    assert_eq!(child_backend.model().as_deref(), Some("shared-model"));
+    assert_eq!(child_backend.provider().as_deref(), Some("provider-a"));
+    assert_eq!(
+        child_backend.session_info().provider.as_deref(),
+        Some("provider-a")
+    );
+
+    child_backend
+        .set_model_with_provider("shared-model", Some("provider-b"))
+        .await
+        .expect("child set_model_with_provider");
+    assert_eq!(child_backend.model().as_deref(), Some("shared-model"));
+    assert_eq!(child_backend.provider().as_deref(), Some("provider-b"));
+    assert_eq!(
+        child_backend.session_info().provider.as_deref(),
+        Some("provider-b")
+    );
+
+    // Persisted killed status without live child entry in a reloaded host must
+    // still fail closed in ChildModelSwitchHandle.
+    drop(child_backend);
+    drop(host);
+    drop(parent_backend);
+    drop(registry);
+    store
+        .append(
+            &parent_id,
+            EntryKind::Custom {
+                namespace: Some("subagent".to_string()),
+                data: json!({
+                    "record": "status",
+                    "child_session_id": child_id,
+                    "status": "killed"
+                }),
+            },
+        )
+        .unwrap();
+    let fresh_registry = SubagentHostRegistry::new()
+        .with_ownership(Arc::new(SessionOwnershipRegistry::new()))
+        .with_store(store.clone());
+    let fresh_options = SessionOptions::new()
+        .with_config_dir(config_dir)
+        .with_session_store(store.clone());
+    let fresh_factory = app_server_factory_with_registry(
+        workspace,
+        config,
+        Some(provider),
+        fresh_options,
+        fresh_registry.clone(),
+    );
+    let _fresh_parent = fresh_factory(loom_app_server::BackendRequest {
+        session_id: Some(parent_id.clone()),
+        model: None,
+        cwd: None,
+        profile: None,
+        capabilities: loom_app_server::BackendCapabilities::default(),
+    })
+    .unwrap();
+    let fresh_child = fresh_factory(loom_app_server::BackendRequest {
+        session_id: Some(child_id.clone()),
+        model: None,
+        cwd: None,
+        profile: None,
+        capabilities: loom_app_server::BackendCapabilities::default(),
+    })
+    .unwrap();
+    let handle = fresh_child.model_switch_handle().unwrap();
+    let err = handle
+        .request_model_switch_with_provider("shared-model", Some("provider-a"))
+        .unwrap_err();
+    assert_eq!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(|v| v.as_str()),
+        Some("session_killed"),
+        "expected persisted killed rejection, got {err:?}"
+    );
+}

@@ -359,9 +359,32 @@ impl SubagentHost {
         &self,
         caller_session_id: &str,
         child_session_id: &str,
-        mut switch: PendingModelSwitch,
+        switch: PendingModelSwitch,
     ) -> Result<ModelSwitchOutcome, LoomError> {
-        let target_provider = Some(switch.provider.name().to_string());
+        self.request_child_model_switch_with_provider(
+            caller_session_id,
+            child_session_id,
+            switch,
+            None,
+        )
+    }
+
+    /// Like [`Self::request_child_model_switch`], persisting `provider_name`
+    /// when supplied instead of `switch.provider.name()` (for example when a
+    /// host overrides the transport provider instance).
+    pub fn request_child_model_switch_with_provider(
+        &self,
+        caller_session_id: &str,
+        child_session_id: &str,
+        mut switch: PendingModelSwitch,
+        provider_name: Option<String>,
+    ) -> Result<ModelSwitchOutcome, LoomError> {
+        let target_provider = Some(
+            provider_name
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| switch.provider.name().to_string()),
+        );
         let target_provider_arc = Arc::clone(&switch.provider);
         let target_params = switch.params.clone();
         let user_on_applied = switch.on_applied.take();
