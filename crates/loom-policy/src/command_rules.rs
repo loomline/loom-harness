@@ -314,6 +314,73 @@ pub(crate) fn all_subcommands_match(command: &str, allow_patterns: &[&str]) -> b
     })
 }
 
+/// Specific reason why [`suggest_scoped_rules_checked`] refused to emit a
+/// persistent "always allow" rule for a permission request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopedRuleRejectReason {
+    UnannotatedTool,
+    MissingCommand,
+    UnparseableCommand(&'static str),
+    EmptyCommand,
+    TooManySubcommands { count: usize, max: usize },
+    EmptySegment,
+    BannedLauncher(String),
+    MissingPath,
+    ProtectedPath,
+    SymlinkTarget,
+    OutsideWorkspace,
+}
+
+impl std::fmt::Display for ScopedRuleRejectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnannotatedTool => write!(f, "tool declares no command or path annotation"),
+            Self::MissingCommand => write!(f, "missing shell command argument"),
+            Self::UnparseableCommand(detail) => {
+                write!(f, "command cannot be safely scoped: {detail}")
+            }
+            Self::EmptyCommand => write!(f, "shell command is empty"),
+            Self::TooManySubcommands { count, max } => {
+                write!(f, "command has {count} subcommands (max {max})")
+            }
+            Self::EmptySegment => write!(f, "command contains an empty segment"),
+            Self::BannedLauncher(prefix) => {
+                write!(
+                    f,
+                    "command uses banned launcher or interpreter prefix `{prefix}`"
+                )
+            }
+            Self::MissingPath => write!(f, "missing path argument"),
+            Self::ProtectedPath => write!(f, "path targets a protected location"),
+            Self::SymlinkTarget => write!(f, "mutating path targets a symlink"),
+            Self::OutsideWorkspace => write!(f, "path escapes the workspace"),
+        }
+    }
+}
+
+/// Derive precise, scoped `Allow` rules suitable for an "always allow" prompt
+/// suggestion, returning a specific [`ScopedRuleRejectReason`] when no safe
+/// scoped rule can be derived.
+pub fn suggest_scoped_rules_checked(
+    request: &PermissionRequest,
+    workspace_root: Option<&Path>,
+    protected_paths: &[String],
+) -> Result<Vec<PermissionRule>, ScopedRuleRejectReason> {
+    if request.annotations.shell_command_arg.is_some() {
+        return suggest_command_rules(request, workspace_root);
+    }
+    let path_key = request.annotations.path_arg.as_deref().unwrap_or("path");
+    let has_path = request.annotations.path_arg.is_some()
+        || request
+            .arguments
+            .get(path_key)
+            .is_some_and(|v| v.is_string());
+    if has_path {
+        return suggest_path_rule(request, path_key, workspace_root, protected_paths);
+    }
+    Err(ScopedRuleRejectReason::UnannotatedTool)
+}
+
 /// Derive precise, scoped `Allow` rules suitable for an "always allow" prompt
 /// suggestion, using default protected paths.
 ///
@@ -335,36 +402,29 @@ pub fn suggest_scoped_rules_with_protected(
     workspace_root: Option<&Path>,
     protected_paths: &[String],
 ) -> Vec<PermissionRule> {
-    if request.annotations.shell_command_arg.is_some() {
-        return suggest_command_rules(request, workspace_root);
-    }
-    let path_key = request.annotations.path_arg.as_deref().unwrap_or("path");
-    let has_path = request.annotations.path_arg.is_some()
-        || request
-            .arguments
-            .get(path_key)
-            .is_some_and(|v| v.is_string());
-    if has_path {
-        return suggest_path_rule(request, path_key, workspace_root, protected_paths);
-    }
-    Vec::new()
+    suggest_scoped_rules_checked(request, workspace_root, protected_paths).unwrap_or_default()
 }
 
 fn suggest_command_rules(
     request: &PermissionRequest,
     workspace_root: Option<&Path>,
-) -> Vec<PermissionRule> {
+) -> Result<Vec<PermissionRule>, ScopedRuleRejectReason> {
     let Some(command) = annotated_command(
         &request.arguments,
         request.annotations.shell_command_arg.as_deref(),
     ) else {
-        return Vec::new();
+        return Err(ScopedRuleRejectReason::MissingCommand);
     };
-    let Ok(segments) = split_compound_commands(command) else {
-        return Vec::new();
-    };
-    if segments.is_empty() || segments.len() > MAX_SUGGESTED_SUBRULES {
-        return Vec::new();
+    let segments =
+        split_compound_commands(command).map_err(ScopedRuleRejectReason::UnparseableCommand)?;
+    if segments.is_empty() {
+        return Err(ScopedRuleRejectReason::EmptyCommand);
+    }
+    if segments.len() > MAX_SUGGESTED_SUBRULES {
+        return Err(ScopedRuleRejectReason::TooManySubcommands {
+            count: segments.len(),
+            max: MAX_SUGGESTED_SUBRULES,
+        });
     }
     let workdir_pattern = annotated_workdir(
         &request.arguments,
@@ -376,10 +436,10 @@ fn suggest_command_rules(
     for seg in &segments {
         let stripped = strip_safe_wrappers(seg);
         let Some(first) = stripped.first() else {
-            return Vec::new();
+            return Err(ScopedRuleRejectReason::EmptySegment);
         };
         if is_banned_launcher(first) {
-            return Vec::new();
+            return Err(ScopedRuleRejectReason::BannedLauncher(first.clone()));
         }
         let pattern = stripped
             .iter()
@@ -396,7 +456,7 @@ fn suggest_command_rules(
             rules.push(rule);
         }
     }
-    rules
+    Ok(rules)
 }
 
 fn suggest_path_rule(
@@ -404,31 +464,31 @@ fn suggest_path_rule(
     path_key: &str,
     workspace_root: Option<&Path>,
     protected_paths: &[String],
-) -> Vec<PermissionRule> {
+) -> Result<Vec<PermissionRule>, ScopedRuleRejectReason> {
     let Some(raw_path) = request
         .arguments
         .get(path_key)
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
     else {
-        return Vec::new();
+        return Err(ScopedRuleRejectReason::MissingPath);
     };
     if is_protected_path(raw_path, workspace_root, protected_paths) {
-        return Vec::new();
+        return Err(ScopedRuleRejectReason::ProtectedPath);
     }
     let is_mutating = !request.is_read_only && !request.annotations.read_only_hint;
     if is_mutating && is_target_symlink(raw_path, workspace_root) {
-        return Vec::new();
+        return Err(ScopedRuleRejectReason::SymlinkTarget);
     }
     if let Some(ws) = workspace_root
         && is_outside_workspace(raw_path, ws)
     {
-        return Vec::new();
+        return Err(ScopedRuleRejectReason::OutsideWorkspace);
     }
     let (_, resolved) = resolve_request_paths(raw_path, workspace_root);
-    vec![
+    Ok(vec![
         PermissionRule::new(&request.tool_name, PermissionDecision::allow())
             .with_path(escape_glob(&resolved))
             .with_source(RuleSource::Grant),
-    ]
+    ])
 }

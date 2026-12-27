@@ -412,9 +412,24 @@ fn suggest_scoped_rules_rejects_banned_launchers_and_never_falls_back_tool_wide(
         .join(" && ");
     assert!(suggest_scoped_rules(&shell_request("default", "run", &many, None), None).is_empty());
 
+    assert!(
+        suggest_scoped_rules_rejects_with_reason(&shell_request("default", "run", &many, None))
+            .contains("subcommands")
+    );
+
     // Unannotated tool with arbitrary args never produces a tool-wide fallback rule.
     let unannotated = request("default", "mystery_tool", json!({ "flag": true }), false);
     assert!(suggest_scoped_rules(&unannotated, None).is_empty());
+    assert!(suggest_scoped_rules_rejects_with_reason(&unannotated).contains("annotation"));
+
+    // Banned launcher surfaces its specific prefix.
+    let banned_reason = suggest_scoped_rules_rejects_with_reason(&shell_request(
+        "default",
+        "run",
+        "python3 script.py",
+        None,
+    ));
+    assert!(banned_reason.contains("python3"), "{banned_reason}");
 
     // Path tool emits exact resolved path rule and rejects protected paths.
     let path_req = request(
@@ -555,4 +570,10 @@ fn guarded_tool_forwards_all_metadata_and_maps_denials_to_permission_error_kind(
     ));
     assert!(res.is_error);
     assert_eq!(res.error_kind_of(), Some(ErrorKind::Permission));
+}
+
+fn suggest_scoped_rules_rejects_with_reason(request: &PermissionRequest) -> String {
+    loom_policy::suggest_scoped_rules_checked(request, None, &[])
+        .expect_err("expected rejection")
+        .to_string()
 }

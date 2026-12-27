@@ -148,7 +148,7 @@ pub use observability::{DiagnosticSnapshot, InMemoryObservabilitySink, JsonlObse
 pub use paths::SessionPaths;
 pub use permission::{
     OverlayPermissionPolicy, PermissionOverlay, PermissionOverlayFn, PermissionPolicySnapshot,
-    always_allow_rule, scoped_always_allow_rules,
+    always_allow_rule, scoped_always_allow_rules, scoped_always_allow_rules_checked,
 };
 pub use permission_grants::{
     ApprovalAuditObserver, FileGrantStore, GrantRecorder, GrantStore, MemoryGrantStore,

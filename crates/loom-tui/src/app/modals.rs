@@ -298,7 +298,19 @@ pub(crate) fn allow_always_enabled(
     interaction: &PendingInteraction,
     approval_recorder: bool,
 ) -> bool {
-    approval_recorder && !super::subsessions::is_child_approval(interaction)
+    if !approval_recorder || super::subsessions::is_child_approval(interaction) {
+        return false;
+    }
+    if interaction.scope_options.is_empty() {
+        return true;
+    }
+    interaction.scope_options.iter().any(|scope| {
+        matches!(
+            scope,
+            loom_app_client::GrantScope::Persistent { .. }
+                | loom_app_client::GrantScope::RuleAmendment { .. }
+        )
+    })
 }
 
 /// Maximum pretty-printed JSON byte length formatted for an approval dialog.

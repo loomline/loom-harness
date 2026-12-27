@@ -8,8 +8,9 @@ mod narrow;
 mod path_match;
 
 pub use command_rules::{
-    BANNED_LAUNCHER_PREFIXES, MAX_SUGGESTED_SUBRULES, is_banned_launcher, split_compound_commands,
-    suggest_scoped_rules, suggest_scoped_rules_with_protected,
+    BANNED_LAUNCHER_PREFIXES, MAX_SUGGESTED_SUBRULES, ScopedRuleRejectReason, is_banned_launcher,
+    split_compound_commands, suggest_scoped_rules, suggest_scoped_rules_checked,
+    suggest_scoped_rules_with_protected,
 };
 pub use danger::dangerous_command_reason;
 pub use engine::{PermissionRule, PolicyEngine, RuleSource};

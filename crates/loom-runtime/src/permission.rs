@@ -9,9 +9,20 @@ use loom_core::{
     PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, ToolAnnotations,
 };
 use loom_policy::{
-    NarrowedPolicy, PermissionRule, PolicyEngine, PolicySnapshot, intersect_decisions,
-    suggest_scoped_rules_with_protected,
+    NarrowedPolicy, PermissionRule, PolicyEngine, PolicySnapshot, ScopedRuleRejectReason,
+    intersect_decisions, suggest_scoped_rules_checked, suggest_scoped_rules_with_protected,
 };
+
+/// Derives precise, scoped `Allow` rules for an "always allow" approval choice,
+/// returning a specific [`ScopedRuleRejectReason`] when no safe scoped rule
+/// can be derived.
+pub fn scoped_always_allow_rules_checked(
+    request: &PermissionRequest,
+    workspace_root: Option<&Path>,
+    protected_paths: &[String],
+) -> Result<Vec<PermissionRule>, ScopedRuleRejectReason> {
+    suggest_scoped_rules_checked(request, workspace_root, protected_paths)
+}
 
 /// Derives precise, scoped `Allow` rules for an "always allow" approval choice.
 ///

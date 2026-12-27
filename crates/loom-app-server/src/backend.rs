@@ -36,6 +36,13 @@ pub trait ApprovalRecorder: Send + Sync {
         &self,
         interaction: &PendingInteraction,
     ) -> Result<Arc<dyn RememberedApproval>, LoomError>;
+
+    /// Returns a human-readable reason when `approved_always` cannot create a
+    /// scoped rule for `interaction`, allowing hosts and frontends to hide or
+    /// disable the option upfront instead of failing after selection.
+    fn always_allow_unavailable_reason(&self, _interaction: &PendingInteraction) -> Option<String> {
+        None
+    }
 }
 
 /// Result of applying a model switch through a lock-free [`ModelSwitchHandle`].

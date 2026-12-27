@@ -13,7 +13,7 @@ const PLAN_WRITE_DENIED: &str =
 /// Upper bound on plan bytes embedded in the system prompt.
 pub const PLAN_MAX_BYTES: usize = 64 * 1024;
 
-pub(crate) use loom_runtime::{always_allow_rule, scoped_always_allow_rules};
+pub(crate) use loom_runtime::{always_allow_rule, scoped_always_allow_rules_checked};
 
 /// Default authority-bearing protected path patterns for `loom-coding-agent`:
 /// `.git`, `.loom`, and the host's user config directory when known.

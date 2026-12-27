@@ -97,14 +97,16 @@ impl ApprovalRecorder for CodingApprovalRecorder {
             false,
         )
         .with_annotations(annotations.clone());
-        let rules = crate::permission::scoped_always_allow_rules(&request, None, &[]);
-        if rules.is_empty() {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!("no scoped always-allow rule available for tool `{tool_name}`"),
-            )
-            .with_retryable(false));
-        }
+        let rules = crate::permission::scoped_always_allow_rules_checked(&request, None, &[])
+            .map_err(|reason| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "no scoped always-allow rule available for tool `{tool_name}`: {reason}"
+                    ),
+                )
+                .with_retryable(false)
+            })?;
         let mut pending = self
             .pending_rules
             .lock()
@@ -119,5 +121,28 @@ impl ApprovalRecorder for CodingApprovalRecorder {
         }
         drop(pending);
         Ok(Arc::new(PermissionRuleMatcher(rules)))
+    }
+
+    fn always_allow_unavailable_reason(&self, interaction: &PendingInteraction) -> Option<String> {
+        let InteractionKind::ToolApproval {
+            tool_name,
+            arguments,
+            annotations,
+            ..
+        } = &interaction.kind
+        else {
+            return Some("only tool approvals can be remembered".to_string());
+        };
+        let request = PermissionRequest::new(
+            &interaction.id,
+            tool_name,
+            arguments.clone(),
+            loom_core::PermissionMode::new(loom_core::PermissionMode::DEFAULT),
+            false,
+        )
+        .with_annotations(annotations.clone());
+        crate::permission::scoped_always_allow_rules_checked(&request, None, &[])
+            .err()
+            .map(|reason| reason.to_string())
     }
 }

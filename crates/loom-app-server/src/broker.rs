@@ -69,6 +69,16 @@ impl PermissionBroker for ProtocolPermissionBroker {
         // interaction lock so resolution paths cannot miss the waiter or
         // observe a resolution before the pending event.
         let interaction_lock = self.shared.interaction_lock.lock().await;
+        if interaction.scope_options.is_empty() {
+            let recorder = self.shared.state.lock().await.approval_recorder.clone();
+            if let Some(recorder) = recorder
+                && recorder
+                    .always_allow_unavailable_reason(&interaction)
+                    .is_some()
+            {
+                interaction = interaction.with_scope_options(vec![loom_core::GrantScope::Once]);
+            }
+        }
         let deadline = self
             .shared
             .interaction_timeout
