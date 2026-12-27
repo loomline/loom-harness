@@ -338,6 +338,19 @@ fn palette_enter_completes_and_esc_resets() {
 }
 
 #[test]
+fn palette_enter_on_exact_match_submits_immediately() {
+    let mut state = new_state();
+    type_text(&mut state, "/help");
+    assert!(state.palette.is_active());
+    press(&mut state, key(KeyCode::Enter));
+    assert!(!state.palette.is_active());
+    assert!(
+        !state.modals.is_empty(),
+        "Enter on exact /help match must execute immediately instead of leaving '/help '"
+    );
+}
+
+#[test]
 fn esc_with_active_palette_does_not_cancel_running_turn() {
     let mut state = new_state();
     state.running = true;

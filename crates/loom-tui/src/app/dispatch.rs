@@ -127,6 +127,16 @@ impl AppState {
                 DispatchOutcome::Handled(Vec::new())
             }
             Some(Action::PaletteAccept) => {
+                let exact_enter = key.code == crossterm::event::KeyCode::Enter
+                    && key.modifiers.is_empty()
+                    && self
+                        .palette
+                        .selected()
+                        .is_some_and(|cmd| cmd.name == self.palette.query());
+                if exact_enter {
+                    self.palette.reset();
+                    return DispatchOutcome::Declined;
+                }
                 self.complete_palette();
                 DispatchOutcome::Handled(Vec::new())
             }
