@@ -325,6 +325,7 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
         namespace: None,
         exposure: ToolExposure::Direct,
         annotations: ToolAnnotations::default(),
+        read_only: false,
     };
     let decision = hook.before_tool_call(&mut blocked).await.unwrap();
     assert_eq!(
@@ -343,6 +344,7 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
         namespace: None,
         exposure: ToolExposure::Direct,
         annotations: ToolAnnotations::default(),
+        read_only: false,
     };
     let decision = hook.before_tool_call(&mut rewrite).await.unwrap();
     assert_eq!(

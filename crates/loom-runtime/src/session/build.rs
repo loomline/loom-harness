@@ -15,9 +15,9 @@ use loom_policy::PolicyEngine;
 
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
-use crate::context::anti_loop::RuntimeAntiLoopHook;
 use crate::context::capability_health::CapabilityHealthHook;
 use crate::context::error_evidence::RuntimeErrorEvidenceHook;
+use crate::context::loop_guard::RuntimeFailureLoopGuardHook;
 use crate::context::projector_commit::{ProjectionCommitMiddleware, ProjectorPressureEstimator};
 use crate::context::s3_budget::RuntimeRequestHook;
 use crate::context_files::load_context_files;
@@ -784,9 +784,14 @@ impl RuntimeSession {
             &self.session_id,
             &mut agent_hooks,
         );
-        agent_hooks.add(Arc::new(RuntimeAntiLoopHook::new(Arc::clone(
-            &self.anti_loop,
-        ))));
+        agent_hooks.add_with_registration(
+            Arc::new(RuntimeFailureLoopGuardHook::new(
+                Arc::clone(&self.loop_guard),
+                Arc::clone(&self.loop_guard_state),
+            )),
+            loom_core::HookRegistration::new("runtime:loop_guard")
+                .with_stage(loom_core::HookRegistration::STAGE_EARLY - 10),
+        );
         agent_hooks.add(Arc::new(RuntimeErrorEvidenceHook::from_store(
             self.error_evidence.clone(),
         )));

@@ -32,10 +32,7 @@ use serde_json::{Map, Value};
 use crate::builtin_policy::BuiltinDisableSet;
 use crate::permission::PlanModeState;
 
-pub use hooks::{
-    PLAN_MODE_SECTION_ID, PLAN_MODE_SECTION_TITLE, PLAN_REQUEST_CONTEXT_SOURCE,
-    PlanBeforeToolCallHook, PlanRequestContextHook, PlanSystemPromptHook, PlanToolLoadoutHook,
-};
+pub use hooks::{PLAN_REQUEST_CONTEXT_SOURCE, PlanBeforeToolCallHook, PlanRequestContextHook};
 pub use tools::{
     ENTER_PLAN_MODE_TOOL, EXIT_PLAN_MODE_TOOL, EnterPlanModeTool, ExitPlanModeTool,
     WRITE_PLAN_TOOL, WritePlanTool,
@@ -356,14 +353,8 @@ impl NativeExtension for PlanExtension {
                 ));
         }
 
-        // Hooks: narrowing/blocking hooks are always active when plan extension
-        // is enabled; prompt/context injection honors `hook:plan`.
-        contribution
-            .hooks
-            .push(loom_ext::abi::HookContribution::for_point(
-                HookPoint::ToolLoadout,
-                Arc::new(PlanToolLoadoutHook::new(self.shared.plan().clone())),
-            ));
+        // Pre-call gate keeps S0 tool schemas byte-stable across mode toggles
+        // by returning ToolGate::Unavailable for mutating calls while active.
         contribution
             .hooks
             .push(loom_ext::abi::HookContribution::for_point(
@@ -371,12 +362,6 @@ impl NativeExtension for PlanExtension {
                 Arc::new(PlanBeforeToolCallHook::new(self.shared.plan().clone())),
             ));
         if !self.disabled.is_hook("plan") {
-            contribution
-                .hooks
-                .push(loom_ext::abi::HookContribution::for_point(
-                    HookPoint::PromptAssemble,
-                    Arc::new(PlanSystemPromptHook::new(self.shared.plan().clone())),
-                ));
             contribution
                 .hooks
                 .push(loom_ext::abi::HookContribution::for_point(

@@ -352,6 +352,27 @@ impl RuntimeSession {
             .with_retryable(false)
             .with_details(serde_json::json!({ "code": "already_resolved" })));
         }
+        let is_expired = matches!(
+            &request,
+            SuspensionRequest::CredentialRequired {
+                remaining_timeout_ms: Some(0),
+                ..
+            } | SuspensionRequest::ConfirmationRequired {
+                remaining_timeout_ms: Some(0),
+                ..
+            } | SuspensionRequest::UserInput {
+                remaining_timeout_ms: Some(0),
+                ..
+            }
+        );
+        if is_expired {
+            return Err(LoomError::new(
+                ErrorKind::SuspensionExpired,
+                format!("suspension interaction expired: {interaction_id}"),
+            )
+            .with_retryable(false)
+            .with_details(serde_json::json!({ "code": "suspension_expired" })));
+        }
 
         let operation_id = request.operation_id().to_string();
         let next_attempt = max_attempt_by_op
@@ -483,7 +504,7 @@ impl RuntimeSession {
 
         let decision = self.current_permission_policy().evaluate(&req);
         let is_user_denial = matches!(resolution, InteractionResolution::Denied { .. });
-        let is_denied_by_policy = matches!(decision, PermissionDecision::Deny { .. });
+        let is_denied_by_policy = decision.is_denied();
         let is_unbrokered_ask = matches!(decision, PermissionDecision::Ask { .. })
             && !(is_confirmation
                 && matches!(
@@ -530,6 +551,24 @@ impl RuntimeSession {
                         ErrorKind::Permission,
                         format!(
                             "suspension resume for `{audit_tool_name}` denied by current policy: {reason}"
+                        ),
+                    )
+                    .with_retryable(false));
+                }
+                PermissionDecision::UserRejected { reason } => {
+                    return Err(LoomError::new(
+                        ErrorKind::UserRejected,
+                        format!(
+                            "suspension resume for `{audit_tool_name}` rejected by user: {reason}"
+                        ),
+                    )
+                    .with_retryable(false));
+                }
+                PermissionDecision::TimedOut { reason } => {
+                    return Err(LoomError::new(
+                        ErrorKind::ApprovalTimeout,
+                        format!(
+                            "suspension resume for `{audit_tool_name}` approval timed out: {reason}"
                         ),
                     )
                     .with_retryable(false));
@@ -637,11 +676,11 @@ impl RuntimeSession {
         if let InteractionResolution::Denied { reason } = &resolution {
             let msg = reason
                 .clone()
-                .unwrap_or_else(|| "suspended tool call denied by user".to_string());
-            let result = ToolResult::synthetic_error_kind(ErrorKind::Permission, msg)
+                .unwrap_or_else(|| "suspended tool call rejected by user".to_string());
+            let result = ToolResult::synthetic_error_kind(ErrorKind::UserRejected, msg)
                 .with_origin(loom_core::FailureOrigin::User)
                 .with_side_effect(loom_core::SideEffectState::NotStarted)
-                .with_hint("action was denied and did not run");
+                .with_hint("action was rejected by the user and did not run");
             self.commit_entries(
                 vec![EntryKind::Message {
                     message: Message::tool_results(vec![ContentBlock::from_tool_result(

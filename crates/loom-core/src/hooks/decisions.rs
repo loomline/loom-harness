@@ -38,6 +38,9 @@ pub enum ToolGate {
     DenyToModel { reason: String },
     /// Route through the permission broker (fails closed without one).
     Ask { reason: String },
+    /// Tool is temporarily unavailable while the given state is active; keeps
+    /// `S0` tool schemas stable and returns `ErrorKind::ToolUnavailable`.
+    Unavailable { state: String, reason: String },
     /// Fatal policy abort; ends the run with `AgentEndReason::Error`.
     AbortRun { reason: String },
 }
@@ -249,6 +252,7 @@ pub struct ToolCallPayload {
     pub namespace: Option<String>,
     pub exposure: ToolExposure,
     pub annotations: ToolAnnotations,
+    pub read_only: bool,
 }
 
 impl ToolCallPayload {
@@ -257,6 +261,7 @@ impl ToolCallPayload {
         call: &ToolCallContext,
         spec: ToolSpec,
         origin: Option<ToolOrigin>,
+        read_only: bool,
     ) -> Self {
         let namespace = spec.namespace.clone();
         let exposure = spec.exposure;
@@ -271,6 +276,7 @@ impl ToolCallPayload {
             namespace,
             exposure,
             annotations,
+            read_only,
         }
     }
 

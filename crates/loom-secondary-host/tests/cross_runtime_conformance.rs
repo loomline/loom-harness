@@ -103,6 +103,10 @@ impl Hook for SecondaryConformanceHook {
             "typed_ask" => Ok(ToolGate::Ask {
                 reason: "confirm action".to_string(),
             }),
+            "typed_unavailable" => Ok(ToolGate::Unavailable {
+                state: "maintenance".to_string(),
+                reason: "read-only window".to_string(),
+            }),
             "abort_me" => Ok(ToolGate::AbortRun {
                 reason: "fatal policy abort".to_string(),
             }),

@@ -187,6 +187,7 @@ fn tool_call_payload(
         namespace: None,
         exposure: ToolExposure::Direct,
         annotations: annotations.clone(),
+        read_only: false,
         spec: ToolSpec {
             name: tool_name.to_string(),
             description: "test tool".to_string(),

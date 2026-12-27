@@ -631,7 +631,7 @@ mod tests {
             total_estimated_tokens: 450,
             input_limit: Some(8_000),
             soft_limit: Some(6_000),
-            s3_sources: vec!["ext:goal".to_string(), "runtime:anti_loop".to_string()],
+            s3_sources: vec!["ext:goal".to_string(), "runtime:loop_guard".to_string()],
             s3_trimmed_count: 1,
             s3_dropped_count: 2,
             system_digest: "sys".to_string(),

@@ -409,6 +409,10 @@ impl RuntimeSession {
             return Ok(None);
         };
         self.skill_load_cache.clear();
+        self.loop_guard_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_with_baseline();
         self.request_projector
             .reset_epoch(EpochSwitchReason::DurableCompaction);
         self.request_projector.sync_session_leaf();
@@ -480,6 +484,10 @@ impl RuntimeSession {
             if let Ok(session) = self.load_session() {
                 self.error_evidence.reload_from_session(&session);
             }
+            self.loop_guard_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset_with_baseline();
             self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
             self.restore_activation_from_store_and_rebuild()?;
             #[cfg(feature = "extensions")]
@@ -525,6 +533,10 @@ impl RuntimeSession {
         if let Ok(session) = self.load_session() {
             self.error_evidence.reload_from_session(&session);
         }
+        self.loop_guard_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_with_baseline();
         self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
         self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]
@@ -599,6 +611,10 @@ impl RuntimeSession {
         if let Ok(session) = self.load_session() {
             self.error_evidence.reload_from_session(&session);
         }
+        self.loop_guard_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_with_baseline();
         self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
         self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]

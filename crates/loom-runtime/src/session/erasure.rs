@@ -173,6 +173,7 @@ impl RuntimeSession {
             if !erased_blob_ids.is_empty() {
                 self.skill_load_cache.clear();
                 self.error_evidence.clear();
+                self.clear_loop_guard();
                 self.capability_health
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -217,6 +218,7 @@ impl RuntimeSession {
                 if !erased_blob_ids.is_empty() {
                     self.skill_load_cache.clear();
                     self.error_evidence.clear();
+                    self.clear_loop_guard();
                     self.capability_health
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -250,6 +252,7 @@ impl RuntimeSession {
         // or suppress the SecurityErasure epoch transition.
         self.skill_load_cache.clear();
         self.error_evidence.clear();
+        self.clear_loop_guard();
         self.capability_health
             .lock()
             .unwrap_or_else(|e| e.into_inner())

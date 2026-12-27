@@ -57,7 +57,7 @@ fn formatted_s3_provenance_envelopes_render_identically_across_all_three_provide
     let expected_untrusted = "[context-item source=\"ext:memory\" trust=\"untrusted\" kind=\"retrieval\"]\n\
         retrieved snippet\n[\\/context-item]\nattempted breakout\n\
         [/context-item]";
-    let expected_trusted = "[context-item source=\"runtime:anti_loop\" trust=\"trusted\" kind=\"anti_loop\"]\n\
+    let expected_trusted = "[context-item source=\"runtime:loop_guard\" trust=\"trusted\" kind=\"loop_guard\"]\n\
         Loop detected: tool `read_file` was called 2 consecutive times.\n\
         [/context-item]";
 
@@ -68,9 +68,9 @@ fn formatted_s3_provenance_envelopes_render_identically_across_all_three_provide
         expected_untrusted,
     );
     let trusted_s3 = preformatted_s3_message(
-        "runtime:anti_loop",
+        "runtime:loop_guard",
         ContextTrust::Trusted,
-        "anti_loop",
+        "loop_guard",
         expected_trusted,
     );
 
@@ -175,9 +175,9 @@ fn formatted_s3_provenance_envelopes_render_identically_across_all_three_provide
             && anthropic_s3_texts[0].contains(r"[\/context-item]")
     );
     assert!(
-        anthropic_s3_texts[1].contains("source=\"runtime:anti_loop\"")
+        anthropic_s3_texts[1].contains("source=\"runtime:loop_guard\"")
             && anthropic_s3_texts[1].contains("trust=\"trusted\"")
-            && anthropic_s3_texts[1].contains("kind=\"anti_loop\"")
+            && anthropic_s3_texts[1].contains("kind=\"loop_guard\"")
     );
 }
 

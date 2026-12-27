@@ -772,6 +772,10 @@ impl RuntimeSession {
                         ..
                     } => {
                         self.skill_load_cache.clear();
+                        self.loop_guard_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .reset_with_baseline();
                         self.request_projector.discard_staged();
                     }
                     AgentEvent::CompactionEnd {

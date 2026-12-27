@@ -14,9 +14,9 @@ use loom_providers::{
     build_openai_responses_request,
 };
 use loom_runtime::{
-    AntiLoopConfig, AntiLoopHook, ContextReport, ContextReportObserver, DefaultProvenanceFormatter,
-    PRIORITY_ANTI_LOOP, ProvenanceFormatter, RuntimeHooks, S3BudgetConfig, S3BudgetGate,
-    priority_for_provenance,
+    ContextReport, ContextReportObserver, DefaultProvenanceFormatter, FailureLoopConfig,
+    FailureLoopGuard, PRIORITY_LOOP_GUARD, ProvenanceFormatter, RuntimeHooks, S3BudgetConfig,
+    S3BudgetGate, priority_for_provenance,
 };
 use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
@@ -336,6 +336,7 @@ async fn anti_loop_triggers_at_two_identical_errors_not_one_and_preserves_epoch_
             is_error: true,
             body: "permission denied: missing token",
         }))
+        .without_error_evidence()
         .with_context_report_observer(observer.clone());
 
     let mut session = env.start(
@@ -368,15 +369,15 @@ async fn anti_loop_triggers_at_two_identical_errors_not_one_and_preserves_epoch_
     assert_eq!(
         nudge.provenance.as_ref(),
         Some(&MessageProvenance {
-            source: "runtime:anti_loop".to_string(),
+            source: "runtime:loop_guard".to_string(),
             trust: ContextTrust::Trusted,
-            kind: "anti_loop".to_string(),
+            kind: "loop_guard".to_string(),
         })
     );
     let nudge_text = text_of(nudge);
     assert!(
         nudge_text.starts_with(
-            "[context-item source=\"runtime:anti_loop\" trust=\"trusted\" kind=\"anti_loop\"]\n"
+            "[context-item source=\"runtime:loop_guard\" trust=\"trusted\" kind=\"loop_guard\"]\n"
         ),
         "{nudge_text}"
     );
@@ -492,16 +493,16 @@ async fn anti_loop_allows_polling_up_to_three_triggers_at_four_and_ignores_pagin
 }
 
 #[test]
-fn anti_loop_priority_is_65_and_survives_reminder_eviction_under_s3_budget() {
+fn loop_guard_priority_is_65_and_survives_reminder_eviction_under_s3_budget() {
     let prov = MessageProvenance {
-        source: "runtime:anti_loop".to_string(),
+        source: "runtime:loop_guard".to_string(),
         trust: ContextTrust::Trusted,
-        kind: "anti_loop".to_string(),
+        kind: "loop_guard".to_string(),
     };
-    assert_eq!(PRIORITY_ANTI_LOOP, 65);
+    assert_eq!(PRIORITY_LOOP_GUARD, 65);
     assert_eq!(priority_for_provenance(Some(&prov)), 65);
 
-    let hook = AntiLoopHook::new(AntiLoopConfig::default());
+    let hook = FailureLoopGuard::new(FailureLoopConfig::default());
     let messages = vec![
         Message::user("go"),
         Message::assistant(vec![ContentBlock::tool_call("c1", "probe", json!({}))]),
@@ -519,11 +520,11 @@ fn anti_loop_priority_is_65_and_survives_reminder_eviction_under_s3_budget() {
             true,
         )]),
     ];
-    let nudge_item = hook.detect(&messages).expect("anti-loop nudge");
+    let nudge_item = hook.detect(&messages).expect("loop-guard nudge");
     assert_eq!(nudge_item.priority, 65);
-    assert_eq!(nudge_item.dedupe_key.as_deref(), Some("runtime:anti_loop"));
+    assert_eq!(nudge_item.dedupe_key.as_deref(), Some("runtime:loop_guard"));
 
-    // Under tight S3 budget, low-priority reminders are dropped before anti-loop nudges.
+    // Under tight S3 budget, low-priority reminders are dropped before loop-guard nudges.
     let gate = S3BudgetGate::new(S3BudgetConfig::new(120, 60));
     let mut s3_msgs = vec![
         Message::user("r".repeat(150 * CHARS_PER_TOKEN_ESTIMATE)).with_provenance(
@@ -538,7 +539,7 @@ fn anti_loop_priority_is_65_and_survives_reminder_eviction_under_s3_budget() {
     let stats = gate.apply_messages(&mut s3_msgs);
     assert_eq!(stats.dropped_count, 1);
     assert_eq!(s3_msgs.len(), 1);
-    assert_eq!(s3_msgs[0].provenance.as_ref().unwrap().kind, "anti_loop");
+    assert_eq!(s3_msgs[0].provenance.as_ref().unwrap().kind, "loop_guard");
 }
 
 #[tokio::test]

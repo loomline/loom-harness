@@ -100,6 +100,14 @@ impl Tool for GuardedTool {
             PermissionDecision::Deny { reason } => {
                 ToolResult::error_kind(ErrorKind::Permission, format!("tool call denied: {reason}"))
             }
+            PermissionDecision::UserRejected { reason } => ToolResult::error_kind(
+                ErrorKind::UserRejected,
+                format!("tool call rejected by user: {reason}"),
+            ),
+            PermissionDecision::TimedOut { reason } => ToolResult::error_kind(
+                ErrorKind::ApprovalTimeout,
+                format!("approval timed out: {reason}"),
+            ),
             PermissionDecision::Ask { reason } => ToolResult::error_kind(
                 ErrorKind::Permission,
                 format!("tool call denied: approval required: {reason}"),

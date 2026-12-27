@@ -64,11 +64,15 @@ impl PermissionBroker for ProtocolPermissionBroker {
         if let Some(timeout) = self.shared.interaction_timeout {
             interaction = interaction.with_remaining_timeout_ms(timeout.as_millis() as u64);
         }
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         // Register the waiter and persist the pending entry under the
         // interaction lock so resolution paths cannot miss the waiter or
         // observe a resolution before the pending event.
         let interaction_lock = self.shared.interaction_lock.lock().await;
+        let deadline = self
+            .shared
+            .interaction_timeout
+            .map(|timeout| Instant::now() + timeout);
         {
             let mut state = self.shared.state.lock().await;
             if state
@@ -90,10 +94,10 @@ impl PermissionBroker for ProtocolPermissionBroker {
             };
             interaction =
                 interaction.with_execution_correlation(invocation_id, operation_id, Some(1));
-            if let Some(timeout) = self.shared.interaction_timeout {
+            if let Some(deadline) = deadline {
                 state
                     .interaction_deadlines
-                    .insert(interaction_id.clone(), Instant::now() + timeout);
+                    .insert(interaction_id.clone(), deadline);
             }
             state.waiters.insert(interaction_id.clone(), tx);
         }
@@ -116,10 +120,50 @@ impl PermissionBroker for ProtocolPermissionBroker {
             .emit(SessionEvent::InteractionPending { interaction })
             .await;
         drop(interaction_lock);
-        match rx.await {
-            Ok(decision) => decision,
-            Err(_) => PermissionDecision::deny("approval waiter dropped"),
-        }
+        let mut cleanup = PendingWaiterGuard::new(Arc::clone(&self.shared), interaction_id.clone());
+        let decision = match deadline {
+            Some(std_deadline) => {
+                let tokio_deadline = tokio::time::Instant::from_std(std_deadline);
+                match tokio::time::timeout_at(tokio_deadline, &mut rx).await {
+                    Ok(Ok(decision)) => decision,
+                    Ok(Err(_)) => PermissionDecision::deny("approval waiter dropped"),
+                    Err(_) => {
+                        let _guard = self.shared.interaction_lock.lock().await;
+                        // If a concurrent resolver won the race right as the
+                        // timer fired, honor that decision instead of expiring.
+                        if let Ok(decision) = rx.try_recv() {
+                            decision
+                        } else {
+                            let _ = take_waiter(&self.shared, &interaction_id).await;
+                            let resolution =
+                                InteractionResolution::denied(Some("timed_out".to_string()));
+                            let _ = loom_session::resolve_interaction(
+                                self.shared.store.as_ref(),
+                                &self.shared.session_id,
+                                &interaction_id,
+                                resolution.clone(),
+                            );
+                            self.shared
+                                .close_ui_prompt(&format!("interaction:{interaction_id}"))
+                                .await;
+                            self.shared
+                                .emit(SessionEvent::InteractionResolved {
+                                    interaction_id: interaction_id.clone(),
+                                    resolution,
+                                })
+                                .await;
+                            PermissionDecision::timed_out("approval request timed out")
+                        }
+                    }
+                }
+            }
+            None => match rx.await {
+                Ok(decision) => decision,
+                Err(_) => PermissionDecision::deny("approval waiter dropped"),
+            },
+        };
+        cleanup.disarm();
+        decision
     }
 }
 
@@ -153,19 +197,23 @@ impl ProtocolPermissionBroker {
         if let Some(timeout) = self.shared.interaction_timeout {
             interaction = interaction.with_remaining_timeout_ms(timeout.as_millis() as u64);
         }
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         // Register the waiter and persist the pending entry under the
         // interaction lock so resolution paths cannot miss the waiter or
         // observe a resolution before the pending event.
         let interaction_lock = self.shared.interaction_lock.lock().await;
+        let deadline = self
+            .shared
+            .interaction_timeout
+            .map(|timeout| Instant::now() + timeout);
         {
             let mut state = self.shared.state.lock().await;
             let invocation_id = state.active.as_ref().map(|active| active.turn_id.clone());
             interaction = interaction.with_execution_correlation(invocation_id, None, Some(1));
-            if let Some(timeout) = self.shared.interaction_timeout {
+            if let Some(deadline) = deadline {
                 state
                     .interaction_deadlines
-                    .insert(interaction_id.clone(), Instant::now() + timeout);
+                    .insert(interaction_id.clone(), deadline);
             }
             state.input_waiters.insert(interaction_id.clone(), tx);
         }
@@ -189,12 +237,90 @@ impl ProtocolPermissionBroker {
             .emit(SessionEvent::InteractionPending { interaction })
             .await;
         drop(interaction_lock);
-        match rx.await {
-            Ok(resolution) => input_result_from_resolution(&resolution),
-            Err(_) => Err(LoomError::new(
-                ErrorKind::ToolError,
-                "user input waiter dropped",
-            )),
+        let mut cleanup = PendingWaiterGuard::new(Arc::clone(&self.shared), interaction_id.clone());
+        let result = match deadline {
+            Some(std_deadline) => {
+                let tokio_deadline = tokio::time::Instant::from_std(std_deadline);
+                match tokio::time::timeout_at(tokio_deadline, &mut rx).await {
+                    Ok(Ok(resolution)) => input_result_from_resolution(&resolution),
+                    Ok(Err(_)) => Err(LoomError::new(
+                        ErrorKind::ToolError,
+                        "user input waiter dropped",
+                    )),
+                    Err(_) => {
+                        let _guard = self.shared.interaction_lock.lock().await;
+                        if let Ok(resolution) = rx.try_recv() {
+                            input_result_from_resolution(&resolution)
+                        } else {
+                            let _ = take_waiter(&self.shared, &interaction_id).await;
+                            let resolution =
+                                InteractionResolution::denied(Some("timed_out".to_string()));
+                            let _ = loom_session::resolve_interaction(
+                                self.shared.store.as_ref(),
+                                &self.shared.session_id,
+                                &interaction_id,
+                                resolution.clone(),
+                            );
+                            self.shared
+                                .close_ui_prompt(&format!("interaction:{interaction_id}"))
+                                .await;
+                            self.shared
+                                .emit(SessionEvent::InteractionResolved {
+                                    interaction_id: interaction_id.clone(),
+                                    resolution,
+                                })
+                                .await;
+                            Err(LoomError::new(
+                                ErrorKind::ApprovalTimeout,
+                                "user input request timed out",
+                            )
+                            .with_retryable(false))
+                        }
+                    }
+                }
+            }
+            None => match rx.await {
+                Ok(resolution) => input_result_from_resolution(&resolution),
+                Err(_) => Err(LoomError::new(
+                    ErrorKind::ToolError,
+                    "user input waiter dropped",
+                )),
+            },
+        };
+        cleanup.disarm();
+        result
+    }
+}
+
+struct PendingWaiterGuard {
+    shared: Arc<RuntimeShared>,
+    interaction_id: String,
+    armed: bool,
+}
+
+impl PendingWaiterGuard {
+    fn new(shared: Arc<RuntimeShared>, interaction_id: String) -> Self {
+        Self {
+            shared,
+            interaction_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingWaiterGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut state) = self.shared.state.try_lock() {
+            state.waiters.remove(&self.interaction_id);
+            state.input_waiters.remove(&self.interaction_id);
+            state.interaction_deadlines.remove(&self.interaction_id);
         }
     }
 }
@@ -203,11 +329,12 @@ fn input_result_from_resolution(resolution: &InteractionResolution) -> Result<St
     match resolution {
         InteractionResolution::Answered { answer } => Ok(answer.clone()),
         InteractionResolution::Denied { reason } => Err(LoomError::new(
-            ErrorKind::ToolError,
+            ErrorKind::UserRejected,
             reason
                 .clone()
-                .unwrap_or_else(|| "user input denied".to_string()),
-        )),
+                .unwrap_or_else(|| "user input rejected by user".to_string()),
+        )
+        .with_retryable(false)),
         InteractionResolution::Approved | InteractionResolution::ApprovedAlways => Err(
             LoomError::new(ErrorKind::ToolError, "unexpected approval for user input"),
         ),
@@ -219,9 +346,11 @@ pub fn decision_from_resolution(resolution: &InteractionResolution) -> Permissio
         InteractionResolution::Approved | InteractionResolution::ApprovedAlways => {
             PermissionDecision::allow()
         }
-        InteractionResolution::Denied { reason } => {
-            PermissionDecision::deny(reason.clone().unwrap_or_else(|| "denied".to_string()))
-        }
+        InteractionResolution::Denied { reason } => PermissionDecision::user_rejected(
+            reason
+                .clone()
+                .unwrap_or_else(|| "rejected by user".to_string()),
+        ),
         InteractionResolution::Answered { .. } => {
             PermissionDecision::deny("unexpected answer for tool approval")
         }
@@ -306,23 +435,32 @@ pub async fn resolve_interaction_authoritative(
         };
         if expired {
             let waiter = take_waiter(shared, interaction_id).await;
+            let resolution = InteractionResolution::denied(Some("timed_out".to_string()));
             let _ = loom_session::resolve_interaction(
                 shared.store.as_ref(),
                 &shared.session_id,
                 interaction_id,
-                InteractionResolution::denied(Some("timed_out".to_string())),
+                resolution.clone(),
             );
+            shared
+                .close_ui_prompt(&format!("interaction:{interaction_id}"))
+                .await;
             shared
                 .emit(SessionEvent::InteractionResolved {
                     interaction_id: interaction_id.to_string(),
-                    resolution: InteractionResolution::denied(Some("timed_out".to_string())),
+                    resolution,
                 })
                 .await;
-            deny_waiter(waiter, "interaction timed out");
+            if let Some(InteractionWaiter::Permission(tx)) = waiter {
+                let _ = tx.send(PermissionDecision::timed_out("interaction timed out"));
+            } else {
+                deny_waiter(waiter, "interaction timed out");
+            }
             return Err(LoomError::new(
-                ErrorKind::Timeout,
+                ErrorKind::ApprovalTimeout,
                 format!("interaction {interaction_id} expired"),
-            ));
+            )
+            .with_retryable(false));
         }
         let mut effective_resolution = resolution.clone();
         if matches!(resolution, InteractionResolution::ApprovedAlways) {
@@ -426,6 +564,7 @@ pub async fn resolve_all_pending(
         let resolution = InteractionResolution::denied(Some(reason.to_string()));
         let (permission_waiter, input_waiter) = {
             let mut state = shared.state.lock().await;
+            state.interaction_deadlines.remove(&interaction.id);
             (
                 state.waiters.remove(&interaction.id),
                 state.input_waiters.remove(&interaction.id),
@@ -458,7 +597,7 @@ pub async fn resolve_all_pending(
             })
             .await;
         if let Some(tx) = permission_waiter {
-            let _ = tx.send(decision_from_resolution(&resolution));
+            let _ = tx.send(PermissionDecision::deny(reason));
         }
         if let Some(tx) = input_waiter {
             let _ = tx.send(resolution);
@@ -474,6 +613,7 @@ pub async fn resolve_all_pending(
 async fn deny_all_waiters(shared: &Arc<RuntimeShared>, reason: &str) {
     let (permission_waiters, input_waiters) = {
         let mut state = shared.state.lock().await;
+        state.interaction_deadlines.clear();
         (
             std::mem::take(&mut state.waiters),
             std::mem::take(&mut state.input_waiters),

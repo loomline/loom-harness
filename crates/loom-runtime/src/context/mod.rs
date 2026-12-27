@@ -1,11 +1,11 @@
 //! Epoch-tracked request projection, lightweight projection ledger, and
 //! per-request context reporting for `loom-runtime`.
 
-pub mod anti_loop;
 pub mod capability_health;
 pub mod epoch;
 pub mod error_evidence;
 pub mod ledger;
+pub mod loop_guard;
 pub mod pressure;
 pub mod projector;
 pub mod projector_commit;
@@ -15,7 +15,6 @@ pub mod report;
 pub mod s3_budget;
 mod s3_compress;
 
-pub use anti_loop::{AntiLoopConfig, AntiLoopHook, PRIORITY_ANTI_LOOP};
 pub use capability_health::{
     CAPABILITY_HEALTH_KIND, CAPABILITY_HEALTH_SOURCE, CapabilityHealthHook,
     CapabilityHealthSnapshot, PRIORITY_CAPABILITY_HEALTH,
@@ -29,6 +28,10 @@ pub use error_evidence::{
     PRIORITY_ERROR_EVIDENCE, RuntimeErrorEvidenceHook,
 };
 pub use ledger::{CompactedView, FrozenOverrideKey, ProjectionLedger, S0Evaluation};
+pub use loop_guard::{
+    FailureLoopConfig, FailureLoopGuard, FailureLoopState, FailureLoopStats, LoopEscalation,
+    PRIORITY_LOOP_GUARD,
+};
 pub use pressure::{AnchorState, EpochUsageAnchor, delta_since_anchor, effective_pressure};
 pub use projector::{ClockFn, DEFAULT_IDLE_CACHE_TTL, RuntimeRequestProjector};
 pub use projector_commit::ProjectionCommitMiddleware;

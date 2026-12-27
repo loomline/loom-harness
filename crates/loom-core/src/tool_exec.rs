@@ -8,6 +8,7 @@ use tracing::Instrument;
 use crate::agent::AgentConfig;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
+use crate::error_records::{FailureOrigin, SideEffectState};
 use crate::execution::{
     Deadline, EffectCommitPort, ExecutionEffects, ExecutionFrame, ExecutionRef, InvocationContext,
     OperationCommitPort, OperationKind, PostDeliveryCallbacks, ToolResumeContext,
@@ -86,6 +87,8 @@ enum AfterHookOutcome {
 enum BrokerOutcome {
     Allow,
     Deny(String),
+    UserRejected(String),
+    TimedOut(String),
     Ask(String),
     Cancelled,
     Failed(LoomError),
@@ -137,6 +140,8 @@ async fn await_broker(
         Either::Left((Ok(decision), _)) => match decision {
             PermissionDecision::Allow => BrokerOutcome::Allow,
             PermissionDecision::Deny { reason } => BrokerOutcome::Deny(reason),
+            PermissionDecision::UserRejected { reason } => BrokerOutcome::UserRejected(reason),
+            PermissionDecision::TimedOut { reason } => BrokerOutcome::TimedOut(reason),
             PermissionDecision::Ask { reason } => BrokerOutcome::Ask(reason),
         },
         Either::Left((Err(error), _)) => BrokerOutcome::Failed(error),
@@ -149,6 +154,48 @@ fn denied(reason: impl AsRef<str>) -> ToolResult {
         ErrorKind::Permission,
         format!("tool call denied: {}", reason.as_ref()),
     )
+}
+
+fn user_rejected(reason: impl AsRef<str>) -> ToolResult {
+    ToolResult::error_kind(
+        ErrorKind::UserRejected,
+        format!("tool call rejected by user: {}", reason.as_ref()),
+    )
+    .with_origin(FailureOrigin::User)
+    .with_side_effect(SideEffectState::NotStarted)
+    .with_hint("action was rejected by the user and did not run")
+}
+
+fn approval_timed_out(reason: impl AsRef<str>) -> ToolResult {
+    let error = LoomError::new(
+        ErrorKind::ApprovalTimeout,
+        format!("approval timed out: {}", reason.as_ref()),
+    )
+    .with_retryable(false)
+    .with_details(serde_json::json!({ "code": "approval_timeout" }));
+    ToolResult::with_error(error.clone(), error.message)
+        .with_origin(FailureOrigin::Harness)
+        .with_side_effect(SideEffectState::NotStarted)
+        .with_hint(
+            "approval deadline expired before a response arrived; request again if still needed",
+        )
+}
+
+fn tool_unavailable(state: &str, reason: &str) -> ToolResult {
+    let message = format!("tool unavailable in state `{state}`: {reason}");
+    let error = LoomError::new(ErrorKind::ToolUnavailable, message.clone())
+        .with_retryable(false)
+        .with_phase(ErrorPhase::Hook)
+        .with_details(serde_json::json!({
+            "code": "tool_unavailable_in_state",
+            "state": state,
+        }));
+    ToolResult::with_error(error, message)
+        .with_origin(FailureOrigin::Harness)
+        .with_side_effect(SideEffectState::NotStarted)
+        .with_hint(format!(
+            "tool is temporarily unavailable while state `{state}` is active; use an allowed tool or wait for the state to change"
+        ))
 }
 
 fn approval_required(reason: &str) -> ToolResult {
@@ -195,6 +242,12 @@ async fn broker_decision(
         BrokerOutcome::Deny(reason) => Err(Box::new(PreflightOutcome::Result {
             result: denied(&reason),
         })),
+        BrokerOutcome::UserRejected(reason) => Err(Box::new(PreflightOutcome::Result {
+            result: user_rejected(&reason),
+        })),
+        BrokerOutcome::TimedOut(reason) => Err(Box::new(PreflightOutcome::Result {
+            result: approval_timed_out(&reason),
+        })),
         BrokerOutcome::Ask(reason) => Err(Box::new(PreflightOutcome::Result {
             result: approval_required(&reason),
         })),
@@ -217,8 +270,9 @@ fn build_payload(
     origins: &HashMap<String, ToolOrigin>,
 ) -> Result<ToolCallPayload, LoomError> {
     let spec = guard_sync(ErrorPhase::Tool, "tool spec", || tool.spec())?;
+    let read_only = guard_sync(ErrorPhase::Tool, "tool read-only", || tool.is_read_only())?;
     let origin = origins.get(&ctx.tool_name).cloned();
-    Ok(ToolCallPayload::from_context(ctx, spec, origin))
+    Ok(ToolCallPayload::from_context(ctx, spec, origin, read_only))
 }
 
 fn refresh_payload(
@@ -228,10 +282,12 @@ fn refresh_payload(
 ) -> Result<(), LoomError> {
     if let Some(tool) = tools.iter().find(|tool| tool.name() == payload.tool_name) {
         let spec = guard_sync(ErrorPhase::Tool, "tool spec", || tool.spec())?;
+        let read_only = guard_sync(ErrorPhase::Tool, "tool read-only", || tool.is_read_only())?;
         payload.origin = origins.get(&payload.tool_name).cloned();
         payload.namespace = spec.namespace.clone();
         payload.exposure = spec.exposure;
         payload.annotations = spec.annotations.clone();
+        payload.read_only = read_only;
         payload.spec = spec;
     }
     Ok(())
@@ -359,6 +415,12 @@ pub(crate) async fn preflight_tool_call(
                 result: denied(&reason),
             };
         }
+        Ok(ToolGate::Unavailable { state, reason }) => {
+            cancel_guard.disarm();
+            return PreflightOutcome::Result {
+                result: tool_unavailable(&state, &reason),
+            };
+        }
         Ok(ToolGate::AbortRun { reason }) => {
             cancel_guard.disarm();
             return PreflightOutcome::Abort {
@@ -474,6 +536,18 @@ pub(crate) async fn preflight_tool_call(
             cancel_guard.disarm();
             return PreflightOutcome::Result {
                 result: denied(&reason),
+            };
+        }
+        (_, PermissionDecision::UserRejected { reason }) => {
+            cancel_guard.disarm();
+            return PreflightOutcome::Result {
+                result: user_rejected(&reason),
+            };
+        }
+        (_, PermissionDecision::TimedOut { reason }) => {
+            cancel_guard.disarm();
+            return PreflightOutcome::Result {
+                result: approval_timed_out(&reason),
             };
         }
         (

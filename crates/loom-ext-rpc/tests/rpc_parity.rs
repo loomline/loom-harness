@@ -112,6 +112,7 @@ fn make_tool_payload(name: &str) -> ToolCallPayload {
         namespace: Some("ns".to_string()),
         exposure: ToolExposure::Direct,
         annotations: ToolAnnotations::default(),
+        read_only: false,
     }
 }
 

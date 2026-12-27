@@ -26,8 +26,8 @@ use loom_subagent::RolloutBudget;
 use crate::catalog::{EnvKeys, ResolvedModel};
 use crate::config::RuntimeConfig;
 use crate::context::{
-    AntiLoopConfig, ClockFn, ContextReportObserver, DefaultProvenanceFormatter,
-    ErrorEvidenceConfig, ProvenanceFormatter, S3BudgetConfig,
+    ClockFn, ContextReportObserver, DefaultProvenanceFormatter, ErrorEvidenceConfig,
+    FailureLoopConfig, ProvenanceFormatter, S3BudgetConfig,
 };
 use crate::context_files::ContextFilePolicy;
 use crate::extensions::ResourcePolicyFn;
@@ -256,10 +256,11 @@ pub struct RuntimeHooks {
     /// `Some(Arc::new(DefaultProvenanceFormatter))`; set to `None` via
     /// [`Self::without_provenance_formatter`] to disable.
     pub provenance_formatter: Option<Arc<dyn ProvenanceFormatter>>,
-    /// Tiered error-aware anti-loop S3 contributor configuration. Defaults to
-    /// [`AntiLoopConfig::default`] (`error_threshold = 2`,
-    /// `non_error_threshold = 4`, `window_size = 16`, enabled).
-    pub anti_loop: AntiLoopConfig,
+    /// Tiered error-aware failure-loop guard configuration. Defaults to
+    /// [`FailureLoopConfig::default`] (`error_threshold = 2`,
+    /// `non_error_threshold = 4`, `window_size = 16`, `max_nudges = 3`,
+    /// `escalate_after = 4`, `escalation = NudgeOnly`, enabled).
+    pub loop_guard: FailureLoopConfig,
     /// Bounded, provenance-split S3 error evidence contributor configuration.
     pub error_evidence: ErrorEvidenceConfig,
     /// Opt-in configuration for built-in context recovery tools (`context_read`
@@ -335,7 +336,7 @@ impl Default for RuntimeHooks {
             response_observer: None,
             s3_budget: S3BudgetConfig::default(),
             provenance_formatter: Some(Arc::new(DefaultProvenanceFormatter)),
-            anti_loop: AntiLoopConfig::default(),
+            loop_guard: FailureLoopConfig::default(),
             error_evidence: ErrorEvidenceConfig::default(),
             context_tools: ContextToolsConfig::disabled(),
             tool_search_index: None,
@@ -729,15 +730,15 @@ impl RuntimeHooks {
         self
     }
 
-    /// Configure the tiered error-aware anti-loop S3 contributor.
-    pub fn with_anti_loop(mut self, config: AntiLoopConfig) -> Self {
-        self.anti_loop = config;
+    /// Configure the tiered error-aware failure-loop guard.
+    pub fn with_loop_guard(mut self, config: FailureLoopConfig) -> Self {
+        self.loop_guard = config;
         self
     }
 
-    /// Disable the tiered error-aware anti-loop S3 contributor.
-    pub fn without_anti_loop(mut self) -> Self {
-        self.anti_loop = AntiLoopConfig::disabled();
+    /// Disable the tiered error-aware failure-loop guard.
+    pub fn without_loop_guard(mut self) -> Self {
+        self.loop_guard = FailureLoopConfig::disabled();
         self
     }
 

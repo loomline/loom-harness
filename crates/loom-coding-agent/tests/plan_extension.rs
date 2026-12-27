@@ -179,15 +179,29 @@ async fn plan_extension_toggles_via_tools_command_and_rpc_with_ui_modal_and_foot
         "expected plan footer descriptor, got: {descriptors:?}"
     );
 
-    // System prompt includes static plan guidance while active.
+    // Plan-mode guidance lives in S3, keeping S0 system prompt byte-stable.
     let active_req = provider.requests().last().unwrap().clone();
     assert!(
-        active_req
+        !active_req
             .system
             .as_deref()
             .unwrap_or_default()
             .contains("Plan mode is active"),
-        "expected plan_mode section in system prompt"
+        "plan_mode guidance must stay out of S0 system prompt"
+    );
+    let active_s3: String = active_req
+        .ephemeral_tail
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            loom_core::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        active_s3.contains("Plan mode is active (read-only)"),
+        "expected 1-line plan_mode hint in S3, got: {active_s3}"
     );
 
     // ext/plan/status reports active and contents.
@@ -277,7 +291,7 @@ async fn plan_extension_toggles_via_tools_command_and_rpc_with_ui_modal_and_foot
 }
 
 #[tokio::test]
-async fn plan_extension_narrows_tool_loadout_and_blocks_mutating_calls() {
+async fn plan_extension_keeps_s0_stable_and_returns_tool_unavailable() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -295,18 +309,51 @@ async fn plan_extension_narrows_tool_loadout_and_blocks_mutating_calls() {
         provider.clone(),
     )
     .unwrap();
+    assert_eq!(host.session().context_epoch(), 0);
     assert_eq!(run_turn(&mut host, "go").await, AgentEndReason::Completed);
 
     let requests = provider.requests();
-    // Second model call runs with plan mode active: bash/write/edit are hidden
-    // by PlanToolLoadoutHook while read and plan tools remain visible.
-    let active_tools: Vec<&str> = requests[1].tools.iter().map(|t| t.name.as_str()).collect();
-    assert!(active_tools.contains(&"read"), "{active_tools:?}");
-    assert!(active_tools.contains(&"write_plan"), "{active_tools:?}");
-    assert!(active_tools.contains(&"exit_plan_mode"), "{active_tools:?}");
-    assert!(!active_tools.contains(&"bash"), "{active_tools:?}");
-    assert!(!active_tools.contains(&"write"), "{active_tools:?}");
-    assert!(!active_tools.contains(&"edit"), "{active_tools:?}");
+    assert_eq!(requests.len(), 3);
+    // S0 tool schemas and system prompt remain byte-stable across plan-mode toggles
+    // with zero epoch switch beyond the initial epoch (1).
+    assert_eq!(requests[1].tools, requests[0].tools);
+    assert_eq!(requests[1].system, requests[0].system);
+    assert_eq!(host.session().context_epoch(), 1);
+
+    // S3 carries a single bounded 1-line plan-mode hint.
+    let s3_text: String = requests[1]
+        .ephemeral_tail
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            loom_core::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        s3_text.contains("Plan mode is active (read-only)"),
+        "expected plan-mode S3 hint, got: {s3_text}"
+    );
+
+    // Mutating tool call returns ToolUnavailable with tool_unavailable_in_state.
+    let failure = requests[2]
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            loom_core::ContentBlock::ToolResult {
+                tool_call_id,
+                is_error: true,
+                failure,
+                ..
+            } if tool_call_id == "c2" => failure.clone(),
+            _ => None,
+        })
+        .expect("expected structured ToolFailure for blocked bash call");
+    assert_eq!(failure.kind, loom_core::ErrorKind::ToolUnavailable);
+    assert_eq!(failure.code.as_deref(), Some("tool_unavailable_in_state"));
+    assert_eq!(failure.side_effect, loom_core::SideEffectState::NotStarted);
 }
 
 #[tokio::test]
@@ -606,10 +653,11 @@ async fn plan_before_tool_call_rejects_symlink_parent_traversal() {
         namespace: None,
         exposure: loom_core::ToolExposure::Direct,
         annotations: ToolAnnotations::default().with_file_edit_hint(true),
+        read_only: false,
     };
     let gate = hook.before_tool_call(&mut call).await.expect("hook runs");
     assert!(
-        matches!(gate, ToolGate::DenyToModel { .. }),
-        "expected DenyToModel for symlink parent traversal, got: {gate:?}"
+        matches!(gate, ToolGate::Unavailable { ref state, .. } if state == "plan_mode"),
+        "expected Unavailable(plan_mode) for symlink parent traversal, got: {gate:?}"
     );
 }

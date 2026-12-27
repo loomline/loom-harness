@@ -728,6 +728,7 @@ pub(crate) fn typed_tool_event(
         "annotations".to_string(),
         annotations_json(&call.annotations),
     );
+    map.insert("read_only".to_string(), json!(call.read_only));
     map.insert("spec".to_string(), spec_json(&call.spec));
     if let Some(result) = result {
         map.insert("result".to_string(), result);

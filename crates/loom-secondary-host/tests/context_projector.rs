@@ -12,7 +12,7 @@ use loom_core::{
     Tool, ToolContext, ToolResult, Toolkit,
 };
 use loom_runtime::{
-    AntiLoopConfig, ContextHandleRef, HandleAccessPolicy, ProvenanceFormatter, RuntimeHooks,
+    ContextHandleRef, FailureLoopConfig, HandleAccessPolicy, ProvenanceFormatter, RuntimeHooks,
     S3BudgetConfig, ToolSearchIndex,
 };
 use loom_session::{EntryKind, count_context_media};
@@ -506,7 +506,7 @@ fn s3_text(msg: &Message) -> String {
 }
 
 #[tokio::test]
-async fn secondary_host_can_replace_or_disable_provenance_formatter_and_anti_loop_without_coding_agent()
+async fn secondary_host_can_replace_or_disable_provenance_formatter_and_loop_guard_without_coding_agent()
  {
     // 1. Replace ProvenanceFormatter with a custom host formatter.
     let env = HostEnv::new();
@@ -547,8 +547,8 @@ async fn secondary_host_can_replace_or_disable_provenance_formatter_and_anti_loo
         "payload"
     );
 
-    // 3. Disable AntiLoopHook via RuntimeHooks::without_anti_loop() -> 2 identical
-    //    errors produce zero anti-loop S3 nudges.
+    // 3. Disable FailureLoopGuard via RuntimeHooks::without_loop_guard() -> 2 identical
+    //    errors produce zero loop-guard S3 nudges.
     let call_probe = |id: &str| {
         vec![ModelEvent::Message(Message {
             role: Role::Assistant,
@@ -572,10 +572,11 @@ async fn secondary_host_can_replace_or_disable_provenance_formatter_and_anti_loo
         env.options(),
         RuntimeHooks::new()
             .with_tool(Arc::new(FailingProbeTool))
-            .without_anti_loop()
+            .without_loop_guard()
+            .without_error_evidence()
             .without_provenance_formatter(),
     );
-    assert!(!no_loop_session.anti_loop().enabled);
+    assert!(!no_loop_session.loop_guard().enabled);
     no_loop_session
         .run_turn("run probe", CancellationToken::new(), &mut |_| {})
         .await
@@ -583,12 +584,12 @@ async fn secondary_host_can_replace_or_disable_provenance_formatter_and_anti_loo
     for req in provider_no_loop.requests() {
         assert!(
             req.ephemeral_tail.is_empty(),
-            "disabled anti-loop must emit no S3 items: {:?}",
+            "disabled loop guard must emit no S3 items: {:?}",
             req.ephemeral_tail
         );
     }
 
-    // 4. Customize AntiLoopConfig (error_threshold = 3) -> silent at 2 errors,
+    // 4. Customize FailureLoopConfig (error_threshold = 3) -> silent at 2 errors,
     //    fires at 3 errors.
     let provider_custom_loop = Arc::new(ScriptedProvider::new(vec![
         call_probe("k1"),
@@ -603,9 +604,10 @@ async fn secondary_host_can_replace_or_disable_provenance_formatter_and_anti_loo
         env.options(),
         RuntimeHooks::new()
             .with_tool(Arc::new(FailingProbeTool))
-            .with_anti_loop(AntiLoopConfig::default().with_error_threshold(3)),
+            .without_error_evidence()
+            .with_loop_guard(FailureLoopConfig::default().with_error_threshold(3)),
     );
-    assert_eq!(custom_loop_session.anti_loop().error_threshold, 3);
+    assert_eq!(custom_loop_session.loop_guard().error_threshold, 3);
     custom_loop_session
         .run_turn("run custom probe", CancellationToken::new(), &mut |_| {})
         .await
@@ -618,7 +620,7 @@ async fn secondary_host_can_replace_or_disable_provenance_formatter_and_anti_loo
     assert!(nudge.contains("3 consecutive times"), "{nudge}");
     assert!(
         nudge.starts_with(
-            "[context-item source=\"runtime:anti_loop\" trust=\"trusted\" kind=\"anti_loop\"]\n"
+            "[context-item source=\"runtime:loop_guard\" trust=\"trusted\" kind=\"loop_guard\"]\n"
         ),
         "{nudge}"
     );

@@ -75,7 +75,7 @@ fn active_plan_allows_read_only_and_meta_tools() {
     );
     for tool in ["enter_plan_mode", "skill", "tool_search"] {
         assert_eq!(
-            policy.evaluate(&request(tool, json!({}), false)),
+            policy.evaluate(&request(tool, json!({}), true)),
             PermissionDecision::allow(),
             "{tool}"
         );
@@ -454,11 +454,30 @@ fn active_plan_uses_annotations_for_custom_tools() {
         PermissionDecision::Deny { .. }
     ));
 
-    let read_only = request("inspect_state", json!({}), false).with_annotations(ToolAnnotations {
+    let read_only = request("inspect_state", json!({}), true).with_annotations(ToolAnnotations {
         read_only_hint: true,
         ..ToolAnnotations::default()
     });
     assert_eq!(policy.evaluate(&read_only), PermissionDecision::allow());
+
+    let hint_only = request("inspect_state", json!({}), false).with_annotations(ToolAnnotations {
+        read_only_hint: true,
+        ..ToolAnnotations::default()
+    });
+    assert!(matches!(
+        policy.evaluate(&hint_only),
+        PermissionDecision::Deny { .. }
+    ));
+
+    let destructive = request("inspect_state", json!({}), true).with_annotations(ToolAnnotations {
+        read_only_hint: true,
+        destructive_hint: true,
+        ..ToolAnnotations::default()
+    });
+    assert!(matches!(
+        policy.evaluate(&destructive),
+        PermissionDecision::Deny { .. }
+    ));
 
     let unannotated = request(
         "custom_mutate",

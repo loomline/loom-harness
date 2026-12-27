@@ -32,7 +32,9 @@ fn permission_rule_toml(rule: &PermissionRule) -> String {
     let (action, reason) = match &rule.decision {
         PermissionDecision::Allow => ("allow", None),
         PermissionDecision::Ask { reason } => ("ask", Some(reason.as_str())),
-        PermissionDecision::Deny { reason } => ("deny", Some(reason.as_str())),
+        PermissionDecision::Deny { reason }
+        | PermissionDecision::UserRejected { reason }
+        | PermissionDecision::TimedOut { reason } => ("deny", Some(reason.as_str())),
     };
     entry.insert(
         "action".to_string(),

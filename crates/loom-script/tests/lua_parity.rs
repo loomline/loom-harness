@@ -95,6 +95,7 @@ fn tool_payload(name: &str) -> ToolCallPayload {
         namespace: None,
         exposure: ToolExposure::Direct,
         annotations: ToolAnnotations::default(),
+        read_only: false,
     }
 }
 

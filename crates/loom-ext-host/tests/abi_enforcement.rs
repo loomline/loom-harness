@@ -105,6 +105,7 @@ fn tool_payload() -> ToolCallPayload {
         namespace: None,
         exposure: loom_core::ToolExposure::Direct,
         annotations: loom_core::ToolAnnotations::default(),
+        read_only: false,
     }
 }
 

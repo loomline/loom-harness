@@ -92,6 +92,7 @@ fn make_tool_payload(name: &str, cancel: CancellationToken) -> ToolCallPayload {
         namespace: Some("conf".to_string()),
         exposure: ToolExposure::Direct,
         annotations: ToolAnnotations::default(),
+        read_only: false,
     }
 }
 
@@ -199,6 +200,7 @@ pub async fn run_hook_and_middleware_conformance(
         "conformance_rewrite",
         "typed_deny",
         "typed_ask",
+        "typed_unavailable",
         "abort_me",
     ] {
         let mut payload = make_tool_payload(tool_name, CancellationToken::new());

@@ -541,6 +541,22 @@ impl RuntimeSession {
                 )
                 .with_retryable(false)),
             ),
+            PermissionDecision::UserRejected { reason } => (
+                "user_rejected",
+                Err(LoomError::new(
+                    ErrorKind::UserRejected,
+                    format!("privileged action `{action_name}` rejected by user: {reason}"),
+                )
+                .with_retryable(false)),
+            ),
+            PermissionDecision::TimedOut { reason } => (
+                "timed_out",
+                Err(LoomError::new(
+                    ErrorKind::ApprovalTimeout,
+                    format!("privileged action `{action_name}` approval timed out: {reason}"),
+                )
+                .with_retryable(false)),
+            ),
             PermissionDecision::Ask { reason } => (
                 "ask_unbrokered_denied",
                 Err(LoomError::new(

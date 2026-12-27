@@ -393,7 +393,10 @@ impl PlanModeState {
         if request.tool_name == "exit_plan_mode" {
             return PermissionDecision::ask("approve plan before leaving plan mode");
         }
-        if request.is_read_only || request.annotations.read_only_hint {
+        if request.is_read_only
+            && request.annotations.read_only_hint
+            && !request.annotations.destructive_hint
+        {
             return PermissionDecision::allow();
         }
         if request.annotations.file_edit_hint {

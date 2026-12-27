@@ -306,6 +306,7 @@ impl RuntimeSession {
         }
         self.skill_load_cache.clear();
         self.error_evidence.clear();
+        self.clear_loop_guard();
         self.steer_router.reset();
         let _ = self.model_switch_slot.take();
         self.settled_wake_continuations = 0;

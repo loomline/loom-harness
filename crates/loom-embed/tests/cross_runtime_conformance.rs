@@ -119,6 +119,10 @@ impl Hook for ConformanceHook {
             "typed_ask" => Ok(ToolGate::Ask {
                 reason: "confirm action".to_string(),
             }),
+            "typed_unavailable" => Ok(ToolGate::Unavailable {
+                state: "maintenance".to_string(),
+                reason: "read-only window".to_string(),
+            }),
             "abort_me" => Ok(ToolGate::AbortRun {
                 reason: "fatal policy abort".to_string(),
             }),
@@ -142,7 +146,9 @@ impl Hook for ConformanceHook {
                 let replaced = ToolResult {
                     content: vec![ContentBlock::text("sanitized")],
                     is_error: false,
+                    synthetic: false,
                     error: None,
+                    failure: None,
                     structured_output: None,
                 };
                 *result = replaced.clone();
@@ -327,7 +333,9 @@ impl Middleware for ConformanceMiddleware {
             "mw_short_circuit" => ToolResult {
                 content: vec![ContentBlock::text("cached-result")],
                 is_error: false,
+                synthetic: false,
                 error: None,
+                failure: None,
                 structured_output: None,
             },
             "mw_error" => {
@@ -476,6 +484,8 @@ loom.on("before_tool_call", function(event)
         return { action = "deny_to_model", reason = "nope" }
     elseif event.tool_name == "typed_ask" then
         return { action = "ask", reason = "confirm action" }
+    elseif event.tool_name == "typed_unavailable" then
+        return { action = "unavailable", state = "maintenance", reason = "read-only window" }
     elseif event.tool_name == "abort_me" then
         return { action = "abort_run", reason = "fatal policy abort" }
     elseif event.tool_name == "malformed_tool_before" then
@@ -827,6 +837,7 @@ async fn native_lua_and_rpc_conformance_matrix_is_byte_identical() {
         namespace: None,
         exposure: loom_core::ToolExposure::Direct,
         annotations: loom_core::ToolAnnotations::default(),
+        read_only: false,
     };
     assert!(lua_hook.before_tool_call(&mut make_probe()).await.is_err());
     assert!(rpc_hook.before_tool_call(&mut make_probe()).await.is_err());

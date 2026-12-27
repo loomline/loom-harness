@@ -259,6 +259,22 @@ pub(crate) async fn assemble_model_request(
                 Either::Left((Ok(PermissionDecision::Deny { reason }), _)) => {
                     Err(model_call_denied(&reason))
                 }
+                Either::Left((Ok(PermissionDecision::UserRejected { reason }), _)) => {
+                    Err(LoomError::new(
+                        ErrorKind::UserRejected,
+                        format!("model call rejected by user: {reason}"),
+                    )
+                    .with_retryable(false)
+                    .with_phase(ErrorPhase::Setup))
+                }
+                Either::Left((Ok(PermissionDecision::TimedOut { reason }), _)) => {
+                    Err(LoomError::new(
+                        ErrorKind::ApprovalTimeout,
+                        format!("model call approval timed out: {reason}"),
+                    )
+                    .with_retryable(false)
+                    .with_phase(ErrorPhase::Setup))
+                }
                 Either::Left((Ok(PermissionDecision::Ask { reason }), _)) => {
                     Err(model_call_denied(&format!("approval required: {reason}")))
                 }

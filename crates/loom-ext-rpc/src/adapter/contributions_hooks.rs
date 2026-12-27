@@ -237,6 +237,14 @@ impl Hook for RpcAbiHook {
                     .unwrap_or_else(|| "aborted by RPC hook".to_string()),
             });
         }
+        if response.decision == "unavailable" {
+            return Ok(ToolGate::Unavailable {
+                state: "restricted".to_string(),
+                reason: response
+                    .reason
+                    .unwrap_or_else(|| "tool unavailable in current state".to_string()),
+            });
+        }
         match parse_hook_decision(&response.decision, response.reason)? {
             Verdict::Continue => match rewritten_args {
                 Some(arguments) => Ok(ToolGate::Rewrite { arguments }),

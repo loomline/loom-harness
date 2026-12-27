@@ -131,7 +131,11 @@ impl PermissionBroker for ChannelPermissionBroker {
                 Ok(PermissionDecision::Allow) => PermissionDecision::Allow,
                 // A broker cannot bounce an Ask back to the caller; fail closed.
                 Ok(PermissionDecision::Ask { reason }) => PermissionDecision::deny(reason),
-                Ok(decision @ PermissionDecision::Deny { .. }) => decision,
+                Ok(
+                    decision @ (PermissionDecision::Deny { .. }
+                    | PermissionDecision::UserRejected { .. }
+                    | PermissionDecision::TimedOut { .. }),
+                ) => decision,
                 Err(_) => PermissionDecision::deny("approval client disconnected"),
             }
         };
@@ -139,10 +143,10 @@ impl PermissionBroker for ChannelPermissionBroker {
 
         let resolution = match &decision {
             PermissionDecision::Allow => InteractionResolution::approved(),
-            PermissionDecision::Deny { reason } => {
-                InteractionResolution::denied(Some(reason.clone()))
-            }
-            PermissionDecision::Ask { reason } => {
+            PermissionDecision::Deny { reason }
+            | PermissionDecision::UserRejected { reason }
+            | PermissionDecision::TimedOut { reason }
+            | PermissionDecision::Ask { reason } => {
                 InteractionResolution::denied(Some(reason.clone()))
             }
         };

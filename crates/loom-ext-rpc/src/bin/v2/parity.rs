@@ -235,6 +235,9 @@ pub(super) fn handle_parity_hook(shared: &Arc<V2Shared>, id: Value, params: Valu
             }
             let result = match tool {
                 "typed_allow" => json!({ "action": "allow" }),
+                "typed_unavailable" => {
+                    json!({ "action": "unavailable", "state": "maintenance", "reason": "read-only window" })
+                }
                 "abort_me" => json!({ "action": "abort_run", "reason": "fatal policy abort" }),
                 "conformance_rewrite" => {
                     json!({ "action": "rewrite", "arguments": { "rewritten": true, "tool": "conformance_rewrite" } })

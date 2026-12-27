@@ -99,6 +99,16 @@ impl ObservabilityRecord {
                             reason: redact_text(&reason),
                         }
                     }
+                    crate::permission::PermissionDecision::UserRejected { reason } => {
+                        crate::permission::PermissionDecision::UserRejected {
+                            reason: redact_text(&reason),
+                        }
+                    }
+                    crate::permission::PermissionDecision::TimedOut { reason } => {
+                        crate::permission::PermissionDecision::TimedOut {
+                            reason: redact_text(&reason),
+                        }
+                    }
                 };
                 clean.scope = clean.scope.map(redact_grant_scope);
                 Self::ApprovalAudit(clean)

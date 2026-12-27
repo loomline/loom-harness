@@ -30,9 +30,9 @@ use loom_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::anti_loop::PRIORITY_ANTI_LOOP;
 use super::epoch::sha256_hex;
 use super::error_evidence::PRIORITY_ERROR_EVIDENCE;
+use super::loop_guard::PRIORITY_LOOP_GUARD;
 use super::projector::RuntimeRequestProjector;
 use super::provenance::{ProvenanceFormatter, format_unformatted_s2_message};
 use super::s3_compress::{
@@ -479,7 +479,7 @@ fn singleton_dedupe_key(provenance: Option<&MessageProvenance>) -> Option<String
             | "plan_context"
             | "plan"
             | "reminder"
-            | "anti_loop"
+            | "loop_guard"
             | "error_evidence"
     );
     is_singleton.then(|| format!("{}:{}", prov.source, prov.kind))
@@ -495,7 +495,7 @@ pub fn priority_for_provenance(provenance: Option<&MessageProvenance>) -> u8 {
         | "recovery_handle" => ContextItem::PRIORITY_GOAL,
         "error_evidence" => PRIORITY_ERROR_EVIDENCE,
         "plan_context" | "plan" => ContextItem::PRIORITY_PLAN,
-        "anti_loop" => PRIORITY_ANTI_LOOP,
+        "loop_guard" => PRIORITY_LOOP_GUARD,
         "retrieval" | "semantic_memory" | "external_reference" => ContextItem::PRIORITY_RETRIEVAL,
         "reminder" | "extension_reminder" | "nudge" => ContextItem::PRIORITY_REMINDER,
         _ => ContextItem::PRIORITY_DEFAULT,

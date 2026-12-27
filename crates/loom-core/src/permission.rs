@@ -234,8 +234,20 @@ impl PermissionRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PermissionDecision {
     Allow,
-    Ask { reason: String },
-    Deny { reason: String },
+    Ask {
+        reason: String,
+    },
+    Deny {
+        reason: String,
+    },
+    /// Explicit user rejection of an approval or confirmation request.
+    UserRejected {
+        reason: String,
+    },
+    /// Approval deadline elapsed before a response arrived.
+    TimedOut {
+        reason: String,
+    },
 }
 
 impl PermissionDecision {
@@ -253,6 +265,26 @@ impl PermissionDecision {
         Self::Deny {
             reason: reason.into(),
         }
+    }
+
+    pub fn user_rejected(reason: impl Into<String>) -> Self {
+        Self::UserRejected {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn timed_out(reason: impl Into<String>) -> Self {
+        Self::TimedOut {
+            reason: reason.into(),
+        }
+    }
+
+    /// True for any non-executing denial variant (`Deny`, `UserRejected`, or `TimedOut`).
+    pub fn is_denied(&self) -> bool {
+        matches!(
+            self,
+            Self::Deny { .. } | Self::UserRejected { .. } | Self::TimedOut { .. }
+        )
     }
 }
 

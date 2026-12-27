@@ -256,7 +256,7 @@ async fn approval_deny_maps_reason_and_unblocks_tool_as_error() {
     assert!(assistant_text.contains("denied"));
     assert_eq!(
         env.hooks.approvals.lock().unwrap().as_slice(),
-        &[PermissionDecision::deny("not on my watch")]
+        &[PermissionDecision::user_rejected("not on my watch")]
     );
     assert_stored_resolution(
         &env,

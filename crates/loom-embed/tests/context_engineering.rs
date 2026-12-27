@@ -216,7 +216,7 @@ async fn in_memory_embed_host_can_disable_all_optional_context_policies() {
                 .with_request_projector(Arc::new(IdentityRequestProjector))
                 .without_s3_budget()
                 .without_provenance_formatter()
-                .without_anti_loop()
+                .without_loop_guard()
                 .with_context_tools(ContextToolsConfig::disabled()),
         )
         .build_session()

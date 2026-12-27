@@ -461,6 +461,7 @@ async fn fail_open_quarantines_after_three_strikes_while_gate_never_quarantines(
             namespace: None,
             exposure: loom_core::ToolExposure::Direct,
             annotations: loom_core::ToolAnnotations::default(),
+            read_only: false,
         };
         let _ = registry.before_tool_call(&mut payload).await;
     }
@@ -748,6 +749,7 @@ async fn secondary_host_enforces_hook_points_data_plane_caps_and_single_load_rel
         namespace: None,
         exposure: loom_core::ToolExposure::Direct,
         annotations: loom_core::ToolAnnotations::default(),
+        read_only: false,
     };
     assert!(matches!(
         contrib.hook.before_tool_call(&mut payload).await.unwrap(),

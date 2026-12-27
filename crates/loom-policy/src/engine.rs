@@ -371,7 +371,9 @@ pub(crate) fn evaluate_policy(
 
     for rule in rules {
         match &rule.decision {
-            PermissionDecision::Deny { .. } => {
+            PermissionDecision::Deny { .. }
+            | PermissionDecision::UserRejected { .. }
+            | PermissionDecision::TimedOut { .. } => {
                 if rule.matches_in_workspace(request, workspace_root) {
                     pick_higher(&mut best_deny, rule);
                 }

@@ -166,8 +166,18 @@ pub fn intersect_decisions(
     restriction: PermissionDecision,
 ) -> PermissionDecision {
     match (parent, restriction) {
-        (deny @ PermissionDecision::Deny { .. }, _) => deny,
-        (_, deny @ PermissionDecision::Deny { .. }) => deny,
+        (
+            deny @ (PermissionDecision::Deny { .. }
+            | PermissionDecision::UserRejected { .. }
+            | PermissionDecision::TimedOut { .. }),
+            _,
+        ) => deny,
+        (
+            _,
+            deny @ (PermissionDecision::Deny { .. }
+            | PermissionDecision::UserRejected { .. }
+            | PermissionDecision::TimedOut { .. }),
+        ) => deny,
         (ask @ PermissionDecision::Ask { .. }, _) => ask,
         (_, ask @ PermissionDecision::Ask { .. }) => ask,
         (PermissionDecision::Allow, PermissionDecision::Allow) => PermissionDecision::allow(),

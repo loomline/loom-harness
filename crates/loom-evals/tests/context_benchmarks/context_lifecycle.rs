@@ -509,10 +509,10 @@ async fn bench_03_trailing_error_root_cause_preservation_and_fix() {
     );
 }
 
-/// Scenario 4: Tiered `AntiLoopHook` fires after 2 identical error calls and
+/// Scenario 4: Tiered `FailureLoopGuard` fires after 2 identical error calls and
 /// 4 identical non-error calls via advisory S3 nudges with zero history rewrites.
 #[tokio::test]
-async fn bench_04_identical_action_repetition_anti_loop_nudge() {
+async fn bench_04_identical_action_repetition_loop_guard_nudge() {
     // Part A: Error tier (>= 2 repetitions).
     let env_err = BenchEnv::new();
     let observer_err = RecordingObserver::new();
@@ -544,7 +544,7 @@ async fn bench_04_identical_action_repetition_anti_loop_nudge() {
         nudge_err.contains("2 consecutive times"),
         "expected 2-error anti-loop nudge, got: {nudge_err}"
     );
-    assert!(nudge_err.contains("source=\"runtime:anti_loop\""));
+    assert!(nudge_err.contains("source=\"runtime:loop_guard\""));
     assert_eq!(count_non_epoch_prefix_divergences(&reqs_err), 0);
     assert!(reports_err.iter().all(|r| r.context_epoch == 1));
     assert!(

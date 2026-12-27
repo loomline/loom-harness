@@ -13,11 +13,10 @@ pub mod plan_ext;
 pub use abi::{CodingBuiltinExtension, coding_builtin_adapter, coding_builtin_adapter_with_plan};
 pub use plan_ext::{
     ENTER_PLAN_MODE_TOOL, EXIT_PLAN_MODE_TOOL, PLAN_EXTENSION_ID, PLAN_FOOTER_DESCRIPTOR_ID,
-    PLAN_MODE_ACTIVE_CODE, PLAN_MODE_SECTION_ID, PLAN_MODE_SECTION_TITLE,
-    PLAN_REQUEST_CONTEXT_SOURCE, PLAN_REQUIRED_CAPABILITIES, PLAN_STATE_KEY, PLAN_TOOL_NAMES,
-    PlanAbiCommand, PlanBeforeToolCallHook, PlanExtShared, PlanExtension,
-    PlanInputAdmissionPredicate, PlanRequestContextHook, PlanRpcHandler, PlanSystemPromptHook,
-    PlanToolLoadoutHook, WRITE_PLAN_TOOL, is_plan_tool, plan_ui_document,
+    PLAN_MODE_ACTIVE_CODE, PLAN_REQUEST_CONTEXT_SOURCE, PLAN_REQUIRED_CAPABILITIES, PLAN_STATE_KEY,
+    PLAN_TOOL_NAMES, PlanAbiCommand, PlanBeforeToolCallHook, PlanExtShared, PlanExtension,
+    PlanInputAdmissionPredicate, PlanRequestContextHook, PlanRpcHandler, WRITE_PLAN_TOOL,
+    is_plan_tool, plan_ui_document,
 };
 
 pub(crate) const BUILTIN_SOURCE: &str = "builtin";

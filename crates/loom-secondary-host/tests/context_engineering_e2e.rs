@@ -13,8 +13,8 @@ use loom_core::{
     ToolContext, ToolResult, Toolkit, Usage,
 };
 use loom_runtime::{
-    AntiLoopConfig, CompactionSettings, ContextHandleRef, ContextReport, ContextReportObserver,
-    ContextToolsConfig, HandleAccessPolicy, ProvenanceFormatter, RuntimeHooks, S3BudgetConfig,
+    CompactionSettings, ContextHandleRef, ContextReport, ContextReportObserver, ContextToolsConfig,
+    FailureLoopConfig, HandleAccessPolicy, ProvenanceFormatter, RuntimeHooks, S3BudgetConfig,
     ToolSearchIndex, deterministic_session_cache_key,
 };
 use loom_session::{EntryKind, Summarizer};
@@ -361,11 +361,11 @@ async fn secondary_host_enables_full_context_engineering_stack_without_coding_ag
     assert!(reports[0].s3_estimated_tokens <= 2_000);
     assert!(reports[0].s3_trimmed_count >= 1);
 
-    // 4. AntiLoopHook emitted an S3 nudge after 2 identical failing calls.
+    // 4. FailureLoopGuard emitted an S3 nudge after 2 identical failing calls.
     let s3_3 = s3_joined(&reqs[3].ephemeral_tail);
     assert!(
-        s3_3.contains("2 consecutive times") && s3_3.contains("source=\"runtime:anti_loop\""),
-        "expected anti-loop nudge on request 3, got: {s3_3}"
+        s3_3.contains("2 consecutive times") && s3_3.contains("source=\"runtime:loop_guard\""),
+        "expected loop-guard nudge on request 3, got: {s3_3}"
     );
 
     // 5. ContextReportObserver captured every request with stable epoch & no divergence.
@@ -443,7 +443,7 @@ async fn secondary_host_replaces_every_optional_context_policy_without_coding_ag
             ContextToolsConfig::enabled().with_handle_access_policy(allow_blobs_only),
         )
         .with_s3_budget(S3BudgetConfig::new(220, 80))
-        .with_anti_loop(AntiLoopConfig::default().with_error_threshold(3));
+        .with_loop_guard(FailureLoopConfig::default().with_error_threshold(3));
 
     let mut session = env.start(
         config,
@@ -567,7 +567,7 @@ async fn secondary_host_disables_every_optional_context_policy_cleanly() {
         .with_session_compaction(false)
         .without_s3_budget()
         .without_provenance_formatter()
-        .without_anti_loop()
+        .without_loop_guard()
         .with_context_tools(ContextToolsConfig::disabled());
 
     let options = env.options().with_summarizer(Arc::new(StubSummarizer {
@@ -576,7 +576,7 @@ async fn secondary_host_disables_every_optional_context_policy_cleanly() {
     let mut session = env.start(config, "host-model", Some(provider.clone()), options, hooks);
     assert!(!session.s3_budget().enabled);
     assert!(session.provenance_formatter().is_none());
-    assert!(!session.anti_loop().enabled);
+    assert!(!session.loop_guard().enabled);
     assert!(
         !session
             .toolkit()

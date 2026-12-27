@@ -171,6 +171,7 @@ fn shared_middleware_decisions_and_tool_payload_roundtrip() {
         namespace: Some("docs".to_string()),
         exposure: ToolExposure::Direct,
         annotations: ToolAnnotations::default(),
+        read_only: false,
     };
     let wire = WireToolCallPayload::from_payload(&payload, None);
     let json = serde_json::to_value(&wire).unwrap();

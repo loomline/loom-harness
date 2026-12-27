@@ -12,6 +12,7 @@ pub mod build;
 mod capture;
 pub mod commands;
 pub mod compaction;
+mod context_controls;
 pub mod erasure;
 pub mod extensions;
 pub(crate) mod extensions_load;
@@ -52,8 +53,8 @@ use loom_session::{
 use crate::catalog::{ResolvedModel, resolved_thinking, try_build_catalog_with_base};
 use crate::config::RuntimeConfig;
 use crate::context::{
-    AntiLoopConfig, CapabilityHealthSnapshot, ContextReport, ContextReportObserver,
-    EpochSwitchReason, ErrorEvidenceConfig, ErrorEvidenceStore, ProvenanceFormatter,
+    CapabilityHealthSnapshot, ContextReport, ContextReportObserver, EpochSwitchReason,
+    ErrorEvidenceStore, FailureLoopConfig, FailureLoopState, ProvenanceFormatter,
     RuntimeRequestProjector, S3BudgetConfig,
 };
 use crate::execution::{LeasedSessionStore, SharedWriterLease};
@@ -180,7 +181,8 @@ pub struct RuntimeSession {
     pub(crate) request_projector: Arc<RuntimeRequestProjector>,
     pub(crate) s3_budget: Arc<Mutex<S3BudgetConfig>>,
     pub(crate) provenance_formatter: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,
-    pub(crate) anti_loop: Arc<Mutex<AntiLoopConfig>>,
+    pub(crate) loop_guard: Arc<Mutex<FailureLoopConfig>>,
+    pub(crate) loop_guard_state: Arc<Mutex<FailureLoopState>>,
     pub(crate) error_evidence: ErrorEvidenceStore,
     pub(crate) capability_health: Arc<Mutex<CapabilityHealthSnapshot>>,
     pub(crate) prompt_capture: PromptCapture,
@@ -532,7 +534,8 @@ impl RuntimeSession {
             ));
         }
         let s3_budget = Arc::new(Mutex::new(hooks.s3_budget));
-        let anti_loop = Arc::new(Mutex::new(hooks.anti_loop));
+        let loop_guard = Arc::new(Mutex::new(hooks.loop_guard));
+        let loop_guard_state = Arc::new(Mutex::new(FailureLoopState::new()));
         let error_evidence = ErrorEvidenceStore::new(hooks.error_evidence);
         let capability_health = Arc::new(Mutex::new(CapabilityHealthSnapshot::new()));
         let permission_broker = hooks.permission_broker.clone();
@@ -608,7 +611,8 @@ impl RuntimeSession {
             request_projector,
             s3_budget,
             provenance_formatter,
-            anti_loop,
+            loop_guard,
+            loop_guard_state,
             error_evidence,
             capability_health,
             prompt_capture: PromptCapture::new(),
@@ -982,36 +986,6 @@ impl RuntimeSession {
             .provenance_formatter
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = formatter;
-    }
-
-    /// Current [`AntiLoopConfig`] for the runtime anti-loop S3 contributor.
-    pub fn anti_loop(&self) -> AntiLoopConfig {
-        *self.anti_loop.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Update the [`AntiLoopConfig`] enforced on subsequent model requests
-    /// (pass [`AntiLoopConfig::disabled`] to disable anti-loop nudges).
-    pub fn set_anti_loop(&self, config: AntiLoopConfig) {
-        *self.anti_loop.lock().unwrap_or_else(|e| e.into_inner()) = config;
-    }
-
-    pub fn error_evidence(&self) -> ErrorEvidenceConfig {
-        self.error_evidence.config()
-    }
-
-    pub fn set_error_evidence(&self, config: ErrorEvidenceConfig) {
-        self.error_evidence.set_config(config);
-    }
-
-    pub fn error_evidence_store(&self) -> &ErrorEvidenceStore {
-        &self.error_evidence
-    }
-
-    pub fn capability_health_snapshot(&self) -> CapabilityHealthSnapshot {
-        self.capability_health
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
     }
 
     pub fn context_usage(&self) -> Result<Option<ContextUsage>, LoomError> {

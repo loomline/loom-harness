@@ -20,6 +20,7 @@ pub(super) fn failure_record_for_error(
     let origin = match error.phase {
         Some(ErrorPhase::Transport) | Some(ErrorPhase::Stream) => FailureOrigin::Provider,
         Some(ErrorPhase::Tool) => FailureOrigin::Tool,
+        Some(ErrorPhase::Hook) | Some(ErrorPhase::Middleware) => FailureOrigin::Harness,
         Some(ErrorPhase::Session) => FailureOrigin::Session,
         Some(ErrorPhase::Policy) => FailureOrigin::Policy,
         Some(ErrorPhase::Protocol) => FailureOrigin::Protocol,
@@ -43,6 +44,17 @@ pub(super) fn failure_record_for_error(
     let disposition = match error.kind {
         ErrorKind::ContextOverflow => ErrorDisposition::CompactAndRetry,
         ErrorKind::Auth | ErrorKind::QuotaExhausted => ErrorDisposition::AskUser,
+        ErrorKind::Permission
+            if error.phase == Some(ErrorPhase::Hook)
+                && error
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("code"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("tool_gate_abort") =>
+        {
+            ErrorDisposition::AbortTurn
+        }
         ErrorKind::Permission
         | ErrorKind::PolicyUnavailable
         | ErrorKind::ApprovalTimeout

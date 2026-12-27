@@ -31,7 +31,7 @@ pub fn map_loom_error(error: LoomError, default_code: i64) -> RpcError {
         match error.kind {
             ErrorKind::UnsupportedMedia => error_codes::UNSUPPORTED_MEDIA,
             ErrorKind::Cancelled => error_codes::CANCELLED,
-            ErrorKind::Timeout => error_codes::TIMED_OUT,
+            ErrorKind::Timeout | ErrorKind::ApprovalTimeout => error_codes::TIMED_OUT,
             ErrorKind::InvalidRequest => error_codes::INVALID_PARAMS,
             ErrorKind::Conflict => error_codes::CONFLICT,
             _ => default_code,

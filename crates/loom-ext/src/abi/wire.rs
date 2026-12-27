@@ -197,6 +197,8 @@ pub struct WireToolCallPayload {
     pub namespace: Option<String>,
     pub exposure: ToolExposure,
     pub annotations: ToolAnnotations,
+    #[serde(default)]
+    pub read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<ToolResult>,
 }
@@ -212,6 +214,7 @@ impl WireToolCallPayload {
             namespace: call.namespace.clone(),
             exposure: call.exposure,
             annotations: call.annotations.clone(),
+            read_only: call.read_only,
             result,
         }
     }

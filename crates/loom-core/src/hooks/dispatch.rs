@@ -279,6 +279,10 @@ impl HookRegistry {
     {
         let cancel = call.cancel.clone();
         let plan = self.inner.snapshot();
+        // Defer `ToolGate::Ask` so later hooks (for example loop-guard
+        // escalations returning `DenyToModel`, `Unavailable`, `AbortRun`, or
+        // an error) cannot be silently masked by an earlier `Ask`.
+        let mut pending_ask: Option<String> = None;
         for entry in plan.iter() {
             if !self.should_dispatch(entry, HookPoint::ToolBefore) {
                 continue;
@@ -305,14 +309,31 @@ impl HookRegistry {
                             None,
                         );
                     }
+                    ToolGate::Ask { reason } => {
+                        self.inner.lock_audit().record_audit(
+                            HookPoint::ToolBefore,
+                            &entry.registration.name,
+                            "ask",
+                            Some(reason.clone()),
+                            None,
+                        );
+                        pending_ask = match pending_ask {
+                            Some(existing) => Some(format!("{existing}; {reason}")),
+                            None => Some(reason),
+                        };
+                    }
                     decision => {
                         let (tag, reason) = match &decision {
                             ToolGate::DenyToModel { reason } => {
                                 ("deny_to_model", Some(reason.clone()))
                             }
-                            ToolGate::Ask { reason } => ("ask", Some(reason.clone())),
+                            ToolGate::Unavailable { state, reason } => {
+                                ("unavailable", Some(format!("{state}: {reason}")))
+                            }
                             ToolGate::AbortRun { reason } => ("abort_run", Some(reason.clone())),
-                            _ => unreachable!(),
+                            ToolGate::Allow | ToolGate::Rewrite { .. } | ToolGate::Ask { .. } => {
+                                unreachable!("handled above")
+                            }
                         };
                         self.inner.lock_audit().record_audit(
                             HookPoint::ToolBefore,
@@ -325,6 +346,9 @@ impl HookRegistry {
                     }
                 }
             }
+        }
+        if let Some(reason) = pending_ask {
+            return Ok(ToolGate::Ask { reason });
         }
         Ok(ToolGate::Allow)
     }
