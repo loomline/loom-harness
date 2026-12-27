@@ -1,3 +1,5 @@
+#![cfg(feature = "app-server")]
+
 mod session_support;
 
 use std::sync::Arc;
