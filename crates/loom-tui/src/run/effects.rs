@@ -21,6 +21,7 @@ pub(crate) async fn open_session(
     client: &AppClient,
     target: &SessionTarget,
 ) -> Result<OpenedSession, ClientError> {
+    let read_only = matches!(target, SessionTarget::ReadOnly(_));
     let subscribed = match target {
         SessionTarget::New { model } => {
             let created = client.session_create(model.clone()).await?;
@@ -48,7 +49,7 @@ pub(crate) async fn open_session(
     let snapshot = subscribed.snapshot;
     let session_id = snapshot.session_id.clone();
     let capabilities = client.server_capabilities().unwrap_or_default();
-    let commands = if capabilities.supports_method(methods::COMMAND_LIST) {
+    let commands = if !read_only && capabilities.supports_method(methods::COMMAND_LIST) {
         client
             .command_list(&session_id)
             .await
@@ -57,7 +58,7 @@ pub(crate) async fn open_session(
     } else {
         Vec::new()
     };
-    let models = if capabilities.supports_method(methods::MODEL_LIST) {
+    let models = if !read_only && capabilities.supports_method(methods::MODEL_LIST) {
         client
             .model_list(Some(&session_id))
             .await
@@ -658,5 +659,76 @@ mod tests {
 
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn open_session_read_only_only_calls_session_read() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let server = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(read);
+            while let Ok(Some(frame)) = read_frame(&mut reader, 1024 * 1024).await {
+                let req: Value = serde_json::from_slice(&frame).unwrap();
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap().to_string();
+                let _ = seen_tx.send(method.clone());
+                let result = match method.as_str() {
+                    methods::INITIALIZE => json!({
+                        "server_info": {"name": "mock", "version": "0.1.0"},
+                        "protocol_version": 1,
+                        "capabilities": {
+                            "methods": [
+                                methods::SESSION_READ,
+                                methods::COMMAND_LIST,
+                                methods::MODEL_LIST
+                            ]
+                        }
+                    }),
+                    methods::SESSION_READ => json!({
+                        "snapshot": {
+                            "session_id": "cold-1",
+                            "log_epoch": 0,
+                            "seq": 0,
+                            "status": "idle",
+                            "info": {},
+                            "messages": [],
+                            "pending_interactions": []
+                        }
+                    }),
+                    methods::COMMAND_LIST => json!({ "commands": [] }),
+                    methods::MODEL_LIST => json!({ "models": [] }),
+                    _ => json!({}),
+                };
+                let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                write_frame(&mut write, &serde_json::to_string(&resp).unwrap())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let (client, _events) = connect_stream(client_io, ClientConfig::new("tui-test", "0.1.0"))
+            .await
+            .unwrap();
+        client.initialize().await.unwrap();
+        let opened = open_session(&client, &SessionTarget::ReadOnly("cold-1".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(opened.session_id, "cold-1");
+        assert!(opened.commands.is_empty());
+        assert!(opened.models.is_empty());
+
+        drop(client);
+        server.abort();
+        let _ = server.await;
+        let mut methods_called = Vec::new();
+        while let Ok(method) = seen_rx.try_recv() {
+            methods_called.push(method);
+        }
+        assert_eq!(
+            methods_called,
+            vec![methods::INITIALIZE, methods::SESSION_READ],
+            "read-only open must not call command/list or model/list"
+        );
     }
 }
