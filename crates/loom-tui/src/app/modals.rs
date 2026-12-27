@@ -491,14 +491,14 @@ fn format_structured_approval_args(arguments: &serde_json::Value) -> Option<Vec<
             if item.contains_key("new_string") && item.contains_key("new_text") {
                 return None;
             }
-            let old = item
-                .get("old_string")
-                .or_else(|| item.get("old_text"))
-                .and_then(serde_json::Value::as_str);
-            let new = item
-                .get("new_string")
-                .or_else(|| item.get("new_text"))
-                .and_then(serde_json::Value::as_str);
+            let old = match item.get("old_string").or_else(|| item.get("old_text")) {
+                None => None,
+                Some(v) => Some(v.as_str()?),
+            };
+            let new = match item.get("new_string").or_else(|| item.get("new_text")) {
+                None => None,
+                Some(v) => Some(v.as_str()?),
+            };
             if old.is_none() && new.is_none() {
                 return None;
             }
@@ -543,14 +543,14 @@ fn format_structured_approval_args(arguments: &serde_json::Value) -> Option<Vec<
             None => None,
             Some(v) => Some(v.as_str()?),
         };
-        let old = obj
-            .get("old_string")
-            .or_else(|| obj.get("old_text"))
-            .and_then(serde_json::Value::as_str);
-        let new = obj
-            .get("new_string")
-            .or_else(|| obj.get("new_text"))
-            .and_then(serde_json::Value::as_str);
+        let old = match obj.get("old_string").or_else(|| obj.get("old_text")) {
+            None => None,
+            Some(v) => Some(v.as_str()?),
+        };
+        let new = match obj.get("new_string").or_else(|| obj.get("new_text")) {
+            None => None,
+            Some(v) => Some(v.as_str()?),
+        };
         let mut out = Vec::new();
         if let Some(p) = path {
             out.push(format!("path: {p}"));

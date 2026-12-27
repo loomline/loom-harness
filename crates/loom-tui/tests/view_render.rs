@@ -911,6 +911,16 @@ fn approval_modal_falls_back_to_json_when_extra_or_shadowed_fields_exist() {
             json!({"plan": "safe", "content": "hidden"}),
             vec!["hidden"],
         ),
+        (
+            "edit",
+            json!({"path": "a.rs", "old_string": "a", "new_string": 123}),
+            vec!["123"],
+        ),
+        (
+            "edit",
+            json!({"path": "a.rs", "edits": [{"old_string": "a", "new_string": {"nested": "x"}}]}),
+            vec!["nested"],
+        ),
     ];
 
     for (tool_name, arguments, must_contain) in extra_cases {
