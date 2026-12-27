@@ -59,6 +59,12 @@ pub trait ExtensionFacet: Send {
         Vec::new()
     }
 
+    /// Drains client-visible extension content entries appended since the
+    /// previous call as `(message_id, message)` pairs.
+    fn take_extension_content_updates(&mut self) -> Vec<(String, loom_core::Message)> {
+        Vec::new()
+    }
+
     /// Dispatches a dynamic namespaced extension RPC (`ext/<id>/<method>`).
     async fn call_extension_rpc(
         &mut self,

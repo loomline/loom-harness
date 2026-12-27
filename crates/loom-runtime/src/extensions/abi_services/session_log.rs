@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
-use loom_core::{ContentBlock, ContextTrust, LoomError, MessageProvenance};
+use loom_core::{ContentBlock, ContextTrust, LoomError, Message, MessageProvenance, Role};
 use loom_ext::abi::{
     SERVICE_SESSION_LOG, SESSION_READ, SESSION_WRITE, STATE_WRITE, ServiceCall, ServiceError,
     ServiceHandler,
@@ -21,6 +21,7 @@ type WakerFn = Arc<dyn Fn() + Send + Sync>;
 pub struct RuntimeSessionLogService {
     store: Arc<dyn SessionStore>,
     state_updates: Mutex<Vec<(String, ExtensionStateSnapshot)>>,
+    content_updates: Mutex<Vec<(String, String, Message)>>,
     waker: RwLock<Option<WakerFn>>,
 }
 
@@ -29,6 +30,7 @@ impl RuntimeSessionLogService {
         Self {
             store,
             state_updates: Mutex::new(Vec::new()),
+            content_updates: Mutex::new(Vec::new()),
             waker: RwLock::new(None),
         }
     }
@@ -61,6 +63,42 @@ impl RuntimeSessionLogService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(sid, _)| sid != session_id);
+    }
+
+    /// Drains queued client-visible extension content updates (`user_only` /
+    /// `both`) for `session_id`, preserving FIFO order.
+    pub fn take_content_updates_for_session(&self, session_id: &str) -> Vec<(String, Message)> {
+        let mut queue = self
+            .content_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut taken = Vec::new();
+        let mut remaining = Vec::with_capacity(queue.len());
+        for item in queue.drain(..) {
+            if item.0 == session_id {
+                taken.push((item.1, item.2));
+            } else {
+                remaining.push(item);
+            }
+        }
+        *queue = remaining;
+        taken
+    }
+
+    /// Clears queued content updates belonging only to `session_id`.
+    pub fn clear_content_updates_for_session(&self, session_id: &str) {
+        self.content_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(sid, _, _)| sid != session_id);
+    }
+
+    /// Clears all queued content updates.
+    pub fn clear_content_updates(&self) {
+        self.content_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     fn notify_waker(&self) {
@@ -137,6 +175,11 @@ impl RuntimeSessionLogService {
             kind,
         };
 
+        let live_message = matches!(
+            visibility,
+            ExtensionContentVisibility::UserOnly | ExtensionContentVisibility::Both
+        )
+        .then(|| Message::new(Role::User, content.clone()).with_provenance(provenance.clone()));
         let entry = loom_session::append_extension_content(
             self.store.as_ref(),
             &call.scope.session_id,
@@ -147,6 +190,13 @@ impl RuntimeSessionLogService {
             content,
         )
         .map_err(map_loom_error)?;
+        if let Some(message) = live_message {
+            self.content_updates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((call.scope.session_id.clone(), entry.id.clone(), message));
+            self.notify_waker();
+        }
         Ok(json!({ "entry_id": entry.id }))
     }
 

@@ -25,9 +25,9 @@ use crate::server::Outbound;
 
 pub use snapshot::resolve_stale_pending;
 pub(crate) use snapshot::{
-    emit_extension_state_updates_locked, emit_themes_if_changed_locked,
-    emit_ui_descriptor_updates_locked, emit_ui_resources_locked, extension_state_snapshots,
-    normalize_ui_state,
+    emit_extension_content_updates_locked, emit_extension_state_updates_locked,
+    emit_themes_if_changed_locked, emit_ui_descriptor_updates_locked, emit_ui_resources_locked,
+    extension_state_snapshots, normalize_ui_state,
 };
 pub use state::{
     ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeState, TurnPauseGuard,

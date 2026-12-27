@@ -411,3 +411,63 @@ async fn visible_extension_input_wake_input_emits_user_message_once() {
         ]
     );
 }
+
+#[tokio::test]
+async fn live_extension_content_update_emits_message_events_without_reload() {
+    let (mut client, _handle, env) = spawn_support_server();
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let prov = loom_core::MessageProvenance {
+        source: "extension:demo".to_string(),
+        trust: loom_core::ContextTrust::Untrusted,
+        kind: "note".to_string(),
+    };
+    let entry = loom_session::append_extension_content(
+        &env.store(),
+        &session_id,
+        "demo",
+        "note",
+        loom_session::ExtensionContentVisibility::UserOnly,
+        prov.clone(),
+        vec![loom_core::ContentBlock::text("live extension note")],
+    )
+    .unwrap();
+    let msg = loom_core::Message::new(
+        loom_core::Role::User,
+        vec![loom_core::ContentBlock::text("live extension note")],
+    )
+    .with_provenance(prov.clone());
+    env.hooks
+        .queue_extension_content_update(entry.id.clone(), msg);
+
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), client.next_event())
+        .await
+        .expect("message_start before timeout");
+    let second = tokio::time::timeout(std::time::Duration::from_secs(2), client.next_event())
+        .await
+        .expect("message_end before timeout");
+    assert!(matches!(
+        &first.event,
+        SessionEvent::MessageStart {
+            message_id,
+            role: loom_core::Role::User,
+            ..
+        } if message_id == &entry.id
+    ));
+    assert!(matches!(
+        &second.event,
+        SessionEvent::MessageEnd {
+            message_id,
+            message,
+            ..
+        } if message_id == &entry.id
+            && message.provenance.as_ref() == Some(&prov)
+            && text_of(message).as_deref() == Some("live extension note")
+    ));
+
+    let loaded = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(snapshot_texts(&loaded), vec!["live extension note"]);
+}

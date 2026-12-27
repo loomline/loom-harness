@@ -123,6 +123,8 @@ impl RuntimeExtensionController {
             .clear_control_requests_for_session(session_id);
         self.model_control.clear_session(session_id);
         self.session_log.clear_state_updates_for_session(session_id);
+        self.session_log
+            .clear_content_updates_for_session(session_id);
         self.timer.cancel_session(session_id);
         self.tool_registry.clear_session(session_id);
         self.ui.clear_session(session_id);

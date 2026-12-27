@@ -439,6 +439,12 @@ async fn killed_session_rejects_mutations_and_allows_reads() {
             methods::SESSION_SWITCH_LEAF,
             json!({"session_id": killed_id, "entry_id": "e1"}),
         ),
+        (
+            methods::COMMAND_RUN,
+            json!({"session_id": killed_id, "name": "help", "arguments": ""}),
+        ),
+        (methods::EXTENSION_RELOAD, json!({"session_id": killed_id})),
+        (methods::RESOURCE_RELOAD, json!({"session_id": killed_id})),
     ] {
         let err = client.call_err(method, params).await;
         assert_eq!(err["code"], -32003, "expected INVALID_STATE for {method}");

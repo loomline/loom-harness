@@ -765,4 +765,204 @@ mod custom_and_structured_tests {
         };
         assert_eq!(result.structured_output, Some(json!({"rows": [1, 2, 3]})));
     }
+
+    #[test]
+    fn oversized_structured_output_is_dropped_from_wire_preview() {
+        let huge_payload = "s".repeat(5 * 1024 * 1024);
+        let mut result = ToolResult::text("summary");
+        result.structured_output = Some(json!({ "data": huge_payload }));
+        let mut translator = translator();
+        let events = translator.translate(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "c-big-so".to_string(),
+            tool_name: "query".to_string(),
+            result,
+            is_error: false,
+        });
+        let SessionEvent::ToolEnd { result, .. } = &events[0] else {
+            panic!("expected tool_end");
+        };
+        assert!(
+            result.structured_output.is_none(),
+            "oversized structured_output must be omitted from wire preview"
+        );
+        assert!(
+            serialize_wire_len(&events[0]) < loom_protocol::DEFAULT_MAX_FRAME_BYTES,
+            "serialized tool_end with huge structured_output exceeded frame limit: {}",
+            serialize_wire_len(&events[0])
+        );
+        assert!(result.content.iter().any(|block| matches!(
+            block,
+            ContentBlock::Text { text } if text.contains("structured_output omitted")
+        )));
+    }
+
+    #[test]
+    fn many_large_tool_blocks_respect_aggregate_wire_budget() {
+        let blocks: Vec<ContentBlock> = (0..100)
+            .map(|i| ContentBlock::text(format!("block-{i}:{}", "z".repeat(60 * 1024))))
+            .collect();
+        let result = ToolResult {
+            content: blocks.clone(),
+            is_error: false,
+            error: None,
+            structured_output: None,
+        };
+        let mut translator = translator();
+        let tool_end = translator.translate(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "c-many".to_string(),
+            tool_name: "read".to_string(),
+            result,
+            is_error: false,
+        });
+        let tool_end_len = serialize_wire_len(&tool_end[0]);
+        assert!(
+            tool_end_len < loom_protocol::DEFAULT_MAX_FRAME_BYTES / 2,
+            "tool_end with 100 large blocks exceeded safe budget: {tool_end_len}"
+        );
+
+        let message_end = translator.translate(&AgentEvent::MessageEnd {
+            message: Message::tool_results(vec![ContentBlock::tool_result(
+                "c-many",
+                Some("read".to_string()),
+                blocks,
+                false,
+            )]),
+        });
+        let msg_end_len = serialize_wire_len(&message_end[0]);
+        assert!(
+            msg_end_len < loom_protocol::DEFAULT_MAX_FRAME_BYTES / 2,
+            "message_end with 100 large blocks exceeded safe budget: {msg_end_len}"
+        );
+    }
+
+    #[test]
+    fn hook_injected_user_messages_are_emitted_without_duplicating_prompt_or_steer() {
+        let prov = loom_core::MessageProvenance {
+            source: "hook:guard".to_string(),
+            trust: loom_core::ContextTrust::Trusted,
+            kind: "reminder".to_string(),
+        };
+        let mut translator = Translator::new("t1".into(), Arc::new(AtomicUsize::new(0)));
+        translator.translate(&AgentEvent::TurnStart { turn: 1 });
+
+        let initial = Message::user("initial user prompt");
+        assert!(
+            translator
+                .translate(&AgentEvent::MessageStart {
+                    message: initial.clone(),
+                })
+                .is_empty()
+        );
+        assert!(
+            translator
+                .translate(&AgentEvent::MessageEnd { message: initial })
+                .is_empty(),
+            "turn 1 initial prompt must stay filtered"
+        );
+
+        translator.translate(&AgentEvent::MessageStart {
+            message: Message::assistant(vec![]),
+        });
+        translator.translate(&AgentEvent::MessageEnd {
+            message: Message::assistant_text("first answer"),
+        });
+
+        let turn_end_injected = Message::user("check constraints").with_provenance(prov.clone());
+        let start = translator.translate(&AgentEvent::MessageStart {
+            message: turn_end_injected.clone(),
+        });
+        let end = translator.translate(&AgentEvent::MessageEnd {
+            message: turn_end_injected,
+        });
+        assert!(
+            matches!(
+                start.as_slice(),
+                [SessionEvent::MessageStart {
+                    role: Role::User,
+                    ..
+                }]
+            ),
+            "on_turn_end user message_start must be emitted: {start:?}"
+        );
+        assert!(
+            matches!(
+                end.as_slice(),
+                [SessionEvent::MessageEnd { message, .. }]
+                    if message.role == Role::User && message.provenance.as_ref() == Some(&prov)
+            ),
+            "on_turn_end user message_end must be emitted: {end:?}"
+        );
+
+        translator.translate(&AgentEvent::TurnEnd { turn: 1 });
+        let before_settle_injected =
+            Message::user("before settle check").with_provenance(prov.clone());
+        let settle_start = translator.translate(&AgentEvent::MessageStart {
+            message: before_settle_injected.clone(),
+        });
+        let settle_end = translator.translate(&AgentEvent::MessageEnd {
+            message: before_settle_injected,
+        });
+        assert!(
+            settle_start.iter().any(|e| matches!(
+                e,
+                SessionEvent::MessageStart {
+                    role: Role::User,
+                    ..
+                }
+            )),
+            "before_settle user message_start must be emitted: {settle_start:?}"
+        );
+        assert!(
+            settle_end.iter().any(|e| matches!(
+                e,
+                SessionEvent::MessageEnd { message, .. } if message.role == Role::User
+            )),
+            "before_settle user message_end must be emitted: {settle_end:?}"
+        );
+
+        // Turn 2 pre-assistant steer must remain filtered.
+        translator.translate(&AgentEvent::TurnStart { turn: 2 });
+        let steer = Message::user("user steer");
+        assert!(
+            translator
+                .translate(&AgentEvent::MessageStart {
+                    message: steer.clone(),
+                })
+                .is_empty()
+        );
+        assert!(
+            translator
+                .translate(&AgentEvent::MessageEnd { message: steer })
+                .is_empty(),
+            "turn 2 steer must stay filtered"
+        );
+
+        // Turn 2 post-assistant hook injection must be emitted.
+        translator.translate(&AgentEvent::MessageStart {
+            message: Message::assistant(vec![]),
+        });
+        translator.translate(&AgentEvent::MessageEnd {
+            message: Message::assistant_text("second answer"),
+        });
+        let turn2_injected = Message::user("turn 2 note").with_provenance(prov);
+        assert!(matches!(
+            translator
+                .translate(&AgentEvent::MessageStart {
+                    message: turn2_injected.clone(),
+                })
+                .as_slice(),
+            [SessionEvent::MessageStart {
+                role: Role::User,
+                ..
+            }]
+        ));
+        assert!(matches!(
+            translator
+                .translate(&AgentEvent::MessageEnd {
+                    message: turn2_injected,
+                })
+                .as_slice(),
+            [SessionEvent::MessageEnd { message, .. }] if message.role == Role::User
+        ));
+    }
 }

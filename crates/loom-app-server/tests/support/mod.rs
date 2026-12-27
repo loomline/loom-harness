@@ -56,6 +56,7 @@ pub struct Hooks {
     pub notifier: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub wake_inputs: Mutex<VecDeque<WakeInput>>,
     pub extension_updates: Mutex<VecDeque<ExtensionStateSnapshot>>,
+    pub extension_content_updates: Mutex<VecDeque<(String, Message)>>,
     pub behaviors: Mutex<VecDeque<Behavior>>,
     pub run_inputs: Mutex<Vec<AgentInput>>,
     pub wake_runs: Mutex<Vec<AgentInput>>,
@@ -83,6 +84,14 @@ impl Hooks {
 
     pub fn queue_extension_update(&self, update: ExtensionStateSnapshot) {
         self.extension_updates.lock().unwrap().push_back(update);
+        self.notify();
+    }
+
+    pub fn queue_extension_content_update(&self, message_id: impl Into<String>, message: Message) {
+        self.extension_content_updates
+            .lock()
+            .unwrap()
+            .push_back((message_id.into(), message));
         self.notify();
     }
 
@@ -269,6 +278,15 @@ impl SessionBackend for SupportBackend {
     fn take_extension_state_updates(&mut self) -> Vec<ExtensionStateSnapshot> {
         self.hooks
             .extension_updates
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect()
+    }
+
+    fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
+        self.hooks
+            .extension_content_updates
             .lock()
             .unwrap()
             .drain(..)

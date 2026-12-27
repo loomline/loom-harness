@@ -11,9 +11,10 @@ use uuid::Uuid;
 
 use crate::runtime::{
     ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeShared, RuntimeState,
-    SessionRuntime, apply_context_info, emit_extension_state_updates_locked,
-    emit_themes_if_changed_locked, emit_ui_descriptor_updates_locked, messages_match,
-    projected_store_state, reconcile_pending_user_messages,
+    SessionRuntime, apply_context_info, emit_extension_content_updates_locked,
+    emit_extension_state_updates_locked, emit_themes_if_changed_locked,
+    emit_ui_descriptor_updates_locked, messages_match, projected_store_state,
+    reconcile_pending_user_messages,
 };
 use crate::translate::Translator;
 
@@ -239,18 +240,23 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
     }
     // Backend lock first: turn tasks and prompt paths acquire backend then
     // state, and state must never be held while waiting on the backend.
-    let (extension_updates, ui_updates, inputs) = {
+    let (extension_updates, content_updates, ui_updates, inputs) = {
         let mut backend = runtime.backend.lock().await;
         if shared.is_closed() {
             return;
         }
         (
             backend.take_extension_state_updates(),
+            backend.take_extension_content_updates(),
             backend.take_ui_descriptor_updates(),
             backend.take_wake_inputs(),
         )
     };
-    if extension_updates.is_empty() && ui_updates.is_none() && inputs.is_empty() {
+    if extension_updates.is_empty()
+        && content_updates.is_empty()
+        && ui_updates.is_none()
+        && inputs.is_empty()
+    {
         return;
     }
     let mut state = shared.state.lock().await;
@@ -258,6 +264,7 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
         return;
     }
     emit_extension_state_updates_locked(&shared, &mut state, extension_updates).await;
+    emit_extension_content_updates_locked(&shared, &mut state, content_updates).await;
     emit_ui_descriptor_updates_locked(
         &shared,
         &mut state,
@@ -614,6 +621,7 @@ async fn run_turn_task(
     let mut info = backend.session_info();
     apply_context_info(&mut info, context_window, context_usage);
     let extension_updates = backend.take_extension_state_updates();
+    let content_updates = backend.take_extension_content_updates();
     let ui_updates = backend.take_ui_descriptor_updates();
     let themes = backend.themes();
     let commands_changed = backend.take_commands_changed();
@@ -644,6 +652,7 @@ async fn run_turn_task(
     {
         let mut state = shared.state.lock().await;
         emit_extension_state_updates_locked(&shared, &mut state, extension_updates).await;
+        emit_extension_content_updates_locked(&shared, &mut state, content_updates).await;
         emit_ui_descriptor_updates_locked(
             &shared,
             &mut state,
@@ -700,6 +709,7 @@ async fn run_turn_task(
         if idle {
             backend.notify_settled(settled_reason, settled_error).await;
             let updates = backend.take_extension_state_updates();
+            let content_updates = backend.take_extension_content_updates();
             let ui_updates = backend.take_ui_descriptor_updates();
             let settled_themes = backend.themes();
             let settled_commands_changed = backend.take_commands_changed();
@@ -715,8 +725,14 @@ async fn run_turn_task(
             };
             {
                 let mut state = shared.state.lock().await;
-                if !updates.is_empty() || ui_updates.is_some() || settled_commands.is_some() {
+                if !updates.is_empty()
+                    || !content_updates.is_empty()
+                    || ui_updates.is_some()
+                    || settled_commands.is_some()
+                {
                     emit_extension_state_updates_locked(&shared, &mut state, updates).await;
+                    emit_extension_content_updates_locked(&shared, &mut state, content_updates)
+                        .await;
                     emit_ui_descriptor_updates_locked(
                         &shared,
                         &mut state,

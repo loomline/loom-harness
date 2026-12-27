@@ -16,12 +16,13 @@ use serde_json::Value;
 
 use super::control::ensure_idle;
 use super::session::load_or_get;
+use super::subsession::ensure_not_killed;
 use super::{parse_params, to_value};
 use crate::backend::SessionBackend;
 use crate::error::map_loom_error;
 use crate::runtime::{
-    apply_context_info, emit_extension_state_updates_locked, emit_themes_if_changed_locked,
-    emit_ui_descriptor_updates_locked, emit_ui_resources_locked,
+    apply_context_info, emit_extension_content_updates_locked, emit_extension_state_updates_locked,
+    emit_themes_if_changed_locked, emit_ui_descriptor_updates_locked, emit_ui_resources_locked,
 };
 use crate::server::ConnectionState;
 
@@ -197,6 +198,7 @@ pub(super) async fn command_run(
         return Err(RpcError::invalid_params("name must not be empty"));
     }
     let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_not_killed(&runtime)?;
     if let Some(key) = params.client_request_id.as_deref() {
         let runtime_state = runtime.shared.state.lock().await;
         if let Some(cached) = runtime_state.idempotency.get(key) {
@@ -206,6 +208,10 @@ pub(super) async fn command_run(
     ensure_idle(&runtime, "cannot run a command while a turn is running").await?;
     let session_id = runtime.shared.session_id.clone();
     let mut backend = runtime.backend.lock().await;
+    runtime.shared.sync_from_backend(backend.as_ref());
+    if runtime.shared.is_killed() {
+        return Err(crate::error::session_killed_error(&session_id));
+    }
     ensure_idle(&runtime, "cannot run a command while a turn is running").await?;
     let run_result = backend_run_command(
         backend.as_mut(),
@@ -250,6 +256,7 @@ pub(super) async fn command_run(
     let mut info = backend.session_info();
     apply_context_info(&mut info, context_window, context_usage);
     let extension_updates = backend.take_extension_state_updates();
+    let content_updates = backend.take_extension_content_updates();
     let ui_updates = backend.take_ui_descriptor_updates();
     drop(backend);
     let value = to_value(result)?;
@@ -258,6 +265,8 @@ pub(super) async fn command_run(
         runtime_state.commands = Some(commands);
         runtime_state.resource_diagnostics = Some(diagnostics);
         emit_extension_state_updates_locked(&runtime.shared, &mut runtime_state, extension_updates)
+            .await;
+        emit_extension_content_updates_locked(&runtime.shared, &mut runtime_state, content_updates)
             .await;
         emit_ui_descriptor_updates_locked(
             &runtime.shared,
@@ -334,9 +343,14 @@ pub(super) async fn extension_reload(
 ) -> Result<Value, RpcError> {
     let params: ExtensionReloadParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_not_killed(&runtime)?;
     ensure_idle(&runtime, "cannot reload extensions while a turn is running").await?;
     let session_id = runtime.shared.session_id.clone();
     let mut backend = runtime.backend.lock().await;
+    runtime.shared.sync_from_backend(backend.as_ref());
+    if runtime.shared.is_killed() {
+        return Err(crate::error::session_killed_error(&session_id));
+    }
     ensure_idle(&runtime, "cannot reload extensions while a turn is running").await?;
     let reloaded = backend_try_reload_extensions(backend.as_mut()).map_err(map_backend_error)?;
     let diagnostics = backend.resource_diagnostics();
@@ -350,6 +364,7 @@ pub(super) async fn extension_reload(
     let mut info = backend.session_info();
     apply_context_info(&mut info, context_window, context_usage);
     let extension_updates = backend.take_extension_state_updates();
+    let content_updates = backend.take_extension_content_updates();
     let ui_updates = backend.take_ui_descriptor_updates();
     let mut new_resources = if state.config.capabilities.extension_ui_enabled() {
         backend.ui_resources()
@@ -395,6 +410,8 @@ pub(super) async fn extension_reload(
         }
         emit_extension_state_updates_locked(&runtime.shared, &mut runtime_state, extension_updates)
             .await;
+        emit_extension_content_updates_locked(&runtime.shared, &mut runtime_state, content_updates)
+            .await;
         emit_ui_descriptor_updates_locked(
             &runtime.shared,
             &mut runtime_state,
@@ -431,9 +448,14 @@ pub(super) async fn resource_reload(
 ) -> Result<Value, RpcError> {
     let params: ResourceReloadParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_not_killed(&runtime)?;
     ensure_idle(&runtime, "cannot reload resources while a turn is running").await?;
     let session_id = runtime.shared.session_id.clone();
     let mut backend = runtime.backend.lock().await;
+    runtime.shared.sync_from_backend(backend.as_ref());
+    if runtime.shared.is_killed() {
+        return Err(crate::error::session_killed_error(&session_id));
+    }
     ensure_idle(&runtime, "cannot reload resources while a turn is running").await?;
     if !backend.is_session_idle() {
         return Err(RpcError::invalid_state(

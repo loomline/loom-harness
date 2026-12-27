@@ -229,6 +229,48 @@ pub(crate) async fn emit_extension_state_updates_locked(
     }
 }
 
+/// Emits client-visible extension content updates (`user_only` / `both`) as
+/// durable `message_start`/`message_end` pairs while the caller holds the
+/// runtime state lock. Entries are already persisted in the session store, so
+/// they are not tracked in `pending_user_messages`.
+pub(crate) async fn emit_extension_content_updates_locked(
+    shared: &Arc<RuntimeShared>,
+    state: &mut RuntimeState,
+    updates: Vec<(String, Message)>,
+) {
+    if updates.is_empty() || shared.is_deleted() || shared.is_deleting() {
+        return;
+    }
+    let turn_id = state
+        .active
+        .as_ref()
+        .map(|active| active.turn_id.clone())
+        .unwrap_or_default();
+    for (message_id, mut message) in updates {
+        message.content = crate::translate::preview_blocks(&message.content, false);
+        shared
+            .emit_locked(
+                state,
+                SessionEvent::MessageStart {
+                    message_id: message_id.clone(),
+                    role: message.role,
+                    turn_id: turn_id.clone(),
+                },
+            )
+            .await;
+        shared
+            .emit_locked(
+                state,
+                SessionEvent::MessageEnd {
+                    message_id,
+                    message,
+                    context: None,
+                },
+            )
+            .await;
+    }
+}
+
 /// Sorts descriptors deterministically by their protocol keys and validates
 /// bounds; invalid updates are dropped fail-closed.
 pub(crate) fn normalize_ui_state(

@@ -492,13 +492,19 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let max_frame_bytes = config.max_frame_bytes;
+    // Keep the outbound frame guard at least DEFAULT_MAX_FRAME_BYTES so small
+    // inbound DoS limits (for example in handshake tests) do not break
+    // `initialize` responses while default connections never exceed 4 MiB.
+    let max_outbound_frame_bytes = max_frame_bytes.max(loom_protocol::DEFAULT_MAX_FRAME_BYTES);
     let outbound_capacity = config.outbound_capacity.max(1);
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Outbound>(outbound_capacity);
     let state = Arc::new(ConnectionState::new(config, factory, outbound_tx));
     let mut writer = writer;
     let mut writer_task = tokio::spawn(async move {
         while let Some(message) = outbound_rx.recv().await {
-            let line = message.to_json();
+            let Some(line) = fit_outbound_frame(&message, max_outbound_frame_bytes) else {
+                continue;
+            };
             if loom_protocol::write_frame(&mut writer, &line)
                 .await
                 .is_err()
@@ -691,5 +697,125 @@ async fn shutdown(state: &Arc<ConnectionState>) {
     for task in background {
         task.abort();
         let _ = task.await;
+    }
+}
+
+/// Ensures no single outbound frame exceeds `max_frame_bytes`. Oversized
+/// responses degrade to an internal error response, and oversized
+/// `session/event` notifications degrade to an error event preserving the
+/// envelope sequence so clients do not disconnect or lose cursor continuity.
+fn fit_outbound_frame(message: &Outbound, max_frame_bytes: usize) -> Option<String> {
+    let line = message.to_json();
+    if line.len() <= max_frame_bytes {
+        return Some(line);
+    }
+    let orig_bytes = line.len();
+    let fallback = match message {
+        Outbound::Response(response) => Outbound::Response(Response::error(
+            response.id().clone(),
+            RpcError::internal_error(format!(
+                "outbound response frame exceeds maximum size of {max_frame_bytes} bytes ({orig_bytes} bytes)"
+            )),
+        )),
+        Outbound::Notification(notification) if notification.method == methods::SESSION_EVENT => {
+            let obj = notification.params.as_ref().and_then(Value::as_object)?;
+            let mut replacement = serde_json::Map::new();
+            for key in [
+                "session_id",
+                "log_epoch",
+                "seq",
+                "event_id",
+                "timestamp",
+                "execution",
+                "frame",
+            ] {
+                if let Some(value) = obj.get(key) {
+                    replacement.insert(key.to_string(), value.clone());
+                }
+            }
+            let event = loom_protocol::SessionEvent::Error {
+                error: LoomError::new(
+                    ErrorKind::Internal,
+                    format!(
+                        "session event exceeded maximum frame size of {max_frame_bytes} bytes ({orig_bytes} bytes)"
+                    ),
+                ),
+                turn_id: None,
+            };
+            replacement.insert("event".to_string(), serde_json::to_value(event).ok()?);
+            Outbound::Notification(
+                Notification::new(methods::SESSION_EVENT).with_params(Value::Object(replacement)),
+            )
+        }
+        Outbound::Notification(_) => return None,
+    };
+    let line = fallback.to_json();
+    (line.len() <= max_frame_bytes).then_some(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_protocol::{DEFAULT_MAX_FRAME_BYTES, read_frame};
+    use serde_json::json;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn oversized_outbound_frames_degrade_within_limit_and_read_cleanly() {
+        let huge = "x".repeat(DEFAULT_MAX_FRAME_BYTES + 1024);
+
+        let oversized_response = Outbound::Response(Response::success(
+            RequestId::Number(7),
+            json!({ "payload": huge }),
+        ));
+        let response_line = fit_outbound_frame(&oversized_response, DEFAULT_MAX_FRAME_BYTES)
+            .expect("error fallback response fits");
+        assert!(response_line.len() <= DEFAULT_MAX_FRAME_BYTES);
+        let wire = format!("{response_line}\n");
+        let mut reader = BufReader::new(wire.as_bytes());
+        let frame = read_frame(&mut reader, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .expect("read_frame succeeds")
+            .expect("frame present");
+        let parsed: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(parsed["id"], 7);
+        assert!(parsed.get("error").is_some());
+
+        let oversized_event = Outbound::Notification(
+            Notification::new(methods::SESSION_EVENT).with_params(json!({
+                "session_id": "s-1",
+                "log_epoch": 3,
+                "seq": 42,
+                "event_id": "ev-42",
+                "timestamp": 1234,
+                "event": {
+                    "type": "custom",
+                    "data": { "blob": "y".repeat(DEFAULT_MAX_FRAME_BYTES + 1024) }
+                }
+            })),
+        );
+        let event_line = fit_outbound_frame(&oversized_event, DEFAULT_MAX_FRAME_BYTES)
+            .expect("error fallback event fits");
+        assert!(event_line.len() <= DEFAULT_MAX_FRAME_BYTES);
+        let wire = format!("{event_line}\n");
+        let mut reader = BufReader::new(wire.as_bytes());
+        let frame = read_frame(&mut reader, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .expect("read_frame succeeds")
+            .expect("frame present");
+        let parsed: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(parsed["params"]["session_id"], "s-1");
+        assert_eq!(parsed["params"]["log_epoch"], 3);
+        assert_eq!(parsed["params"]["seq"], 42);
+        assert_eq!(parsed["params"]["event_id"], "ev-42");
+        assert_eq!(parsed["params"]["event"]["type"], "error");
+    }
+
+    #[test]
+    fn oversized_non_session_notification_is_dropped_when_above_limit() {
+        let oversized = Outbound::Notification(
+            Notification::new("custom/huge").with_params(json!({ "blob": "z".repeat(256) })),
+        );
+        assert!(fit_outbound_frame(&oversized, 64).is_none());
     }
 }

@@ -517,6 +517,13 @@ pub trait SessionBackend: Send {
         Vec::new()
     }
 
+    /// Drains client-visible extension content entries (`user_only` / `both`)
+    /// appended since the previous call as `(message_id, message)` pairs so
+    /// subscribed clients receive live `message_start`/`message_end` events.
+    fn take_extension_content_updates(&mut self) -> Vec<(String, loom_core::Message)> {
+        Vec::new()
+    }
+
     /// Current declarative UI descriptors and structured render descriptors
     /// for the active branch. Hosts that do not publish descriptors return
     /// empty lists.

@@ -224,6 +224,12 @@ impl SessionBackend for CodingSessionBackend {
             .take_extension_state_updates()
     }
 
+    fn take_extension_content_updates(&mut self) -> Vec<(String, loom_core::Message)> {
+        self.session
+            .runtime_backend_mut()
+            .take_extension_content_updates()
+    }
+
     fn client_ui_state(&self) -> (Vec<UiDescriptor>, Vec<UiRenderDescriptor>) {
         let (descriptors, render_descriptors) = self.session.runtime_backend().client_ui_state();
         self.merged_ui_state(descriptors, render_descriptors)

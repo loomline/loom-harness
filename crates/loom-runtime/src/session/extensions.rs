@@ -362,6 +362,16 @@ impl RuntimeSession {
         Vec::new()
     }
 
+    pub fn take_extension_content_updates(&self) -> Vec<(String, loom_core::Message)> {
+        #[cfg(feature = "extensions")]
+        if let Some(controller) = &self.extension_controller {
+            return controller
+                .session_log
+                .take_content_updates_for_session(&self.session_id);
+        }
+        Vec::new()
+    }
+
     pub fn ui_descriptor_state(
         &self,
     ) -> (

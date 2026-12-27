@@ -556,6 +556,10 @@ impl SessionBackend for RuntimeSessionBackend {
         self.session.take_extension_state_updates()
     }
 
+    fn take_extension_content_updates(&mut self) -> Vec<(String, loom_core::Message)> {
+        self.session.take_extension_content_updates()
+    }
+
     fn client_ui_state(
         &self,
     ) -> (

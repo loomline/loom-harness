@@ -17,6 +17,32 @@ const TRUNCATION_MARKER: &str = "full output stored as artifact ";
 /// head+tail preview so one tool result cannot overflow the 4 MiB frame limit.
 const TOOL_PREVIEW_BYTES: usize = 32 * 1024;
 
+/// Aggregate byte cap across all content blocks in one `tool_end` or tool
+/// `message_end` event. Chosen so even worst-case 6x JSON control-character
+/// escaping stays safely below [`loom_protocol::DEFAULT_MAX_FRAME_BYTES`].
+const TOOL_PREVIEW_TOTAL_BYTES: usize = 256 * 1024;
+
+/// Hard JSON-serialized byte cap for `ToolResult.structured_output` on the wire.
+const STRUCTURED_OUTPUT_PREVIEW_BYTES: usize = 128 * 1024;
+
+/// Aggregate byte cap across content blocks in non-tool `message_end` events.
+/// Worst-case 6x JSON escaping stays safely below the 4 MiB frame limit.
+const MESSAGE_PREVIEW_TOTAL_BYTES: usize = 512 * 1024;
+
+/// Fixed per-block overhead charged against the aggregate wire preview budget
+/// so thousands of tiny blocks cannot bypass the cap via JSON syntax overhead.
+const BLOCK_OVERHEAD_BYTES: usize = 32;
+
+/// Tracks the origin phase of `Role::User` events within a turn so app-server
+/// prompt/steer echoes stay suppressed while `on_turn_end` and `before_settle`
+/// hook injections are forwarded live to clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserMessagePhase {
+    InitialPrompt,
+    Steer,
+    HookInjected,
+}
+
 /// Stateful translation of one turn's core [`AgentEvent`] stream into
 /// protocol [`SessionEvent`]s. Owns the assistant message id across deltas,
 /// tracks tool start times for durations, and closes open turns with a
@@ -32,11 +58,12 @@ pub struct Translator {
     tool_starts: HashMap<String, Instant>,
     agent_end_emitted: bool,
     context_window: Option<u64>,
-    /// When false (parent sessions), backend user-message echoes are dropped
-    /// because the app-server synthesizes them for prompts and follow-ups.
-    /// Child event forwarding sets this true so child prompts and steered
-    /// inputs are visible in the child transcript.
+    /// When false (parent sessions), caller prompt and steer echoes are dropped
+    /// because the app-server synthesizes them; hook-injected user messages
+    /// emitted after assistant start or turn end are still forwarded live.
+    /// Child event forwarding sets this true so all child user inputs appear.
     include_user_messages: bool,
+    user_phase: UserMessagePhase,
 }
 
 struct PendingTurnEnd {
@@ -59,6 +86,7 @@ impl Translator {
             agent_end_emitted: false,
             context_window: None,
             include_user_messages: false,
+            user_phase: UserMessagePhase::InitialPrompt,
         }
     }
 
@@ -82,6 +110,10 @@ impl Translator {
             prompt_tokens: usage.prompt_tokens(),
             context_window,
         })
+    }
+
+    fn should_emit_user_message(&self) -> bool {
+        self.include_user_messages || self.user_phase == UserMessagePhase::HookInjected
     }
 
     pub fn translate(&mut self, event: &AgentEvent) -> Vec<SessionEvent> {
@@ -109,6 +141,9 @@ impl Translator {
             AgentEvent::TurnStart { turn } => {
                 self.index.store(*turn, Ordering::SeqCst);
                 self.turn_open = true;
+                if *turn > 1 {
+                    self.user_phase = UserMessagePhase::Steer;
+                }
                 // Usage and stop reason belong to the turn that produced the
                 // last assistant message; a new turn must not inherit them.
                 self.last_usage = None;
@@ -119,9 +154,13 @@ impl Translator {
                 }]
             }
             AgentEvent::MessageStart { message } => {
-                // Parent user messages are synthesized by the app-server for
-                // prompts and follow-ups; backend echoes would duplicate them.
-                if message.role == Role::User && !self.include_user_messages {
+                if message.role == Role::Assistant {
+                    self.user_phase = UserMessagePhase::HookInjected;
+                }
+                // Parent prompts and steers are synthesized by the app-server;
+                // backend echoes would duplicate them. Hook-injected user
+                // messages arrive in `HookInjected` phase and must pass through.
+                if message.role == Role::User && !self.should_emit_user_message() {
                     Vec::new()
                 } else {
                     let message_id = Uuid::new_v4().simple().to_string();
@@ -141,8 +180,14 @@ impl Translator {
                 }]
             }
             AgentEvent::MessageEnd { message } => {
-                if message.role == Role::User && !self.include_user_messages {
-                    return events;
+                if message.role == Role::User {
+                    let emit = self.should_emit_user_message();
+                    if self.user_phase == UserMessagePhase::InitialPrompt {
+                        self.user_phase = UserMessagePhase::HookInjected;
+                    }
+                    if !emit {
+                        return events;
+                    }
                 }
                 let message_id = self
                     .current_message_id
@@ -252,6 +297,7 @@ impl Translator {
             }],
             AgentEvent::TurnEnd { turn } => {
                 self.turn_open = false;
+                self.user_phase = UserMessagePhase::HookInjected;
                 self.pending_turn_end = Some(PendingTurnEnd {
                     index: *turn,
                     usage: self.last_usage,
@@ -375,50 +421,170 @@ fn find_truncation(result: &ToolResult) -> Option<TruncatedOutput> {
         .find_map(parse_truncation_note)
 }
 
-/// Trims overly large text blocks in a tool result to a head+tail preview so
-/// the `tool_end` frame stays well under the protocol frame limit. Smaller
-/// results are returned unchanged; machine-readable `structured_output` is
-/// preserved alongside the preview.
+/// Trims overly large text blocks, enforces an aggregate byte budget across all
+/// blocks, and drops oversized `structured_output` so the `tool_end` frame stays
+/// well under [`loom_protocol::DEFAULT_MAX_FRAME_BYTES`]. Smaller results are
+/// returned unchanged.
 fn preview_result(result: &ToolResult) -> ToolResult {
+    let mut content = preview_blocks(&result.content, true);
+    let structured_output = match &result.structured_output {
+        Some(value) => {
+            let len = serde_json::to_vec(value)
+                .map(|bytes| bytes.len())
+                .unwrap_or(usize::MAX);
+            if len <= STRUCTURED_OUTPUT_PREVIEW_BYTES {
+                Some(value.clone())
+            } else {
+                content.push(ContentBlock::text(format!(
+                    "[... structured_output omitted from wire preview ({len} bytes); full output is in the session transcript ...]"
+                )));
+                None
+            }
+        }
+        None => None,
+    };
     ToolResult {
-        content: preview_blocks(&result.content, true),
+        content,
         is_error: result.is_error,
         error: result.error.clone(),
-        structured_output: result.structured_output.clone(),
+        structured_output,
     }
 }
 
 /// Bounds the content blocks carried by wire events. Text previews are
 /// opt-in because only tool results are trimmed; oversized inline base64
-/// media is always replaced with a text placeholder so no wire frame can
-/// carry a multi-megabyte payload.
-fn preview_blocks(blocks: &[ContentBlock], preview_text: bool) -> Vec<ContentBlock> {
-    blocks
-        .iter()
-        .map(|block| match block {
-            ContentBlock::Text { text } => ContentBlock::Text {
-                text: if preview_text {
+/// media is always replaced with a text placeholder and an aggregate budget
+/// caps total wire payload across sibling and nested blocks.
+pub(crate) fn preview_blocks(blocks: &[ContentBlock], preview_text: bool) -> Vec<ContentBlock> {
+    let mut remaining = if preview_text {
+        TOOL_PREVIEW_TOTAL_BYTES
+    } else {
+        MESSAGE_PREVIEW_TOTAL_BYTES
+    };
+    let (mut out, omitted) = preview_blocks_budgeted(blocks, preview_text, &mut remaining);
+    if omitted > 0 {
+        out.push(ContentBlock::text(format!(
+            "[... output preview truncated: {omitted} additional block(s) omitted; full output is in the session transcript ...]"
+        )));
+    }
+    out
+}
+
+fn preview_blocks_budgeted(
+    blocks: &[ContentBlock],
+    preview_text: bool,
+    remaining: &mut usize,
+) -> (Vec<ContentBlock>, usize) {
+    let mut out = Vec::new();
+    let mut omitted = 0usize;
+    for block in blocks {
+        if *remaining == 0 {
+            omitted += 1;
+            continue;
+        }
+        *remaining = remaining.saturating_sub(BLOCK_OVERHEAD_BYTES);
+        match block {
+            ContentBlock::Text { text } => {
+                let candidate = if preview_text {
                     preview_text_value(text)
                 } else {
                     text.clone()
-                },
-            },
+                };
+                if candidate.len() <= *remaining {
+                    *remaining -= candidate.len();
+                    out.push(ContentBlock::Text { text: candidate });
+                } else if *remaining >= 16 {
+                    let prefix = truncate_utf8_prefix(&candidate, *remaining);
+                    *remaining = 0;
+                    out.push(ContentBlock::Text {
+                        text: format!(
+                            "{prefix}\n[... output preview truncated: wire preview budget exhausted; full output is in the session transcript ...]"
+                        ),
+                    });
+                } else {
+                    *remaining = 0;
+                    omitted += 1;
+                }
+            }
             ContentBlock::ToolResult {
                 tool_call_id,
                 tool_name,
                 content,
                 is_error,
                 synthetic,
-            } => ContentBlock::ToolResult {
-                tool_call_id: tool_call_id.clone(),
-                tool_name: tool_name.clone(),
-                content: preview_blocks(content, preview_text),
-                is_error: *is_error,
-                synthetic: *synthetic,
-            },
-            _ => preview_media(block).unwrap_or_else(|| block.clone()),
-        })
-        .collect()
+            } => {
+                let meta_len = tool_call_id
+                    .len()
+                    .saturating_add(tool_name.as_deref().map_or(0, str::len));
+                *remaining = remaining.saturating_sub(meta_len);
+                let (nested, nested_omitted) =
+                    preview_blocks_budgeted(content, preview_text, remaining);
+                omitted += nested_omitted;
+                out.push(ContentBlock::ToolResult {
+                    tool_call_id: tool_call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    content: nested,
+                    is_error: *is_error,
+                    synthetic: *synthetic,
+                });
+            }
+            ContentBlock::Media {
+                kind,
+                media_type,
+                source: MediaSource::Base64 { data },
+                ..
+            } => {
+                if let Some(placeholder) = preview_media(block) {
+                    if let ContentBlock::Text { text } = &placeholder {
+                        *remaining = remaining.saturating_sub(text.len());
+                    }
+                    out.push(placeholder);
+                } else if data.len() <= *remaining {
+                    *remaining -= data.len();
+                    out.push(block.clone());
+                } else {
+                    *remaining = 0;
+                    out.push(media_omitted_placeholder(*kind, media_type, data.len()));
+                }
+            }
+            _ => {
+                let size = serde_json::to_vec(block)
+                    .map(|bytes| bytes.len())
+                    .unwrap_or(usize::MAX);
+                if size <= *remaining {
+                    *remaining -= size;
+                    out.push(block.clone());
+                } else {
+                    *remaining = 0;
+                    omitted += 1;
+                }
+            }
+        }
+    }
+    (out, omitted)
+}
+
+fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn media_omitted_placeholder(kind: MediaKind, media_type: &str, byte_len: usize) -> ContentBlock {
+    let kind = match kind {
+        MediaKind::Image => "image",
+        MediaKind::Audio => "audio",
+        MediaKind::Video => "video",
+        MediaKind::File => "file",
+    };
+    let media_type: String = media_type.chars().take(64).collect();
+    ContentBlock::Text {
+        text: format!(
+            "[... {kind} media block omitted from wire preview: {media_type} ({byte_len} base64 bytes) ...]"
+        ),
+    }
 }
 
 fn preview_text_value(text: &str) -> String {
@@ -427,15 +593,11 @@ fn preview_text_value(text: &str) -> String {
     }
     // Bound the preview by bytes on UTF-8 char boundaries so multi-byte
     // text cannot inflate the frame past the documented 32 KiB budget.
-    let mut head_end = TOOL_PREVIEW_BYTES;
-    while head_end > 0 && !text.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
+    let head = truncate_utf8_prefix(text, TOOL_PREVIEW_BYTES);
     let mut tail_start = text.len() - TOOL_PREVIEW_BYTES;
     while tail_start < text.len() && !text.is_char_boundary(tail_start) {
         tail_start += 1;
     }
-    let head = &text[..head_end];
     let tail = &text[tail_start..];
     format!(
         "{head}\n[... output preview truncated: showing first and last {TOOL_PREVIEW_BYTES} bytes; full output is in the session transcript ...]\n{tail}"
@@ -455,19 +617,7 @@ fn preview_media(block: &ContentBlock) -> Option<ContentBlock> {
     if data.len() <= TOOL_PREVIEW_BYTES {
         return None;
     }
-    let kind = match kind {
-        MediaKind::Image => "image",
-        MediaKind::Audio => "audio",
-        MediaKind::Video => "video",
-        MediaKind::File => "file",
-    };
-    let media_type: String = media_type.chars().take(64).collect();
-    Some(ContentBlock::Text {
-        text: format!(
-            "[... {kind} media block omitted from wire preview: {media_type} ({} base64 bytes) ...]",
-            data.len()
-        ),
-    })
+    Some(media_omitted_placeholder(*kind, media_type, data.len()))
 }
 
 /// Extracts the artifact reference from the output-budget truncation note:
