@@ -368,8 +368,11 @@ impl AppState {
                 self.apply_child_history_outcome(&session_id, result);
                 Vec::new()
             }
-            RpcOutcome::Prompt(Ok(_)) => {
+            RpcOutcome::Prompt(Ok(result)) => {
                 let _ = self.pending_prompts.pop_front();
+                if result.queued {
+                    self.status_hint = Some("prompt queued behind active turn".to_string());
+                }
                 Vec::new()
             }
             RpcOutcome::Prompt(Err(error)) => {

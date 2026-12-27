@@ -681,6 +681,10 @@ fn help_text(keymap: &KeyMap, commands: &[SlashCommand]) -> String {
         (Action::Quit, "Quit"),
         (Action::Suspend, "Undo input; suspend when input is empty"),
         (Action::ToggleTools, "Toggle expanded tool output"),
+        (
+            Action::InspectToolArtifact,
+            "Inspect truncated tool output artifact",
+        ),
         (Action::ToggleChildPanel, "Toggle side panel"),
         (Action::PromoteSidePanel, "Promote side panel to tab"),
         (

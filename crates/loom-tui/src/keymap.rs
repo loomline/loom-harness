@@ -554,6 +554,11 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         ),
         KeyBinding::action(
             Context::Global,
+            KeyStroke::new(KeyCode::Char('i'), alt),
+            Action::InspectToolArtifact,
+        ),
+        KeyBinding::action(
+            Context::Global,
             KeyStroke::new(KeyCode::Char('t'), ctrl),
             Action::ToggleThinking,
         ),

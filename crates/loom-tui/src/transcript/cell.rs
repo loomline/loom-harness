@@ -1,6 +1,7 @@
 //! Transcript cell types and per-cell rendered-line caches.
 
 use loom_app_client::SubsessionDescriptor;
+use loom_protocol::TruncatedOutput;
 use loom_protocol::ui_descriptors::{UiRenderKind, UiRenderSlots};
 use ratatui::text::Line;
 use serde_json::Value;
@@ -66,8 +67,8 @@ pub enum CellKind {
         is_error: bool,
         /// Wall-clock duration when known.
         duration_ms: Option<u64>,
-        /// Whether upstream output was truncated.
-        truncated: bool,
+        /// Truncation metadata and artifact reference when upstream output was truncated.
+        truncated: Option<TruncatedOutput>,
         /// Optional machine-readable output payload attached by the tool.
         structured_output: Option<Value>,
         /// Plain-text fallback supplied by a matching tool render descriptor.

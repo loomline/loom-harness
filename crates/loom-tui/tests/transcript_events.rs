@@ -85,7 +85,7 @@ fn snapshot_reconstructs_cells_in_order() {
             assert_eq!(*status, ToolStatus::Done);
             assert!(!is_error);
             assert_eq!(*duration_ms, None);
-            assert!(!truncated);
+            assert!(truncated.is_none());
         }
         other => panic!("unexpected tool cell: {other:?}"),
     }
@@ -237,21 +237,6 @@ fn streaming_deltas_build_parts_and_message_end_finalizes() {
         },
         SessionEvent::MessageDelta {
             message_id: "a1".to_string(),
-            delta: MessageDelta::ToolCallStart {
-                index: 2,
-                id: "c1".to_string(),
-                name: "bash".to_string(),
-            },
-        },
-        SessionEvent::MessageDelta {
-            message_id: "a1".to_string(),
-            delta: MessageDelta::ToolCallArgsDelta {
-                index: 2,
-                delta: "{}".to_string(),
-            },
-        },
-        SessionEvent::MessageDelta {
-            message_id: "a1".to_string(),
             delta: MessageDelta::BlockEnd { index: 1 },
         },
     ];
@@ -259,7 +244,23 @@ fn streaming_deltas_build_parts_and_message_end_finalizes() {
         assert!(!transcript.apply_event(event));
     }
 
-    assert_eq!(transcript.cells().len(), 1);
+    assert!(transcript.apply_event(&SessionEvent::MessageDelta {
+        message_id: "a1".to_string(),
+        delta: MessageDelta::ToolCallStart {
+            index: 2,
+            id: "c1".to_string(),
+            name: "bash".to_string(),
+        },
+    }));
+    assert!(transcript.apply_event(&SessionEvent::MessageDelta {
+        message_id: "a1".to_string(),
+        delta: MessageDelta::ToolCallArgsDelta {
+            index: 2,
+            delta: "{}".to_string(),
+        },
+    }));
+
+    assert_eq!(transcript.cells().len(), 2);
     let revision = transcript.cells()[0].revision();
     assert!(revision >= 5);
     match transcript.cells()[0].kind() {
@@ -275,6 +276,16 @@ fn streaming_deltas_build_parts_and_message_end_finalizes() {
         }
         other => panic!("unexpected cell: {other:?}"),
     }
+    assert!(matches!(
+        transcript.cells()[1].kind(),
+        CellKind::Tool {
+            call_id,
+            name,
+            status: ToolStatus::Running,
+            progress: Some(progress),
+            ..
+        } if call_id == "c1" && name == "bash" && progress.contains("2 bytes")
+    ));
 
     let final_message = Message::assistant(vec![
         thinking_block("final think"),
@@ -282,7 +293,7 @@ fn streaming_deltas_build_parts_and_message_end_finalizes() {
         tool_call("c1", "bash", bash_args("ls")),
     ]);
     assert!(transcript.apply_event(&message_end("a1", final_message)));
-    assert_eq!(transcript.cells().len(), 1);
+    assert_eq!(transcript.cells().len(), 2);
     assert!(transcript.cells()[0].revision() > revision);
     match transcript.cells()[0].kind() {
         CellKind::Assistant { parts, .. } => assert_eq!(
@@ -463,7 +474,7 @@ fn tool_lifecycle_updates_output_and_finalizes() {
             assert_eq!(*status, ToolStatus::Done);
             assert!(!is_error);
             assert_eq!(*duration_ms, Some(12));
-            assert!(truncated);
+            assert_eq!(truncated.as_ref(), Some(&truncated_output()));
         }
         other => panic!("unexpected cell: {other:?}"),
     }
@@ -606,7 +617,7 @@ fn tool_end_without_start_and_error_fallbacks() {
             assert_eq!(*status, ToolStatus::Done);
             assert!(is_error);
             assert_eq!(*duration_ms, Some(5));
-            assert!(!truncated);
+            assert!(truncated.is_none());
         }
         other => panic!("unexpected cell: {other:?}"),
     }
@@ -688,7 +699,7 @@ fn tool_start_on_existing_cell_resets_output_and_status() {
             assert_eq!(*status, ToolStatus::Running);
             assert!(!is_error);
             assert_eq!(*duration_ms, None);
-            assert!(!truncated);
+            assert!(truncated.is_none());
         }
         other => panic!("unexpected cell: {other:?}"),
     }

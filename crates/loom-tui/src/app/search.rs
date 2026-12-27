@@ -149,7 +149,9 @@ impl AppState {
         self.search_request_history()
     }
 
-    fn search_request_history(&mut self) -> Vec<Effect> {
+    /// Emit `Effect::LoadHistory` for the current `history_cursor` unless a
+    /// page is already loading or no older history remains.
+    pub(crate) fn request_history(&mut self) -> Vec<Effect> {
         if self.history_loading {
             return Vec::new();
         }
@@ -160,6 +162,19 @@ impl AppState {
         vec![Effect::LoadHistory {
             before_entry_id: Some(cursor),
         }]
+    }
+
+    /// Request older history and set a transient status hint when issued.
+    pub(crate) fn request_history_with_hint(&mut self) -> Vec<Effect> {
+        let effects = self.request_history();
+        if !effects.is_empty() {
+            self.status_hint = Some("loading older history…".to_string());
+        }
+        effects
+    }
+
+    fn search_request_history(&mut self) -> Vec<Effect> {
+        self.request_history()
     }
 
     pub(crate) fn scroll_to_selected_match(&mut self) {
@@ -206,6 +221,9 @@ impl AppState {
         match result {
             Err(error) => {
                 self.search_resume = None;
+                if self.status_hint.as_deref() == Some("loading older history…") {
+                    self.status_hint = None;
+                }
                 self.report_error("load history", &error);
                 Vec::new()
             }
@@ -220,6 +238,13 @@ impl AppState {
                 };
                 self.transcript.prepend_snapshot_messages(&page.messages);
                 self.history_cursor = next_cursor;
+                if self.status_hint.as_deref() == Some("loading older history…") {
+                    self.status_hint = None;
+                }
+                if self.terminal_mode == TerminalMode::Inline && !page.messages.is_empty() {
+                    self.status_hint =
+                        Some(format!("loaded {} older message(s)", page.messages.len()));
+                }
                 if !self.search.is_active() || self.search.query().is_empty() {
                     self.search_resume = None;
                     return Vec::new();

@@ -3,9 +3,11 @@
 //! Backs `CommandActionKind::InspectArtifacts` and previews selected content
 //! through the existing `artifact/read` RPC.
 
+use std::collections::BTreeMap;
+
 use loom_app_client::{
-    ArtifactListParams, ArtifactListResult, ArtifactReadResult, ClientError, NamedArtifactEntry,
-    methods,
+    ArtifactListParams, ArtifactListResult, ArtifactReadResult, ArtifactRef, ClientError,
+    NamedArtifactEntry, methods,
 };
 
 use crate::action::Action;
@@ -24,8 +26,11 @@ pub const ARTIFACT_PREVIEW_BYTES: usize = 32 * 1024;
 pub struct ArtifactModalState {
     /// Optional scope filter supplied when opening the modal.
     pub scope_id: Option<String>,
-    /// Artifacts returned by `artifact/list`.
+    /// Artifacts returned by `artifact/list` or collected from truncated tool cells.
     pub artifacts: Vec<NamedArtifactEntry>,
+    /// Exact artifact references keyed by `artifact_id` for entries whose
+    /// `location` is not `blob:<id>` (such as truncated tool output).
+    pub artifact_refs: BTreeMap<String, ArtifactRef>,
     /// Highlighted row in the artifact list.
     pub selected: usize,
     /// Decoded preview text for the selected artifact.
@@ -50,6 +55,7 @@ impl ArtifactModalState {
         Self {
             scope_id,
             artifacts: Vec::new(),
+            artifact_refs: BTreeMap::new(),
             selected: 0,
             preview: None,
             preview_artifact_id: None,
@@ -80,6 +86,7 @@ impl ArtifactModalState {
     pub fn apply_list(&mut self, artifacts: Vec<NamedArtifactEntry>) -> Option<NamedArtifactEntry> {
         let prev_id = self.selected_entry().map(|entry| entry.id.clone());
         self.artifacts = artifacts;
+        self.artifact_refs.clear();
         self.loading = false;
         self.error = None;
         self.selected = prev_id
@@ -176,12 +183,20 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
 
 fn preview_effect(state: &mut ArtifactModalState) -> Option<Effect> {
     let entry = state.selected_entry()?.clone();
+    let artifact_ref = state
+        .artifact_refs
+        .get(&entry.artifact_id)
+        .cloned()
+        .map(Box::new);
     state.preview_loading = true;
     state.preview_artifact_id = Some(entry.artifact_id.clone());
     state.preview = None;
     state.preview_scroll = 0;
     state.preview_truncated = false;
-    Some(Effect::LoadArtifactPreview { entry })
+    Some(Effect::LoadArtifactPreview {
+        entry,
+        artifact_ref,
+    })
 }
 
 pub(crate) fn artifact_modal_key(
@@ -259,6 +274,78 @@ impl AppState {
         vec![Effect::LoadArtifacts { scope_id }]
     }
 
+    /// Opens the generic artifact modal populated with truncated tool output
+    /// artifacts from the active transcript.
+    ///
+    /// When `call_id` is provided, only that tool call is included. Otherwise
+    /// all truncated tool calls with artifact references are listed and the
+    /// cursor's cell (in select mode) or the most recent truncated tool call
+    /// is selected.
+    pub(crate) fn open_truncated_tool_artifact(&mut self, call_id: Option<&str>) -> Vec<Effect> {
+        let mut artifacts = Vec::new();
+        let mut artifact_refs = BTreeMap::new();
+        let mut selected_from_cursor = None;
+        let cursor_cell = self
+            .select_mode
+            .is_active()
+            .then(|| self.select_mode.cursor().map(|point| point.cell_id))
+            .flatten();
+        for cell in self.transcript.cells() {
+            let crate::transcript::CellKind::Tool {
+                call_id: cid,
+                name,
+                truncated: Some(info),
+                ..
+            } = cell.kind()
+            else {
+                continue;
+            };
+            if info.artifact_ref.id.is_empty() {
+                continue;
+            }
+            if let Some(target) = call_id
+                && cid != target
+            {
+                continue;
+            }
+            if cursor_cell == Some(cell.id()) {
+                selected_from_cursor = Some(artifacts.len());
+            }
+            artifact_refs.insert(info.artifact_ref.id.clone(), info.artifact_ref.clone());
+            artifacts.push(NamedArtifactEntry {
+                id: cid.clone(),
+                scope_id: self.session_id.clone(),
+                name: format!("{name} ({cid})"),
+                kind: "tool_output".to_string(),
+                artifact_id: info.artifact_ref.id.clone(),
+                byte_len: info.total_bytes as u64,
+                media_type: "text/plain".to_string(),
+                version: 1,
+                author: Some(name.clone()),
+                created_at_ms: 0,
+            });
+        }
+        if artifacts.is_empty() {
+            if call_id.is_none() {
+                self.status_hint = Some("no truncated tool output artifacts".to_string());
+            }
+            return Vec::new();
+        }
+        let selected = selected_from_cursor.unwrap_or_else(|| artifacts.len().saturating_sub(1));
+        let mut modal = ArtifactModalState::new(Some("tool output".to_string()), false);
+        modal.artifacts = artifacts;
+        modal.artifact_refs = artifact_refs;
+        modal.selected = selected;
+        if !self.method_supported(methods::ARTIFACT_READ) {
+            modal.error = Some("artifact reading is not supported by this server".to_string());
+            self.modals.push(Modal::Artifacts(modal));
+            return Vec::new();
+        }
+        let effect = preview_effect(&mut modal);
+        self.modals.push(Modal::Artifacts(modal));
+        effect.into_iter().collect()
+    }
+
     pub(crate) fn apply_artifact_list_outcome(
         &mut self,
         result: Result<ArtifactListResult, ClientError>,
@@ -271,7 +358,10 @@ impl AppState {
                         && let Some(entry) = state.apply_list(list.artifacts.clone())
                         && self.capabilities.supports_method(methods::ARTIFACT_READ)
                     {
-                        effects.push(Effect::LoadArtifactPreview { entry });
+                        effects.push(Effect::LoadArtifactPreview {
+                            entry,
+                            artifact_ref: None,
+                        });
                     }
                 }
             }

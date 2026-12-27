@@ -39,6 +39,7 @@ impl Transcript {
         }
         let older_cells = std::mem::take(&mut older.cells);
         let mut kept: Vec<Cell> = Vec::with_capacity(older_cells.len());
+        let mut merged_any = false;
         for cell in older_cells {
             let call_id = match &cell.kind {
                 CellKind::Tool { call_id, .. } => Some(call_id.clone()),
@@ -48,11 +49,15 @@ impl Transcript {
                 && let Some(&existing_index) = self.tool_cells.get(&call_id)
             {
                 merge_tool_cell(&mut self.cells[existing_index], &cell);
+                merged_any = true;
                 continue;
             }
             kept.push(cell);
         }
         if kept.is_empty() {
+            if merged_any {
+                self.generation = super::next_generation();
+            }
             return;
         }
         let base = self.next_cell_id;
@@ -67,6 +72,7 @@ impl Transcript {
             active.cell_index += prepended;
         }
         self.rebuild_tool_index();
+        self.generation = super::next_generation();
         if !self.follow
             && self.pending_scroll.is_none()
             && let Some((cell_id, line_index, before)) = self.top_anchor
@@ -139,7 +145,7 @@ fn merge_tool_cell(existing: &mut Cell, older: &Cell) {
         *status = *older_status;
         *is_error = *older_error;
         *duration_ms = *older_duration;
-        *truncated = *older_truncated;
+        *truncated = older_truncated.clone();
     }
     existing.invalidate();
 }

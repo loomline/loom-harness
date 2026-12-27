@@ -34,6 +34,8 @@ pub enum Action {
     Complete,
     /// Toggle tool output visibility.
     ToggleTools,
+    /// Open the artifact preview modal for truncated tool output.
+    InspectToolArtifact,
     /// Toggle thinking block visibility.
     ToggleThinking,
     /// Show keybinding help.
@@ -121,6 +123,7 @@ impl Action {
         Self::HistoryNext,
         Self::Complete,
         Self::ToggleTools,
+        Self::InspectToolArtifact,
         Self::ToggleThinking,
         Self::Help,
         Self::ToggleChildPanel,
@@ -172,6 +175,7 @@ impl Action {
             Self::HistoryNext => "history_next",
             Self::Complete => "complete",
             Self::ToggleTools => "toggle_tools",
+            Self::InspectToolArtifact => "inspect_tool_artifact",
             Self::ToggleThinking => "toggle_thinking",
             Self::Help => "help",
             Self::ToggleChildPanel => "toggle_child_panel",

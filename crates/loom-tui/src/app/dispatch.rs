@@ -406,10 +406,26 @@ impl AppState {
                     if let Some(panel) = self.side_panel.as_mut() {
                         panel.transcript.scroll_up(rows);
                     }
+                    Vec::new()
+                } else if self.terminal_mode == crate::term::TerminalMode::Inline {
+                    if self.transcript.viewport_total() <= self.transcript.viewport_height() {
+                        self.request_history_with_hint()
+                    } else {
+                        self.transcript.scroll_up(rows);
+                        if self.transcript.viewport_offset() == 0 {
+                            self.request_history_with_hint()
+                        } else {
+                            Vec::new()
+                        }
+                    }
                 } else {
                     self.transcript.scroll_up(rows);
+                    if self.transcript.viewport_offset() == 0 {
+                        self.request_history()
+                    } else {
+                        Vec::new()
+                    }
                 }
-                Vec::new()
             }
             Action::ScrollDown => {
                 let rows = self.page_rows();
@@ -428,14 +444,18 @@ impl AppState {
                         if let Some(panel) = self.side_panel.as_mut() {
                             panel.transcript.scroll_top();
                         }
+                        Vec::new()
+                    } else if self.terminal_mode == crate::term::TerminalMode::Inline {
+                        self.request_history_with_hint()
                     } else {
                         self.transcript.scroll_top();
+                        self.request_history()
                     }
-                    Vec::new()
                 } else {
                     self.perform_edit_fallback(action, key).1
                 }
             }
+            Action::InspectToolArtifact => self.open_truncated_tool_artifact(None),
             Action::ScrollBottom => {
                 if self.composer.is_empty() {
                     if self.side_panel_visible() {

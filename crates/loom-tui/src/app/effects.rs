@@ -9,15 +9,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use loom_app_client::{
-    ArtifactListResult, ArtifactReadResult, AttachmentCommitResult, AttachmentRef, BoardListResult,
-    BoardMarkReadResult, BoardPostResult, BoardReadParams, BoardReadResult, ClientError,
-    CommandInfo, CommandListResult, CommandRunResult, ExtensionListResult, ExtensionReloadResult,
-    ExtensionUiAction, ExtensionUiResolveResult, FileSearchCancelResult, FileSearchResult,
-    InteractionResolution, InteractionResolveResult, ModelListResult, ModelSummary,
-    NamedArtifactEntry, ResourceDiagnosticInfo, ResourceReloadResult, ServerCapabilities,
-    SessionContinueResult, SessionDeleteResult, SessionForkResult, SessionHistoryResult,
-    SessionListResult, SessionLoadResult, SessionPromptResult, SessionSwitchLeafResult,
-    SessionTreeResult, Snapshot, TriggerListResult,
+    ArtifactListResult, ArtifactReadResult, ArtifactRef, AttachmentCommitResult, AttachmentRef,
+    BoardListResult, BoardMarkReadResult, BoardPostResult, BoardReadParams, BoardReadResult,
+    ClientError, CommandInfo, CommandListResult, CommandRunResult, ExtensionListResult,
+    ExtensionReloadResult, ExtensionUiAction, ExtensionUiResolveResult, FileSearchCancelResult,
+    FileSearchResult, InteractionResolution, InteractionResolveResult, ModelListResult,
+    ModelSummary, NamedArtifactEntry, ResourceDiagnosticInfo, ResourceReloadResult,
+    ServerCapabilities, SessionContinueResult, SessionDeleteResult, SessionForkResult,
+    SessionHistoryResult, SessionListResult, SessionLoadResult, SessionPromptResult,
+    SessionSwitchLeafResult, SessionTreeResult, Snapshot, TriggerListResult,
 };
 use loom_protocol::{PromptContent, StreamingBehavior};
 use serde_json::Value as JsonValue;
@@ -273,10 +273,13 @@ pub enum Effect {
         /// Optional scope filter.
         scope_id: Option<String>,
     },
-    /// Read preview bytes for a named artifact via `artifact/read`.
+    /// Read preview bytes for a named artifact or truncated tool output via `artifact/read`.
     LoadArtifactPreview {
         /// Artifact entry to preview.
         entry: NamedArtifactEntry,
+        /// Exact artifact reference when available (for example from a truncated
+        /// tool output whose `location` is not `blob:<id>`).
+        artifact_ref: Option<Box<ArtifactRef>>,
     },
     /// Focus the pending child approval modal for an optional child session id.
     /// Handled synchronously by `AppState` when emitted from a modal.

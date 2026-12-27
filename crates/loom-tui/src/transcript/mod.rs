@@ -21,9 +21,9 @@ pub use view::TranscriptRow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use loom_app_client::{ContentBlock, MediaKind, Message, Role};
+use loom_app_client::{ArtifactRef, ContentBlock, MediaKind, Message, Role};
 use loom_protocol::ui_descriptors::{UiRenderDescriptor, UiRenderKind};
-use loom_protocol::{SessionEvent, Snapshot};
+use loom_protocol::{SessionEvent, Snapshot, TruncatedOutput};
 use serde_json::Value;
 
 use crate::markdown::{MarkdownCache, MarkdownTransformPipeline};
@@ -36,11 +36,20 @@ pub(super) enum PartKind {
     Thinking,
 }
 
-/// Block-index slot mapping a streaming block index to an assistant part.
-#[derive(Debug, Clone, Copy)]
+/// Block-index slot mapping a streaming block index to an assistant part or
+/// pending tool call.
+#[derive(Debug, Clone)]
 pub(super) enum BlockSlot {
     Empty,
-    Part { kind: PartKind, index: usize },
+    Part {
+        kind: PartKind,
+        index: usize,
+    },
+    ToolCall {
+        call_id: String,
+        args_bytes: usize,
+        preview: String,
+    },
 }
 
 #[derive(Debug)]
@@ -366,7 +375,7 @@ impl Transcript {
                                 status: ToolStatus::Running,
                                 is_error: false,
                                 duration_ms: None,
-                                truncated: false,
+                                truncated: None,
                                 structured_output: None,
                                 render_text: descriptors::tool_render_text(
                                     name,
@@ -390,17 +399,20 @@ impl Transcript {
                     } = block
                     {
                         let output = extract_content_output(content);
+                        let parsed_truncated = parse_truncation_note(&output);
                         if let Some(&index) = self.tool_cells.get(tool_call_id) {
                             if let CellKind::Tool {
                                 output: cell_output,
                                 status,
                                 is_error: cell_error,
+                                truncated: cell_truncated,
                                 ..
                             } = &mut self.cells[index].kind
                             {
                                 *cell_output = output;
                                 *status = ToolStatus::Done;
                                 *cell_error = *is_error;
+                                *cell_truncated = parsed_truncated;
                             }
                             self.cells[index].invalidate();
                             self.cells[index].set_finalized(true);
@@ -415,7 +427,7 @@ impl Transcript {
                                     status: ToolStatus::Done,
                                     is_error: *is_error,
                                     duration_ms: None,
-                                    truncated: false,
+                                    truncated: parsed_truncated,
                                     structured_output: None,
                                     render_text: descriptors::tool_render_text(
                                         tool_name.as_deref().unwrap_or("tool"),
@@ -746,4 +758,32 @@ pub(super) fn extract_content_output(content: &[ContentBlock]) -> String {
         }
     }
     parts.join("\n")
+}
+
+const TRUNCATION_MARKER: &str = "full output stored as artifact ";
+
+/// Extracts the artifact reference and original byte length from the
+/// output-budget truncation note embedded in persisted tool output.
+pub(super) fn parse_truncation_note(text: &str) -> Option<TruncatedOutput> {
+    let start = text.find(TRUNCATION_MARKER)? + TRUNCATION_MARKER.len();
+    let rest = &text[start..];
+    let (id, rest) = rest.split_once(" at ")?;
+    let end = rest.rfind(" (")?;
+    let location = &rest[..end];
+    let tail = &rest[end + 2..];
+    let size_part = tail.split(" bytes)").next()?;
+    let total_bytes: usize = size_part.trim().parse().ok()?;
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    Some(TruncatedOutput {
+        total_bytes,
+        artifact_ref: ArtifactRef {
+            id: id.to_string(),
+            location: location.to_string(),
+            bytes: total_bytes,
+            sha256: None,
+        },
+    })
 }

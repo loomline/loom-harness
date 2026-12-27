@@ -3,12 +3,13 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use loom_protocol::TruncatedOutput;
 use loom_protocol::ui_descriptors::UiRenderSlots;
 
 use crate::markdown::{MarkdownCache, MarkdownTransformPipeline};
 use crate::theme::{Theme, parse_color};
 use crate::tool::{
-    ToolRenderer, ToolRendererRegistry, ToolStatus, ToolView, metadata_lines, render_tool_with,
+    ToolRenderer, ToolRendererRegistry, ToolStatus, ToolView, metadata_lines, push_styled_wrapped,
 };
 use crate::width::{display_width, sanitize_text, truncate_to_width, wrap_line, wrap_text};
 
@@ -28,7 +29,7 @@ struct ToolFields<'a> {
     status: ToolStatus,
     is_error: bool,
     duration_ms: Option<u64>,
-    truncated: bool,
+    truncated: Option<&'a TruncatedOutput>,
     structured_output: Option<&'a serde_json::Value>,
 }
 
@@ -68,7 +69,7 @@ pub(crate) fn render_cell(
                 status: *status,
                 is_error: *is_error,
                 duration_ms: *duration_ms,
-                truncated: *truncated,
+                truncated: truncated.as_ref(),
                 structured_output: structured_output.as_ref(),
             };
             let renderer = renderers.resolve(name);
@@ -315,7 +316,7 @@ fn render_tool_lines_with_slots(
         output,
         is_error: fields.is_error,
         duration_ms: fields.duration_ms,
-        truncated: fields.truncated,
+        truncated: fields.truncated.is_some(),
         structured_output: fields.structured_output,
     };
     let inner = width.saturating_sub(2).max(1);
@@ -355,6 +356,10 @@ fn render_tool_lines_with_slots(
         }
     } else {
         rendered.extend(renderer.render_output(&view, expanded, theme, inner));
+    }
+
+    if let Some(info) = fields.truncated {
+        push_styled_wrapped(&mut rendered, &truncation_notice(info), theme.dim, inner);
     }
 
     if let Some(progress) = fields.progress {
@@ -652,7 +657,7 @@ fn render_tool_lines(
         output,
         is_error: fields.is_error,
         duration_ms: fields.duration_ms,
-        truncated: fields.truncated,
+        truncated: fields.truncated.is_some(),
         structured_output: fields.structured_output,
     };
     let inner = width.saturating_sub(2);
@@ -661,13 +666,20 @@ fn render_tool_lines(
     if inner <= 1 {
         let marker_text = truncate_to_width(marker, width).to_string();
         let mut out = vec![Line::from(Span::styled(marker_text, marker_style))];
-        out.extend(render_tool_with(renderer, &view, expanded, theme, width));
+        out.extend(render_tool_body(
+            renderer,
+            &view,
+            fields.truncated,
+            expanded,
+            theme,
+            width,
+        ));
         if let Some(progress) = fields.progress {
             out.extend(render_progress(progress, width, theme));
         }
         return out;
     }
-    let mut rendered = render_tool_with(renderer, &view, expanded, theme, inner);
+    let mut rendered = render_tool_body(renderer, &view, fields.truncated, expanded, theme, inner);
     if let Some(progress) = fields.progress {
         rendered.extend(render_progress(progress, inner, theme));
     }
@@ -688,6 +700,35 @@ fn render_tool_lines(
         out.push(line);
     }
     out
+}
+
+fn truncation_notice(info: &TruncatedOutput) -> String {
+    if info.artifact_ref.id.is_empty() {
+        format!("… output truncated ({} bytes)", info.total_bytes)
+    } else {
+        format!(
+            "… output truncated ({} bytes; Alt+I to inspect)",
+            info.total_bytes
+        )
+    }
+}
+
+fn render_tool_body(
+    renderer: &dyn ToolRenderer,
+    view: &ToolView<'_>,
+    truncated: Option<&TruncatedOutput>,
+    expanded: bool,
+    theme: &Theme,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = renderer.render_header(view.name, view.arguments, theme, width);
+    if view.output.is_some() {
+        lines.extend(renderer.render_output(view, expanded, theme, width));
+    }
+    if let Some(info) = truncated {
+        push_styled_wrapped(&mut lines, &truncation_notice(info), theme.dim, width);
+    }
+    lines
 }
 
 /// Render the latest tool progress as a dim, wrapped line bounded to a few rows.

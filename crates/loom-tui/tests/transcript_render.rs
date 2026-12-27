@@ -202,7 +202,7 @@ fn tool_cell_renders_markers_output_errors_and_truncation() {
     let lines = render_all_with(&mut truncated, 40, &theme, options);
     assert_eq!(
         lines_to_text(&lines),
-        "✓ bash {\"command\":\"cmd\"}\n  ok\n  … output truncated"
+        "✓ bash {\"command\":\"cmd\"}\n  ok\n  … output truncated (4096 bytes; Alt+I\n  to inspect)"
     );
 
     let mut orphan = Transcript::new();

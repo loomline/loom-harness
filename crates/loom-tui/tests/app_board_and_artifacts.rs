@@ -301,7 +301,10 @@ fn artifact_modal_lists_named_artifacts_and_previews_content() {
     })));
     assert!(matches!(
         effects.as_slice(),
-        [Effect::LoadArtifactPreview { entry: preview_entry }] if preview_entry.id == "ms-1"
+        [Effect::LoadArtifactPreview {
+            entry: preview_entry,
+            artifact_ref: None,
+        }] if preview_entry.id == "ms-1"
     ));
 
     let body = "Milestone v2 checks all pass.";
@@ -323,5 +326,116 @@ fn artifact_modal_lists_named_artifacts_and_previews_content() {
     assert!(
         rendered.contains("Milestone v2 checks all pass."),
         "missing preview body:\n{rendered}"
+    );
+}
+
+#[test]
+fn truncated_tool_output_preserves_artifact_ref_and_opens_preview_modal() {
+    use loom_app_client::{ArtifactRef, ContentBlock, Message, ToolResult};
+    use loom_protocol::TruncatedOutput;
+
+    let mut app = collab_app();
+    let expected_ref = ArtifactRef {
+        id: "art-trunc-1".to_string(),
+        location: "/var/tmp/blobs/art-trunc-1".to_string(),
+        bytes: 8192,
+        sha256: Some("c".repeat(64)),
+    };
+    let event = SessionEventParams {
+        session_id: "s-main".to_string(),
+        log_epoch: 1,
+        seq: 11,
+        event_id: "ev-tool-end".to_string(),
+        timestamp: 1000,
+        execution: None,
+        frame: None,
+        event: SessionEvent::ToolEnd {
+            tool_call_id: "call-big".to_string(),
+            tool_name: "dump_log".to_string(),
+            result: ToolResult::text("partial output"),
+            is_error: false,
+            error: None,
+            duration_ms: Some(12),
+            truncated: Some(TruncatedOutput {
+                total_bytes: 8192,
+                artifact_ref: expected_ref.clone(),
+            }),
+        },
+    };
+    let _ = app.handle_session_event(&event);
+
+    // Tool cell renders byte count and inspect key hint.
+    let theme = Theme::dark();
+    let scene = compose(&mut app, Rect::new(0, 0, 100, 20), &theme);
+    let transcript_text = scene
+        .transcript
+        .rows
+        .iter()
+        .map(|row| {
+            row.line
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        transcript_text.contains("8192 bytes"),
+        "expected truncated byte count in transcript:\n{transcript_text}"
+    );
+    assert!(
+        transcript_text.contains("Alt+I"),
+        "expected inspect hint in transcript:\n{transcript_text}"
+    );
+
+    // Pressing Alt+I opens the artifact modal and requests artifact/read with
+    // the exact non-`blob:` ArtifactRef from TruncatedOutput.
+    let effects = app.handle_term(TermInput::Key(KeyStroke::new(
+        KeyCode::Char('i'),
+        KeyModifiers::ALT,
+    )));
+    assert!(matches!(app.modals.top(), Some(Modal::Artifacts(_))));
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::LoadArtifactPreview {
+                entry,
+                artifact_ref: Some(r),
+            } if entry.artifact_id == "art-trunc-1" && r.as_ref() == &expected_ref
+        )),
+        "expected LoadArtifactPreview with exact artifact_ref, got {effects:?}"
+    );
+
+    // Snapshot-reconstructed truncation notes also preserve total_bytes and artifact_ref.
+    let mut snap = app_support::snapshot_with(vec![app_support::entry(
+        "t1",
+        Message::tool_results(vec![ContentBlock::tool_result(
+            "call-snap",
+            Some("dump_log".to_string()),
+            vec![ContentBlock::text(
+                "head\n[output truncated: showing 4 of 900 chars; handle blob:snap-art; full output stored as artifact snap-art at /tmp/blobs/snap-art (900 bytes)]",
+            )],
+            false,
+        )]),
+    )]);
+    snap.session_id = "s-snap".to_string();
+    let mut snap_app = AppState::from_snapshot(&snap);
+    snap_app.capabilities = app.capabilities.clone();
+    let snap_effects = snap_app.handle_term(TermInput::Key(KeyStroke::new(
+        KeyCode::Char('i'),
+        KeyModifiers::ALT,
+    )));
+    assert!(
+        snap_effects.iter().any(|effect| matches!(
+            effect,
+            Effect::LoadArtifactPreview {
+                entry,
+                artifact_ref: Some(r),
+            } if entry.artifact_id == "snap-art"
+                && r.location == "/tmp/blobs/snap-art"
+                && r.bytes == 900
+        )),
+        "expected snapshot LoadArtifactPreview with exact artifact_ref, got {snap_effects:?}"
     );
 }

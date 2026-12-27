@@ -1,9 +1,9 @@
 //! Live session-event projection onto [`Transcript`] cells.
 
 use loom_app_client::{
-    CompactionOutcome, CompactionTrigger, LoomError, RetryOutcome, Role, ToolResult,
+    CompactionOutcome, CompactionTrigger, ContentBlock, LoomError, RetryOutcome, Role, ToolResult,
 };
-use loom_protocol::{MessageDelta, SessionEvent, ToolUpdate};
+use loom_protocol::{MessageDelta, SessionEvent, ToolUpdate, TruncatedOutput};
 use serde_json::Value;
 
 use crate::markdown::MarkdownCache;
@@ -15,6 +15,8 @@ use super::{
     ActiveMessage, BlockSlot, PartKind, Transcript, assistant_parts, extract_content_output,
     user_cell_kind,
 };
+
+const STREAMING_ARGS_PREVIEW_BYTES: usize = 160;
 
 impl Transcript {
     pub(super) fn apply_event_inner(&mut self, event: &SessionEvent) -> bool {
@@ -68,7 +70,7 @@ impl Transcript {
                     *is_error,
                     error.as_ref(),
                     *duration_ms,
-                    truncated.is_some(),
+                    truncated.as_ref(),
                 );
                 true
             }
@@ -208,10 +210,15 @@ impl Transcript {
             MessageDelta::ThinkingDelta { index, delta } => {
                 (*index, delta.as_str(), PartKind::Thinking)
             }
-            MessageDelta::ThinkingSignatureDelta { .. }
-            | MessageDelta::ToolCallStart { .. }
-            | MessageDelta::ToolCallArgsDelta { .. }
-            | MessageDelta::BlockEnd { .. } => return false,
+            MessageDelta::ToolCallStart { index, id, name } => {
+                return self.apply_tool_call_start(message_id, *index, id, name);
+            }
+            MessageDelta::ToolCallArgsDelta { index, delta } => {
+                return self.apply_tool_call_args_delta(message_id, *index, delta);
+            }
+            MessageDelta::ThinkingSignatureDelta { .. } | MessageDelta::BlockEnd { .. } => {
+                return false;
+            }
             _ => return false,
         };
         if text.is_empty() {
@@ -230,8 +237,8 @@ impl Transcript {
             CellKind::Assistant { parts, .. } => parts,
             _ => return false,
         };
-        match *slot {
-            BlockSlot::Empty => {
+        match slot {
+            BlockSlot::Empty | BlockSlot::ToolCall { .. } => {
                 let part_index = parts.len();
                 parts.push(match kind {
                     PartKind::Text => AssistantPart::Text(text.to_string()),
@@ -246,7 +253,8 @@ impl Transcript {
                 kind: existing_kind,
                 index: part_index,
             } => {
-                if existing_kind == kind {
+                let part_index = *part_index;
+                if *existing_kind == kind {
                     match &mut parts[part_index] {
                         AssistantPart::Text(existing) => existing.push_str(text),
                         AssistantPart::Thinking(existing) => existing.push_str(text),
@@ -265,6 +273,160 @@ impl Transcript {
         }
         self.cells[cell_index].invalidate();
         true
+    }
+
+    fn apply_tool_call_start(
+        &mut self,
+        message_id: &str,
+        index: usize,
+        id: &str,
+        name: &str,
+    ) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        self.ensure_active_cell(message_id);
+        let tool_index = if let Some(&existing) = self.tool_cells.get(id) {
+            if let CellKind::Tool {
+                name: cell_name,
+                progress,
+                status,
+                ..
+            } = &mut self.cells[existing].kind
+            {
+                if cell_name.is_empty() || cell_name == "tool" {
+                    *cell_name = name.to_string();
+                }
+                if *status == ToolStatus::Running {
+                    *progress = Some("preparing arguments (0 bytes)".to_string());
+                }
+            }
+            self.cells[existing].invalidate();
+            existing
+        } else {
+            let idx = self.push_cell(
+                CellKind::Tool {
+                    call_id: id.to_string(),
+                    name: name.to_string(),
+                    arguments: Value::Null,
+                    output: String::new(),
+                    progress: Some("preparing arguments (0 bytes)".to_string()),
+                    status: ToolStatus::Running,
+                    is_error: false,
+                    duration_ms: None,
+                    truncated: None,
+                    structured_output: None,
+                    render_text: descriptors::tool_render_text(name, &self.render_descriptors),
+                },
+                false,
+            );
+            self.tool_cells.insert(id.to_string(), idx);
+            idx
+        };
+        let active = self
+            .active
+            .as_mut()
+            .expect("active message set by ensure_active_cell");
+        while active.blocks.len() <= index {
+            active.blocks.push(BlockSlot::Empty);
+        }
+        active.blocks[index] = BlockSlot::ToolCall {
+            call_id: id.to_string(),
+            args_bytes: 0,
+            preview: String::new(),
+        };
+        let _ = tool_index;
+        true
+    }
+
+    fn apply_tool_call_args_delta(&mut self, message_id: &str, index: usize, delta: &str) -> bool {
+        if delta.is_empty() {
+            return false;
+        }
+        let (call_id, progress) = {
+            let Some(active) = self
+                .active
+                .as_mut()
+                .filter(|active| active.message_id == message_id)
+            else {
+                return false;
+            };
+            let Some(BlockSlot::ToolCall {
+                call_id,
+                args_bytes,
+                preview,
+            }) = active.blocks.get_mut(index)
+            else {
+                return false;
+            };
+            *args_bytes = args_bytes.saturating_add(delta.len());
+            append_streaming_preview(preview, delta);
+            let suffix = if *args_bytes > preview.len() {
+                "…"
+            } else {
+                ""
+            };
+            let line = if preview.is_empty() {
+                format!("streaming arguments ({args_bytes} bytes)")
+            } else {
+                format!("streaming arguments ({args_bytes} bytes): {preview}{suffix}")
+            };
+            (call_id.clone(), line)
+        };
+        let Some(&tool_index) = self.tool_cells.get(&call_id) else {
+            return false;
+        };
+        if let CellKind::Tool {
+            status: ToolStatus::Running,
+            progress: cell_progress,
+            ..
+        } = &mut self.cells[tool_index].kind
+        {
+            *cell_progress = Some(progress);
+            self.cells[tool_index].invalidate();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reconcile_streamed_tool_calls(
+        &mut self,
+        active: Option<ActiveMessage>,
+        final_blocks: &[ContentBlock],
+    ) {
+        let Some(active) = active else {
+            return;
+        };
+        for slot in active.blocks {
+            let BlockSlot::ToolCall { call_id, .. } = slot else {
+                continue;
+            };
+            let Some(&index) = self.tool_cells.get(&call_id) else {
+                continue;
+            };
+            let final_call = final_blocks.iter().find_map(|block| match block {
+                ContentBlock::ToolCall { id, arguments, .. } if id == &call_id => Some(arguments),
+                _ => None,
+            });
+            if let CellKind::Tool {
+                arguments,
+                progress,
+                status,
+                ..
+            } = &mut self.cells[index].kind
+                && *status == ToolStatus::Running
+            {
+                *progress = None;
+                if let Some(final_args) = final_call {
+                    *arguments = final_args.clone();
+                } else {
+                    *status = ToolStatus::Done;
+                    self.cells[index].set_finalized(true);
+                }
+                self.cells[index].invalidate();
+            }
+        }
     }
 
     fn apply_message_end(&mut self, message_id: &str, message: &loom_app_client::Message) -> bool {
@@ -298,6 +460,10 @@ impl Transcript {
                     .as_ref()
                     .filter(|active| active.message_id == message_id)
                     .map(|active| active.cell_index);
+                let taken = self
+                    .active
+                    .take_if(|active| active.message_id == message_id)
+                    .or_else(|| self.active.take());
                 if let Some(index) = reuse {
                     if let CellKind::Assistant {
                         parts: cell_parts, ..
@@ -316,7 +482,7 @@ impl Transcript {
                         true,
                     );
                 }
-                self.active = None;
+                self.reconcile_streamed_tool_calls(taken, &message.content);
                 true
             }
             Role::Tool | Role::System => false,
@@ -346,7 +512,7 @@ impl Transcript {
                 *status = ToolStatus::Running;
                 *is_error = false;
                 *duration_ms = None;
-                *truncated = false;
+                *truncated = None;
                 *structured_output = None;
                 *render_text = descriptors::tool_render_text(tool_name, &self.render_descriptors);
             }
@@ -363,7 +529,7 @@ impl Transcript {
                     status: ToolStatus::Running,
                     is_error: false,
                     duration_ms: None,
-                    truncated: false,
+                    truncated: None,
                     structured_output: None,
                     render_text: descriptors::tool_render_text(tool_name, &self.render_descriptors),
                 },
@@ -423,7 +589,7 @@ impl Transcript {
         is_error: bool,
         error: Option<&LoomError>,
         duration_ms: Option<u64>,
-        truncated: bool,
+        truncated: Option<&TruncatedOutput>,
     ) {
         let extracted = extract_content_output(&result.content);
         let output = if extracted.is_empty() {
@@ -456,7 +622,7 @@ impl Transcript {
                 *status = ToolStatus::Done;
                 *cell_error = is_error;
                 *cell_duration = duration_ms;
-                *cell_truncated = truncated;
+                *cell_truncated = truncated.cloned();
                 *cell_structured_output = result.structured_output.clone();
             }
             self.cells[index].invalidate();
@@ -472,7 +638,7 @@ impl Transcript {
                     status: ToolStatus::Done,
                     is_error,
                     duration_ms,
-                    truncated,
+                    truncated: truncated.cloned(),
                     structured_output: result.structured_output.clone(),
                     render_text: descriptors::tool_render_text(tool_name, &self.render_descriptors),
                 },
@@ -480,6 +646,19 @@ impl Transcript {
             );
             self.tool_cells.insert(tool_call_id.to_string(), index);
         }
+    }
+}
+
+fn append_streaming_preview(preview: &mut String, delta: &str) {
+    for ch in delta.chars() {
+        let normalized = match ch {
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        };
+        if preview.len() + normalized.len_utf8() > STREAMING_ARGS_PREVIEW_BYTES {
+            break;
+        }
+        preview.push(normalized);
     }
 }
 

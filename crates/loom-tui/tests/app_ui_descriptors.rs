@@ -312,3 +312,39 @@ fn tool_render_descriptor_replaces_tool_rendering_with_fallback() {
         "tool descriptor fallback must be preferred: {joined:?}"
     );
 }
+
+#[test]
+fn descriptor_detail_is_rendered_sanitized_in_slots() {
+    let mut snap = snapshot();
+    let mut widget = descriptor("ext", "widget", UiSlot::Widget, "Syncing");
+    widget.title = Some("Status".to_string());
+    widget.detail = Some("batch\u{1b}[31m 2 of 3".to_string());
+    widget.progress = Some(UiDescriptorProgress {
+        current: 2,
+        total: Some(3),
+    });
+    let mut footer = descriptor("ext", "footer", UiSlot::Footer, "Mode");
+    footer.detail = Some("read-only".to_string());
+    snap.ui_descriptors = vec![widget, footer];
+
+    let mut state = state_with(&snap);
+    let theme = Theme::dark();
+    let lines = render_lines(&mut state, 160, 10, &theme);
+    let widget_row = lines
+        .iter()
+        .find(|line| line.contains("Syncing"))
+        .expect("widget row");
+    assert!(
+        widget_row.contains("batch 2 of 3"),
+        "expected sanitized detail in widget row: {widget_row:?}"
+    );
+    assert!(
+        !widget_row.contains('\u{1b}'),
+        "ANSI escape must be sanitized from detail: {widget_row:?}"
+    );
+    let footer_row = lines.last().expect("footer row");
+    assert!(
+        footer_row.contains("read-only"),
+        "expected detail in footer row: {footer_row:?}"
+    );
+}

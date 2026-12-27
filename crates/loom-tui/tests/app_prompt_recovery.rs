@@ -256,3 +256,35 @@ fn command_run_submit_while_running_falls_back_to_follow_up_without_steering_cap
         }]
     );
 }
+
+#[test]
+fn prompt_ok_queued_sets_status_hint() {
+    let mut state = new_state();
+    let effects = state.apply_rpc(RpcOutcome::Prompt(Ok(SessionPromptResult {
+        turn_id: None,
+        queued: true,
+    })));
+    assert!(effects.is_empty());
+    assert!(
+        state
+            .status_hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("queued")),
+        "expected queued status hint, got {:?}",
+        state.status_hint
+    );
+    let scene = loom_tui::compose(
+        &mut state,
+        ratatui::layout::Rect::new(0, 0, 100, 20),
+        &loom_tui::Theme::dark(),
+    );
+    let footer = scene
+        .footer
+        .expect("footer")
+        .lines
+        .iter()
+        .flat_map(|l| l.spans.iter())
+        .map(|s| s.content.as_ref())
+        .collect::<String>();
+    assert!(footer.contains("queued"), "footer missing queued: {footer}");
+}

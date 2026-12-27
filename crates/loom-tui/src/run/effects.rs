@@ -297,11 +297,17 @@ pub(crate) async fn execute_effect_with_workspace(
                 })
                 .await,
         ),
-        Effect::LoadArtifactPreview { entry } => {
+        Effect::LoadArtifactPreview {
+            entry,
+            artifact_ref,
+        } => {
             let artifact_id = entry.artifact_id.clone();
+            let resolved_ref = artifact_ref
+                .map(|boxed| *boxed)
+                .unwrap_or_else(|| entry.artifact_ref());
             let result = client
                 .artifact_read(loom_app_client::ArtifactReadParams {
-                    artifact_ref: entry.artifact_ref(),
+                    artifact_ref: resolved_ref,
                     offset: 0,
                     limit: ARTIFACT_PREVIEW_BYTES,
                 })
@@ -497,7 +503,7 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
             result: Err(error),
         },
         Effect::LoadArtifacts { .. } => RpcOutcome::ArtifactList(Err(error)),
-        Effect::LoadArtifactPreview { entry } => RpcOutcome::ArtifactPreview {
+        Effect::LoadArtifactPreview { entry, .. } => RpcOutcome::ArtifactPreview {
             artifact_id: entry.artifact_id,
             result: Err(error),
         },

@@ -56,6 +56,12 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
     if state.resumable {
         push_segment(&mut spans, "resumable", theme.warning, theme);
     }
+    if state.terminal_mode == crate::term::TerminalMode::Inline
+        && state.history_cursor.is_some()
+        && !state.history_loading
+    {
+        push_segment(&mut spans, "PgUp: older history", theme.footer, theme);
+    }
     if let Some(badge) =
         super::subsessions::pending_approval_badge(state.child_pending_approval_count())
     {

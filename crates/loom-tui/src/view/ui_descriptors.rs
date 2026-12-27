@@ -22,7 +22,8 @@ pub(crate) fn level_style(level: Option<UiDescriptorLevel>, theme: &Theme) -> St
 /// Plain-text display label for one descriptor.
 ///
 /// The required `text` fallback is always rendered, optionally prefixed by the
-/// title and suffixed with bounded progress counts.
+/// title, annotated with sanitized `detail`, and suffixed with bounded
+/// progress counts.
 pub(crate) fn descriptor_label(descriptor: &UiDescriptor) -> String {
     let text = sanitize_inline(&descriptor.text);
     let text = text.trim();
@@ -41,6 +42,13 @@ pub(crate) fn descriptor_label(descriptor: &UiDescriptor) -> String {
         }
         None => text.to_string(),
     };
+    if let Some(detail) = descriptor.detail.as_deref() {
+        let detail = sanitize_inline(detail);
+        let detail = detail.trim();
+        if !detail.is_empty() {
+            label.push_str(&format!(" ({detail})"));
+        }
+    }
     if let Some(progress) = descriptor.progress {
         match progress.total {
             Some(total) => label.push_str(&format!(" {}/{}", progress.current, total)),

@@ -55,10 +55,7 @@ impl AppState {
                 Vec::new()
             }
             MouseAction::Up(MouseButton::Left) => self.mouse_left_up(),
-            MouseAction::ScrollUp => {
-                self.scroll_wheel_up(mouse.column, mouse.row);
-                Vec::new()
-            }
+            MouseAction::ScrollUp => self.scroll_wheel_up(mouse.column, mouse.row),
             MouseAction::ScrollDown => {
                 self.scroll_wheel_down(mouse.column, mouse.row);
                 Vec::new()
@@ -67,13 +64,21 @@ impl AppState {
         }
     }
 
-    fn scroll_wheel_up(&mut self, column: u16, row: u16) {
+    fn scroll_wheel_up(&mut self, column: u16, row: u16) -> Vec<Effect> {
         if self.wheel_targets_side_panel(column, row) {
             if let Some(panel) = self.side_panel.as_mut() {
                 panel.transcript.scroll_up(WHEEL_SCROLL_ROWS);
             }
+            Vec::new()
         } else if self.transcript_view.contains_cell(column, row) {
             self.transcript.scroll_up(WHEEL_SCROLL_ROWS);
+            if self.transcript.viewport_offset() == 0 {
+                self.request_history()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
         }
     }
 
