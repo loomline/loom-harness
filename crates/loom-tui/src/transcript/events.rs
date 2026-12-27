@@ -17,6 +17,7 @@ use super::{
 };
 
 const STREAMING_ARGS_PREVIEW_BYTES: usize = 160;
+const MAX_STREAMING_BLOCKS: usize = 1024;
 
 impl Transcript {
     pub(super) fn apply_event_inner(&mut self, event: &SessionEvent) -> bool {
@@ -221,7 +222,7 @@ impl Transcript {
             }
             _ => return false,
         };
-        if text.is_empty() {
+        if text.is_empty() || index >= MAX_STREAMING_BLOCKS {
             return false;
         }
         let cell_index = self.ensure_active_cell(message_id);
@@ -282,7 +283,7 @@ impl Transcript {
         id: &str,
         name: &str,
     ) -> bool {
-        if id.is_empty() {
+        if id.is_empty() || index >= MAX_STREAMING_BLOCKS {
             return false;
         }
         self.ensure_active_cell(message_id);
@@ -433,19 +434,17 @@ impl Transcript {
         if !matches!(message.role, Role::System)
             && let Some(kind) = descriptors::message_cell_kind(message, &self.render_descriptors)
         {
-            let reuse = self
+            let taken = self
                 .active
-                .as_ref()
-                .filter(|active| active.message_id == message_id)
-                .map(|active| active.cell_index);
-            if let Some(index) = reuse {
-                self.cells[index].kind = kind;
-                self.cells[index].invalidate();
-                self.cells[index].set_finalized(true);
+                .take_if(|active| active.message_id == message_id);
+            if let Some(active) = &taken {
+                self.cells[active.cell_index].kind = kind;
+                self.cells[active.cell_index].invalidate();
+                self.cells[active.cell_index].set_finalized(true);
             } else {
                 self.push_cell(kind, true);
             }
-            self.active = None;
+            self.reconcile_streamed_tool_calls(taken, &message.content);
             return true;
         }
         match message.role {
@@ -455,24 +454,18 @@ impl Transcript {
             }
             Role::Assistant => {
                 let parts = assistant_parts(&message.content);
-                let reuse = self
-                    .active
-                    .as_ref()
-                    .filter(|active| active.message_id == message_id)
-                    .map(|active| active.cell_index);
                 let taken = self
                     .active
-                    .take_if(|active| active.message_id == message_id)
-                    .or_else(|| self.active.take());
-                if let Some(index) = reuse {
+                    .take_if(|active| active.message_id == message_id);
+                if let Some(active) = &taken {
                     if let CellKind::Assistant {
                         parts: cell_parts, ..
-                    } = &mut self.cells[index].kind
+                    } = &mut self.cells[active.cell_index].kind
                     {
                         *cell_parts = parts;
                     }
-                    self.cells[index].invalidate();
-                    self.cells[index].set_finalized(true);
+                    self.cells[active.cell_index].invalidate();
+                    self.cells[active.cell_index].set_finalized(true);
                 } else {
                     self.push_cell(
                         CellKind::Assistant {

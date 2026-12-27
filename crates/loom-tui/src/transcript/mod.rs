@@ -762,6 +762,13 @@ pub(super) fn extract_content_output(content: &[ContentBlock]) -> String {
 
 const TRUNCATION_MARKER: &str = "full output stored as artifact ";
 
+fn is_sha256_hex(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Extracts the artifact reference and original byte length from the
 /// output-budget truncation note embedded in persisted tool output.
 pub(super) fn parse_truncation_note(text: &str) -> Option<TruncatedOutput> {
@@ -769,19 +776,19 @@ pub(super) fn parse_truncation_note(text: &str) -> Option<TruncatedOutput> {
     let rest = &text[start..];
     let (id, rest) = rest.split_once(" at ")?;
     let end = rest.rfind(" (")?;
-    let location = &rest[..end];
+    let _location = &rest[..end];
     let tail = &rest[end + 2..];
     let size_part = tail.split(" bytes)").next()?;
     let total_bytes: usize = size_part.trim().parse().ok()?;
     let id = id.trim();
-    if id.is_empty() {
+    if !is_sha256_hex(id) {
         return None;
     }
     Some(TruncatedOutput {
         total_bytes,
         artifact_ref: ArtifactRef {
             id: id.to_string(),
-            location: location.to_string(),
+            location: String::new(),
             bytes: total_bytes,
             sha256: None,
         },
