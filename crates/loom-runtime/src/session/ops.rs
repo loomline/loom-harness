@@ -20,7 +20,7 @@ use loom_session::{
 };
 use serde_json::Value;
 
-use crate::catalog::{EnvKeys, resolve_switched_model, resolved_thinking};
+use crate::catalog::{EnvKeys, resolve_switched_model_with_provider, resolved_thinking};
 use crate::context::EpochSwitchReason;
 
 use super::RuntimeSession;
@@ -32,6 +32,16 @@ impl RuntimeSession {
     /// Switch the active model, rebuild the agent, and persist a
     /// `ModelChange` entry when the resolved model or provider changed.
     pub fn switch_model(&mut self, model: &str) -> Result<(), LoomError> {
+        self.switch_model_with_provider(model, None)
+    }
+
+    /// Switch the active model, optionally pinned to `provider` to
+    /// disambiguate identical model ids across providers.
+    pub fn switch_model_with_provider(
+        &mut self,
+        model: &str,
+        provider: Option<&str>,
+    ) -> Result<(), LoomError> {
         let mut new_config = self.config.clone();
         new_config.model = Some(model.to_string());
         #[cfg(feature = "extensions")]
@@ -62,12 +72,13 @@ impl RuntimeSession {
                 api_key_store.get(key)
             }
         };
-        let mut new_resolved = resolve_switched_model(
+        let mut new_resolved = resolve_switched_model_with_provider(
             &mut new_config,
             &new_catalog,
             &env_keys,
             Some(&self.resolved.provider),
             model,
+            provider,
             false,
             &env,
         )?;

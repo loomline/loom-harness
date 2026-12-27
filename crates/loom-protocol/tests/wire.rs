@@ -236,6 +236,7 @@ fn session_params_roundtrip() {
         serde_json::to_value(SessionSetModelParams {
             session_id: "s1".into(),
             model: "claude-sonnet".into(),
+            provider: None,
         })
         .unwrap(),
         serde_json::to_value(SessionSetPermissionModeParams {
@@ -581,6 +582,7 @@ fn results_roundtrip_and_wire_names() {
         serde_json::to_value(SessionSetModelResult {
             session_id: "s1".into(),
             model: "claude-sonnet".into(),
+            provider: None,
         })
         .unwrap(),
         serde_json::to_value(SessionSetPermissionModeResult {
@@ -673,4 +675,30 @@ fn results_roundtrip_and_wire_names() {
     .unwrap();
     assert_eq!(decoded.kind, MediaKind::File);
     assert_eq!(decoded.artifact_ref.id, "blob-1");
+}
+
+#[test]
+fn session_set_model_and_session_info_carry_optional_provider() {
+    let params_json = json!({
+        "session_id": "s1",
+        "model": "shared-model",
+        "provider": "provider-b"
+    });
+    let params: SessionSetModelParams = serde_json::from_value(params_json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&params).unwrap(), params_json);
+
+    let result_json = json!({
+        "session_id": "s1",
+        "model": "shared-model",
+        "provider": "provider-b"
+    });
+    let result: SessionSetModelResult = serde_json::from_value(result_json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&result).unwrap(), result_json);
+
+    let info_json = json!({
+        "model": "shared-model",
+        "provider": "provider-b"
+    });
+    let info: SessionInfo = serde_json::from_value(info_json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&info).unwrap(), info_json);
 }

@@ -285,6 +285,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
             vec![
                 ("name", string()),
                 ("model", string()),
+                ("provider", string()),
                 ("permission_mode", string()),
                 ("thinking_level", string()),
                 ("context", reference("ContextUsage")),

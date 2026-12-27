@@ -12,7 +12,7 @@ use crate::notify::{FocusState, NotificationTrigger};
 use crate::transcript::NoticeLevel;
 
 use super::effects::{Activity, AttachmentChip, Effect, OpenedSession, RpcOutcome, SessionTarget};
-use super::modals::{Modal, filter_models};
+use super::modals::{Modal, filter_models, model_matches_current};
 use super::state::{AppState, fork_choices_from_snapshot};
 
 impl AppState {
@@ -538,8 +538,15 @@ impl AppState {
                             "extensions unchanged"
                         };
                         self.transcript.push_notice(text, NoticeLevel::Dim);
-                        if reloaded.reloaded && self.method_supported(methods::COMMAND_LIST) {
-                            return vec![Effect::RefreshCommands];
+                        if reloaded.reloaded {
+                            let mut effects = Vec::new();
+                            if self.method_supported(methods::COMMAND_LIST) {
+                                effects.push(Effect::RefreshCommands);
+                            }
+                            if self.method_supported(methods::MODEL_LIST) {
+                                effects.push(Effect::LoadModels);
+                            }
+                            return effects;
                         }
                     }
                     Err(error) => self.report_error("reload extensions", &error),
@@ -761,6 +768,9 @@ impl AppState {
         if self.method_supported(methods::COMMAND_LIST) {
             effects.push(Effect::RefreshCommands);
         }
+        if self.method_supported(methods::MODEL_LIST) {
+            effects.push(Effect::LoadModels);
+        }
         effects
     }
 
@@ -825,6 +835,9 @@ impl AppState {
         if self.method_supported(methods::COMMAND_LIST) {
             effects.push(Effect::RefreshCommands);
         }
+        if self.method_supported(methods::MODEL_LIST) {
+            effects.push(Effect::LoadModels);
+        }
         effects
     }
 
@@ -846,17 +859,31 @@ impl AppState {
                 models: picker_models,
                 selected,
                 filter,
-                ..
+                current,
+                current_provider,
             } = modal
             {
-                let old_id = filter_models(picker_models, &filter.expanded_text())
+                let old_key = filter_models(picker_models, &filter.expanded_text())
                     .get(*selected)
-                    .map(|model| model.id.clone());
+                    .map(|model| (model.provider.clone(), model.id.clone()));
                 *picker_models = models.clone();
                 let filtered = filter_models(picker_models, &filter.expanded_text());
-                *selected = old_id
-                    .and_then(|id| filtered.iter().position(|model| model.id == id))
-                    .unwrap_or(0);
+                *selected = match old_key {
+                    Some((provider, id)) => filtered
+                        .iter()
+                        .position(|model| model.provider == provider && model.id == id)
+                        .unwrap_or(0),
+                    None => filtered
+                        .iter()
+                        .position(|model| {
+                            model_matches_current(
+                                model,
+                                current.as_deref(),
+                                current_provider.as_deref(),
+                            )
+                        })
+                        .unwrap_or(0),
+                };
             }
         }
         self.models = models;

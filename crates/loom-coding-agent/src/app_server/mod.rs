@@ -168,6 +168,10 @@ impl SessionBackend for CodingSessionBackend {
         self.session.runtime_backend().model()
     }
 
+    fn provider(&self) -> Option<String> {
+        self.session.runtime_backend().provider()
+    }
+
     fn store(&self) -> Arc<dyn SessionStore> {
         self.session.runtime_backend().store()
     }
@@ -502,8 +506,20 @@ impl SessionBackend for CodingSessionBackend {
     }
 
     async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
+        self.set_model_with_provider(model, None).await
+    }
+
+    async fn set_model_with_provider(
+        &mut self,
+        model: &str,
+        provider: Option<&str>,
+    ) -> Result<(), LoomError> {
         self.paused.store(false, Ordering::SeqCst);
-        let result = self.session.runtime_backend_mut().set_model(model).await;
+        let result = self
+            .session
+            .runtime_backend_mut()
+            .set_model_with_provider(model, provider)
+            .await;
         self.session.sync_config();
         result
     }

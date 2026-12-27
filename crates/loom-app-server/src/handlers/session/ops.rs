@@ -21,7 +21,9 @@ use crate::backend::SubsessionControl;
 use crate::error::map_loom_error;
 use crate::handlers::{parse_params, to_value};
 use crate::ownership::check_expected_revision;
-use crate::runtime::{ActiveTurnState, QueuedTurn, SessionRuntime, apply_context_info};
+use crate::runtime::{
+    ActiveTurnState, QueuedTurn, SessionRuntime, apply_context_info, merge_runtime_info_identity,
+};
 use crate::server::ConnectionState;
 use crate::turn::{activate_turn_locked, emit_user_message_locked};
 
@@ -516,15 +518,7 @@ pub(in crate::handlers) async fn compact(
                     let mut runtime_state = shared.state.lock().await;
                     if !shared.is_deleted() && !shared.is_deleting() {
                         runtime_state.context_window = context_window;
-                        if info.name.is_none() {
-                            info.name = runtime_state.info.name.clone();
-                        }
-                        if info.model.is_none() {
-                            info.model = runtime_state.model.clone();
-                        }
-                        if info.model.is_some() {
-                            runtime_state.model = info.model.clone();
-                        }
+                        merge_runtime_info_identity(&mut runtime_state, &mut info);
                         shared.update_info_locked(&mut runtime_state, info).await;
                     }
                 }

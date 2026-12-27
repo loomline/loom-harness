@@ -48,10 +48,14 @@ async fn create_runtime(
     let session_id = backend.session_id();
     let store: Arc<dyn SessionStore> = backend.store();
     let model = backend.model();
+    let provider = backend.provider();
     let usage = backend.usage_summary();
     let mut info = backend.session_info();
     if info.model.is_none() {
         info.model = model.clone();
+    }
+    if info.provider.is_none() {
+        info.provider = provider;
     }
     if info.name.is_none() {
         info.name = store
@@ -120,6 +124,7 @@ async fn create_runtime(
         runtime_state.commands = Some(commands);
         runtime_state.extensions = Some(extensions);
         runtime_state.models = Some(models);
+        runtime_state.provider = info.provider.clone();
         runtime_state.info = info;
         runtime_state.context_window = context_window;
         runtime_state.approval_recorder = approval_recorder;

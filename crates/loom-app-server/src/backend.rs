@@ -44,11 +44,15 @@ pub enum ModelSwitchOutcome {
     /// Applied immediately (for example on an idle or paused session).
     Applied {
         model: String,
+        provider: Option<String>,
         /// True when a paused session was woken up by the switch.
         woke_paused: bool,
     },
     /// Queued to apply at the next turn/model-call boundary while running.
-    Queued { model: String },
+    Queued {
+        model: String,
+        provider: Option<String>,
+    },
 }
 
 /// Lock-free mid-run model switch handle exposed by a backend.
@@ -58,6 +62,24 @@ pub enum ModelSwitchOutcome {
 /// paused (applying immediately and waking the pause).
 pub trait ModelSwitchHandle: Send + Sync {
     fn request_model_switch(&self, model: &str) -> Result<ModelSwitchOutcome, LoomError>;
+
+    /// Switches the active model, optionally pinned to `provider` to
+    /// disambiguate identical model ids across providers. Defaults to
+    /// [`Self::request_model_switch`] when `provider` is `None` and fails
+    /// closed when an explicit provider is unsupported.
+    fn request_model_switch_with_provider(
+        &self,
+        model: &str,
+        provider: Option<&str>,
+    ) -> Result<ModelSwitchOutcome, LoomError> {
+        match provider {
+            None => self.request_model_switch(model),
+            Some(_) => Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "backend does not support explicit provider selection",
+            )),
+        }
+    }
 }
 
 /// Lock-free handle allowing `command/complete` to query argument completions
@@ -468,6 +490,10 @@ pub type BackendFactory =
 pub trait SessionBackend: Send {
     fn session_id(&self) -> String;
     fn model(&self) -> Option<String>;
+    /// Active provider paired with [`Self::model`], when known.
+    fn provider(&self) -> Option<String> {
+        None
+    }
     fn store(&self) -> Arc<dyn SessionStore>;
     fn set_permission_broker(&mut self, broker: Option<Arc<dyn PermissionBroker>>);
 
@@ -628,6 +654,24 @@ pub trait SessionBackend: Send {
         ))
     }
 
+    /// Switch the session's active model, optionally pinned to `provider` to
+    /// disambiguate identical model ids across providers. Defaults to
+    /// [`Self::set_model`] when `provider` is `None` and fails closed when an
+    /// explicit provider is unsupported.
+    async fn set_model_with_provider(
+        &mut self,
+        model: &str,
+        provider: Option<&str>,
+    ) -> Result<(), LoomError> {
+        match provider {
+            None => self.set_model(model).await,
+            Some(_) => Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "backend does not support explicit provider selection",
+            )),
+        }
+    }
+
     /// Switch the session's permission mode.
     async fn set_permission_mode(&mut self, _mode: &str) -> Result<(), LoomError> {
         Err(LoomError::new(
@@ -755,6 +799,7 @@ pub trait SessionBackend: Send {
     fn session_info(&self) -> SessionInfo {
         let mut info = SessionInfo::default();
         info.model = self.model();
+        info.provider = self.provider();
         info
     }
 

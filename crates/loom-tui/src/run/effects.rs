@@ -147,10 +147,10 @@ pub(crate) async fn execute_effect(
             label: "compact",
             result: client.session_compact(session_id).await.map(|_| ()),
         },
-        Effect::SetModel(model) => RpcOutcome::Mutation {
+        Effect::SetModel { model, provider } => RpcOutcome::Mutation {
             label: "set model",
             result: client
-                .session_set_model(session_id, &model)
+                .session_set_model_with_provider(session_id, &model, provider.as_deref())
                 .await
                 .map(|_| ()),
         },
@@ -414,7 +414,7 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
             label: "compact",
             result: Err(error),
         },
-        Effect::SetModel(_) => RpcOutcome::Mutation {
+        Effect::SetModel { .. } => RpcOutcome::Mutation {
             label: "set model",
             result: Err(error),
         },

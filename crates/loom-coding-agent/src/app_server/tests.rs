@@ -410,8 +410,13 @@ async fn factory_provider_override_and_switch_handle_ignore_env_hijack_on_prefix
         .request_model_switch("openai-responses/gpt-4o")
         .expect("handle switch accepts openai-responses/gpt-4o");
     match outcome {
-        loom_app_server::ModelSwitchOutcome::Applied { model, .. }
-        | loom_app_server::ModelSwitchOutcome::Queued { model } => assert_eq!(model, "gpt-4o"),
+        loom_app_server::ModelSwitchOutcome::Applied {
+            model, provider, ..
+        }
+        | loom_app_server::ModelSwitchOutcome::Queued { model, provider } => {
+            assert_eq!(model, "gpt-4o");
+            assert_eq!(provider.as_deref(), Some("openai-responses"));
+        }
     }
     let err = handle.request_model_switch("anthropic/gpt-4o").unwrap_err();
     assert_eq!(err.kind, ErrorKind::InvalidRequest);

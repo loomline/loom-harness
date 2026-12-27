@@ -396,6 +396,7 @@ fn picker_modals_snapshot() {
         selected: 1,
         filter,
         current: Some("claude-sonnet".to_string()),
+        current_provider: Some("anthropic".to_string()),
     });
     let model_text = render_snapshot(&mut model_state, 80, 12);
     assert!(model_text.contains("Model"));
@@ -711,6 +712,7 @@ fn tiny_terminals_never_panic_for_any_modal() {
             selected: 0,
             filter: Composer::new(),
             current: Some("claude-sonnet".to_string()),
+            current_provider: Some("anthropic".to_string()),
         },
         Modal::ThinkingPicker {
             current: Some("off".to_string()),

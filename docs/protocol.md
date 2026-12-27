@@ -437,16 +437,22 @@ runtime).
 
 ### `session/set_model`
 
-Params: `{"session_id": "<id>", "model": "<model id>"}`.
+Params: `{"session_id": "<id>", "model": "<model id>", "provider": "<provider id>"}`
+(`provider` optional).
 
-Requires a non-empty model id and rejects permanently `killed` sessions with
-`-32003` (`details.reason = "session_killed"`). When the backend exposes a
-lock-free `ModelSwitchHandle`, `session/set_model` succeeds while a turn is
-running (queuing the switch for the next turn boundary without blocking on the
-backend lock) and while a session is `paused` (applying immediately and waking
-the pause). Backends without a `ModelSwitchHandle` require an idle session.
-Result: `{"session_id": "<id>", "model": "<model id>"}`. The backend validates
-the model (the coding-agent backend rejects unknown models).
+Requires a non-empty model id (and when `provider` is present, a non-empty
+provider id) and rejects permanently `killed` sessions with `-32003`
+(`details.reason = "session_killed"`). Passing `provider` disambiguates models
+that share the same `id` across multiple configured providers. When the backend
+exposes a lock-free `ModelSwitchHandle`, `session/set_model` succeeds while a
+turn is running (queuing the switch for the next turn boundary without blocking
+on the backend lock) and while a session is `paused` (applying immediately and
+waking the pause). Backends without a `ModelSwitchHandle` require an idle
+session. Result:
+`{"session_id": "<id>", "model": "<model id>", "provider": "<provider id>"}`
+(`provider` omitted when unknown). The backend validates the model (and provider
+when supplied); backends without explicit provider selection fail closed when
+`provider` is specified.
 
 ### `session/set_permission_mode`
 
@@ -1435,14 +1441,15 @@ not leak into the next turn.
 ```
 
 - `info: SessionInfo` is `#[non_exhaustive]` and every field is optional:
-  optional `name`, `model`, `permission_mode`, `thinking_level`, `context:
-  {prompt_tokens, context_window}`, and `metadata` (a host-defined JSON object
-  of session metadata). Absent fields and empty `metadata` are omitted, so hosts
-  without coding-agent concepts can report only the metadata they support;
-  clients must tolerate absent and unknown fields. `SessionInfo.plan` and
-  `SessionPlanState` have been removed (Plan Mode uses `ext/plan/*`,
+  optional `name`, `model`, `provider`, `permission_mode`, `thinking_level`,
+  `context: {prompt_tokens, context_window}`, and `metadata` (a host-defined JSON
+  object of session metadata). Absent fields and empty `metadata` are omitted,
+  so hosts without coding-agent concepts can report only the metadata they
+  support; clients must tolerate absent and unknown fields. `SessionInfo.plan`
+  and `SessionPlanState` have been removed (Plan Mode uses `ext/plan/*`,
   `ExtensionState`, `UiDocument`, and `UiDescriptor`). `model` is no longer a
-  top-level snapshot field; read it from `info.model`.
+  top-level snapshot field; read it from `info.model` (and pair it with
+  `info.provider` when present).
 - `messages` is the newest page of the projected model-visible transcript
   (compaction applied, never containing `System` messages), each item as
   `{entry_id?: string, message}`. Persisted projected messages are capped to the

@@ -756,8 +756,22 @@ impl RuntimeSession {
     }
 
     pub fn model_info_for(&self, model: &str) -> Option<&ModelInfo> {
+        self.model_info_for_provider(model, None)
+    }
+
+    pub fn model_info_for_provider(
+        &self,
+        model: &str,
+        explicit_provider: Option<&str>,
+    ) -> Option<&ModelInfo> {
         let provider = Some(self.resolved.provider.as_str());
-        crate::catalog::resolve_catalog_model_info(&self.config, &self.catalog, provider, model)
+        crate::catalog::resolve_catalog_model_info_with_provider(
+            &self.config,
+            &self.catalog,
+            provider,
+            model,
+            explicit_provider,
+        )
     }
 
     pub fn model(&self) -> &str {

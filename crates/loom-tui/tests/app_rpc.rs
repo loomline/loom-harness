@@ -179,7 +179,7 @@ fn reloaded_replaces_transcript_metadata_and_reopens_pending() {
     snap.pending_interactions = vec![approval("int-r")];
 
     let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(load_result(snap))));
-    assert_eq!(effects, vec![Effect::RefreshCommands]);
+    assert_eq!(effects, vec![Effect::RefreshCommands, Effect::LoadModels]);
     let text = render(&mut state);
     assert!(text.contains("reloaded text"), "{text}");
     assert!(!text.contains("old text"), "{text}");
@@ -326,6 +326,7 @@ fn models_result_updates_state_and_open_picker_preserving_selection() {
         selected: 1,
         filter: Composer::new(),
         current: Some("a".to_string()),
+        current_provider: Some("p1".to_string()),
     });
     let fresh = vec![model("c", "p3"), model("b", "p2")];
     let effects = state.apply_rpc(RpcOutcome::Models(Ok(ModelListResult {
@@ -357,6 +358,7 @@ fn models_result_falls_back_when_selected_model_disappears() {
         selected: 1,
         filter: Composer::new(),
         current: Some("a".to_string()),
+        current_provider: Some("p1".to_string()),
     });
     let fresh = vec![model("a", "p1"), model("c", "p3")];
     state.apply_rpc(RpcOutcome::Models(Ok(ModelListResult { models: fresh })));
@@ -555,7 +557,11 @@ fn command_run_success_pushes_notice_or_fallback() {
     });
     assert_eq!(
         effects,
-        vec![Effect::RefreshSnapshot, Effect::RefreshCommands]
+        vec![
+            Effect::RefreshSnapshot,
+            Effect::RefreshCommands,
+            Effect::LoadModels,
+        ]
     );
     assert!(render(&mut state).contains("deployed ok"));
 
@@ -567,7 +573,11 @@ fn command_run_success_pushes_notice_or_fallback() {
     });
     assert_eq!(
         effects,
-        vec![Effect::RefreshSnapshot, Effect::RefreshCommands]
+        vec![
+            Effect::RefreshSnapshot,
+            Effect::RefreshCommands,
+            Effect::LoadModels,
+        ]
     );
     assert!(render(&mut state).contains("command completed"));
 
@@ -660,7 +670,11 @@ fn command_run_output_action_drives_submit_to_model_vs_display() {
     });
     assert_eq!(
         effects,
-        vec![Effect::RefreshSnapshot, Effect::RefreshCommands]
+        vec![
+            Effect::RefreshSnapshot,
+            Effect::RefreshCommands,
+            Effect::LoadModels,
+        ]
     );
     assert!(render(&mut state).contains("deployed ok"));
 }
@@ -777,7 +791,7 @@ fn extensions_reloaded_emits_refresh_commands_and_updates_commands() {
         reloaded: true,
         diagnostics: Vec::new(),
     })));
-    assert_eq!(effects, vec![Effect::RefreshCommands]);
+    assert_eq!(effects, vec![Effect::RefreshCommands, Effect::LoadModels]);
     assert!(render(&mut state).contains("extensions reloaded"));
 
     // Stale command list for another session is ignored.
@@ -1018,4 +1032,49 @@ fn opened_result_active_turn_from_snapshot_is_carried() {
         Some("turn-live")
     );
     assert!(state.activity.is_busy());
+}
+
+#[test]
+fn extensions_reloaded_resync_reload_and_command_run_refresh_models() {
+    let mut state = new_state();
+    let effects = state.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
+        reloaded: true,
+        diagnostics: Vec::new(),
+    })));
+    assert!(effects.contains(&Effect::RefreshCommands));
+    assert!(effects.contains(&Effect::LoadModels));
+
+    let mut snap = snapshot();
+    snap.seq = 20;
+    let effects = state.apply_rpc(RpcOutcome::Resynced {
+        session_id: SESSION.to_string(),
+        result: Ok(SessionLoadResult {
+            snapshot: snap.clone(),
+        }),
+    });
+    assert!(effects.contains(&Effect::RefreshCommands));
+    assert!(effects.contains(&Effect::LoadModels));
+
+    let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
+        snapshot: snap,
+    })));
+    assert!(effects.contains(&Effect::RefreshCommands));
+    assert!(effects.contains(&Effect::LoadModels));
+
+    let effects = state.apply_rpc(RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
+        name: "reload".to_string(),
+        result: Ok(CommandRunResult::display("ok")),
+    });
+    assert!(effects.contains(&Effect::RefreshSnapshot));
+    assert!(effects.contains(&Effect::RefreshCommands));
+    assert!(effects.contains(&Effect::LoadModels));
+
+    let mut no_models = new_state();
+    no_models.set_capabilities(ServerCapabilities::default());
+    let effects = no_models.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
+        reloaded: true,
+        diagnostics: Vec::new(),
+    })));
+    assert!(!effects.contains(&Effect::LoadModels));
 }

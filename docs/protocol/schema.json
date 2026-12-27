@@ -2498,6 +2498,9 @@
         "permission_mode": {
           "type": "string"
         },
+        "provider": {
+          "type": "string"
+        },
         "thinking_level": {
           "type": "string"
         }

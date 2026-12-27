@@ -154,6 +154,26 @@ pub(crate) fn apply_context_info(
     }
 }
 
+/// Preserves cached name/model/provider when a refresh omits them, while never
+/// carrying a stale provider across a changed model id.
+pub(crate) fn merge_runtime_info_identity(state: &mut RuntimeState, info: &mut SessionInfo) {
+    if info.name.is_none() {
+        info.name = state.info.name.clone();
+    }
+    if info.model.is_none() {
+        info.model = state.model.clone();
+        if info.provider.is_none() {
+            info.provider = state.provider.clone();
+        }
+    } else {
+        if info.provider.is_none() && info.model == state.model {
+            info.provider = state.provider.clone();
+        }
+        state.model = info.model.clone();
+        state.provider = info.provider.clone();
+    }
+}
+
 /// Client-visible projected messages paired with entry-backed synthetic
 /// messages (projections from non-`Message` entries). Entry-backed pending
 /// wake inputs reconcile against the synthetic set without app-server knowing
@@ -215,6 +235,7 @@ pub struct RuntimeState {
     pub seq: u64,
     pub journal: VecDeque<SessionEventParams>,
     pub model: Option<String>,
+    pub provider: Option<String>,
     pub usage: Option<SessionUsageSummary>,
     pub active: Option<ActiveTurnState>,
     pub follow_ups: VecDeque<QueuedTurn>,

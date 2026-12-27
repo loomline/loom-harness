@@ -204,7 +204,7 @@ fn gap_and_epoch_resync_preserve_local_ui_and_reconcile_queue() {
         session_id: SESSION.to_string(),
         result: Ok(SessionLoadResult { snapshot: resync }),
     });
-    assert_eq!(effects, vec![Effect::RefreshCommands]);
+    assert_eq!(effects, vec![Effect::RefreshCommands, Effect::LoadModels]);
 
     // Local UI state is preserved across resync.
     assert_eq!(state.composer.expanded_text(), "unfinished draft");

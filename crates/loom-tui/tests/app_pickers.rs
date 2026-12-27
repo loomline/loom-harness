@@ -353,6 +353,7 @@ fn model_picker_state() -> loom_tui::AppState {
         selected: 0,
         filter: Composer::new(),
         current: Some("claude-sonnet".to_string()),
+        current_provider: Some("anthropic".to_string()),
     });
     state
 }
@@ -372,7 +373,13 @@ fn model_picker_navigation_and_selection() {
     press(&mut state, key(KeyCode::Down));
     assert_eq!(model_selected(&state), 1);
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert_eq!(effects, vec![Effect::SetModel("claude-opus".to_string())]);
+    assert_eq!(
+        effects,
+        vec![Effect::SetModel {
+            model: "claude-opus".to_string(),
+            provider: Some("anthropic".to_string()),
+        }]
+    );
     assert!(state.modals.is_empty());
 }
 
@@ -382,7 +389,13 @@ fn model_picker_filter_and_enter() {
     type_text(&mut state, "openai");
     assert_eq!(model_selected(&state), 0);
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert_eq!(effects, vec![Effect::SetModel("gpt-4o".to_string())]);
+    assert_eq!(
+        effects,
+        vec![Effect::SetModel {
+            model: "gpt-4o".to_string(),
+            provider: Some("openai".to_string()),
+        }]
+    );
 
     let mut state = model_picker_state();
     type_text(&mut state, "nothing");
@@ -627,4 +640,71 @@ fn ctrl_enter_does_not_close_scrollable_modal() {
     let ctrl_enter = KeyStroke::new(KeyCode::Enter, KeyModifiers::CONTROL);
     assert!(press(&mut state, ctrl_enter).is_empty());
     assert_eq!(state.modals.len(), 1);
+}
+
+#[test]
+fn model_picker_disambiguates_duplicate_model_ids_by_provider() {
+    fn render_modal(state: &mut loom_tui::AppState) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+        let theme = loom_tui::Theme::dark();
+        terminal
+            .draw(|frame| loom_tui::render_frame(frame, state, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..12)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    let mut state = new_state();
+    let shared = vec![
+        model("shared-model", "provider-a"),
+        model("shared-model", "provider-b"),
+    ];
+    state.set_models(shared);
+    state.info.model = Some("shared-model".to_string());
+    state.info.provider = Some("provider-b".to_string());
+
+    run_slash(&mut state, "/model");
+    assert_eq!(model_selected(&state), 1);
+
+    let rendered = render_modal(&mut state);
+    assert!(
+        rendered.contains("* shared-model (provider-b)"),
+        "expected provider-b marked active, got:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("* shared-model (provider-a)"),
+        "provider-a must not be marked active, got:\n{rendered}"
+    );
+
+    let effects = press(&mut state, key(KeyCode::Enter));
+    assert_eq!(
+        effects,
+        vec![Effect::SetModel {
+            model: "shared-model".to_string(),
+            provider: Some("provider-b".to_string()),
+        }]
+    );
+
+    // Without info.provider, matching falls back to model id.
+    let mut fallback_state = new_state();
+    fallback_state.set_models(vec![
+        model("shared-model", "provider-a"),
+        model("shared-model", "provider-b"),
+    ]);
+    fallback_state.info.model = Some("shared-model".to_string());
+    fallback_state.info.provider = None;
+    run_slash(&mut fallback_state, "/model");
+    let rendered = render_modal(&mut fallback_state);
+    assert!(
+        rendered.contains("* shared-model (provider-a)"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("* shared-model (provider-b)"),
+        "{rendered}"
+    );
 }

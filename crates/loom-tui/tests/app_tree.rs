@@ -283,7 +283,7 @@ fn tree_switch_success_closes_picker_and_reloads_transcript() {
     let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
         snapshot: snap,
     })));
-    assert_eq!(effects, vec![Effect::RefreshCommands]);
+    assert_eq!(effects, vec![Effect::RefreshCommands, Effect::LoadModels]);
     let text = render(&mut state);
     assert!(text.contains("second prompt"));
     assert!(!text.contains("first answer"));

@@ -169,6 +169,8 @@ pub enum Modal {
         filter: Composer,
         /// Current model id, marked in the list.
         current: Option<String>,
+        /// Current provider id paired with `current`, when reported by the server.
+        current_provider: Option<String>,
     },
     /// Thinking-level selector.
     ThinkingPicker {
@@ -459,6 +461,21 @@ pub fn filter_models(models: &[ModelSummary], query: &str) -> Vec<ModelSummary> 
         })
         .cloned()
         .collect()
+}
+
+/// Returns true when `model` matches the active `(current, current_provider)`.
+/// When `current_provider` is present, both id and provider must match so
+/// identical model ids from different providers never collide.
+pub fn model_matches_current(
+    model: &ModelSummary,
+    current: Option<&str>,
+    current_provider: Option<&str>,
+) -> bool {
+    current == Some(model.id.as_str())
+        && match current_provider {
+            Some(provider) => model.provider == provider,
+            None => true,
+        }
 }
 
 /// Session target for the session picker's new-session shortcut.

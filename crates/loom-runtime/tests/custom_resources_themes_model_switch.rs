@@ -244,6 +244,7 @@ async fn runtime_session_backend_model_switch_handle_queues_and_applies_switch()
         outcome,
         ModelSwitchOutcome::Queued {
             model: "model-b".to_string(),
+            provider: Some("openai".to_string()),
         }
     );
     assert!(backend.session().model_switch_slot().is_pending());
@@ -513,6 +514,7 @@ async fn model_switch_handle_runs_model_and_thinking_selection_hooks() {
         outcome,
         ModelSwitchOutcome::Queued {
             model: "model-b".to_string(),
+            provider: Some("openai".to_string()),
         }
     );
     assert_eq!(

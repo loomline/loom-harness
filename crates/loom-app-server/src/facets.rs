@@ -131,6 +131,21 @@ pub trait ControlFacet: Send {
         ))
     }
 
+    /// Switches the session's active model, optionally pinned to `provider`.
+    async fn set_model_with_provider(
+        &mut self,
+        model: &str,
+        provider: Option<&str>,
+    ) -> Result<(), LoomError> {
+        match provider {
+            None => self.set_model(model).await,
+            Some(_) => Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "backend does not support explicit provider selection",
+            )),
+        }
+    }
+
     /// Switches the session's permission mode.
     async fn set_permission_mode(&mut self, _mode: &str) -> Result<(), LoomError> {
         Err(LoomError::new(

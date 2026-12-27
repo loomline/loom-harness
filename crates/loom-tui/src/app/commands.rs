@@ -19,7 +19,7 @@ use crate::term::TerminalMode;
 use crate::transcript::NoticeLevel;
 
 use super::effects::{Effect, ForkChoice, SessionTarget};
-use super::modals::{Modal, PickerMode};
+use super::modals::{Modal, PickerMode, model_matches_current};
 use super::state::AppState;
 
 impl AppState {
@@ -77,6 +77,9 @@ impl AppState {
         let mut effects = vec![Effect::RefreshSnapshot];
         if self.method_supported(methods::COMMAND_LIST) {
             effects.push(Effect::RefreshCommands);
+        }
+        if self.method_supported(methods::MODEL_LIST) {
+            effects.push(Effect::LoadModels);
         }
         effects
     }
@@ -326,15 +329,26 @@ impl AppState {
         match action.kind {
             CommandActionKind::PickModel => {
                 if !trimmed.is_empty() {
-                    return vec![Effect::SetModel(trimmed.to_string())];
+                    return vec![Effect::SetModel {
+                        model: trimmed.to_string(),
+                        provider: None,
+                    }];
                 }
                 let current = self.info.model.clone();
-                let selected = current
-                    .as_ref()
-                    .and_then(|model| self.models.iter().position(|entry| &entry.id == model))
+                let current_provider = self.info.provider.clone();
+                let selected = self
+                    .models
+                    .iter()
+                    .position(|entry| {
+                        model_matches_current(
+                            entry,
+                            current.as_deref(),
+                            current_provider.as_deref(),
+                        )
+                    })
                     .unwrap_or(0);
                 let mut effects = Vec::new();
-                if self.models.is_empty() && self.method_supported(methods::MODEL_LIST) {
+                if self.method_supported(methods::MODEL_LIST) {
                     effects.push(Effect::LoadModels);
                 }
                 self.modals.push(Modal::ModelPicker {
@@ -342,6 +356,7 @@ impl AppState {
                     selected,
                     filter: Composer::new(),
                     current,
+                    current_provider,
                 });
                 effects
             }

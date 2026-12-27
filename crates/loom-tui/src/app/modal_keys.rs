@@ -620,7 +620,10 @@ fn model_picker_key(
         Some(Action::ModalConfirm) => {
             let filtered = filter_models(models, &filter.expanded_text());
             match filtered.get(*selected) {
-                Some(model) => ModalKeyOutcome::CloseWith(Effect::SetModel(model.id.clone())),
+                Some(model) => ModalKeyOutcome::CloseWith(Effect::SetModel {
+                    model: model.id.clone(),
+                    provider: Some(model.provider.clone()),
+                }),
                 None => ModalKeyOutcome::None,
             }
         }

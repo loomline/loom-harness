@@ -23,6 +23,7 @@ use crate::error::map_loom_error;
 use crate::runtime::{
     apply_context_info, emit_extension_content_updates_locked, emit_extension_state_updates_locked,
     emit_themes_if_changed_locked, emit_ui_descriptor_updates_locked, emit_ui_resources_locked,
+    merge_runtime_info_identity,
 };
 use crate::server::ConnectionState;
 
@@ -277,15 +278,7 @@ pub(super) async fn command_run(
         .await;
         if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
             runtime_state.context_window = context_window;
-            if info.name.is_none() {
-                info.name = runtime_state.info.name.clone();
-            }
-            if info.model.is_none() {
-                info.model = runtime_state.model.clone();
-            }
-            if info.model.is_some() {
-                runtime_state.model = info.model.clone();
-            }
+            merge_runtime_info_identity(&mut runtime_state, &mut info);
             runtime
                 .shared
                 .update_info_locked(&mut runtime_state, info)
@@ -394,15 +387,7 @@ pub(super) async fn extension_reload(
         runtime_state.models = Some(models);
         if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
             runtime_state.context_window = context_window;
-            if info.name.is_none() {
-                info.name = runtime_state.info.name.clone();
-            }
-            if info.model.is_none() {
-                info.model = runtime_state.model.clone();
-            }
-            if info.model.is_some() {
-                runtime_state.model = info.model.clone();
-            }
+            merge_runtime_info_identity(&mut runtime_state, &mut info);
             runtime
                 .shared
                 .update_info_locked(&mut runtime_state, info)
@@ -482,15 +467,7 @@ pub(super) async fn resource_reload(
         runtime_state.resource_diagnostics = Some(diagnostics);
         if !runtime.shared.is_deleted() && !runtime.shared.is_deleting() {
             runtime_state.context_window = context_window;
-            if info.name.is_none() {
-                info.name = runtime_state.info.name.clone();
-            }
-            if info.model.is_none() {
-                info.model = runtime_state.model.clone();
-            }
-            if info.model.is_some() {
-                runtime_state.model = info.model.clone();
-            }
+            merge_runtime_info_identity(&mut runtime_state, &mut info);
             runtime
                 .shared
                 .update_info_locked(&mut runtime_state, info)

@@ -25,7 +25,7 @@ use crate::error::{is_session_not_found, map_loom_error, map_session_error, map_
 use crate::runtime::{
     SessionRuntime, apply_context_info, emit_extension_content_updates_locked,
     emit_extension_state_updates_locked, emit_ui_descriptor_updates_locked, latest_session_model,
-    latest_session_name,
+    latest_session_name, merge_runtime_info_identity,
 };
 use crate::server::ConnectionState;
 
@@ -222,6 +222,16 @@ pub(super) async fn session_set_model(
     if params.model.trim().is_empty() {
         return Err(RpcError::invalid_params("model must not be empty"));
     }
+    let explicit_provider = match params.provider.as_deref() {
+        Some(provider) => {
+            let trimmed = provider.trim();
+            if trimmed.is_empty() {
+                return Err(RpcError::invalid_params("provider must not be empty"));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
     let runtime = load_or_get(state, &params.session_id).await?;
     ensure_not_killed(&runtime)?;
     let (is_running, is_paused) = {
@@ -234,22 +244,28 @@ pub(super) async fn session_set_model(
     if is_running || is_paused {
         if let Some(handle) = runtime.shared.model_switch_handle() {
             let outcome = handle
-                .request_model_switch(&params.model)
+                .request_model_switch_with_provider(&params.model, explicit_provider)
                 .map_err(map_backend_error)?;
-            let effective_model = match outcome {
-                crate::backend::ModelSwitchOutcome::Applied { model, woke_paused } => {
+            let (effective_model, effective_provider) = match outcome {
+                crate::backend::ModelSwitchOutcome::Applied {
+                    model,
+                    provider,
+                    woke_paused,
+                } => {
                     if woke_paused {
                         runtime.shared.set_pause_reason(None);
                     }
-                    model
+                    (model, provider)
                 }
-                crate::backend::ModelSwitchOutcome::Queued { model } => model,
+                crate::backend::ModelSwitchOutcome::Queued { model, provider } => (model, provider),
             };
             {
                 let mut runtime_state = runtime.shared.state.lock().await;
                 runtime_state.model = Some(effective_model.clone());
+                runtime_state.provider = effective_provider.clone();
                 let mut info = runtime_state.info.clone();
                 info.model = Some(effective_model.clone());
+                info.provider = effective_provider.clone();
                 runtime
                     .shared
                     .update_info_locked(&mut runtime_state, info)
@@ -258,6 +274,7 @@ pub(super) async fn session_set_model(
             return to_value(SessionSetModelResult {
                 session_id: runtime.shared.session_id.clone(),
                 model: effective_model,
+                provider: effective_provider,
             });
         }
         if is_running {
@@ -276,12 +293,13 @@ pub(super) async fn session_set_model(
     }
     ensure_idle(&runtime, "cannot change model while a turn is running").await?;
     backend
-        .set_model(&params.model)
+        .set_model_with_provider(&params.model, explicit_provider)
         .await
         .map_err(map_backend_error)?;
     runtime.shared.sync_from_backend(backend.as_ref());
     let backend_info = backend.session_info();
     let backend_model = backend.model();
+    let backend_provider = backend.provider();
     let context_window = backend.context_window();
     let context_usage = backend.context_usage();
     let extension_updates = backend.take_extension_state_updates();
@@ -294,12 +312,15 @@ pub(super) async fn session_set_model(
         .clone()
         .or(backend_model)
         .unwrap_or_else(|| params.model.clone());
+    let effective_provider = backend_info.provider.clone().or(backend_provider);
     {
         let mut runtime_state = runtime.shared.state.lock().await;
         runtime_state.model = Some(effective_model.clone());
+        runtime_state.provider = effective_provider.clone();
         runtime_state.context_window = context_window;
         let mut info = runtime_state.info.clone();
         info.model = Some(effective_model.clone());
+        info.provider = effective_provider.clone();
         apply_context_info(&mut info, context_window, context_usage);
         runtime
             .shared
@@ -309,6 +330,7 @@ pub(super) async fn session_set_model(
     to_value(SessionSetModelResult {
         session_id: runtime.shared.session_id.clone(),
         model: effective_model,
+        provider: effective_provider,
     })
 }
 
@@ -440,15 +462,7 @@ async fn refresh_state_after_leaf_change(
     {
         let mut runtime_state = runtime.shared.state.lock().await;
         runtime_state.context_window = context_window;
-        if info.name.is_none() {
-            info.name = runtime_state.info.name.clone();
-        }
-        if info.model.is_none() {
-            info.model = runtime_state.model.clone();
-        }
-        if info.model.is_some() {
-            runtime_state.model = info.model.clone();
-        }
+        merge_runtime_info_identity(&mut runtime_state, &mut info);
         runtime
             .shared
             .update_info_locked(&mut runtime_state, info)

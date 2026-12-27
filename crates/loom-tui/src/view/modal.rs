@@ -194,7 +194,15 @@ fn build_modal(
             selected,
             filter,
             current,
-        } => pickers::model_picker_view(models, *selected, filter, current.as_deref(), picker_area),
+            current_provider,
+        } => pickers::model_picker_view(
+            models,
+            *selected,
+            filter,
+            current.as_deref(),
+            current_provider.as_deref(),
+            picker_area,
+        ),
         Modal::ThinkingPicker {
             current,
             selected,

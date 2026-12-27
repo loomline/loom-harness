@@ -4,7 +4,7 @@ use loom_app_client::{ModelSummary, SessionListEntry};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::app::{ForkChoice, PickerMode, filter_models, filter_sessions};
+use crate::app::{ForkChoice, PickerMode, filter_models, filter_sessions, model_matches_current};
 use crate::editor::Composer;
 use crate::theme::Theme;
 use crate::width::{display_width, truncate_with_ellipsis, wrap_text};
@@ -170,6 +170,7 @@ pub(crate) fn model_picker_view(
     selected: usize,
     filter: &Composer,
     current: Option<&str>,
+    current_provider: Option<&str>,
     area: PickerArea<'_>,
 ) -> ModalView {
     let PickerArea {
@@ -191,7 +192,7 @@ pub(crate) fn model_picker_view(
                 let selected = selected.min(filtered.len() - 1);
                 let (offset, rows) = composer_window(filtered.len(), selected, list_capacity);
                 for (index, model) in filtered.iter().enumerate().skip(offset).take(rows) {
-                    let star = if current == Some(model.id.as_str()) {
+                    let star = if model_matches_current(model, current, current_provider) {
                         "*"
                     } else {
                         " "

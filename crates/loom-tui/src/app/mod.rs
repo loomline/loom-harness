@@ -85,7 +85,7 @@ pub use extension_ui::{
 };
 pub use modals::{
     ApprovalChoice, CloseTabChoice, MODAL_SCROLL_PAGE, Modal, ModalStack, PickerMode,
-    filter_models, filter_sessions, modal_for_interaction,
+    filter_models, filter_sessions, modal_for_interaction, model_matches_current,
 };
 pub(crate) use modals::{modal_content_width, modal_outer_width};
 pub use shell::{TabBarState, TabSummary};

@@ -102,8 +102,8 @@ optional `UiRenderSlots`, `UiResourceDeclaration`, `UiCspPolicy`).
   capabilities. `Snapshot.themes` lists active `ThemeDescriptor` entries (live
   updates arrive via transient `themes_changed`).
 - `SessionInfo` is `#[non_exhaustive]` with every field optional:
-  `name`, `model`, `permission_mode`, `thinking_level`, optional `context`, and
-  `metadata` (host-defined JSON object omitted when empty). `session/plan` and
+  `name`, `model`, `provider`, `permission_mode`, `thinking_level`, optional
+  `context`, and `metadata` (host-defined JSON object omitted when empty). `session/plan` and
   `SessionInfo.plan` / `SessionPlanState` have been removed; Plan Mode runs as a
   pure extension over `ext/plan/*`, `ExtensionState`, `UiDocument`, and
   `UiDescriptor`. Hosts without coding-agent concepts can report only supported

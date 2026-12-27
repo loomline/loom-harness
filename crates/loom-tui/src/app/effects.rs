@@ -173,7 +173,12 @@ pub enum Effect {
     Compact,
     /// Switch the session model. Report as a [`RpcOutcome::Mutation`] labeled
     /// `"set model"`.
-    SetModel(String),
+    SetModel {
+        /// Target model id (or `provider/model` reference when `provider` is absent).
+        model: String,
+        /// Optional provider id to disambiguate duplicate model ids across providers.
+        provider: Option<String>,
+    },
     /// Set the thinking level. Report as a [`RpcOutcome::Mutation`] labeled
     /// `"set thinking"`.
     SetThinking(String),

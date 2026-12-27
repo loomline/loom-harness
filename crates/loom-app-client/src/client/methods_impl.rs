@@ -315,11 +315,24 @@ impl AppClient {
         session_id: &str,
         model: &str,
     ) -> Result<SessionSetModelResult, ClientError> {
+        self.session_set_model_with_provider(session_id, model, None)
+            .await
+    }
+
+    /// Switches the active model, optionally pinned to `provider` to
+    /// disambiguate identical model ids across providers.
+    pub async fn session_set_model_with_provider(
+        &self,
+        session_id: &str,
+        model: &str,
+        provider: Option<&str>,
+    ) -> Result<SessionSetModelResult, ClientError> {
         self.request_typed(
             methods::SESSION_SET_MODEL,
             Some(&SessionSetModelParams {
                 session_id: session_id.to_string(),
                 model: model.to_string(),
+                provider: provider.map(str::to_string),
             }),
         )
         .await

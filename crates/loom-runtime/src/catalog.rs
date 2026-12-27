@@ -368,13 +368,86 @@ pub fn split_model_reference(
     (None, trimmed.to_string())
 }
 
+/// Look up catalog metadata for a bare model id or `provider/model` reference,
+/// optionally pinned to an explicit `provider`.
+///
+/// When `explicit_provider` is `Some`, resolves strictly within that provider
+/// (keeping literal slash-containing ids when owned by that provider,
+/// normalizing redundant `provider/` prefixes, and rejecting contradictory
+/// `other/` prefixes).
+pub fn resolve_catalog_model_info_with_provider<'a>(
+    config: &RuntimeConfig,
+    catalog: &'a ModelCatalog,
+    active_provider: Option<&str>,
+    reference: &str,
+    explicit_provider: Option<&str>,
+) -> Option<&'a ModelInfo> {
+    if let Some(provider) = explicit_provider
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+    {
+        let trimmed = reference.trim();
+        if let Some(info) = lookup_model_for_provider(config, catalog, provider, trimmed) {
+            return Some(info);
+        }
+        let (prefixed_provider, bare_model) = split_model_reference(config, catalog, trimmed);
+        if let Some(prefixed) = prefixed_provider {
+            if prefixed != provider {
+                return None;
+            }
+            return lookup_model_for_provider(config, catalog, provider, &bare_model);
+        }
+        return None;
+    }
+    resolve_catalog_model_info(config, catalog, active_provider, reference)
+}
+
 fn prepare_model_switch_config(
     config: &mut RuntimeConfig,
     catalog: &ModelCatalog,
     active_provider: Option<&str>,
     requested: &str,
+    explicit_provider: Option<&str>,
     require_catalog_entry: bool,
 ) -> Result<bool, LoomError> {
+    if let Some(raw_provider) = explicit_provider {
+        let provider = raw_provider.trim();
+        if provider.is_empty() {
+            return Err(LoomError::config("provider must not be empty"));
+        }
+        let trimmed = requested.trim();
+        let (model_id, exists) = if lookup_model_for_provider(config, catalog, provider, trimmed)
+            .is_some()
+        {
+            (trimmed.to_string(), true)
+        } else {
+            let (prefixed_provider, bare_model) = split_model_reference(config, catalog, trimmed);
+            if let Some(prefixed) = prefixed_provider {
+                if prefixed != provider {
+                    return Err(LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        format!(
+                            "model `{requested}` specifies provider `{prefixed}`, which conflicts with explicit provider `{provider}`"
+                        ),
+                    ));
+                }
+                let found =
+                    lookup_model_for_provider(config, catalog, provider, &bare_model).is_some();
+                (bare_model, found)
+            } else {
+                (trimmed.to_string(), false)
+            }
+        };
+        if require_catalog_entry && !exists {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown model: {provider}/{model_id}"),
+            ));
+        }
+        config.provider = Some(provider.to_string());
+        config.model = Some(model_id);
+        return Ok(false);
+    }
     let (prefixed_provider, bare_model) = split_model_reference(config, catalog, requested);
     if let Some(provider) = prefixed_provider {
         if require_catalog_entry
@@ -419,16 +492,19 @@ fn prepare_model_switch_config(
     Ok(false)
 }
 
-/// Resolve an explicit runtime model switch (`switch_model` / `set_model`).
+/// Resolve an explicit runtime model switch (`switch_model` / `set_model`)
+/// with an optional explicit `provider`.
 /// Preserves `provider/model` prefixes and active-provider ownership for bare
 /// sibling switches, while ignoring startup model/provider env vars so they
 /// cannot hijack an explicit switch target (only `env_keys.base_url` applies).
-pub(crate) fn resolve_switched_model(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_switched_model_with_provider(
     config: &mut RuntimeConfig,
     catalog: &ModelCatalog,
     env_keys: &EnvKeys,
     active_provider: Option<&str>,
     requested: &str,
+    explicit_provider: Option<&str>,
     require_catalog_entry: bool,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ResolvedModel, LoomError> {
@@ -440,6 +516,7 @@ pub(crate) fn resolve_switched_model(
         catalog,
         active_provider,
         requested,
+        explicit_provider,
         require_catalog_entry,
     )?;
     let switch_env_keys = EnvKeys::new("", "", env_keys.base_url.clone());
@@ -452,6 +529,29 @@ pub(crate) fn resolve_switched_model(
     config.model = Some(resolved.model.clone());
     config.provider = Some(resolved.provider.clone());
     Ok(resolved)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn resolve_switched_model(
+    config: &mut RuntimeConfig,
+    catalog: &ModelCatalog,
+    env_keys: &EnvKeys,
+    active_provider: Option<&str>,
+    requested: &str,
+    require_catalog_entry: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<ResolvedModel, LoomError> {
+    resolve_switched_model_with_provider(
+        config,
+        catalog,
+        env_keys,
+        active_provider,
+        requested,
+        None,
+        require_catalog_entry,
+        env,
+    )
 }
 
 /// Map a recorded persisted `ModelChange` onto a resumed config so callers

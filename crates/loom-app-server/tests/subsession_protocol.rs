@@ -67,6 +67,7 @@ impl ModelSwitchHandle for TestModelSwitch {
             *self.model.lock().unwrap() = Some(model.to_string());
             return Ok(ModelSwitchOutcome::Applied {
                 model: model.to_string(),
+                provider: None,
                 woke_paused: true,
             });
         }
@@ -74,11 +75,13 @@ impl ModelSwitchHandle for TestModelSwitch {
             self.queued.lock().unwrap().push(model.to_string());
             return Ok(ModelSwitchOutcome::Queued {
                 model: model.to_string(),
+                provider: None,
             });
         }
         *self.model.lock().unwrap() = Some(model.to_string());
         Ok(ModelSwitchOutcome::Applied {
             model: model.to_string(),
+            provider: None,
             woke_paused: false,
         })
     }

@@ -13,7 +13,13 @@ use serde_json::json;
 fn model_with_argument_sets_model() {
     let mut state = new_state();
     let effects = run_slash(&mut state, "/model claude-opus");
-    assert_eq!(effects, vec![Effect::SetModel("claude-opus".to_string())]);
+    assert_eq!(
+        effects,
+        vec![Effect::SetModel {
+            model: "claude-opus".to_string(),
+            provider: None,
+        }]
+    );
     assert!(state.composer.is_empty());
     assert!(!state.palette.is_active());
     assert!(state.modals.is_empty());
@@ -30,11 +36,13 @@ fn model_without_argument_opens_picker_and_loads_when_empty() {
             selected,
             filter,
             current,
+            current_provider,
         }) => {
             assert!(models.is_empty());
             assert_eq!(*selected, 0);
             assert!(filter.is_empty());
             assert_eq!(current.as_deref(), Some("claude-sonnet"));
+            assert_eq!(*current_provider, None);
         }
         other => panic!("expected model picker, got {other:?}"),
     }
@@ -42,7 +50,7 @@ fn model_without_argument_opens_picker_and_loads_when_empty() {
     let mut state = new_state();
     state.set_models(models());
     let effects = run_slash(&mut state, "/model");
-    assert!(effects.is_empty());
+    assert_eq!(effects, vec![Effect::LoadModels]);
     match state.modals.top() {
         Some(Modal::ModelPicker {
             models,
@@ -822,5 +830,45 @@ fn thinking_picker_options_fall_back_to_session_metadata() {
             assert_eq!(*selected, 0);
         }
         other => panic!("expected thinking picker, got {other:?}"),
+    }
+}
+
+#[test]
+fn model_picker_refreshes_non_empty_cache_and_updates_open_picker() {
+    let mut state = new_state();
+    state.set_models(models());
+    let effects = run_slash(&mut state, "/model");
+    assert_eq!(effects, vec![Effect::LoadModels]);
+    assert!(matches!(
+        state.modals.top(),
+        Some(Modal::ModelPicker { .. })
+    ));
+
+    type_text(&mut state, "claude");
+    press(&mut state, key(KeyCode::Down));
+    let refreshed = vec![
+        model("claude-haiku", "anthropic"),
+        model("claude-sonnet", "anthropic"),
+        model("claude-opus", "anthropic"),
+    ];
+    let effects = state.apply_rpc(loom_tui::RpcOutcome::Models(Ok(
+        loom_app_client::ModelListResult {
+            models: refreshed.clone(),
+        },
+    )));
+    assert!(effects.is_empty());
+    assert_eq!(state.models, refreshed);
+    match state.modals.top() {
+        Some(Modal::ModelPicker {
+            models,
+            selected,
+            filter,
+            ..
+        }) => {
+            assert_eq!(models, &refreshed);
+            assert_eq!(filter.expanded_text(), "claude");
+            assert_eq!(*selected, 2);
+        }
+        other => panic!("expected model picker, got {other:?}"),
     }
 }

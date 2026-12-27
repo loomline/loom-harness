@@ -34,8 +34,8 @@ pub use state::{
     reconcile_pending_user_messages,
 };
 pub(crate) use state::{
-    apply_context_info, latest_session_model, latest_session_name, messages_match,
-    projected_store_state,
+    apply_context_info, latest_session_model, latest_session_name, merge_runtime_info_identity,
+    messages_match, projected_store_state,
 };
 use state::{event_context, trim_journal};
 
@@ -253,6 +253,7 @@ impl RuntimeShared {
                 seq,
                 journal,
                 model,
+                provider: None,
                 usage,
                 active: None,
                 follow_ups: VecDeque::new(),
