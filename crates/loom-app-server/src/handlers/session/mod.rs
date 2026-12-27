@@ -104,6 +104,7 @@ async fn create_runtime(
     shared.sync_from_backend(backend.as_ref());
     shared.set_model_switch_handle(backend.model_switch_handle());
     shared.set_command_completer(backend.command_completer());
+    shared.set_subsession_control(backend.subsession_control());
     if let Ok(loaded) = shared.store.load(&session_id)
         && let Ok(pending) = loom_session::pending_interactions(&loaded)
     {

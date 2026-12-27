@@ -114,6 +114,8 @@ pub struct RuntimeShared {
     model_switch_handle: std::sync::RwLock<Option<Arc<dyn ModelSwitchHandle>>>,
     /// Optional lock-free command completion handle exposed by the backend.
     command_completer: std::sync::RwLock<Option<Arc<dyn crate::backend::CommandCompleter>>>,
+    /// Optional lock-free parent-hosted subsession control handle.
+    subsession_control: std::sync::RwLock<Option<Arc<dyn crate::backend::SubsessionControl>>>,
     /// Authoritative set of active UI prompt IDs (interactions + extension UI).
     pending_ui_prompt_ids: std::sync::Mutex<BTreeSet<String>>,
 }
@@ -291,6 +293,7 @@ impl RuntimeShared {
             child_subsessions: std::sync::RwLock::new(Vec::new()),
             model_switch_handle: std::sync::RwLock::new(None),
             command_completer: std::sync::RwLock::new(None),
+            subsession_control: std::sync::RwLock::new(None),
             pending_ui_prompt_ids: std::sync::Mutex::new(BTreeSet::new()),
         }
     }
@@ -695,6 +698,23 @@ impl RuntimeShared {
     pub fn set_command_completer(&self, handle: Option<Arc<dyn crate::backend::CommandCompleter>>) {
         *self
             .command_completer
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
+    }
+
+    pub fn subsession_control(&self) -> Option<Arc<dyn crate::backend::SubsessionControl>> {
+        self.subsession_control
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_subsession_control(
+        &self,
+        handle: Option<Arc<dyn crate::backend::SubsessionControl>>,
+    ) {
+        *self
+            .subsession_control
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
     }

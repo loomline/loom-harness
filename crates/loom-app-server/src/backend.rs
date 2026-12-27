@@ -10,9 +10,10 @@ use loom_core::{
     UserInputBroker,
 };
 use loom_protocol::methods;
+use loom_protocol::params::StreamingBehavior;
 use loom_protocol::results::{
-    CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo,
-    ResourceReloadResult,
+    CancelStatus, CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary,
+    ResourceDiagnosticInfo, ResourceReloadResult, SessionPromptResult,
 };
 use loom_protocol::subsession::SubsessionDescriptor;
 use loom_protocol::triggers::TriggerGroup;
@@ -70,6 +71,38 @@ pub trait CommandCompleter: Send + Sync {
         limit: usize,
         cancel: CancellationToken,
     ) -> Result<loom_protocol::results::CommandCompleteResult, LoomError>;
+}
+
+/// Lock-free handle allowing `session/prompt` and `session/cancel` to control
+/// parent-hosted child subsessions without materializing standalone child
+/// runtimes or blocking on the parent backend lock.
+#[async_trait]
+pub trait SubsessionControl: Send + Sync {
+    /// Returns `true` when this parent session owns `child_session_id`.
+    fn owns_subsession(&self, child_session_id: &str) -> bool;
+
+    /// Returns `true` when `child_session_id` currently has an active
+    /// parent-hosted run (for example a delegated foreground or background run).
+    fn is_subsession_running(&self, child_session_id: &str) -> bool {
+        let _ = child_session_id;
+        false
+    }
+
+    /// Delivers `input` to `child_session_id` according to `behavior`.
+    /// Hosts must reject unowned children with [`ErrorKind::NotFound`] and
+    /// permanently killed children with an error carrying
+    /// `details.reason = "session_killed"`.
+    async fn prompt_subsession(
+        &self,
+        child_session_id: &str,
+        input: AgentInput,
+        behavior: StreamingBehavior,
+    ) -> Result<SessionPromptResult, LoomError>;
+
+    /// Cancels an active parent-hosted run for `child_session_id`.
+    /// Returns [`CancelStatus::NoActiveTurn`] when owned but not actively
+    /// running, and [`ErrorKind::NotFound`] when not owned by this parent.
+    async fn cancel_subsession(&self, child_session_id: &str) -> Result<CancelStatus, LoomError>;
 }
 
 /// Control surface for injecting steering input into a running turn.
@@ -815,6 +848,13 @@ pub trait SessionBackend: Send {
     /// Optional lock-free handle allowing `command/complete` while a turn
     /// holds the backend lock.
     fn command_completer(&self) -> Option<Arc<dyn CommandCompleter>> {
+        None
+    }
+
+    /// Optional lock-free handle allowing `session/prompt` and `session/cancel`
+    /// to route directly to parent-hosted child subsessions without creating
+    /// standalone child runtimes or blocking on the parent backend lock.
+    fn subsession_control(&self) -> Option<Arc<dyn SubsessionControl>> {
         None
     }
 

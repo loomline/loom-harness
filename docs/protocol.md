@@ -307,6 +307,7 @@ Params:
 ```json
 {
   "session_id": "<id>",
+  "parent_session_id": "<optional owning parent id>",
   "content": [
     {"type": "text", "text": "summarize this file"},
     {"type": "attachment", "ref": {"id": "...", "location": "...", "bytes": 123, "sha256": "..."},
@@ -319,6 +320,15 @@ Params:
 }
 ```
 
+- `parent_session_id` (optional) routes the prompt directly through the owning
+  parent runtime's lock-free `SubsessionControl` handle without opening a
+  standalone child session runtime. When set, it must differ from `session_id`
+  and the parent must be live, expose `SubsessionControl`, and own `session_id`
+  (otherwise the server fails closed with `-32002`). Permanently killed
+  subsessions fail with `-32003` (`details.reason = "session_killed"`). When
+  omitted, if `session_id` is not registered as a standalone owner (or its
+  wrapper is idle while a parent-hosted run is active), the server resolves a
+  live owning `SubsessionControl` handle automatically.
 - `client_request_id` (optional) enables idempotent admission on
   `session/prompt`, `session/compact`, and `session/continue`.
 - `expected_revision` (optional `CommitSeq`) enforces optimistic concurrency;
@@ -348,9 +358,19 @@ as a second response.
 
 ### `session/cancel`
 
-Params: `{"session_id": "<id>"}`.
+Params: `{"session_id": "<id>", "parent_session_id": "<optional owning parent id>"}`.
 
 Result: `{"status": "cancelling"}` or `{"status": "no_active_turn"}`.
+
+When `parent_session_id` is supplied, cancellation routes through the owning
+parent runtime's lock-free `SubsessionControl` handle (failing closed with
+`-32002` when the parent is absent, disables `SubsessionControl`, or does not
+own `session_id`, and with `-32602` when `parent_session_id == session_id`).
+If the parent reports `no_active_turn` while a standalone child runtime is open
+with an active wrapper turn, the server cancels that wrapper turn as well. When
+`parent_session_id` is omitted and `session_id` is not registered (or its
+wrapper has no active turn), the server cancels through a live owning
+`SubsessionControl` handle when present.
 
 Cancellation propagates into the model stream, tools, and pending approvals.
 Cancelling also denies every pending interaction with reason `"cancelled"`.
@@ -1566,6 +1586,13 @@ These are host-library knobs on `ServerConfig`, not wire fields:
 - `artifact_list_provider` — optional `ArtifactListProvider` backing
   `artifact/list` when `BackendCapabilities::artifact_list` is `true` (default
   `false`).
+- `SessionBackend::subsession_control` — optional lock-free
+  `SubsessionControl` handle allowing `session/prompt` and `session/cancel` to
+  route directly to parent-hosted child subsessions without materializing
+  standalone child runtimes or blocking on the parent backend lock. Secondary
+  hosts enable it by returning `Some(Arc<dyn SubsessionControl>)`, replace it
+  with a custom implementation, or disable it by returning `None` (the
+  default).
 
 ## Shared Boards and Named Artifact Index (Capability-Gated)
 

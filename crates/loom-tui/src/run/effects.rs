@@ -120,15 +120,28 @@ pub(crate) async fn execute_effect(
             session_id: target,
             content,
             behavior,
-        } => RpcOutcome::Prompt(client.session_prompt(&target, content, behavior).await),
+        } => {
+            let parent = (target != session_id).then_some(session_id);
+            RpcOutcome::Prompt(
+                client
+                    .session_prompt_with_parent(&target, parent, content, behavior)
+                    .await,
+            )
+        }
         Effect::Cancel => RpcOutcome::Mutation {
             label: "cancel",
             result: client.session_cancel(session_id).await.map(|_| ()),
         },
-        Effect::CancelSession(target) => RpcOutcome::Mutation {
-            label: "cancel subsession",
-            result: client.session_cancel(&target).await.map(|_| ()),
-        },
+        Effect::CancelSession(target) => {
+            let parent = (target != session_id).then_some(session_id);
+            RpcOutcome::Mutation {
+                label: "cancel subsession",
+                result: client
+                    .session_cancel_with_parent(&target, parent)
+                    .await
+                    .map(|_| ()),
+            }
+        }
         Effect::Compact => RpcOutcome::Mutation {
             label: "compact",
             result: client.session_compact(session_id).await.map(|_| ()),
@@ -556,5 +569,94 @@ pub fn mime_for_path(path: &Path) -> &'static str {
         Some("md") => "text/markdown",
         Some("json") => "application/json",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_app_client::{ClientConfig, PromptContent, StreamingBehavior, connect_stream};
+    use loom_protocol::{read_frame, write_frame};
+    use serde_json::{Value, json};
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn prompt_target_and_cancel_session_send_parent_session_id() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+        let server = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(read);
+            while let Ok(Some(frame)) = read_frame(&mut reader, 1024 * 1024).await {
+                let req: Value = serde_json::from_slice(&frame).unwrap();
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap().to_string();
+                let params = req.get("params").cloned().unwrap_or(Value::Null);
+                let result = match method.as_str() {
+                    methods::INITIALIZE => json!({
+                        "server_info": {"name": "mock", "version": "0.1.0"},
+                        "protocol_version": 1,
+                        "capabilities": {"methods": [methods::SESSION_PROMPT, methods::SESSION_CANCEL]}
+                    }),
+                    methods::SESSION_PROMPT => {
+                        let _ = seen_tx.send((method, params));
+                        json!({"turn_id": null, "queued": true})
+                    }
+                    methods::SESSION_CANCEL => {
+                        let _ = seen_tx.send((method, params));
+                        json!({"status": "cancelling"})
+                    }
+                    _ => json!({}),
+                };
+                let resp = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                write_frame(&mut write, &serde_json::to_string(&resp).unwrap())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let (client, _events) = connect_stream(client_io, ClientConfig::new("tui-test", "0.1.0"))
+            .await
+            .unwrap();
+        let prompt_outcome = execute_effect(
+            Effect::PromptTarget {
+                session_id: "child-1".to_string(),
+                content: vec![PromptContent::Text {
+                    text: "ping".to_string(),
+                }],
+                behavior: StreamingBehavior::Steer,
+            },
+            &client,
+            "parent-1",
+        )
+        .await;
+        assert!(matches!(
+            prompt_outcome,
+            crate::app::RpcOutcome::Prompt(Ok(_))
+        ));
+
+        let cancel_outcome = execute_effect(
+            Effect::CancelSession("child-1".to_string()),
+            &client,
+            "parent-1",
+        )
+        .await;
+        assert!(matches!(
+            cancel_outcome,
+            crate::app::RpcOutcome::Mutation { result: Ok(()), .. }
+        ));
+
+        let (prompt_method, prompt_params) = seen_rx.recv().await.unwrap();
+        assert_eq!(prompt_method, methods::SESSION_PROMPT);
+        assert_eq!(prompt_params["session_id"], "child-1");
+        assert_eq!(prompt_params["parent_session_id"], "parent-1");
+
+        let (cancel_method, cancel_params) = seen_rx.recv().await.unwrap();
+        assert_eq!(cancel_method, methods::SESSION_CANCEL);
+        assert_eq!(cancel_params["session_id"], "child-1");
+        assert_eq!(cancel_params["parent_session_id"], "parent-1");
+
+        server.abort();
+        let _ = server.await;
     }
 }

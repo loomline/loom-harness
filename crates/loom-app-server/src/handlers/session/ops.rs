@@ -17,44 +17,84 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::get_registered;
+use crate::backend::SubsessionControl;
 use crate::error::map_loom_error;
 use crate::handlers::{parse_params, to_value};
 use crate::ownership::check_expected_revision;
-use crate::runtime::{ActiveTurnState, QueuedTurn, apply_context_info};
+use crate::runtime::{ActiveTurnState, QueuedTurn, SessionRuntime, apply_context_info};
 use crate::server::ConnectionState;
 use crate::turn::{activate_turn_locked, emit_user_message_locked};
 
-pub(in crate::handlers) async fn prompt(
-    state: &Arc<ConnectionState>,
-    request: &Request,
-    request_id: RequestId,
-) {
-    if let Err(error) = try_prompt(state, request, &request_id).await {
-        state.send_error(request_id, error).await;
+fn map_subsession_error(session_id: &str, error: loom_core::LoomError) -> RpcError {
+    if error
+        .details
+        .as_ref()
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+        == Some("session_killed")
+    {
+        return crate::error::session_killed_error(session_id);
     }
+    map_loom_error(error, error_codes::INTERNAL_ERROR)
 }
 
-async fn try_prompt(
+async fn resolve_explicit_parent_control(
     state: &Arc<ConnectionState>,
-    request: &Request,
-    request_id: &RequestId,
-) -> Result<(), RpcError> {
-    let params: SessionPromptParams = parse_params(request)?;
-    if params.content.is_empty() {
-        return Err(RpcError::invalid_params("content must not be empty"));
+    parent_id: &str,
+    child_id: &str,
+) -> Result<(Arc<SessionRuntime>, Arc<dyn SubsessionControl>), RpcError> {
+    if parent_id == child_id {
+        return Err(RpcError::invalid_params(
+            "parent_session_id must differ from session_id",
+        ));
     }
-    if params.streaming_behavior == StreamingBehavior::Steer && !state.config.capabilities.steering
-    {
-        return Err(RpcError::invalid_params("steering is not supported"));
-    }
-    // Resolve the session before touching attachment blobs so an unregistered
-    // session is reported as session_not_found even with a missing blob.
-    let runtime = get_registered(state, &params.session_id)
+    let parent_runtime = get_registered(state, parent_id)
         .await
-        .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
-    super::super::subsession::ensure_not_killed(&runtime)?;
-    let mut blocks = Vec::with_capacity(params.content.len());
-    for item in &params.content {
+        .ok_or_else(|| RpcError::session_not_found(child_id))?;
+    if parent_runtime.shared.is_deleted()
+        || parent_runtime.shared.is_deleting()
+        || parent_runtime.shared.is_unsubscribed()
+    {
+        return Err(RpcError::session_not_found(child_id));
+    }
+    let control = parent_runtime
+        .shared
+        .subsession_control()
+        .ok_or_else(|| RpcError::session_not_found(child_id))?;
+    if !control.owns_subsession(child_id) {
+        return Err(RpcError::session_not_found(child_id));
+    }
+    Ok((parent_runtime, control))
+}
+
+async fn find_subsession_control(
+    state: &Arc<ConnectionState>,
+    child_id: &str,
+) -> Option<(Arc<SessionRuntime>, Arc<dyn SubsessionControl>)> {
+    let runtimes = state.ownership.all_runtimes().await;
+    for runtime in runtimes {
+        if runtime.shared.is_deleted()
+            || runtime.shared.is_deleting()
+            || runtime.shared.is_unsubscribed()
+            || runtime.shared.session_id == child_id
+        {
+            continue;
+        }
+        if let Some(control) = runtime.shared.subsession_control()
+            && control.owns_subsession(child_id)
+        {
+            return Some((runtime, control));
+        }
+    }
+    None
+}
+
+async fn build_prompt_input(
+    state: &Arc<ConnectionState>,
+    content: &[PromptContent],
+) -> Result<AgentInput, RpcError> {
+    let mut blocks = Vec::with_capacity(content.len());
+    for item in content {
         match item {
             PromptContent::Text { text } => blocks.push(ContentBlock::Text { text: text.clone() }),
             PromptContent::Attachment { attachment } => {
@@ -91,7 +131,122 @@ async fn try_prompt(
             }
         }
     }
-    let input = AgentInput::new(blocks);
+    Ok(AgentInput::new(blocks))
+}
+
+async fn prompt_via_subsession_control(
+    state: &Arc<ConnectionState>,
+    request_id: &RequestId,
+    params: SessionPromptParams,
+    parent_runtime: Arc<SessionRuntime>,
+    control: Arc<dyn SubsessionControl>,
+) -> Result<(), RpcError> {
+    let input = build_prompt_input(state, &params.content).await?;
+    let idempotency_key = params
+        .client_request_id
+        .as_deref()
+        .map(|key| format!("subsession:{}:{key}", params.session_id));
+    {
+        let runtime_state = parent_runtime.shared.state.lock().await;
+        if let Some(key) = idempotency_key.as_deref()
+            && let Some(cached) = runtime_state.idempotency.get(key)
+        {
+            state.send_result(request_id.clone(), cached).await;
+            return Ok(());
+        }
+        if parent_runtime.shared.is_deleted()
+            || parent_runtime.shared.is_deleting()
+            || parent_runtime.shared.is_unsubscribed()
+        {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
+        if params.expected_revision.is_some() {
+            check_expected_revision(
+                parent_runtime.shared.store.as_ref(),
+                &params.session_id,
+                params.expected_revision,
+            )?;
+        }
+    }
+    let result = control
+        .prompt_subsession(&params.session_id, input, params.streaming_behavior)
+        .await
+        .map_err(|error| map_subsession_error(&params.session_id, error))?;
+    let value = to_value(result)?;
+    if let Some(key) = idempotency_key {
+        parent_runtime
+            .shared
+            .state
+            .lock()
+            .await
+            .idempotency
+            .insert(key, value.clone());
+    }
+    state.send_result(request_id.clone(), value).await;
+    Ok(())
+}
+
+async fn cancel_child_resources(state: &Arc<ConnectionState>, child_id: &str) {
+    if let Some(child_runtime) = get_registered(state, child_id).await {
+        if let Some(ui) = &child_runtime.extension_ui {
+            ui.close_session(child_id, "cancelled").await;
+        }
+        let _ = crate::broker::resolve_all_pending(&child_runtime.shared, "cancelled").await;
+    }
+    if let Some(child_shared) = state.ownership.get_child_shared(child_id).await {
+        let _ = crate::broker::resolve_all_pending(&child_shared, "cancelled").await;
+    }
+}
+
+pub(in crate::handlers) async fn prompt(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+    request_id: RequestId,
+) {
+    if let Err(error) = try_prompt(state, request, &request_id).await {
+        state.send_error(request_id, error).await;
+    }
+}
+
+async fn try_prompt(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+    request_id: &RequestId,
+) -> Result<(), RpcError> {
+    let params: SessionPromptParams = parse_params(request)?;
+    if params.content.is_empty() {
+        return Err(RpcError::invalid_params("content must not be empty"));
+    }
+    if params.streaming_behavior == StreamingBehavior::Steer && !state.config.capabilities.steering
+    {
+        return Err(RpcError::invalid_params("steering is not supported"));
+    }
+    // Resolve the target before touching attachment blobs so an unregistered
+    // session is reported as session_not_found even with a missing blob.
+    if let Some(parent_id) = params.parent_session_id.as_deref() {
+        let (parent_runtime, control) =
+            resolve_explicit_parent_control(state, parent_id, &params.session_id).await?;
+        return prompt_via_subsession_control(state, request_id, params, parent_runtime, control)
+            .await;
+    }
+    let Some(runtime) = get_registered(state, &params.session_id).await else {
+        let (parent_runtime, control) = find_subsession_control(state, &params.session_id)
+            .await
+            .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
+        return prompt_via_subsession_control(state, request_id, params, parent_runtime, control)
+            .await;
+    };
+    let wrapper_idle = runtime.shared.state.lock().await.active.is_none();
+    if wrapper_idle
+        && let Some((parent_runtime, control)) =
+            find_subsession_control(state, &params.session_id).await
+        && control.is_subsession_running(&params.session_id)
+    {
+        return prompt_via_subsession_control(state, request_id, params, parent_runtime, control)
+            .await;
+    }
+    super::super::subsession::ensure_not_killed(&runtime)?;
+    let input = build_prompt_input(state, &params.content).await?;
     let shared = runtime.shared.clone();
     // Hold the runtime state lock across the response, user-message events,
     // and turn activation so a concurrent delete cannot remove the session
@@ -230,9 +385,43 @@ pub(in crate::handlers) async fn cancel(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionCancelParams = parse_params(request)?;
-    let runtime = get_registered(state, &params.session_id)
-        .await
-        .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
+    if let Some(parent_id) = params.parent_session_id.as_deref() {
+        let (_parent_runtime, control) =
+            resolve_explicit_parent_control(state, parent_id, &params.session_id).await?;
+        let mut status = control
+            .cancel_subsession(&params.session_id)
+            .await
+            .map_err(|error| map_subsession_error(&params.session_id, error))?;
+        if status == CancelStatus::NoActiveTurn
+            && let Some(child_runtime) = get_registered(state, &params.session_id).await
+        {
+            let mut child_state = child_runtime.shared.state.lock().await;
+            if !child_runtime.shared.is_unsubscribed()
+                && let Some(active) = child_state.active.as_mut()
+            {
+                active.cancel.cancel();
+                status = CancelStatus::Cancelling;
+            }
+        }
+        if status == CancelStatus::Cancelling {
+            cancel_child_resources(state, &params.session_id).await;
+        }
+        return to_value(SessionCancelResult { status });
+    }
+    let Some(runtime) = get_registered(state, &params.session_id).await else {
+        let (_parent_runtime, control) =
+            find_subsession_control(state, &params.session_id)
+                .await
+                .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
+        let status = control
+            .cancel_subsession(&params.session_id)
+            .await
+            .map_err(|error| map_subsession_error(&params.session_id, error))?;
+        if status == CancelStatus::Cancelling {
+            cancel_child_resources(state, &params.session_id).await;
+        }
+        return to_value(SessionCancelResult { status });
+    };
     let status = {
         let mut runtime_state = runtime.shared.state.lock().await;
         if runtime.shared.is_unsubscribed() {
@@ -241,16 +430,23 @@ pub(in crate::handlers) async fn cancel(
         match runtime_state.active.as_mut() {
             Some(active) => {
                 active.cancel.cancel();
-                CancelStatus::Cancelling
+                Some(CancelStatus::Cancelling)
             }
-            None => CancelStatus::NoActiveTurn,
+            None => None,
         }
     };
+    let status = match status {
+        Some(status) => status,
+        None => match find_subsession_control(state, &params.session_id).await {
+            Some((_parent_runtime, control)) => control
+                .cancel_subsession(&params.session_id)
+                .await
+                .map_err(|error| map_subsession_error(&params.session_id, error))?,
+            None => CancelStatus::NoActiveTurn,
+        },
+    };
     if status == CancelStatus::Cancelling {
-        if let Some(ui) = &runtime.extension_ui {
-            ui.close_session(&params.session_id, "cancelled").await;
-        }
-        let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
+        cancel_child_resources(state, &params.session_id).await;
     }
     to_value(SessionCancelResult { status })
 }

@@ -198,10 +198,32 @@ impl AppClient {
     ) -> Result<SessionPromptResult, ClientError> {
         let params = SessionPromptParams {
             session_id: session_id.to_string(),
+            parent_session_id: None,
             content,
             streaming_behavior,
             client_request_id,
             expected_revision,
+        };
+        self.request_typed(methods::SESSION_PROMPT, Some(&params))
+            .await
+    }
+
+    /// Sends a prompt targeting a parent-hosted subsession without opening it
+    /// as a standalone session.
+    pub async fn session_prompt_with_parent(
+        &self,
+        session_id: &str,
+        parent_session_id: Option<&str>,
+        content: Vec<PromptContent>,
+        streaming_behavior: StreamingBehavior,
+    ) -> Result<SessionPromptResult, ClientError> {
+        let params = SessionPromptParams {
+            session_id: session_id.to_string(),
+            parent_session_id: parent_session_id.map(str::to_string),
+            content,
+            streaming_behavior,
+            client_request_id: None,
+            expected_revision: None,
         };
         self.request_typed(methods::SESSION_PROMPT, Some(&params))
             .await
@@ -238,10 +260,21 @@ impl AppClient {
         &self,
         session_id: &str,
     ) -> Result<SessionCancelResult, ClientError> {
+        self.session_cancel_with_parent(session_id, None).await
+    }
+
+    /// Cancels an active turn, optionally routing through `parent_session_id`
+    /// for a parent-hosted subsession without opening it as a standalone session.
+    pub async fn session_cancel_with_parent(
+        &self,
+        session_id: &str,
+        parent_session_id: Option<&str>,
+    ) -> Result<SessionCancelResult, ClientError> {
         self.request_typed(
             methods::SESSION_CANCEL,
             Some(&SessionCancelParams {
                 session_id: session_id.to_string(),
+                parent_session_id: parent_session_id.map(str::to_string),
             }),
         )
         .await

@@ -30,6 +30,7 @@ use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUs
 use loom_session::SessionStore;
 use serde_json::json;
 
+use child_backend::CodingSubsessionControl;
 pub use child_backend::{ChildCodingSessionBackend, ParentModelSwitchHandle};
 pub use collab::{CodingArtifactListProvider, CodingBoardProvider};
 pub use loom_runtime::model_list_summaries;
@@ -366,6 +367,15 @@ impl SessionBackend for CodingSessionBackend {
             self.session.provider_override(),
             self.running.clone(),
             self.paused.clone(),
+        )))
+    }
+
+    fn subsession_control(&self) -> Option<Arc<dyn loom_app_server::SubsessionControl>> {
+        Some(Arc::new(CodingSubsessionControl::new(
+            self.session.session_id().to_string(),
+            self.session.subagent_host().clone(),
+            self.session.store(),
+            self.registry.clone(),
         )))
     }
 

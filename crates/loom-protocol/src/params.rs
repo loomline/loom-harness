@@ -220,6 +220,10 @@ pub enum PromptContent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPromptParams {
     pub session_id: String,
+    /// Optional owning parent session id when prompting a parent-hosted
+    /// subsession without opening it as a standalone session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     pub content: Vec<PromptContent>,
     pub streaming_behavior: StreamingBehavior,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +235,10 @@ pub struct SessionPromptParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCancelParams {
     pub session_id: String,
+    /// Optional owning parent session id when cancelling a parent-hosted
+    /// subsession without opening it as a standalone session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

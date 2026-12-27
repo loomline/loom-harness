@@ -141,6 +141,7 @@ fn session_params_roundtrip() {
         .unwrap(),
         serde_json::to_value(SessionPromptParams {
             session_id: "s1".into(),
+            parent_session_id: None,
             content: vec![
                 PromptContent::Text {
                     text: "look".into(),
@@ -161,8 +162,23 @@ fn session_params_roundtrip() {
             expected_revision: None,
         })
         .unwrap(),
+        serde_json::to_value(SessionPromptParams {
+            session_id: "child-1".into(),
+            parent_session_id: Some("parent-1".into()),
+            content: vec![PromptContent::Text { text: "hi".into() }],
+            streaming_behavior: StreamingBehavior::Steer,
+            client_request_id: None,
+            expected_revision: None,
+        })
+        .unwrap(),
         serde_json::to_value(SessionCancelParams {
             session_id: "s1".into(),
+            parent_session_id: None,
+        })
+        .unwrap(),
+        serde_json::to_value(SessionCancelParams {
+            session_id: "child-1".into(),
+            parent_session_id: Some("parent-1".into()),
         })
         .unwrap(),
         serde_json::to_value(SessionCompactParams {

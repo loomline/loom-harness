@@ -416,6 +416,7 @@ pub struct RuntimeSessionBackend {
     session: RuntimeSession,
     approval_recorder: Option<Arc<dyn ApprovalRecorder>>,
     active_subagents: Option<ActiveSubagentCounter>,
+    subsession_control: Option<Arc<dyn loom_app_server::SubsessionControl>>,
     applied_model_switch: SharedAppliedSwitch,
     #[cfg(feature = "extensions")]
     completer_aliases: crate::app_server_complete::SharedCommandAliasMap,
@@ -431,6 +432,7 @@ impl RuntimeSessionBackend {
             session,
             approval_recorder: Some(Arc::new(RuntimeApprovalRecorder::new())),
             active_subagents: None,
+            subsession_control: None,
             applied_model_switch: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(feature = "extensions")]
             completer_aliases,
@@ -478,6 +480,16 @@ impl RuntimeSessionBackend {
     /// [`SessionBackend::active_work`] and [`SessionBackend::is_session_idle`].
     pub fn with_active_subagents_counter(mut self, counter: ActiveSubagentCounter) -> Self {
         self.active_subagents = Some(counter);
+        self
+    }
+
+    /// Installs a lock-free parent-hosted subsession control handle exposed
+    /// through [`SessionBackend::subsession_control`].
+    pub fn with_subsession_control(
+        mut self,
+        control: Arc<dyn loom_app_server::SubsessionControl>,
+    ) -> Self {
+        self.subsession_control = Some(control);
         self
     }
 
@@ -595,6 +607,10 @@ impl SessionBackend for RuntimeSessionBackend {
             composite_host: self.session.composite_host.clone(),
             applied: Arc::clone(&self.applied_model_switch),
         }))
+    }
+
+    fn subsession_control(&self) -> Option<Arc<dyn loom_app_server::SubsessionControl>> {
+        self.subsession_control.clone()
     }
 
     fn command_completer(&self) -> Option<Arc<dyn loom_app_server::CommandCompleter>> {

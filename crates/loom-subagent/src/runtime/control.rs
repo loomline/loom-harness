@@ -735,6 +735,21 @@ impl SubagentRuntime {
         true
     }
 
+    /// Attach a live cancellation token to a running tracked child driven by
+    /// an external single-owner session driver so `stop_child` cancels the
+    /// active turn instead of only flipping its tracked state.
+    pub fn attach_child_cancel(&self, child_session_id: &str, cancel: CancellationToken) -> bool {
+        let mut children = self.inner.lock_children();
+        let Some(child) = children.get_mut(child_session_id) else {
+            return false;
+        };
+        if child.state != ChildState::Running {
+            return false;
+        }
+        child.cancel = Some(cancel);
+        true
+    }
+
     /// Queue input for delivery at the next safe boundary when a child is
     /// running, or resume/wake it immediately when `Idle`, `Paused`, or
     /// error-terminal.

@@ -4,18 +4,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use loom_app_server::{ModelSwitchHandle, ModelSwitchOutcome, SessionBackend, SteerSink};
+use loom_app_server::{
+    ModelSwitchHandle, ModelSwitchOutcome, SessionBackend, SteerSink, SubsessionControl,
+};
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
     ModelSwitchSlot, PendingModelSwitch, PermissionBroker, UserInputBroker,
 };
 use loom_protocol::SessionInfo;
-use loom_protocol::results::ModelSummary;
+use loom_protocol::params::StreamingBehavior;
+use loom_protocol::results::{CancelStatus, ModelSummary, SessionPromptResult};
 use loom_protocol::subsession::SubsessionDescriptor;
 use loom_protocol::triggers::TriggerGroup;
 use loom_providers::ModelCatalog;
 use loom_session::{EntryKind, SessionStore};
-use loom_subagent::{ChildPhase, ChildRunSpec, ChildState, PauseReason, SubagentDefinition};
+use loom_subagent::{
+    ChildPhase, ChildRunSpec, ChildState, PauseReason, SendInputOutcome, SubagentDefinition,
+};
 
 use crate::config::Config;
 use crate::session::SessionServices;
@@ -23,7 +28,7 @@ use crate::subagent::{SubagentHost, child_metadata};
 
 use super::registry::{
     SubagentHostRegistry, build_subsession_descriptor, emit_subsession_updated,
-    persisted_child_status,
+    persisted_child_ids_in_spawn_order, persisted_child_status,
 };
 use super::triggers::trigger_groups_for_session;
 
@@ -306,6 +311,165 @@ impl SteerSink for ChildSteerSink {
     }
 }
 
+/// Lock-free [`SubsessionControl`] routing parent-tab DMs and stops directly
+/// into the live parent [`SubagentHost`] without materializing standalone
+/// child session runtimes or acquiring the parent backend lock.
+pub(crate) struct CodingSubsessionControl {
+    parent_session_id: String,
+    host: SubagentHost,
+    store: Arc<dyn SessionStore>,
+    registry: Option<SubagentHostRegistry>,
+}
+
+impl CodingSubsessionControl {
+    pub(crate) fn new(
+        parent_session_id: String,
+        host: SubagentHost,
+        store: Arc<dyn SessionStore>,
+        registry: Option<SubagentHostRegistry>,
+    ) -> Self {
+        Self {
+            parent_session_id,
+            host,
+            store,
+            registry,
+        }
+    }
+
+    fn is_child_killed(&self, child_session_id: &str) -> bool {
+        if let Some(status) = self.host.runtime().child_status(child_session_id) {
+            return status.state.is_killed();
+        }
+        persisted_child_status(
+            self.store.as_ref(),
+            &self.parent_session_id,
+            child_session_id,
+        )
+        .as_deref()
+            == Some("killed")
+    }
+
+    async fn emit_descriptor(&self, child_session_id: &str) {
+        let Some(ownership) = self.registry.as_ref().and_then(|r| r.ownership()) else {
+            return;
+        };
+        let descriptor = build_subsession_descriptor(
+            child_session_id,
+            &self.parent_session_id,
+            Some(&self.host),
+            &self.store,
+        );
+        emit_subsession_updated(Some(&ownership), descriptor).await;
+    }
+}
+
+#[async_trait]
+impl SubsessionControl for CodingSubsessionControl {
+    fn owns_subsession(&self, child_session_id: &str) -> bool {
+        if self
+            .host
+            .runtime()
+            .list_children(Some(&self.parent_session_id))
+            .iter()
+            .any(|child| child.child_session_id == child_session_id)
+        {
+            return true;
+        }
+        persisted_child_ids_in_spawn_order(self.store.as_ref(), &self.parent_session_id)
+            .iter()
+            .any(|(id, _, _)| id == child_session_id)
+    }
+
+    fn is_subsession_running(&self, child_session_id: &str) -> bool {
+        self.owns_subsession(child_session_id)
+            && self
+                .host
+                .runtime()
+                .child_status(child_session_id)
+                .is_some_and(|status| status.state.is_running())
+    }
+
+    async fn prompt_subsession(
+        &self,
+        child_session_id: &str,
+        input: AgentInput,
+        behavior: StreamingBehavior,
+    ) -> Result<SessionPromptResult, LoomError> {
+        if !self.owns_subsession(child_session_id) {
+            return Err(LoomError::new(
+                ErrorKind::NotFound,
+                format!("session not found: {child_session_id}"),
+            ));
+        }
+        if self.is_child_killed(child_session_id) {
+            return Err(session_killed_error(child_session_id));
+        }
+        let text = input_to_text(&input);
+        if text.trim().is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "child input must not be empty",
+            ));
+        }
+        let steer = matches!(behavior, StreamingBehavior::Steer);
+        let outcome = self.host.send_message_with_steer(
+            &self.parent_session_id,
+            child_session_id,
+            &text,
+            steer,
+        )?;
+        let queued = matches!(
+            outcome,
+            SendInputOutcome::Steered | SendInputOutcome::Queued
+        );
+        if outcome == SendInputOutcome::Resumed {
+            self.emit_descriptor(child_session_id).await;
+        }
+        Ok(SessionPromptResult {
+            turn_id: None,
+            queued,
+        })
+    }
+
+    async fn cancel_subsession(&self, child_session_id: &str) -> Result<CancelStatus, LoomError> {
+        if !self.owns_subsession(child_session_id) {
+            return Err(LoomError::new(
+                ErrorKind::NotFound,
+                format!("session not found: {child_session_id}"),
+            ));
+        }
+        let is_running = self
+            .host
+            .runtime()
+            .child_status(child_session_id)
+            .is_some_and(|status| status.state.is_running());
+        if !is_running {
+            return Ok(CancelStatus::NoActiveTurn);
+        }
+        match self
+            .host
+            .stop_subagent_from(&self.parent_session_id, child_session_id)
+        {
+            Ok(()) => {
+                self.emit_descriptor(child_session_id).await;
+                Ok(CancelStatus::Cancelling)
+            }
+            Err(error)
+                if error.message.contains("is not running")
+                    || error
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.get("reason"))
+                        .and_then(|reason| reason.as_str())
+                        == Some("session_killed") =>
+            {
+                Ok(CancelStatus::NoActiveTurn)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Single-owner app-server [`SessionBackend`] for a child session.
 ///
 /// Guarantees child RPCs (`session/subscribe`, `session/prompt`,
@@ -573,6 +737,8 @@ impl SessionBackend for ChildCodingSessionBackend {
         ) {
             return Err(session_killed_error(&self.child_session_id));
         }
+        host.runtime()
+            .attach_child_cancel(&self.child_session_id, cancel.clone());
         let ownership = self.registry.ownership();
         emit_subsession_updated(
             ownership.as_deref(),
