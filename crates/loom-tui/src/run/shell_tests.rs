@@ -469,6 +469,7 @@ async fn shell_reopening_watched_session_drops_watcher() {
             tab(2, "conn-b", "s-b", Some("beta")),
         ],
     );
+    shell.remove_tab(1);
     shell.apply_unsubscribe_outcome(busy_outcome("conn-a", "s-a", false, false), true);
     assert!(shell.has_watchers());
 

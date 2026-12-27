@@ -62,6 +62,8 @@ pub(super) struct EffectRequest {
 
 pub(super) struct OutcomeEnvelope {
     pub(super) tab_id: u64,
+    pub(super) connection_id: String,
+    pub(super) read_only_open: bool,
     pub(super) outcome: RpcOutcome,
 }
 

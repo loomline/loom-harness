@@ -12,7 +12,10 @@
 
 use std::collections::VecDeque;
 
-use loom_app_client::{ClientEvent, ExtensionUiShowParams, SessionEventParams};
+use loom_app_client::{
+    ClientEvent, ExtensionUiCloseParams, ExtensionUiShowParams, ExtensionUiUpdateParams,
+    SessionEventParams,
+};
 
 use crate::app::{Effect, RpcOutcome};
 
@@ -30,9 +33,20 @@ pub(crate) enum BufferedEvent {
     /// Child-envelope approval or subsession updates routed to a parent tab
     /// without touching the parent's durable cursor.
     ChildSession(Box<SessionEventParams>),
-    /// Extension UI requests are not part of the durable log and are not
+    /// Extension UI events are not part of the durable log and are not
     /// recoverable from a snapshot, so they survive buffer overflow.
     ExtensionUiShow(ExtensionUiShowParams),
+    ExtensionUiUpdate(ExtensionUiUpdateParams),
+    ExtensionUiClose(ExtensionUiCloseParams),
+}
+
+impl BufferedEvent {
+    fn is_extension_ui(&self) -> bool {
+        matches!(
+            self,
+            Self::ExtensionUiShow(_) | Self::ExtensionUiUpdate(_) | Self::ExtensionUiClose(_)
+        )
+    }
 }
 
 /// Bounded FIFO of [`BufferedEvent`]s with an overflow marker.
@@ -50,8 +64,7 @@ impl EventBuffer {
             return;
         }
         if self.events.len() >= TAB_EVENT_BUFFER_CAPACITY {
-            self.events
-                .retain(|event| matches!(event, BufferedEvent::ExtensionUiShow(_)));
+            self.events.retain(BufferedEvent::is_extension_ui);
             self.overflowed = true;
             return;
         }
@@ -65,8 +78,7 @@ impl EventBuffer {
             return;
         }
         if self.events.len() >= TAB_EVENT_BUFFER_CAPACITY {
-            self.events
-                .retain(|event| matches!(event, BufferedEvent::ExtensionUiShow(_)));
+            self.events.retain(BufferedEvent::is_extension_ui);
             self.overflowed = true;
             return;
         }
@@ -82,6 +94,24 @@ impl EventBuffer {
         }
         self.events
             .push_back(BufferedEvent::ExtensionUiShow(params));
+    }
+
+    /// Buffer an extension UI update in FIFO order relative to show/close.
+    pub(crate) fn push_extension_ui_update(&mut self, params: ExtensionUiUpdateParams) {
+        if self.events.len() >= TAB_EVENT_BUFFER_CAPACITY {
+            return;
+        }
+        self.events
+            .push_back(BufferedEvent::ExtensionUiUpdate(params));
+    }
+
+    /// Buffer an extension UI close in FIFO order relative to show/update.
+    pub(crate) fn push_extension_ui_close(&mut self, params: ExtensionUiCloseParams) {
+        if self.events.len() >= TAB_EVENT_BUFFER_CAPACITY {
+            return;
+        }
+        self.events
+            .push_back(BufferedEvent::ExtensionUiClose(params));
     }
 
     pub(crate) fn clear(&mut self) {
@@ -156,6 +186,18 @@ impl Tab {
                                 .handle_client_event(ClientEvent::ExtensionUiShow(params)),
                         );
                     }
+                }
+                BufferedEvent::ExtensionUiUpdate(params) => {
+                    effects.extend(
+                        self.state
+                            .handle_client_event(ClientEvent::ExtensionUiUpdate(params)),
+                    );
+                }
+                BufferedEvent::ExtensionUiClose(params) => {
+                    effects.extend(
+                        self.state
+                            .handle_client_event(ClientEvent::ExtensionUiClose(params)),
+                    );
                 }
             }
         }

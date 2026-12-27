@@ -13,6 +13,8 @@ mod effects_subagent_tests;
 #[cfg(test)]
 mod reconnect_tests;
 #[cfg(test)]
+mod shell_race_tests;
+#[cfg(test)]
 mod shell_side_panel_tests;
 #[cfg(test)]
 mod shell_subsession_tests;

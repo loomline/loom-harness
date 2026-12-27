@@ -146,7 +146,14 @@ async fn run_request(clients: &Clients, request: EffectRequest) -> OutcomeEnvelo
     // reconnect uses the replacement client. A disconnect removes the client
     // while requests are still queued; each must still report its own
     // variant so switch counters and loading flags are released.
-    let client = clients.read().await.get(&request.connection_id).cloned();
+    let connection_id = request.connection_id.clone();
+    let read_only_open = matches!(
+        &request.effect,
+        Effect::OpenSession {
+            target: crate::app::SessionTarget::ReadOnly(_)
+        }
+    );
+    let client = clients.read().await.get(&connection_id).cloned();
     let outcome = match client {
         Some(client) => {
             execute_effect_with_workspace(
@@ -160,11 +167,13 @@ async fn run_request(clients: &Clients, request: EffectRequest) -> OutcomeEnvelo
         None => failure_outcome(
             request.effect,
             &request.session_id,
-            ClientError::Protocol(format!("connection unavailable: {}", request.connection_id)),
+            ClientError::Protocol(format!("connection unavailable: {connection_id}")),
         ),
     };
     OutcomeEnvelope {
         tab_id: request.tab_id,
+        connection_id,
+        read_only_open,
         outcome,
     }
 }

@@ -118,8 +118,25 @@ impl Runner<'_> {
     }
 
     pub(super) fn handle_rpc_outcome(&mut self, envelope: OutcomeEnvelope) -> Result<(), TuiError> {
-        let tab_id = envelope.tab_id;
-        let Some(applied) = self.shell.apply_tab_rpc(tab_id, envelope.outcome) else {
+        let OutcomeEnvelope {
+            tab_id,
+            connection_id,
+            read_only_open,
+            outcome,
+        } = envelope;
+        if self.shell.tab_index_by_id(tab_id).is_none() {
+            if let RpcOutcome::Opened(Ok(opened)) = &outcome
+                && let Some(task) = self.shell.orphan_open_unsubscribe(
+                    &connection_id,
+                    &opened.session_id,
+                    read_only_open,
+                )
+            {
+                self.spawn_unsubscribe(task);
+            }
+            return Ok(());
+        }
+        let Some(applied) = self.shell.apply_tab_rpc(tab_id, outcome) else {
             return Ok(());
         };
         if let Some(task) = applied.unsubscribe {
@@ -156,7 +173,7 @@ impl Runner<'_> {
                 self.coalescer.request(self.start.elapsed());
             }
             ShellOutcome::Reconnected(outcome) => self.handle_reconnected(outcome).await?,
-            ShellOutcome::Resubscribed(outcome) => self.handle_resubscribed(*outcome)?,
+            ShellOutcome::Resubscribed(outcome) => self.handle_resubscribed(*outcome).await?,
         }
         Ok(())
     }
@@ -307,7 +324,12 @@ impl Runner<'_> {
                     if let Some(error) = self.shell.tab_effect_error(tab_id, &connection_id) {
                         let outcome = failure_outcome(effect, &session_id, error);
                         self.outcome_tx
-                            .send(OutcomeEnvelope { tab_id, outcome })
+                            .send(OutcomeEnvelope {
+                                tab_id,
+                                connection_id,
+                                read_only_open: false,
+                                outcome,
+                            })
                             .map_err(|_| TuiError::terminal("effect worker stopped"))?;
                     } else {
                         self.spawn_search_effect(tab_id, &connection_id, effect);
@@ -418,7 +440,12 @@ impl Runner<'_> {
             let outcome = failure_outcome(effect, &session_id, error);
             return self
                 .outcome_tx
-                .send(OutcomeEnvelope { tab_id, outcome })
+                .send(OutcomeEnvelope {
+                    tab_id,
+                    connection_id,
+                    read_only_open: false,
+                    outcome,
+                })
                 .map_err(|_| TuiError::terminal("effect worker stopped"));
         }
         let workspace = self
@@ -452,6 +479,8 @@ impl Runner<'_> {
                     };
                     let _ = tx.send(OutcomeEnvelope {
                         tab_id,
+                        connection_id,
+                        read_only_open: false,
                         outcome: RpcOutcome::FileSearch {
                             search_id,
                             query,
@@ -470,6 +499,8 @@ impl Runner<'_> {
                     };
                     let _ = tx.send(OutcomeEnvelope {
                         tab_id,
+                        connection_id,
+                        read_only_open: false,
                         outcome: RpcOutcome::FileSearchCancelled { search_id, result },
                     });
                 });
@@ -492,6 +523,8 @@ impl Runner<'_> {
                     };
                     let _ = tx.send(OutcomeEnvelope {
                         tab_id,
+                        connection_id,
+                        read_only_open: false,
                         outcome: RpcOutcome::Triggers {
                             session_id,
                             query,
@@ -518,6 +551,8 @@ impl Runner<'_> {
                     };
                     let _ = tx.send(OutcomeEnvelope {
                         tab_id,
+                        connection_id,
+                        read_only_open: false,
                         outcome: RpcOutcome::CommandCompletions {
                             session_id,
                             command,

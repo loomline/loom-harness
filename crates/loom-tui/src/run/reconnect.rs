@@ -291,8 +291,27 @@ impl Shell {
         if self.tabs[tab_index].connection_id != connection_id
             || self.tabs[tab_index].state.session_id != session_id
         {
-            applied.effects = self.finish_resubscribe(connection_index);
-            applied.changed = !applied.effects.is_empty();
+            if self.tabs[tab_index].connection_id == connection_id {
+                let tab = &mut self.tabs[tab_index];
+                tab.resubscribing = false;
+                tab.disconnected = false;
+                let effects = tab.drain_buffered_if_settled();
+                if !effects.is_empty() {
+                    applied.effects.push(TabEffects {
+                        tab_id: tab.id,
+                        effects,
+                    });
+                }
+                applied.changed = true;
+            }
+            let finished = self.finish_resubscribe(connection_index);
+            if !finished.is_empty() {
+                applied.effects.extend(finished);
+                applied.changed = true;
+            }
+            if applied.changed {
+                self.refresh_tab_bar();
+            }
             return applied;
         }
         match result {
@@ -476,12 +495,12 @@ impl super::shell_loop::Runner<'_> {
         Ok(())
     }
 
-    pub(super) fn handle_resubscribed(
+    pub(super) async fn handle_resubscribed(
         &mut self,
         outcome: ResubscribeOutcome,
     ) -> Result<(), crate::error::TuiError> {
         let connection_id = outcome.connection_id.clone();
-        let applied = self.shell.apply_resubscribe_outcome(outcome);
+        let applied = apply_resubscribed_outcome(&mut self.shell, &self.clients, outcome).await;
         for batch in applied.effects {
             self.dispatch_effects(batch.tab_id, batch.effects)?;
         }
@@ -493,4 +512,17 @@ impl super::shell_loop::Runner<'_> {
         }
         Ok(())
     }
+}
+
+pub(super) async fn apply_resubscribed_outcome(
+    shell: &mut Shell,
+    clients: &tokio::sync::RwLock<std::collections::HashMap<String, AppClient>>,
+    outcome: ResubscribeOutcome,
+) -> ResubscribeApplied {
+    let connection_id = outcome.connection_id.clone();
+    let applied = shell.apply_resubscribe_outcome(outcome);
+    if applied.restart_reconnect {
+        clients.write().await.remove(&connection_id);
+    }
+    applied
 }

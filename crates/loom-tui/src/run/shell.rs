@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use loom_app_client::{
-    AppClient, ClientError, ClientEvent, ExtensionUiShowParams, SessionEvent, SessionEventParams,
-    SessionUnsubscribeResult, error_codes,
+    AppClient, ClientError, ClientEvent, ExtensionUiCloseParams, ExtensionUiShowParams,
+    ExtensionUiUpdateParams, SessionEvent, SessionEventParams, SessionUnsubscribeResult,
+    error_codes,
 };
 
 use crate::app::{AppState, Effect, OpenedSession, TabBarState, TabSummary};
@@ -369,7 +370,7 @@ impl Shell {
                             watcher.in_flight = false;
                             watcher.retry_due = false;
                             watcher.idle_seen = false;
-                            watcher.cancel_pending = outcome.cancel_pending;
+                            watcher.cancel_pending &= outcome.cancel_pending;
                             let shift = (watcher.transient_failures - 1).min(4);
                             watcher.retry_after_ticks = WATCHER_TRANSIENT_RETRY_TICKS << shift;
                             false
@@ -395,6 +396,12 @@ impl Shell {
                 self.detach_watchers.remove(&key);
             }
         } else if keep_watching_if_busy && connected {
+            if self
+                .tab_for_session(&outcome.connection_id, &outcome.session_id)
+                .is_some()
+            {
+                return;
+            }
             if needs_transient_retry {
                 self.install_transient_watcher(
                     outcome.connection_id,
@@ -475,10 +482,13 @@ impl Shell {
             ClientEvent::ExtensionUiShow(params) => {
                 self.route_extension_ui_show(connection_id, params, &mut result);
             }
-            ClientEvent::ExtensionUiUpdate(_)
-            | ClientEvent::ExtensionUiClose(_)
-            | ClientEvent::ProtocolError(_)
-            | ClientEvent::Notification { .. } => {
+            ClientEvent::ExtensionUiUpdate(params) => {
+                self.route_extension_ui_update(connection_id, params, &mut result);
+            }
+            ClientEvent::ExtensionUiClose(params) => {
+                self.route_extension_ui_close(connection_id, params, &mut result);
+            }
+            ClientEvent::ProtocolError(_) | ClientEvent::Notification { .. } => {
                 self.route_connection_wide(connection_id, event, &mut result);
             }
             ClientEvent::Disconnected(detail) => {
@@ -621,6 +631,10 @@ impl Shell {
             return;
         };
         let tab = &mut self.tabs[index];
+        if tab.buffers_events() {
+            tab.buffered_events.push_extension_ui_show(params);
+            return;
+        }
         let effects = tab
             .state
             .handle_client_event(ClientEvent::ExtensionUiShow(params));
@@ -629,6 +643,92 @@ impl Shell {
         }
         push_tab_effects(result, tab.id, effects);
         result.changed = true;
+    }
+
+    fn route_extension_ui_update(
+        &mut self,
+        connection_id: &str,
+        params: ExtensionUiUpdateParams,
+        result: &mut ShellEventResult,
+    ) {
+        let active = self.active;
+        let indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.connection_id == connection_id)
+            .map(|(index, _)| index)
+            .collect();
+        for index in indices {
+            let tab = &mut self.tabs[index];
+            if tab.buffers_events() {
+                tab.buffered_events.push_extension_ui_update(params.clone());
+                continue;
+            }
+            let effects = tab
+                .state
+                .handle_client_event(ClientEvent::ExtensionUiUpdate(params.clone()));
+            if index != active {
+                tab.unread = true;
+            }
+            push_tab_effects(result, tab.id, effects);
+            result.changed = true;
+        }
+    }
+
+    fn route_extension_ui_close(
+        &mut self,
+        connection_id: &str,
+        params: ExtensionUiCloseParams,
+        result: &mut ShellEventResult,
+    ) {
+        let active = self.active;
+        let indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.connection_id == connection_id)
+            .map(|(index, _)| index)
+            .collect();
+        for index in indices {
+            let tab = &mut self.tabs[index];
+            if tab.buffers_events() {
+                tab.buffered_events.push_extension_ui_close(params.clone());
+                continue;
+            }
+            let effects = tab
+                .state
+                .handle_client_event(ClientEvent::ExtensionUiClose(params.clone()));
+            if index != active {
+                tab.unread = true;
+            }
+            push_tab_effects(result, tab.id, effects);
+            result.changed = true;
+        }
+    }
+
+    /// Build an unsubscribe task when an `OpenSession` finishes for a tab that
+    /// was already closed, unless it was a cold read-only open or another open
+    /// tab on the same connection already shows the opened session.
+    pub(crate) fn orphan_open_unsubscribe(
+        &self,
+        connection_id: &str,
+        session_id: &str,
+        read_only_open: bool,
+    ) -> Option<UnsubscribeTask> {
+        if read_only_open
+            || connection_id.is_empty()
+            || self.tab_for_session(connection_id, session_id).is_some()
+        {
+            return None;
+        }
+        Some(UnsubscribeTask {
+            connection_id: connection_id.to_string(),
+            session_id: session_id.to_string(),
+            is_watcher: false,
+            wait_on_busy: true,
+            cancel: false,
+        })
     }
 
     fn route_connection_wide(
