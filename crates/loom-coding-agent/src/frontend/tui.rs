@@ -109,6 +109,19 @@ pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
     let settings = launch.settings.clone();
     let mut opened = open_connections(&launch).await?;
     let connections = opened.take_connections();
+    let welcome_ctx = launch
+        .local_workspaces
+        .first()
+        .map(|local| {
+            crate::frontend::welcome::WelcomeContext::from_workspace(
+                Some(local.workspace.as_path()),
+                &local.config,
+                true,
+            )
+        })
+        .unwrap_or_else(|| {
+            crate::frontend::welcome::WelcomeContext::from_workspace(None, &Config::default(), true)
+        });
     let mut options = RunOptions::new(SessionTarget::New { model: None })
         .with_theme_mode(settings.theme_mode)
         .with_notifications(settings.notifications)
@@ -116,6 +129,7 @@ pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
         .with_vim(settings.vim)
         .with_mouse(settings.mouse)
         .with_show_session_id(false)
+        .with_welcome(crate::frontend::welcome::build_welcome_spec(&welcome_ctx))
         .with_tool_renderers(crate::frontend::tool_renderers::coding_tool_renderers())
         .with_item_renderers(crate::frontend::tool_renderers::coding_transcript_item_renderers());
     if !initial_workspace.is_empty() {

@@ -1,0 +1,27 @@
+<svg width="256" height="256" viewBox="0 0 256 256" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg1" x1="0" y1="0" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E1B4B" />
+      <stop offset="100%" stop-color="#312E81" />
+    </linearGradient>
+    <linearGradient id="weave1" x1="48" y1="48" x2="208" y2="208" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#818CF8" />
+    </linearGradient>
+    <linearGradient id="weave2" x1="208" y1="48" x2="48" y2="208" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+  </defs>
+
+  <!-- 圆角矩形底座 -->
+  <rect width="256" height="256" rx="56" fill="url(#bg1)" />
+
+  <!-- 纵向经线（左侧代表 L 的竖笔，右侧交织） -->
+  <rect x="64" y="56" width="36" height="144" rx="18" fill="url(#weave1)" />
+  <rect x="136" y="56" width="36" height="104" rx="18" fill="url(#weave1)" fill-opacity="0.85" />
+
+  <!-- 横向纬线（底部代表 L 的横笔，中部交织形成编织感） -->
+  <rect x="64" y="164" width="128" height="36" rx="18" fill="url(#weave2)" />
+  <rect x="108" y="92" width="84" height="36" rx="18" fill="#FFFFFF" fill-opacity="0.92" />
+</svg>

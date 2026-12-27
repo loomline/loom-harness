@@ -18,3 +18,4 @@ pub(crate) mod repl_ui;
 pub mod tui;
 
 pub mod tool_renderers;
+pub mod welcome;
