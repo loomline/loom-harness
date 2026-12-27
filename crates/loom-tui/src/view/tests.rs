@@ -773,3 +773,51 @@ fn footer_renders_generic_metadata_entries() {
     assert!(text.contains("branch: main"), "{text}");
     assert!(text.contains("tag: demo"), "{text}");
 }
+
+#[test]
+fn inline_approval_modal_populates_and_rebuilds_cached_args() {
+    use super::inline::compose_inline_live;
+    use crate::app::{Modal, modal_for_interaction};
+    use loom_app_client::PendingInteraction;
+
+    let mut state = test_state();
+    let interaction = PendingInteraction::tool_approval(
+        "i-inline",
+        "call-inline",
+        "write",
+        serde_json::json!({ "content": "z".repeat(4096) }),
+        None,
+    );
+    state.modals.push(modal_for_interaction(&interaction));
+    let theme = Theme::dark();
+
+    let _ = compose_inline_live(&mut state, 0, false, 80, 24, &theme);
+    let (width_1, ptr_1) = match state.modals.top() {
+        Some(Modal::Approval {
+            cached_args: Some((w, lines)),
+            ..
+        }) => (*w, lines.as_ptr()),
+        other => panic!("expected inline render to populate cached_args, got {other:?}"),
+    };
+    assert_eq!(width_1, 72);
+
+    let _ = compose_inline_live(&mut state, 0, false, 80, 24, &theme);
+    let (width_2, ptr_2) = match state.modals.top() {
+        Some(Modal::Approval {
+            cached_args: Some((w, lines)),
+            ..
+        }) => (*w, lines.as_ptr()),
+        other => panic!("expected inline redraw to keep cached_args, got {other:?}"),
+    };
+    assert_eq!((width_2, ptr_2), (width_1, ptr_1));
+
+    let _ = compose_inline_live(&mut state, 0, false, 50, 24, &theme);
+    let width_3 = match state.modals.top() {
+        Some(Modal::Approval {
+            cached_args: Some((w, _)),
+            ..
+        }) => *w,
+        other => panic!("expected inline resize to rebuild cached_args, got {other:?}"),
+    };
+    assert_eq!(width_3, 42);
+}

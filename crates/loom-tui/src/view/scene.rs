@@ -407,6 +407,14 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         {
             *state_scroll = scroll;
         }
+        if let Some(cached_args) = modal_scene.approval_cached_args
+            && let Some(crate::app::Modal::Approval {
+                cached_args: state_cached_args,
+                ..
+            }) = state.modals.top_mut()
+        {
+            *state_cached_args = Some(cached_args);
+        }
         overlays.push(SceneOverlay {
             kind: OverlayKind::Modal,
             area: modal_scene.area,

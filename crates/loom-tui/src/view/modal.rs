@@ -66,6 +66,7 @@ pub(crate) struct ModalScene {
     pub cursor: Option<Position>,
     pub extension_ui_scroll: Option<usize>,
     pub approval_scroll: Option<usize>,
+    pub approval_cached_args: Option<(usize, Vec<String>)>,
 }
 
 /// Compose the topmost modal centered over `area`.
@@ -86,7 +87,7 @@ pub(crate) fn compose_modal(
     let hints_reserve = usize::from(max_inner >= 2);
     let body_cap = (max_inner as usize).saturating_sub(hints_reserve);
 
-    let (view, extension_ui_scroll, approval_scroll) = build_modal(
+    let (view, extension_ui_scroll, approval_scroll, approval_cached_args) = build_modal(
         modal,
         queue_position,
         approval_recorder,
@@ -140,9 +141,11 @@ pub(crate) fn compose_modal(
         cursor: cursor_position,
         extension_ui_scroll,
         approval_scroll,
+        approval_cached_args,
     })
 }
 
+#[allow(clippy::type_complexity)]
 fn build_modal(
     modal: &Modal,
     queue_position: Option<(usize, usize)>,
@@ -150,7 +153,12 @@ fn build_modal(
     width: usize,
     body_cap: usize,
     theme: &Theme,
-) -> (ModalView, Option<usize>, Option<usize>) {
+) -> (
+    ModalView,
+    Option<usize>,
+    Option<usize>,
+    Option<(usize, Vec<String>)>,
+) {
     let picker_area = pickers::PickerArea {
         width,
         body_cap,
@@ -164,7 +172,7 @@ fn build_modal(
             scroll,
             cached_args,
         } => {
-            let (view, approval_scroll) = approval_view(
+            let (view, approval_scroll, approval_cached_args) = approval_view(
                 interaction,
                 *selected,
                 feedback.as_ref(),
@@ -176,7 +184,7 @@ fn build_modal(
                 body_cap,
                 theme,
             );
-            return (view, None, approval_scroll);
+            return (view, None, approval_scroll, approval_cached_args);
         }
         Modal::AskUser {
             interaction,
@@ -285,10 +293,10 @@ fn build_modal(
                 body_cap,
                 theme,
             );
-            return (view, extension_ui_scroll, None);
+            return (view, extension_ui_scroll, None, None);
         }
     };
-    (view, None, None)
+    (view, None, None, None)
 }
 
 fn line_with_style(text: String, style: Style) -> Line<'static> {
@@ -357,7 +365,7 @@ fn format_remaining_timeout(ms: u64) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn approval_view(
     interaction: &PendingInteraction,
     selected: ApprovalChoice,
@@ -369,7 +377,7 @@ fn approval_view(
     width: usize,
     body_cap: usize,
     theme: &Theme,
-) -> (ModalView, Option<usize>) {
+) -> (ModalView, Option<usize>, Option<(usize, Vec<String>)>) {
     let child_approval = crate::app::is_child_approval(interaction);
     let allow_always = crate::app::allow_always_enabled(interaction, approval_recorder);
     let base_title = if child_approval || interaction.source_label.is_some() {
@@ -409,6 +417,7 @@ fn approval_view(
                 cursor: None,
             },
             None,
+            None,
         );
     }
     let InteractionKind::ToolApproval {
@@ -422,6 +431,7 @@ fn approval_view(
                 hints,
                 cursor: None,
             },
+            None,
             None,
         );
     };
@@ -527,12 +537,12 @@ fn approval_view(
     }
 
     let wrap_width = width.max(1);
-    let owned_arg_lines;
+    let mut new_cached_args: Option<(usize, Vec<String>)> = None;
     let arg_lines: &[String] = match cached_args {
         Some((cached_width, lines)) if *cached_width == wrap_width => lines.as_slice(),
         _ => {
-            owned_arg_lines = crate::app::format_approval_arg_lines(interaction, wrap_width);
-            &owned_arg_lines
+            let formatted = crate::app::format_approval_arg_lines(interaction, wrap_width);
+            &new_cached_args.insert((wrap_width, formatted)).1
         }
     };
     let total_args = arg_lines.len();
@@ -599,6 +609,7 @@ fn approval_view(
             cursor,
         },
         approval_scroll,
+        new_cached_args,
     )
 }
 

@@ -726,3 +726,88 @@ fn approval_modal_truncates_large_payload_and_clamps_navigation_scroll() {
         "expected truncation marker for oversized approval arguments:\n{text}"
     );
 }
+
+#[test]
+fn approval_modal_populates_and_reuses_cached_args_on_render_and_resize() {
+    use loom_app_client::PendingInteraction;
+
+    let huge_value = "x".repeat(128 * 1024);
+    let interaction = PendingInteraction::tool_approval(
+        "i-cache",
+        "call-cache",
+        "write",
+        serde_json::json!({ "content": huge_value }),
+        None,
+    );
+    let mut state = new_state();
+    state.modals.push(modal_for_interaction(&interaction));
+    let theme = loom_tui::Theme::dark();
+
+    // First compose with zero prior keypresses populates cached_args at width 80.
+    let area_80 = ratatui::layout::Rect::new(0, 0, 80, 24);
+    let _ = loom_tui::view::compose(&mut state, area_80, &theme);
+    let (width_1, ptr_1, len_1) = match state.modals.top() {
+        Some(Modal::Approval {
+            cached_args: Some((w, lines)),
+            ..
+        }) => (*w, lines.as_ptr(), lines.len()),
+        other => panic!("expected cached_args populated after first render, got {other:?}"),
+    };
+    assert_eq!(width_1, 72);
+    assert!(len_1 > 0);
+
+    // Repeated redraw at the same width reuses the exact same cached Vec allocation.
+    let _ = loom_tui::view::compose(&mut state, area_80, &theme);
+    let (width_2, ptr_2, len_2) = match state.modals.top() {
+        Some(Modal::Approval {
+            cached_args: Some((w, lines)),
+            ..
+        }) => (*w, lines.as_ptr(), lines.len()),
+        other => panic!("expected cached_args retained after second render, got {other:?}"),
+    };
+    assert_eq!((width_2, ptr_2, len_2), (width_1, ptr_1, len_1));
+
+    // Resizing rebuilds cached_args at the new inner modal width.
+    let area_50 = ratatui::layout::Rect::new(0, 0, 50, 24);
+    let _ = loom_tui::view::compose(&mut state, area_50, &theme);
+    let (width_3, len_3) = match state.modals.top() {
+        Some(Modal::Approval {
+            cached_args: Some((w, lines)),
+            ..
+        }) => (*w, lines.len()),
+        other => panic!("expected cached_args rebuilt after resize, got {other:?}"),
+    };
+    assert_eq!(width_3, 42);
+    assert!(len_3 > len_1);
+}
+
+#[test]
+fn approval_modal_truncates_multibyte_payload_on_utf8_boundary() {
+    use loom_app_client::PendingInteraction;
+
+    // 4-byte emoji repeated past MAX_APPROVAL_ARGS_BYTES (64 KiB) forces the
+    // bounded writer to stop mid-codepoint and trim cleanly on a char boundary.
+    let multibyte = "🦀".repeat(20_000);
+    let interaction = PendingInteraction::tool_approval(
+        "i-utf8",
+        "call-utf8",
+        "write",
+        serde_json::json!({ "content": multibyte }),
+        None,
+    );
+    let mut state = new_state();
+    state.modals.push(modal_for_interaction(&interaction));
+    let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+    let _ = loom_tui::view::compose(&mut state, area, &loom_tui::Theme::dark());
+    let lines = match state.modals.top() {
+        Some(Modal::Approval {
+            cached_args: Some((_, lines)),
+            ..
+        }) => lines,
+        other => panic!("expected cached_args populated, got {other:?}"),
+    };
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("... (arguments truncated)")
+    );
+}

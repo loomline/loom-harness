@@ -312,6 +312,14 @@ pub(crate) fn compose_inline_live(
         {
             *state_scroll = scroll;
         }
+        if let Some(cached_args) = modal_scene.approval_cached_args
+            && let Some(crate::app::Modal::Approval {
+                cached_args: state_cached_args,
+                ..
+            }) = state.modals.top_mut()
+        {
+            *state_cached_args = Some(cached_args);
+        }
         Clear.render(modal_scene.area, &mut buffer);
         Paragraph::new(modal_scene.lines)
             .style(theme.base)

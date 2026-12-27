@@ -304,6 +304,58 @@ pub(crate) fn allow_always_enabled(
 /// Maximum pretty-printed JSON byte length formatted for an approval dialog.
 const MAX_APPROVAL_ARGS_BYTES: usize = 64 * 1024;
 
+/// `io::Write` sink that stops serialization immediately once `limit` bytes
+/// have been accepted so oversized payloads never allocate an unbounded buffer.
+struct BoundedStringWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl BoundedStringWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+            truncated: false,
+        }
+    }
+
+    fn finish(self) -> (String, bool) {
+        let text = match String::from_utf8(self.buf) {
+            Ok(s) => s,
+            Err(err) => {
+                let valid_up_to = err.utf8_error().valid_up_to();
+                let mut bytes = err.into_bytes();
+                bytes.truncate(valid_up_to);
+                String::from_utf8(bytes).expect("truncated at valid UTF-8 boundary")
+            }
+        };
+        (text, self.truncated)
+    }
+}
+
+impl std::io::Write for BoundedStringWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() >= self.limit {
+            self.truncated = true;
+            return Err(std::io::Error::other("approval arguments truncated"));
+        }
+        let remaining = self.limit - self.buf.len();
+        if data.len() > remaining {
+            self.buf.extend_from_slice(&data[..remaining]);
+            self.truncated = true;
+            return Err(std::io::Error::other("approval arguments truncated"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Format pretty-printed tool approval arguments wrapped to `width` columns,
 /// bounding large payloads so rendering and navigation stay responsive.
 pub(crate) fn format_approval_arg_lines(
@@ -313,16 +365,12 @@ pub(crate) fn format_approval_arg_lines(
     let InteractionKind::ToolApproval { arguments, .. } = &interaction.kind else {
         return Vec::new();
     };
-    let mut pretty = serde_json::to_string_pretty(arguments).unwrap_or_else(|_| "null".to_string());
-    let truncated = if pretty.len() > MAX_APPROVAL_ARGS_BYTES {
-        let mut end = MAX_APPROVAL_ARGS_BYTES;
-        while end > 0 && !pretty.is_char_boundary(end) {
-            end -= 1;
-        }
-        pretty.truncate(end);
-        true
+    let mut writer = BoundedStringWriter::new(MAX_APPROVAL_ARGS_BYTES);
+    let result = serde_json::to_writer_pretty(&mut writer, arguments);
+    let (pretty, truncated) = if result.is_err() && !writer.truncated {
+        ("null".to_string(), false)
     } else {
-        false
+        writer.finish()
     };
     let wrap_width = width.max(1);
     let mut rows = Vec::new();
