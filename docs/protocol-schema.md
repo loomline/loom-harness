@@ -36,15 +36,19 @@ Top-level keys:
 
 `definitions` covers the JSON-RPC envelopes and errors (`JsonRpcRequest`,
 `JsonRpcResponse`, `JsonRpcNotification`, `JsonRpcSuccessResponse`,
-`JsonRpcErrorResponse`, `RequestId`, `RpcError`, `LoomError`,
-`RequestMethod`, `NotificationMethod`, `ProtocolVersion`), handshake and
-capabilities (`InitializeParams`, `InitializeCapabilities`, `ClientInfo`,
-`InitializeResult`, `ServerCapabilities`, `ServerInfo`,
+`JsonRpcErrorResponse`, `RequestId`, `RpcError`, `LoomError` including
+optional `request_id` and `attempts` plus expanded 26-variant `ErrorKind` and
+12-variant `ErrorPhase` with `policy` and `budget`, `ToolFailure`,
+`FailureRecord`, `RequestMethod`, `NotificationMethod`, `ProtocolVersion`),
+handshake and capabilities (`InitializeParams`, `InitializeCapabilities`,
+`ClientInfo`, `InitializeResult`, `ServerCapabilities`, `ServerInfo`,
 `ClientUiCapabilities`, `WorkspaceInfo`), snapshots and session info
 (`SessionLoadResult`, `SessionSubscribeResult`, `Snapshot`, `SnapshotMessage`,
-`ActiveTurn`, `SessionInfo`, `SessionUsageSummary`, `ThemeDescriptor`,
-`Usage`, `ContextUsage`), transcript and events (`Message`, `Role`,
-`MessageDelta`, `ToolUpdate`, `TruncatedOutput`, `SessionEvent`,
+`ActiveTurn`, `SessionInfo` including optional `last_error: FailureRecord`,
+`SessionUsageSummary`, `ThemeDescriptor`, `Usage`, `ContextUsage`),
+transcript and events (`Message`, `Role`, `ContentBlock::ToolResult` with
+optional `synthetic` and `failure: ToolFailure`, `MessageDelta`, `ToolUpdate`,
+`TruncatedOutput`, `SessionEvent`,
 `SessionEventParams`, reason/trigger/outcome enums, `StopReason`,
 `CompactionTrigger`, `CompactionOutcome`, `RetryOutcome`,
 `InteractionResolution`), extension state
@@ -103,7 +107,9 @@ optional `UiRenderSlots`, `UiResourceDeclaration`, `UiCspPolicy`).
   updates arrive via transient `themes_changed`).
 - `SessionInfo` is `#[non_exhaustive]` with every field optional:
   `name`, `model`, `provider`, `permission_mode`, `thinking_level`, optional
-  `context`, and `metadata` (host-defined JSON object omitted when empty). `session/plan` and
+  `context`, optional `last_error: FailureRecord` (sanitized redacted/bounded
+  latest failure record), and `metadata` (host-defined JSON object omitted when
+  empty). `session/plan` and
   `SessionInfo.plan` / `SessionPlanState` have been removed; Plan Mode runs as a
   pure extension over `ext/plan/*`, `ExtensionState`, `UiDocument`, and
   `UiDescriptor`. Hosts without coding-agent concepts can report only supported

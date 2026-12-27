@@ -538,7 +538,11 @@ async fn bench_04_identical_action_repetition_loop_guard_nudge() {
     let reqs_err = provider_err.requests();
     let reports_err = observer_err.reports();
     assert_eq!(reqs_err.len(), 3);
-    assert!(s3_text(&reqs_err[1]).is_empty(), "silent after 1 error");
+    assert!(
+        !s3_text(&reqs_err[1]).contains("runtime:loop_guard"),
+        "loop guard must stay silent after 1 error, got: {}",
+        s3_text(&reqs_err[1])
+    );
     let nudge_err = s3_text(&reqs_err[2]);
     assert!(
         nudge_err.contains("2 consecutive times"),

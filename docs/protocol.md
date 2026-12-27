@@ -74,11 +74,27 @@ Responses are `{"jsonrpc":"2.0","id":1,"result":{...}}` or
 
 When an error originates from a `LoomError`, `error.data` carries the full
 structured error object `{kind, message, retryable, retry_after_ms?,
-provider_code?, phase?, details?}` so clients can branch without parsing
-messages; provider and MCP HTTP status codes are attached under
-`details.http_status`, and MCP HTTP 401 errors preserve the raw
+provider_code?, request_id?, attempts?, phase?, details?}` so clients can
+branch without parsing messages; provider and MCP HTTP status codes are attached
+under `details.http_status`, and MCP HTTP 401 errors preserve the raw
 `WWW-Authenticate` header under `details.www_authenticate`. Unsupported
 protocol versions also include `details.supported_protocol_versions`.
+
+`ErrorKind` uses `snake_case` with 26 variants: `auth`, `permission`,
+`invalid_request`, `not_found`, `rate_limit`, `quota_exhausted`, `upstream`,
+`network`, `timeout`, `context_overflow`, `unsupported_media`, `tool_error`,
+`tool_timeout`, `tool_unavailable`, `compaction_thrashing`,
+`policy_unavailable`, `content_filtered`, `approval_timeout`, `user_rejected`,
+`suspension_expired`, `budget_exhausted`, `cancelled`, `conflict`, `config`,
+`session`, and `internal`.
+
+`ErrorPhase` uses `snake_case` with 12 variants: `setup`, `transport`,
+`stream`, `tool`, `hook`, `middleware`, `compaction`, `policy`, `budget`,
+`session`, `protocol`, and `unknown`.
+
+`LoomError.request_id` carries the upstream request identifier (e.g. from
+`x-request-id` / `request-id`) when available, and `LoomError.attempts` carries
+the total number of attempts performed when reported by a retry loop.
 
 ## Handshake: `initialize`
 
@@ -1375,7 +1391,13 @@ Every session event is one notification:
 | `tool_call_args_delta` | `index`, `delta` |
 | `block_end` | `index` |
 
-`tool_end.result` is the full `ToolResult`. Oversized tool text blocks are
+`tool_end.result` is the full `ToolResult` (carrying `synthetic` and optional
+`failure: ToolFailure`). On `ContentBlock::ToolResult` inside `message_end` and
+`Snapshot.messages`, optional `synthetic` distinguishes harness-generated
+placeholders (`true`) from real tool results (`false`), and optional `failure`
+carries sanitized `ToolFailure { origin, kind, phase?, retryable, side_effect,
+code?, hint? }` metadata. Provider wire encoders ignore both fields so prompt
+prefix caches stay invariant. Oversized tool text blocks are
 previewed to a 32 KiB head+tail (`TOOL_PREVIEW_BYTES`) so a frame stays under
 the frame limit; the same bounds apply to tool-result content in `message_end`.
 Oversized inline base64 media blocks in `tool_end` and `message_end` are
@@ -1449,8 +1471,13 @@ not leak into the next turn.
 
 - `info: SessionInfo` is `#[non_exhaustive]` and every field is optional:
   optional `name`, `model`, `provider`, `permission_mode`, `thinking_level`,
-  `context: {prompt_tokens, context_window}`, and `metadata` (a host-defined JSON
-  object of session metadata). Absent fields and empty `metadata` are omitted,
+  `context: {prompt_tokens, context_window}`, `last_error: FailureRecord`
+  (sanitized, redacted, and bounded latest turn/invocation failure with
+  `origin`, `kind`, `phase?`, `retryable`, `disposition`, `side_effect`,
+  `visibility`, `code?`, `provider_code?`, `http_status?`, `retry_after_ms?`,
+  `request_id?`, `attempts`, `message`, and `hint?`), and `metadata` (a
+  host-defined JSON object of session metadata). Absent fields and empty
+  `metadata` are omitted,
   so hosts without coding-agent concepts can report only the metadata they
   support; clients must tolerate absent and unknown fields. `SessionInfo.plan`
   and `SessionPlanState` have been removed (Plan Mode uses `ext/plan/*`,

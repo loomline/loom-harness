@@ -2,9 +2,9 @@
 
 English | [中文](zh/context-engineering.md)
 
-> Companion design record: [2026-12-23-context-engineering-system.md](../.agents/notes/proposed/architecture/2026-12-23-context-engineering-system.md) | Environment error handling (Proposed): [2026-12-27-environment-error-handling.md](../.agents/notes/proposed/architecture/2026-12-27-environment-error-handling.md) | Cross-cutting plan: [System Optimization Plan](system-optimization-plan.md)
+> Companion design record: [2026-12-23-context-engineering-system.md](../.agents/notes/proposed/architecture/2026-12-23-context-engineering-system.md) | Environment error handling: [2026-12-27-environment-error-handling.md](../.agents/notes/proposed/architecture/2026-12-27-environment-error-handling.md) | Cross-cutting plan: [System Optimization Plan](system-optimization-plan.md)
 >
-> Status: **Implemented (Core & Harness)** (landed on `main`: `ephemeral_tail`, `S3BudgetGate`, `ContextBudget` with fail-closed validation and unified epoch-scoped pressure/anchor, `ResultCompactability`, `ContextHandle`, `context_read`/`context_search`, batch `microcompact`, `ProvenanceFormatter` across S2 untrusted + S3, `AntiLoopHook`, Tier 4 Security Erasure (`erase_for_security`), `MediaMiddleware` in `loom-runtime`, `ContextReport` & `ContextReportObserver` + `ObservabilityRecord::ContextSummary` / `DiagnosticSnapshot::context_report` + `loom-evals` `Expect` report assertions, `SkillLoadCache` compaction/epoch/erasure invalidation, `ChildContextManifest`, `ScopedBlobStore` + `ScopedHandleReader` (`blob:` + `entry:`), 6,000-char subagent return budget across all 4 return paths, wire-level cache simulator, and 10 offline evals). Remaining target items: `S3ContextSource` external plugin wiring, optional app-server diagnostic RPC export for `ContextReport`, and the **Proposed** environment error handling contracts in [Section 8](#8-environment-error-handling-and-recovery-contracts-proposed). Execution-time identity, state, services, control, and delegation are covered separately by [Execution Context](execution-context.md).
+> Status: **Implemented (Core & Harness)** (landed: `ephemeral_tail`, `S3BudgetGate`, `ContextBudget` with fail-closed validation and unified epoch-scoped pressure/anchor, `ResultCompactability`, `ContextHandle`, `context_read`/`context_search`, batch `microcompact`, `ProvenanceFormatter` across S2 untrusted + S3, `FailureLoopGuard` (`"runtime:loop_guard"`), `RuntimeErrorEvidenceHook` (`"runtime:error_evidence"`), `CapabilityHealthHook` (`"runtime:capability_health"`), `ToolGate::Unavailable` (incl. `plan_ext` S0-stable state restriction), Tier 4 Security Erasure (`erase_for_security`, incl. `ToolResult.failure`, `InvocationEnded.error`, and in-memory error/loop/thrash caches), `MediaMiddleware` in `loom-runtime`, `ContextReport` & `ContextReportObserver` with error/retry/loop/synthetic/compaction telemetry + `ObservabilityRecord::ContextSummary` / `DiagnosticSnapshot::context_report` + `loom-evals` `Expect` report assertions, `SkillLoadCache` compaction/epoch/erasure invalidation, `ChildContextManifest`, `ScopedBlobStore` + `ScopedHandleReader` (`blob:` + `entry:`), 6,000-char subagent return budget across all 4 return paths, wire-level cache simulator, and offline eval scenarios including [Section 8](#8-environment-error-handling-and-recovery-contracts)). Remaining target items: `S3ContextSource` external plugin wiring and optional app-server diagnostic RPC export for `ContextReport`. Execution-time identity, state, services, control, and delegation are covered separately by [Execution Context](execution-context.md).
 
 Modern language models are remarkably capable inside a clean, well-framed window — and surprisingly brittle inside a cluttered one. Give an agent forty turns of raw shell dumps, buried instructions, shifting tool lists, and stale reminders, and it begins to repeat failed commands, ignore early constraints, lose root-cause error lines, and burn far more tokens and latency than the task warrants.
 
@@ -261,7 +261,7 @@ Serialization also keeps `serde_json` without `preserve_order` (using alphabetic
 Tool availability changes for three fundamentally different reasons, and each maps to a distinct cache/security contract:
 
 1. **Security- or permission-invisible tools** (revocation, uninstall, extension reload invalidation, or `Hook::tool_loadout` removal): removed **immediately**, starting a new `context_epoch` (`SecurityRevocation` / `ToolSchemaChanged`). Security strictly overrides cache reuse.
-2. **Temporarily unavailable tools** (e.g., mode-restricted actions such as read-only or plan mode): keep tool schemas **byte-stable** in `S0`, enforce denial via `ToolGate::Unavailable` returning a structured `ErrorKind::ToolUnavailable` (`details.code = "tool_unavailable_in_state"`) preflight error (`SideEffectState::NotStarted`), and reflect the active mode in a 1-line `S3` hint. (Proposed upgrade: reference host `plan_ext` switches from `PlanToolLoadoutHook` schema hiding and `S0` guidance to `ToolGate::Unavailable` plus a 1-line `S3` hint, enforcing `read_only && read_only_hint && !destructive_hint` uniformly.)
+2. **Temporarily unavailable tools** (e.g., mode-restricted actions such as read-only or plan mode): keep tool schemas **byte-stable** in `S0`, enforce denial via `ToolGate::Unavailable` returning a structured `ErrorKind::ToolUnavailable` (`details.code = "tool_unavailable_in_state"`) preflight error (`SideEffectState::NotStarted`), and reflect the active mode in a 1-line `S3` hint. Reference host `plan_ext` uses `ToolGate::Unavailable` plus a 1-line `S3` hint instead of hiding tool schemas or mutating `S0`, enforcing `read_only && read_only_hint && !destructive_hint` uniformly.
 3. **Deferred tools** (on-demand capabilities kept out of `S0` until needed): `Toolkit` tracks an explicit **append-only sticky activation order** for the active epoch — initial active tools first, followed by newly activated `Deferred` tools appended strictly at the tail in activation order, with no automatic per-turn deactivation churn. `ToolSearchTool` queries a pluggable `ToolSearchIndex` trait (defaulting to deterministic BM25 in `toolkit_search.rs`).
 
 > **Note on Anthropic's wire order**: because Anthropic serializes `tools` before `system` and `messages`, tail-appending a newly activated deferred tool invalidates downstream `system` and `messages` cache entries on that activation turn (while keeping prior tool definitions cached). Sticky activation bounds that cost to at most once per newly activated tool instead of oscillating every turn, and `ContextReport` labels it explicitly as an expected tool-prefix extension.
@@ -391,13 +391,11 @@ Escaping literal `[/context-item]` inside the body neutralizes delimiter spoofin
 
 ### Tiered Error-Aware Anti-Loop Detector
 
-Currently landed as `AntiLoopHook` (`"runtime:anti_loop"`): an optional, host-disableable `S3` contributor tracking recent tool calls by `(tool_name, canonical_args_hash, output_digest, is_error)`:
-- **`is_error == true`**: triggers at **`>= 2`** identical repetitions.
-- **`is_error == false`**: triggers at **`>= 4`** identical repetitions (tolerating legitimate polling and pagination).
+Implemented as `FailureLoopGuard` (`"runtime:loop_guard"`): an optional, host-disableable `S3` contributor and pre-call escalation gate tracking non-synthetic tool executions inside a bounded sliding window (default `16`) so both consecutive (`A-A`) and interleaved (`A-B-A-B`) loops are detected:
+- **`is_error == true`**: triggers at **`>= 2`** matching repetitions; error fingerprints key on `(tool_name, canonical_args_hash, outcome_class)` derived from `ToolFailure.{kind, phase, code}` (normalized first error line when unstructured), ignoring full output text so varying error bodies still match.
+- **`is_error == false`**: triggers at **`>= 4`** matching repetitions using `output_digest` (tolerating legitimate polling and pagination).
 
-When triggered, it emits a concise advisory `S3` nudge citing the exact repetition count and asking the model to verify assumptions or change strategy. It never blocks tool execution and never rewrites historical messages.
-
-> **Proposed target (`FailureLoopGuard`, `"runtime:loop_guard"`)**: breaking rename per [2026-12-27-environment-error-handling.md](../.agents/notes/proposed/architecture/2026-12-27-environment-error-handling.md). Error fingerprints drop full `output_digest` in favor of `ToolFailure.{kind, phase, code}` (normalized first error line when unstructured), skip `synthetic == true`, detect interleaved `A-B-A-B` patterns in a bounded sliding window (default `16`), cap nudges (`max_nudges: 3`), and support optional escalation (`NudgeOnly` default | `DenyToModel` | `Ask` via `ToolGate::Ask` / `PermissionBroker` | `AbortRun`).
+Nudges are capped (`max_nudges: 3`) and injected into `S3` without mutating historical messages. Optional escalation (`escalate_after: 4`) supports `NudgeOnly` (default), `DenyToModel` (`ErrorKind::Conflict` / `repeated_failure_loop`, `SideEffectState::NotStarted`), `Ask` (via `ToolGate::Ask` / `PermissionBroker`, resetting the counter on approval), and `AbortRun` (harness `FailureRecord` with `AbortTurn`).
 
 ---
 
@@ -438,9 +436,9 @@ Oversized investigation reports (e.g., 50 KB) or diffs (e.g., 200 KB) spill in f
 
 ---
 
-## 8. Environment Error Handling and Recovery Contracts (Proposed)
+## 8. Environment Error Handling and Recovery Contracts
 
-> Status: **Proposed** — full design, verified audit evidence, and 5-phase rollout plan live in [2026-12-27-environment-error-handling.md](../.agents/notes/proposed/architecture/2026-12-27-environment-error-handling.md).
+> Status: **Implemented** — design record and verified audit trail live in [2026-12-27-environment-error-handling.md](../.agents/notes/proposed/architecture/2026-12-27-environment-error-handling.md).
 
 Context rot accelerates when failures collapse into untyped prose, lose their `synthetic` marker, erase root causes on compaction, or silently replay side-effecting calls. The harness treats every environment error as a typed, routed, bounded context fact while keeping provider wire payloads byte-stable.
 
@@ -484,7 +482,7 @@ Every model call emits a structured, metadata-only `ContextReport` (via tracing,
 - `S3` accounting: `s3_sources`, `s3_trimmed_count`, and `s3_dropped_count`
 - Projection compression accounting: `microcompacted_count` and `omitted_media_count`
 - Provider telemetry: `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cache_hit_ratio` (computed strictly from provider `Usage`), and `cold_start_or_ttl` (plus optional `hook_summary` and `middleware_report`)
-- **Proposed error telemetry** (also emitted as a terminal report on pre-content failures and compaction failures): `error_evidence_count`, `last_error_kind`, `retry_count`, `loop_nudge_count`, `loop_escalation_count`, `synthetic_tool_result_count`, `compaction_failure_count`, and `compaction_thrash_count`.
+- **Error telemetry** (also emitted as a terminal report on pre-content failures and compaction failures): `error_evidence_count`, `last_error_kind`, `retry_count`, `loop_nudge_count`, `loop_escalation_count`, `synthetic_tool_result_count`, `compaction_failure_count`, and `compaction_thrash_count`.
 
 ### Wire-Level Offline Prefix Cache Simulator (`loom-testing`)
 
