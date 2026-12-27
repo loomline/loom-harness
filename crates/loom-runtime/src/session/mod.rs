@@ -13,6 +13,7 @@ mod capture;
 pub mod commands;
 pub mod compaction;
 mod context_controls;
+mod context_window;
 pub mod erasure;
 pub mod extensions;
 pub(crate) mod extensions_load;
@@ -1011,7 +1012,7 @@ impl RuntimeSession {
         };
         Ok(Some(ContextUsage {
             prompt_tokens: usage.prompt_tokens(),
-            context_window: self.resolved.info.effective.context_window as u64,
+            context_window: self.effective_context_window(),
             cache_read_input_tokens: usage.cache_read_input_tokens,
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
         }))

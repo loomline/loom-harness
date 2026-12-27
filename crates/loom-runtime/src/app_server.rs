@@ -555,7 +555,7 @@ impl SessionBackend for RuntimeSessionBackend {
     }
 
     fn context_window(&self) -> Option<u64> {
-        Some(self.session.model_info().effective.context_window as u64)
+        Some(self.session.effective_context_window())
     }
 
     fn context_usage(&self) -> Option<ContextUsage> {

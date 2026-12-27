@@ -6,6 +6,7 @@
 pub mod anthropic;
 pub mod auth;
 pub mod catalog;
+pub mod discovery;
 pub mod factory;
 pub mod hooks;
 pub mod images;
@@ -38,6 +39,10 @@ pub use catalog::{
     Modality, ModelCapabilities, ModelCatalog, ModelCatalogOverlay, ModelInfo, ModelOverride,
     ModelPricing, ProviderId, StructuredOutputSupport, VirtualModelDefinition, WireApi,
     media_kind_to_modality, validate_model_capabilities, validate_request_capabilities,
+};
+pub use discovery::{
+    DEFAULT_MODEL_DISCOVERY_TIMEOUT, DiscoveredModel, ModelDiscoveryConfig, discover_models,
+    models_endpoint_url, parse_models_response,
 };
 pub use errors::{HTTP_STATUS_DETAIL_KEY, attach_http_status, http_status_of};
 pub use factory::{ProviderFactory, WireAdapter};
