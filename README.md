@@ -4,6 +4,8 @@
 
 # loom-harness
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
 A library-first Rust agent harness framework. `loom-core` provides a pi-style
 minimal agent loop and provider-agnostic message, tool, event, hook,
 middleware, permission, interaction, and context contracts with no I/O.

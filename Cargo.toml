@@ -5,6 +5,7 @@ members = ["crates/*", "extensions/loom-goal-tests"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 async-stream = "0.3"
