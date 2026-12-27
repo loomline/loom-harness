@@ -203,6 +203,16 @@ impl<'a> ProviderBuildRequest<'a> {
         self.base_url_env_key
     }
 
+    /// Look up `key` via the request's injected environment closure (or key
+    /// store when no separate env closure was provided).
+    pub fn env_value(&self, key: &str) -> Option<String> {
+        let value = match self.env {
+            Some(env) => env(key),
+            None => self.keys.get(key),
+        };
+        trimmed_non_empty(value.as_deref())
+    }
+
     pub fn header_hook(&self) -> Option<&Arc<dyn RequestHeaderHook>> {
         self.header_hook.as_ref()
     }

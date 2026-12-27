@@ -85,8 +85,21 @@ pub fn resolved_thinking(config: &Config) -> Result<Option<ThinkingConfig>, Loom
     loom_runtime::resolved_thinking(&config.runtime_config())
 }
 
+fn resolve_base_url_env_key(provider: &str, request: &ProviderBuildRequest<'_>) -> &'static str {
+    if provider == "anthropic"
+        && request.env_value("LOOM_BASE_URL").is_none()
+        && request.env_value("ANTHROPIC_BASE_URL").is_some()
+    {
+        "ANTHROPIC_BASE_URL"
+    } else {
+        "LOOM_BASE_URL"
+    }
+}
+
 /// Build a provider from `config` and `resolved` using the supplied build
-/// request. Defaults `base_url_env_key` to `LOOM_BASE_URL` when unset.
+/// request. Defaults `base_url_env_key` to `LOOM_BASE_URL`, falling back to
+/// `ANTHROPIC_BASE_URL` for the `anthropic` provider when `LOOM_BASE_URL` is
+/// unset or empty.
 pub fn build_provider(
     config: &Config,
     resolved: &ResolvedModel,
@@ -94,9 +107,48 @@ pub fn build_provider(
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     let runtime = config.runtime_config();
     let request = if request.base_url_env_key().is_none() {
-        request.with_base_url_env_key("LOOM_BASE_URL")
+        let key = resolve_base_url_env_key(&resolved.provider, &request);
+        request.with_base_url_env_key(key)
     } else {
         request
     };
     loom_runtime::build_provider(&runtime, resolved, request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_url_env_key_prefers_loom_and_falls_back_for_anthropic_only() {
+        let env_anthropic_only = |key: &str| match key {
+            "ANTHROPIC_BASE_URL" => Some("https://compat.example.test/coding".to_string()),
+            _ => None,
+        };
+        let req = ProviderBuildRequest::from_env_fn(&env_anthropic_only);
+        assert_eq!(
+            resolve_base_url_env_key("anthropic", &req),
+            "ANTHROPIC_BASE_URL"
+        );
+        assert_eq!(resolve_base_url_env_key("openai", &req), "LOOM_BASE_URL");
+
+        let env_both = |key: &str| match key {
+            "LOOM_BASE_URL" => Some("https://loom.example.test".to_string()),
+            "ANTHROPIC_BASE_URL" => Some("https://compat.example.test/coding".to_string()),
+            _ => None,
+        };
+        let req = ProviderBuildRequest::from_env_fn(&env_both);
+        assert_eq!(resolve_base_url_env_key("anthropic", &req), "LOOM_BASE_URL");
+
+        let env_empty_loom = |key: &str| match key {
+            "LOOM_BASE_URL" => Some("   ".to_string()),
+            "ANTHROPIC_BASE_URL" => Some("https://compat.example.test/coding".to_string()),
+            _ => None,
+        };
+        let req = ProviderBuildRequest::from_env_fn(&env_empty_loom);
+        assert_eq!(
+            resolve_base_url_env_key("anthropic", &req),
+            "ANTHROPIC_BASE_URL"
+        );
+    }
 }
