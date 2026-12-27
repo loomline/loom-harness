@@ -836,9 +836,8 @@ impl AppState {
         for interaction in &snapshot.pending_interactions {
             if super::subsessions::is_child_interaction(&self.session_id, interaction) {
                 self.record_child_pending_approval(interaction);
-            } else {
-                self.enqueue_interaction(interaction);
             }
+            self.enqueue_interaction(interaction);
         }
         self.advance_interaction_queue();
     }

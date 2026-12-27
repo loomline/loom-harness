@@ -157,12 +157,6 @@ impl AppState {
                 self.pending.apply(event);
                 if super::subsessions::is_child_interaction(&self.session_id, interaction) {
                     self.record_child_pending_approval(interaction);
-                    let trigger = NotificationTrigger::Interaction {
-                        id: interaction.id.clone(),
-                        kind: interaction.kind.clone(),
-                    };
-                    self.queue_notification_trigger(&trigger);
-                    return search_effects;
                 }
                 self.ensure_interaction_modal(interaction);
                 let trigger = NotificationTrigger::Interaction {

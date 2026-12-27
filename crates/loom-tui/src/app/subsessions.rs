@@ -174,6 +174,8 @@ impl AppState {
                     owned.parent_session_id = Some(self.session_id.clone());
                 }
                 self.record_child_pending_approval(&owned);
+                self.ensure_interaction_modal(&owned);
+                let _ = self.file_search.reset();
                 let trigger = NotificationTrigger::Interaction {
                     id: owned.id.clone(),
                     kind: owned.kind.clone(),
@@ -207,7 +209,7 @@ impl AppState {
     }
 
     /// Store a pending interaction belonging to a child/background session
-    /// without opening a blocking modal.
+    /// so badges, lookup, and approval resolution stay in sync.
     pub(crate) fn record_child_pending_approval(&mut self, interaction: &PendingInteraction) {
         self.child_pending_approvals
             .insert(interaction.id.clone(), interaction.clone());

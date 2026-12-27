@@ -257,8 +257,11 @@ fn non_blocking_child_approval_badge_and_jump_hide_always_allow() {
     assert!(state.handle_child_session_event(&pending_params));
     assert_eq!(state.cursor(), cursor_before.as_ref());
     assert!(
-        state.modals.is_empty(),
-        "child approval must be non-blocking"
+        matches!(
+            state.modals.top(),
+            Some(Modal::Approval { interaction, .. }) if interaction.id == "apr-child-1"
+        ),
+        "child approval must immediately open Modal::Approval"
     );
     assert_eq!(state.child_pending_approval_count(), 1);
     assert_eq!(state.subsessions[0].pending_approvals, 1);
@@ -266,7 +269,7 @@ fn non_blocking_child_approval_badge_and_jump_hide_always_allow() {
     let rendered = frame_text(&mut state, 100, 20);
     assert!(rendered.contains("1 approval needed"), "{rendered}");
 
-    // Quick-jump via Alt+A opens the approval modal targeting child-a.
+    // Quick-jump via Alt+A keeps focus on the pending approval modal.
     let effects = press(&mut state, alt_a());
     assert!(effects.is_empty());
     assert!(matches!(state.modals.top(), Some(Modal::Approval { .. })));
@@ -370,6 +373,10 @@ fn inspect_subsessions_modal_lists_filters_stops_opens_and_creates_with_profile(
             interaction: child_approval("apr-run", "child-run", "builder"),
         },
     )));
+    // Dismiss the auto-opened approval modal so the user can open /dir while
+    // the pending approval badge remains tracked.
+    assert!(matches!(state.modals.top(), Some(Modal::Approval { .. })));
+    let _ = press(&mut state, key(KeyCode::Esc));
 
     // Dispatch via generic CommandActionKind::InspectSubsessions (no hardcoded /agents).
     let effects = run_slash(&mut state, "/dir");

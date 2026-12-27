@@ -152,8 +152,11 @@ async fn child_envelope_approvals_route_to_parent_without_disturbing_parent_curs
     );
     let parent = &mut shell.tabs[0].state;
     assert!(
-        parent.modals.is_empty(),
-        "child approval must be non-blocking"
+        matches!(
+            parent.modals.top(),
+            Some(Modal::Approval { interaction, .. }) if interaction.id == "apr-1"
+        ),
+        "child approval must immediately open Modal::Approval"
     );
     assert_eq!(parent.child_pending_approval_count(), 1);
     assert_eq!(
@@ -182,7 +185,7 @@ async fn child_envelope_approvals_route_to_parent_without_disturbing_parent_curs
     assert_eq!(parent.subsessions.len(), 1);
     assert_eq!(parent.subsessions[0].pending_approvals, 1);
 
-    // Alt+A opens the non-escalating approval modal.
+    // Alt+A keeps focus on the pending approval modal without duplicating it.
     let _ = parent.handle_term(TermInput::Key(alt_a()));
     assert!(matches!(
         parent.modals.top(),
@@ -243,7 +246,10 @@ async fn child_envelope_approvals_update_both_open_child_and_parent_tabs() {
         routed.effects.len()
     );
     assert_eq!(shell.tabs[0].state.child_pending_approval_count(), 1);
-    assert!(shell.tabs[0].state.modals.is_empty());
+    assert!(matches!(
+        shell.tabs[0].state.modals.top(),
+        Some(Modal::Approval { interaction, .. }) if interaction.id == "apr-both"
+    ));
     assert!(matches!(
         shell.tabs[1].state.modals.top(),
         Some(Modal::Approval { interaction, .. }) if interaction.id == "apr-both"
