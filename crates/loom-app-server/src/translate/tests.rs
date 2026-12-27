@@ -965,4 +965,61 @@ mod custom_and_structured_tests {
             [SessionEvent::MessageEnd { message, .. }] if message.role == Role::User
         ));
     }
+
+    #[test]
+    fn wire_preview_bounds_tool_result_metadata_media_fields_and_json_escaping() {
+        let huge_id = "i".repeat(5 * 1024 * 1024);
+        let huge_name = "n".repeat(5 * 1024 * 1024);
+        let huge_media_type = format!("image/{}", "m".repeat(5 * 1024 * 1024));
+        let huge_filename = format!("{}.png", "f".repeat(5 * 1024 * 1024));
+        let escaped_text = "\u{0000}".repeat(200 * 1024);
+
+        let mut translator = translator();
+        let meta_event = translator.translate(&AgentEvent::MessageEnd {
+            message: Message::tool_results(vec![ContentBlock::tool_result(
+                huge_id,
+                Some(huge_name),
+                vec![ContentBlock::text("ok")],
+                false,
+            )]),
+        });
+        let meta_len = serialize_wire_len(&meta_event[0]);
+        assert!(
+            meta_len < loom_protocol::DEFAULT_MAX_FRAME_BYTES / 2,
+            "oversized tool_result metadata bypassed wire budget: {meta_len}"
+        );
+
+        let media_event = translator.translate(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "c-media-meta".to_string(),
+            tool_name: "read".to_string(),
+            result: ToolResult {
+                content: vec![ContentBlock::Media {
+                    kind: MediaKind::Image,
+                    media_type: huge_media_type,
+                    source: MediaSource::Base64 {
+                        data: "AAAA".to_string(),
+                    },
+                    name: Some(huge_filename),
+                }],
+                is_error: false,
+                error: None,
+                structured_output: None,
+            },
+            is_error: false,
+        });
+        let media_len = serialize_wire_len(&media_event[0]);
+        assert!(
+            media_len < loom_protocol::DEFAULT_MAX_FRAME_BYTES / 2,
+            "oversized media metadata bypassed wire budget: {media_len}"
+        );
+
+        let escaped_event = translator.translate(&AgentEvent::MessageEnd {
+            message: Message::assistant_text(escaped_text),
+        });
+        let escaped_len = serialize_wire_len(&escaped_event[0]);
+        assert!(
+            escaped_len <= MESSAGE_PREVIEW_TOTAL_BYTES + 1024,
+            "JSON escaping expansion bypassed message preview budget: {escaped_len}"
+        );
+    }
 }

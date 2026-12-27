@@ -33,6 +33,34 @@ const MESSAGE_PREVIEW_TOTAL_BYTES: usize = 512 * 1024;
 /// so thousands of tiny blocks cannot bypass the cap via JSON syntax overhead.
 const BLOCK_OVERHEAD_BYTES: usize = 32;
 
+/// Reserved bytes inside the aggregate preview budget so an omission trailer
+/// block never pushes total serialized content past the budget.
+const OMISSION_NOTICE_RESERVE_BYTES: usize = 256;
+
+/// Maximum raw byte length kept for `ToolResult.{tool_call_id, tool_name}`
+/// metadata in wire preview events.
+const MAX_PREVIEW_META_BYTES: usize = 1024;
+
+const TRUNCATED_BUDGET_SUFFIX: &str = "\n[... output preview truncated: wire preview budget exhausted; full output is in the session transcript ...]";
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_serialized_len<T: serde::Serialize>(value: &T) -> usize {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.0)
+}
+
 /// Tracks the origin phase of `Role::User` events within a turn so app-server
 /// prompt/steer echoes stay suppressed while `on_turn_end` and `before_settle`
 /// hook injections are forwarded live to clients.
@@ -429,9 +457,7 @@ fn preview_result(result: &ToolResult) -> ToolResult {
     let mut content = preview_blocks(&result.content, true);
     let structured_output = match &result.structured_output {
         Some(value) => {
-            let len = serde_json::to_vec(value)
-                .map(|bytes| bytes.len())
-                .unwrap_or(usize::MAX);
+            let len = json_serialized_len(value);
             if len <= STRUCTURED_OUTPUT_PREVIEW_BYTES {
                 Some(value.clone())
             } else {
@@ -456,11 +482,12 @@ fn preview_result(result: &ToolResult) -> ToolResult {
 /// media is always replaced with a text placeholder and an aggregate budget
 /// caps total wire payload across sibling and nested blocks.
 pub(crate) fn preview_blocks(blocks: &[ContentBlock], preview_text: bool) -> Vec<ContentBlock> {
-    let mut remaining = if preview_text {
+    let budget = if preview_text {
         TOOL_PREVIEW_TOTAL_BYTES
     } else {
         MESSAGE_PREVIEW_TOTAL_BYTES
     };
+    let mut remaining = budget.saturating_sub(OMISSION_NOTICE_RESERVE_BYTES);
     let (mut out, omitted) = preview_blocks_budgeted(blocks, preview_text, &mut remaining);
     if omitted > 0 {
         out.push(ContentBlock::text(format!(
@@ -490,20 +517,22 @@ fn preview_blocks_budgeted(
                 } else {
                     text.clone()
                 };
-                if candidate.len() <= *remaining {
-                    *remaining -= candidate.len();
-                    out.push(ContentBlock::Text { text: candidate });
-                } else if *remaining >= 16 {
-                    let prefix = truncate_utf8_prefix(&candidate, *remaining);
-                    *remaining = 0;
-                    out.push(ContentBlock::Text {
-                        text: format!(
-                            "{prefix}\n[... output preview truncated: wire preview budget exhausted; full output is in the session transcript ...]"
-                        ),
-                    });
+                let full = ContentBlock::Text { text: candidate };
+                let full_len = json_serialized_len(&full);
+                if full_len <= *remaining {
+                    *remaining -= full_len;
+                    out.push(full);
                 } else {
-                    *remaining = 0;
-                    omitted += 1;
+                    let ContentBlock::Text { text: candidate } = full else {
+                        unreachable!();
+                    };
+                    if let Some(truncated) = fit_truncated_text(&candidate, *remaining) {
+                        *remaining = 0;
+                        out.push(truncated);
+                    } else {
+                        *remaining = 0;
+                        omitted += 1;
+                    }
                 }
             }
             ContentBlock::ToolResult {
@@ -513,16 +542,31 @@ fn preview_blocks_budgeted(
                 is_error,
                 synthetic,
             } => {
-                let meta_len = tool_call_id
-                    .len()
-                    .saturating_add(tool_name.as_deref().map_or(0, str::len));
-                *remaining = remaining.saturating_sub(meta_len);
+                let bounded_id =
+                    truncate_utf8_prefix(tool_call_id, MAX_PREVIEW_META_BYTES).to_string();
+                let bounded_name = tool_name
+                    .as_deref()
+                    .map(|name| truncate_utf8_prefix(name, MAX_PREVIEW_META_BYTES).to_string());
+                let shell = ContentBlock::ToolResult {
+                    tool_call_id: bounded_id.clone(),
+                    tool_name: bounded_name.clone(),
+                    content: Vec::new(),
+                    is_error: *is_error,
+                    synthetic: *synthetic,
+                };
+                let meta_len = json_serialized_len(&shell);
+                if meta_len > *remaining {
+                    *remaining = 0;
+                    omitted += 1;
+                    continue;
+                }
+                *remaining -= meta_len;
                 let (nested, nested_omitted) =
                     preview_blocks_budgeted(content, preview_text, remaining);
                 omitted += nested_omitted;
                 out.push(ContentBlock::ToolResult {
-                    tool_call_id: tool_call_id.clone(),
-                    tool_name: tool_name.clone(),
+                    tool_call_id: bounded_id,
+                    tool_name: bounded_name,
                     content: nested,
                     is_error: *is_error,
                     synthetic: *synthetic,
@@ -534,23 +578,36 @@ fn preview_blocks_budgeted(
                 source: MediaSource::Base64 { data },
                 ..
             } => {
-                if let Some(placeholder) = preview_media(block) {
-                    if let ContentBlock::Text { text } = &placeholder {
-                        *remaining = remaining.saturating_sub(text.len());
+                let placeholder = preview_media(block);
+                if let Some(placeholder) = placeholder {
+                    let size = json_serialized_len(&placeholder);
+                    if size <= *remaining {
+                        *remaining -= size;
+                        out.push(placeholder);
+                    } else {
+                        *remaining = 0;
+                        omitted += 1;
                     }
-                    out.push(placeholder);
-                } else if data.len() <= *remaining {
-                    *remaining -= data.len();
-                    out.push(block.clone());
                 } else {
-                    *remaining = 0;
-                    out.push(media_omitted_placeholder(*kind, media_type, data.len()));
+                    let size = json_serialized_len(block);
+                    if size <= *remaining {
+                        *remaining -= size;
+                        out.push(block.clone());
+                    } else {
+                        let fallback = media_omitted_placeholder(*kind, media_type, data.len());
+                        let fallback_size = json_serialized_len(&fallback);
+                        if fallback_size <= *remaining {
+                            *remaining -= fallback_size;
+                            out.push(fallback);
+                        } else {
+                            *remaining = 0;
+                            omitted += 1;
+                        }
+                    }
                 }
             }
             _ => {
-                let size = serde_json::to_vec(block)
-                    .map(|bytes| bytes.len())
-                    .unwrap_or(usize::MAX);
+                let size = json_serialized_len(block);
                 if size <= *remaining {
                     *remaining -= size;
                     out.push(block.clone());
@@ -562,6 +619,42 @@ fn preview_blocks_budgeted(
         }
     }
     (out, omitted)
+}
+
+fn fit_truncated_text(candidate: &str, max_json_bytes: usize) -> Option<ContentBlock> {
+    let min_block = ContentBlock::Text {
+        text: TRUNCATED_BUDGET_SUFFIX.to_string(),
+    };
+    if json_serialized_len(&min_block) > max_json_bytes {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = candidate.len().min(max_json_bytes);
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let prefix = truncate_utf8_prefix(candidate, mid);
+        let probe = ContentBlock::Text {
+            text: format!("{prefix}{TRUNCATED_BUDGET_SUFFIX}"),
+        };
+        if json_serialized_len(&probe) <= max_json_bytes {
+            best = prefix.len();
+            if mid == hi {
+                break;
+            }
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(ContentBlock::Text {
+        text: format!(
+            "{}{TRUNCATED_BUDGET_SUFFIX}",
+            truncate_utf8_prefix(candidate, best)
+        ),
+    })
 }
 
 fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {

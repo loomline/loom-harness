@@ -238,13 +238,13 @@ async fn pre_initialize_request_uses_null_id_when_id_unrecoverable() {
 async fn oversized_frame_gets_error_response_then_connection_closes() {
     let env = TestEnv::new(vec![]);
     let mut config = env.server_config();
-    config.max_frame_bytes = 256;
+    config.max_frame_bytes = 4096;
     let (mut client, handle) = spawn_server_with(&env, config, 16 * 1024);
     client.initialize().await;
 
     let huge = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"{}\"}}",
-        "x".repeat(300)
+        "x".repeat(4200)
     );
     client.send_line(&huge).await;
     let error = client.read_raw().await;
