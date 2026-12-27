@@ -50,6 +50,9 @@ pub struct ResourceLoadOptions {
     pub load_skills: bool,
     pub load_prompts: bool,
     pub load_themes: bool,
+    /// Opt-in flag allowing symbolic links inside skill resource directories.
+    /// Defaults to `false` (fail-closed).
+    pub allow_symlinks: bool,
 }
 
 impl Default for ResourceLoadOptions {
@@ -65,6 +68,7 @@ impl Default for ResourceLoadOptions {
             load_skills: true,
             load_prompts: true,
             load_themes: true,
+            allow_symlinks: false,
         }
     }
 }
@@ -145,6 +149,11 @@ impl ResourceLoadOptions {
 
     pub fn with_load_themes(mut self, load: bool) -> Self {
         self.load_themes = load;
+        self
+    }
+
+    pub fn with_allow_symlinks(mut self, allow: bool) -> Self {
+        self.allow_symlinks = allow;
         self
     }
 }

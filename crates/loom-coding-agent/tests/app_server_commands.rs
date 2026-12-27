@@ -53,7 +53,7 @@ impl Drop for EnvGuard {
 
 fn isolated_env() -> (tempfile::TempDir, EnvGuard) {
     let dir = tempdir().unwrap();
-    let config_dir = dir.path().join(".config/loom");
+    let config_dir = dir.path().join(".loom");
     std::fs::create_dir_all(&config_dir).unwrap();
     let mut env = EnvGuard::new();
     env.set("HOME", dir.path());
@@ -221,7 +221,10 @@ async fn command_methods_match_repl_resolution_over_app_server() {
         "{invalid_mode}"
     );
 
-    let plan_path = ws.join(".loom/plans").join(format!("{session_id}.md"));
+    let plan_path = loom_coding_agent::config::workspace_layout(&ws)
+        .state_dir()
+        .join("plans")
+        .join(format!("{session_id}.md"));
     let plan_result = client
         .call(
             "command/run",

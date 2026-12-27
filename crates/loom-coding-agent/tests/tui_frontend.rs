@@ -70,7 +70,7 @@ provider = "openai"
 async fn in_process_connection_initializes_and_loads_sessions() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("home");
-    let config_dir = home.join(".config/loom");
+    let config_dir = home.join(".loom");
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::create_dir_all(&workspace).unwrap();

@@ -31,9 +31,9 @@ pub fn user_mcp_config_path(user_config_dir: &Path) -> PathBuf {
     user_config_dir.join("mcp.json")
 }
 
-/// Project MCP config under the workspace state directory.
+/// Project MCP config under the workspace declarative directory.
 pub fn project_mcp_config_path(workspace: &Path) -> PathBuf {
-    workspace_layout(workspace).state_dir().join("mcp.json")
+    workspace_layout(workspace).project_dir().join("mcp.json")
 }
 
 /// Load effective MCP settings: the user file under `user_config_dir` always,

@@ -55,7 +55,7 @@ impl Drop for EnvGuard {
 }
 
 fn isolated_env(home: &Path) -> EnvGuard {
-    let config_dir = home.join(".config/loom");
+    let config_dir = home.join(".loom");
     std::fs::create_dir_all(&config_dir).unwrap();
     let mut env = EnvGuard::new();
     env.set("HOME", home);
@@ -94,14 +94,15 @@ async fn shared_components_drive_in_process_server_with_stdio_configuration() {
     // catalog source built from the coding-agent config.
     let journal_dir = server_config.journal_dir.clone().expect("journal dir");
     assert_eq!(journal_dir, sessions_dir(&ws).join("journal"));
-    assert_eq!(sessions_dir(&ws), ws.join(".loom/sessions"));
+    let expected_state_dir = loom_coding_agent::config::workspace_layout(&ws).state_dir();
+    assert_eq!(sessions_dir(&ws), expected_state_dir.join("sessions"));
     assert_eq!(
         server_config.ignored_search_names,
         vec![".loom".to_string()]
     );
     assert_eq!(
         loom_coding_agent::config::workspace_layout(&ws).state_dir(),
-        ws.join(".loom")
+        expected_state_dir
     );
     assert_eq!(
         loom_coding_agent::config::Config::project_config_path(&ws),

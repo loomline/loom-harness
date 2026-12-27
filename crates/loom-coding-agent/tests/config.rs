@@ -351,8 +351,7 @@ fn config_paths() {
         && !home.trim().is_empty()
     {
         let expected = std::path::PathBuf::from(home)
-            .join(".config")
-            .join("loom")
+            .join(".loom")
             .join("config.toml");
         assert_eq!(user, Some(expected));
     }
@@ -991,11 +990,7 @@ fn default_config_dir_matches_environment() {
                 let trimmed = home.trim();
                 assert_eq!(
                     loom_coding_agent::config::default_config_dir(),
-                    Some(
-                        std::path::PathBuf::from(trimmed)
-                            .join(".config")
-                            .join("loom")
-                    )
+                    Some(std::path::PathBuf::from(trimmed).join(".loom"))
                 );
             }
             _ => assert!(loom_coding_agent::config::default_config_dir().is_none()),

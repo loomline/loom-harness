@@ -34,11 +34,11 @@ fn request(tool_name: &str, arguments: serde_json::Value, is_read_only: bool) ->
 #[test]
 fn plan_paths_are_lexical_and_workspace_bound() {
     let plan = plan_state();
-    assert_eq!(plan.plan_dir(), Path::new("/tmp/loom-plan-ws/.loom/plans"));
-    assert_eq!(
-        plan.plan_path(),
-        Path::new("/tmp/loom-plan-ws/.loom/plans/sess1.md")
-    );
+    let expected_dir = crate::config::workspace_layout(Path::new("/tmp/loom-plan-ws"))
+        .state_dir()
+        .join("plans");
+    assert_eq!(plan.plan_dir(), expected_dir.as_path());
+    assert_eq!(plan.plan_path(), expected_dir.join("sess1.md"));
     assert!(!plan.is_active());
     plan.set_active(true);
     assert!(plan.is_active());
@@ -87,14 +87,15 @@ fn active_plan_allows_write_edit_only_inside_plan_dir() {
     let plan = plan_state();
     plan.set_active(true);
     let policy = policy_with_base("bypass", &plan);
+    let plan_file = plan.plan_path();
+    let plan_sub = plan.plan_dir().join("sub").join("..").join("sess1.md");
+    let escape = plan.plan_dir().join("..").join("..").join("notes.txt");
+    let plan_file_str = plan_file.to_string_lossy().to_string();
+    let plan_sub_str = plan_sub.to_string_lossy().to_string();
+    let escape_str = escape.to_string_lossy().to_string();
 
     for tool in ["write", "edit"] {
-        for allowed in [
-            ".loom/plans/sess1.md",
-            "./.loom/plans/sess1.md",
-            ".loom/plans/sub/../sess1.md",
-            "/tmp/loom-plan-ws/.loom/plans/sess1.md",
-        ] {
+        for allowed in [plan_file_str.as_str(), plan_sub_str.as_str()] {
             assert_eq!(
                 policy.evaluate(&request(tool, json!({"path": allowed}), false)),
                 PermissionDecision::allow(),
@@ -105,7 +106,7 @@ fn active_plan_allows_write_edit_only_inside_plan_dir() {
             "notes.txt",
             "src/.loom/plans/sess1.md",
             "../outside.md",
-            ".loom/plans/../../notes.txt",
+            escape_str.as_str(),
             "/tmp/other/sess1.md",
             "/etc/passwd",
         ] {
@@ -270,12 +271,9 @@ fn active_plan_ignores_mode_fallback_ask_for_plan_writes() {
     let plan = plan_state();
     plan.set_active(true);
     let policy = policy_with_base("default", &plan);
+    let plan_file = plan.plan_path().to_string_lossy().to_string();
     assert_eq!(
-        policy.evaluate(&request(
-            "write",
-            json!({"path": ".loom/plans/sess1.md"}),
-            false
-        )),
+        policy.evaluate(&request("write", json!({"path": plan_file}), false)),
         PermissionDecision::allow()
     );
     assert_eq!(
@@ -439,13 +437,10 @@ fn active_plan_uses_annotations_for_custom_tools() {
     plan.set_active(true);
     let policy = policy_with_base("bypass", &plan);
     let edit = ToolAnnotations::default().with_file_edit_hint(true);
+    let plan_file = plan.plan_path().to_string_lossy().to_string();
 
-    let allowed = request(
-        "apply_patch",
-        json!({"path": ".loom/plans/sess1.md"}),
-        false,
-    )
-    .with_annotations(edit.clone());
+    let allowed =
+        request("apply_patch", json!({"path": plan_file}), false).with_annotations(edit.clone());
     assert_eq!(policy.evaluate(&allowed), PermissionDecision::allow());
 
     let denied = request("apply_patch", json!({"path": "notes.txt"}), false).with_annotations(edit);
@@ -511,11 +506,16 @@ fn set_plan_file_if_confined_rejects_plan_dir_and_non_md_paths() {
     let workspace = dir.path().join("ws");
     let plan = PlanModeState::new(&workspace, "sess1");
     let original = plan.plan_path();
-    assert!(!plan.set_plan_file_if_confined(".loom/plans"));
-    assert!(!plan.set_plan_file_if_confined(".loom/plans/"));
-    assert!(!plan.set_plan_file_if_confined(".loom/plans/notes.txt"));
+    let plan_dir = plan.plan_dir().to_path_buf();
+    let plan_dir_str = plan_dir.to_string_lossy().to_string();
+    let plan_dir_slash = format!("{plan_dir_str}/");
+    let notes_txt = plan_dir.join("notes.txt").to_string_lossy().to_string();
+    let custom_md = plan_dir.join("custom.md").to_string_lossy().to_string();
+    assert!(!plan.set_plan_file_if_confined(&plan_dir_str));
+    assert!(!plan.set_plan_file_if_confined(&plan_dir_slash));
+    assert!(!plan.set_plan_file_if_confined(&notes_txt));
     assert!(!plan.set_plan_file_if_confined("notes.md"));
     assert_eq!(plan.plan_path(), original);
-    assert!(plan.set_plan_file_if_confined(".loom/plans/custom.md"));
+    assert!(plan.set_plan_file_if_confined(&custom_md));
     assert!(plan.plan_path().ends_with("custom.md"));
 }

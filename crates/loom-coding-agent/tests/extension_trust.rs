@@ -156,7 +156,7 @@ fn loom_config_dir_extension_discovery_context_and_reload() {
     env.set("HOME", &home);
     env.set("LOOM_CONFIG_DIR", &config);
     write_file(
-        &home.join(".config/loom/extensions/home.lua"),
+        &home.join(".loom/extensions/home.lua"),
         r#"
 loom.register_tool{
   name = "home_tool",
@@ -352,7 +352,7 @@ fn config_dir_precedence_uses_loom_config_dir_then_home() {
     env.set("LOOM_CONFIG_DIR", &config);
     assert_eq!(config_dir(Path::new("/tmp/ws")), config);
     env.set("LOOM_CONFIG_DIR", "   ");
-    assert_eq!(config_dir(Path::new("/tmp/ws")), home.join(".config/loom"));
+    assert_eq!(config_dir(Path::new("/tmp/ws")), home.join(".loom"));
     env.remove("HOME");
     env.remove("LOOM_CONFIG_DIR");
     assert_ne!(
@@ -423,7 +423,7 @@ async fn trusted_user_config_enables_project_provider_extension() {
     env.set("LOOM_CONFIG_DIR", &config);
     let workspace = dir.path().join("ws");
     write_file(
-        &home.join(".config/loom/config.toml"),
+        &home.join(".loom/config.toml"),
         r#"
 model = "lua-model"
 provider = "lua_mock"
@@ -471,7 +471,7 @@ async fn trusted_user_config_provider_extension_supports_model_switch() {
     env.set("LOOM_CONFIG_DIR", &config);
     let workspace = dir.path().join("ws");
     write_file(
-        &home.join(".config/loom/config.toml"),
+        &home.join(".loom/config.toml"),
         r#"
 model = "lua-model"
 provider = "lua_mock"

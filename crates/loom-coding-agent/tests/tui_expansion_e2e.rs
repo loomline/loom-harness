@@ -182,7 +182,6 @@ async fn close_running_tab_confirmation_escape_keeps_and_confirm_cancels() {
     pty.wait_for_screen_absent("Cancel run and close");
     pty.wait_for_screen_absent("Leave running");
     pty.wait_for_screen("SLOW_TAB_ANSWER");
-    pty.wait_for_screen("compaction skipped");
     pty.wait_for_idle();
 
     // A second running turn: the default choice cancels and closes the tab,
@@ -218,7 +217,7 @@ async fn mouse_selection_copy_emits_osc52_in_fullscreen_and_not_inline() {
 
     pty.send(b"copy prompt\r");
     pty.wait_for_screen("CLIPBOARDTARGET");
-    pty.wait_for_screen("compaction skipped");
+    pty.wait_for_idle();
 
     let screen = pty.screen_text();
     let (row, column) =

@@ -697,7 +697,7 @@ fn retry_start_text(
 fn describe_trigger(trigger: &CompactionTrigger) -> String {
     match trigger {
         CompactionTrigger::Threshold { estimated_tokens } => {
-            format!("auto threshold: {estimated_tokens} tokens")
+            format!("auto threshold, est. {estimated_tokens} tokens")
         }
         CompactionTrigger::Overflow { attempt } => format!("overflow attempt {attempt}"),
         CompactionTrigger::Manual => "manual".to_string(),

@@ -571,7 +571,8 @@ fn prepare_coding_host(
             ..Default::default()
         };
         let paths = SessionPaths::new(workspace.clone(), crate::config::DEFAULT_STATE_DIR_NAME)
-            .with_config_dir(config_dir.clone());
+            .with_config_dir(config_dir.clone())
+            .with_state_dir(crate::config::project_state_dir(&workspace, &config_dir));
         Ok(PreparedCodingHost {
             paths,
             runtime_config,

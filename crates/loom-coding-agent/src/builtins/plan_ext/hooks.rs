@@ -14,7 +14,7 @@ use crate::prompt::PLAN_CONTEXT_MAX_CHARS;
 pub const PLAN_REQUEST_CONTEXT_SOURCE: &str = "coding_agent:plan";
 
 const PLAN_WRITE_DENIED: &str =
-    "plan mode is read-only; only files under .loom/plans may be modified";
+    "plan mode is read-only; only files under the session plans directory may be modified";
 
 fn is_strictly_read_only(call: &ToolCallPayload) -> bool {
     call.read_only && call.annotations.read_only_hint && !call.annotations.destructive_hint

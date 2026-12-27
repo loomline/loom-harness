@@ -13,6 +13,7 @@ pub struct WorkspaceLayout {
     workspace_root: PathBuf,
     config_dir: Option<PathBuf>,
     state_dir_name: String,
+    state_dir_override: Option<PathBuf>,
 }
 
 impl WorkspaceLayout {
@@ -25,12 +26,24 @@ impl WorkspaceLayout {
             workspace_root: workspace_root.into(),
             config_dir: None,
             state_dir_name: state_dir_name.into(),
+            state_dir_override: None,
         }
     }
 
     /// Set the user config directory used for user-scope paths.
     pub fn with_config_dir(mut self, config_dir: impl Into<PathBuf>) -> Self {
         self.config_dir = Some(config_dir.into());
+        self
+    }
+
+    /// Store runtime state (sessions, blobs, plans, worktrees) in an external
+    /// directory instead of `<workspace_root>/<state_dir_name>`.
+    ///
+    /// Project-scoped declarative paths ([`Self::project_dir`], skills,
+    /// prompts, themes, packages, extensions) remain under
+    /// `<workspace_root>/<state_dir_name>`.
+    pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
+        self.state_dir_override = Some(state_dir.into());
         self
     }
 
@@ -49,44 +62,53 @@ impl WorkspaceLayout {
         &self.state_dir_name
     }
 
-    /// Project state directory (`<workspace_root>/<state_dir_name>`).
-    pub fn state_dir(&self) -> PathBuf {
+    /// Project-local declarative config/resource directory
+    /// (`<workspace_root>/<state_dir_name>`).
+    pub fn project_dir(&self) -> PathBuf {
         self.workspace_root.join(&self.state_dir_name)
     }
 
-    /// Project artifact blob directory.
+    /// Runtime state directory: the explicit [`Self::with_state_dir`] override
+    /// when configured, otherwise [`Self::project_dir`].
+    pub fn state_dir(&self) -> PathBuf {
+        self.state_dir_override
+            .clone()
+            .unwrap_or_else(|| self.project_dir())
+    }
+
+    /// Artifact blob directory under [`Self::state_dir`].
     pub fn blobs_dir(&self) -> PathBuf {
         self.state_dir().join("blobs")
     }
 
-    /// Project package directory.
+    /// Project package directory under [`Self::project_dir`].
     pub fn packages_dir(&self) -> PathBuf {
-        self.state_dir().join("packages")
+        self.project_dir().join("packages")
     }
 
-    /// Project package lockfile.
+    /// Project package lockfile under [`Self::project_dir`].
     pub fn packages_lockfile(&self) -> PathBuf {
-        self.state_dir().join("packages.lock")
+        self.project_dir().join("packages.lock")
     }
 
-    /// Project extension directory.
+    /// Project extension directory under [`Self::project_dir`].
     pub fn extensions_dir(&self) -> PathBuf {
-        self.state_dir().join("extensions")
+        self.project_dir().join("extensions")
     }
 
-    /// Project skill directory.
+    /// Project skill directory under [`Self::project_dir`].
     pub fn skills_dir(&self) -> PathBuf {
-        self.state_dir().join("skills")
+        self.project_dir().join("skills")
     }
 
-    /// Project prompt template directory.
+    /// Project prompt template directory under [`Self::project_dir`].
     pub fn prompts_dir(&self) -> PathBuf {
-        self.state_dir().join("prompts")
+        self.project_dir().join("prompts")
     }
 
-    /// Project theme directory.
+    /// Project theme directory under [`Self::project_dir`].
     pub fn themes_dir(&self) -> PathBuf {
-        self.state_dir().join("themes")
+        self.project_dir().join("themes")
     }
 
     /// User extension directory, if a config directory is configured.
@@ -214,6 +236,33 @@ mod tests {
         assert_eq!(
             layout.user_themes_dir(),
             Some(PathBuf::from("/tmp/config/themes"))
+        );
+    }
+
+    #[test]
+    fn external_state_dir_separates_runtime_state_from_project_resources() {
+        let layout = WorkspaceLayout::new("/tmp/ws", ".loom")
+            .with_config_dir("/tmp/home/.loom")
+            .with_state_dir("/tmp/home/.loom/projects/ws-12345678");
+        assert_eq!(layout.project_dir(), PathBuf::from("/tmp/ws/.loom"));
+        assert_eq!(
+            layout.state_dir(),
+            PathBuf::from("/tmp/home/.loom/projects/ws-12345678")
+        );
+        assert_eq!(
+            layout.blobs_dir(),
+            PathBuf::from("/tmp/home/.loom/projects/ws-12345678/blobs")
+        );
+        assert_eq!(layout.skills_dir(), PathBuf::from("/tmp/ws/.loom/skills"));
+        assert_eq!(layout.prompts_dir(), PathBuf::from("/tmp/ws/.loom/prompts"));
+        assert_eq!(layout.themes_dir(), PathBuf::from("/tmp/ws/.loom/themes"));
+        assert_eq!(
+            layout.packages_dir(),
+            PathBuf::from("/tmp/ws/.loom/packages")
+        );
+        assert_eq!(
+            layout.extensions_dir(),
+            PathBuf::from("/tmp/ws/.loom/extensions")
         );
     }
 }

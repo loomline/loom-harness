@@ -149,6 +149,23 @@ impl CompactionHandler for DynamicCompactionHandler {
             .compact_with_options_and_cancel(trigger, instructions, cancel)
             .await
     }
+
+    fn should_compact_threshold(&self, estimated_tokens: usize) -> bool {
+        let config = self.state.config();
+        let resolved = self.state.resolved();
+        let compaction_config = crate::config::compaction_config(&resolved, &config);
+        let store = self.state.store();
+        let session_id = self.state.session_id();
+        let Ok(session) = store.load(&session_id) else {
+            return true;
+        };
+        loom_runtime::session::compaction::should_compact_for_threshold(
+            &session,
+            &compaction_config,
+            estimated_tokens,
+        )
+        .unwrap_or(true)
+    }
 }
 
 struct CodingBackgroundInputHook {

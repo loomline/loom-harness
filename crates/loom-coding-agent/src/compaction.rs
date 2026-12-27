@@ -153,4 +153,12 @@ impl CompactionHandler for CodingCompactionHandler {
             }
         }
     }
+
+    fn should_compact_threshold(&self, estimated_tokens: usize) -> bool {
+        let config = self.config();
+        let Ok(session) = self.store.load(&self.session_id) else {
+            return true;
+        };
+        should_compact_for_threshold(&session, &config, estimated_tokens).unwrap_or(true)
+    }
 }

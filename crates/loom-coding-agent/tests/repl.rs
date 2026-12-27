@@ -309,7 +309,7 @@ fn usage_mentions_key_pieces() {
         "/compact",
         "/quit",
         ".loom/config.toml",
-        "~/.config/loom/config.toml",
+        "~/.loom/config.toml",
     ] {
         assert!(text.contains(needle), "usage missing `{needle}`:\n{text}");
     }

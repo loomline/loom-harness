@@ -248,8 +248,8 @@ loom.register_command{
     assert!(!session.is_plan_mode());
     assert_eq!(
         session.plan_path(),
-        workspace
-            .join(".loom")
+        loom_coding_agent::config::workspace_layout(&workspace)
+            .state_dir()
             .join("plans")
             .join(format!("{other_id}.md"))
     );
@@ -391,8 +391,8 @@ async fn extension_commands_apply_session_controls() {
     assert_eq!(session.session_id(), other_id);
     assert_eq!(
         session.plan_path(),
-        workspace
-            .join(".loom")
+        loom_coding_agent::config::workspace_layout(&workspace)
+            .state_dir()
             .join("plans")
             .join(format!("{other_id}.md"))
     );

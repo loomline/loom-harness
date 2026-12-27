@@ -9,7 +9,7 @@ use loom_policy::{
 };
 
 const PLAN_WRITE_DENIED: &str =
-    "plan mode is read-only; only files under .loom/plans may be modified";
+    "plan mode is read-only; only files under the session plans directory may be modified";
 /// Upper bound on plan bytes embedded in the system prompt.
 pub const PLAN_MAX_BYTES: usize = 64 * 1024;
 
@@ -60,8 +60,8 @@ pub enum ChildWorktreeAccess {
 /// parent writes while the child is running.
 pub type ChildWorktreeAccessHook = Arc<dyn Fn(&str) -> ChildWorktreeAccess + Send + Sync>;
 
-/// If `raw_path` lexically resolves inside `<workspace>/.loom/worktrees/<child_id>`
-/// without symlinks escaping the workspace/worktree and without targeting nested
+/// If `raw_path` lexically resolves inside `<state_dir>/worktrees/<child_id>`
+/// without symlinks escaping the worktree and without targeting nested
 /// `.git` or `.loom` metadata inside the worktree, returns `Some(child_id)`.
 pub fn resolve_child_worktree_id(workspace_root: &Path, raw_path: &str) -> Option<String> {
     let ws = normalize_lexical(&absolutize(workspace_root));
@@ -75,7 +75,12 @@ pub fn resolve_child_worktree_id(workspace_root: &Path, raw_path: &str) -> Optio
         Component::Normal(part) => part.to_str()?.to_string(),
         _ => return None,
     };
-    if child_id.is_empty() || path_contains_symlink(&ws, &resolved) {
+    let symlink_root = if worktrees_dir.starts_with(&ws) {
+        &ws
+    } else {
+        &worktrees_dir
+    };
+    if child_id.is_empty() || path_contains_symlink(symlink_root, &resolved) {
         return None;
     }
     // Keep nested `.git` and `.loom` inside a child worktree protected.
@@ -306,13 +311,22 @@ impl PlanModeState {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
     }
 
+    fn confinement_root(&self) -> &Path {
+        if self.plan_dir.starts_with(&self.workspace) {
+            &self.workspace
+        } else {
+            &self.plan_dir
+        }
+    }
+
     /// Update the plan file path if `raw_path` resolves to a `.md` file
     /// strictly inside the confined plans directory without symlinks.
     pub(crate) fn set_plan_file_if_confined(&self, raw_path: &str) -> bool {
         let resolved = resolve_argument_path(&self.workspace, raw_path);
+        let root = self.confinement_root();
         if !self.is_valid_plan_file_path(&resolved)
-            || raw_path_contains_symlink(&self.workspace, raw_path)
-            || path_contains_symlink(&self.workspace, &resolved)
+            || raw_path_contains_symlink(root, raw_path)
+            || path_contains_symlink(root, &resolved)
         {
             return false;
         }
@@ -331,7 +345,9 @@ impl PlanModeState {
     /// requires a regular file, and refuses files larger than `PLAN_MAX_BYTES`.
     pub fn plan_contents(&self) -> Option<String> {
         let path = self.plan_path();
-        if !path.starts_with(&self.plan_dir) || path_contains_symlink(&self.workspace, &path) {
+        if !path.starts_with(&self.plan_dir)
+            || path_contains_symlink(self.confinement_root(), &path)
+        {
             return None;
         }
         let metadata = std::fs::symlink_metadata(&path).ok()?;
@@ -355,19 +371,19 @@ impl PlanModeState {
     }
 
     /// True when `raw_path` resolves lexically inside the plan directory and
-    /// no existing component from the workspace root (before or after `..`
-    /// normalization) is a symlink.
+    /// no existing component (before or after `..` normalization) is a symlink.
     pub fn allows_write_path(&self, raw_path: &str) -> bool {
         let resolved = resolve_argument_path(&self.workspace, raw_path);
+        let root = self.confinement_root();
         resolved.starts_with(&self.plan_dir)
-            && !raw_path_contains_symlink(&self.workspace, raw_path)
-            && !path_contains_symlink(&self.workspace, &resolved)
+            && !raw_path_contains_symlink(root, raw_path)
+            && !path_contains_symlink(root, &resolved)
     }
 
     /// True when the fixed plan file path has no symlinked component.
     pub fn plan_path_is_confined(&self) -> bool {
         let path = self.plan_path();
-        path.starts_with(&self.plan_dir) && !path_contains_symlink(&self.workspace, &path)
+        path.starts_with(&self.plan_dir) && !path_contains_symlink(self.confinement_root(), &path)
     }
 
     /// Plan-mode restriction overlay applied on top of a base permission

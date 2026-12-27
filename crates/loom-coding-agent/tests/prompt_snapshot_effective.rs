@@ -110,9 +110,17 @@ async fn mid_run_plan_file_creation_keeps_s0_unchanged_and_delivers_plan_in_requ
     // Writing this session's plan file during the first tool turn must NOT
     // mutate S0 or append a new PromptSnapshot; PlanPromptHook delivers it in
     // S3 (`request_context`) on the second model call.
-    let command = "id=$(basename \"$(ls .loom/sessions/*.jsonl | head -n 1)\" .jsonl) \
-                   && mkdir -p .loom/plans \
-                   && printf '# Mid-run plan\\nstep' > \".loom/plans/$id.md\"";
+    let layout = loom_coding_agent::config::workspace_layout(&workspace);
+    let sessions_dir = layout.state_dir().join("sessions");
+    let plans_dir = layout.state_dir().join("plans");
+    let command = format!(
+        "id=$(basename \"$(ls '{}'/*.jsonl | head -n 1)\" .jsonl) \
+         && mkdir -p '{}' \
+         && printf '# Mid-run plan\\nstep' > '{}'/\"$id.md\"",
+        sessions_dir.display(),
+        plans_dir.display(),
+        plans_dir.display()
+    );
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_tool_call("call_plan", "bash", json!({ "command": command })),
         assistant_text("done"),

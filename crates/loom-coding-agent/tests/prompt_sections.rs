@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use loom_coding_agent::config::{Config, ModelOverride};
 use loom_coding_agent::session::{
-    CodingSession, ProviderSummarizer, SESSIONS_SUBDIR, build_system_prompt,
-    build_system_prompt_sections, render_transcript, sessions_dir,
+    CodingSession, ProviderSummarizer, build_system_prompt, build_system_prompt_sections,
+    render_transcript, sessions_dir,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Message, ModelEvent, ModelParams,
@@ -273,7 +273,7 @@ async fn unchanged_turn_does_not_append_extra_prompt_snapshot() {
 #[tokio::test]
 async fn resume_legacy_v1_session_reassembles_prompt_at_request_time() {
     let (_dir, workspace) = make_workspace();
-    let sessions_root = workspace.join(SESSIONS_SUBDIR);
+    let sessions_root = loom_coding_agent::sessions_dir(&workspace);
     std::fs::create_dir_all(&sessions_root).unwrap();
     let legacy_id = "legacy-session";
     let legacy = [

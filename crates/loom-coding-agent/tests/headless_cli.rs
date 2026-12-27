@@ -450,7 +450,12 @@ fn binary_headless_probe_preserves_resumed_session_model_entries() {
         "prompts/review.md",
         "---\ndescription: Review\n---\nReview $1 now.\n",
     );
-    let sessions_dir = env.workspace.join(".loom").join("sessions");
+    let sessions_dir = loom_coding_agent::config::workspace_layout_with_config_dir(
+        &env.workspace,
+        &env.config_dir,
+    )
+    .state_dir()
+    .join("sessions");
     let store = FileSessionStore::new(&sessions_dir);
     let created = store.create().unwrap();
     let session_id = created.id.clone();

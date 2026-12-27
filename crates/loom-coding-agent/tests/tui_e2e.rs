@@ -138,8 +138,12 @@ async fn inline_tui_resize_keeps_history_and_redraws_live_region() {
     pty.wait_for_screen("mock-model");
     pty.send(b"resize before\r");
     pty.wait_for_screen("RESIZE_ANSWER_OK");
-    pty.wait_for_screen("compaction skipped");
     pty.wait_for_idle();
+    assert!(
+        !pty.screen_text().contains("compaction skipped"),
+        "below-threshold turn must not emit compaction skipped:\n{}",
+        pty.screen_text()
+    );
 
     pty.resize(18, 64);
     // Escape dismisses the completion palette so Enter submits the command.
@@ -174,7 +178,6 @@ async fn display_command_switches_modes_and_preserves_session() {
     pty.wait_for_screen("mock-model");
     pty.send(b"switch prompt\r");
     pty.wait_for_screen("MODE_SWITCH_ANSWER");
-    pty.wait_for_screen("compaction skipped");
     pty.wait_for_idle();
     let initial_raw = pty.raw_text();
     assert!(
@@ -231,7 +234,6 @@ async fn display_switch_is_blocked_during_active_turn() {
     );
 
     pty.wait_for_screen("SLOW_ANSWER");
-    pty.wait_for_screen("compaction skipped");
     pty.wait_for_idle();
     pty.send(b"/display fullscreen\r");
     pty.wait_for_raw("\x1b[?1049h");
@@ -298,7 +300,7 @@ async fn focused_terminal_suppresses_default_unfocused_notification() {
     pty.send(b"\x1b[I");
     pty.send(b"focused prompt\r");
     pty.wait_for_screen("FOCUSED_ANSWER");
-    pty.wait_for_screen("compaction skipped");
+    pty.wait_for_idle();
     pty.send(b"\x1b[I");
     // Give the runner a frame interval to process any queued notification.
     pty.drain(Duration::from_millis(200));
@@ -331,7 +333,7 @@ async fn notifications_off_suppresses_sequences_and_focus_reporting() {
     pty.send(b"\x1b[O");
     pty.send(b"off prompt\r");
     pty.wait_for_screen("OFF_ANSWER");
-    pty.wait_for_screen("compaction skipped");
+    pty.wait_for_idle();
     pty.drain(Duration::from_millis(200));
     let raw = pty.raw_text();
     assert!(

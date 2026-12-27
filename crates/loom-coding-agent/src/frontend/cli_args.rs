@@ -418,6 +418,6 @@ pub fn usage() -> String {
     );
     text.push_str("CONFIG:\n");
     text.push_str("    .loom/config.toml\n");
-    text.push_str("    ~/.config/loom/config.toml\n");
+    text.push_str("    ~/.loom/config.toml\n");
     text
 }

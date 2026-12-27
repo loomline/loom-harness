@@ -477,3 +477,52 @@ fn overflow_compaction_replaces_agent_working_transcript_for_later_turns() {
             .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("old")))
     }));
 }
+
+#[test]
+fn below_threshold_precheck_suppresses_compaction_notices() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BelowThresholdHandler {
+        compact_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl CompactionHandler for BelowThresholdHandler {
+        async fn compact(
+            &self,
+            _trigger: CompactionTrigger,
+        ) -> Result<Option<Vec<Message>>, LoomError> {
+            self.compact_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        fn should_compact_threshold(&self, _estimated_tokens: usize) -> bool {
+            false
+        }
+    }
+
+    let handler = Arc::new(BelowThresholdHandler {
+        compact_calls: AtomicUsize::new(0),
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("ok"),
+    )]]));
+    let agent = Agent::builder(provider, "m")
+        .middleware(Arc::new(CompactionMiddleware::new(handler.clone())))
+        .build();
+    let events: Vec<AgentEvent> = block_on(
+        agent
+            .start(vec![], "hi", CancellationToken::new())
+            .unwrap()
+            .0
+            .collect(),
+    );
+    assert_eq!(handler.compact_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            AgentEvent::CompactionStart { .. } | AgentEvent::CompactionEnd { .. }
+        )),
+        "below-threshold turn must not emit compaction notices: {events:?}"
+    );
+}

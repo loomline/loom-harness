@@ -329,7 +329,10 @@ async fn background_launcher_abort_removes_worktree_and_child_session() {
     let launcher = host.background_launcher(true);
     let handle = launcher.spawn_child(spec).await.unwrap();
     let child_id = handle.child_session_id;
-    let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    let worktree = crate::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("worktrees")
+        .join(&child_id);
     assert!(worktree.is_dir(), "{}", worktree.display());
     assert!(git_command(&workspace, &["worktree", "list", "--porcelain"]).contains(&child_id));
     assert!(store.load(&child_id).is_ok());
@@ -370,7 +373,10 @@ async fn background_launcher_abort_nested_worktree_uses_parent_workspace() {
         .await
         .unwrap();
     let parent_id = parent_handle.child_session_id;
-    let parent_worktree = workspace.join(".loom").join("worktrees").join(&parent_id);
+    let parent_worktree = crate::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("worktrees")
+        .join(&parent_id);
     assert!(parent_worktree.is_dir(), "{}", parent_worktree.display());
 
     let grandchild_handle = launcher
@@ -382,8 +388,8 @@ async fn background_launcher_abort_nested_worktree_uses_parent_workspace() {
         .await
         .unwrap();
     let grandchild_id = grandchild_handle.child_session_id;
-    let grandchild_worktree = parent_worktree
-        .join(".loom")
+    let grandchild_worktree = crate::config::workspace_layout(&parent_worktree)
+        .state_dir()
         .join("worktrees")
         .join(&grandchild_id);
     assert!(
@@ -392,8 +398,8 @@ async fn background_launcher_abort_nested_worktree_uses_parent_workspace() {
         grandchild_worktree.display()
     );
     assert!(
-        !workspace
-            .join(".loom")
+        !crate::config::workspace_layout(&workspace)
+            .state_dir()
             .join("worktrees")
             .join(&grandchild_id)
             .exists(),
@@ -441,7 +447,10 @@ async fn spawn_worktree_child(
         .unwrap();
     let child_id = handle.child_session_id;
     let workspace = host.context().unwrap().workspace;
-    let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    let worktree = crate::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("worktrees")
+        .join(&child_id);
     std::fs::write(worktree.join("new.txt"), "changed").unwrap();
     (child_id, worktree)
 }
@@ -592,7 +601,10 @@ async fn dropped_foreground_future_finalizes_as_abandoned_and_cleans_worktree() 
         .iter()
         .find(|summary| summary.id != root_id)
         .unwrap_or_else(|| panic!("child session spawned: {sessions:?}"));
-    let worktree = workspace.join(".loom").join("worktrees").join(&child.id);
+    let worktree = crate::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("worktrees")
+        .join(&child.id);
     assert!(worktree.is_dir(), "{}", worktree.display());
     drop(fut);
     assert!(

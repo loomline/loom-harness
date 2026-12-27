@@ -241,9 +241,11 @@ impl SessionServices {
             ExtensionHostOption::Disabled => (None, false),
             ExtensionHostOption::Custom(spec) => (Some(*spec), false),
         };
+        let state_dir = crate::config::project_state_dir(&workspace, &config_dir);
         let paths =
             loom_runtime::SessionPaths::new(workspace, crate::config::DEFAULT_STATE_DIR_NAME)
-                .with_config_dir(config_dir.clone());
+                .with_config_dir(config_dir.clone())
+                .with_state_dir(state_dir);
         let extension_features = if cfg!(feature = "scripting") {
             vec!["scripting".to_string()]
         } else {
@@ -310,7 +312,7 @@ impl SessionServices {
     }
 
     /// User config/resource/package/MCP/extension root. Explicit options take
-    /// precedence over `LOOM_CONFIG_DIR` and `$HOME/.config/loom`.
+    /// precedence over `LOOM_CONFIG_DIR` and `$HOME/.loom`.
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
     }

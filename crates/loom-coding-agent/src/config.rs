@@ -196,7 +196,7 @@ impl BuiltinsSettings {
 }
 
 impl Config {
-    /// Layered load: user config at `<home>/.config/loom/config.toml` overlaid by
+    /// Layered load: user config at `<home>/.loom/config.toml` overlaid by
     /// project `<cwd>/.loom/config.toml`.
     pub fn load(cwd: &Path) -> Result<Config, LoomError> {
         let project = Self::project_config_path(cwd);
@@ -352,20 +352,11 @@ impl Config {
     }
 
     pub fn user_config_path() -> Option<PathBuf> {
-        let home = std::env::var("HOME").ok()?;
-        if home.trim().is_empty() {
-            return None;
-        }
-        Some(
-            PathBuf::from(home)
-                .join(".config")
-                .join("loom")
-                .join("config.toml"),
-        )
+        default_config_dir().map(|dir| dir.join("config.toml"))
     }
 
     pub fn project_config_path(cwd: &Path) -> PathBuf {
-        workspace_layout(cwd).state_dir().join("config.toml")
+        workspace_layout(cwd).project_dir().join("config.toml")
     }
 
     /// Effective character budget for tool outputs in `loom-coding-agent`.
@@ -499,8 +490,8 @@ impl Config {
 }
 
 /// User-level config/resource directory from the environment: a trimmed
-/// non-empty `LOOM_CONFIG_DIR`, then `$HOME/.config/loom`, or `None` when
-/// neither is set.
+/// non-empty `LOOM_CONFIG_DIR`, then `$HOME/.loom`, or `None` when neither is
+/// set.
 pub fn default_config_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("LOOM_CONFIG_DIR") {
         let trimmed = dir.trim();
@@ -511,10 +502,60 @@ pub fn default_config_dir() -> Option<PathBuf> {
     if let Ok(home) = std::env::var("HOME") {
         let trimmed = home.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join(".config").join("loom"));
+            return Some(PathBuf::from(trimmed).join(".loom"));
         }
     }
     None
+}
+
+/// Deterministic `<slug>-<hash8>` directory key for a workspace so runtime
+/// state stored outside the repository stays readable and collision-free.
+pub fn project_state_key(workspace: &Path) -> String {
+    let canonical = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let raw_name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("workspace");
+    let slug: String = raw_name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "workspace" } else { slug };
+    let digest = ring::digest::digest(
+        &ring::digest::SHA256,
+        canonical.to_string_lossy().as_bytes(),
+    );
+    let mut hex = String::with_capacity(8);
+    for byte in &digest.as_ref()[..4] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("{slug}-{hex}")
+}
+
+/// Runtime state directory for `workspace` rooted under `config_dir/projects/`
+/// (no environment lookups).
+pub fn project_state_dir(workspace: &Path, config_dir: &Path) -> PathBuf {
+    config_dir
+        .join("projects")
+        .join(project_state_key(workspace))
+}
+
+fn default_state_dir(workspace: &Path, config_dir: &Path) -> PathBuf {
+    if let Ok(dir) = std::env::var("LOOM_STATE_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    project_state_dir(workspace, config_dir)
 }
 
 /// User config directory with the per-process temp fallback so an unset
@@ -528,17 +569,23 @@ pub fn config_dir(workspace: &Path) -> PathBuf {
 /// Coding-agent project state directory name under each workspace root.
 pub const DEFAULT_STATE_DIR_NAME: &str = ".loom";
 
-/// Default coding-agent workspace layout: workspace root with state under
-/// [`DEFAULT_STATE_DIR_NAME`], plus the environment-resolved user config
-/// directory.
+/// Default coding-agent workspace layout: project declarative config/resources
+/// stay under `<workspace>/.loom`, while runtime state lives under
+/// `LOOM_STATE_DIR` or `<config_dir>/projects/<slug>-<hash8>`.
 pub fn workspace_layout(workspace: &Path) -> WorkspaceLayout {
-    WorkspaceLayout::new(workspace, DEFAULT_STATE_DIR_NAME).with_config_dir(config_dir(workspace))
+    let cfg_dir = config_dir(workspace);
+    let state_dir = default_state_dir(workspace, &cfg_dir);
+    WorkspaceLayout::new(workspace, DEFAULT_STATE_DIR_NAME)
+        .with_config_dir(cfg_dir)
+        .with_state_dir(state_dir)
 }
 
 /// Coding-agent workspace layout with an explicit user config directory,
 /// avoiding environment lookups.
 pub fn workspace_layout_with_config_dir(workspace: &Path, config_dir: &Path) -> WorkspaceLayout {
-    WorkspaceLayout::new(workspace, DEFAULT_STATE_DIR_NAME).with_config_dir(config_dir)
+    WorkspaceLayout::new(workspace, DEFAULT_STATE_DIR_NAME)
+        .with_config_dir(config_dir)
+        .with_state_dir(project_state_dir(workspace, config_dir))
 }
 
 /// Effective permission mode for a config. An omitted mode resolves to

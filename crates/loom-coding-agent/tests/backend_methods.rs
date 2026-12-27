@@ -202,10 +202,8 @@ async fn backend_fork_summarizes_abandoned_tail_and_handles_current_leaf() {
         })
         .expect("first user entry");
     let before_leaf = loaded.leaf.clone().unwrap();
-    let session_path = workspace
-        .join(".loom")
-        .join("sessions")
-        .join(format!("{session_id}.jsonl"));
+    let session_path =
+        loom_coding_agent::sessions_dir(&workspace).join(format!("{session_id}.jsonl"));
     let lines_before = std::fs::read_to_string(&session_path)
         .unwrap()
         .lines()

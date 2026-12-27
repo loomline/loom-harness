@@ -392,4 +392,8 @@ impl CompactionHandler for CacheClearingCompactionHandler {
         }
         Ok(outcome)
     }
+
+    fn should_compact_threshold(&self, estimated_tokens: usize) -> bool {
+        self.inner.should_compact_threshold(estimated_tokens)
+    }
 }

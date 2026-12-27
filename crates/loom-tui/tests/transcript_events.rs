@@ -804,14 +804,14 @@ fn retry_compaction_and_error_notices_use_real_enum_variants() {
             (NoticeLevel::Dim, "compacting context (manual)"),
             (
                 NoticeLevel::Dim,
-                "compacting context (auto threshold: 9000 tokens)"
+                "compacting context (auto threshold, est. 9000 tokens)"
             ),
             (NoticeLevel::Dim, "compacting context (overflow attempt 2)"),
             (NoticeLevel::Success, "compaction complete (manual)"),
             (NoticeLevel::Dim, "compaction skipped (manual)"),
             (
                 NoticeLevel::Error,
-                "compaction failed (auto threshold: 9000 tokens): nope"
+                "compaction failed (auto threshold, est. 9000 tokens): nope"
             ),
             (
                 NoticeLevel::Error,

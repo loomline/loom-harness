@@ -129,7 +129,7 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
     assert!(results[1].1);
     assert!(
         results[1].2.contains(
-            "tool call denied: plan mode is read-only; tool `bash` is unavailable until the plan is approved"
+            "plan mode is read-only; tool `bash` is unavailable until the plan is approved"
         ) || results[1].2.contains("unknown tool: bash"),
         "{}",
         results[1].2
@@ -137,7 +137,7 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
     assert!(results[2].1);
     assert!(
         results[2].2.contains(
-            "tool call denied: plan mode is read-only; only files under .loom/plans may be modified"
+            "plan mode is read-only; only files under the session plans directory may be modified"
         ) || results[2].2.contains("unknown tool: write"),
         "{}",
         results[2].2
@@ -160,7 +160,15 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 6);
     assert_plan_context(&requests[5], "# Planned\n- step one");
-    let plan_msg = requests[5].ephemeral_tail.last().unwrap();
+    let plan_msg = requests[5]
+        .ephemeral_tail
+        .iter()
+        .find(|m| {
+            m.provenance
+                .as_ref()
+                .is_some_and(|p| p.source == "coding_agent:plan")
+        })
+        .expect("plan context message in ephemeral_tail");
     let plan_text = plan_msg
         .content
         .iter()
@@ -179,7 +187,7 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
     let loaded = session.load_session().unwrap();
     let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
     let ids: Vec<&str> = snapshot.sections.iter().map(|s| s.id.as_str()).collect();
-    assert_eq!(ids, vec!["role", "workspace", "guidelines", "plan_mode"]);
+    assert_eq!(ids, vec!["role", "workspace", "guidelines"]);
     assert!(!snapshot.prompt.contains("# Planned\n- step one"));
 }
 

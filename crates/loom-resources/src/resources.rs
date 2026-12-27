@@ -632,6 +632,7 @@ pub fn try_load_resources_with_options(
         discover_skill_roots(
             ordered_roots,
             project_trusted,
+            options.allow_symlinks,
             &mut skill_candidates,
             &mut errors,
             &mut diagnostics,

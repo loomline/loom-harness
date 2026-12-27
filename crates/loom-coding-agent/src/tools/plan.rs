@@ -24,7 +24,7 @@ impl Tool for EnterPlanModeTool {
     }
 
     fn description(&self) -> &str {
-        "Enter read-only planning mode: inspect the workspace, write a plan under .loom/plans/, then call exit_plan_mode for user approval."
+        "Enter read-only planning mode: inspect the workspace, write a plan to the session plans directory, then call exit_plan_mode for user approval."
     }
 
     fn parameters(&self) -> Value {
@@ -184,11 +184,11 @@ mod tests {
     async fn exit_plan_mode_refuses_symlinked_plan_target() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("ws");
-        std::fs::create_dir_all(workspace.join(".loom").join("plans")).unwrap();
+        let plan = PlanModeState::new(&workspace, "sess1");
+        std::fs::create_dir_all(plan.plan_dir()).unwrap();
         let outside = dir.path().join("target.txt");
         std::fs::write(&outside, "keep").unwrap();
-        symlink(&outside, workspace.join(".loom/plans/sess1.md")).unwrap();
-        let plan = PlanModeState::new(&workspace, "sess1");
+        symlink(&outside, plan.plan_path()).unwrap();
         plan.set_active(true);
         let tool = ExitPlanModeTool::new(plan.clone());
         let ctx = ToolContext {

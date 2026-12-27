@@ -316,9 +316,9 @@ async fn plan_mode_translates_to_state_path_and_denies_mutating_tools() {
     let session_id = host.session().session_id().to_string();
     assert_eq!(
         host.state().plan().plan_path(),
-        fixture
-            .workspace
-            .join(format!(".loom/plans/{session_id}.md"))
+        loom_coding_agent::config::workspace_layout(&fixture.workspace)
+            .state_dir()
+            .join(format!("plans/{session_id}.md"))
     );
     host.state().plan().set_active(true);
     assert!(host.state().plan().is_active());

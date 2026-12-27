@@ -11,7 +11,7 @@ use loom_runtime::ToolOverlayPolicy;
 
 use crate::config::{self, Config};
 
-pub const SESSIONS_SUBDIR: &str = ".loom/sessions";
+pub const SESSIONS_SUBDIR: &str = "sessions";
 
 /// Sentinel stored in `builtin_tool_names` when origin tracking is active but
 /// no active tool is built-in (every stock name was overridden by an
@@ -100,7 +100,7 @@ pub(crate) fn extension_source_fingerprint_with_base(
 }
 
 /// User-level resource/config directory: explicit `LOOM_CONFIG_DIR`, then
-/// `$HOME/.config/loom`, falling back to a per-process directory under the OS
+/// `$HOME/.loom`, falling back to a per-process directory under the OS
 /// temp directory so workspace `.loom` can never be promoted to a trusted user
 /// layer when both environment variables are unset.
 pub fn config_dir(workspace: &Path) -> PathBuf {

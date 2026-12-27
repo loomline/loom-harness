@@ -317,6 +317,7 @@ enum ResolvedRoot {
 pub(crate) fn discover_skill_roots(
     roots: Vec<OrderedSkillRoot>,
     project_trusted: bool,
+    allow_symlinks: bool,
     skills: &mut Vec<Skill>,
     errors: &mut Vec<ResourceError>,
     diagnostics: &mut Vec<ResourceDiagnostic>,
@@ -357,8 +358,13 @@ pub(crate) fn discover_skill_roots(
 
     for root in trusted_roots.into_iter().rev() {
         let path = root.spec.path;
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+        let root_meta = if allow_symlinks {
+            fs::metadata(&path)
+        } else {
+            fs::symlink_metadata(&path)
+        };
+        match root_meta {
+            Ok(meta) if !allow_symlinks && meta.file_type().is_symlink() => {
                 if seen_rejected_paths.insert(path.clone()) {
                     resolved_roots.push(ResolvedRoot::Symlink { path });
                 }
@@ -413,6 +419,7 @@ pub(crate) fn discover_skill_roots(
         skills,
         errors,
         diagnostics,
+        allow_symlinks,
     };
     for root in resolved_roots {
         match root {
@@ -454,6 +461,7 @@ struct SkillScanSink<'a> {
     skills: &'a mut Vec<Skill>,
     errors: &'a mut Vec<ResourceError>,
     diagnostics: &'a mut Vec<ResourceDiagnostic>,
+    allow_symlinks: bool,
 }
 
 impl SkillScanSink<'_> {
@@ -472,11 +480,17 @@ impl SkillScanSink<'_> {
         sorted_entries(dir, ResourceKind::Skill, self.errors, self.diagnostics)
     }
 
-    /// Return `true` when `path` is a non-symlink directory; emit an error
-    /// diagnostic on metadata failure or symlink and return `false`.
+    /// Return `true` when `path` is a directory (rejecting symlinks unless
+    /// `self.allow_symlinks` is set); emit an error diagnostic on metadata
+    /// failure or disallowed symlink and return `false`.
     fn is_non_symlink_dir(&mut self, name: Option<String>, path: &Path, symlink_msg: &str) -> bool {
-        match fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+        let meta = if self.allow_symlinks {
+            fs::metadata(path)
+        } else {
+            fs::symlink_metadata(path)
+        };
+        match meta {
+            Ok(meta) if !self.allow_symlinks && meta.file_type().is_symlink() => {
                 self.error(name, path, symlink_msg);
                 false
             }
@@ -804,7 +818,12 @@ fn load_selected_version_skill(
     sink: &mut SkillScanSink<'_>,
 ) {
     let skill_md = version_dir.join("SKILL.md");
-    let metadata = match fs::symlink_metadata(&skill_md) {
+    let metadata = if sink.allow_symlinks {
+        fs::metadata(&skill_md)
+    } else {
+        fs::symlink_metadata(&skill_md)
+    };
+    let metadata = match metadata {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let message =
@@ -874,7 +893,12 @@ fn load_skill_file(
     sink: &mut SkillScanSink<'_>,
 ) {
     let path = entry_path.join("SKILL.md");
-    let metadata = match fs::symlink_metadata(&path) {
+    let metadata = if sink.allow_symlinks {
+        fs::metadata(&path)
+    } else {
+        fs::symlink_metadata(&path)
+    };
+    let metadata = match metadata {
         Ok(metadata) => metadata,
         Err(err) => {
             sink.error(None, &path, format!("failed to read metadata: {err}"));
@@ -917,7 +941,7 @@ fn verify_regular_skill_file(
     name: Option<&str>,
     sink: &mut SkillScanSink<'_>,
 ) -> bool {
-    if metadata.file_type().is_symlink() {
+    if !sink.allow_symlinks && metadata.file_type().is_symlink() {
         sink.error(
             name.map(str::to_string),
             path,

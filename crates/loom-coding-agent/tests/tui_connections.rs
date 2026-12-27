@@ -77,7 +77,7 @@ fn sh_quote(path: &Path) -> String {
 
 fn remote_app_server_command(home: &Path, workspace: &Path, pid_file: &Path) -> String {
     let loom = env!("CARGO_BIN_EXE_loom");
-    let config_dir = home.join(".config/loom");
+    let config_dir = home.join(".loom");
     format!(
         "unset LOOM_MODEL LOOM_PROVIDER LOOM_BASE_URL; export HOME={home}; export LOOM_CONFIG_DIR={config}; export OPENAI_API_KEY=test-key; echo $$ >> {pids}; exec {loom} --app-server --workspace {workspace}",
         home = sh_quote(home),
@@ -155,7 +155,7 @@ async fn wait_for_pid_gone(pid: u32) {
 async fn remote_connect_spawns_app_server_and_reconnects() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("home");
-    let config_dir = home.join(".config/loom");
+    let config_dir = home.join(".loom");
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::create_dir_all(&workspace).unwrap();
@@ -238,7 +238,7 @@ async fn dropping_opened_tui_kills_remote_children() {
 async fn multi_local_connections_have_distinct_identities_and_start_targets() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("home");
-    let config_dir = home.join(".config/loom");
+    let config_dir = home.join(".loom");
     let first = dir.path().join("ws-one");
     let second = dir.path().join("ws-two");
     std::fs::create_dir_all(&config_dir).unwrap();

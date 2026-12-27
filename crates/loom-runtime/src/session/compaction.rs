@@ -1160,4 +1160,23 @@ impl CompactionHandler for RuntimeCompactionHandler {
             }
         }
     }
+
+    fn should_compact_threshold(&self, estimated_tokens: usize) -> bool {
+        let Ok(session) = self.store.load(&self.session_id) else {
+            return true;
+        };
+        let anchor_state = self
+            .request_projector
+            .as_ref()
+            .map(|projector| projector.anchor_state_for_pressure())
+            .unwrap_or(AnchorState::SeedFromSession);
+        should_compact_for_threshold_with_anchor(
+            &session,
+            &self.config,
+            estimated_tokens,
+            &anchor_state,
+            self.max_output_tokens,
+        )
+        .unwrap_or(true)
+    }
 }

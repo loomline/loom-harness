@@ -13,7 +13,6 @@ use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ContextTrust, MediaKind,
     MediaSource, Message, MessageProvenance, ModelEvent, Role, ToolDefinition,
 };
-use loom_layout::WorkspaceLayout;
 use loom_resources::ResourceSet;
 use loom_runtime::{ContextReport, ContextReportObserver};
 use loom_session::{EntryKind, FileSessionStore, SessionStore};
@@ -279,13 +278,18 @@ async fn active_plan_mode_injects_read_only_constraint_into_request_context_befo
     assert_eq!(requests.len(), 1);
     let system = requests[0].system.as_deref().unwrap();
     assert!(
-        system.contains("Plan mode is active"),
-        "on_system_prompt injects static plan guidance when active: {system}"
+        !system.contains("Plan mode is active"),
+        "S0 stays stable without mutable plan constraint: {system}"
     );
 
     assert!(plan_context_messages(&requests[0].messages).is_empty());
     let plan_msgs = plan_context_messages(&requests[0].ephemeral_tail);
     assert_eq!(plan_msgs.len(), 1, "{:?}", requests[0].ephemeral_tail);
+    assert!(
+        message_text(plan_msgs[0]).contains("Plan mode is active"),
+        "S3 request_context carries plan constraint: {:?}",
+        plan_msgs[0]
+    );
     assert_eq!(plan_msgs[0].role, Role::User);
     assert_eq!(
         plan_msgs[0].provenance.as_ref(),
@@ -293,9 +297,7 @@ async fn active_plan_mode_injects_read_only_constraint_into_request_context_befo
     );
     let text = message_text(plan_msgs[0]);
     assert!(
-        text.contains(
-            "Plan mode is active (read-only; only plan file edits are permitted until the plan is approved)."
-        ),
+        text.contains("Plan mode is active (read-only): inspect with read-only tools"),
         "{text}"
     );
 }
@@ -306,7 +308,8 @@ async fn post_compaction_reprojection_omits_excess_artifact_media_with_ref_id_an
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    let blob_store = FileBlobStore::for_layout(&WorkspaceLayout::new(&workspace, ".loom"));
+    let blob_store =
+        FileBlobStore::for_layout(&loom_coding_agent::config::workspace_layout(&workspace));
     let older_artifact = blob_store.put(b"older-image-bytes".to_vec()).await.unwrap();
     let newer_artifact = blob_store.put(b"newer-image-bytes".to_vec()).await.unwrap();
 

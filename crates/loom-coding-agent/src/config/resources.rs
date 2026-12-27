@@ -59,6 +59,8 @@ pub struct ResourcesSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watcher_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_symlinks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_manifest: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub versioned_skill_dirs: Vec<String>,
@@ -145,6 +147,7 @@ impl ResourcesSettings {
             ),
             reload_policy: self.reload_policy.clone(),
             watcher_enabled: self.watcher_enabled,
+            allow_symlinks: self.allow_symlinks,
             discovery_manifest: self.discovery_manifest.clone(),
             versioned_skill_dirs: self.versioned_skill_dirs.clone(),
             project_extra_skill_dirs,
@@ -321,7 +324,8 @@ pub(crate) fn build_resource_load_options(
     let mut options = ResourceLoadOptions::new()
         .with_load_skills(skills_enabled)
         .with_agents_skills(include_agents)
-        .with_metadata_budget_bytes(metadata_budget);
+        .with_metadata_budget_bytes(metadata_budget)
+        .with_allow_symlinks(settings.allow_symlinks.unwrap_or(false));
 
     if !skills_enabled {
         return options;

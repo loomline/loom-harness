@@ -378,3 +378,50 @@ fn skill_tool_continuation_hint_mentions_args_and_rejects_zero_page_budget() {
     assert!(!ok_empty.is_error);
     assert_eq!(text_of(&ok_empty), "");
 }
+
+#[cfg(unix)]
+#[test]
+fn allow_symlinks_opts_into_symlinked_skill_dirs() {
+    use loom_resources::{ResourceLoadOptions, load_resources_with_options};
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config = dir.path().join("config");
+    let target_skill = dir.path().join("real-skills").join("linked-skill");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(config.join("skills")).unwrap();
+    write_file(
+        &target_skill.join("SKILL.md"),
+        "---\nname: linked-skill\ndescription: Symlinked skill\n---\nBody.\n",
+    );
+    symlink(&target_skill, config.join("skills").join("linked-skill")).unwrap();
+
+    let layout = WorkspaceLayout::new(&workspace, ".loom").with_config_dir(&config);
+
+    // Default (fail-closed) rejects the symlinked skill directory.
+    let denied = load_resources(&layout, false);
+    assert!(denied.skills.is_empty());
+    assert!(
+        denied
+            .errors
+            .iter()
+            .any(|err| err.message.contains("symbolic links are not allowed")),
+        "expected symlink rejection, got: {:?}",
+        denied.errors
+    );
+
+    // Opt-in loads the symlinked skill cleanly without errors.
+    let allowed = load_resources_with_options(
+        &layout,
+        false,
+        &ResourceLoadOptions::new().with_allow_symlinks(true),
+    );
+    assert!(
+        allowed.errors.is_empty(),
+        "unexpected errors with allow_symlinks=true: {:?}",
+        allowed.errors
+    );
+    assert_eq!(allowed.skills.len(), 1);
+    assert_eq!(allowed.skills[0].name, "linked-skill");
+}

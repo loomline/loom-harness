@@ -556,6 +556,9 @@ impl SessionServices {
         if let Some(dir) = &config_dir {
             layout = layout.with_config_dir(dir);
         }
+        if let Some(dir) = &paths.state_dir {
+            layout = layout.with_state_dir(dir);
+        }
         let api_key_store = options_api_key_store(&options);
         let session_store = options.session_store.unwrap_or_else(|| {
             Arc::new(FileSessionStore::new(
@@ -726,7 +729,9 @@ impl SessionServices {
     /// so host-managed artifacts stay reachable; the default file store is
     /// re-rooted at `workspace` using the same state dir name and config dir.
     pub fn blob_store_for_workspace(&self, workspace: impl AsRef<Path>) -> Arc<dyn BlobStore> {
-        if self.explicit_blob_store {
+        if self.explicit_blob_store
+            || (self.paths.state_dir.is_some() && workspace.as_ref() == self.paths.workspace())
+        {
             self.blob_store.clone()
         } else {
             let mut layout =

@@ -69,6 +69,18 @@ pub trait CompactionHandler: Send + Sync {
     ) -> Result<Option<Vec<Message>>, LoomError> {
         self.compact_with_cancel(trigger, cancel).await
     }
+
+    /// Synchronous pre-check for whether a proactive threshold compaction
+    /// should run for `estimated_tokens`.
+    ///
+    /// Returns `true` by default so custom handlers keep their existing
+    /// behavior. Session-backed handlers may return `false` when below
+    /// threshold so [`CompactionMiddleware`] skips emitting noisy
+    /// `CompactionStart`/`CompactionEnd(Skipped)` events and running
+    /// `compact.before` hooks on ordinary turns.
+    fn should_compact_threshold(&self, _estimated_tokens: usize) -> bool {
+        true
+    }
 }
 
 /// Pluggable request token estimator used by `CompactionMiddleware`'s
@@ -324,9 +336,9 @@ impl Middleware for CompactionMiddleware {
                     && request.reprojection_attempt == 0
                     && request.retry_attempt == 0
                 {
-                    let trigger = CompactionTrigger::Threshold {
-                        estimated_tokens: estimator.estimate_request_tokens(&request),
-                    };
+                    let estimated_tokens = estimator.estimate_request_tokens(&request);
+                    if handler.should_compact_threshold(estimated_tokens) {
+                    let trigger = CompactionTrigger::Threshold { estimated_tokens };
                     yield ModelEvent::CompactionStart { trigger: trigger.clone() };
                     let allowed = if let Some(ref hooks) = hooks {
                         match run_compact_before(hooks, &request.messages, &cancel).await {
@@ -416,6 +428,7 @@ impl Middleware for CompactionMiddleware {
                                 }
                             }
                         }
+                    }
                     }
                 }
                 if cancel.is_cancelled() {

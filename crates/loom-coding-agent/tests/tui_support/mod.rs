@@ -82,7 +82,7 @@ impl PtyHarness {
         let dir = tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let home = root.join("home");
-        let config_dir = home.join(".config/loom");
+        let config_dir = home.join(".loom");
         let workspace = root.join("ws");
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
