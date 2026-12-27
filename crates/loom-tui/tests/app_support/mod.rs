@@ -19,13 +19,16 @@ use std::sync::Arc;
 
 pub const SESSION: &str = "session-1";
 
-/// Server capabilities advertising every built-in protocol method.
+/// Server capabilities advertising every built-in protocol method plus
+/// steering and approval recording to match default `loom-app-server`.
 pub fn test_capabilities() -> ServerCapabilities {
     ServerCapabilities {
         methods: loom_app_client::methods::ALL
             .iter()
             .map(|method| method.to_string())
             .collect(),
+        steering: vec!["steer".to_string(), "follow_up".to_string()],
+        approval_recorder: true,
         ..ServerCapabilities::default()
     }
 }

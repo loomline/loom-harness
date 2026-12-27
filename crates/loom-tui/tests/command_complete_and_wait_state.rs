@@ -168,3 +168,122 @@ fn command_completion_parses_multibyte_utf8_whitespace_without_panicking() {
         Some(("deploy".to_string(), "pr".to_string()))
     );
 }
+
+#[test]
+fn ctrl_c_resets_command_completion_triggers_and_file_search() {
+    let mut state = app_support::new_state();
+    state.set_commands(vec![CommandInfo {
+        name: "deploy".to_string(),
+        description: "Deploy".to_string(),
+        kind: CommandKind::Extension,
+        source: Some("ext".to_string()),
+        argument_hint: Some("<env>".to_string()),
+        output_action: CommandOutputAction::Display,
+        action: None,
+        hidden: false,
+        overrides_local: false,
+        aliases: Vec::new(),
+        has_completions: true,
+        keybinding_hint: None,
+    }]);
+    app_support::type_text(&mut state, "/deploy st");
+    assert!(state.command_completion.is_open());
+
+    state.apply_rpc(loom_tui::RpcOutcome::CommandCompletions {
+        session_id: app_support::SESSION.to_string(),
+        command: "deploy".to_string(),
+        prefix: "st".to_string(),
+        result: Ok(CommandCompleteResult {
+            items: vec![TriggerItem {
+                id: "1".to_string(),
+                label: "staging".to_string(),
+                insert_text: "staging".to_string(),
+                description: String::new(),
+                kind: TriggerKind::Custom,
+                group: None,
+                color: None,
+                disambiguator: None,
+            }],
+            truncated: false,
+        }),
+    });
+    assert_eq!(state.command_completion.items().len(), 1);
+
+    let _ = app_support::press(&mut state, app_support::ctrl('c'));
+    assert!(state.composer.is_empty());
+    assert!(!state.command_completion.is_open());
+    assert!(state.command_completion.items().is_empty());
+    assert!(!state.file_search.is_open());
+    assert!(state.triggers.groups().is_empty());
+}
+
+#[test]
+fn set_commands_invalidates_stale_command_completion() {
+    let mut state = app_support::new_state();
+    let deploy_cmd = CommandInfo {
+        name: "deploy".to_string(),
+        description: "Deploy".to_string(),
+        kind: CommandKind::Extension,
+        source: Some("ext".to_string()),
+        argument_hint: Some("<env>".to_string()),
+        output_action: CommandOutputAction::Display,
+        action: None,
+        hidden: false,
+        overrides_local: false,
+        aliases: Vec::new(),
+        has_completions: true,
+        keybinding_hint: None,
+    };
+    state.set_commands(vec![deploy_cmd]);
+    app_support::type_text(&mut state, "/deploy st");
+    assert!(state.command_completion.is_open());
+    state.apply_rpc(loom_tui::RpcOutcome::CommandCompletions {
+        session_id: app_support::SESSION.to_string(),
+        command: "deploy".to_string(),
+        prefix: "st".to_string(),
+        result: Ok(CommandCompleteResult {
+            items: vec![TriggerItem {
+                id: "1".to_string(),
+                label: "staging".to_string(),
+                insert_text: "staging".to_string(),
+                description: String::new(),
+                kind: TriggerKind::Custom,
+                group: None,
+                color: None,
+                disambiguator: None,
+            }],
+            truncated: false,
+        }),
+    });
+    assert_eq!(state.command_completion.items().len(), 1);
+
+    state.set_commands(Vec::new());
+    assert!(!state.command_completion.is_open());
+    assert!(state.command_completion.items().is_empty());
+}
+
+#[test]
+fn command_with_at_mention_activates_only_mention_palette() {
+    let mut state = app_support::new_state();
+    state.set_commands(vec![CommandInfo {
+        name: "deploy".to_string(),
+        description: "Deploy".to_string(),
+        kind: CommandKind::Extension,
+        source: Some("ext".to_string()),
+        argument_hint: Some("<env>".to_string()),
+        output_action: CommandOutputAction::Display,
+        action: None,
+        hidden: false,
+        overrides_local: false,
+        aliases: Vec::new(),
+        has_completions: true,
+        keybinding_hint: None,
+    }]);
+
+    app_support::type_text(&mut state, "/deploy @foo");
+    assert!(state.file_search.is_open());
+    assert!(
+        !state.command_completion.is_open(),
+        "command completion must suspend when @ mention palette owns the active token"
+    );
+}

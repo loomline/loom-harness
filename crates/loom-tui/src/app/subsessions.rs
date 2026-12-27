@@ -3,8 +3,8 @@
 
 use loom_app_client::{
     ClientError, PendingInteraction, PromptContent, SessionEvent, SessionEventParams,
-    SessionListResult, SessionStatus, StreamingBehavior, SubsessionDescriptor, SubsessionState,
-    TriggerKind, TriggerListResult, methods,
+    SessionListResult, SessionStatus, SubsessionDescriptor, SubsessionState, TriggerKind,
+    TriggerListResult, methods,
 };
 
 use crate::editor::MentionAtom;
@@ -14,7 +14,7 @@ use crate::transcript::NoticeLevel;
 
 use super::effects::{Activity, Effect, SessionTarget};
 use super::modals::{Modal, modal_for_interaction};
-use super::state::AppState;
+use super::state::{AppState, PendingPrompt, PendingPromptDraft};
 use super::subsession_modal::SubsessionsModalState;
 
 /// Compute whether a tab should be read-only from status, subsession metadata,
@@ -361,9 +361,14 @@ impl AppState {
     }
 
     /// Synchronize both file search and server-supplied `trigger/list` groups.
+    ///
+    /// At most one completion palette owns the composer at a time: an active
+    /// `@` mention token suspends slash-command argument completion, and an
+    /// open modal resets both.
     pub(crate) fn sync_mentions(&mut self) -> Vec<Effect> {
         let mut effects = self.sync_file_search();
         if self.file_search.is_open() {
+            self.command_completion.reset();
             if self.method_supported(methods::TRIGGER_LIST) {
                 let query = self.file_search.query().to_string();
                 if self.triggers.sync_query(&query) {
@@ -373,8 +378,12 @@ impl AppState {
                     });
                 }
             }
-        } else {
-            self.triggers.reset();
+            return effects;
+        }
+        self.triggers.reset();
+        if !self.modals.is_empty() {
+            self.command_completion.reset();
+            return effects;
         }
         let text = self.composer.expanded_text();
         let complete_supported = self.method_supported(methods::COMMAND_COMPLETE);
@@ -474,23 +483,29 @@ impl AppState {
                 if !message.is_empty() {
                     content.push(PromptContent::Text { text: message });
                 }
-                for chip in self.attachments.drain(..) {
+                let saved_atoms = self.composer.atoms().to_vec();
+                let saved_attachments: Vec<_> = self.attachments.drain(..).collect();
+                for chip in &saved_attachments {
                     content.push(PromptContent::Attachment {
-                        attachment: chip.attachment,
+                        attachment: chip.attachment.clone(),
                     });
                 }
-                let behavior = if follow_up {
-                    StreamingBehavior::FollowUp
-                } else {
-                    StreamingBehavior::Steer
-                };
+                let behavior = self.streaming_behavior(follow_up, true);
                 let full_text = self.composer.expanded_text();
                 self.composer.push_history(&full_text);
+                self.pending_prompts.push_back(PendingPrompt {
+                    session_id: self.session_id.clone(),
+                    draft: Some(PendingPromptDraft {
+                        atoms: saved_atoms,
+                        attachments: saved_attachments,
+                    }),
+                });
                 self.composer.set_text("");
                 self.vim.after_submit();
                 self.palette.reset();
                 let mut effects = self.file_search.reset();
                 self.triggers.reset();
+                self.command_completion.reset();
                 effects.push(Effect::PromptTarget {
                     session_id,
                     content,

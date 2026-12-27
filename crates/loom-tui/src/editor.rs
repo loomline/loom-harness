@@ -809,6 +809,15 @@ impl Editor {
         self.coalesce_insert = false;
     }
 
+    /// Replace the buffer atoms directly, placing the cursor at the end.
+    pub(crate) fn set_atoms(&mut self, atoms: Vec<Atom>) {
+        self.atoms = atoms;
+        self.cursor = self.atoms.len();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.coalesce_insert = false;
+    }
+
     /// Empties the text and moves the cursor to the start. The kill buffer is
     /// kept. Clearing is undoable like any other edit.
     pub fn clear(&mut self) {
@@ -1054,6 +1063,13 @@ impl Composer {
         self.history_index = None;
         self.draft.clear();
         self.editor.set_text(text);
+    }
+
+    /// Replace the buffer atoms (preserving paste and mention atoms) and exit history browsing.
+    pub(crate) fn set_atoms(&mut self, atoms: Vec<Atom>) {
+        self.history_index = None;
+        self.draft.clear();
+        self.editor.set_atoms(atoms);
     }
 
     /// Handle an editing key through the underlying editor.

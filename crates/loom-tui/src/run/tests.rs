@@ -296,6 +296,194 @@ fn mime_for_path_maps_known_extensions_case_insensitively() {
     );
 }
 
+#[test]
+fn mime_for_path_maps_audio_and_video_extensions() {
+    assert_eq!(mime_for_path(Path::new("clip.mp3")), "audio/mpeg");
+    assert_eq!(mime_for_path(Path::new("clip.WAV")), "audio/wav");
+    assert_eq!(mime_for_path(Path::new("clip.ogg")), "audio/ogg");
+    assert_eq!(mime_for_path(Path::new("clip.m4a")), "audio/mp4");
+    assert_eq!(mime_for_path(Path::new("clip.flac")), "audio/flac");
+    assert_eq!(mime_for_path(Path::new("clip.aac")), "audio/aac");
+    assert_eq!(mime_for_path(Path::new("clip.opus")), "audio/opus");
+    assert_eq!(mime_for_path(Path::new("movie.mp4")), "video/mp4");
+    assert_eq!(mime_for_path(Path::new("movie.WEBM")), "video/webm");
+    assert_eq!(mime_for_path(Path::new("movie.mov")), "video/quicktime");
+    assert_eq!(mime_for_path(Path::new("movie.mkv")), "video/x-matroska");
+    assert_eq!(mime_for_path(Path::new("movie.avi")), "video/x-msvideo");
+}
+
+#[tokio::test]
+async fn attach_file_rejects_oversized_sparse_file_via_metadata_without_reading() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("huge.bin");
+    let file = std::fs::File::create(&path).expect("create sparse file");
+    file.set_len(loom_app_client::MAX_ATTACHMENT_BYTES as u64 + 1)
+        .expect("set_len");
+
+    let (client_io, _peer_io) = tokio::io::duplex(64 * 1024);
+    let (client, _events) = connect_stream(client_io, ClientConfig::new("test", "0.0.0"))
+        .await
+        .expect("connect");
+
+    let outcome = execute_effect(Effect::AttachFile { path }, &client, "session-1").await;
+    match outcome {
+        RpcOutcome::Attachment { name, result } => {
+            assert_eq!(name, "huge.bin");
+            match result {
+                Err(ClientError::Transport(message)) => {
+                    assert!(
+                        message.contains("exceeds maximum size"),
+                        "expected oversized metadata error, got: {message}"
+                    );
+                }
+                other => panic!("expected transport error from metadata check, got {other:?}"),
+            }
+        }
+        other => panic!("expected attachment outcome, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn attach_file_resolves_relative_path_against_workspace() {
+    use super::effects::{execute_effect_with_workspace, resolve_attachment_path};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let notes_dir = dir.path().join("notes");
+    std::fs::create_dir_all(&notes_dir).expect("mkdir");
+    let file_path = notes_dir.join("clip.mp3");
+    std::fs::write(&file_path, b"audio-bytes").expect("write");
+
+    assert_eq!(
+        resolve_attachment_path(Path::new("notes/clip.mp3"), Some(dir.path())),
+        file_path
+    );
+    assert_eq!(
+        resolve_attachment_path(&file_path, Some(Path::new("/other"))),
+        file_path
+    );
+    assert_eq!(
+        resolve_attachment_path(Path::new("notes/clip.mp3"), None),
+        Path::new("notes/clip.mp3")
+    );
+
+    let (client, _events, mut peer) = connect_pair().await;
+    let task = tokio::spawn({
+        let client = client.clone();
+        let workspace = dir.path().to_path_buf();
+        async move {
+            execute_effect_with_workspace(
+                Effect::AttachFile {
+                    path: Path::new("notes/clip.mp3").to_path_buf(),
+                },
+                &client,
+                "session-1",
+                Some(&workspace),
+            )
+            .await
+        }
+    });
+
+    let begin = peer.read_line().await.expect("attachment/begin");
+    assert_eq!(begin["method"], "attachment/begin");
+    assert_eq!(begin["params"]["name"], "clip.mp3");
+    assert_eq!(begin["params"]["mime"], "audio/mpeg");
+    assert_eq!(begin["params"]["total_bytes"], 11);
+    let upload_id = begin["params"]["upload_id"].as_str().unwrap().to_string();
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": begin["id"],
+        "result": {
+            "upload_id": upload_id,
+            "state": "staging",
+            "next_chunk_index": 0
+        }
+    }))
+    .await;
+
+    let chunk = peer.read_line().await.expect("attachment/chunk");
+    assert_eq!(chunk["method"], "attachment/chunk");
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": chunk["id"],
+        "result": {
+            "upload_id": upload_id,
+            "next_chunk_index": 1
+        }
+    }))
+    .await;
+
+    let commit = peer.read_line().await.expect("attachment/commit");
+    assert_eq!(commit["method"], "attachment/commit");
+    let sha = commit["params"]["sha256"]
+        .as_str()
+        .unwrap_or("0000000000000000000000000000000000000000000000000000000000000000")
+        .to_string();
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": commit["id"],
+        "result": {
+            "ref": {
+                "ref": {
+                    "id": "blob-1",
+                    "location": "blobs/blob-1",
+                    "bytes": 11
+                },
+                "bytes": 11,
+                "name": "clip.mp3",
+                "media_type": "audio/mpeg",
+                "sha256": sha,
+                "kind": "audio"
+            }
+        }
+    }))
+    .await;
+
+    let outcome = timeout(Duration::from_secs(5), task)
+        .await
+        .expect("timeout")
+        .expect("join");
+    match outcome {
+        RpcOutcome::Attachment {
+            name,
+            result: Ok(committed),
+        } => {
+            assert_eq!(name, "clip.mp3");
+            assert_eq!(committed.attachment_ref.media_type, "audio/mpeg");
+        }
+        other => panic!("expected committed attachment, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn attach_file_rejects_directory_without_server_call() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (client_io, _peer_io) = tokio::io::duplex(64 * 1024);
+    let (client, _events) = connect_stream(client_io, ClientConfig::new("test", "0.0.0"))
+        .await
+        .expect("connect");
+
+    let outcome = execute_effect(
+        Effect::AttachFile {
+            path: dir.path().to_path_buf(),
+        },
+        &client,
+        "session-1",
+    )
+    .await;
+    match outcome {
+        RpcOutcome::Attachment { result, .. } => match result {
+            Err(ClientError::Transport(message)) => {
+                assert!(
+                    message.contains("not a regular file"),
+                    "expected directory rejection message, got: {message}"
+                );
+            }
+            other => panic!("expected transport error, got {other:?}"),
+        },
+        other => panic!("expected attachment outcome, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn attach_file_read_failure_reports_transport_error_without_server_call() {
     let (client_io, _peer_io) = tokio::io::duplex(64 * 1024);

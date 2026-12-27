@@ -36,7 +36,7 @@ use tokio::task::JoinSet;
 
 use crate::app::Effect;
 
-use super::super::effects::{execute_effect, failure_outcome};
+use super::super::effects::{execute_effect_with_workspace, failure_outcome};
 use super::{EffectRequest, OutcomeEnvelope};
 
 type Clients = Arc<RwLock<HashMap<String, AppClient>>>;
@@ -148,7 +148,15 @@ async fn run_request(clients: &Clients, request: EffectRequest) -> OutcomeEnvelo
     // variant so switch counters and loading flags are released.
     let client = clients.read().await.get(&request.connection_id).cloned();
     let outcome = match client {
-        Some(client) => execute_effect(request.effect, &client, &request.session_id).await,
+        Some(client) => {
+            execute_effect_with_workspace(
+                request.effect,
+                &client,
+                &request.session_id,
+                request.workspace.as_deref(),
+            )
+            .await
+        }
         None => failure_outcome(
             request.effect,
             &request.session_id,

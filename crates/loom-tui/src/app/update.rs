@@ -347,7 +347,10 @@ impl AppState {
             RpcOutcome::Commands { session_id, result } => {
                 if session_id == self.session_id {
                     match result {
-                        Ok(list) => self.set_commands(list.commands),
+                        Ok(list) => {
+                            self.set_commands(list.commands);
+                            return self.sync_mentions();
+                        }
                         Err(error) => self.report_error("list commands", &error),
                     }
                 }
@@ -362,9 +365,15 @@ impl AppState {
                 self.apply_child_history_outcome(&session_id, result);
                 Vec::new()
             }
-            RpcOutcome::Prompt(Ok(_)) => Vec::new(),
+            RpcOutcome::Prompt(Ok(_)) => {
+                let _ = self.pending_prompts.pop_front();
+                Vec::new()
+            }
             RpcOutcome::Prompt(Err(error)) => {
                 self.report_error("prompt", &error);
+                if let Some(pending) = self.pending_prompts.pop_front() {
+                    return self.restore_failed_prompt(pending);
+                }
                 Vec::new()
             }
             RpcOutcome::Sessions(Ok(result)) => {
@@ -656,6 +665,7 @@ impl AppState {
         self.interaction_queue.clear();
         self.pending_resync = false;
         self.attachments.clear();
+        self.pending_prompts.clear();
         self.composer.set_text("");
         self.vim.after_submit();
         self.palette.reset();
@@ -718,12 +728,15 @@ impl AppState {
         }
         if !same_session {
             self.side_panel = None;
+            self.pending_prompts.clear();
             self.search.reset();
             self.search_resume = None;
             self.clear_selection();
             self.modals.clear();
             self.interaction_queue.clear();
             self.palette.reset();
+            self.triggers.reset();
+            self.command_completion.reset();
             effects.extend(self.file_search.reset());
         } else {
             if had_active_search {

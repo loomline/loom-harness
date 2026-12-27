@@ -56,6 +56,7 @@ pub(super) struct EffectRequest {
     pub(super) tab_id: u64,
     pub(super) connection_id: String,
     pub(super) session_id: String,
+    pub(super) workspace: Option<std::path::PathBuf>,
     pub(super) effect: Effect,
 }
 

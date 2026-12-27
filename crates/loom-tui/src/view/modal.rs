@@ -16,8 +16,6 @@ use super::format::sanitize_inline;
 use super::pickers;
 use super::tree;
 
-const MAX_BODY_LINES: usize = 12;
-
 /// Cursor position relative to the modal inner content area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CursorSpec {
@@ -67,6 +65,7 @@ pub(crate) struct ModalScene {
     pub lines: Vec<Line<'static>>,
     pub cursor: Option<Position>,
     pub extension_ui_scroll: Option<usize>,
+    pub approval_scroll: Option<usize>,
 }
 
 /// Compose the topmost modal centered over `area`.
@@ -74,6 +73,7 @@ pub(crate) fn compose_modal(
     area: Rect,
     modal: &Modal,
     queue_position: Option<(usize, usize)>,
+    approval_recorder: bool,
     theme: &Theme,
 ) -> Option<ModalScene> {
     let width = modal_width(area);
@@ -86,8 +86,14 @@ pub(crate) fn compose_modal(
     let hints_reserve = usize::from(max_inner >= 2);
     let body_cap = (max_inner as usize).saturating_sub(hints_reserve);
 
-    let (view, extension_ui_scroll) =
-        build_modal(modal, queue_position, content_width, body_cap, theme);
+    let (view, extension_ui_scroll, approval_scroll) = build_modal(
+        modal,
+        queue_position,
+        approval_recorder,
+        content_width,
+        body_cap,
+        theme,
+    );
     let mut body: Vec<Line<'static>> = view.lines;
     body.truncate(body_cap);
     let hint_line = (hints_reserve == 1 && !view.hints.is_empty()).then(|| {
@@ -133,16 +139,18 @@ pub(crate) fn compose_modal(
         lines,
         cursor: cursor_position,
         extension_ui_scroll,
+        approval_scroll,
     })
 }
 
 fn build_modal(
     modal: &Modal,
     queue_position: Option<(usize, usize)>,
+    approval_recorder: bool,
     width: usize,
     body_cap: usize,
     theme: &Theme,
-) -> (ModalView, Option<usize>) {
+) -> (ModalView, Option<usize>, Option<usize>) {
     let picker_area = pickers::PickerArea {
         width,
         body_cap,
@@ -153,15 +161,21 @@ fn build_modal(
             interaction,
             selected,
             feedback,
-        } => approval_view(
-            interaction,
-            *selected,
-            feedback.as_ref(),
-            queue_position,
-            width,
-            body_cap,
-            theme,
-        ),
+            scroll,
+        } => {
+            let (view, approval_scroll) = approval_view(
+                interaction,
+                *selected,
+                feedback.as_ref(),
+                *scroll,
+                approval_recorder,
+                queue_position,
+                width,
+                body_cap,
+                theme,
+            );
+            return (view, None, approval_scroll);
+        }
         Modal::AskUser {
             interaction,
             composer,
@@ -254,7 +268,7 @@ fn build_modal(
             error,
             ..
         } => {
-            return super::extension_ui::extension_ui_view(
+            let (view, extension_ui_scroll) = super::extension_ui::extension_ui_view(
                 super::extension_ui::ExtensionUiViewState {
                     extension,
                     document,
@@ -269,9 +283,10 @@ fn build_modal(
                 body_cap,
                 theme,
             );
+            return (view, extension_ui_scroll, None);
         }
     };
-    (view, None)
+    (view, None, None)
 }
 
 fn line_with_style(text: String, style: Style) -> Line<'static> {
@@ -285,8 +300,9 @@ fn wrap_text_line(text: &str, width: usize, style: Style) -> Vec<Line<'static>> 
         .collect()
 }
 
-const HINTS_APPROVAL: &str = "y approve · a always · n deny · f feedback · ←/→ select · Enter/Esc";
-const HINTS_APPROVAL_CHILD: &str = "y approve · n deny · f feedback · ←/→ select · Enter/Esc";
+const HINTS_APPROVAL: &str =
+    "y approve · a always · n deny · f note · ←/→ · ↑/↓ scroll · Enter/Esc";
+const HINTS_APPROVAL_NO_ALWAYS: &str = "y approve · n deny · f note · ←/→ · ↑/↓ scroll · Enter/Esc";
 const HINTS_APPROVAL_FEEDBACK: &str = "Enter deny with feedback · Esc back";
 const HINTS_ASK_USER: &str =
     "↑/↓ choose · type for free text · Enter submit · Alt+Enter newline · Esc cancel";
@@ -339,16 +355,20 @@ fn format_remaining_timeout(ms: u64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn approval_view(
     interaction: &PendingInteraction,
     selected: ApprovalChoice,
     feedback: Option<&Composer>,
+    scroll: usize,
+    approval_recorder: bool,
     queue_position: Option<(usize, usize)>,
     width: usize,
     body_cap: usize,
     theme: &Theme,
-) -> ModalView {
+) -> (ModalView, Option<usize>) {
     let child_approval = crate::app::is_child_approval(interaction);
+    let allow_always = crate::app::allow_always_enabled(interaction, approval_recorder);
     let base_title = if child_approval || interaction.source_label.is_some() {
         let source = interaction
             .source_label
@@ -372,32 +392,35 @@ fn approval_view(
     let title = title_with_queue(&base_title, queue_position);
     let hints = if feedback.is_some() {
         HINTS_APPROVAL_FEEDBACK
-    } else if child_approval {
-        HINTS_APPROVAL_CHILD
+    } else if !allow_always {
+        HINTS_APPROVAL_NO_ALWAYS
     } else {
         HINTS_APPROVAL
     };
     if body_cap == 0 {
-        return ModalView {
-            title,
-            lines: Vec::new(),
-            hints,
-            cursor: None,
-        };
+        return (
+            ModalView {
+                title,
+                lines: Vec::new(),
+                hints,
+                cursor: None,
+            },
+            None,
+        );
     }
     let InteractionKind::ToolApproval {
-        tool_name,
-        arguments,
-        reason,
-        ..
+        tool_name, reason, ..
     } = &interaction.kind
     else {
-        return ModalView {
-            title,
-            lines: Vec::new(),
-            hints,
-            cursor: None,
-        };
+        return (
+            ModalView {
+                title,
+                lines: Vec::new(),
+                hints,
+                cursor: None,
+            },
+            None,
+        );
     };
 
     let mut header = Vec::new();
@@ -450,18 +473,6 @@ fn approval_view(
             theme.dim,
         ));
     }
-    let pretty = serde_json::to_string_pretty(arguments).unwrap_or_else(|_| "null".to_string());
-    let json_lines: Vec<&str> = pretty.lines().collect();
-    header.push(line_with_style("arguments:".to_string(), theme.dim));
-    for line in json_lines.iter().take(MAX_BODY_LINES) {
-        header.extend(wrap_text_line(line, width, theme.dim));
-    }
-    if json_lines.len() > MAX_BODY_LINES {
-        header.push(line_with_style(
-            format!("… ({} more lines)", json_lines.len() - MAX_BODY_LINES),
-            theme.dim,
-        ));
-    }
 
     let mut footer_lines = Vec::new();
     let mut cursor = None;
@@ -485,7 +496,7 @@ fn approval_view(
             });
         }
     } else {
-        let choices: &[(ApprovalChoice, &str)] = if child_approval {
+        let choices: &[(ApprovalChoice, &str)] = if !allow_always {
             &[
                 (ApprovalChoice::Approve, "[ Approve ]"),
                 (ApprovalChoice::Deny, "[ Deny ]"),
@@ -512,6 +523,8 @@ fn approval_view(
         footer_lines = wrap_line(Line::from(button_spans), width.max(1));
     }
 
+    let arg_lines = crate::app::format_approval_arg_lines(interaction, width);
+    let total_args = arg_lines.len();
     let footer_rows = footer_lines.len().min(body_cap);
     let remaining = body_cap - footer_rows;
     let header_budget = if remaining >= 2 {
@@ -519,14 +532,45 @@ fn approval_view(
     } else {
         remaining
     };
-    let header_truncated = header.len() > header_budget;
-    if header_truncated {
-        header.truncate(header_budget.saturating_sub(1));
-        if header_budget > 0 {
-            header.push(line_with_style("…".to_string(), theme.dim));
+    let mut lines = header;
+    let mut approval_scroll = None;
+    if lines.len() >= header_budget {
+        if lines.len() > header_budget {
+            lines.truncate(header_budget.saturating_sub(1));
+            if header_budget > 0 {
+                lines.push(line_with_style("…".to_string(), theme.dim));
+            }
+        }
+    } else {
+        let available_for_args = header_budget - lines.len();
+        if available_for_args == 1 {
+            lines.push(line_with_style("…".to_string(), theme.dim));
+        } else {
+            let arg_window = available_for_args - 1;
+            if total_args > arg_window {
+                let max_scroll = total_args.saturating_sub(arg_window);
+                let start = scroll.min(max_scroll);
+                let end = (start + arg_window).min(total_args);
+                approval_scroll = Some(start);
+                lines.push(line_with_style(
+                    truncate_with_ellipsis(
+                        &format!("arguments (lines {}-{} of {total_args}):", start + 1, end),
+                        width,
+                    ),
+                    theme.dim,
+                ));
+                for row in arg_lines.iter().skip(start).take(arg_window) {
+                    lines.push(line_with_style(row.clone(), theme.dim));
+                }
+            } else {
+                approval_scroll = Some(0);
+                lines.push(line_with_style("arguments:".to_string(), theme.dim));
+                for row in &arg_lines {
+                    lines.push(line_with_style(row.clone(), theme.dim));
+                }
+            }
         }
     }
-    let mut lines = header;
     let spacer = usize::from(!lines.is_empty() && lines.len() + footer_rows < body_cap);
     if spacer == 1 {
         lines.push(Line::default());
@@ -536,12 +580,15 @@ fn approval_view(
     }
     lines.extend(footer_lines.into_iter().take(footer_rows));
     lines.truncate(body_cap);
-    ModalView {
-        title,
-        lines,
-        hints,
-        cursor,
-    }
+    (
+        ModalView {
+            title,
+            lines,
+            hints,
+            cursor,
+        },
+        approval_scroll,
+    )
 }
 
 fn push_selectable_options(

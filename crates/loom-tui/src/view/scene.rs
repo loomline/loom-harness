@@ -386,12 +386,21 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             modal
                 .interaction()
                 .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
+            state.capabilities.approval_recorder,
             theme,
         )
     {
         modal_cursor = modal_scene.cursor;
         if let Some(scroll) = modal_scene.extension_ui_scroll
             && let Some(crate::app::Modal::ExtensionUi {
+                scroll: state_scroll,
+                ..
+            }) = state.modals.top_mut()
+        {
+            *state_scroll = scroll;
+        }
+        if let Some(scroll) = modal_scene.approval_scroll
+            && let Some(crate::app::Modal::Approval {
                 scroll: state_scroll,
                 ..
             }) = state.modals.top_mut()

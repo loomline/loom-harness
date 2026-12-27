@@ -551,3 +551,133 @@ fn approval_enter_with_control_is_ignored() {
     assert!(press(&mut state, ctrl_enter).is_empty());
     assert_eq!(state.modals.len(), 1);
 }
+
+#[test]
+fn approval_hides_always_allow_and_ignores_a_without_approval_recorder() {
+    let mut state = approval_state("int-1");
+    let mut caps = test_capabilities();
+    caps.approval_recorder = false;
+    state.set_capabilities(caps);
+
+    let scene = loom_tui::view::compose(
+        &mut state,
+        ratatui::layout::Rect::new(0, 0, 80, 24),
+        &loom_tui::Theme::dark(),
+    );
+    let modal_text = lines_to_text(
+        &scene
+            .overlay(loom_tui::view::OverlayKind::Modal)
+            .unwrap()
+            .lines,
+    );
+    assert!(
+        !modal_text.contains("Always allow"),
+        "approval modal must hide Always allow when approval_recorder is false:\n{modal_text}"
+    );
+    assert!(
+        !modal_text.contains("a always"),
+        "approval hints must omit 'a always' when approval_recorder is false:\n{modal_text}"
+    );
+
+    assert!(press(&mut state, ch('a')).is_empty());
+    assert_eq!(state.modals.len(), 1);
+
+    // Arrow navigation skips ApproveAlways when approval_recorder is false.
+    press(&mut state, key(KeyCode::Right));
+    match state.modals.top() {
+        Some(Modal::Approval { selected, .. }) => assert_eq!(*selected, ApprovalChoice::Deny),
+        other => panic!("expected approval, got {other:?}"),
+    }
+    press(&mut state, key(KeyCode::Left));
+    match state.modals.top() {
+        Some(Modal::Approval { selected, .. }) => assert_eq!(*selected, ApprovalChoice::Approve),
+        other => panic!("expected approval, got {other:?}"),
+    }
+}
+
+#[test]
+fn approval_modal_scrolls_long_arguments_past_twelfth_line() {
+    let mut args = serde_json::Map::new();
+    for i in 1..=25 {
+        args.insert(
+            format!("key{i:02}"),
+            serde_json::Value::String(format!("value {i}")),
+        );
+    }
+    let interaction = loom_app_client::PendingInteraction::new(
+        "int-long",
+        loom_app_client::InteractionKind::ToolApproval {
+            call_id: "call-long".to_string(),
+            tool_name: "inspect".to_string(),
+            arguments: serde_json::Value::Object(args),
+            reason: None,
+            annotations: Default::default(),
+        },
+    );
+    let mut state = new_state();
+    state.modals.push(modal_for_interaction(&interaction));
+    let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+    let theme = loom_tui::Theme::dark();
+
+    let initial = loom_tui::view::compose(&mut state, area, &theme);
+    let initial_text = lines_to_text(
+        &initial
+            .overlay(loom_tui::view::OverlayKind::Modal)
+            .unwrap()
+            .lines,
+    );
+    assert!(!initial_text.contains("key25"), "{initial_text}");
+    assert!(
+        initial_text.contains("lines 1-"),
+        "expected scroll indicator in header:\n{initial_text}"
+    );
+
+    press(&mut state, key(KeyCode::End));
+    let scrolled = loom_tui::view::compose(&mut state, area, &theme);
+    let scrolled_text = lines_to_text(
+        &scrolled
+            .overlay(loom_tui::view::OverlayKind::Modal)
+            .unwrap()
+            .lines,
+    );
+    assert!(
+        scrolled_text.contains("key25"),
+        "expected End to scroll to last argument line:\n{scrolled_text}"
+    );
+
+    // Pressing Down past the end stays clamped so a single Up moves up one line.
+    press(&mut state, key(KeyCode::Down));
+    press(&mut state, key(KeyCode::Down));
+    let _ = loom_tui::view::compose(&mut state, area, &theme);
+    press(&mut state, key(KeyCode::Up));
+    let stepped_up = loom_tui::view::compose(&mut state, area, &theme);
+    let stepped_up_text = lines_to_text(
+        &stepped_up
+            .overlay(loom_tui::view::OverlayKind::Modal)
+            .unwrap()
+            .lines,
+    );
+    assert!(
+        !stepped_up_text.contains("key25") || !stepped_up_text.contains("}"),
+        "expected Up after clamped End to reveal earlier lines:\n{stepped_up_text}"
+    );
+
+    // In feedback mode, typing 'j'/'k' edits the feedback text instead of scrolling.
+    press(&mut state, ch('f'));
+    let before_scroll = match state.modals.top() {
+        Some(Modal::Approval { scroll, .. }) => *scroll,
+        other => panic!("expected approval, got {other:?}"),
+    };
+    type_text(&mut state, "jk");
+    match state.modals.top() {
+        Some(Modal::Approval {
+            scroll,
+            feedback: Some(composer),
+            ..
+        }) => {
+            assert_eq!(*scroll, before_scroll);
+            assert_eq!(composer.expanded_text(), "jk");
+        }
+        other => panic!("expected approval feedback mode, got {other:?}"),
+    }
+}

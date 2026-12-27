@@ -77,11 +77,12 @@ impl AppState {
         }
         let action = self.keymap.resolve(&[Context::Modal], key);
         let width = self.modal_content_width();
+        let approval_recorder = self.capabilities.approval_recorder;
         let outcome = {
             let Some(modal) = self.modals.top_mut() else {
                 return DispatchOutcome::Declined;
             };
-            modal.handle_key(key, action, width)
+            modal.handle_key(key, action, width, approval_recorder)
         };
         match outcome {
             ModalKeyOutcome::None => DispatchOutcome::Handled(Vec::new()),
@@ -392,6 +393,8 @@ impl AppState {
                     vec![Effect::Cancel]
                 } else {
                     self.palette.reset();
+                    self.triggers.reset();
+                    self.command_completion.reset();
                     self.file_search.reset()
                 }
             }
@@ -519,6 +522,8 @@ impl AppState {
             self.vim.after_external_change(self.composer.editor_mut());
             self.attachments.clear();
             self.palette.reset();
+            self.triggers.reset();
+            self.command_completion.reset();
             return self.file_search.reset();
         }
         if self.quit_armed {

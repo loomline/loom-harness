@@ -232,8 +232,8 @@ fn approval_modal_snapshot() {
     assert!(text.contains("Approve tool call"));
     assert!(text.contains("tool: bash"));
     assert!(text.contains("reason: needs network access"));
-    assert!(text.contains("arguments:"));
-    assert!(text.contains("… (6 more lines)"));
+    assert!(text.contains("arguments (lines 1-14 of 18):"));
+    assert!(text.contains("\"key13\": \"value 13\""));
     assert!(text.contains("[ Approve ]  [ Always allow ]  [ Deny ]"));
     assert!(text.contains("y approve · a always · n deny"));
     insta::assert_snapshot!("approval_modal", text);

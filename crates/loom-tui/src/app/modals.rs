@@ -133,6 +133,8 @@ pub enum Modal {
         selected: ApprovalChoice,
         /// Optional deny-with-feedback editor when active.
         feedback: Option<Composer>,
+        /// Top visual line offset for scrolling long tool arguments.
+        scroll: usize,
     },
     /// Free-form question prompt for a pending user-input interaction.
     AskUser {
@@ -280,6 +282,34 @@ impl Modal {
     }
 }
 
+/// True when `Always allow` should be offered and accepted for `interaction`.
+pub(crate) fn allow_always_enabled(
+    interaction: &PendingInteraction,
+    approval_recorder: bool,
+) -> bool {
+    approval_recorder && !super::subsessions::is_child_approval(interaction)
+}
+
+/// Format pretty-printed tool approval arguments wrapped to `width` columns.
+pub(crate) fn format_approval_arg_lines(
+    interaction: &PendingInteraction,
+    width: usize,
+) -> Vec<String> {
+    let InteractionKind::ToolApproval { arguments, .. } = &interaction.kind else {
+        return Vec::new();
+    };
+    let pretty = serde_json::to_string_pretty(arguments).unwrap_or_else(|_| "null".to_string());
+    let wrap_width = width.max(1);
+    let mut rows = Vec::new();
+    for line in pretty.lines() {
+        rows.extend(crate::width::wrap_text(
+            &crate::width::sanitize_text(line),
+            wrap_width,
+        ));
+    }
+    rows
+}
+
 /// Build the modal shown for one pending interaction.
 pub fn modal_for_interaction(interaction: &PendingInteraction) -> Modal {
     match &interaction.kind {
@@ -287,6 +317,7 @@ pub fn modal_for_interaction(interaction: &PendingInteraction) -> Modal {
             interaction: interaction.clone(),
             selected: ApprovalChoice::Approve,
             feedback: None,
+            scroll: 0,
         },
         InteractionKind::UserInput { options, .. } => Modal::AskUser {
             interaction: interaction.clone(),

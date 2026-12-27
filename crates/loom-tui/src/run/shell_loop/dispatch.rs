@@ -1,6 +1,7 @@
 //! Effect dispatch, tab lifecycle, and outcome routing for the shell runner.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
 use loom_app_client::ClientError;
 
@@ -420,10 +421,17 @@ impl Runner<'_> {
                 .send(OutcomeEnvelope { tab_id, outcome })
                 .map_err(|_| TuiError::terminal("effect worker stopped"));
         }
+        let workspace = self
+            .shell
+            .tab_index_by_id(tab_id)
+            .and_then(|index| self.shell.tabs[index].state.workspace.as_deref())
+            .filter(|workspace| !workspace.is_empty())
+            .map(PathBuf::from);
         self.effects.submit(EffectRequest {
             tab_id,
             connection_id,
             session_id,
+            workspace,
             effect,
         });
         Ok(())

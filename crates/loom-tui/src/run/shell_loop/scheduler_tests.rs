@@ -46,6 +46,7 @@ fn request(tab_id: u64, session_id: &str, effect: Effect) -> EffectRequest {
         tab_id,
         connection_id: CONNECTION.to_string(),
         session_id: session_id.to_string(),
+        workspace: None,
         effect,
     }
 }

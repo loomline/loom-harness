@@ -6,7 +6,7 @@ expression: text
   ┌Approve tool call─────────────────────────────────────────────────────────┐
   │ tool: bash                                                               │
   │ reason: needs network access                                             │
-  │ arguments:                                                               │
+  │ arguments (lines 1-14 of 18):                                            │
   │ {                                                                        │
   │   "key01": "value 1",                                                    │
   │   "key02": "value 2",                                                    │
@@ -19,10 +19,10 @@ expression: text
   │   "key09": "value 9",                                                    │
   │   "key10": "value 10",                                                   │
   │   "key11": "value 11",                                                   │
-  │ … (6 more lines)                                                         │
+  │   "key12": "value 12",                                                   │
+  │   "key13": "value 13",                                                   │
   │                                                                          │
-  │ [ Approve ]  [ Always allow ]  [ Deny ]                                  │
-┌─│ y approve · a always · n deny · f feedback · ←/→ select · Enter/Esc      │─┐
-│ └──────────────────────────────────────────────────────────────────────────┘ │
-└──────────────────────────────────────────────────────────────────────────────┘
+┌─│ [ Approve ]  [ Always allow ]  [ Deny ]                                  │─┐
+│ │ y approve · a always · n deny · f note · ←/→ · ↑/↓ scroll · Enter/Esc    │ │
+└─└──────────────────────────────────────────────────────────────────────────┘─┘
 demo · claude-sonnet · default · thinking: off          ctx 100/1k 10% · $0.0123

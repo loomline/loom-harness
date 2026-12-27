@@ -48,6 +48,22 @@ pub const COMPOSER_CHROME_WIDTH: usize = 4;
 /// Maximum display width of a fork-choice label.
 const FORK_LABEL_WIDTH: usize = 60;
 
+/// Composer draft captured when a prompt RPC is dispatched so a failure can
+/// restore text, mention/paste atoms, and attachments without clobbering a
+/// newer draft or another session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingPromptDraft {
+    pub(crate) atoms: Vec<crate::editor::Atom>,
+    pub(crate) attachments: Vec<AttachmentChip>,
+}
+
+/// FIFO correlation entry for an in-flight prompt RPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingPrompt {
+    pub(crate) session_id: String,
+    pub(crate) draft: Option<PendingPromptDraft>,
+}
+
 /// Complete synchronous state of the terminal application.
 ///
 /// Rendering reads the public fields directly; input, session events, and RPC
@@ -141,6 +157,8 @@ pub struct AppState {
     pub vim: VimState,
     /// Committed attachment chips for the next prompt.
     pub attachments: Vec<AttachmentChip>,
+    /// FIFO entries for in-flight prompt RPCs awaiting completion or failure recovery.
+    pub(crate) pending_prompts: VecDeque<PendingPrompt>,
     /// Spinner and status activity.
     pub activity: Activity,
     /// Whether the session status is running.
@@ -279,6 +297,7 @@ impl AppState {
             keymap: KeyMap::default_keymap(),
             vim: VimState::default(),
             attachments: Vec::new(),
+            pending_prompts: VecDeque::new(),
             activity: if running {
                 Activity::Working
             } else {
@@ -331,6 +350,55 @@ impl AppState {
     /// Whether the server advertised support for `method`.
     pub fn method_supported(&self, method: &str) -> bool {
         self.capabilities.supports_method(method)
+    }
+
+    /// Whether the server advertised support for mid-turn steering.
+    pub(crate) fn supports_steering(&self) -> bool {
+        self.capabilities
+            .steering
+            .iter()
+            .any(|entry| entry == "steer")
+    }
+
+    /// Resolve the wire streaming behavior for a prompt submission.
+    ///
+    /// Falls back to `FollowUp` when the server does not advertise steering.
+    pub(crate) fn streaming_behavior(
+        &self,
+        follow_up: bool,
+        running: bool,
+    ) -> loom_app_client::StreamingBehavior {
+        if !follow_up && running && self.supports_steering() {
+            loom_app_client::StreamingBehavior::Steer
+        } else {
+            loom_app_client::StreamingBehavior::FollowUp
+        }
+    }
+
+    /// Restore a failed prompt's draft and attachments into the originating
+    /// session without overwriting a newer non-empty composer draft.
+    pub(crate) fn restore_failed_prompt(&mut self, pending: PendingPrompt) -> Vec<Effect> {
+        if pending.session_id != self.session_id {
+            return Vec::new();
+        }
+        let Some(draft) = pending.draft else {
+            return Vec::new();
+        };
+        if !draft.attachments.is_empty() {
+            let mut restored = draft.attachments;
+            restored.append(&mut self.attachments);
+            self.attachments = restored;
+        }
+        if !draft.atoms.is_empty() {
+            if self.composer.is_empty() {
+                self.composer.set_atoms(draft.atoms);
+                self.vim.reconcile(self.composer.editor_mut());
+                self.sync_palette();
+                return self.sync_mentions();
+            }
+            self.status_hint = Some("prompt failed; draft preserved in input history".to_string());
+        }
+        Vec::new()
     }
 
     /// Replace the host transcript item renderer registry.
@@ -399,6 +467,7 @@ impl AppState {
         self.commands = merge_commands(builtin_commands(), server);
         self.palette.set_commands(self.commands.clone());
         self.sync_extension_keybinding_hints();
+        self.command_completion.reset();
     }
 
     /// Replace the available models list.
@@ -507,7 +576,11 @@ impl AppState {
                 self.vim.after_external_change(self.composer.editor_mut());
                 self.status_hint = None;
                 self.sync_palette();
-                self.sync_file_search()
+                self.triggers.reset();
+                self.command_completion.reset();
+                let mut effects = self.file_search.reset();
+                effects.extend(self.sync_mentions());
+                effects
             }
             Err(message) => {
                 self.status_hint = Some(message);
@@ -986,5 +1059,38 @@ mod tests {
             state.status_hint.as_deref(),
             Some("external editor: editor exited with status 1")
         );
+    }
+
+    #[test]
+    fn external_editor_resets_stale_completion_and_mentions() {
+        let mut state = state();
+        state.set_capabilities(loom_app_client::ServerCapabilities {
+            methods: vec![loom_app_client::methods::COMMAND_COMPLETE.to_string()],
+            ..loom_app_client::ServerCapabilities::default()
+        });
+        state.set_commands(vec![CommandInfo {
+            name: "deploy".to_string(),
+            description: "Deploy".to_string(),
+            kind: loom_app_client::CommandKind::Extension,
+            source: Some("ext".to_string()),
+            argument_hint: Some("<env>".to_string()),
+            output_action: loom_app_client::CommandOutputAction::Display,
+            action: None,
+            hidden: false,
+            overrides_local: false,
+            aliases: Vec::new(),
+            has_completions: true,
+            keybinding_hint: None,
+        }]);
+        state.composer.set_text("/deploy st");
+        let _ = state.sync_mentions();
+        assert!(state.command_completion.is_open());
+
+        let effects = state.apply_external_editor_result(Ok("plain text".to_string()));
+        assert!(effects.is_empty());
+        assert!(!state.command_completion.is_open());
+        assert!(state.command_completion.items().is_empty());
+        assert!(!state.file_search.is_open());
+        assert!(state.triggers.groups().is_empty());
     }
 }

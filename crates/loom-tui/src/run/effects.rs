@@ -2,8 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use loom_app_client::methods;
-use loom_app_client::{AppClient, ClientError};
+use loom_app_client::{AppClient, ClientError, MAX_ATTACHMENT_BYTES, methods};
 
 use crate::app::{
     ARTIFACT_PREVIEW_BYTES, Effect, OpenedSession, RpcOutcome, SUBAGENT_HISTORY_LIMIT,
@@ -78,16 +77,31 @@ pub(crate) async fn open_session(
 
 /// Execute one app-server effect and return its typed outcome.
 ///
+/// Calls [`execute_effect_with_workspace`] with no workspace root so relative
+/// attachment paths fall back to the process working directory.
+#[cfg(test)]
+pub(crate) async fn execute_effect(
+    effect: Effect,
+    client: &AppClient,
+    session_id: &str,
+) -> RpcOutcome {
+    execute_effect_with_workspace(effect, client, session_id, None).await
+}
+
+/// Execute one app-server effect with an optional session workspace root used
+/// to resolve relative [`Effect::AttachFile`] paths.
+///
 /// `session_id` is the session current when the effect was queued. Requests
 /// targeting an explicit session id (`Rename`, `DeleteSession`, `OpenSession`)
 /// use that id instead. Shell and terminal lifecycle effects (`OpenSessionInNewTab`,
 /// `CloseTab`, `SetTerminalMode`, `CopySelection`, `OpenExternalEditor`,
 /// `Suspend`, `Quit`) are owned by the runner and are reported as an error if
 /// passed here.
-pub(crate) async fn execute_effect(
+pub(crate) async fn execute_effect_with_workspace(
     effect: Effect,
     client: &AppClient,
     session_id: &str,
+    workspace: Option<&Path>,
 ) -> RpcOutcome {
     match effect {
         Effect::OpenSession { target } => RpcOutcome::Opened(open_session(client, &target).await),
@@ -345,7 +359,7 @@ pub(crate) async fn execute_effect(
         Effect::ReloadExtensions => {
             RpcOutcome::ExtensionsReloaded(client.extension_reload(session_id).await)
         }
-        Effect::AttachFile { path } => attach_file(client, session_id, path).await,
+        Effect::AttachFile { path } => attach_file(client, session_id, path, workspace).await,
         Effect::FileSearch { search_id, query } => {
             let result = client.files_search(&search_id, &query, None).await;
             RpcOutcome::FileSearch {
@@ -523,21 +537,91 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
     }
 }
 
-async fn attach_file(client: &AppClient, session_id: &str, path: PathBuf) -> RpcOutcome {
-    let name = attachment_name(&path);
-    let mime = mime_for_path(&path);
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(bytes) => bytes,
+/// Resolve an attachment path against `workspace` when `path` is relative.
+pub fn resolve_attachment_path(path: &Path, workspace: Option<&Path>) -> PathBuf {
+    if path.is_relative()
+        && let Some(workspace) = workspace
+        && !workspace.as_os_str().is_empty()
+    {
+        return workspace.join(path);
+    }
+    path.to_path_buf()
+}
+
+async fn attach_file(
+    client: &AppClient,
+    session_id: &str,
+    path: PathBuf,
+    workspace: Option<&Path>,
+) -> RpcOutcome {
+    use tokio::io::AsyncReadExt as _;
+
+    let resolved = resolve_attachment_path(&path, workspace);
+    let name = attachment_name(&resolved);
+    let mime = mime_for_path(&resolved);
+    let metadata = match tokio::fs::metadata(&resolved).await {
+        Ok(metadata) => metadata,
         Err(error) => {
             return RpcOutcome::Attachment {
                 name,
                 result: Err(ClientError::Transport(format!(
                     "read {}: {error}",
-                    path.display()
+                    resolved.display()
                 ))),
             };
         }
     };
+    if !metadata.is_file() {
+        return RpcOutcome::Attachment {
+            name,
+            result: Err(ClientError::Transport(format!(
+                "read {}: not a regular file",
+                resolved.display()
+            ))),
+        };
+    }
+    if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
+        return RpcOutcome::Attachment {
+            name,
+            result: Err(ClientError::Transport(format!(
+                "attachment {} exceeds maximum size of {MAX_ATTACHMENT_BYTES} bytes ({} bytes)",
+                resolved.display(),
+                metadata.len()
+            ))),
+        };
+    }
+    let file = match tokio::fs::File::open(&resolved).await {
+        Ok(file) => file,
+        Err(error) => {
+            return RpcOutcome::Attachment {
+                name,
+                result: Err(ClientError::Transport(format!(
+                    "read {}: {error}",
+                    resolved.display()
+                ))),
+            };
+        }
+    };
+    let mut bytes = Vec::new();
+    let max_read = (MAX_ATTACHMENT_BYTES as u64).saturating_add(1);
+    if let Err(error) = file.take(max_read).read_to_end(&mut bytes).await {
+        return RpcOutcome::Attachment {
+            name,
+            result: Err(ClientError::Transport(format!(
+                "read {}: {error}",
+                resolved.display()
+            ))),
+        };
+    }
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return RpcOutcome::Attachment {
+            name,
+            result: Err(ClientError::Transport(format!(
+                "attachment {} exceeds maximum size of {MAX_ATTACHMENT_BYTES} bytes",
+                resolved.display()
+            ))),
+        };
+    }
     let result = client
         .upload_attachment(session_id, &name, mime, &bytes)
         .await;
@@ -565,6 +649,18 @@ pub fn mime_for_path(path: &Path) -> &'static str {
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") => "audio/ogg",
+        Some("m4a") => "audio/mp4",
+        Some("flac") => "audio/flac",
+        Some("aac") => "audio/aac",
+        Some("opus") => "audio/opus",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        Some("mkv") => "video/x-matroska",
+        Some("avi") => "video/x-msvideo",
         Some("pdf") => "application/pdf",
         Some("txt") => "text/plain",
         Some("md") => "text/markdown",

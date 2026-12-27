@@ -102,13 +102,24 @@ impl Modal {
         key: KeyStroke,
         action: Option<Action>,
         width: usize,
+        approval_recorder: bool,
     ) -> ModalKeyOutcome {
         match self {
             Self::Approval {
                 interaction,
                 selected,
                 feedback,
-            } => approval_key(interaction, selected, feedback, key, action, width),
+                scroll,
+            } => approval_key(
+                interaction,
+                selected,
+                feedback,
+                scroll,
+                approval_recorder,
+                key,
+                action,
+                width,
+            ),
             Self::AskUser {
                 interaction,
                 composer,
@@ -258,10 +269,13 @@ impl Modal {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn approval_key(
     interaction: &PendingInteraction,
     selected: &mut ApprovalChoice,
     feedback: &mut Option<Composer>,
+    scroll: &mut usize,
+    approval_recorder: bool,
     key: KeyStroke,
     action: Option<Action>,
     width: usize,
@@ -295,20 +309,47 @@ fn approval_key(
         handle_single_line_key(composer, key, width);
         return ModalKeyOutcome::None;
     }
-    let child_approval = super::subsessions::is_child_approval(interaction);
+    let allow_always = super::modals::allow_always_enabled(interaction, approval_recorder);
+    let max_scroll = super::modals::format_approval_arg_lines(interaction, width)
+        .len()
+        .saturating_sub(1);
     match action {
         Some(Action::ModalPrev) => {
             *selected = selected.prev();
-            if child_approval && *selected == ApprovalChoice::ApproveAlways {
+            if !allow_always && *selected == ApprovalChoice::ApproveAlways {
                 *selected = ApprovalChoice::Approve;
             }
             return ModalKeyOutcome::None;
         }
         Some(Action::ModalNext) => {
             *selected = selected.next();
-            if child_approval && *selected == ApprovalChoice::ApproveAlways {
+            if !allow_always && *selected == ApprovalChoice::ApproveAlways {
                 *selected = ApprovalChoice::Deny;
             }
+            return ModalKeyOutcome::None;
+        }
+        Some(Action::ModalUp) => {
+            *scroll = scroll.saturating_sub(1).min(max_scroll);
+            return ModalKeyOutcome::None;
+        }
+        Some(Action::ModalDown) => {
+            *scroll = scroll.saturating_add(1).min(max_scroll);
+            return ModalKeyOutcome::None;
+        }
+        Some(Action::ModalPageUp) => {
+            *scroll = scroll.saturating_sub(MODAL_SCROLL_PAGE).min(max_scroll);
+            return ModalKeyOutcome::None;
+        }
+        Some(Action::ModalPageDown) => {
+            *scroll = scroll.saturating_add(MODAL_SCROLL_PAGE).min(max_scroll);
+            return ModalKeyOutcome::None;
+        }
+        Some(Action::ModalTop) => {
+            *scroll = 0;
+            return ModalKeyOutcome::None;
+        }
+        Some(Action::ModalBottom) => {
+            *scroll = max_scroll;
             return ModalKeyOutcome::None;
         }
         Some(Action::ModalCancel) => {
@@ -322,7 +363,7 @@ fn approval_key(
         Some(Action::ModalConfirm) => {
             let resolution = match *selected {
                 ApprovalChoice::Approve => InteractionResolution::Approved,
-                ApprovalChoice::ApproveAlways if !child_approval => {
+                ApprovalChoice::ApproveAlways if allow_always => {
                     InteractionResolution::ApprovedAlways
                 }
                 ApprovalChoice::ApproveAlways => InteractionResolution::Approved,
@@ -338,7 +379,7 @@ fn approval_key(
     if let Some(ch) = plain_char(key) {
         match ch.to_ascii_lowercase() {
             'y' => return close_resolved(interaction, InteractionResolution::Approved),
-            'a' if !child_approval => {
+            'a' if allow_always => {
                 return close_resolved(interaction, InteractionResolution::ApprovedAlways);
             }
             'n' => {
@@ -352,6 +393,14 @@ fn approval_key(
             'f' => {
                 *selected = ApprovalChoice::Deny;
                 *feedback = Some(Composer::new());
+                return ModalKeyOutcome::None;
+            }
+            'k' => {
+                *scroll = scroll.saturating_sub(1).min(max_scroll);
+                return ModalKeyOutcome::None;
+            }
+            'j' => {
+                *scroll = scroll.saturating_add(1).min(max_scroll);
                 return ModalKeyOutcome::None;
             }
             _ => {}

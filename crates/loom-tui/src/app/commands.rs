@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use loom_app_client::methods;
 use loom_app_client::{
     ClientError, CommandAction, CommandActionKind, CommandOutputAction, CommandRunResult,
-    PromptContent, StreamingBehavior,
+    PromptContent,
 };
 
 use crate::action::Action;
@@ -20,7 +20,7 @@ use crate::transcript::NoticeLevel;
 
 use super::effects::{Effect, ForkChoice, SessionTarget};
 use super::modals::{Modal, PickerMode, model_matches_current};
-use super::state::AppState;
+use super::state::{AppState, PendingPrompt, PendingPromptDraft};
 
 impl AppState {
     /// Apply a `command/run` result for the session it was queued against.
@@ -53,11 +53,11 @@ impl AppState {
             if outcome.output.trim().is_empty() {
                 return Vec::new();
             }
-            let behavior = if self.running {
-                StreamingBehavior::Steer
-            } else {
-                StreamingBehavior::FollowUp
-            };
+            let behavior = self.streaming_behavior(false, self.running);
+            self.pending_prompts.push_back(PendingPrompt {
+                session_id: self.session_id.clone(),
+                draft: None,
+            });
             return vec![Effect::Prompt {
                 content: vec![PromptContent::Text {
                     text: outcome.output,
@@ -88,7 +88,8 @@ impl AppState {
     ///
     /// `follow_up` is true for Alt+Enter: the prompt is always sent with
     /// [`StreamingBehavior::FollowUp`]. Plain Enter sends [`StreamingBehavior::Steer`]
-    /// while a turn is running and `FollowUp` otherwise.
+    /// while a turn is running when the server advertises steering, and
+    /// `FollowUp` otherwise.
     ///
     /// Slash commands clear the composer and palette, are not pushed to input
     /// history, and require an empty attachment list. Normal prompts push
@@ -131,24 +132,29 @@ impl AppState {
         }
 
         let mut content = Vec::new();
-        if !text_is_blank {
+        let saved_atoms = if !text_is_blank {
             content.push(PromptContent::Text { text: text.clone() });
-        }
-        for chip in self.attachments.drain(..) {
+            self.composer.atoms().to_vec()
+        } else {
+            Vec::new()
+        };
+        let saved_attachments: Vec<_> = self.attachments.drain(..).collect();
+        for chip in &saved_attachments {
             content.push(PromptContent::Attachment {
-                attachment: chip.attachment,
+                attachment: chip.attachment.clone(),
             });
         }
-        let behavior = if follow_up {
-            StreamingBehavior::FollowUp
-        } else if self.running {
-            StreamingBehavior::Steer
-        } else {
-            StreamingBehavior::FollowUp
-        };
+        let behavior = self.streaming_behavior(follow_up, self.running);
         if !text_is_blank {
             self.composer.push_history(&text);
         }
+        self.pending_prompts.push_back(PendingPrompt {
+            session_id: self.session_id.clone(),
+            draft: Some(PendingPromptDraft {
+                atoms: saved_atoms,
+                attachments: saved_attachments,
+            }),
+        });
         self.composer.set_text("");
         self.vim.after_submit();
         self.palette.reset();

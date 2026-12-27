@@ -6,8 +6,8 @@ expression: text
   ┌Approve tool call─────────────────┐
   │ tool: bash                       │
   │ reason: needs network access     │
-  │ arguments:                       │
-  │ …                                │
+  │ arguments (lines 1-1 of 18):     │
+  │ {                                │
   │                                  │
   │ [ Approve ]  [ Always allow ]  [ │
 ┌─│ Deny ]                           │─┐
