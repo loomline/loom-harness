@@ -11,14 +11,14 @@ use crate::theme::{Theme, parse_color};
 use crate::tool::{
     ToolRenderer, ToolRendererRegistry, ToolStatus, ToolView, metadata_lines, push_styled_wrapped,
 };
-use crate::width::{display_width, sanitize_text, truncate_to_width, wrap_line, wrap_text};
+use crate::width::{display_width, sanitize_text, truncate_to_width, wrap_line};
 
 use super::descriptors::{RenderDescriptorMap, tool_render_descriptor};
+use super::render_items::{render_custom_item, render_progress, render_summary};
 use super::{AssistantPart, CellKind, NoticeLevel, RenderOptions, Transcript, TranscriptRow};
 
 const COMPACTION_HEADER: &str = "── compaction summary ──";
 const BRANCH_HEADER: &str = "── branch summary ──";
-const PROGRESS_LINE_CAP: usize = 3;
 const MAX_STRUCTURED_CONTENT_PREVIEW_BYTES: usize = 1024;
 
 struct ToolFields<'a> {
@@ -363,7 +363,13 @@ fn render_tool_lines_with_slots(
     }
 
     if let Some(progress) = fields.progress {
-        rendered.extend(render_progress(progress, inner, theme));
+        rendered.extend(render_progress(
+            renderer,
+            fields.name,
+            progress,
+            inner,
+            theme,
+        ));
     }
 
     if expanded {
@@ -675,13 +681,25 @@ fn render_tool_lines(
             width,
         ));
         if let Some(progress) = fields.progress {
-            out.extend(render_progress(progress, width, theme));
+            out.extend(render_progress(
+                renderer,
+                fields.name,
+                progress,
+                width,
+                theme,
+            ));
         }
         return out;
     }
     let mut rendered = render_tool_body(renderer, &view, fields.truncated, expanded, theme, inner);
     if let Some(progress) = fields.progress {
-        rendered.extend(render_progress(progress, inner, theme));
+        rendered.extend(render_progress(
+            renderer,
+            fields.name,
+            progress,
+            inner,
+            theme,
+        ));
     }
     if rendered.is_empty() {
         return vec![Line::from(Span::styled(marker.to_string(), marker_style))];
@@ -729,79 +747,6 @@ fn render_tool_body(
         push_styled_wrapped(&mut lines, &truncation_notice(info), theme.dim, width);
     }
     lines
-}
-
-/// Render the latest tool progress as a dim, wrapped line bounded to a few rows.
-fn render_progress(progress: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    let cleaned = sanitize_text(progress);
-    let body = cleaned.trim_end_matches('\n');
-    if body.trim().is_empty() {
-        return Vec::new();
-    }
-    let text = format!("progress: {body}");
-    let width = width.max(1);
-    let mut rows = wrap_text(&text, width);
-    if rows.len() > PROGRESS_LINE_CAP {
-        rows.truncate(PROGRESS_LINE_CAP);
-        if let Some(last) = rows.last_mut() {
-            *last = format!("{}…", truncate_to_width(last, width - 1));
-        }
-    }
-    rows.into_iter()
-        .map(|row| Line::from(Span::styled(row, theme.dim)).style(theme.dim))
-        .collect()
-}
-
-fn render_summary(
-    header: &str,
-    text: &str,
-    markdown: &mut MarkdownCache,
-    width: usize,
-    theme: &Theme,
-    markdown_transforms: &MarkdownTransformPipeline,
-) -> Vec<Line<'static>> {
-    let header_line = Line::from(Span::styled(header.to_string(), theme.dim)).style(theme.dim);
-    let mut out = wrap_line(header_line, width);
-    if !text.trim().is_empty() {
-        let transformed = markdown_transforms.apply(text);
-        let summary = markdown.render(&transformed, width, theme);
-        if !summary.is_empty() {
-            out.extend(summary);
-        }
-    }
-    out
-}
-
-fn render_custom_item(
-    header: &str,
-    meta: &[String],
-    text: &str,
-    width: usize,
-    theme: &Theme,
-) -> Vec<Line<'static>> {
-    let width = width.max(1);
-    let header = sanitize_text(header).replace('\n', " ");
-    let header = format!("── {} ──", header.trim());
-    let mut out = wrap_line(
-        Line::from(Span::styled(header, theme.dim)).style(theme.dim),
-        width,
-    );
-    for line in meta {
-        let cleaned = sanitize_text(line).replace('\n', " ");
-        let cleaned = cleaned.trim();
-        if cleaned.is_empty() {
-            continue;
-        }
-        out.extend(wrap_line(
-            Line::from(Span::styled(cleaned.to_string(), theme.dim)).style(theme.dim),
-            width,
-        ));
-    }
-    let body = sanitize_text(text);
-    if !body.trim().is_empty() {
-        out.extend(wrap_line(Line::from(Span::styled(body, theme.base)), width));
-    }
-    out
 }
 
 fn render_subsession_card(

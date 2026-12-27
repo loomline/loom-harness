@@ -12,6 +12,7 @@ mod history;
 mod inline;
 mod items;
 mod render;
+mod render_items;
 mod view;
 
 pub use cell::{AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions};

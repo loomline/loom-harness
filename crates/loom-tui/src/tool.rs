@@ -86,6 +86,15 @@ pub trait ToolRenderer: Send + Sync {
     fn child_session_id(&self, _tool_name: &str, _output: &str) -> Option<String> {
         None
     }
+
+    /// Optional host-formatted progress text for a running tool call.
+    ///
+    /// Returning `Some(text)` replaces the generic `progress: <raw>` line so
+    /// hosts can summarize structured progress payloads without teaching
+    /// `loom-tui` tool-specific schemas.
+    fn format_progress(&self, _tool_name: &str, _progress: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Convert arbitrary text to a single sanitized line.
