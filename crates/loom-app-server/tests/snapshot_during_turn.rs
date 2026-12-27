@@ -463,3 +463,131 @@ async fn snapshot_keeps_duplicate_pending_prompt_distinct_from_persisted_copy() 
         "persisted duplicate must replace the pending copy exactly once: {final_load}"
     );
 }
+
+#[tokio::test]
+async fn snapshot_before_wake_drain_does_not_duplicate_extension_content_updates() {
+    type WakerSlot = Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+    struct ContentQueueBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        pending: Arc<std::sync::Mutex<Vec<(String, Message)>>>,
+        waker: WakerSlot,
+    }
+
+    #[async_trait]
+    impl SessionBackend for ContentQueueBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            Some("test-model".to_string())
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        fn set_wake_notifier(&mut self, notifier: Arc<dyn Fn() + Send + Sync>) {
+            *self.waker.lock().unwrap() = Some(notifier);
+        }
+        fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
+            std::mem::take(&mut *self.pending.lock().unwrap())
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let pending: Arc<std::sync::Mutex<Vec<(String, Message)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let waker: WakerSlot = Arc::new(std::sync::Mutex::new(None));
+
+    let store_ref = store.clone();
+    let pending_ref = pending.clone();
+    let waker_ref = waker.clone();
+    let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
+        let id = request
+            .session_id
+            .unwrap_or_else(|| store_ref.create().unwrap().id);
+        Ok(Box::new(ContentQueueBackend {
+            session_id: id,
+            store: store_ref.clone(),
+            pending: pending_ref.clone(),
+            waker: waker_ref.clone(),
+        }))
+    });
+    let config = ServerConfig::new(Arc::new(MemoryBlobStore::default())).with_store(store.clone());
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let _handle = tokio::spawn(serve(sr, sw, config, factory));
+    let mut client = TestClient::new(client_io);
+    client.initialize().await;
+
+    let session_id = create_session(&mut client).await;
+    let message = Message::user("ext-live-note");
+    let entry = store
+        .append(
+            &session_id,
+            EntryKind::Message {
+                message: message.clone(),
+            },
+        )
+        .unwrap();
+    pending.lock().unwrap().push((entry.id.clone(), message));
+
+    // Client takes snapshot BEFORE wake notification runs.
+    let loaded = client
+        .call("session/load", json!({ "session_id": session_id }))
+        .await;
+    let snap_seq = loaded["snapshot"]["seq"].as_u64().unwrap();
+    let in_snapshot = loaded["snapshot"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["entry_id"].as_str() == Some(entry.id.as_str()))
+        .count();
+    assert_eq!(in_snapshot, 1, "snapshot must contain the persisted entry");
+
+    // Now wake fires after snapshot was already served.
+    if let Some(notify) = waker.lock().unwrap().clone() {
+        notify();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Barrier RPC flushes any queued session/event notifications into inbox.
+    let _ = client
+        .call("session/cancel", json!({ "session_id": session_id }))
+        .await;
+
+    let mut duplicate_events = 0usize;
+    for raw in client.inbox.drain(..) {
+        if raw.get("method").and_then(serde_json::Value::as_str) != Some("session/event") {
+            continue;
+        }
+        let event = common::parse_event(raw);
+        if event.seq > snap_seq
+            && matches!(
+                &event.event,
+                SessionEvent::MessageEnd { message_id, .. } if message_id == &entry.id
+            )
+        {
+            duplicate_events += 1;
+        }
+    }
+    assert_eq!(
+        duplicate_events, 0,
+        "entry already included in snapshot must not be re-emitted with seq > snapshot.seq"
+    );
+}

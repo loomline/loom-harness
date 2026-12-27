@@ -417,3 +417,219 @@ async fn subsession_control_supports_enable_replace_wrong_parent_and_killed_mapp
     assert_eq!(killed_err["code"], -32003);
     assert_eq!(killed_err["data"]["details"]["reason"], "session_killed");
 }
+
+#[tokio::test]
+async fn subsession_idempotency_isolates_parent_keys_and_prevents_parent_eviction() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let ownership = Arc::new(SessionOwnershipRegistry::new());
+    let child_id = store.create().unwrap().id;
+    let control = Arc::new(RecordingControl::new([]));
+    control.owned.lock().unwrap().insert(child_id.clone());
+    control.running.lock().unwrap().insert(child_id.clone());
+    let parent_turns = Arc::new(Mutex::new(0usize));
+
+    let store_ref = store.clone();
+    let control_ref = control.clone();
+    let parent_turns_ref = parent_turns.clone();
+    let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
+        let id = request
+            .session_id
+            .unwrap_or_else(|| store_ref.create().unwrap().id);
+        Ok(Box::new(DummyBackend {
+            session_id: id,
+            store: store_ref.clone(),
+            control: Some(control_ref.clone()),
+            turn_runs: parent_turns_ref.clone(),
+        }))
+    });
+    let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))))
+        .with_store(store)
+        .with_ownership(ownership);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(server_io);
+    let _task = tokio::spawn(serve(read, write, config, factory));
+    let mut client = TestClient::new(client_io);
+    client.initialize().await;
+
+    let parent_id = client.call(methods::SESSION_CREATE, json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Parent uses a key that collides with the old `subsession:{child}:{key}` format.
+    let colliding_key = format!("subsession:{child_id}:req-1");
+    let parent_first = client
+        .call(
+            methods::SESSION_PROMPT,
+            json!({
+                "session_id": parent_id,
+                "client_request_id": colliding_key,
+                "content": [{"type": "text", "text": "parent"}],
+                "streaming_behavior": "follow_up"
+            }),
+        )
+        .await;
+    let _ = client.until_agent_end().await;
+    let parent_turn_id = parent_first["turn_id"].as_str().unwrap().to_string();
+    assert_ne!(parent_turn_id, "hosted-turn");
+
+    // Subsession call with matching raw suffix must NOT return the parent's cached result.
+    let sub_first = client
+        .call(
+            methods::SESSION_PROMPT,
+            json!({
+                "session_id": child_id,
+                "parent_session_id": parent_id,
+                "client_request_id": "req-1",
+                "content": [{"type": "text", "text": "child-1"}],
+                "streaming_behavior": "steer"
+            }),
+        )
+        .await;
+    assert_eq!(sub_first["turn_id"], "hosted-turn");
+    assert_eq!(control.prompts.lock().unwrap().len(), 1);
+
+    // Flood subsession cache past DEFAULT_IDEMPOTENCY_CACHE_CAPACITY (256); parent entry must survive.
+    for i in 0..300 {
+        let _ = client
+            .call(
+                methods::SESSION_PROMPT,
+                json!({
+                    "session_id": child_id,
+                    "parent_session_id": parent_id,
+                    "client_request_id": format!("flood-{i}"),
+                    "content": [{"type": "text", "text": "flood"}],
+                    "streaming_behavior": "steer"
+                }),
+            )
+            .await;
+    }
+
+    let parent_retry = client
+        .call(
+            methods::SESSION_PROMPT,
+            json!({
+                "session_id": parent_id,
+                "client_request_id": colliding_key,
+                "content": [{"type": "text", "text": "parent-retry"}],
+                "streaming_behavior": "follow_up"
+            }),
+        )
+        .await;
+    assert_eq!(
+        parent_retry["turn_id"], parent_turn_id,
+        "subsession traffic must not evict parent idempotency entries"
+    );
+    assert_eq!(*parent_turns.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn subsession_concurrent_duplicate_client_request_id_delivers_once() {
+    struct GatedControl {
+        child_id: String,
+        deliveries: Arc<Mutex<usize>>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl SubsessionControl for GatedControl {
+        fn owns_subsession(&self, child_session_id: &str) -> bool {
+            child_session_id == self.child_id
+        }
+        fn is_subsession_running(&self, child_session_id: &str) -> bool {
+            child_session_id == self.child_id
+        }
+        async fn prompt_subsession(
+            &self,
+            _child_session_id: &str,
+            _input: AgentInput,
+            _behavior: StreamingBehavior,
+        ) -> Result<SessionPromptResult, LoomError> {
+            *self.deliveries.lock().unwrap() += 1;
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(SessionPromptResult {
+                turn_id: Some("single-delivery".to_string()),
+                queued: true,
+            })
+        }
+        async fn cancel_subsession(
+            &self,
+            _child_session_id: &str,
+        ) -> Result<CancelStatus, LoomError> {
+            Ok(CancelStatus::NoActiveTurn)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let child_id = store.create().unwrap().id;
+    let deliveries = Arc::new(Mutex::new(0usize));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let control = Arc::new(GatedControl {
+        child_id: child_id.clone(),
+        deliveries: deliveries.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+
+    let store_ref = store.clone();
+    let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
+        let id = request
+            .session_id
+            .unwrap_or_else(|| store_ref.create().unwrap().id);
+        Ok(Box::new(DummyBackend {
+            session_id: id,
+            store: store_ref.clone(),
+            control: Some(control.clone()),
+            turn_runs: Arc::new(Mutex::new(0)),
+        }))
+    });
+    let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))))
+        .with_store(store);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(server_io);
+    let _task = tokio::spawn(serve(read, write, config, factory));
+    let mut client = TestClient::new(client_io);
+    client.initialize().await;
+
+    let parent_id = client.call(methods::SESSION_CREATE, json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let params = json!({
+        "session_id": child_id,
+        "parent_session_id": parent_id,
+        "client_request_id": "dup-key",
+        "content": [{"type": "text", "text": "hello once"}],
+        "streaming_behavior": "steer"
+    });
+    let req1 =
+        json!({"jsonrpc": "2.0", "id": 100, "method": methods::SESSION_PROMPT, "params": params});
+    let req2 =
+        json!({"jsonrpc": "2.0", "id": 101, "method": methods::SESSION_PROMPT, "params": params});
+    client.send_line(&req1.to_string()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("first prompt entered control");
+    client.send_line(&req2.to_string()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    release.notify_waiters();
+
+    let mut responses = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let msg = client.read_raw().await;
+        responses.insert(msg["id"].as_u64().unwrap(), msg["result"].clone());
+    }
+    assert_eq!(responses[&100]["turn_id"], "single-delivery");
+    assert_eq!(responses[&101]["turn_id"], "single-delivery");
+    assert_eq!(
+        *deliveries.lock().unwrap(),
+        1,
+        "concurrent duplicate client_request_id must deliver only once"
+    );
+}

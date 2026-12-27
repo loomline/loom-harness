@@ -21,7 +21,9 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::error::map_store_error;
-use crate::runtime::{RuntimeShared, SessionRuntime, latest_session_model, latest_session_name};
+use crate::runtime::{
+    RuntimeShared, SessionRuntime, latest_session_model_identity, latest_session_name,
+};
 use crate::server::Outbound;
 
 /// Default maximum number of `client_request_id` entries cached per session.
@@ -77,6 +79,157 @@ impl IdempotencyCache {
                 self.order.push_back(inserted_key);
             }
         }
+    }
+}
+
+type SubsessionKey = (String, String);
+type SubsessionResult = Result<Value, RpcError>;
+type SubsessionWatchTx = tokio::sync::watch::Sender<Option<SubsessionResult>>;
+type SubsessionWatchRx = tokio::sync::watch::Receiver<Option<SubsessionResult>>;
+
+struct SubsessionIdempotencyInner {
+    capacity: usize,
+    order: VecDeque<SubsessionKey>,
+    entries: HashMap<SubsessionKey, Value>,
+    in_flight: HashMap<SubsessionKey, (u64, SubsessionWatchTx)>,
+    next_token: u64,
+}
+
+/// Separate bounded FIFO idempotency cache and in-flight coalescer for
+/// parent-routed subsession prompts, keyed by `(child_session_id, client_request_id)`.
+#[derive(Clone)]
+pub(crate) struct SubsessionIdempotency {
+    inner: Arc<StdMutex<SubsessionIdempotencyInner>>,
+}
+
+impl Default for SubsessionIdempotency {
+    fn default() -> Self {
+        Self::new(DEFAULT_IDEMPOTENCY_CACHE_CAPACITY)
+    }
+}
+
+pub(crate) enum SubsessionClaim {
+    Cached(Value),
+    Wait(SubsessionWatchRx),
+    Leader(SubsessionClaimGuard),
+}
+
+pub(crate) struct SubsessionClaimGuard {
+    inner: Arc<StdMutex<SubsessionIdempotencyInner>>,
+    key: SubsessionKey,
+    token: u64,
+    completed: bool,
+}
+
+impl SubsessionClaimGuard {
+    pub(crate) fn complete_ok(mut self, value: Value) {
+        self.completed = true;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tx = if inner
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            inner.in_flight.remove(&self.key).map(|(_, tx)| tx)
+        } else {
+            None
+        };
+        match inner.entries.entry(self.key.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.insert(value.clone());
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(value.clone());
+                while inner.order.len() >= inner.capacity {
+                    if let Some(evicted) = inner.order.pop_front() {
+                        inner.entries.remove(&evicted);
+                    }
+                }
+                inner.order.push_back(self.key.clone());
+            }
+        }
+        if let Some(tx) = tx {
+            let _ = tx.send(Some(Ok(value)));
+        }
+    }
+
+    pub(crate) fn complete_err(mut self, err: RpcError) {
+        self.completed = true;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tx = if inner
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            inner.in_flight.remove(&self.key).map(|(_, tx)| tx)
+        } else {
+            None
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(Some(Err(err)));
+        }
+    }
+}
+
+impl Drop for SubsessionClaimGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner
+            .in_flight
+            .get(&self.key)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            inner.in_flight.remove(&self.key);
+        }
+    }
+}
+
+impl SubsessionIdempotency {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(SubsessionIdempotencyInner {
+                capacity: capacity.max(1),
+                order: VecDeque::new(),
+                entries: HashMap::new(),
+                in_flight: HashMap::new(),
+                next_token: 1,
+            })),
+        }
+    }
+
+    pub(crate) fn claim(&self, key: SubsessionKey) -> SubsessionClaim {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = inner.entries.get(&key) {
+            return SubsessionClaim::Cached(cached.clone());
+        }
+        if let Some((_, tx)) = inner.in_flight.get(&key) {
+            return SubsessionClaim::Wait(tx.subscribe());
+        }
+        let token = inner.next_token;
+        inner.next_token = inner.next_token.wrapping_add(1).max(1);
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        inner.in_flight.insert(key.clone(), (token, tx));
+        SubsessionClaim::Leader(SubsessionClaimGuard {
+            inner: Arc::clone(&self.inner),
+            key,
+            token,
+            completed: false,
+        })
     }
 }
 
@@ -586,7 +739,9 @@ fn build_cold_snapshot(session: &Session) -> Result<Snapshot, RpcError> {
         crate::runtime::extension_state_snapshots(session).map_err(map_store_error)?;
     let mut info = SessionInfo::default();
     info.name = latest_session_name(session);
-    info.model = latest_session_model(session);
+    let (model, provider) = latest_session_model_identity(session);
+    info.model = model;
+    info.provider = provider;
     Ok(Snapshot {
         session_id: session.id.clone(),
         log_epoch: 0,

@@ -13,8 +13,8 @@ use crate::runtime::{
     ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeShared, RuntimeState,
     SessionRuntime, apply_context_info, emit_extension_content_updates_locked,
     emit_extension_state_updates_locked, emit_themes_if_changed_locked,
-    emit_ui_descriptor_updates_locked, messages_match, projected_store_state,
-    reconcile_pending_user_messages,
+    emit_ui_descriptor_updates_locked, merge_runtime_info_identity, messages_match,
+    projected_store_state, reconcile_pending_user_messages,
 };
 use crate::translate::Translator;
 
@@ -674,15 +674,7 @@ async fn run_turn_task(
             emit_themes_if_changed_locked(&shared, &mut state, themes).await;
             state.usage = usage;
             state.context_window = context_window;
-            if info.name.is_none() {
-                info.name = state.info.name.clone();
-            }
-            if info.model.is_none() {
-                info.model = state.model.clone();
-            }
-            if info.model.is_some() {
-                state.model = info.model.clone();
-            }
+            merge_runtime_info_identity(&mut state, &mut info);
             shared.update_info_locked(&mut state, info).await;
             let is_current = state
                 .active

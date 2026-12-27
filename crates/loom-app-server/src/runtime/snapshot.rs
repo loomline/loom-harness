@@ -52,12 +52,42 @@ impl SessionRuntime {
         Some(TurnPauseGuard::new(release_tx))
     }
 
+    /// Drains any pending backend extension/content/UI updates without
+    /// blocking and emits them while the caller holds `state`. Used before
+    /// subscribing a new client and taking a snapshot so live subscribers
+    /// still receive queued updates and the snapshot covers them atomically.
+    pub async fn flush_backend_updates_locked(&self, state: &mut RuntimeState) {
+        let updates = match self.backend.try_lock() {
+            Ok(mut backend) => (
+                backend.take_extension_state_updates(),
+                backend.take_extension_content_updates(),
+                backend.take_ui_descriptor_updates(),
+            ),
+            Err(_) => return,
+        };
+        let (extension_updates, content_updates, ui_updates) = updates;
+        emit_extension_state_updates_locked(&self.shared, state, extension_updates).await;
+        emit_extension_content_updates_locked(&self.shared, state, content_updates).await;
+        emit_ui_descriptor_updates_locked(
+            &self.shared,
+            state,
+            self.extension_ui.as_ref(),
+            ui_updates,
+        )
+        .await;
+    }
+
     /// Builds a snapshot from the locked runtime state; callers hold the state
     /// lock so the snapshot is consistent with journal/seq.
     pub fn snapshot_locked(&self, state: &mut RuntimeState) -> Result<Snapshot, LoomError> {
         let session = self.shared.store.load(&self.shared.session_id)?;
         let mut entries = session.project_client_entries()?;
         let entry_snapshot = entries.clone();
+        for (entry_id, _) in &entry_snapshot {
+            if let Some(id) = entry_id {
+                state.seen_extension_content_ids.insert(id.clone());
+            }
+        }
         let store_messages: Vec<Message> =
             entries.iter().map(|(_, message)| message.clone()).collect();
         // A synthesized user message_end may have advanced seq before the
@@ -300,6 +330,10 @@ pub(crate) async fn emit_extension_content_updates_locked(
         .map(|active| active.turn_id.clone())
         .unwrap_or_default();
     for (message_id, mut message) in updates {
+        if state.seen_extension_content_ids.contains(&message_id) {
+            continue;
+        }
+        state.seen_extension_content_ids.insert(message_id.clone());
         message.content = crate::translate::preview_blocks(&message.content, false);
         shared
             .emit_locked(

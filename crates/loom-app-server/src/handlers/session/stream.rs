@@ -39,7 +39,6 @@ async fn try_load(
 ) -> Result<(), RpcError> {
     let params: SessionLoadParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
-    state.ensure_subscribed(&params.session_id).await;
     let pause = runtime.pause_active_turn().await;
     let snapshot = {
         let mut runtime_state = runtime.shared.state.lock().await;
@@ -47,8 +46,13 @@ async fn try_load(
             return Err(RpcError::session_not_found(&params.session_id));
         }
         runtime
+            .flush_backend_updates_locked(&mut runtime_state)
+            .await;
+        let snapshot = runtime
             .snapshot_locked(&mut runtime_state)
-            .map_err(map_session_error)?
+            .map_err(map_session_error)?;
+        state.ensure_subscribed(&params.session_id).await;
+        snapshot
     };
     let value = to_value(SessionLoadResult { snapshot })?;
     state.send_result(request_id.clone(), value).await;
@@ -136,19 +140,23 @@ async fn try_subscribe(
         (params.session_id, params.after_seq, params.log_epoch)
     };
     let runtime = load_or_get(state, &session_id).await?;
-    state.ensure_subscribed(&session_id).await;
     let shared = runtime.shared.clone();
-    // Pause the active turn (draining its queued events first) and hold the
-    // emit lock until the response and any replayed events are enqueued so no
-    // later message_end can duplicate messages already in the snapshot.
+    // Pause the active turn (draining its queued events first), flush pending
+    // backend updates to existing subscribers, take the snapshot, and attach
+    // this connection while holding the emit lock so no later message_end can
+    // duplicate messages already in the snapshot.
     let pause = runtime.pause_active_turn().await;
     let mut runtime_state = shared.state.lock().await;
     if shared.is_unsubscribed() {
         return Err(RpcError::session_not_found(&session_id));
     }
+    runtime
+        .flush_backend_updates_locked(&mut runtime_state)
+        .await;
     let snapshot = runtime
         .snapshot_locked(&mut runtime_state)
         .map_err(map_session_error)?;
+    state.ensure_subscribed(&session_id).await;
     let replay = replay_events(&runtime_state, log_epoch, after_seq);
     let replayed = replay.is_some();
     let replay_params = replay.unwrap_or_default();
@@ -251,8 +259,26 @@ pub(in crate::handlers) async fn continue_work(
     let params: SessionContinueParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
     super::super::subsession::ensure_not_killed(&runtime)?;
-    state.ensure_subscribed(&params.session_id).await;
     let shared = runtime.shared.clone();
+    {
+        let runtime_state = shared.state.lock().await;
+        if let Some(key) = params.client_request_id.as_deref()
+            && let Some(cached) = runtime_state.idempotency.get(key)
+        {
+            return Ok(cached);
+        }
+        if runtime_state.active.is_some() {
+            return Err(RpcError::invalid_state(
+                "cannot continue while an invocation is already active",
+            ));
+        }
+    }
+    state.ensure_subscribed(&params.session_id).await;
+    // Acquire the backend lock before state to preserve lock ordering and
+    // recheck killed state under contention before clearing `pause_reason` or
+    // activating a continuation turn.
+    let backend = runtime.backend.lock().await;
+    super::super::subsession::ensure_not_killed_locked(&runtime, backend.as_ref())?;
     let mut runtime_state = shared.state.lock().await;
     if let Some(key) = params.client_request_id.as_deref()
         && let Some(cached) = runtime_state.idempotency.get(key)
@@ -286,6 +312,7 @@ pub(in crate::handlers) async fn continue_work(
     runtime_state.active = Some(active);
     shared.set_pause_reason(None);
     shared.sync_user_input_pending(&runtime_state);
+    drop(backend);
     let result_value = to_value(SessionContinueResult {
         session_id: params.session_id,
         invocation_id: invocation_id.clone(),

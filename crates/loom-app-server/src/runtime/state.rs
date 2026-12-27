@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
@@ -122,9 +122,56 @@ pub(crate) fn latest_session_name(session: &Session) -> Option<String> {
     name
 }
 
-/// Latest model recorded on the current branch: a `ModelChange` entry, or the
-/// model on the latest usage record when the session never switched models.
-pub(crate) fn latest_session_model(session: &Session) -> Option<String> {
+/// Maximum number of extension content entry IDs remembered for snapshot-boundary
+/// deduplication.
+pub(crate) const SEEN_EXTENSION_CONTENT_ID_CAPACITY: usize = 2048;
+
+/// Bounded FIFO set of entry IDs used to suppress duplicate extension content
+/// notifications across snapshot boundaries without unbounded memory growth.
+#[derive(Debug, Clone)]
+pub(crate) struct BoundedIdSet {
+    capacity: usize,
+    order: VecDeque<String>,
+    entries: HashSet<String>,
+}
+
+impl Default for BoundedIdSet {
+    fn default() -> Self {
+        Self::new(SEEN_EXTENSION_CONTENT_ID_CAPACITY)
+    }
+}
+
+impl BoundedIdSet {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            order: VecDeque::new(),
+            entries: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.entries.contains(id)
+    }
+
+    pub(crate) fn insert(&mut self, id: String) {
+        if self.entries.contains(&id) {
+            return;
+        }
+        while self.order.len() >= self.capacity {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            }
+        }
+        self.order.push_back(id.clone());
+        self.entries.insert(id);
+    }
+}
+
+/// Latest `(model, provider)` pair recorded on the current branch: a
+/// `ModelChange` entry, or the model on the latest usage record when the
+/// session never switched models (clearing any older provider).
+pub(crate) fn latest_session_model_identity(session: &Session) -> (Option<String>, Option<String>) {
     let path = session.current_path().ok();
     let entries: Vec<&loom_session::SessionEntry> = match path {
         Some(path) => path,
@@ -134,12 +181,21 @@ pub(crate) fn latest_session_model(session: &Session) -> Option<String> {
         .into_iter()
         .rev()
         .find_map(|entry| match &entry.kind {
-            EntryKind::ModelChange { model, .. } => Some(model.clone()),
+            EntryKind::ModelChange { model, provider } => {
+                Some((Some(model.clone()), provider.clone()))
+            }
             EntryKind::Usage {
                 model: Some(model), ..
-            } => Some(model.clone()),
+            } => Some((Some(model.clone()), None)),
             _ => None,
         })
+        .unwrap_or((None, None))
+}
+
+/// Latest model recorded on the current branch: a `ModelChange` entry, or the
+/// model on the latest usage record when the session never switched models.
+pub(crate) fn latest_session_model(session: &Session) -> Option<String> {
+    latest_session_model_identity(session).0
 }
 
 /// Applies backend-reported context fields to session metadata.
@@ -245,6 +301,9 @@ pub struct RuntimeState {
     /// store projection when it was emitted so duplicate prompts can still be
     /// matched to their own persisted copies.
     pub pending_user_messages: Vec<PendingUserMessage>,
+    /// Extension content entry IDs already emitted or included in a snapshot,
+    /// preventing duplicate live delivery across snapshot boundaries.
+    pub(crate) seen_extension_content_ids: BoundedIdSet,
     pub waiters: HashMap<String, oneshot::Sender<PermissionDecision>>,
     pub input_waiters: HashMap<String, oneshot::Sender<InteractionResolution>>,
     pub interaction_deadlines: HashMap<String, Instant>,

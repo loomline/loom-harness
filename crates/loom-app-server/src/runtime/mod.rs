@@ -20,7 +20,9 @@ use uuid::Uuid;
 use crate::backend::{ModelSwitchHandle, SessionBackend};
 use crate::extension_ui::ExtensionUiShared;
 use crate::journal::JournalFile;
-use crate::ownership::{IdempotencyCache, SessionOwnershipRegistry, event_correlation};
+use crate::ownership::{
+    IdempotencyCache, SessionOwnershipRegistry, SubsessionIdempotency, event_correlation,
+};
 use crate::server::Outbound;
 
 pub use snapshot::resolve_stale_pending;
@@ -34,8 +36,8 @@ pub use state::{
     reconcile_pending_user_messages,
 };
 pub(crate) use state::{
-    apply_context_info, latest_session_model, latest_session_name, merge_runtime_info_identity,
-    messages_match, projected_store_state,
+    BoundedIdSet, apply_context_info, latest_session_model, latest_session_model_identity,
+    latest_session_name, merge_runtime_info_identity, messages_match, projected_store_state,
 };
 use state::{event_context, trim_journal};
 
@@ -116,6 +118,13 @@ pub struct RuntimeShared {
     command_completer: std::sync::RwLock<Option<Arc<dyn crate::backend::CommandCompleter>>>,
     /// Optional lock-free parent-hosted subsession control handle.
     subsession_control: std::sync::RwLock<Option<Arc<dyn crate::backend::SubsessionControl>>>,
+    /// Separate bounded idempotency cache and in-flight coalescer for
+    /// parent-routed subsession prompts.
+    pub(crate) subsession_idempotency: SubsessionIdempotency,
+    /// Count of in-flight prompts routing from this standalone child wrapper
+    /// to its owning parent `SubsessionControl`, keeping routing atomic with
+    /// standalone turn activation.
+    pub(crate) routing_to_subsession: tokio::sync::watch::Sender<usize>,
     /// Authoritative set of active UI prompt IDs (interactions + extension UI).
     pending_ui_prompt_ids: std::sync::Mutex<BTreeSet<String>>,
 }
@@ -258,6 +267,7 @@ impl RuntimeShared {
                 active: None,
                 follow_ups: VecDeque::new(),
                 pending_user_messages: Vec::new(),
+                seen_extension_content_ids: BoundedIdSet::default(),
                 waiters: HashMap::new(),
                 input_waiters: HashMap::new(),
                 interaction_deadlines: HashMap::new(),
@@ -295,6 +305,8 @@ impl RuntimeShared {
             model_switch_handle: std::sync::RwLock::new(None),
             command_completer: std::sync::RwLock::new(None),
             subsession_control: std::sync::RwLock::new(None),
+            subsession_idempotency: SubsessionIdempotency::default(),
+            routing_to_subsession: tokio::sync::watch::channel(0).0,
             pending_ui_prompt_ids: std::sync::Mutex::new(BTreeSet::new()),
         }
     }

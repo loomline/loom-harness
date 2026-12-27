@@ -19,7 +19,7 @@ use loom_session::{EntryKind, Session, SessionStore, session_tree as build_sessi
 use serde_json::{Value, json};
 
 use super::session::{get_registered, load_or_get};
-use super::subsession::{collect_live_subsessions, ensure_not_killed};
+use super::subsession::{collect_live_subsessions, ensure_not_killed, ensure_not_killed_locked};
 use super::{parse_params, parse_params_or_default, to_value};
 use crate::error::{is_session_not_found, map_loom_error, map_session_error, map_store_error};
 use crate::runtime::{
@@ -285,12 +285,7 @@ pub(super) async fn session_set_model(
     }
     ensure_idle(&runtime, "cannot change model while a turn is running").await?;
     let mut backend = runtime.backend.lock().await;
-    runtime.shared.sync_from_backend(backend.as_ref());
-    if runtime.shared.is_killed() {
-        return Err(crate::error::session_killed_error(
-            &runtime.shared.session_id,
-        ));
-    }
+    ensure_not_killed_locked(&runtime, backend.as_ref())?;
     ensure_idle(&runtime, "cannot change model while a turn is running").await?;
     backend
         .set_model_with_provider(&params.model, explicit_provider)
@@ -357,6 +352,7 @@ pub(super) async fn session_set_permission_mode(
     )
     .await?;
     let mut backend = runtime.backend.lock().await;
+    ensure_not_killed_locked(&runtime, backend.as_ref())?;
     ensure_idle(
         &runtime,
         "cannot change permission mode while a turn is running",
@@ -407,6 +403,7 @@ pub(super) async fn session_set_thinking(
     )
     .await?;
     let mut backend = runtime.backend.lock().await;
+    ensure_not_killed_locked(&runtime, backend.as_ref())?;
     ensure_idle(
         &runtime,
         "cannot change thinking level while a turn is running",
@@ -598,6 +595,7 @@ pub(super) async fn session_switch_leaf(
     let busy = "cannot switch leaf while a turn or compaction is running";
     ensure_idle(&runtime, busy).await?;
     let mut backend = runtime.backend.lock().await;
+    ensure_not_killed_locked(&runtime, backend.as_ref())?;
     ensure_idle(&runtime, busy).await?;
     let summary = backend
         .switch_leaf(&params.entry_id, params.summarize)

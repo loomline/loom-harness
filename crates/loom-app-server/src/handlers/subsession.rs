@@ -29,6 +29,19 @@ pub(super) fn ensure_not_killed(runtime: &Arc<SessionRuntime>) -> Result<(), Rpc
     Ok(())
 }
 
+/// Refreshes lifecycle state from an already-locked backend and rejects
+/// mutations on permanently killed sessions.
+pub(super) fn ensure_not_killed_locked(
+    runtime: &Arc<SessionRuntime>,
+    backend: &dyn crate::backend::SessionBackend,
+) -> Result<(), RpcError> {
+    runtime.shared.sync_from_backend(backend);
+    if runtime.shared.is_killed() {
+        return Err(session_killed_error(&runtime.shared.session_id));
+    }
+    Ok(())
+}
+
 /// Collects live [`SubsessionDescriptor`]s across all registered owners and
 /// their tracked child lists without blocking on busy backend locks.
 pub(super) async fn collect_live_subsessions(

@@ -20,7 +20,7 @@ use super::get_registered;
 use crate::backend::SubsessionControl;
 use crate::error::map_loom_error;
 use crate::handlers::{parse_params, to_value};
-use crate::ownership::check_expected_revision;
+use crate::ownership::{SubsessionClaim, check_expected_revision};
 use crate::runtime::{
     ActiveTurnState, QueuedTurn, SessionRuntime, apply_context_info, merge_runtime_info_identity,
 };
@@ -136,6 +136,21 @@ async fn build_prompt_input(
     Ok(AgentInput::new(blocks))
 }
 
+struct SubsessionRouteGuard(tokio::sync::watch::Sender<usize>);
+
+impl SubsessionRouteGuard {
+    fn enter(tx: &tokio::sync::watch::Sender<usize>) -> Self {
+        tx.send_modify(|n| *n += 1);
+        Self(tx.clone())
+    }
+}
+
+impl Drop for SubsessionRouteGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
 async fn prompt_via_subsession_control(
     state: &Arc<ConnectionState>,
     request_id: &RequestId,
@@ -144,45 +159,105 @@ async fn prompt_via_subsession_control(
     control: Arc<dyn SubsessionControl>,
 ) -> Result<(), RpcError> {
     let input = build_prompt_input(state, &params.content).await?;
-    let idempotency_key = params
-        .client_request_id
-        .as_deref()
-        .map(|key| format!("subsession:{}:{key}", params.session_id));
+    prompt_via_subsession_control_with_input(
+        state,
+        request_id,
+        params,
+        parent_runtime,
+        control,
+        input,
+    )
+    .await
+}
+
+async fn prompt_via_subsession_control_with_input(
+    state: &Arc<ConnectionState>,
+    request_id: &RequestId,
+    params: SessionPromptParams,
+    parent_runtime: Arc<SessionRuntime>,
+    control: Arc<dyn SubsessionControl>,
+    input: AgentInput,
+) -> Result<(), RpcError> {
+    let guard = if let Some(client_request_id) = params.client_request_id.clone() {
+        let key = (params.session_id.clone(), client_request_id);
+        loop {
+            match parent_runtime
+                .shared
+                .subsession_idempotency
+                .claim(key.clone())
+            {
+                SubsessionClaim::Cached(cached) => {
+                    state.send_result(request_id.clone(), cached).await;
+                    return Ok(());
+                }
+                SubsessionClaim::Wait(mut rx) => loop {
+                    let observed = rx.borrow_and_update().clone();
+                    match observed {
+                        Some(Ok(cached)) => {
+                            state.send_result(request_id.clone(), cached).await;
+                            return Ok(());
+                        }
+                        Some(Err(err)) => return Err(err),
+                        None => {
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                },
+                SubsessionClaim::Leader(guard) => break Some(guard),
+            }
+        }
+    } else {
+        None
+    };
+
+    if parent_runtime.shared.is_deleted()
+        || parent_runtime.shared.is_deleting()
+        || parent_runtime.shared.is_unsubscribed()
     {
-        let runtime_state = parent_runtime.shared.state.lock().await;
-        if let Some(key) = idempotency_key.as_deref()
-            && let Some(cached) = runtime_state.idempotency.get(key)
-        {
-            state.send_result(request_id.clone(), cached).await;
-            return Ok(());
+        let err = RpcError::session_not_found(&params.session_id);
+        if let Some(guard) = guard {
+            guard.complete_err(err.clone());
         }
-        if parent_runtime.shared.is_deleted()
-            || parent_runtime.shared.is_deleting()
-            || parent_runtime.shared.is_unsubscribed()
-        {
-            return Err(RpcError::session_not_found(&params.session_id));
-        }
-        if params.expected_revision.is_some() {
-            check_expected_revision(
-                parent_runtime.shared.store.as_ref(),
-                &params.session_id,
-                params.expected_revision,
-            )?;
-        }
+        return Err(err);
     }
-    let result = control
+    if params.expected_revision.is_some()
+        && let Err(err) = check_expected_revision(
+            parent_runtime.shared.store.as_ref(),
+            &params.session_id,
+            params.expected_revision,
+        )
+    {
+        if let Some(guard) = guard {
+            guard.complete_err(err.clone());
+        }
+        return Err(err);
+    }
+    let result = match control
         .prompt_subsession(&params.session_id, input, params.streaming_behavior)
         .await
-        .map_err(|error| map_subsession_error(&params.session_id, error))?;
-    let value = to_value(result)?;
-    if let Some(key) = idempotency_key {
-        parent_runtime
-            .shared
-            .state
-            .lock()
-            .await
-            .idempotency
-            .insert(key, value.clone());
+    {
+        Ok(result) => result,
+        Err(error) => {
+            let rpc_err = map_subsession_error(&params.session_id, error);
+            if let Some(guard) = guard {
+                guard.complete_err(rpc_err.clone());
+            }
+            return Err(rpc_err);
+        }
+    };
+    let value = match to_value(result) {
+        Ok(value) => value,
+        Err(err) => {
+            if let Some(guard) = guard {
+                guard.complete_err(err.clone());
+            }
+            return Err(err);
+        }
+    };
+    if let Some(guard) = guard {
+        guard.complete_ok(value.clone());
     }
     state.send_result(request_id.clone(), value).await;
     Ok(())
@@ -238,41 +313,62 @@ async fn try_prompt(
         return prompt_via_subsession_control(state, request_id, params, parent_runtime, control)
             .await;
     };
-    let wrapper_idle = runtime.shared.state.lock().await.active.is_none();
-    if wrapper_idle
-        && let Some((parent_runtime, control)) =
-            find_subsession_control(state, &params.session_id).await
-        && control.is_subsession_running(&params.session_id)
-    {
-        return prompt_via_subsession_control(state, request_id, params, parent_runtime, control)
-            .await;
-    }
+    let subsession_control = find_subsession_control(state, &params.session_id).await;
     super::super::subsession::ensure_not_killed(&runtime)?;
     let input = build_prompt_input(state, &params.content).await?;
     let shared = runtime.shared.clone();
-    // Hold the runtime state lock across the response, user-message events,
-    // and turn activation so a concurrent delete cannot remove the session
-    // between decision and start, and steer user events precede agent events.
-    let mut runtime_state = shared.state.lock().await;
-    if let Some(key) = params.client_request_id.as_deref()
-        && let Some(cached) = runtime_state.idempotency.get(key)
-    {
-        state.send_result(request_id.clone(), cached).await;
-        return Ok(());
-    }
+    // Hold the runtime state lock across the routing decision, response,
+    // user-message events, and turn activation so wrapper routing and
+    // standalone turns stay atomic and steer events precede agent events.
+    let mut runtime_state = loop {
+        let runtime_state = shared.state.lock().await;
+        if shared.is_deleted() || shared.is_deleting() || shared.is_unsubscribed() {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
+        if shared.is_killed() {
+            return Err(crate::error::session_killed_error(&params.session_id));
+        }
+        if let Some(key) = params.client_request_id.as_deref()
+            && let Some(cached) = runtime_state.idempotency.get(key)
+        {
+            state.send_result(request_id.clone(), cached).await;
+            return Ok(());
+        }
+        if runtime_state.compacting {
+            return Err(RpcError::invalid_state(
+                "cannot prompt while compaction is in progress",
+            ));
+        }
+        if runtime_state.active.is_none() {
+            if let Some((parent_runtime, control)) = subsession_control.as_ref()
+                && control.is_subsession_running(&params.session_id)
+            {
+                let _route_guard = SubsessionRouteGuard::enter(&shared.routing_to_subsession);
+                drop(runtime_state);
+                return prompt_via_subsession_control_with_input(
+                    state,
+                    request_id,
+                    params,
+                    parent_runtime.clone(),
+                    control.clone(),
+                    input,
+                )
+                .await;
+            }
+            if *shared.routing_to_subsession.borrow() > 0 {
+                let mut rx = shared.routing_to_subsession.subscribe();
+                drop(runtime_state);
+                let _ = rx.wait_for(|n| *n == 0).await;
+                continue;
+            }
+        }
+        break runtime_state;
+    };
     check_expected_revision(
         shared.store.as_ref(),
         &params.session_id,
         params.expected_revision,
     )?;
-    if shared.is_deleted() || shared.is_deleting() || shared.is_unsubscribed() {
-        return Err(RpcError::session_not_found(&params.session_id));
-    }
-    if runtime_state.compacting {
-        return Err(RpcError::invalid_state(
-            "cannot prompt while compaction is in progress",
-        ));
-    }
     if runtime_state.active.is_none() {
         let turn_id = Uuid::new_v4().simple().to_string();
         let active = ActiveTurnState::new(turn_id.clone(), false);
@@ -490,6 +586,7 @@ pub(in crate::handlers) async fn compact(
     }
     let outcome: Result<CompactStatus, RpcError> = async {
         let mut backend = runtime.backend.lock().await;
+        super::super::subsession::ensure_not_killed_locked(&runtime, backend.as_ref())?;
         shared
             .emit(SessionEvent::CompactionStart {
                 trigger: CompactionTrigger::Manual,

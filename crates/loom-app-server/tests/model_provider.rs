@@ -270,3 +270,179 @@ async fn set_model_with_explicit_provider_fails_closed_when_unsupported() {
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn session_read_cold_snapshot_populates_provider_from_model_change() {
+    let dir = TempDir::new().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path().to_path_buf()));
+    let session = store.create().unwrap();
+    let session_id = session.id.clone();
+    store
+        .append(
+            &session_id,
+            loom_session::EntryKind::ModelChange {
+                model: "shared-model".to_string(),
+                provider: Some("prov-b".to_string()),
+            },
+        )
+        .unwrap();
+
+    let store_for_factory = store.clone();
+    let factory: BackendFactory = Arc::new(move |req: BackendRequest| {
+        let id = req
+            .session_id
+            .unwrap_or_else(|| store_for_factory.create().unwrap().id);
+        Ok(Box::new(ProviderAwareBackend {
+            session_id: id,
+            store: store_for_factory.clone(),
+            model: Arc::new(Mutex::new(Some("shared-model".to_string()))),
+            provider: Arc::new(Mutex::new(Some("prov-b".to_string()))),
+            supports_explicit_provider: true,
+            hold_turn: None,
+            turn_started: None,
+        }))
+    });
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let config = ServerConfig::new(Arc::new(MemoryBlobStore::default())).with_store(store.clone());
+    let _handle = tokio::spawn(serve(server_read, server_write, config, factory));
+    let mut client = TestClient::new(client_io);
+    client.initialize().await;
+
+    let read = client
+        .call(methods::SESSION_READ, json!({ "session_id": session_id }))
+        .await;
+    assert_eq!(read["snapshot"]["info"]["model"], "shared-model");
+    assert_eq!(read["snapshot"]["info"]["provider"], "prov-b");
+
+    // A later ModelChange without provider must not leak the older provider.
+    store
+        .append(
+            &session_id,
+            loom_session::EntryKind::ModelChange {
+                model: "other-model".to_string(),
+                provider: None,
+            },
+        )
+        .unwrap();
+    let read_after = client
+        .call(methods::SESSION_READ, json!({ "session_id": session_id }))
+        .await;
+    assert_eq!(read_after["snapshot"]["info"]["model"], "other-model");
+    assert!(
+        read_after["snapshot"]["info"].get("provider").is_none(),
+        "expected provider absent after provider-less ModelChange, got {}",
+        read_after["snapshot"]["info"]
+    );
+}
+
+#[tokio::test]
+async fn turn_end_info_merge_clears_stale_provider_when_model_changes_without_provider() {
+    struct SwitchingTurnBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        model: Option<String>,
+        provider: Option<String>,
+    }
+
+    #[async_trait]
+    impl SessionBackend for SwitchingTurnBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            self.model.clone()
+        }
+        fn provider(&self) -> Option<String> {
+            self.provider.clone()
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        fn session_info(&self) -> loom_protocol::SessionInfo {
+            if self.provider.is_none() && self.model.as_deref() == Some("compacted") {
+                return loom_protocol::SessionInfo::default();
+            }
+            let mut info = loom_protocol::SessionInfo::default();
+            info.model = self.model.clone();
+            info.provider = self.provider.clone();
+            info
+        }
+        async fn compact(&mut self) -> Result<bool, LoomError> {
+            self.model = Some("compacted".to_string());
+            self.provider = None;
+            Ok(false)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            on_event(&AgentEvent::AgentStart);
+            self.model = Some("next-model".to_string());
+            self.provider = None;
+            on_event(&AgentEvent::AgentEnd {
+                reason: AgentEndReason::Completed,
+            });
+            Ok(AgentEndReason::Completed)
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path().to_path_buf()));
+    let factory: BackendFactory = Arc::new(move |req: BackendRequest| {
+        let session_id = req.session_id.unwrap_or_else(|| store.create().unwrap().id);
+        Ok(Box::new(SwitchingTurnBackend {
+            session_id,
+            store: store.clone(),
+            model: Some("initial-model".to_string()),
+            provider: Some("prov-a".to_string()),
+        }))
+    });
+    let (mut client, _handle) = spawn(factory);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let _ = client
+        .call(
+            methods::SESSION_PROMPT,
+            json!({
+                "session_id": session_id,
+                "content": [{"type": "text", "text": "switch"}],
+                "streaming_behavior": "follow_up"
+            }),
+        )
+        .await;
+    let _ = client.until_agent_end().await;
+
+    let loaded = client
+        .call(methods::SESSION_LOAD, json!({"session_id": session_id}))
+        .await;
+    assert_eq!(loaded["snapshot"]["info"]["model"], "next-model");
+    assert!(
+        loaded["snapshot"]["info"].get("provider").is_none(),
+        "stale provider leaked across model change at end of turn: {}",
+        loaded["snapshot"]["info"]
+    );
+
+    // Run a subsequent compact returning an empty SessionInfo so
+    // merge_runtime_info_identity reads state.model / state.provider.
+    // Without clearing state.provider at turn end, prov-a leaks back in here.
+    let _ = client
+        .call(methods::SESSION_COMPACT, json!({"session_id": session_id}))
+        .await;
+    let after_compact = client
+        .call(methods::SESSION_LOAD, json!({"session_id": session_id}))
+        .await;
+    assert_eq!(after_compact["snapshot"]["info"]["model"], "next-model");
+    assert!(
+        after_compact["snapshot"]["info"].get("provider").is_none(),
+        "stale state.provider leaked into post-compact info: {}",
+        after_compact["snapshot"]["info"]
+    );
+}
