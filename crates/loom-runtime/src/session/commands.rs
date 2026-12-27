@@ -277,6 +277,25 @@ pub(crate) fn protocol_command_output_action(
 }
 
 #[cfg(feature = "extensions")]
+fn parse_extension_command_action(
+    raw: Option<&str>,
+) -> Option<loom_protocol::results::CommandAction> {
+    let name = raw?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    match serde_json::from_value::<loom_protocol::results::CommandActionKind>(
+        serde_json::Value::String(name.to_string()),
+    ) {
+        Ok(kind) => Some(loom_protocol::results::CommandAction::new(kind)),
+        Err(_) => {
+            tracing::warn!(action = name, "ignoring unknown extension command action");
+            None
+        }
+    }
+}
+
+#[cfg(feature = "extensions")]
 fn extension_command_info(
     spec: &loom_ext::abi::RichCommandSpec,
     has_completions: bool,
@@ -288,7 +307,7 @@ fn extension_command_info(
         source: None,
         argument_hint: spec.argument_hint.clone(),
         output_action: protocol_command_output_action(spec.output_mode),
-        action: None,
+        action: parse_extension_command_action(spec.action.as_deref()),
         hidden: spec.hidden,
         overrides_local: spec.overrides_local,
         aliases: Vec::new(),

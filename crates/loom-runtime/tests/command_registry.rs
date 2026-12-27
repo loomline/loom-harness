@@ -772,3 +772,91 @@ async fn silent_command_output_mode_maps_to_protocol_silent() {
         .unwrap();
     assert_eq!(override_run.output_action, CommandOutputAction::Silent);
 }
+
+#[cfg(all(feature = "extensions", feature = "packages", feature = "app-server"))]
+#[tokio::test]
+async fn extension_command_action_maps_known_kinds_and_ignores_unknown() {
+    use extension_support::{RecordingAdapter, RecordingSource, TestExt, spec_with};
+    use loom_ext::abi::{
+        AbiCommand, CommandContext as AbiCommandContext, CommandOutcome, RichCommandSpec,
+    };
+    use loom_protocol::results::CommandActionKind;
+
+    struct ActionExtCommand {
+        spec: RichCommandSpec,
+    }
+
+    #[async_trait]
+    impl AbiCommand for ActionExtCommand {
+        fn spec(&self) -> RichCommandSpec {
+            self.spec.clone()
+        }
+
+        async fn execute(
+            &self,
+            _args: &str,
+            _ctx: AbiCommandContext,
+        ) -> Result<CommandOutcome, LoomError> {
+            Ok(CommandOutcome::default())
+        }
+    }
+
+    let make = |name: &str, action: Option<&str>| {
+        let mut spec = RichCommandSpec::new(name);
+        spec.action = action.map(str::to_string);
+        Arc::new(ActionExtCommand { spec })
+    };
+
+    let ext = TestExt::new("action-ext")
+        .with_command(make("model-cmd", Some("pick_model")))
+        .with_command(make("perm-cmd", Some("pick_permission_mode")))
+        .with_command(make("reload-cmd", Some("reload_extensions")))
+        .with_command(make("unknown-cmd", Some("not_a_real_action")))
+        .with_command(make("blank-cmd", Some("   ")));
+
+    let adapter = Arc::new(RecordingAdapter::new(vec![Arc::new(ext)]));
+    let source = Arc::new(RecordingSource::new(adapter.specs()));
+    let env = TestEnv::new();
+    let config = bypass_config("gpt-4o-mini");
+    let resolved = env.resolved(&config, "gpt-4o-mini");
+    let options = env
+        .options()
+        .with_extension_host_spec(spec_with(adapter, source));
+    let mut session = loom_runtime::RuntimeSession::new(
+        env.paths(),
+        config,
+        resolved,
+        Some(Arc::new(ScriptedProvider::new(vec![]))),
+        options,
+        RuntimeHooks::new(),
+    )
+    .unwrap();
+
+    let infos = session.command_infos();
+    let action_of = |name: &str| {
+        infos
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap()
+            .action
+            .as_ref()
+            .map(|a| a.kind)
+    };
+    assert_eq!(action_of("model-cmd"), Some(CommandActionKind::PickModel));
+    assert_eq!(
+        action_of("perm-cmd"),
+        Some(CommandActionKind::PickPermissionMode)
+    );
+    assert_eq!(
+        action_of("reload-cmd"),
+        Some(CommandActionKind::ReloadExtensions)
+    );
+    assert_eq!(action_of("unknown-cmd"), None);
+    assert_eq!(action_of("blank-cmd"), None);
+
+    let run = session.run_command_outcome("model-cmd", "").await.unwrap();
+    assert_eq!(
+        run.command.and_then(|c| c.action).map(|a| a.kind),
+        Some(CommandActionKind::PickModel)
+    );
+}
