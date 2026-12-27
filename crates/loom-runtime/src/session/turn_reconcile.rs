@@ -13,6 +13,17 @@ use super::RuntimeSession;
 
 const ABANDONED_SUSPENSION_REASON: &str = "tool call abandoned: superseded by a new user turn";
 
+pub(super) fn is_tool_gate_abort(error: &LoomError) -> bool {
+    error.kind == ErrorKind::Permission
+        && error.phase == Some(ErrorPhase::Hook)
+        && error
+            .details
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(serde_json::Value::as_str)
+            == Some("tool_gate_abort")
+}
+
 pub(super) fn failure_record_for_error(
     error: &LoomError,
     end_reason: Option<&AgentEndReason>,
@@ -44,17 +55,7 @@ pub(super) fn failure_record_for_error(
     let disposition = match error.kind {
         ErrorKind::ContextOverflow => ErrorDisposition::CompactAndRetry,
         ErrorKind::Auth | ErrorKind::QuotaExhausted => ErrorDisposition::AskUser,
-        ErrorKind::Permission
-            if error.phase == Some(ErrorPhase::Hook)
-                && error
-                    .details
-                    .as_ref()
-                    .and_then(|d| d.get("code"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("tool_gate_abort") =>
-        {
-            ErrorDisposition::AbortTurn
-        }
+        ErrorKind::Permission if is_tool_gate_abort(error) => ErrorDisposition::AbortTurn,
         ErrorKind::Permission
         | ErrorKind::PolicyUnavailable
         | ErrorKind::ApprovalTimeout
@@ -77,17 +78,13 @@ pub(super) fn failure_record_for_error(
 pub(super) fn suspended_tool_call_ids(
     store: &dyn SessionStore,
     session_id: &str,
-) -> HashSet<String> {
-    let Ok(loaded) = store.load(session_id) else {
-        return HashSet::new();
-    };
-    let Ok(pending) = loom_session::pending_suspensions(&loaded) else {
-        return HashSet::new();
-    };
-    pending
+) -> Result<HashSet<String>, LoomError> {
+    let loaded = store.load(session_id)?;
+    let pending = loom_session::pending_suspensions(&loaded)?;
+    Ok(pending
         .into_iter()
         .map(|(_, req)| req.tool_call_id().to_string())
-        .collect()
+        .collect())
 }
 
 pub(super) fn close_pending_calls_best_effort(
@@ -100,7 +97,17 @@ pub(super) fn close_pending_calls_best_effort(
     if pending_calls.is_empty() {
         return;
     }
-    let suspended = suspended_tool_call_ids(store, session_id);
+    let suspended = match suspended_tool_call_ids(store, session_id) {
+        Ok(ids) => ids,
+        Err(err) => {
+            tracing::warn!(
+                session_id,
+                error = %err,
+                "skipping synthetic tool-result closing because live suspensions could not be read"
+            );
+            return;
+        }
+    };
     let synthetic_result = synthetic_end_result(end_reason);
     let synthetic: Vec<ContentBlock> = pending_calls
         .into_iter()
@@ -145,9 +152,12 @@ pub(super) fn reconcile_failed_turn(
         close_pending_calls_best_effort(store, session_id, pending_calls, result_ids, end_reason);
     }
     if invocation_started_committed {
-        let status = match end_reason {
-            Some(AgentEndReason::Cancelled) => InvocationEndStatus::Cancelled,
-            _ => InvocationEndStatus::Error,
+        let status = if matches!(end_reason, Some(AgentEndReason::Cancelled))
+            || failure_record.kind == ErrorKind::Cancelled
+        {
+            InvocationEndStatus::Cancelled
+        } else {
+            InvocationEndStatus::Error
         };
         let _ = raw_store.commit_batch(
             session_id,
@@ -277,5 +287,137 @@ impl RuntimeSession {
         }
         self.commit_entries(entries, DurabilityLevel::PowerLoss)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use loom_core::{
+        AgentEndReason, CommitSeq, ContentBlock, ErrorDisposition, ErrorVisibility, ExecutionRef,
+        FailureOrigin, FailureRecord, LoomError, SideEffectState,
+    };
+    use loom_session::{
+        CommitReceipt, DurabilityLevel, EntryId, EntryKind, InvocationEndStatus, Session,
+        SessionEntry, SessionStore, SessionSummary, WriterLease,
+    };
+    use loom_testing::MemorySessionStore;
+
+    use super::{close_pending_calls_best_effort, reconcile_failed_turn, suspended_tool_call_ids};
+
+    struct FailLoadStore {
+        inner: Arc<MemorySessionStore>,
+    }
+
+    impl SessionStore for FailLoadStore {
+        fn create(&self) -> Result<Session, LoomError> {
+            self.inner.create()
+        }
+        fn load(&self, _id: &str) -> Result<Session, LoomError> {
+            Err(LoomError::session("load failed"))
+        }
+        fn list(&self) -> Result<Vec<SessionSummary>, LoomError> {
+            self.inner.list()
+        }
+        fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+            self.inner.append(id, kind)
+        }
+        fn append_from(
+            &self,
+            id: &str,
+            parent_id: &EntryId,
+            kind: EntryKind,
+        ) -> Result<SessionEntry, LoomError> {
+            self.inner.append_from(id, parent_id, kind)
+        }
+        fn set_leaf(&self, id: &str, leaf: &EntryId) -> Result<(), LoomError> {
+            self.inner.set_leaf(id, leaf)
+        }
+        fn fork(&self, id: &str, entry_id: &EntryId) -> Result<Session, LoomError> {
+            self.inner.fork(id, entry_id)
+        }
+        fn delete(&self, id: &str) -> Result<(), LoomError> {
+            self.inner.delete(id)
+        }
+        fn commit_batch(
+            &self,
+            id: &str,
+            lease: Option<&WriterLease>,
+            branch_id: &str,
+            entries: Vec<EntryKind>,
+            parent_id: Option<&EntryId>,
+            expected_revision: Option<CommitSeq>,
+            durability: DurabilityLevel,
+        ) -> Result<CommitReceipt, LoomError> {
+            self.inner.commit_batch(
+                id,
+                lease,
+                branch_id,
+                entries,
+                parent_id,
+                expected_revision,
+                durability,
+            )
+        }
+    }
+
+    #[test]
+    fn suspended_tool_call_ids_fails_closed_and_skips_synthetic_close() {
+        let inner = Arc::new(MemorySessionStore::new());
+        let session = inner.create().unwrap();
+        let failing = FailLoadStore {
+            inner: Arc::clone(&inner),
+        };
+        assert!(suspended_tool_call_ids(&failing, &session.id).is_err());
+
+        close_pending_calls_best_effort(
+            &failing,
+            &session.id,
+            vec![("c1".to_string(), "tool_a".to_string())],
+            &Default::default(),
+            Some(&AgentEndReason::Error),
+        );
+        let reloaded = inner.load(&session.id).unwrap();
+        let has_synthetic = reloaded.entries.iter().any(|e| match &e.kind {
+            EntryKind::Message { message } => message
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. })),
+            _ => false,
+        });
+        assert!(
+            !has_synthetic,
+            "must not synthesize tool results when load fails"
+        );
+
+        let failure = FailureRecord::from_error(
+            &LoomError::cancel(),
+            FailureOrigin::User,
+            ErrorDisposition::AbortTurn,
+            SideEffectState::NotStarted,
+            ErrorVisibility::Both,
+        );
+        let exec = ExecutionRef::new(&session.id, "runtime", "inv-cancel");
+        reconcile_failed_turn(
+            inner.as_ref(),
+            inner.as_ref(),
+            &session.id,
+            None,
+            loom_session::DEFAULT_BRANCH_ID,
+            &exec,
+            true,
+            vec![],
+            vec![],
+            &Default::default(),
+            Some(&AgentEndReason::Error),
+            &failure,
+        );
+        let reloaded = inner.load(&session.id).unwrap();
+        let status = reloaded.entries.iter().find_map(|e| match &e.kind {
+            EntryKind::InvocationEnded { status, .. } => Some(*status),
+            _ => None,
+        });
+        assert_eq!(status, Some(InvocationEndStatus::Cancelled));
     }
 }

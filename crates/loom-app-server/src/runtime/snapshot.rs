@@ -98,6 +98,7 @@ impl SessionRuntime {
     pub fn snapshot_locked(&self, state: &mut RuntimeState) -> Result<Snapshot, LoomError> {
         let session = self.shared.store.load(&self.shared.session_id)?;
         let mut entries = session.project_client_entries()?;
+        crate::translate::sanitize_projected_messages(&mut entries);
         let entry_snapshot = entries.clone();
         let store_messages: Vec<Message> =
             entries.iter().map(|(_, message)| message.clone()).collect();

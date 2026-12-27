@@ -343,3 +343,49 @@ fn does_not_carry_stale_loop_warning_into_new_user_turn() {
     messages.push(Message::user("start a different task"));
     assert!(guard.detect(&messages).is_none());
 }
+
+#[tokio::test]
+async fn disabled_tier_and_in_flight_cleanup() {
+    let ok_res = || ToolResult::text("same");
+    let cfg = Arc::new(Mutex::new(
+        FailureLoopConfig::default()
+            .with_error_threshold(2)
+            .with_non_error_threshold(0)
+            .with_escalate_after(1)
+            .with_escalation(LoopEscalation::DenyToModel),
+    ));
+    let state = Arc::new(Mutex::new(FailureLoopState::new()));
+    let hook = RuntimeFailureLoopGuardHook::new(Arc::clone(&cfg), Arc::clone(&state));
+
+    let mut c1 = make_payload("c1", "ok", json!({}));
+    assert_eq!(
+        hook.before_tool_call(&mut c1).await.unwrap(),
+        ToolGate::Allow
+    );
+    let mut r1 = ok_res();
+    hook.after_tool_call(&c1, &mut r1).await.unwrap();
+
+    // non_error_threshold == 0 skips non-error entries in escalation check.
+    let mut c2 = make_payload("c2", "ok", json!({}));
+    assert_eq!(
+        hook.before_tool_call(&mut c2).await.unwrap(),
+        ToolGate::Allow
+    );
+    assert_eq!(state.lock().unwrap().in_flight_counts(), (1, 0));
+
+    // clear_in_flight drops both in-flight and pending-ask entries.
+    state.lock().unwrap().clear_in_flight();
+    assert_eq!(state.lock().unwrap().in_flight_counts(), (0, 0));
+
+    // DenyToModel removes its own call id from in_flight_calls immediately.
+    let mut c3 = make_payload("c3", "fail", json!({}));
+    assert_eq!(
+        hook.before_tool_call(&mut c3).await.unwrap(),
+        ToolGate::Allow
+    );
+    let mut fail = ToolResult::error_kind(ErrorKind::ToolError, "boom");
+    hook.after_tool_call(&c3, &mut fail).await.unwrap();
+    let mut c4 = make_payload("c4", "fail", json!({}));
+    assert!(hook.before_tool_call(&mut c4).await.is_err());
+    assert_eq!(state.lock().unwrap().in_flight_counts(), (0, 0));
+}

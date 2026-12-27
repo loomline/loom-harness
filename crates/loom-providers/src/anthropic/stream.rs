@@ -283,11 +283,11 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         acc.push_str(text);
                         if !text.is_empty() {
                             state.emitted_content = true;
+                            events.push(ModelEvent::TextDelta {
+                                index: dense,
+                                delta: text.to_string(),
+                            });
                         }
-                        events.push(ModelEvent::TextDelta {
-                            index: dense,
-                            delta: text.to_string(),
-                        });
                     }
                 }
                 "thinking_delta" => {
@@ -298,11 +298,11 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         acc.push_str(thinking);
                         if !thinking.is_empty() {
                             state.emitted_content = true;
+                            events.push(ModelEvent::ThinkingDelta {
+                                index: dense,
+                                delta: thinking.to_string(),
+                            });
                         }
-                        events.push(ModelEvent::ThinkingDelta {
-                            index: dense,
-                            delta: thinking.to_string(),
-                        });
                     }
                 }
                 "signature_delta" => {
@@ -331,11 +331,11 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         acc.push_str(partial);
                         if !partial.is_empty() {
                             state.emitted_content = true;
+                            events.push(ModelEvent::ToolCallArgsDelta {
+                                index: dense,
+                                delta: partial.to_string(),
+                            });
                         }
-                        events.push(ModelEvent::ToolCallArgsDelta {
-                            index: dense,
-                            delta: partial.to_string(),
-                        });
                     }
                 }
                 _ => {}
@@ -550,6 +550,73 @@ mod tests {
         assert!(matches!(
             events.as_slice(),
             [ModelEvent::Error(e)] if e.kind == ErrorKind::Upstream && !e.retryable
+        ));
+    }
+
+    #[test]
+    fn empty_deltas_preceding_context_window_exceeded_emit_no_content_events() {
+        let mut text_state = AnthropicState::new("anthropic".into(), "claude".into());
+        let _ = handle_anthropic_payload(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            &mut text_state,
+        );
+        let (delta_events, done) = handle_anthropic_payload(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}"#,
+            &mut text_state,
+        );
+        assert!(!done);
+        assert!(delta_events.is_empty(), "expected no empty text delta");
+        let (events, done) = handle_anthropic_payload(
+            r#"{"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"}}"#,
+            &mut text_state,
+        );
+        assert!(done);
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Error(e)] if e.kind == ErrorKind::ContextOverflow && !e.retryable
+        ));
+
+        let mut think_state = AnthropicState::new("anthropic".into(), "claude".into());
+        let _ = handle_anthropic_payload(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            &mut think_state,
+        );
+        let (delta_events, _) = handle_anthropic_payload(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}"#,
+            &mut think_state,
+        );
+        assert!(delta_events.is_empty(), "expected no empty thinking delta");
+        let (events, done) = handle_anthropic_payload(
+            r#"{"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"}}"#,
+            &mut think_state,
+        );
+        assert!(done);
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Error(e)] if e.kind == ErrorKind::ContextOverflow && !e.retryable
+        ));
+
+        let mut tool_state = AnthropicState::new("anthropic".into(), "claude".into());
+        tool_state.blocks.push(AnthropicBlockState::ToolUse {
+            id: "call_1".into(),
+            name: "read".into(),
+            json: String::new(),
+            initial: None,
+        });
+        tool_state.provider_indices.insert(0, 0);
+        let (delta_events, _) = handle_anthropic_payload(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}"#,
+            &mut tool_state,
+        );
+        assert!(delta_events.is_empty(), "expected no empty args delta");
+        let (events, done) = handle_anthropic_payload(
+            r#"{"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"}}"#,
+            &mut tool_state,
+        );
+        assert!(done);
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Error(e)] if e.kind == ErrorKind::ContextOverflow && !e.retryable
         ));
     }
 }

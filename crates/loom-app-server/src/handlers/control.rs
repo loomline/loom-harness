@@ -542,9 +542,11 @@ pub(super) async fn session_history(
             .copied();
         (session, cursor)
     };
-    let projected: Vec<SnapshotMessage> = session
+    let mut entries = session
         .project_client_entries()
-        .map_err(map_session_error)?
+        .map_err(map_session_error)?;
+    crate::translate::sanitize_projected_messages(&mut entries);
+    let projected: Vec<SnapshotMessage> = entries
         .into_iter()
         .map(|(entry_id, message)| SnapshotMessage { entry_id, message })
         .collect();

@@ -484,6 +484,30 @@ pub(crate) fn sanitize_tool_failure(failure: &ToolFailure) -> ToolFailure {
     }
 }
 
+/// Recursively sanitize every [`ToolFailure`] attached to `ContentBlock::ToolResult`
+/// nodes (including nested results) before projecting messages onto the wire.
+pub(crate) fn sanitize_tool_result_blocks(blocks: &mut [ContentBlock]) {
+    for block in blocks {
+        if let ContentBlock::ToolResult {
+            content, failure, ..
+        } = block
+        {
+            if let Some(record) = failure.as_mut() {
+                *record = sanitize_tool_failure(record);
+            }
+            sanitize_tool_result_blocks(content);
+        }
+    }
+}
+
+/// Sanitize all `ContentBlock::ToolResult.failure` payloads in entries
+/// returned by `Session::project_client_entries()`.
+pub(crate) fn sanitize_projected_messages(entries: &mut [(Option<String>, loom_core::Message)]) {
+    for (_, message) in entries {
+        sanitize_tool_result_blocks(&mut message.content);
+    }
+}
+
 /// Re-redact and bound a [`FailureRecord`] for client-facing snapshots.
 /// `AuditOnly` records are omitted so internal host details never leak on the
 /// wire.

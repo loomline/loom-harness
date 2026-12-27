@@ -169,7 +169,12 @@ fn sanitize_capability_reason(raw: &str) -> String {
         || lower.contains("bearer")
         || lower.contains("api key")
         || lower.contains("api_key")
+        || lower.contains("apikey")
         || lower.contains("credential")
+        || lower.contains("authentication")
+        || lower.contains("password")
+        || lower.contains("secret")
+        || lower.contains("cookie")
         || lower.contains("unauthorized")
         || lower.contains("forbidden")
         || lower.contains("401")
@@ -183,6 +188,10 @@ fn sanitize_capability_reason(raw: &str) -> String {
         || lower.contains("handshake")
         || lower.contains("http://")
         || lower.contains("https://")
+        || lower.contains("ws://")
+        || lower.contains("wss://")
+        || lower.contains("grpc://")
+        || lower.contains("://")
     {
         return "connection or protocol error".to_string();
     }
@@ -199,7 +208,26 @@ fn sanitize_capability_reason(raw: &str) -> String {
     }
 }
 
+fn sanitize_capability_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "unknown".to_string();
+    }
+    trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.' | '/') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect()
+}
+
 fn format_capability_line(capability: &str, raw_reason: &str) -> String {
+    let capability = sanitize_capability_id(capability);
     let reason = sanitize_capability_reason(raw_reason);
     let line = format!("capability unavailable `{capability}`: {reason}");
     if line.chars().count() <= MAX_LINE_CHARS {

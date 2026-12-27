@@ -101,6 +101,10 @@ impl PermissionBroker for ProtocolPermissionBroker {
             }
             state.waiters.insert(interaction_id.clone(), tx);
         }
+        // Arm cleanup immediately after inserting into state so cancellation
+        // during store persistence or `emit(InteractionPending).await` cannot
+        // leak a waiter or deadline.
+        let mut cleanup = PendingWaiterGuard::new(Arc::clone(&self.shared), interaction_id.clone());
         if let Err(error) = self.shared.store.append(
             &self.shared.session_id,
             EntryKind::PendingInteraction {
@@ -110,6 +114,7 @@ impl PermissionBroker for ProtocolPermissionBroker {
             let mut state = self.shared.state.lock().await;
             state.waiters.remove(&interaction_id);
             state.interaction_deadlines.remove(&interaction_id);
+            cleanup.disarm();
             drop(state);
             drop(interaction_lock);
             return PermissionDecision::deny(format!(
@@ -120,7 +125,6 @@ impl PermissionBroker for ProtocolPermissionBroker {
             .emit(SessionEvent::InteractionPending { interaction })
             .await;
         drop(interaction_lock);
-        let mut cleanup = PendingWaiterGuard::new(Arc::clone(&self.shared), interaction_id.clone());
         let decision = match deadline {
             Some(std_deadline) => {
                 let tokio_deadline = tokio::time::Instant::from_std(std_deadline);
@@ -217,6 +221,10 @@ impl ProtocolPermissionBroker {
             }
             state.input_waiters.insert(interaction_id.clone(), tx);
         }
+        // Arm cleanup immediately after inserting into state so cancellation
+        // during store persistence or `emit(InteractionPending).await` cannot
+        // leak a waiter or deadline.
+        let mut cleanup = PendingWaiterGuard::new(Arc::clone(&self.shared), interaction_id.clone());
         if let Err(error) = self.shared.store.append(
             &self.shared.session_id,
             EntryKind::PendingInteraction {
@@ -226,6 +234,7 @@ impl ProtocolPermissionBroker {
             let mut state = self.shared.state.lock().await;
             state.input_waiters.remove(&interaction_id);
             state.interaction_deadlines.remove(&interaction_id);
+            cleanup.disarm();
             drop(state);
             drop(interaction_lock);
             return Err(LoomError::new(
@@ -237,20 +246,19 @@ impl ProtocolPermissionBroker {
             .emit(SessionEvent::InteractionPending { interaction })
             .await;
         drop(interaction_lock);
-        let mut cleanup = PendingWaiterGuard::new(Arc::clone(&self.shared), interaction_id.clone());
         let result = match deadline {
             Some(std_deadline) => {
                 let tokio_deadline = tokio::time::Instant::from_std(std_deadline);
                 match tokio::time::timeout_at(tokio_deadline, &mut rx).await {
-                    Ok(Ok(resolution)) => input_result_from_resolution(&resolution),
+                    Ok(Ok(outcome)) => input_result_from_outcome(outcome),
                     Ok(Err(_)) => Err(LoomError::new(
                         ErrorKind::ToolError,
                         "user input waiter dropped",
                     )),
                     Err(_) => {
                         let _guard = self.shared.interaction_lock.lock().await;
-                        if let Ok(resolution) = rx.try_recv() {
-                            input_result_from_resolution(&resolution)
+                        if let Ok(outcome) = rx.try_recv() {
+                            input_result_from_outcome(outcome)
                         } else {
                             let _ = take_waiter(&self.shared, &interaction_id).await;
                             let resolution =
@@ -280,7 +288,7 @@ impl ProtocolPermissionBroker {
                 }
             }
             None => match rx.await {
-                Ok(resolution) => input_result_from_resolution(&resolution),
+                Ok(outcome) => input_result_from_outcome(outcome),
                 Err(_) => Err(LoomError::new(
                     ErrorKind::ToolError,
                     "user input waiter dropped",
@@ -325,6 +333,25 @@ impl Drop for PendingWaiterGuard {
     }
 }
 
+/// Outcome delivered to a waiting `UserInputBroker` call so expiration is
+/// distinguished from explicit user rejection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputWaiterOutcome {
+    Resolved(InteractionResolution),
+    TimedOut,
+}
+
+fn input_result_from_outcome(outcome: InputWaiterOutcome) -> Result<String, LoomError> {
+    match outcome {
+        InputWaiterOutcome::Resolved(resolution) => input_result_from_resolution(&resolution),
+        InputWaiterOutcome::TimedOut => Err(LoomError::new(
+            ErrorKind::ApprovalTimeout,
+            "user input request timed out",
+        )
+        .with_retryable(false)),
+    }
+}
+
 fn input_result_from_resolution(resolution: &InteractionResolution) -> Result<String, LoomError> {
     match resolution {
         InteractionResolution::Answered { answer } => Ok(answer.clone()),
@@ -359,7 +386,7 @@ pub fn decision_from_resolution(resolution: &InteractionResolution) -> Permissio
 
 enum InteractionWaiter {
     Permission(oneshot::Sender<PermissionDecision>),
-    Input(oneshot::Sender<InteractionResolution>),
+    Input(oneshot::Sender<InputWaiterOutcome>),
 }
 
 fn deny_waiter(waiter: Option<InteractionWaiter>, reason: &str) {
@@ -368,7 +395,9 @@ fn deny_waiter(waiter: Option<InteractionWaiter>, reason: &str) {
             let _ = tx.send(PermissionDecision::deny(reason));
         }
         Some(InteractionWaiter::Input(tx)) => {
-            let _ = tx.send(InteractionResolution::denied(Some(reason.to_string())));
+            let _ = tx.send(InputWaiterOutcome::Resolved(InteractionResolution::denied(
+                Some(reason.to_string()),
+            )));
         }
         None => {}
     }
@@ -451,10 +480,14 @@ pub async fn resolve_interaction_authoritative(
                     resolution,
                 })
                 .await;
-            if let Some(InteractionWaiter::Permission(tx)) = waiter {
-                let _ = tx.send(PermissionDecision::timed_out("interaction timed out"));
-            } else {
-                deny_waiter(waiter, "interaction timed out");
+            match waiter {
+                Some(InteractionWaiter::Permission(tx)) => {
+                    let _ = tx.send(PermissionDecision::timed_out("interaction timed out"));
+                }
+                Some(InteractionWaiter::Input(tx)) => {
+                    let _ = tx.send(InputWaiterOutcome::TimedOut);
+                }
+                None => {}
             }
             return Err(LoomError::new(
                 ErrorKind::ApprovalTimeout,
@@ -514,7 +547,7 @@ pub async fn resolve_interaction_authoritative(
                 let _ = tx.send(decision_from_resolution(&effective_resolution));
             }
             Some(InteractionWaiter::Input(tx)) => {
-                let _ = tx.send(effective_resolution);
+                let _ = tx.send(InputWaiterOutcome::Resolved(effective_resolution));
             }
             None => {}
         }
@@ -586,7 +619,7 @@ pub async fn resolve_all_pending(
                 let _ = tx.send(PermissionDecision::deny(reason));
             }
             if let Some(tx) = input_waiter {
-                let _ = tx.send(resolution);
+                let _ = tx.send(InputWaiterOutcome::Resolved(resolution));
             }
             continue;
         }
@@ -600,7 +633,7 @@ pub async fn resolve_all_pending(
             let _ = tx.send(PermissionDecision::deny(reason));
         }
         if let Some(tx) = input_waiter {
-            let _ = tx.send(resolution);
+            let _ = tx.send(InputWaiterOutcome::Resolved(resolution));
         }
     }
     deny_all_waiters(shared, reason).await;
@@ -626,7 +659,9 @@ async fn deny_all_waiters(shared: &Arc<RuntimeShared>, reason: &str) {
     }
     for (id, tx) in input_waiters {
         cleared_ids.push(id);
-        let _ = tx.send(InteractionResolution::denied(Some(reason.to_string())));
+        let _ = tx.send(InputWaiterOutcome::Resolved(InteractionResolution::denied(
+            Some(reason.to_string()),
+        )));
     }
     for id in cleared_ids {
         shared.close_ui_prompt(&format!("interaction:{id}")).await;

@@ -187,4 +187,22 @@ fn retry_headers_respect_precedence_and_duplicate_should_retry_fails_closed() {
         RetryHeaders::from_header_map(&dup).should_retry,
         Some(false)
     );
+
+    // Proxy-folded comma-separated `x-should-retry` values also fail closed.
+    let mut folded = HeaderMap::new();
+    folded.insert("x-should-retry", HeaderValue::from_static("true, false"));
+    assert_eq!(
+        RetryHeaders::from_header_map(&folded).should_retry,
+        Some(false)
+    );
+    folded.insert("x-should-retry", HeaderValue::from_static(" FALSE , TRUE "));
+    assert_eq!(
+        RetryHeaders::from_header_map(&folded).should_retry,
+        Some(false)
+    );
+    folded.insert("x-should-retry", HeaderValue::from_static("true, true"));
+    assert_eq!(
+        RetryHeaders::from_header_map(&folded).should_retry,
+        Some(true)
+    );
 }

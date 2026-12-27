@@ -3,9 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
-use loom_core::{
-    AgentInput, CancellationToken, InteractionResolution, LoomError, Message, PermissionDecision,
-};
+use loom_core::{AgentInput, CancellationToken, LoomError, Message, PermissionDecision};
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo};
 use loom_protocol::ui_descriptors::{UiDescriptor, UiRenderDescriptor, UiResourceDeclaration};
 use loom_protocol::{
@@ -237,7 +235,8 @@ pub(crate) fn merge_runtime_info_identity(state: &mut RuntimeState, info: &mut S
 pub(crate) fn projected_store_state(
     session: &Session,
 ) -> Result<(Vec<Message>, Vec<Message>), LoomError> {
-    let entries = session.project_client_entries()?;
+    let mut entries = session.project_client_entries()?;
+    crate::translate::sanitize_projected_messages(&mut entries);
     let kinds: HashMap<&str, &EntryKind> = session
         .entries
         .iter()
@@ -305,7 +304,7 @@ pub struct RuntimeState {
     /// preventing duplicate live delivery across snapshot boundaries.
     pub(crate) seen_extension_content_ids: BoundedIdSet,
     pub waiters: HashMap<String, oneshot::Sender<PermissionDecision>>,
-    pub input_waiters: HashMap<String, oneshot::Sender<InteractionResolution>>,
+    pub input_waiters: HashMap<String, oneshot::Sender<crate::broker::InputWaiterOutcome>>,
     pub interaction_deadlines: HashMap<String, Instant>,
     pub idempotency: IdempotencyCache,
     pub active_work: (usize, usize),

@@ -232,6 +232,11 @@ fn apply_response_retry_headers(mut error: LoomError, retry_headers: &RetryHeade
     {
         error = error.with_request_id(request_id.clone());
     }
+    if error.retry_after_ms.is_none()
+        && let Some(delay) = retry_headers.delay
+    {
+        error = error.with_retry_after_ms(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX));
+    }
     if retry_headers.should_retry == Some(false) && error.kind != ErrorKind::ContextOverflow {
         error.retryable = false;
     }
@@ -672,5 +677,33 @@ mod tests {
             events.last(),
             Some(ModelEvent::Error(err)) if err.message == "openai stream ended before [DONE]"
         ));
+    }
+
+    #[test]
+    fn apply_response_retry_headers_populates_retry_after_ms_without_overwriting() {
+        let headers = RetryHeaders {
+            should_retry: None,
+            delay: Some(Duration::from_millis(2500)),
+            request_id: Some("req-hdr".into()),
+        };
+        let err = apply_response_retry_headers(LoomError::provider("overloaded"), &headers);
+        assert_eq!(err.request_id.as_deref(), Some("req-hdr"));
+        assert_eq!(err.retry_after_ms, Some(2500));
+
+        let existing = LoomError::provider("limited")
+            .with_request_id("req-body")
+            .with_retry_after_ms(400);
+        let preserved = apply_response_retry_headers(existing, &headers);
+        assert_eq!(preserved.request_id.as_deref(), Some("req-body"));
+        assert_eq!(preserved.retry_after_ms, Some(400));
+
+        let no_retry = RetryHeaders {
+            should_retry: Some(false),
+            delay: Some(Duration::from_secs(5)),
+            request_id: None,
+        };
+        let disabled = apply_response_retry_headers(LoomError::provider("nope"), &no_retry);
+        assert!(!disabled.retryable);
+        assert_eq!(disabled.retry_after_ms, Some(5000));
     }
 }

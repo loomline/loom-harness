@@ -1,8 +1,8 @@
 use serde_json::{Map, Value};
 
 use super::{
-    any, array, boolean, enum_strings, event_variant, non_negative_integer, number, object, one_of,
-    reference, string, tagged_variant,
+    any, array, boolean, enum_strings, error_kinds, error_phases, event_variant,
+    non_negative_integer, number, object, one_of, reference, string, tagged_variant,
 };
 
 pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
@@ -141,6 +141,121 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
         ),
     );
     add(
+        "FailureOrigin",
+        enum_strings(&[
+            "provider",
+            "tool",
+            "environment",
+            "harness",
+            "policy",
+            "session",
+            "extension",
+            "delegation",
+            "protocol",
+            "user",
+        ]),
+    );
+    let disposition_values: Vec<Value> = [
+        loom_core::ErrorDisposition::RespondToModel,
+        loom_core::ErrorDisposition::RetryTransient,
+        loom_core::ErrorDisposition::CompactAndRetry,
+        loom_core::ErrorDisposition::AskUser,
+        loom_core::ErrorDisposition::DenyAction,
+        loom_core::ErrorDisposition::AbortTurn,
+        loom_core::ErrorDisposition::HostOnly,
+    ]
+    .into_iter()
+    .map(|value| serde_json::to_value(value).expect("ErrorDisposition serializes to string"))
+    .collect();
+    add(
+        "ErrorDisposition",
+        serde_json::json!({ "type": "string", "enum": disposition_values }),
+    );
+    add(
+        "SideEffectState",
+        enum_strings(&["not_started", "none", "committed", "unknown"]),
+    );
+    add(
+        "ErrorVisibility",
+        enum_strings(&["model", "user", "both", "audit_only"]),
+    );
+    add(
+        "ToolFailure",
+        object(
+            &["origin", "kind", "retryable", "side_effect"],
+            vec![
+                ("origin", reference("FailureOrigin")),
+                ("kind", error_kinds()),
+                ("phase", error_phases()),
+                ("retryable", boolean()),
+                ("side_effect", reference("SideEffectState")),
+                ("code", string()),
+                ("hint", string()),
+            ],
+        ),
+    );
+    add(
+        "FailureRecord",
+        object(
+            &[
+                "origin",
+                "kind",
+                "retryable",
+                "disposition",
+                "side_effect",
+                "visibility",
+                "message",
+            ],
+            vec![
+                ("origin", reference("FailureOrigin")),
+                ("kind", error_kinds()),
+                ("phase", error_phases()),
+                ("retryable", boolean()),
+                ("disposition", reference("ErrorDisposition")),
+                ("side_effect", reference("SideEffectState")),
+                ("visibility", reference("ErrorVisibility")),
+                ("code", string()),
+                ("provider_code", string()),
+                ("http_status", non_negative_integer()),
+                ("retry_after_ms", non_negative_integer()),
+                ("request_id", string()),
+                ("attempts", non_negative_integer()),
+                ("message", string()),
+                ("hint", string()),
+            ],
+        ),
+    );
+    add(
+        "ToolResult",
+        object(
+            &["content"],
+            vec![
+                ("content", array(any())),
+                ("is_error", boolean()),
+                ("synthetic", boolean()),
+                ("error", reference("LoomError")),
+                ("failure", reference("ToolFailure")),
+                ("structured_output", any()),
+            ],
+        ),
+    );
+    add(
+        "ToolResultBlock",
+        tagged_variant(
+            "type",
+            "tool_result",
+            &["tool_call_id", "content"],
+            vec![
+                ("tool_call_id", string()),
+                ("tool_name", string()),
+                ("content", array(any())),
+                ("is_error", boolean()),
+                ("synthetic", boolean()),
+                ("failure", reference("ToolFailure")),
+            ],
+        ),
+    );
+    add(
         "Message",
         object(
             &["role", "content"],
@@ -266,7 +381,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 vec![
                     ("tool_call_id", string()),
                     ("tool_name", string()),
-                    ("result", any()),
+                    ("result", reference("ToolResult")),
                     ("is_error", boolean()),
                     ("error", reference("LoomError")),
                     ("duration_ms", non_negative_integer()),

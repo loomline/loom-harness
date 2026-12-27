@@ -399,7 +399,7 @@ impl PlanModeState {
         {
             return PermissionDecision::allow();
         }
-        if request.annotations.file_edit_hint {
+        if request.annotations.file_edit_hint && !request.annotations.destructive_hint {
             let path_key = request.annotations.path_arg.as_deref().unwrap_or("path");
             let Some(raw_path) = request
                 .arguments

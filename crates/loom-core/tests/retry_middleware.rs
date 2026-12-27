@@ -867,3 +867,80 @@ fn retry_emits_retained_context_replaced_when_retry_attempt_ends_empty() {
         vec![compacted]
     );
 }
+
+#[test]
+fn cancel_during_backoff_sleep_flushes_committed_compaction_and_context_replaced() {
+    let compacted = vec![Message::user("compacted")];
+    let compacted_clone = compacted.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = calls.clone();
+    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
+        calls_clone.fetch_add(1, Ordering::SeqCst);
+        let compacted = compacted_clone.clone();
+        Box::pin(async move {
+            futures::stream::iter(vec![
+                ModelEvent::CompactionStart {
+                    trigger: CompactionTrigger::Overflow { attempt: 1 },
+                },
+                ModelEvent::CompactionEnd {
+                    trigger: CompactionTrigger::Overflow { attempt: 1 },
+                    outcome: CompactionOutcome::Compacted,
+                    error: None,
+                },
+                ModelEvent::ContextReplaced {
+                    messages: compacted,
+                },
+                ModelEvent::Error(LoomError::new(ErrorKind::RateLimit, "429")),
+            ])
+            .boxed()
+        })
+    });
+
+    let middleware = RetryMiddleware::new(
+        RetryConfig::new(2, Duration::from_secs(30), Duration::from_secs(30)).with_jitter(false),
+    );
+    let cancel = CancellationToken::new();
+    let mut req = request();
+    req.attempt.cancel = cancel.clone();
+    let mut stream = block_on(middleware.model_call(req, next));
+    let first = block_on(stream.next()).unwrap();
+    assert!(matches!(first, ModelEvent::RetryStart { attempt: 1, .. }));
+    cancel.cancel();
+    let rest: Vec<ModelEvent> = block_on(stream.collect());
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let compaction_pos = rest
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                ModelEvent::CompactionEnd {
+                    outcome: CompactionOutcome::Compacted,
+                    ..
+                }
+            )
+        })
+        .expect("committed CompactionEnd must flush before RetryEnd(Cancelled)");
+    let replaced_pos = rest
+        .iter()
+        .position(|event| matches!(event, ModelEvent::ContextReplaced { messages } if messages == &compacted))
+        .expect("ContextReplaced must flush before RetryEnd(Cancelled)");
+    let retry_end_pos = rest
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                ModelEvent::RetryEnd {
+                    attempt: 1,
+                    outcome: RetryOutcome::Cancelled,
+                }
+            )
+        })
+        .expect("RetryEnd(Cancelled)");
+    assert!(compaction_pos < retry_end_pos, "got {rest:?}");
+    assert!(replaced_pos < retry_end_pos, "got {rest:?}");
+    assert!(matches!(
+        rest.last(),
+        Some(ModelEvent::Error(err)) if err.kind == ErrorKind::Cancelled
+    ));
+}

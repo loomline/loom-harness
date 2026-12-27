@@ -39,12 +39,14 @@ fn parse_should_retry(headers: &reqwest::header::HeaderMap) -> Option<bool> {
         let Ok(text) = value.to_str() else {
             continue;
         };
-        let trimmed = text.trim();
-        if trimmed.eq_ignore_ascii_case("false") {
-            return Some(false);
-        }
-        if trimmed.eq_ignore_ascii_case("true") {
-            saw_true = true;
+        for part in text.split(',') {
+            let trimmed = part.trim();
+            if trimmed.eq_ignore_ascii_case("false") {
+                return Some(false);
+            }
+            if trimmed.eq_ignore_ascii_case("true") {
+                saw_true = true;
+            }
         }
     }
     saw_true.then_some(true)

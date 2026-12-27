@@ -792,7 +792,7 @@ impl RuntimeSession {
                 Arc::clone(&self.loop_guard_state),
             )),
             loom_core::HookRegistration::new("runtime:loop_guard")
-                .with_stage(loom_core::HookRegistration::STAGE_EARLY - 10),
+                .with_stage(loom_core::HookRegistration::STAGE_LATE),
         );
         agent_hooks.add(Arc::new(RuntimeErrorEvidenceHook::from_store(
             self.error_evidence.clone(),

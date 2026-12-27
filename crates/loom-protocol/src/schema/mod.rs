@@ -96,6 +96,7 @@ fn error_kinds() -> Value {
         "invalid_request",
         "not_found",
         "rate_limit",
+        "quota_exhausted",
         "upstream",
         "network",
         "timeout",
@@ -103,11 +104,36 @@ fn error_kinds() -> Value {
         "unsupported_media",
         "tool_error",
         "tool_timeout",
+        "tool_unavailable",
+        "compaction_thrashing",
+        "policy_unavailable",
+        "content_filtered",
+        "approval_timeout",
+        "user_rejected",
+        "suspension_expired",
+        "budget_exhausted",
         "cancelled",
         "conflict",
         "config",
         "session",
         "internal",
+    ])
+}
+
+fn error_phases() -> Value {
+    enum_strings(&[
+        "setup",
+        "transport",
+        "stream",
+        "tool",
+        "hook",
+        "middleware",
+        "compaction",
+        "policy",
+        "budget",
+        "session",
+        "protocol",
+        "unknown",
     ])
 }
 

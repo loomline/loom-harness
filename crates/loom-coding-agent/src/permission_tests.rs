@@ -479,6 +479,21 @@ fn active_plan_uses_annotations_for_custom_tools() {
         PermissionDecision::Deny { .. }
     ));
 
+    let destructive_edit = request(
+        "destroy_plan",
+        json!({"path": ".loom/plans/sess1.md"}),
+        false,
+    )
+    .with_annotations(ToolAnnotations {
+        file_edit_hint: true,
+        destructive_hint: true,
+        ..ToolAnnotations::default()
+    });
+    assert!(matches!(
+        policy.evaluate(&destructive_edit),
+        PermissionDecision::Deny { .. }
+    ));
+
     let unannotated = request(
         "custom_mutate",
         json!({"path": ".loom/plans/sess1.md"}),

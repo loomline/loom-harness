@@ -10,7 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_artifacts::extract_context_handle_refs;
-use loom_core::observability::redact_text;
+use loom_core::observability::{redact_json, redact_text};
 use loom_core::{
     CancellationToken, ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, MediaSource,
     Message, ModelEvent, ModelParams, ModelProvider, ModelRequest, RetryConfig, Role, StopReason,
@@ -261,6 +261,27 @@ impl ProviderSummarizer {
     }
 }
 
+const MAX_COMPACTION_ERROR_CODE_CHARS: usize = 120;
+const MAX_COMPACTION_ERROR_REQUEST_ID_CHARS: usize = 240;
+const MAX_COMPACTION_ERROR_MESSAGE_CHARS: usize = 500;
+
+fn redact_and_truncate(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let redacted = redact_text(text);
+    if redacted.chars().count() <= max_chars {
+        return redacted;
+    }
+    const SUFFIX: &str = "...";
+    if max_chars <= SUFFIX.len() {
+        return redacted.chars().take(max_chars).collect();
+    }
+    let mut out: String = redacted.chars().take(max_chars - SUFFIX.len()).collect();
+    out.push_str(SUFFIX);
+    out
+}
+
 fn attach_compaction_error(mut error: LoomError) -> LoomError {
     let mut summary = serde_json::Map::new();
     summary.insert(
@@ -271,18 +292,31 @@ fn attach_compaction_error(mut error: LoomError) -> LoomError {
         summary.insert("attempts".to_string(), serde_json::json!(attempts));
     }
     if let Some(code) = error.provider_code.as_deref() {
-        summary.insert("provider_code".to_string(), serde_json::json!(code));
+        summary.insert(
+            "provider_code".to_string(),
+            serde_json::json!(redact_and_truncate(code, MAX_COMPACTION_ERROR_CODE_CHARS)),
+        );
     }
     if let Some(request_id) = error.request_id.as_deref() {
-        summary.insert("request_id".to_string(), serde_json::json!(request_id));
+        summary.insert(
+            "request_id".to_string(),
+            serde_json::json!(redact_and_truncate(
+                request_id,
+                MAX_COMPACTION_ERROR_REQUEST_ID_CHARS
+            )),
+        );
     }
     summary.insert(
         "message".to_string(),
-        serde_json::json!(redact_text(&error.message)),
+        serde_json::json!(redact_and_truncate(
+            &error.message,
+            MAX_COMPACTION_ERROR_MESSAGE_CHARS
+        )),
     );
     let mut details = error
         .details
         .take()
+        .map(|value| redact_json(&value))
         .unwrap_or_else(|| serde_json::json!({}));
     if let Some(obj) = details.as_object_mut() {
         obj.insert(

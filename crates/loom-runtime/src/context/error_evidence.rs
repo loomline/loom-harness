@@ -394,6 +394,7 @@ fn evidence_from_failure_record(
     let code_part = record
         .code
         .as_deref()
+        .map(sanitize_code_segment)
         .filter(|c| !c.is_empty())
         .map(|c| format!("/{c}"))
         .unwrap_or_default();
@@ -401,6 +402,8 @@ fn evidence_from_failure_record(
     let untrusted_source = match record.origin {
         FailureOrigin::Tool => Some("tool:unknown".to_string()),
         FailureOrigin::Extension => Some("ext:unknown".to_string()),
+        FailureOrigin::Delegation => Some("delegation:unknown".to_string()),
+        FailureOrigin::Provider => Some("provider:unknown".to_string()),
         _ => None,
     };
 
@@ -501,10 +504,13 @@ fn latest_real_tool_error(
                 ),
                 None => ("internal", "", "no", "unknown"),
             };
-            let code_part = if code.is_empty() {
-                String::new()
-            } else {
-                format!("/{code}")
+            let code_part = {
+                let sanitized = sanitize_code_segment(code);
+                if sanitized.is_empty() {
+                    String::new()
+                } else {
+                    format!("/{sanitized}")
+                }
             };
             let mut meta_line = format!(
                 "tool error[{kind}{code_part}] (source: {source}, retryable: {retryable}, side_effect: {side_effect})"
@@ -548,6 +554,24 @@ fn source_for_tool(
             _ => format!("tool:{}", sanitize_source_segment(tool_name)),
         },
     }
+}
+
+fn sanitize_code_segment(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect()
 }
 
 fn sanitize_source_segment(raw: &str) -> String {

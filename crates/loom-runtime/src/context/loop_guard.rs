@@ -234,6 +234,19 @@ impl FailureLoopState {
         self.last_abort_record.take()
     }
 
+    /// Clear per-call in-flight and pending-Ask bookkeeping for calls that
+    /// ended without reaching `after_tool_call` (denied, aborted, timed out,
+    /// cancelled, or panicked).
+    pub fn clear_in_flight(&mut self) {
+        self.in_flight_calls.clear();
+        self.pending_ask_keys.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_counts(&self) -> (usize, usize) {
+        (self.in_flight_calls.len(), self.pending_ask_keys.len())
+    }
+
     fn trim_window(&mut self, window_size: usize) {
         while self.window.len() > window_size {
             self.window.pop_front();
@@ -303,7 +316,13 @@ impl FailureLoopState {
         }
         let mut counts: HashMap<(&str, bool), usize> = HashMap::new();
         for rec in &self.window {
-            if rec.fingerprint.tool_name == key.tool_name
+            let tier_enabled = if rec.fingerprint.is_error {
+                config.error_threshold > 0
+            } else {
+                config.non_error_threshold > 0
+            };
+            if tier_enabled
+                && rec.fingerprint.tool_name == key.tool_name
                 && rec.fingerprint.args_hash == key.args_hash
                 && !self.suppressed_call_ids.contains(&rec.call_id)
             {
@@ -435,20 +454,23 @@ impl Hook for RuntimeFailureLoopGuardHook {
         state.escalations_triggered += 1;
         match cfg.escalation {
             LoopEscalation::NudgeOnly => Ok(ToolGate::Allow),
-            LoopEscalation::DenyToModel => Err(LoomError::new(
-                ErrorKind::Conflict,
-                format!(
-                    "repeated failure loop blocked: tool `{}` already matched {} times in the last {} calls",
-                    call.tool_name, count, cfg.window_size
-                ),
-            )
-            .with_retryable(false)
-            .with_phase(ErrorPhase::Hook)
-            .with_details(json!({
-                "code": "repeated_failure_loop",
-                "tool_name": call.tool_name,
-                "count": count,
-            }))),
+            LoopEscalation::DenyToModel => {
+                state.in_flight_calls.remove(&call.call_id);
+                Err(LoomError::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "repeated failure loop blocked: tool `{}` already matched {} times in the last {} calls",
+                        call.tool_name, count, cfg.window_size
+                    ),
+                )
+                .with_retryable(false)
+                .with_phase(ErrorPhase::Hook)
+                .with_details(json!({
+                    "code": "repeated_failure_loop",
+                    "tool_name": call.tool_name,
+                    "count": count,
+                })))
+            }
             LoopEscalation::Ask => {
                 state
                     .pending_ask_keys
@@ -461,6 +483,7 @@ impl Hook for RuntimeFailureLoopGuardHook {
                 })
             }
             LoopEscalation::AbortRun => {
+                state.in_flight_calls.remove(&call.call_id);
                 let reason = format!(
                     "repeated failure loop detected for tool `{}` ({count} matching calls); aborting turn",
                     call.tool_name

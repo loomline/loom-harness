@@ -578,3 +578,92 @@ fn render_transcript_preserves_synthetic_arguments_error_and_tool_failure() {
         "handle must still be preserved inside budget: {rendered}"
     );
 }
+
+#[tokio::test]
+async fn summarizer_redacts_and_truncates_compaction_error_fields_and_details() {
+    use loom_core::{LoomError, RetryConfig};
+    use std::time::Duration;
+
+    let mut raw = LoomError::new(
+        ErrorKind::Upstream,
+        format!("Bearer sk-secret-msg-9999999 {}", "m".repeat(700)),
+    )
+    .with_retryable(false)
+    .with_details(json!({
+        "api_key": "raw-api-key-secret",
+        "nested": { "password": "raw-password-secret", "safe": "ok" }
+    }));
+    raw.provider_code = Some(format!("sk-code-secret-123456 {}", "c".repeat(200)));
+    raw.request_id = Some(format!("api_key=reqsecretvalue {}", "r".repeat(300)));
+
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Error(raw)]]));
+    let summarizer = ProviderSummarizer::new(provider, "m", ModelParams::default()).with_retry(
+        RetryConfig::new(2, Duration::from_millis(1), Duration::from_millis(2)).with_jitter(false),
+    );
+    let err = summarizer
+        .summarize_with_cancel(&[Message::user("hello")], &CancellationToken::new())
+        .await
+        .expect_err("must fail");
+
+    let details = err.details.as_ref().expect("details present");
+    assert_eq!(details["api_key"], "[REDACTED]");
+    assert_eq!(details["nested"]["password"], "[REDACTED]");
+    assert_eq!(details["nested"]["safe"], "ok");
+
+    let ce = &details["compaction_error"];
+    let code = ce["provider_code"].as_str().expect("provider_code");
+    let req_id = ce["request_id"].as_str().expect("request_id");
+    let msg = ce["message"].as_str().expect("message");
+
+    assert!(
+        code.chars().count() <= 120,
+        "code len={}",
+        code.chars().count()
+    );
+    assert!(
+        req_id.chars().count() <= 240,
+        "req_id len={}",
+        req_id.chars().count()
+    );
+    assert!(
+        msg.chars().count() <= 500,
+        "msg len={}",
+        msg.chars().count()
+    );
+    assert!(!code.contains("sk-code-secret-123456"), "{code}");
+    assert!(!req_id.contains("reqsecretvalue"), "{req_id}");
+    assert!(!msg.contains("sk-secret-msg-9999999"), "{msg}");
+}
+
+#[tokio::test]
+async fn summarizer_does_not_retry_non_retryable_auth_or_content_filtered_errors() {
+    use loom_core::{LoomError, RetryConfig};
+    use std::time::Duration;
+
+    for kind in [ErrorKind::Auth, ErrorKind::ContentFiltered] {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![ModelEvent::Error(
+                LoomError::new(kind, "non-retryable").with_retryable(false),
+            )],
+            vec![ModelEvent::Message(assistant_message(
+                vec![ContentBlock::text("should not be reached")],
+                Some(StopReason::EndTurn),
+            ))],
+        ]));
+        let summarizer = ProviderSummarizer::new(provider.clone(), "m", ModelParams::default())
+            .with_retry(
+                RetryConfig::new(3, Duration::from_millis(1), Duration::from_millis(2))
+                    .with_jitter(false),
+            );
+        let err = summarizer
+            .summarize_with_cancel(&[Message::user("hello")], &CancellationToken::new())
+            .await
+            .expect_err("non-retryable error must fail immediately");
+        assert_eq!(err.kind, kind);
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "non-retryable {kind:?} must not be retried"
+        );
+    }
+}

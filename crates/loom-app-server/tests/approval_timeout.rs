@@ -290,3 +290,53 @@ async fn silent_user_input_actively_expires_with_approval_timeout() {
     drop(client);
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn late_resolve_after_user_input_deadline_returns_approval_timeout() {
+    use loom_app_server::broker::{InputWaiterOutcome, resolve_interaction_authoritative};
+    use loom_app_server::runtime::RuntimeShared;
+    use loom_core::PendingInteraction;
+    use loom_session::EntryKind;
+    use std::time::Instant;
+    use tokio::sync::{mpsc, oneshot};
+
+    let dir = TempDir::new().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path().join("sessions")));
+    let session = store.create().unwrap();
+    let (out_tx, _out_rx) = mpsc::channel(16);
+    let shared = Arc::new(
+        RuntimeShared::with_journal(session.id.clone(), store.clone(), out_tx, 64, None, None)
+            .unwrap(),
+    );
+    let interaction_id = "ui-expired-1".to_string();
+    let interaction = PendingInteraction::user_input(interaction_id.clone(), "confirm?")
+        .with_session_id(&session.id);
+    store
+        .append(&session.id, EntryKind::PendingInteraction { interaction })
+        .unwrap();
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut state = shared.state.lock().await;
+        state.input_waiters.insert(interaction_id.clone(), tx);
+        state.interaction_deadlines.insert(
+            interaction_id.clone(),
+            Instant::now() - Duration::from_secs(1),
+        );
+    }
+
+    let params = InteractionResolveParams {
+        session_id: session.id.clone(),
+        interaction_id,
+        resolution: InteractionResolution::answered("yes"),
+        invocation_id: None,
+        operation_id: None,
+        attempt: None,
+        argument_digest: None,
+    };
+    let err = resolve_interaction_authoritative(&shared, &params)
+        .await
+        .expect_err("expired user input resolution must fail");
+    assert_eq!(err.kind, ErrorKind::ApprovalTimeout);
+    assert!(!err.retryable);
+    assert_eq!(rx.await.unwrap(), InputWaiterOutcome::TimedOut);
+}

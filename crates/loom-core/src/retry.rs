@@ -448,6 +448,16 @@ impl Middleware for RetryMiddleware {
                             futures::pin_mut!(sleep);
                             match futures::future::select(cancel_fut, sleep).await {
                                 Either::Left(_) => {
+                                    if !attempt_replaced_context
+                                        && let Some(messages) = latest_context_replaced.take()
+                                    {
+                                        yield ModelEvent::ContextReplaced { messages };
+                                    }
+                                    if has_committed_compaction(&leading) {
+                                        for event in leading {
+                                            yield event;
+                                        }
+                                    }
                                     yield ModelEvent::RetryEnd {
                                         attempt,
                                         outcome: RetryOutcome::Cancelled,
@@ -524,6 +534,16 @@ impl Middleware for RetryMiddleware {
                                 futures::pin_mut!(sleep);
                                 match futures::future::select(cancel_fut, sleep).await {
                                     Either::Left(_) => {
+                                        if !attempt_replaced_context
+                                            && let Some(messages) = latest_context_replaced.take()
+                                        {
+                                            yield ModelEvent::ContextReplaced { messages };
+                                        }
+                                        if has_committed_compaction(&leading) {
+                                            for event in leading {
+                                                yield event;
+                                            }
+                                        }
                                         yield ModelEvent::RetryEnd {
                                             attempt,
                                             outcome: RetryOutcome::Cancelled,

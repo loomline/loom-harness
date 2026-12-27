@@ -1,7 +1,7 @@
 //! Turn execution and event persistence for `RuntimeSession`.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use futures::StreamExt;
 use loom_core::{
@@ -23,9 +23,9 @@ use crate::execution::{
 use super::RuntimeSession;
 use super::build::{select_provider, tool_names_from_definitions};
 use super::selection;
-use super::steer::{SteerHandle, SteerOrigin, SteerRouter};
+use super::steer::{SteerHandle, SteerOrigin};
 use super::turn_helpers::{
-    InvocationStateCleanup, convert_boundary_entries, end_status_for_reason,
+    ActiveTurnGuard, InvocationStateCleanup, convert_boundary_entries, end_status_for_reason,
     find_admitted_request_outcome,
 };
 
@@ -41,98 +41,6 @@ enum UserMessagePhase {
     InitialPrompt,
     Steer,
     HookInjected,
-}
-
-/// Ensures active cancellation token, steering closure, and extension
-/// turn/steerable flags are updated even when a turn exits early on error or
-/// cancellation.
-struct ActiveTurnGuard {
-    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
-    turn_cancel: CancellationToken,
-    steer_router: SteerRouter,
-    request_projector: Option<Arc<crate::context::RuntimeRequestProjector>>,
-    #[cfg(feature = "extensions")]
-    ext: Option<(Arc<crate::extensions::RuntimeExtensionController>, String)>,
-    finished: bool,
-}
-
-impl ActiveTurnGuard {
-    fn begin(
-        active_cancel: Arc<Mutex<Option<CancellationToken>>>,
-        steer_router: SteerRouter,
-        cancel: CancellationToken,
-        request_projector: Option<Arc<crate::context::RuntimeRequestProjector>>,
-        #[cfg(feature = "extensions")] ext: Option<(
-            Arc<crate::extensions::RuntimeExtensionController>,
-            String,
-        )>,
-    ) -> Self {
-        steer_router.begin_turn();
-        *active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
-        #[cfg(feature = "extensions")]
-        if let Some((controller, session_id)) = &ext {
-            controller
-                .admitter
-                .begin_turn(session_id, Some(cancel.clone()));
-            controller
-                .session_control
-                .set_active_cancel(session_id.clone(), cancel.clone());
-        }
-        Self {
-            active_cancel,
-            turn_cancel: cancel,
-            steer_router,
-            request_projector,
-            #[cfg(feature = "extensions")]
-            ext,
-            finished: false,
-        }
-    }
-
-    #[cfg(feature = "extensions")]
-    fn set_steerable(&self, steerable: bool) {
-        if let Some((controller, session_id)) = &self.ext {
-            controller.admitter.set_steerable(session_id, steerable);
-        }
-    }
-
-    #[cfg(feature = "extensions")]
-    fn controller(&self) -> Option<&Arc<crate::extensions::RuntimeExtensionController>> {
-        self.ext.as_ref().map(|(controller, _)| controller)
-    }
-
-    fn finish(&mut self, interrupted: bool) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-        if let Some(projector) = &self.request_projector {
-            projector.discard_staged();
-        }
-        self.steer_router.close_and_stash();
-        {
-            let mut slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
-            if slot
-                .as_ref()
-                .is_some_and(|current| current.same_token(&self.turn_cancel))
-            {
-                *slot = None;
-            }
-        }
-        #[cfg(feature = "extensions")]
-        if let Some((controller, session_id)) = &self.ext {
-            controller.admitter.finish_turn(session_id, interrupted);
-            controller.session_control.clear_active_cancel(session_id);
-        }
-        #[cfg(not(feature = "extensions"))]
-        let _ = interrupted;
-    }
-}
-
-impl Drop for ActiveTurnGuard {
-    fn drop(&mut self) {
-        self.finish(false);
-    }
 }
 
 impl RuntimeSession {
@@ -754,6 +662,10 @@ impl RuntimeSession {
                             )?;
                         }
                         pending_calls.retain(|(id, _)| !result_ids.contains(id));
+                        self.loop_guard_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear_in_flight();
                     }
                     AgentEvent::BoundaryEntries { entries } => {
                         if !entries.is_empty() {
@@ -818,11 +730,32 @@ impl RuntimeSession {
         if interrupted && let Some(controller) = turn_guard.controller() {
             controller.jobs.cancel_session(&self.session_id).await;
         }
+        self.loop_guard_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_in_flight();
+        let mut abort_record = self
+            .loop_guard_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_last_abort_record();
+        if loop_result.is_err() || matches!(end_reason, Some(AgentEndReason::Error)) {
+            let failure_err = last_error.as_ref().or_else(|| loop_result.as_ref().err());
+            self.request_projector.flush_pending_failure_report(
+                failure_err.map(|err| err.kind),
+                failure_err.and_then(|err| err.attempts),
+            );
+        }
         turn_guard.finish(interrupted);
         if let Err(err) = &loop_result {
             let failure_error = last_error.as_ref().unwrap_or(err);
-            let failure_record =
-                super::turn_reconcile::failure_record_for_error(failure_error, end_reason.as_ref());
+            let failure_record = if super::turn_reconcile::is_tool_gate_abort(failure_error)
+                && let Some(record) = abort_record.take()
+            {
+                record
+            } else {
+                super::turn_reconcile::failure_record_for_error(failure_error, end_reason.as_ref())
+            };
             super::turn_reconcile::reconcile_failed_turn(
                 store.as_ref(),
                 raw_store.as_ref(),
@@ -878,21 +811,33 @@ impl RuntimeSession {
             )?;
         }
         if !matches!(end_reason, Some(AgentEndReason::Suspended)) {
-            let suspended =
-                super::turn_reconcile::suspended_tool_call_ids(store.as_ref(), &session_id);
-            let synthetic_result = super::turn_reconcile::synthetic_end_result(end_reason.as_ref());
-            let synthetic: Vec<ContentBlock> = pending_calls
-                .into_iter()
-                .filter(|(id, _)| !result_ids.contains(id) && !suspended.contains(id))
-                .map(|(id, name)| ContentBlock::from_tool_result(id, Some(name), &synthetic_result))
-                .collect();
-            if !synthetic.is_empty() {
-                store.append(
-                    &session_id,
-                    EntryKind::Message {
-                        message: Message::tool_results(synthetic),
-                    },
-                )?;
+            match super::turn_reconcile::suspended_tool_call_ids(store.as_ref(), &session_id) {
+                Ok(suspended) => {
+                    let synthetic_result =
+                        super::turn_reconcile::synthetic_end_result(end_reason.as_ref());
+                    let synthetic: Vec<ContentBlock> = pending_calls
+                        .into_iter()
+                        .filter(|(id, _)| !result_ids.contains(id) && !suspended.contains(id))
+                        .map(|(id, name)| {
+                            ContentBlock::from_tool_result(id, Some(name), &synthetic_result)
+                        })
+                        .collect();
+                    if !synthetic.is_empty() {
+                        store.append(
+                            &session_id,
+                            EntryKind::Message {
+                                message: Message::tool_results(synthetic),
+                            },
+                        )?;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        error = %err,
+                        "skipping synthetic tool-result closing because live suspensions could not be read"
+                    );
+                }
             }
         }
 
@@ -921,8 +866,15 @@ impl RuntimeSession {
         ) {
             let err_opt = last_error
                 .or_else(|| (final_reason == AgentEndReason::Cancelled).then(LoomError::cancel));
-            err_opt
-                .map(|e| super::turn_reconcile::failure_record_for_error(&e, Some(&final_reason)))
+            err_opt.map(|e| {
+                if super::turn_reconcile::is_tool_gate_abort(&e)
+                    && let Some(record) = abort_record
+                {
+                    record
+                } else {
+                    super::turn_reconcile::failure_record_for_error(&e, Some(&final_reason))
+                }
+            })
         } else {
             None
         };
@@ -1031,42 +983,5 @@ impl RuntimeSession {
     /// Queue steering input into the session's active or starting turn.
     pub fn steer(&self, input: impl Into<AgentInput>) -> bool {
         self.steering_handle().steer(input)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn active_turn_guard_cancels_and_clears_without_extensions() {
-        let active_cancel = Arc::new(Mutex::new(None));
-        let steer_router = SteerRouter::new(None);
-        let cancel = CancellationToken::new();
-        let mut guard = ActiveTurnGuard::begin(
-            Arc::clone(&active_cancel),
-            steer_router.clone(),
-            cancel.clone(),
-            None,
-            #[cfg(feature = "extensions")]
-            None,
-        );
-        assert!(steer_router.steer_with_origin(AgentInput::text("buffered"), SteerOrigin::User));
-
-        let current = active_cancel.lock().unwrap().clone().expect("active token");
-        current.cancel();
-        assert!(cancel.is_cancelled());
-
-        guard.finish(true);
-        assert!(active_cancel.lock().unwrap().is_none());
-        assert!(!steer_router.is_accepting());
-        assert_eq!(
-            steer_router
-                .close_and_drain_undelivered()
-                .into_iter()
-                .map(|input| input.to_user_message())
-                .collect::<Vec<_>>(),
-            vec![loom_core::Message::user("buffered")]
-        );
     }
 }

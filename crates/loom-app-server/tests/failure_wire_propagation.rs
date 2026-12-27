@@ -1,3 +1,5 @@
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
@@ -99,4 +101,80 @@ fn session_info_round_trips_last_error_failure_record() {
     let encoded = serde_json::to_value(&info).unwrap();
     let decoded: loom_protocol::SessionInfo = serde_json::from_value(encoded).unwrap();
     assert_eq!(decoded.last_error, Some(record));
+}
+
+#[tokio::test]
+async fn snapshot_and_history_sanitize_persisted_tool_failure_secrets() {
+    use loom_app_server::ownership::cold_read_snapshot;
+    use loom_app_server::server::{ConnectionState, Outbound};
+    use loom_protocol::jsonrpc::Request;
+    use loom_session::{EntryKind, FileSessionStore, SessionStore};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path().join("sessions")));
+    let session = store.create().unwrap();
+    let secret = "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz";
+    let raw_failure = ToolFailure {
+        origin: FailureOrigin::Tool,
+        kind: ErrorKind::Auth,
+        phase: Some(ErrorPhase::Tool),
+        retryable: false,
+        side_effect: SideEffectState::NotStarted,
+        code: Some(format!("token={secret}")),
+        hint: Some(format!("replace key {secret}")),
+    };
+    store
+        .append(
+            &session.id,
+            EntryKind::Message {
+                message: Message::tool_results(vec![ContentBlock::ToolResult {
+                    tool_call_id: "outer".into(),
+                    tool_name: Some("delegate".into()),
+                    content: vec![ContentBlock::ToolResult {
+                        tool_call_id: "inner".into(),
+                        tool_name: Some("fetch".into()),
+                        content: vec![ContentBlock::text("failed")],
+                        is_error: true,
+                        synthetic: false,
+                        failure: Some(raw_failure.clone()),
+                    }],
+                    is_error: true,
+                    synthetic: true,
+                    failure: Some(raw_failure),
+                }]),
+            },
+        )
+        .unwrap();
+
+    // Cold read Snapshot.messages must redact both outer and nested ToolFailure.
+    let cold = cold_read_snapshot(store.as_ref(), &session.id).unwrap();
+    let cold_json = serde_json::to_string(&cold.messages).unwrap();
+    assert!(
+        !cold_json.contains(secret),
+        "secret leaked in cold snapshot: {cold_json}"
+    );
+    assert!(cold_json.contains("[REDACTED]"), "{cold_json}");
+
+    // session/history wire response must redact both outer and nested ToolFailure.
+    let config = loom_app_server::ServerConfig::new(Arc::new(common::MemoryBlobStore::default()))
+        .with_store(store);
+    let factory: loom_app_server::BackendFactory =
+        Arc::new(|_| Err(loom_core::LoomError::config("unused")));
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+    let state = Arc::new(ConnectionState::new(config, factory, out_tx));
+    let req = Request::new(1, loom_protocol::methods::SESSION_HISTORY).with_params(json!({
+        "session_id": session.id,
+    }));
+    loom_app_server::handlers::dispatch(state, req).await;
+    let Some(Outbound::Response(response)) = out_rx.recv().await else {
+        panic!("expected Response");
+    };
+    let history_json = serde_json::to_string(&response).unwrap();
+    assert!(
+        !history_json.contains(secret),
+        "secret leaked in session/history: {history_json}"
+    );
+    assert!(history_json.contains("[REDACTED]"), "{history_json}");
 }

@@ -448,6 +448,13 @@ impl RuntimeRequestProjector {
         }
     }
 
+    pub(crate) fn take_pending_call(&self) -> Option<PendingCallContext> {
+        self.pending_call
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     pub(crate) fn commit_pending_call(&self, pending: PendingCallContext) -> CommittedCallContext {
         let input_limit = self.input_limit_tokens();
         let soft_limit = self.soft_limit_tokens();

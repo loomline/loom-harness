@@ -703,3 +703,193 @@ fn command_descriptor_output_action_fields_match_schema() {
     assert!(minimal_value.get("overrides_local").is_none());
     validate_definition(&schema, "CommandInfo", &minimal_value);
 }
+
+#[test]
+fn error_and_failure_definitions_match_core_contracts() {
+    use loom_core::{
+        ContentBlock, ErrorDisposition, ErrorPhase, ErrorVisibility, FailureOrigin, FailureRecord,
+        SideEffectState, ToolFailure, ToolResult,
+    };
+    let schema = protocol_schema();
+    let expected_kinds = [
+        ErrorKind::Auth,
+        ErrorKind::Permission,
+        ErrorKind::InvalidRequest,
+        ErrorKind::NotFound,
+        ErrorKind::RateLimit,
+        ErrorKind::QuotaExhausted,
+        ErrorKind::Upstream,
+        ErrorKind::Network,
+        ErrorKind::Timeout,
+        ErrorKind::ContextOverflow,
+        ErrorKind::UnsupportedMedia,
+        ErrorKind::ToolError,
+        ErrorKind::ToolTimeout,
+        ErrorKind::ToolUnavailable,
+        ErrorKind::CompactionThrashing,
+        ErrorKind::PolicyUnavailable,
+        ErrorKind::ContentFiltered,
+        ErrorKind::ApprovalTimeout,
+        ErrorKind::UserRejected,
+        ErrorKind::SuspensionExpired,
+        ErrorKind::BudgetExhausted,
+        ErrorKind::Cancelled,
+        ErrorKind::Conflict,
+        ErrorKind::Config,
+        ErrorKind::Session,
+        ErrorKind::Internal,
+    ];
+    let schema_kinds = schema["definitions"]["LoomError"]["properties"]["kind"]["enum"]
+        .as_array()
+        .unwrap();
+    let expected_kind_values: Vec<Value> = expected_kinds
+        .iter()
+        .map(|k| serde_json::to_value(k).unwrap())
+        .collect();
+    assert_eq!(schema_kinds, &expected_kind_values);
+
+    let expected_phases = [
+        ErrorPhase::Setup,
+        ErrorPhase::Transport,
+        ErrorPhase::Stream,
+        ErrorPhase::Tool,
+        ErrorPhase::Hook,
+        ErrorPhase::Middleware,
+        ErrorPhase::Compaction,
+        ErrorPhase::Policy,
+        ErrorPhase::Budget,
+        ErrorPhase::Session,
+        ErrorPhase::Protocol,
+        ErrorPhase::Unknown,
+    ];
+    let schema_phases = schema["definitions"]["LoomError"]["properties"]["phase"]["enum"]
+        .as_array()
+        .unwrap();
+    let expected_phase_values: Vec<Value> = expected_phases
+        .iter()
+        .map(|p| serde_json::to_value(p).unwrap())
+        .collect();
+    assert_eq!(schema_phases, &expected_phase_values);
+
+    let enriched_err = LoomError::new(ErrorKind::ApprovalTimeout, "expired")
+        .with_phase(ErrorPhase::Policy)
+        .with_request_id("req-42")
+        .with_attempts(2);
+    validate_definition(
+        &schema,
+        "LoomError",
+        &serde_json::to_value(&enriched_err).unwrap(),
+    );
+
+    let failure = ToolFailure::new(
+        FailureOrigin::Policy,
+        ErrorKind::PolicyUnavailable,
+        false,
+        SideEffectState::NotStarted,
+    )
+    .with_phase(ErrorPhase::Policy)
+    .with_code("policy_down")
+    .with_hint("retry later");
+    validate_definition(
+        &schema,
+        "ToolFailure",
+        &serde_json::to_value(&failure).unwrap(),
+    );
+
+    let record = FailureRecord::from_error(
+        &enriched_err,
+        FailureOrigin::Policy,
+        ErrorDisposition::DenyAction,
+        SideEffectState::NotStarted,
+        ErrorVisibility::Both,
+    );
+    validate_definition(
+        &schema,
+        "FailureRecord",
+        &serde_json::to_value(&record).unwrap(),
+    );
+
+    let mut info = SessionInfo::default();
+    info.last_error = Some(record);
+    validate_definition(
+        &schema,
+        "SessionInfo",
+        &serde_json::to_value(&info).unwrap(),
+    );
+
+    let result = ToolResult::synthetic_error_kind(ErrorKind::UserRejected, "denied")
+        .with_failure(failure.clone());
+    validate_definition(
+        &schema,
+        "ToolResult",
+        &serde_json::to_value(&result).unwrap(),
+    );
+
+    let block = ContentBlock::ToolResult {
+        tool_call_id: "call-1".into(),
+        tool_name: Some("write".into()),
+        content: vec![ContentBlock::text("denied")],
+        is_error: true,
+        synthetic: true,
+        failure: Some(failure),
+    };
+    validate_definition(
+        &schema,
+        "ToolResultBlock",
+        &serde_json::to_value(&block).unwrap(),
+    );
+
+    for (def_name, expected) in [
+        (
+            "FailureOrigin",
+            vec![
+                serde_json::to_value(FailureOrigin::Provider).unwrap(),
+                serde_json::to_value(FailureOrigin::Tool).unwrap(),
+                serde_json::to_value(FailureOrigin::Environment).unwrap(),
+                serde_json::to_value(FailureOrigin::Harness).unwrap(),
+                serde_json::to_value(FailureOrigin::Policy).unwrap(),
+                serde_json::to_value(FailureOrigin::Session).unwrap(),
+                serde_json::to_value(FailureOrigin::Extension).unwrap(),
+                serde_json::to_value(FailureOrigin::Delegation).unwrap(),
+                serde_json::to_value(FailureOrigin::Protocol).unwrap(),
+                serde_json::to_value(FailureOrigin::User).unwrap(),
+            ],
+        ),
+        (
+            "ErrorDisposition",
+            vec![
+                serde_json::to_value(ErrorDisposition::RespondToModel).unwrap(),
+                serde_json::to_value(ErrorDisposition::RetryTransient).unwrap(),
+                serde_json::to_value(ErrorDisposition::CompactAndRetry).unwrap(),
+                serde_json::to_value(ErrorDisposition::AskUser).unwrap(),
+                serde_json::to_value(ErrorDisposition::DenyAction).unwrap(),
+                serde_json::to_value(ErrorDisposition::AbortTurn).unwrap(),
+                serde_json::to_value(ErrorDisposition::HostOnly).unwrap(),
+            ],
+        ),
+        (
+            "SideEffectState",
+            vec![
+                serde_json::to_value(SideEffectState::NotStarted).unwrap(),
+                serde_json::to_value(SideEffectState::None).unwrap(),
+                serde_json::to_value(SideEffectState::Committed).unwrap(),
+                serde_json::to_value(SideEffectState::Unknown).unwrap(),
+            ],
+        ),
+        (
+            "ErrorVisibility",
+            vec![
+                serde_json::to_value(ErrorVisibility::Model).unwrap(),
+                serde_json::to_value(ErrorVisibility::User).unwrap(),
+                serde_json::to_value(ErrorVisibility::Both).unwrap(),
+                serde_json::to_value(ErrorVisibility::AuditOnly).unwrap(),
+            ],
+        ),
+    ] {
+        assert_eq!(
+            schema["definitions"][def_name]["enum"].as_array().unwrap(),
+            &expected,
+            "enum mismatch for {def_name}"
+        );
+    }
+}

@@ -184,6 +184,74 @@ fn redact_text_scrubs_url_userinfo_and_token_prefixes_without_touching_paths() {
 }
 
 #[test]
+fn redact_text_handles_escaped_json_quotes_case_insensitive_schemes_and_extra_keys() {
+    for key in [
+        "api_token",
+        "security_token",
+        "github_token",
+        "session_token",
+        "id_token",
+        "cookie",
+        "x_api_token",
+        "aws_security_token",
+        "set-cookie",
+    ] {
+        assert!(
+            loom_core::observability::is_sensitive_key(key),
+            "expected sensitive key: {key}"
+        );
+    }
+
+    let escaped =
+        r#"{\"api_key\":\"esc-secret-123\",\"session_token\":\"tok-456\",\"safe\":\"ok\"}"#;
+    let redacted_escaped = redact_text(escaped);
+    assert!(
+        !redacted_escaped.contains("esc-secret-123"),
+        "{redacted_escaped}"
+    );
+    assert!(!redacted_escaped.contains("tok-456"), "{redacted_escaped}");
+    assert!(
+        redacted_escaped.contains(r#"\"safe\":\"ok\""#),
+        "{redacted_escaped}"
+    );
+    assert!(
+        redacted_escaped.contains(r#"\"api_key\":\"[REDACTED]\""#),
+        "{redacted_escaped}"
+    );
+    assert!(
+        redacted_escaped.contains(r#"\"session_token\":\"[REDACTED]\""#),
+        "{redacted_escaped}"
+    );
+
+    let schemes = "BEARER top_secret_bearer basic dXNlcjpwYXNz BASIC cGFzc3dvcmQ=";
+    let redacted_schemes = redact_text(schemes);
+    assert!(
+        !redacted_schemes.contains("top_secret_bearer"),
+        "{redacted_schemes}"
+    );
+    assert!(
+        !redacted_schemes.contains("dXNlcjpwYXNz"),
+        "{redacted_schemes}"
+    );
+    assert!(
+        !redacted_schemes.contains("cGFzc3dvcmQ="),
+        "{redacted_schemes}"
+    );
+    assert!(
+        redacted_schemes.contains("BEARER [REDACTED]"),
+        "{redacted_schemes}"
+    );
+    assert!(
+        redacted_schemes.contains("basic [REDACTED]"),
+        "{redacted_schemes}"
+    );
+    assert!(
+        redacted_schemes.contains("BASIC [REDACTED]"),
+        "{redacted_schemes}"
+    );
+}
+
+#[test]
 fn failure_record_redacts_before_truncating_message_and_hint() {
     let msg = format!(
         "{} AKIAIOSFODNN7EXAMPLE {}",

@@ -174,6 +174,12 @@ pub fn is_sensitive_key(key: &str) -> bool {
         || normalized.contains("refresh_token")
         || normalized.contains("auth_token")
         || normalized.contains("bearer_token")
+        || normalized.contains("api_token")
+        || normalized.contains("security_token")
+        || normalized.contains("github_token")
+        || normalized.contains("session_token")
+        || normalized.contains("id_token")
+        || normalized.contains("cookie")
         || normalized.ends_with("_lease")
 }
 
@@ -203,7 +209,6 @@ pub fn redact_json(value: &Value) -> Value {
 pub fn redact_text(input: &str) -> String {
     let mut text = redact_url_userinfo(input);
     text = redact_scheme_prefix(&text, "Bearer ");
-    text = redact_scheme_prefix(&text, "bearer ");
     text = redact_scheme_prefix(&text, "Basic ");
     text = redact_token_prefix(&text, "sk-");
     text = redact_token_prefix(&text, "ghp_");
@@ -265,10 +270,20 @@ fn is_token_boundary(ch: Option<char>) -> bool {
     ch.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
 }
 
+fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    let hay = haystack.as_bytes();
+    let pat = needle.as_bytes();
+    if pat.is_empty() || pat.len() > hay.len() {
+        return None;
+    }
+    hay.windows(pat.len())
+        .position(|window| window.eq_ignore_ascii_case(pat))
+}
+
 fn redact_scheme_prefix(input: &str, prefix: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(idx) = rest.find(prefix) {
+    while let Some(idx) = find_ascii_ignore_case(rest, prefix) {
         let before = rest[..idx].chars().next_back();
         if !is_token_boundary(before) {
             out.push_str(&rest[..idx + prefix.len()]);
@@ -337,9 +352,13 @@ fn redact_kv_pairs(input: &str) -> String {
             let key = &input[start..i];
             if is_sensitive_key(key) {
                 let mut sep = i;
-                // Optional closing quote around JSON key before ':'
-                let had_quote = sep < bytes.len() && (bytes[sep] == b'"' || bytes[sep] == b'\'');
-                if had_quote {
+                // Optional closing quote (plain or backslash-escaped) around JSON key before ':'
+                if sep + 1 < bytes.len()
+                    && bytes[sep] == b'\\'
+                    && (bytes[sep + 1] == b'"' || bytes[sep + 1] == b'\'')
+                {
+                    sep += 2;
+                } else if sep < bytes.len() && (bytes[sep] == b'"' || bytes[sep] == b'\'') {
                     sep += 1;
                 }
                 while sep < bytes.len() && bytes[sep] == b' ' {
@@ -350,19 +369,62 @@ fn redact_kv_pairs(input: &str) -> String {
                     while sep < bytes.len() && bytes[sep] == b' ' {
                         sep += 1;
                     }
+                    let escaped_quote = sep + 1 < bytes.len()
+                        && bytes[sep] == b'\\'
+                        && (bytes[sep + 1] == b'"' || bytes[sep + 1] == b'\'');
+                    let plain_quote = !escaped_quote
+                        && sep < bytes.len()
+                        && (bytes[sep] == b'"' || bytes[sep] == b'\'');
+                    if escaped_quote {
+                        let quote = bytes[sep + 1];
+                        out.push_str(&input[start..sep + 2]);
+                        let mut pos = sep + 2;
+                        let mut close = None;
+                        while pos < bytes.len() {
+                            if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                                if bytes[pos + 1] == quote {
+                                    close = Some((pos, 2));
+                                    break;
+                                }
+                                pos += 2;
+                                continue;
+                            }
+                            if bytes[pos] == quote {
+                                close = Some((pos, 1));
+                                break;
+                            }
+                            pos += 1;
+                        }
+                        out.push_str(REDACTED_VALUE);
+                        if let Some((end, len)) = close {
+                            out.push_str(&input[end..end + len]);
+                            i = end + len;
+                        } else {
+                            i = input.len();
+                        }
+                        continue;
+                    }
                     out.push_str(&input[start..sep]);
-                    if sep < bytes.len() && (bytes[sep] == b'"' || bytes[sep] == b'\'') {
+                    if plain_quote {
                         let quote = bytes[sep];
                         out.push(quote as char);
-                        let val_start = sep + 1;
-                        let val_end = input[val_start..]
-                            .find(quote as char)
-                            .map(|off| val_start + off)
-                            .unwrap_or(input.len());
+                        let mut pos = sep + 1;
+                        let mut close = None;
+                        while pos < bytes.len() {
+                            if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                                pos += 2;
+                                continue;
+                            }
+                            if bytes[pos] == quote {
+                                close = Some(pos);
+                                break;
+                            }
+                            pos += 1;
+                        }
                         out.push_str(REDACTED_VALUE);
-                        if val_end < input.len() {
+                        if let Some(end) = close {
                             out.push(quote as char);
-                            i = val_end + 1;
+                            i = end + 1;
                         } else {
                             i = input.len();
                         }

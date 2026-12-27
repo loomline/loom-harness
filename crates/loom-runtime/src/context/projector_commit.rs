@@ -109,6 +109,14 @@ impl RuntimeRequestProjector {
         telemetry.retry_count = telemetry.retry_count.saturating_add(1);
     }
 
+    /// Record the observed zero-based `retry_attempt` for an active model call.
+    pub fn record_retry_attempt(&self, retry_attempt: u32) {
+        if retry_attempt > 0 {
+            let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            telemetry.retry_count = telemetry.retry_count.saturating_add(1).max(retry_attempt);
+        }
+    }
+
     /// Record the latest observed error kind and optional attempt count.
     pub fn record_error_outcome(&self, kind: ErrorKind, attempts: Option<u32>) {
         let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
@@ -122,6 +130,8 @@ impl RuntimeRequestProjector {
 
     /// Record a compaction failure (or thrash trip) and emit a terminal
     /// [`ContextReport`] without mutating the committed prefix baseline.
+    /// Consumes any uncommitted `pending_call` so end-of-turn cleanup does not
+    /// emit a duplicate terminal failure report.
     pub fn record_compaction_failure(&self, kind: ErrorKind, is_thrash: bool) {
         {
             let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
@@ -133,8 +143,24 @@ impl RuntimeRequestProjector {
                     telemetry.compaction_thrash_count.saturating_add(1);
             }
         }
-        let report = self.build_terminal_failure_report(None);
+        let pending = self.take_pending_call();
+        let report = self.build_terminal_failure_report(pending.as_ref());
         self.finalize_and_notify(&report);
+    }
+
+    /// Flush a terminal failure [`ContextReport`] if an uncommitted
+    /// `pending_call` remains after retry exhaustion or an empty stream,
+    /// without mutating the committed prefix baseline.
+    pub fn flush_pending_failure_report(&self, kind: Option<ErrorKind>, attempts: Option<u32>) {
+        if let Some(kind) = kind {
+            self.record_error_outcome(kind, attempts);
+        }
+        let pending = self.take_pending_call();
+        self.take_staged_projection();
+        if let Some(pending) = pending {
+            let report = self.build_terminal_failure_report(Some(&pending));
+            self.finalize_and_notify(&report);
+        }
     }
 
     /// Reset per-turn error and retry counters at the start of a new turn.
@@ -641,6 +667,22 @@ impl ProjectionCommitMiddleware {
         }
         None
     }
+    fn hard_input_limit_stream(
+        &self,
+        err: loom_core::LoomError,
+        pending: Option<PendingCallContext>,
+    ) -> ModelStream {
+        self.projector.record_error_outcome(err.kind, err.attempts);
+        if let Some(pending) = &pending {
+            self.projector
+                .clear_pending_call_if(&pending.model_call_id, pending.reprojection_attempt);
+        }
+        let report = self
+            .projector
+            .build_terminal_failure_report(pending.as_ref());
+        self.projector.finalize_and_notify(&report);
+        Box::pin(futures::stream::once(async move { ModelEvent::Error(err) }))
+    }
 }
 
 #[async_trait]
@@ -658,11 +700,11 @@ impl Middleware for ProjectionCommitMiddleware {
             &mut request.ephemeral_tail_meta,
         );
 
-        let pending = if let Some(staged) = self.projector.take_staged_projection() {
-            if let Some(err) = self.check_hard_input_limit(&request) {
-                return Box::pin(futures::stream::once(async move { ModelEvent::Error(err) }));
-            }
+        if request.retry_attempt > 0 {
+            self.projector.record_retry_attempt(request.retry_attempt);
+        }
 
+        let pending = if let Some(staged) = self.projector.take_staged_projection() {
             let ctx = PendingCallContext {
                 model_call_id: request.attempt.model_call_id.clone(),
                 reprojection_attempt: request.reprojection_attempt,
@@ -673,13 +715,15 @@ impl Middleware for ProjectionCommitMiddleware {
                 messages: request.messages.clone(),
                 ephemeral_tail: request.ephemeral_tail.clone(),
             };
+            if let Some(err) = self.check_hard_input_limit(&request) {
+                return self.hard_input_limit_stream(err, Some(ctx));
+            }
+
             self.projector.set_pending_call(ctx.clone());
             Some(ctx)
         } else if request.retry_attempt > 0 {
-            if let Some(err) = self.check_hard_input_limit(&request) {
-                return Box::pin(futures::stream::once(async move { ModelEvent::Error(err) }));
-            }
-            self.projector
+            let existing = self
+                .projector
                 .pending_call(&request.attempt.model_call_id, request.reprojection_attempt)
                 .map(|mut ctx| {
                     ctx.attempt_num = request.retry_attempt.saturating_add(1);
@@ -688,7 +732,11 @@ impl Middleware for ProjectionCommitMiddleware {
                     ctx.messages = request.messages.clone();
                     ctx.ephemeral_tail = request.ephemeral_tail.clone();
                     ctx
-                })
+                });
+            if let Some(err) = self.check_hard_input_limit(&request) {
+                return self.hard_input_limit_stream(err, existing);
+            }
+            existing
         } else {
             // Custom RequestProjector replaced RuntimeRequestProjector: pass
             // through transparently with zero side effects.
@@ -789,9 +837,6 @@ impl Stream for CommitTelemetryStream {
                             // content: commit the prefix baseline once, waiting
                             // for terminal `Message` to attach `Usage` and emit.
                             let _ = this.commit_if_needed();
-                        }
-                        ModelEvent::RetryStart { .. } => {
-                            this.projector.record_retry();
                         }
                         ModelEvent::Error(err) => {
                             this.projector.record_error_outcome(err.kind, err.attempts);

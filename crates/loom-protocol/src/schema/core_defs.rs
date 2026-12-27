@@ -4,8 +4,8 @@ use crate::methods;
 use crate::params::PROTOCOL_VERSION;
 
 use super::{
-    any, array, boolean, enum_strings, error_kinds, integer, non_negative_integer, number, object,
-    one_of, reference, string, tagged_variant,
+    any, array, boolean, enum_strings, error_kinds, error_phases, integer, non_negative_integer,
+    number, object, one_of, reference, string, tagged_variant,
 };
 
 pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
@@ -106,21 +106,9 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("retryable", boolean()),
                 ("retry_after_ms", non_negative_integer()),
                 ("provider_code", string()),
-                (
-                    "phase",
-                    enum_strings(&[
-                        "setup",
-                        "transport",
-                        "stream",
-                        "tool",
-                        "hook",
-                        "middleware",
-                        "compaction",
-                        "session",
-                        "protocol",
-                        "unknown",
-                    ]),
-                ),
+                ("request_id", string()),
+                ("attempts", non_negative_integer()),
+                ("phase", error_phases()),
                 ("details", any()),
             ],
         ),
@@ -289,6 +277,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("permission_mode", string()),
                 ("thinking_level", string()),
                 ("context", reference("ContextUsage")),
+                ("last_error", reference("FailureRecord")),
                 ("metadata", json!({ "type": "object" })),
             ],
         ),

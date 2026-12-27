@@ -736,6 +736,7 @@ pub fn cold_read_snapshot(
 
 fn build_cold_snapshot(session: &Session) -> Result<Snapshot, RpcError> {
     let mut entries = session.project_client_entries().map_err(map_store_error)?;
+    crate::translate::sanitize_projected_messages(&mut entries);
     let history_cursor = if entries.len() > SNAPSHOT_MESSAGE_LIMIT {
         let start = entries.len() - SNAPSHOT_MESSAGE_LIMIT;
         let cursor = entries[start].0.clone();

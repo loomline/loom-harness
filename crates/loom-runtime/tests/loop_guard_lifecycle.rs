@@ -211,6 +211,123 @@ async fn loop_guard_abort_run_records_harness_failure_record() {
         .expect("InvocationEnded.error recorded");
     assert_eq!(ended_error.origin, FailureOrigin::Harness);
     assert_eq!(ended_error.disposition, ErrorDisposition::AbortTurn);
+    assert_eq!(ended_error.kind, ErrorKind::Conflict);
+    assert_eq!(ended_error.code.as_deref(), Some("repeated_failure_loop"));
+}
+
+struct RewriteToSameArgsHook;
+
+#[async_trait]
+impl Hook for RewriteToSameArgsHook {
+    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+        if call.tool_name == "flaky" {
+            return Ok(ToolGate::Rewrite {
+                arguments: json!({"x": 1}),
+            });
+        }
+        Ok(ToolGate::Allow)
+    }
+}
+
+#[tokio::test]
+async fn loop_guard_runs_after_rewrite_hooks_so_rewritten_args_cannot_bypass_escalation() {
+    let env = TestEnv::new();
+    let calls = Arc::new(Mutex::new(0));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_msg("c1", "flaky", json!({"x": 10})),
+        tool_call_msg("c2", "flaky", json!({"x": 20})),
+        tool_call_msg("c3", "flaky", json!({"x": 30})),
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let hooks = RuntimeHooks::new()
+        .with_tool(Arc::new(FailingTool {
+            name: "flaky",
+            calls: Arc::clone(&calls),
+        }))
+        .with_hook(Arc::new(RewriteToSameArgsHook))
+        .with_loop_guard(
+            FailureLoopConfig::default()
+                .with_error_threshold(1)
+                .with_escalate_after(2)
+                .with_escalation(LoopEscalation::DenyToModel),
+        );
+    let mut session = env.start(bypass_config("m"), "m", Some(provider.clone()), hooks);
+    let reason = session
+        .run_turn("go", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Completed);
+    assert_eq!(*calls.lock().unwrap(), 2);
+
+    let failure = provider.requests()[3]
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            ContentBlock::ToolResult {
+                tool_call_id,
+                is_error: true,
+                failure,
+                ..
+            } if tool_call_id == "c3" => failure.clone(),
+            _ => None,
+        })
+        .expect("conflict failure for rewritten repeat c3");
+    assert_eq!(failure.kind, ErrorKind::Conflict);
+    assert_eq!(failure.code.as_deref(), Some("repeated_failure_loop"));
+}
+
+struct OkTool;
+
+#[async_trait]
+impl Tool for OkTool {
+    fn name(&self) -> &str {
+        "ok_tool"
+    }
+    fn description(&self) -> &str {
+        "always returns identical output"
+    }
+    fn parameters(&self) -> Value {
+        json!({ "type": "object" })
+    }
+    async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text("same")
+    }
+}
+
+#[tokio::test]
+async fn loop_guard_non_error_threshold_zero_disables_escalation_for_non_errors() {
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_msg("c1", "ok_tool", json!({"x": 1})),
+        tool_call_msg("c2", "ok_tool", json!({"x": 1})),
+        tool_call_msg("c3", "ok_tool", json!({"x": 1})),
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let hooks = RuntimeHooks::new()
+        .with_tool(Arc::new(OkTool))
+        .with_loop_guard(
+            FailureLoopConfig::default()
+                .with_error_threshold(1)
+                .with_non_error_threshold(0)
+                .with_escalate_after(2)
+                .with_escalation(LoopEscalation::DenyToModel),
+        );
+    let mut session = env.start(bypass_config("m"), "m", Some(provider.clone()), hooks);
+    let reason = session
+        .run_turn("go", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Completed);
+    let c3_error = provider.requests()[3]
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .any(|b| matches!(b, ContentBlock::ToolResult { tool_call_id, is_error: true, .. } if tool_call_id == "c3"));
+    assert!(
+        !c3_error,
+        "non_error_threshold == 0 must disable non-error escalation"
+    );
 }
 
 #[tokio::test]

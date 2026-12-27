@@ -634,6 +634,27 @@
       ],
       "type": "string"
     },
+    "ErrorDisposition": {
+      "enum": [
+        "respond_to_model",
+        "retry_transient",
+        "compact_and_retry",
+        "ask_user",
+        "deny_action",
+        "abort_turn",
+        "host_only"
+      ],
+      "type": "string"
+    },
+    "ErrorVisibility": {
+      "enum": [
+        "model",
+        "user",
+        "both",
+        "audit_only"
+      ],
+      "type": "string"
+    },
     "ExecutionFrame": {
       "oneOf": [
         {
@@ -808,6 +829,125 @@
       "required": [
         "text",
         "level"
+      ],
+      "type": "object"
+    },
+    "FailureOrigin": {
+      "enum": [
+        "provider",
+        "tool",
+        "environment",
+        "harness",
+        "policy",
+        "session",
+        "extension",
+        "delegation",
+        "protocol",
+        "user"
+      ],
+      "type": "string"
+    },
+    "FailureRecord": {
+      "properties": {
+        "attempts": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "code": {
+          "type": "string"
+        },
+        "disposition": {
+          "$ref": "#/definitions/ErrorDisposition"
+        },
+        "hint": {
+          "type": "string"
+        },
+        "http_status": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "enum": [
+            "auth",
+            "permission",
+            "invalid_request",
+            "not_found",
+            "rate_limit",
+            "quota_exhausted",
+            "upstream",
+            "network",
+            "timeout",
+            "context_overflow",
+            "unsupported_media",
+            "tool_error",
+            "tool_timeout",
+            "tool_unavailable",
+            "compaction_thrashing",
+            "policy_unavailable",
+            "content_filtered",
+            "approval_timeout",
+            "user_rejected",
+            "suspension_expired",
+            "budget_exhausted",
+            "cancelled",
+            "conflict",
+            "config",
+            "session",
+            "internal"
+          ],
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/FailureOrigin"
+        },
+        "phase": {
+          "enum": [
+            "setup",
+            "transport",
+            "stream",
+            "tool",
+            "hook",
+            "middleware",
+            "compaction",
+            "policy",
+            "budget",
+            "session",
+            "protocol",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "provider_code": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "retry_after_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "side_effect": {
+          "$ref": "#/definitions/SideEffectState"
+        },
+        "visibility": {
+          "$ref": "#/definitions/ErrorVisibility"
+        }
+      },
+      "required": [
+        "origin",
+        "kind",
+        "retryable",
+        "disposition",
+        "side_effect",
+        "visibility",
+        "message"
       ],
       "type": "object"
     },
@@ -1084,6 +1224,10 @@
     },
     "LoomError": {
       "properties": {
+        "attempts": {
+          "minimum": 0,
+          "type": "integer"
+        },
         "details": {},
         "kind": {
           "enum": [
@@ -1092,6 +1236,7 @@
             "invalid_request",
             "not_found",
             "rate_limit",
+            "quota_exhausted",
             "upstream",
             "network",
             "timeout",
@@ -1099,6 +1244,14 @@
             "unsupported_media",
             "tool_error",
             "tool_timeout",
+            "tool_unavailable",
+            "compaction_thrashing",
+            "policy_unavailable",
+            "content_filtered",
+            "approval_timeout",
+            "user_rejected",
+            "suspension_expired",
+            "budget_exhausted",
             "cancelled",
             "conflict",
             "config",
@@ -1119,6 +1272,8 @@
             "hook",
             "middleware",
             "compaction",
+            "policy",
+            "budget",
             "session",
             "protocol",
             "unknown"
@@ -1126,6 +1281,9 @@
           "type": "string"
         },
         "provider_code": {
+          "type": "string"
+        },
+        "request_id": {
           "type": "string"
         },
         "retry_after_ms": {
@@ -2088,7 +2246,9 @@
             "is_error": {
               "type": "boolean"
             },
-            "result": {},
+            "result": {
+              "$ref": "#/definitions/ToolResult"
+            },
             "tool_call_id": {
               "type": "string"
             },
@@ -2492,6 +2652,9 @@
         "context": {
           "$ref": "#/definitions/ContextUsage"
         },
+        "last_error": {
+          "$ref": "#/definitions/FailureRecord"
+        },
         "metadata": {
           "type": "object"
         },
@@ -2652,6 +2815,15 @@
         "cache_creation_input_tokens"
       ],
       "type": "object"
+    },
+    "SideEffectState": {
+      "enum": [
+        "not_started",
+        "none",
+        "committed",
+        "unknown"
+      ],
+      "type": "string"
     },
     "Snapshot": {
       "properties": {
@@ -2913,6 +3085,137 @@
       },
       "required": [
         "name"
+      ],
+      "type": "object"
+    },
+    "ToolFailure": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "hint": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "auth",
+            "permission",
+            "invalid_request",
+            "not_found",
+            "rate_limit",
+            "quota_exhausted",
+            "upstream",
+            "network",
+            "timeout",
+            "context_overflow",
+            "unsupported_media",
+            "tool_error",
+            "tool_timeout",
+            "tool_unavailable",
+            "compaction_thrashing",
+            "policy_unavailable",
+            "content_filtered",
+            "approval_timeout",
+            "user_rejected",
+            "suspension_expired",
+            "budget_exhausted",
+            "cancelled",
+            "conflict",
+            "config",
+            "session",
+            "internal"
+          ],
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/FailureOrigin"
+        },
+        "phase": {
+          "enum": [
+            "setup",
+            "transport",
+            "stream",
+            "tool",
+            "hook",
+            "middleware",
+            "compaction",
+            "policy",
+            "budget",
+            "session",
+            "protocol",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "side_effect": {
+          "$ref": "#/definitions/SideEffectState"
+        }
+      },
+      "required": [
+        "origin",
+        "kind",
+        "retryable",
+        "side_effect"
+      ],
+      "type": "object"
+    },
+    "ToolResult": {
+      "properties": {
+        "content": {
+          "items": {},
+          "type": "array"
+        },
+        "error": {
+          "$ref": "#/definitions/LoomError"
+        },
+        "failure": {
+          "$ref": "#/definitions/ToolFailure"
+        },
+        "is_error": {
+          "type": "boolean"
+        },
+        "structured_output": {},
+        "synthetic": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "type": "object"
+    },
+    "ToolResultBlock": {
+      "properties": {
+        "content": {
+          "items": {},
+          "type": "array"
+        },
+        "failure": {
+          "$ref": "#/definitions/ToolFailure"
+        },
+        "is_error": {
+          "type": "boolean"
+        },
+        "synthetic": {
+          "type": "boolean"
+        },
+        "tool_call_id": {
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "type": {
+          "const": "tool_result"
+        }
+      },
+      "required": [
+        "type",
+        "tool_call_id",
+        "content"
       ],
       "type": "object"
     },
