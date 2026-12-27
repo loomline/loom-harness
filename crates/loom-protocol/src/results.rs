@@ -266,7 +266,7 @@ pub struct CommandRunResult {
     /// Canonical descriptor of the command that ran, when resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<CommandInfo>,
-    /// Effective client action for `output` (`display` or `submit_to_model`).
+    /// Effective client action for `output` (`display`, `submit_to_model`, or `silent`).
     #[serde(default)]
     pub output_action: CommandOutputAction,
 }
