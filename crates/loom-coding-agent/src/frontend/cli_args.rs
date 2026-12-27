@@ -315,7 +315,10 @@ const SLASH_COMMAND_HELP: &[(&str, &str)] = &[
         "/continue [note]",
         "Continue a paused or interrupted session",
     ),
-    ("/mode [name]", "Show or set the permission mode"),
+    (
+        "/mode [default|auto|turbo|request-review|dont-ask]",
+        "Show or set the permission mode",
+    ),
     ("/thinking [level]", "Show or set the thinking level"),
     (
         "/attach <path>",

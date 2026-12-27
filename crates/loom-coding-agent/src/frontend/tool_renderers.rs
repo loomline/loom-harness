@@ -388,16 +388,15 @@ fn strip_subagent_display_framing(output: &str, expanded: bool) -> String {
 
     while let Some(first) = lines.first().copied() {
         let trimmed = first.trim();
-        if trimmed.is_empty() {
-            lines.remove(0);
-        } else if trimmed.starts_with(SUBAGENT_SESSION_PREFIX) {
+        if trimmed.starts_with(SUBAGENT_SESSION_PREFIX) {
             if session_line.is_none() {
                 session_line = Some(first);
             }
             lines.remove(0);
-        } else if trimmed.starts_with(UNTRUSTED_OPEN) && trimmed.ends_with(']') {
-            lines.remove(0);
-        } else if trimmed == UNTRUSTED_DISCLAIMER {
+        } else if trimmed.is_empty()
+            || (trimmed.starts_with(UNTRUSTED_OPEN) && trimmed.ends_with(']'))
+            || trimmed == UNTRUSTED_DISCLAIMER
+        {
             lines.remove(0);
         } else {
             break;
@@ -406,14 +405,12 @@ fn strip_subagent_display_framing(output: &str, expanded: bool) -> String {
 
     while let Some(last) = lines.last().copied() {
         let trimmed = last.trim();
-        if trimmed.is_empty() {
-            lines.pop();
-        } else if trimmed == UNTRUSTED_CLOSE {
-            lines.pop();
-        } else if trimmed.starts_with(SUBAGENT_SESSION_PREFIX) {
+        if trimmed.starts_with(SUBAGENT_SESSION_PREFIX) {
             if session_line.is_none() {
                 session_line = Some(last);
             }
+            lines.pop();
+        } else if trimmed.is_empty() || trimmed == UNTRUSTED_CLOSE {
             lines.pop();
         } else {
             break;
