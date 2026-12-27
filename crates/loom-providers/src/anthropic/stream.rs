@@ -165,8 +165,18 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
 
     match event_type {
         "message_start" => {
-            if let Some(usage) = value.get("message").and_then(|m| m.get("usage")) {
-                state.usage.apply(usage);
+            if let Some(message) = value.get("message") {
+                if let Some(model) = message
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                {
+                    state.model = model.to_string();
+                }
+                if let Some(usage) = message.get("usage") {
+                    state.usage.apply(usage);
+                }
             }
         }
         "content_block_start" => {
@@ -617,6 +627,30 @@ mod tests {
         assert!(matches!(
             events.as_slice(),
             [ModelEvent::Error(e)] if e.kind == ErrorKind::ContextOverflow && !e.retryable
+        ));
+    }
+
+    #[test]
+    fn message_start_model_overrides_request_model_in_terminal_message() {
+        let mut state = AnthropicState::new("anthropic".into(), "alias-sonnet".into());
+        let _ = handle_anthropic_payload(
+            r#"{"type":"message_start","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":10}}}"#,
+            &mut state,
+        );
+        let _ = handle_anthropic_payload(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}"#,
+            &mut state,
+        );
+        let _ = handle_anthropic_payload(
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            &mut state,
+        );
+        let (events, done) = handle_anthropic_payload(r#"{"type":"message_stop"}"#, &mut state);
+        assert!(done);
+        assert!(matches!(
+            events.last(),
+            Some(ModelEvent::Message(msg))
+                if msg.model.as_deref() == Some("claude-sonnet-4-5-20250929")
         ));
     }
 }

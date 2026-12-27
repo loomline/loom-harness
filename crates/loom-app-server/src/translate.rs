@@ -138,6 +138,8 @@ impl Translator {
         Some(ContextUsage {
             prompt_tokens: usage.prompt_tokens(),
             context_window,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
         })
     }
 
@@ -318,12 +320,28 @@ impl Translator {
                 trigger,
                 outcome,
                 error,
-            } => vec![SessionEvent::CompactionEnd {
-                trigger: trigger.clone(),
-                outcome: *outcome,
-                error: error.clone(),
-                context: None,
-            }],
+            } => {
+                // On successful compaction the pre-compaction usage no longer
+                // reflects the active context window; reset it so the UI does
+                // not keep displaying stale pre-compaction numbers.
+                let context = if *outcome == loom_core::CompactionOutcome::Compacted {
+                    self.last_usage = None;
+                    self.context_window.map(|context_window| ContextUsage {
+                        prompt_tokens: 0,
+                        context_window,
+                        cache_read_input_tokens: None,
+                        cache_creation_input_tokens: None,
+                    })
+                } else {
+                    None
+                };
+                vec![SessionEvent::CompactionEnd {
+                    trigger: trigger.clone(),
+                    outcome: *outcome,
+                    error: error.clone(),
+                    context,
+                }]
+            }
             AgentEvent::TurnEnd { turn } => {
                 self.turn_open = false;
                 self.user_phase = UserMessagePhase::HookInjected;

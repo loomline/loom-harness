@@ -110,21 +110,21 @@ fn list_view(
 
     let mut lines = Vec::new();
     let filter_label = "filter: ";
-    let filter_text = state.filter.display_text();
-    let filter_col = display_width(filter_label) + display_width(&filter_text);
+    let filter_label_width = display_width(filter_label);
+    let filter_text = sanitize_inline(&state.filter.display_text());
+    let (_, raw_col) = state.filter.cursor_position(usize::MAX);
+    let (shown, shown_cursor) = super::pickers::visible_input_window(
+        &filter_text,
+        raw_col,
+        width.saturating_sub(filter_label_width),
+    );
     lines.push(Line::from(vec![
         Span::styled(filter_label, theme.dim),
-        Span::styled(
-            truncate_with_ellipsis(
-                &filter_text,
-                width.saturating_sub(display_width(filter_label)),
-            ),
-            theme.base,
-        ),
+        Span::styled(shown, theme.base),
     ]));
     let cursor = Some(CursorSpec {
         row: 0,
-        col: filter_col.min(width.saturating_sub(1)),
+        col: (filter_label_width + shown_cursor).min(width.saturating_sub(1)),
     });
 
     let remaining = body_cap.saturating_sub(1);

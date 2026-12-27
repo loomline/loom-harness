@@ -82,4 +82,4 @@ pub use session::{
 };
 pub use store::{FileSessionStore, SessionStore, SessionSummary, validate_session_id};
 pub use tree::{SessionTree, SessionTreeNode, session_tree};
-pub use usage::{ModelUsageTotals, latest_usage, record_usage, usage_totals};
+pub use usage::{ModelUsageTotals, latest_usage, latest_usage_model, record_usage, usage_totals};

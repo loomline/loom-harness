@@ -395,6 +395,7 @@ fn results_roundtrip_and_wire_names() {
     info.context = Some(ContextUsage {
         prompt_tokens: 1200,
         context_window: 200_000,
+        ..Default::default()
     });
     info.metadata.insert("host".into(), json!("notes"));
     let snapshot = Snapshot {

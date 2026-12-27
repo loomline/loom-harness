@@ -12,6 +12,7 @@ fn context(prompt: u64, window: u64) -> ContextUsage {
     ContextUsage {
         prompt_tokens: prompt,
         context_window: window,
+        ..Default::default()
     }
 }
 

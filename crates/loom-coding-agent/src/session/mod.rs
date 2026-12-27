@@ -17,7 +17,7 @@ use crate::approval::{
     ApprovalRequest, ChannelPermissionBroker, ChannelUserInputBroker, UserInputRequest,
 };
 use crate::config::{self, Config, ResolvedModel};
-use crate::cost::{CostReport, cost_report_for};
+use crate::cost::{CostReport, cost_report_for_provider};
 use crate::host::CodingHostSession;
 use crate::mcp::McpServerStatus;
 use crate::subagent::SubagentNotifications;
@@ -256,7 +256,11 @@ impl CodingSession {
     /// Per-model token totals and estimated cost for the current session path.
     pub fn cost_report(&self) -> Result<CostReport, LoomError> {
         let session = self.load_session()?;
-        cost_report_for(self.host.session().model_catalog(), &session)
+        cost_report_for_provider(
+            self.host.session().model_catalog(),
+            Some(self.host.session().provider_name()),
+            &session,
+        )
     }
 
     pub fn permission_mode(&self) -> &PermissionMode {

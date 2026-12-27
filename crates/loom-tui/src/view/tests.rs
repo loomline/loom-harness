@@ -5,8 +5,8 @@ use ratatui::text::Span;
 use super::composer::{composer_window, compute_layout};
 use super::footer::{compose_footer, footer_line};
 use super::format::{
-    activity_label, compact_tokens, format_context_usage, format_cost, format_timestamp,
-    spans_width, spinner_frame, truncate_spans,
+    activity_label, compact_tokens, format_cache_hit, format_context_usage, format_cost,
+    format_timestamp, spans_width, spinner_frame, truncate_spans,
 };
 use super::modal::{modal_max_height, modal_rect, modal_width};
 use crate::app::{Activity, AppState, TabBarState, TabSummary};
@@ -72,6 +72,7 @@ fn context_usage_formats_tokens_and_percent() {
         format_context_usage(&ContextUsage {
             prompt_tokens: 40,
             context_window: 64_000,
+            ..Default::default()
         }),
         "ctx 40/64k 0%"
     );
@@ -79,6 +80,7 @@ fn context_usage_formats_tokens_and_percent() {
         format_context_usage(&ContextUsage {
             prompt_tokens: 100,
             context_window: 1_000,
+            ..Default::default()
         }),
         "ctx 100/1k 10%"
     );
@@ -86,6 +88,7 @@ fn context_usage_formats_tokens_and_percent() {
         format_context_usage(&ContextUsage {
             prompt_tokens: 12,
             context_window: 0,
+            ..Default::default()
         }),
         "ctx 12/0 0%"
     );
@@ -239,6 +242,7 @@ fn footer_line_combines_hint_status_and_activity_within_width() {
     state.context = Some(ContextUsage {
         prompt_tokens: 40,
         context_window: 64_000,
+        ..Default::default()
     });
     state.usage = Some(SessionUsageSummary {
         input_tokens: 10,
@@ -820,4 +824,85 @@ fn inline_approval_modal_populates_and_rebuilds_cached_args() {
         other => panic!("expected inline resize to rebuild cached_args, got {other:?}"),
     };
     assert_eq!(width_3, 42);
+}
+
+#[test]
+fn cache_hit_formats_only_when_reported_and_non_empty() {
+    assert_eq!(
+        format_cache_hit(&ContextUsage {
+            prompt_tokens: 1_000,
+            context_window: 200_000,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+        }),
+        None
+    );
+    assert_eq!(
+        format_cache_hit(&ContextUsage {
+            prompt_tokens: 0,
+            context_window: 200_000,
+            cache_read_input_tokens: Some(0),
+            cache_creation_input_tokens: None,
+        }),
+        None
+    );
+    assert_eq!(
+        format_cache_hit(&ContextUsage {
+            prompt_tokens: 1_000,
+            context_window: 200_000,
+            cache_read_input_tokens: Some(820),
+            cache_creation_input_tokens: Some(100),
+        })
+        .as_deref(),
+        Some("cache 82%")
+    );
+    assert_eq!(
+        format_cache_hit(&ContextUsage {
+            prompt_tokens: 1_000,
+            context_window: 200_000,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: Some(500),
+        })
+        .as_deref(),
+        Some("cache 0%")
+    );
+}
+
+#[test]
+fn footer_hides_session_id_when_disabled_and_separates_status_hint() {
+    let theme = Theme::dark();
+    let mut state = test_state();
+    state.show_session_id = false;
+    state.info.metadata.insert(
+        "footer".to_string(),
+        serde_json::json!(["~/w/loom-harness", "main*"]),
+    );
+    state.context = Some(ContextUsage {
+        prompt_tokens: 10_000,
+        context_window: 200_000,
+        cache_read_input_tokens: Some(8_000),
+        cache_creation_input_tokens: None,
+    });
+    state.pause_reason = Some("approval".to_string());
+    state.status_hint = Some("prompt queued".to_string());
+
+    let line = footer_line(&state, 160, &theme);
+    let text = spans_text(&line.spans);
+    assert!(text.contains("paused: approval · prompt queued"));
+    assert!(text.contains("~/w/loom-harness · main*"));
+    assert!(text.contains("ctx 10k/200k 5% · cache 80%"));
+    assert!(!text.contains("demo"));
+}
+
+#[test]
+fn visible_input_window_keeps_cursor_and_tail_in_view() {
+    let (shown, cursor) = super::pickers::visible_input_window("abcdefghij", 10, 6);
+    assert!(shown.starts_with('…'));
+    assert!(shown.ends_with('j'));
+    assert!(cursor < 6);
+
+    let (mid, mid_cursor) = super::pickers::visible_input_window("abcdefghij", 7, 6);
+    assert!(mid.starts_with('…'));
+    assert!(mid.ends_with('…'));
+    assert!(mid_cursor < 6);
 }

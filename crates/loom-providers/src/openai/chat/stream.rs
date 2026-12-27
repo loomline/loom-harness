@@ -52,6 +52,7 @@ pub(crate) struct OpenAiState {
     tool_call_by_position: BTreeMap<usize, usize>,
     stop_reason: Option<StopReason>,
     input_tokens: u64,
+    raw_prompt_tokens: Option<u64>,
     output_tokens: u64,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
@@ -317,6 +318,15 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
         ))];
     }
 
+    if let Some(model) = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        state.model = model.to_string();
+    }
+
     if let Some(usage) = value.get("usage").filter(|usage| usage.is_object()) {
         let prompt_details = usage.get("prompt_tokens_details");
         let cached = prompt_details
@@ -334,12 +344,16 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
             state.cache_creation_input_tokens = Some(cache_write);
         }
         if let Some(prompt_tokens) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+            state.raw_prompt_tokens = Some(state.raw_prompt_tokens.unwrap_or(0).max(prompt_tokens));
+        }
+        if let Some(prompt_tokens) = state.raw_prompt_tokens {
             // OpenAI's prompt_tokens includes cached and cache-write tokens;
             // normalize to the Anthropic-style exclusive convention so context
-            // and cost math add both back without double counting.
+            // and cost math add both back without double counting. Recompute
+            // from stored fields so split chunks do not double count.
             state.input_tokens = prompt_tokens
-                .saturating_sub(cached.unwrap_or(0))
-                .saturating_sub(cache_write.unwrap_or(0));
+                .saturating_sub(state.cache_read_input_tokens.unwrap_or(0))
+                .saturating_sub(state.cache_creation_input_tokens.unwrap_or(0));
         }
         if let Some(value) = usage.get("completion_tokens").and_then(Value::as_u64) {
             state.output_tokens = value;
@@ -516,5 +530,29 @@ mod tests {
             events.as_slice(),
             [ModelEvent::Error(e)] if e.kind == ErrorKind::Upstream && !e.retryable
         ));
+    }
+
+    #[test]
+    fn chunk_model_and_split_cache_usage_are_normalized() {
+        let mut state = OpenAiState::new("openai".into(), "proxy-alias".into(), true, None);
+        let _ = handle_openai_payload(
+            r#"{"model":"gpt-4.1-2025-04-14","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000}}"#,
+            &mut state,
+        );
+        let _ = handle_openai_payload(
+            r#"{"usage":{"prompt_tokens_details":{"cached_tokens":700,"cache_write_tokens":100},"completion_tokens":50}}"#,
+            &mut state,
+        );
+        let events = handle_openai_payload("[DONE]", &mut state);
+        let Some(ModelEvent::Message(msg)) = events.last() else {
+            panic!("expected terminal message");
+        };
+        assert_eq!(msg.model.as_deref(), Some("gpt-4.1-2025-04-14"));
+        let usage = msg.usage.expect("usage");
+        assert_eq!(usage.input_tokens, 200);
+        assert_eq!(usage.cache_read_input_tokens, Some(700));
+        assert_eq!(usage.cache_creation_input_tokens, Some(100));
+        assert_eq!(usage.prompt_tokens(), 1000);
+        assert_eq!(usage.output_tokens, 50);
     }
 }

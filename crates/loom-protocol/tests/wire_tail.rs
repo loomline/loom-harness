@@ -25,6 +25,7 @@ fn new_wire_shapes_roundtrip_and_omit_optional_fields() {
     info.context = Some(ContextUsage {
         prompt_tokens: 400,
         context_window: 100_000,
+        ..Default::default()
     });
     let state = SessionEvent::StateChanged { info };
     let value = serde_json::to_value(event_params(state.clone())).unwrap();
@@ -54,6 +55,7 @@ fn new_wire_shapes_roundtrip_and_omit_optional_fields() {
         context: Some(ContextUsage {
             prompt_tokens: 12,
             context_window: 24,
+            ..Default::default()
         }),
     }))
     .unwrap();

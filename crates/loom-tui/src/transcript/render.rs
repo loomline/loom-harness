@@ -354,7 +354,7 @@ fn render_tool_lines_with_slots(
         if let Some(meta) = metadata_lines(fields.is_error, fields.duration_ms, theme, inner) {
             rendered.extend(meta);
         }
-    } else {
+    } else if view.output.is_some() {
         rendered.extend(renderer.render_output(&view, expanded, theme, inner));
     }
 

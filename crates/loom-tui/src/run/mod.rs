@@ -89,6 +89,10 @@ pub struct RunOptions {
     pub vim: VimSettings,
     /// Mouse capture and copy-on-select settings (`[ui] mouse` / `copy_on_select`).
     pub mouse: MouseSettings,
+    /// Whether the footer renders the default session id/name prefix.
+    /// Hosts supplying their own workspace/context prefix via metadata or
+    /// descriptors can disable this.
+    pub show_session_id: bool,
     /// Host tool renderer registry applied to every tab.
     pub tool_renderers: ToolRendererRegistry,
     /// Host transcript item renderer registry applied to every tab.
@@ -112,6 +116,7 @@ impl RunOptions {
             keymap: default_keymap(),
             vim: VimSettings::default(),
             mouse: MouseSettings::default(),
+            show_session_id: true,
             tool_renderers: ToolRendererRegistry::new(),
             item_renderers: TranscriptItemRendererRegistry::new(),
             markdown_transforms: MarkdownTransformPipeline::new(),
@@ -169,6 +174,12 @@ impl RunOptions {
     /// Set resolved mouse capture and copy-on-select settings.
     pub fn with_mouse(mut self, mouse: MouseSettings) -> Self {
         self.mouse = mouse;
+        self
+    }
+
+    /// Control whether the footer renders the default session id/name prefix.
+    pub fn with_show_session_id(mut self, show: bool) -> Self {
+        self.show_session_id = show;
         self
     }
 
@@ -292,6 +303,7 @@ pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
     state.set_keymap(options.keymap.clone());
     state.set_vim_settings(options.vim.clone());
     state.set_mouse_settings(options.mouse);
+    state.show_session_id = options.show_session_id;
     state.set_tool_renderers(options.tool_renderers.clone());
     state.set_item_renderers(options.item_renderers.clone());
     state.set_markdown_transforms(options.markdown_transforms.clone());

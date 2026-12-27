@@ -71,7 +71,7 @@ fn top_row(width: usize, title: Option<&Line<'static>>, border_style: Style) -> 
             }
             let piece = truncate_to_width(span.content.as_ref(), inner_width - used);
             if piece.is_empty() {
-                continue;
+                break;
             }
             used += display_width(piece);
             spans.push(Span::styled(
@@ -137,7 +137,7 @@ fn clipped_spans(line: &Line<'static>, width: usize) -> Vec<Span<'static>> {
         }
         let piece = truncate_to_width(span.content.as_ref(), width - used);
         if piece.is_empty() {
-            continue;
+            break;
         }
         used += display_width(piece);
         spans.push(Span::styled(

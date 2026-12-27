@@ -202,6 +202,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
             info.context = Some(ContextUsage {
                 prompt_tokens: 10,
                 context_window: 1000,
+                ..Default::default()
             });
             info
         },

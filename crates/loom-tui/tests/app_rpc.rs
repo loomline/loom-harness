@@ -215,6 +215,7 @@ fn refreshed_keeps_transcript_and_updates_metadata() {
     snap.info.context = Some(loom_app_client::ContextUsage {
         prompt_tokens: 900,
         context_window: 4000,
+        ..Default::default()
     });
     snap.usage = None;
     snap.messages = vec![entry("new", user_message("not shown"))];

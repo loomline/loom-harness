@@ -9,8 +9,8 @@ use crate::theme::Theme;
 use crate::width::truncate_with_ellipsis;
 
 use super::format::{
-    activity_label, format_context_usage, format_cost, sanitize_inline, spans_width, spinner_frame,
-    truncate_spans,
+    activity_label, format_cache_hit, format_context_usage, format_cost, sanitize_inline,
+    spans_width, spinner_frame, truncate_spans,
 };
 
 /// Build the footer line for the current state, fitting exactly `width` cells.
@@ -71,10 +71,12 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
         let hint = sanitize_inline(hint);
         let hint = hint.trim();
         if !hint.is_empty() {
-            spans.push(Span::styled(hint.to_string(), theme.warning));
+            push_segment(&mut spans, hint, theme.warning, theme);
         }
     }
-    push_segment(&mut spans, &session_label(state), theme.footer, theme);
+    if state.show_session_id {
+        push_segment(&mut spans, &session_label(state), theme.footer, theme);
+    }
     for text in footer_metadata(state) {
         push_segment(&mut spans, &text, theme.footer, theme);
     }
@@ -120,6 +122,9 @@ pub(crate) fn footer_right_spans(state: &AppState, theme: &Theme) -> Vec<Span<'s
             theme.footer,
             theme,
         );
+        if let Some(cache) = format_cache_hit(context) {
+            push_segment(&mut spans, &cache, theme.footer, theme);
+        }
     }
     if let Some(cost) = state.usage.as_ref().and_then(|usage| usage.cost_usd) {
         push_segment(&mut spans, &format_cost(cost), theme.footer, theme);

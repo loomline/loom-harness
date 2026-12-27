@@ -81,6 +81,7 @@ pub fn snapshot_with(messages: Vec<SnapshotMessage>) -> Snapshot {
             info.context = Some(ContextUsage {
                 prompt_tokens: 100,
                 context_window: 1000,
+                ..Default::default()
             });
             info
         },

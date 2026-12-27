@@ -68,6 +68,29 @@ pub fn latest_usage(session: &Session) -> Result<Option<Usage>, LoomError> {
     Ok(latest)
 }
 
+/// Latest response model recorded in a `Usage` entry after the most recent
+/// `ModelChange` on the current path, if any.
+///
+/// Resetting at `ModelChange` ensures switching to a different model stops
+/// reporting the previous model's response identifier until the new model
+/// produces a response.
+pub fn latest_usage_model(session: &Session) -> Result<Option<String>, LoomError> {
+    let path = session.current_path()?;
+    let mut latest = None;
+    for entry in path {
+        match &entry.kind {
+            EntryKind::ModelChange { .. } => latest = None,
+            EntryKind::Usage { model, .. } => {
+                if let Some(model) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                    latest = Some(model.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(latest)
+}
+
 /// Append a usage observation at the session's current leaf.
 pub fn record_usage(
     store: &dyn SessionStore,

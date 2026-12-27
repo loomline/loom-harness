@@ -644,13 +644,16 @@ impl AppState {
         self.set_themes(snapshot.themes.clone());
         let renderers = self.transcript.tool_renderers().clone();
         let item_renderers = self.transcript.item_renderers().clone();
+        let markdown_transforms = self.transcript.markdown_transforms().clone();
         self.transcript = crate::transcript::Transcript::from_snapshot_with_renderers(
             snapshot,
             item_renderers,
             self.ui_render_descriptors.clone(),
         )
-        .with_tool_renderers(renderers);
+        .with_tool_renderers(renderers)
+        .with_markdown_transforms(markdown_transforms);
         self.side_panel = None;
+        self.status_hint = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
@@ -742,12 +745,14 @@ impl AppState {
         self.set_themes(snapshot.themes.clone());
         let renderers = self.transcript.tool_renderers().clone();
         let item_renderers = self.transcript.item_renderers().clone();
+        let markdown_transforms = self.transcript.markdown_transforms().clone();
         self.transcript = crate::transcript::Transcript::from_snapshot_with_renderers(
             snapshot,
             item_renderers,
             self.ui_render_descriptors.clone(),
         )
-        .with_tool_renderers(renderers);
+        .with_tool_renderers(renderers)
+        .with_markdown_transforms(markdown_transforms);
         if let Some((top, width, height, unseen)) = saved_scroll {
             self.transcript
                 .restore_scroll_offset(top, width, height, unseen);
@@ -825,12 +830,14 @@ impl AppState {
         self.set_themes(snapshot.themes.clone());
         let renderers = self.transcript.tool_renderers().clone();
         let item_renderers = self.transcript.item_renderers().clone();
+        let markdown_transforms = self.transcript.markdown_transforms().clone();
         self.transcript = crate::transcript::Transcript::from_snapshot_with_renderers(
             snapshot,
             item_renderers,
             self.ui_render_descriptors.clone(),
         )
-        .with_tool_renderers(renderers);
+        .with_tool_renderers(renderers)
+        .with_markdown_transforms(markdown_transforms);
         self.side_panel = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();

@@ -391,6 +391,14 @@ fn finalize_responses(
     event_incomplete: bool,
     state: &mut ResponsesState,
 ) -> (Vec<ModelEvent>, bool) {
+    if let Some(model) = response
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        state.model = model.to_string();
+    }
     let usage = responses_usage(response.get("usage"));
     let status = response.get("status").and_then(Value::as_str);
     if status == Some("failed") {
@@ -639,5 +647,20 @@ mod tests {
             [ModelEvent::Error(e)] if e.kind == ErrorKind::Upstream && e.retryable
         ));
         assert!(bad.missing_termination().retryable);
+    }
+
+    #[test]
+    fn response_model_overrides_request_model_in_terminal_message() {
+        let mut state = ResponsesState::new("openai-responses".into(), "proxy-alias".into());
+        let (events, done) = handle_responses_payload(
+            r#"{"type":"response.completed","response":{"model":"gpt-4.1-2025-04-14","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":2}}}"#,
+            &mut state,
+        );
+        assert!(done);
+        assert!(matches!(
+            events.last(),
+            Some(ModelEvent::Message(msg))
+                if msg.model.as_deref() == Some("gpt-4.1-2025-04-14")
+        ));
     }
 }

@@ -482,7 +482,9 @@ mod context_usage_tests {
             context,
             Some(ContextUsage {
                 prompt_tokens: 110,
-                context_window: 1000
+                context_window: 1000,
+                cache_read_input_tokens: Some(10),
+                cache_creation_input_tokens: None,
             })
         );
         translator.translate(&AgentEvent::TurnEnd { turn: 0 });
@@ -497,7 +499,9 @@ mod context_usage_tests {
             context,
             Some(ContextUsage {
                 prompt_tokens: 110,
-                context_window: 1000
+                context_window: 1000,
+                cache_read_input_tokens: Some(10),
+                cache_creation_input_tokens: None,
             })
         );
     }

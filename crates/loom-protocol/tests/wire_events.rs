@@ -95,6 +95,7 @@ fn every_session_event_variant_roundtrips_with_wire_type_name() {
                 context: Some(ContextUsage {
                     prompt_tokens: 50,
                     context_window: 200_000,
+                    ..Default::default()
                 }),
             },
             "turn_end",
@@ -124,6 +125,7 @@ fn every_session_event_variant_roundtrips_with_wire_type_name() {
                 context: Some(ContextUsage {
                     prompt_tokens: 50,
                     context_window: 200_000,
+                    ..Default::default()
                 }),
             },
             "message_end",

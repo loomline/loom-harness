@@ -286,14 +286,14 @@ fn input_view(state: &BoardModalState, width: usize, _body_cap: usize, theme: &T
         BoardModalMode::FilterMention => ("Filter by mention", "mention: @"),
         _ => ("Board", "> "),
     };
-    let text = state.input.display_text();
-    let col = display_width(prompt) + display_width(&text);
+    let prompt_width = display_width(prompt);
+    let text = super::format::sanitize_inline(&state.input.display_text());
+    let (_, raw_col) = state.input.cursor_position(usize::MAX);
+    let (shown, shown_cursor) =
+        super::pickers::visible_input_window(&text, raw_col, width.saturating_sub(prompt_width));
     let lines = vec![Line::from(vec![
         Span::styled(prompt, theme.dim),
-        Span::styled(
-            truncate_with_ellipsis(&text, width.saturating_sub(display_width(prompt))),
-            theme.base,
-        ),
+        Span::styled(shown, theme.base),
     ])];
     ModalView {
         title: title.to_string(),
@@ -301,7 +301,7 @@ fn input_view(state: &BoardModalState, width: usize, _body_cap: usize, theme: &T
         hints: HINTS_INPUT,
         cursor: Some(CursorSpec {
             row: 0,
-            col: col.min(width.saturating_sub(1)),
+            col: (prompt_width + shown_cursor).min(width.saturating_sub(1)),
         }),
     }
 }

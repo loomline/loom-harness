@@ -195,6 +195,8 @@ pub struct AppState {
     pub viewport_height: usize,
     /// Active terminal display mode.
     pub terminal_mode: TerminalMode,
+    /// Whether the footer renders the default session id/name prefix.
+    pub show_session_id: bool,
     /// Last observed terminal focus state from focus reporting events.
     pub focus: FocusState,
     /// Notification settings used by the trigger/dedupe policy.
@@ -294,6 +296,7 @@ impl AppState {
             selection: TranscriptSelection::new(),
             select_mode: SelectModeState::default(),
             mouse_settings: MouseSettings::default(),
+            show_session_id: true,
             history_cursor: snapshot.history_cursor.clone(),
             history_loading: false,
             search_resume: None,

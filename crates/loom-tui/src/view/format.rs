@@ -58,6 +58,24 @@ pub(crate) fn format_context_usage(context: &ContextUsage) -> String {
     )
 }
 
+/// Render prompt cache hit ratio as `cache <percent>%` when the provider
+/// reported cache token counters and `prompt_tokens > 0`.
+pub(crate) fn format_cache_hit(context: &ContextUsage) -> Option<String> {
+    if context.prompt_tokens == 0 {
+        return None;
+    }
+    if context.cache_read_input_tokens.is_none() && context.cache_creation_input_tokens.is_none() {
+        return None;
+    }
+    let cache_read = context.cache_read_input_tokens.unwrap_or(0);
+    let percent = cache_read
+        .saturating_mul(100)
+        .checked_div(context.prompt_tokens)
+        .unwrap_or(0)
+        .min(100);
+    Some(format!("cache {percent}%"))
+}
+
 /// Render an estimated USD cost with four decimals.
 pub(crate) fn format_cost(cost: f64) -> String {
     if !cost.is_finite() {

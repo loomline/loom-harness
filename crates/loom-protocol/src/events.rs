@@ -119,6 +119,10 @@ pub struct ContextUsage {
     pub prompt_tokens: u64,
     #[serde(default)]
     pub context_window: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u64>,
 }
 
 /// Model-visible session metadata reported in snapshots and `state_changed`

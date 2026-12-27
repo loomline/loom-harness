@@ -23,8 +23,9 @@ pub struct CostReport {
     pub priced: bool,
 }
 
-pub(crate) fn cost_report_for(
+pub(crate) fn cost_report_for_provider(
     catalog: &ModelCatalog,
+    provider: Option<&str>,
     session: &Session,
 ) -> Result<CostReport, LoomError> {
     let totals = usage_totals(session)?;
@@ -42,7 +43,11 @@ pub(crate) fn cost_report_for(
         let cost_usd = total
             .model
             .as_deref()
-            .and_then(|model| catalog.get(model))
+            .and_then(|model| {
+                provider
+                    .and_then(|provider| catalog.get_for_provider(provider, model))
+                    .or_else(|| catalog.get(model))
+            })
             .and_then(|info| info.effective_capabilities().estimate_cost(&usage));
         if let Some(cost) = cost_usd {
             total_usd += cost;

@@ -66,12 +66,14 @@ pub(crate) fn compose_inline_live(
     let composer_lines = composer_render.lines.len();
     let header_line =
         super::ui_descriptors::slot_line(state, UiSlot::Header, width as usize, theme);
+    let capsule_line = super::subsessions::status_capsule_line(state, width as usize, theme);
     let widget_line =
         super::ui_descriptors::slot_line(state, UiSlot::Widget, width as usize, theme);
     let status_line =
         super::ui_descriptors::slot_line(state, UiSlot::Status, width as usize, theme);
     let toast_line = super::ui_descriptors::slot_line(state, UiSlot::Toast, width as usize, theme);
     let descriptor_rows = u16::from(header_line.is_some())
+        + u16::from(capsule_line.is_some())
         + u16::from(widget_line.is_some())
         + u16::from(status_line.is_some())
         + u16::from(toast_line.is_some());
@@ -156,6 +158,14 @@ pub(crate) fn compose_inline_live(
     Block::default().style(theme.base).render(area, &mut buffer);
     let mut descriptor_top = 0u16;
     if let Some(line) = header_line
+        && descriptor_top < live_height
+    {
+        Paragraph::new(vec![line])
+            .style(theme.base)
+            .render(Rect::new(0, descriptor_top, width, 1), &mut buffer);
+        descriptor_top += 1;
+    }
+    if let Some(line) = capsule_line
         && descriptor_top < live_height
     {
         Paragraph::new(vec![line])

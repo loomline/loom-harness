@@ -39,23 +39,83 @@ fn single_line_input(
     let prefix = sanitize_inline(prefix);
     let prefix_width = display_width(&prefix);
     let text = sanitize_inline(&composer.display_text());
-    let shown = if prefix_width >= width {
-        String::new()
-    } else {
-        truncate_with_ellipsis(&text, width - prefix_width)
-    };
+    let (_, raw_col) = composer.cursor_position(usize::MAX);
+    let input_width = width.saturating_sub(prefix_width);
+    let (shown, shown_cursor) = visible_input_window(&text, raw_col, input_width);
     let spans = vec![
         Span::styled(prefix, theme.dim),
         Span::styled(shown, theme.base),
     ];
     let line = Line::from(truncate_spans(&spans, width));
-    let (_, raw_col) = composer.cursor_position(usize::MAX);
     let cursor_col = if width == 0 {
         0
     } else {
-        (prefix_width + raw_col).min(width - 1)
+        (prefix_width + shown_cursor).min(width - 1)
     };
     (line, cursor_col)
+}
+
+/// Slice a single-line input horizontally around `cursor_col` (in display
+/// cells) so newly typed text and the cursor remain visible inside `width`.
+pub(crate) fn visible_input_window(text: &str, cursor_col: usize, width: usize) -> (String, usize) {
+    if width == 0 {
+        return (String::new(), 0);
+    }
+    let total = display_width(text);
+    if total <= width {
+        return (text.to_string(), cursor_col.min(total));
+    }
+    let clamped_cursor = cursor_col.min(total);
+    let mut start_col = if clamped_cursor >= width {
+        clamped_cursor - width + 1
+    } else {
+        0
+    };
+    // Avoid leaving blank space on the right when cursor is near the end.
+    let max_start = total.saturating_sub(width);
+    if start_col > max_start {
+        start_col = max_start;
+    }
+    let has_left = start_col > 0;
+    let has_right = start_col + width < total;
+    let left_reserve = usize::from(has_left && width > 1);
+    let right_reserve = usize::from(has_right && width > 1 + left_reserve);
+    let content_start = start_col + left_reserve;
+    let content_budget = width.saturating_sub(left_reserve + right_reserve);
+
+    let mut out = String::new();
+    if left_reserve > 0 {
+        out.push('…');
+    }
+    let mut col = 0usize;
+    let mut used = 0usize;
+    let mut cursor_out = left_reserve;
+    let mut cursor_placed = false;
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let cw = display_width(ch.encode_utf8(&mut buf));
+        if col < content_start {
+            col += cw;
+            continue;
+        }
+        if !cursor_placed && col >= clamped_cursor {
+            cursor_out = left_reserve + used;
+            cursor_placed = true;
+        }
+        if used + cw > content_budget {
+            break;
+        }
+        out.push(ch);
+        col += cw;
+        used += cw;
+    }
+    if !cursor_placed {
+        cursor_out = left_reserve + used;
+    }
+    if right_reserve > 0 {
+        out.push('…');
+    }
+    (out, cursor_out.min(width - 1))
 }
 
 fn placeholder_line(text: &str, width: usize, theme: &Theme) -> Line<'static> {

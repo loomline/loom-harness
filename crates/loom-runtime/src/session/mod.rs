@@ -108,6 +108,8 @@ pub use steer::{DeliveredSteer, SteerHandle, SteerOrigin, SteerRouter};
 pub struct ContextUsage {
     pub prompt_tokens: u64,
     pub context_window: u64,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
 }
 
 /// Model, permission, and context summary for a session.
@@ -1010,7 +1012,16 @@ impl RuntimeSession {
         Ok(Some(ContextUsage {
             prompt_tokens: usage.prompt_tokens(),
             context_window: self.resolved.info.effective.context_window as u64,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
         }))
+    }
+
+    /// Last non-empty model identifier reported by the provider after the most
+    /// recent model switch on the active session path, if any.
+    pub fn latest_response_model(&self) -> Result<Option<String>, LoomError> {
+        let session = self.load_session()?;
+        loom_session::latest_usage_model(&session)
     }
 
     pub fn status(&self) -> Result<SessionStatus, LoomError> {

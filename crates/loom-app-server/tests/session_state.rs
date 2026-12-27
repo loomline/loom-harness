@@ -57,6 +57,7 @@ async fn snapshot_seeds_info_with_store_name_and_backend_context() {
     env.set_context_usage(Some(ContextUsage {
         prompt_tokens: 321,
         context_window: 10,
+        ..Default::default()
     }));
     let store = env.store();
     let session = store.create().expect("create session");
@@ -397,6 +398,7 @@ async fn message_and_turn_end_events_carry_context_from_usage_and_window() {
     let expected = Some(ContextUsage {
         prompt_tokens: 10,
         context_window: 1000,
+        ..Default::default()
     });
     assert_eq!(assistant_end, expected);
     let turn_end = events
@@ -416,6 +418,7 @@ async fn compaction_resets_context_when_backend_reports_none() {
     env.set_context_usage(Some(ContextUsage {
         prompt_tokens: 500,
         context_window: 1000,
+        ..Default::default()
     }));
     let (mut client, _handle) = spawn_server(&env);
     client.initialize().await;
@@ -447,6 +450,7 @@ async fn compaction_resets_context_when_backend_reports_none() {
     env.set_context_usage(Some(ContextUsage {
         prompt_tokens: 25,
         context_window: 1000,
+        ..Default::default()
     }));
     env.push_compact(Ok(true));
     client
@@ -462,6 +466,7 @@ async fn compaction_resets_context_when_backend_reports_none() {
                 Some(ContextUsage {
                     prompt_tokens: 25,
                     context_window: 1000,
+                    ..Default::default()
                 })
             );
         }

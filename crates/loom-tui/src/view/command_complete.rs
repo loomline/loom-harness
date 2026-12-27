@@ -73,7 +73,7 @@ pub(crate) fn compose_command_complete_palette(
         }
     }
     let title = Line::from(Span::styled(
-        format!("/{}", state.command_completion.command()),
+        format!("/{}", sanitize_inline(state.command_completion.command())),
         theme.accent,
     ));
     let lines = framed_box(rect, Some(&title), theme.border, &inner_lines);

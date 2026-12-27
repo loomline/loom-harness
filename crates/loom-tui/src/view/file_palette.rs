@@ -255,8 +255,44 @@ fn path_spans(
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut run = String::new();
     let mut run_marked = false;
-    for (char, is_marked) in chars.into_iter().zip(marked) {
-        if char.is_control() {
+    let mut in_csi = false;
+    let mut in_osc = false;
+    let mut osc_escape = false;
+    let mut iter = chars.into_iter().zip(marked).peekable();
+    while let Some((char, is_marked)) = iter.next() {
+        if in_osc {
+            if (osc_escape && char == '\\') || char == '\x07' {
+                in_osc = false;
+                osc_escape = false;
+            } else {
+                osc_escape = char == '\x1b';
+            }
+            continue;
+        }
+        if in_csi {
+            if ('@'..='~').contains(&char) {
+                in_csi = false;
+            }
+            continue;
+        }
+        if char == '\x1b' {
+            match iter.peek().map(|(next, _)| *next) {
+                Some('[') => {
+                    let _ = iter.next();
+                    in_csi = true;
+                }
+                Some(']') => {
+                    let _ = iter.next();
+                    in_osc = true;
+                    osc_escape = false;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let mut buf = [0u8; 4];
+        let cleaned = sanitize_inline(char.encode_utf8(&mut buf));
+        if cleaned.is_empty() {
             continue;
         }
         if !run.is_empty() && is_marked != run_marked {
@@ -264,7 +300,7 @@ fn path_spans(
             spans.push(Span::styled(std::mem::take(&mut run), style));
         }
         run_marked = is_marked;
-        run.push(char);
+        run.push_str(&cleaned);
     }
     if !run.is_empty() {
         let style = if run_marked { highlighted } else { normal };

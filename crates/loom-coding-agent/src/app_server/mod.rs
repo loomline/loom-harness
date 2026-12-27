@@ -2,6 +2,7 @@ mod child_backend;
 mod collab;
 mod profile;
 mod registry;
+mod status;
 mod triggers;
 
 use std::path::PathBuf;
@@ -49,6 +50,7 @@ use crate::subagent::child_metadata;
 pub struct CodingSessionBackend {
     session: CodingSession,
     last_host_descriptors: Vec<UiDescriptor>,
+    footer_status: status::FooterStatusCache,
     registry: Option<SubagentHostRegistry>,
     running: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
@@ -72,7 +74,14 @@ fn host_descriptor(id: &str, text: String) -> UiDescriptor {
 fn host_ui_descriptors(session: &CodingSession) -> Vec<UiDescriptor> {
     let info = session.runtime_backend().session_info();
     let mut descriptors = Vec::new();
-    if let Some(model) = info.model {
+    let response_model = info
+        .metadata
+        .get("response_model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string);
+    if let Some(model) = response_model.or(info.model) {
         descriptors.push(host_descriptor("model", model));
     }
     if let Some(mode) = info.permission_mode {
@@ -123,6 +132,7 @@ impl CodingSessionBackend {
         Self {
             session,
             last_host_descriptors,
+            footer_status: status::FooterStatusCache::default(),
             registry: None,
             running: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
@@ -295,6 +305,18 @@ impl SessionBackend for CodingSessionBackend {
 
     fn session_info(&self) -> SessionInfo {
         let mut info = self.session.runtime_backend().session_info();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let workspace = self.session.workspace();
+        let mut footer_items = vec![status::format_workspace_label(
+            workspace,
+            home.as_deref(),
+            status::MAX_WORKSPACE_LABEL_CHARS,
+        )];
+        if let Some(git) = self.footer_status.git_label(workspace) {
+            footer_items.push(git);
+        }
+        info.metadata
+            .insert("footer".to_string(), json!(footer_items));
         info.metadata.insert(
             "thinking_levels".to_string(),
             json!(crate::commands::THINKING_LEVELS),

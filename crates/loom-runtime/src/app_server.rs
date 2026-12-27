@@ -513,6 +513,12 @@ impl SessionBackend for RuntimeSessionBackend {
         info.provider = Some(self.session.provider_name().to_string());
         info.permission_mode = Some(self.session.permission_mode().as_str().to_string());
         info.thinking_level = self.session.thinking_level().map(str::to_string);
+        if let Some(response_model) = self.session.latest_response_model().ok().flatten() {
+            info.metadata.insert(
+                "response_model".to_string(),
+                serde_json::Value::String(response_model),
+            );
+        }
         let diagnostics = self.session.protocol_resource_diagnostics();
         if !diagnostics.is_empty()
             && let Ok(value) = serde_json::to_value(diagnostics)
@@ -532,6 +538,8 @@ impl SessionBackend for RuntimeSessionBackend {
         Some(ContextUsage {
             prompt_tokens: usage.prompt_tokens,
             context_window: usage.context_window,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
         })
     }
 

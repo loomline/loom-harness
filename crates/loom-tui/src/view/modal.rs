@@ -734,25 +734,19 @@ fn scrollable_lines(
         return Vec::new();
     }
     let cleaned = sanitize_text(text);
-    let groups: Vec<Vec<String>> = cleaned
+    let rows: Vec<String> = cleaned
         .split('\n')
-        .map(|line| wrap_text(line, width.max(1)))
+        .flat_map(|line| wrap_text(line, width.max(1)))
         .collect();
-    let start = if groups.is_empty() {
-        0
-    } else {
-        scroll.min(groups.len() - 1)
-    };
-    let mut out = Vec::new();
-    'outer: for group in groups.iter().skip(start) {
-        for row in group {
-            if out.len() >= limit {
-                break 'outer;
-            }
-            out.push(line_with_style(row.clone(), style));
-        }
+    if rows.is_empty() {
+        return Vec::new();
     }
-    out
+    let start = scroll.min(rows.len() - 1);
+    rows.into_iter()
+        .skip(start)
+        .take(limit)
+        .map(|row| line_with_style(row, style))
+        .collect()
 }
 
 fn info_view(

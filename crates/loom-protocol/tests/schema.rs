@@ -362,6 +362,7 @@ fn snapshot_sample_matches_definition() {
     info.context = Some(ContextUsage {
         prompt_tokens: 10,
         context_window: 100,
+        ..Default::default()
     });
     info.metadata.insert("app".to_string(), json!("demo"));
     let snapshot = Snapshot {
