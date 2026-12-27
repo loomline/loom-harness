@@ -18,6 +18,7 @@ pub(crate) struct FrameLayout {
     pub transcript: Rect,
     pub attachments: Option<Rect>,
     pub composer: Option<Rect>,
+    pub agent_strip: Option<Rect>,
     pub footer: Option<Rect>,
 }
 
@@ -32,15 +33,16 @@ pub(crate) fn compute_layout(
     has_attachments: bool,
     composer_lines: usize,
 ) -> FrameLayout {
-    compute_layout_with_tab_bar(area, has_attachments, composer_lines, false)
+    compute_layout_full(area, has_attachments, composer_lines, false, 0)
 }
 
-/// Split the frame while reserving the top row for a tab bar when present.
-pub(crate) fn compute_layout_with_tab_bar(
+/// Split the frame while reserving optional tab bar and bottom agent strip rows.
+pub(crate) fn compute_layout_full(
     area: Rect,
     has_attachments: bool,
     composer_lines: usize,
     has_tab_bar: bool,
+    agent_strip_rows: usize,
 ) -> FrameLayout {
     let empty = Rect::new(area.x, area.y, 0, 0);
     if area.width == 0 || area.height == 0 {
@@ -49,6 +51,7 @@ pub(crate) fn compute_layout_with_tab_bar(
             transcript: empty,
             attachments: None,
             composer: None,
+            agent_strip: None,
             footer: None,
         };
     }
@@ -67,12 +70,22 @@ pub(crate) fn compute_layout_with_tab_bar(
             transcript: Rect::new(content.x, content.y, content.width, 0),
             attachments: None,
             composer: None,
+            agent_strip: None,
             footer: None,
         };
     }
 
     let footer = Rect::new(content.x, content.y + content.height - 1, content.width, 1);
     let mut bottom = content.y + content.height - 1;
+
+    let available_for_strip = bottom.saturating_sub(content.y) as usize;
+    let strip_height = agent_strip_rows.min(available_for_strip) as u16;
+    let agent_strip = if strip_height > 0 {
+        bottom -= strip_height;
+        Some(Rect::new(content.x, bottom, content.width, strip_height))
+    } else {
+        None
+    };
 
     let attachments = if has_attachments && bottom > content.y {
         bottom -= 1;
@@ -93,6 +106,7 @@ pub(crate) fn compute_layout_with_tab_bar(
             transcript: Rect::new(content.x, content.y, content.width, available),
             attachments,
             composer: None,
+            agent_strip,
             footer: Some(footer),
         };
     }
@@ -113,6 +127,7 @@ pub(crate) fn compute_layout_with_tab_bar(
             content.width,
             composer_height,
         )),
+        agent_strip,
         footer: Some(footer),
     }
 }

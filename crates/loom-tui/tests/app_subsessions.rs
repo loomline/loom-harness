@@ -163,9 +163,10 @@ fn subsession_updated_tracks_parent_children_and_flips_child_tab_read_only_on_ki
     assert_eq!(parent.subsessions.len(), 1);
     assert_eq!(parent.subsessions[0].state, SubsessionState::Running);
 
-    // Status capsule and transcript card both render without errors.
+    // Bottom vertical agent strip and transcript card both render without errors.
     let rendered = frame_text(&mut parent, 100, 20);
-    assert!(rendered.contains("1 running"), "{rendered}");
+    assert!(rendered.contains("main"), "{rendered}");
+    assert!(rendered.contains("running"), "{rendered}");
     assert!(rendered.contains("worker"), "{rendered}");
     assert!(rendered.contains("test-model"), "{rendered}");
     assert!(rendered.contains("12.4s"), "{rendered}");
@@ -836,4 +837,67 @@ fn child_session_event_rejects_mismatched_interaction_session_id_and_cross_child
     }));
     assert_eq!(state.child_pending_approvals_for("child-a"), 1);
     assert_eq!(state.child_pending_approvals_for("child-b"), 0);
+}
+
+#[test]
+fn bottom_vertical_agent_strip_scrolls_and_switches_with_keys_and_mouse() {
+    let mut state = state_with(&snapshot());
+    for (idx, (id, label, sub_state)) in [
+        ("child-1", "worker-1", SubsessionState::Running),
+        ("child-2", "worker-2", SubsessionState::Idle),
+        ("child-3", "worker-3", SubsessionState::Paused),
+        ("child-4", "worker-4", SubsessionState::Running),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state.handle_session_event(&event_params(
+            SESSION,
+            11 + idx as u64,
+            SessionEvent::SubsessionUpdated {
+                descriptor: descriptor(
+                    id,
+                    SESSION,
+                    label,
+                    sub_state,
+                    SubsessionPhase::Running,
+                    false,
+                ),
+            },
+        ));
+    }
+    assert!(state.agent_strip_visible());
+    assert_eq!(state.agent_strip_entries().len(), 5);
+    assert_eq!(state.agent_strip_rows(), 3);
+
+    // Pressing Down in an empty composer focuses the bottom vertical strip.
+    let _ = press(&mut state, key(KeyCode::Down));
+    assert!(state.agent_strip.focused);
+    assert_eq!(state.agent_strip.selected, 0);
+
+    // Move down past the 3-row viewport and verify scrolling keeps selection visible.
+    let _ = press(&mut state, key(KeyCode::Down));
+    let _ = press(&mut state, key(KeyCode::Down));
+    let _ = press(&mut state, key(KeyCode::Down));
+    assert_eq!(state.agent_strip.selected, 3);
+    assert_eq!(state.agent_strip.visible_range(5), (1, 4));
+    let rendered = frame_text(&mut state, 100, 20);
+    assert!(rendered.contains("worker-3"), "{rendered}");
+    assert!(rendered.contains("▸"), "{rendered}");
+
+    // Enter switches to the selected child session via OpenSessionInNewTab.
+    let effects = press(&mut state, key(KeyCode::Enter));
+    assert_eq!(
+        effects,
+        vec![Effect::OpenSessionInNewTab {
+            target: SessionTarget::Resume("child-3".to_string()),
+        }]
+    );
+    assert!(!state.agent_strip.focused);
+
+    // Esc exits strip focus cleanly when entered via F9.
+    let _ = press(&mut state, key(KeyCode::F(9)));
+    assert!(state.agent_strip.focused);
+    let _ = press(&mut state, key(KeyCode::Esc));
+    assert!(!state.agent_strip.focused);
 }

@@ -55,6 +55,7 @@
 //! `failure_outcome`), so per-effect bookkeeping such as pending session
 //! switches, resync coalescing, and history loading is always released.
 
+mod agent_strip;
 mod artifact_modal;
 mod board_modal;
 mod commands;
@@ -76,6 +77,7 @@ mod tree;
 mod ui_descriptors;
 mod update;
 
+pub use agent_strip::{AGENT_STRIP_MAX_VISIBLE_ROWS, AgentStripEntry, AgentStripState};
 pub use artifact_modal::{ARTIFACT_PREVIEW_BYTES, ArtifactModalState};
 pub use board_modal::{
     BoardModalMode, BoardModalState, DEFAULT_BOARD_MEMBER_ID, DEFAULT_BOARD_READ_LIMIT,

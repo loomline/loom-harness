@@ -104,6 +104,11 @@ impl AppState {
 
     fn mouse_left_down(&mut self, mouse: &MouseInput) -> Vec<Effect> {
         self.select_mode.exit();
+        if let Some(effects) = self.agent_strip_mouse_click(mouse.column, mouse.row) {
+            self.selection.clear();
+            self.last_click = None;
+            return effects;
+        }
         let Some(point) = self.transcript_view.point_at(mouse.column, mouse.row) else {
             self.selection.clear();
             self.last_click = None;

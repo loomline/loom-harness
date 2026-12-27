@@ -704,6 +704,7 @@ fn help_text(keymap: &KeyMap, commands: &[SlashCommand]) -> String {
             Action::JumpPendingApproval,
             "Jump to pending child approval",
         ),
+        (Action::ToggleAgentStrip, "Focus bottom agent strip"),
         (Action::ToggleThinking, "Toggle thinking blocks"),
         (Action::FindInTranscript, "Search transcript (fullscreen)"),
         (Action::NewTab, "New tab on the active connection"),

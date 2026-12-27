@@ -599,6 +599,13 @@ pub fn default_bindings() -> Vec<KeyBinding> {
             KeyStroke::new(KeyCode::Char('a'), alt),
             Action::JumpPendingApproval,
         ),
+        // F9 avoids Alt/Option meta-key pitfalls on default macOS terminals
+        // and stays clear of F1-F8 bindings.
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::F(9), none),
+            Action::ToggleAgentStrip,
+        ),
         KeyBinding::action(
             Context::Global,
             KeyStroke::new(KeyCode::Char('f'), ctrl),

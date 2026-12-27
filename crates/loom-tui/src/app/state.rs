@@ -123,6 +123,8 @@ pub struct AppState {
     pub read_only: bool,
     /// Non-blocking pending approvals belonging to child/background sessions.
     pub child_pending_approvals: BTreeMap<String, PendingInteraction>,
+    /// Interactive focus and selection state for the bottom vertical agent strip.
+    pub agent_strip: super::agent_strip::AgentStripState,
     /// Fullscreen transcript search state.
     pub search: TranscriptSearch,
     /// Fullscreen application-owned transcript selection.
@@ -292,6 +294,7 @@ impl AppState {
             subsessions: snapshot.subsessions.clone(),
             read_only,
             child_pending_approvals: BTreeMap::new(),
+            agent_strip: super::agent_strip::AgentStripState::default(),
             search: TranscriptSearch::new(),
             selection: TranscriptSelection::new(),
             select_mode: SelectModeState::default(),

@@ -46,6 +46,8 @@ pub enum Action {
     PromoteSidePanel,
     /// Jump to the next pending approval belonging to a child session.
     JumpPendingApproval,
+    /// Focus the bottom vertical agent strip (or open subsessions modal when empty).
+    ToggleAgentStrip,
     /// Suspend the TUI and hand control back to the shell.
     Suspend,
     /// Toggle composer-local Vim modal editing.
@@ -129,6 +131,7 @@ impl Action {
         Self::ToggleChildPanel,
         Self::PromoteSidePanel,
         Self::JumpPendingApproval,
+        Self::ToggleAgentStrip,
         Self::Suspend,
         Self::ToggleVim,
         Self::OpenExternalEditor,
@@ -181,6 +184,7 @@ impl Action {
             Self::ToggleChildPanel => "toggle_child_panel",
             Self::PromoteSidePanel => "promote_side_panel",
             Self::JumpPendingApproval => "jump_pending_approval",
+            Self::ToggleAgentStrip => "toggle_agent_strip",
             Self::Suspend => "suspend",
             Self::ToggleVim => "toggle_vim",
             Self::OpenExternalEditor => "open_external_editor",

@@ -16,9 +16,10 @@ use crate::app::AppState;
 use crate::theme::Theme;
 use crate::transcript::TranscriptRow;
 
+use super::agent_strip::{agent_strip_lines, agent_strip_row_count};
 use super::chrome::{box_inner, framed_box};
 use super::command_complete::compose_command_complete_palette;
-use super::composer::{attachments_line, composer_window, compute_layout_with_tab_bar};
+use super::composer::{attachments_line, composer_window, compute_layout_full};
 use super::file_palette::compose_file_palette;
 use super::footer::footer_line;
 use super::modal::compose_modal;
@@ -57,6 +58,8 @@ pub struct Scene {
     pub attachments: Option<SceneRegion>,
     /// Optional bordered composer box.
     pub composer: Option<SceneRegion>,
+    /// Optional unified bottom vertical agent selector strip.
+    pub agent_strip: Option<SceneRegion>,
     /// Optional footer status row.
     pub footer: Option<SceneRegion>,
     /// Popup overlays in draw order.
@@ -171,6 +174,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             side_panel: None,
             attachments: None,
             composer: None,
+            agent_strip: None,
             footer: None,
             overlays: Vec::new(),
             cursor: None,
@@ -236,11 +240,13 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
                 lines: vec![line],
             })
         });
-    let layout = compute_layout_with_tab_bar(
+    let strip_rows = agent_strip_row_count(state);
+    let layout = compute_layout_full(
         body,
         !state.attachments.is_empty(),
         composer_render.lines.len(),
         tab_bar_visible(state),
+        strip_rows,
     );
     let modal_open = !state.modals.is_empty();
     let tab_bar = layout.tab_bar.and_then(|rect| {
@@ -422,10 +428,22 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             lines: modal_scene.lines,
         });
     }
+    let agent_strip = layout.agent_strip.and_then(|rect| {
+        let lines = agent_strip_lines(state, rect.width as usize, theme);
+        (!lines.is_empty()).then_some(SceneRegion { area: rect, lines })
+    });
+    state.record_agent_strip_rect(
+        agent_strip
+            .as_ref()
+            .map(|r| (r.area.x, r.area.y, r.area.width, r.area.height)),
+    );
+
     let cursor = if modal_open {
         modal_cursor
     } else if state.search.is_active() {
         footer_cursor
+    } else if state.agent_strip.focused {
+        None
     } else {
         composer_cursor
     };
@@ -443,6 +461,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         side_panel,
         attachments,
         composer,
+        agent_strip,
         footer,
         overlays,
         cursor,

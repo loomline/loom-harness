@@ -5,6 +5,7 @@
 //! [`render_frame`] maps that scene onto a ratatui frame. Terminal lifecycle,
 //! input, and RPC execution belong to the runner.
 
+mod agent_strip;
 mod artifact_modal;
 mod board_modal;
 mod chrome;
@@ -100,6 +101,9 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &mut AppState, theme: &Theme) 
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }
     if let Some(region) = scene.composer {
+        frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
+    }
+    if let Some(region) = scene.agent_strip {
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }
     if let Some(region) = scene.footer {

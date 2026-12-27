@@ -54,13 +54,14 @@ impl AppState {
     }
 
     fn dispatch_key(&mut self, key: KeyStroke) -> DispatchOutcome {
-        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 7] = [
+        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 8] = [
             Self::dispatch_modal_key,
             Self::dispatch_palette_key,
             Self::dispatch_command_complete_key,
             Self::dispatch_file_palette_key,
             Self::dispatch_search_key,
             Self::dispatch_select_key,
+            Self::dispatch_agent_strip_key,
             Self::dispatch_main_key,
         ];
         for handler in handlers {
@@ -386,6 +387,7 @@ impl AppState {
             Action::ToggleChildPanel => self.toggle_child_panel(),
             Action::PromoteSidePanel => self.promote_side_panel(),
             Action::JumpPendingApproval => self.jump_pending_approval(None),
+            Action::ToggleAgentStrip => self.toggle_or_focus_agent_strip(),
             Action::Cancel => {
                 if self.close_side_panel() {
                     Vec::new()
@@ -490,8 +492,19 @@ impl AppState {
                         self.vim.note_non_vim_edit(self.composer.editor_mut());
                         self.sync_palette();
                         effects.extend(self.sync_mentions());
+                        return effects;
+                    }
+                    if self.composer.is_empty() && self.agent_strip_visible() {
+                        self.focus_agent_strip();
                     }
                     effects
+                } else if key.code == KeyCode::Down
+                    && key.modifiers == KeyModifiers::NONE
+                    && self.agent_strip_visible()
+                    && self.composer_on_last_line()
+                {
+                    self.focus_agent_strip();
+                    Vec::new()
                 } else {
                     self.perform_edit_fallback(action, key).1
                 }
@@ -560,6 +573,49 @@ impl AppState {
             self.composer.set_text(&completed);
             self.vim.note_non_vim_edit(self.composer.editor_mut());
             self.sync_palette();
+        }
+    }
+
+    fn dispatch_agent_strip_key(&mut self, key: KeyStroke) -> DispatchOutcome {
+        if !self.agent_strip.focused {
+            return DispatchOutcome::Declined;
+        }
+        let entries = self.agent_strip_entries();
+        if entries.is_empty() {
+            self.agent_strip.unfocus();
+            return DispatchOutcome::Declined;
+        }
+        self.agent_strip.clamp(entries.len());
+        if self.lookup_action(key) == Some(Action::ToggleAgentStrip) {
+            self.agent_strip.unfocus();
+            return DispatchOutcome::Handled(Vec::new());
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.agent_strip.unfocus();
+                DispatchOutcome::Handled(Vec::new())
+            }
+            KeyCode::Up | KeyCode::Char('k') if key.modifiers == KeyModifiers::NONE => {
+                if self.agent_strip.selected == 0 {
+                    self.agent_strip.unfocus();
+                } else {
+                    self.agent_strip.selected -= 1;
+                    self.agent_strip.sync_scroll(entries.len());
+                }
+                DispatchOutcome::Handled(Vec::new())
+            }
+            KeyCode::Down | KeyCode::Char('j') if key.modifiers == KeyModifiers::NONE => {
+                if self.agent_strip.selected + 1 < entries.len() {
+                    self.agent_strip.selected += 1;
+                    self.agent_strip.sync_scroll(entries.len());
+                }
+                DispatchOutcome::Handled(Vec::new())
+            }
+            KeyCode::Enter if key.modifiers == KeyModifiers::NONE => {
+                let selected = self.agent_strip.selected;
+                DispatchOutcome::Handled(self.activate_agent_strip_index(selected))
+            }
+            _ => DispatchOutcome::Declined,
         }
     }
 

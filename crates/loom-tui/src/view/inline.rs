@@ -15,9 +15,10 @@ use loom_app_client::UiSlot;
 use crate::app::AppState;
 use crate::theme::Theme;
 
+use super::agent_strip::{agent_strip_lines, agent_strip_row_count};
 use super::chrome::box_inner;
 use super::command_complete::compose_command_complete_palette;
-use super::composer::{attachments_line, composer_window, compute_layout_with_tab_bar};
+use super::composer::{attachments_line, composer_window, compute_layout_full};
 use super::file_palette::{compose_file_palette, popup_rows as file_popup_rows};
 use super::footer::footer_line;
 use super::modal::compose_modal;
@@ -79,6 +80,7 @@ pub(crate) fn compose_inline_live(
         + u16::from(toast_line.is_some());
     let has_attachments = !state.attachments.is_empty();
     let has_tab_bar = tab_bar_visible(state);
+    let strip_rows = agent_strip_row_count(state);
     let options = state.render_options();
     let (main_shape, side_shape) =
         split_transcript(Rect::new(0, 0, width, 1), state.side_panel.is_some());
@@ -110,8 +112,13 @@ pub(crate) fn compose_inline_live(
     for _ in 0..4 {
         let content_top = descriptor_rows.min(live_height);
         let body = Rect::new(0, content_top, width, live_height - content_top);
-        let layout =
-            compute_layout_with_tab_bar(body, has_attachments, composer_lines, has_tab_bar);
+        let layout = compute_layout_full(
+            body,
+            has_attachments,
+            composer_lines,
+            has_tab_bar,
+            strip_rows,
+        );
         let chrome = live_height.saturating_sub(layout.transcript.height);
         let mut wanted_transcript = total.max(side_total).min(max_height as usize) as u16;
         if palette_active {
@@ -135,7 +142,13 @@ pub(crate) fn compose_inline_live(
     let area = Rect::new(0, 0, width, live_height);
     let content_top = descriptor_rows.min(live_height);
     let body = Rect::new(0, content_top, width, live_height - content_top);
-    let layout = compute_layout_with_tab_bar(body, has_attachments, composer_lines, has_tab_bar);
+    let layout = compute_layout_full(
+        body,
+        has_attachments,
+        composer_lines,
+        has_tab_bar,
+        strip_rows,
+    );
     let (main_area, side_panel_area) =
         split_transcript(layout.transcript, state.side_panel.is_some());
     let mut rows = if main_area.height > 0 {
@@ -254,6 +267,15 @@ pub(crate) fn compose_inline_live(
         Paragraph::new(lines)
             .style(theme.base)
             .render(rect, &mut buffer);
+    }
+    if let Some(rect) = layout.agent_strip {
+        let lines = agent_strip_lines(state, rect.width as usize, theme);
+        Paragraph::new(lines)
+            .style(theme.base)
+            .render(rect, &mut buffer);
+        state.record_agent_strip_rect(Some((rect.x, rect.y, rect.width, rect.height)));
+    } else {
+        state.record_agent_strip_rect(None);
     }
     let mut footer_cursor = None;
     if let Some(rect) = layout.footer {
