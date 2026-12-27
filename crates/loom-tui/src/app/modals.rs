@@ -428,14 +428,21 @@ pub(crate) fn format_approval_arg_lines(
 
 fn format_structured_approval_args(arguments: &serde_json::Value) -> Option<Vec<String>> {
     let obj = arguments.as_object()?;
-    if let Some(command) = obj.get("command").and_then(serde_json::Value::as_str) {
+    if obj.contains_key("command") {
+        let command = obj.get("command").and_then(serde_json::Value::as_str)?;
+        let only_known = obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "command" | "workdir"));
+        if !only_known {
+            return None;
+        }
+        let workdir = match obj.get("workdir") {
+            None => None,
+            Some(v) => Some(v.as_str()?),
+        };
         let mut out = Vec::new();
-        if let Some(workdir) = obj
-            .get("workdir")
-            .and_then(serde_json::Value::as_str)
-            .filter(|w| !w.trim().is_empty())
-        {
-            out.push(format!("workdir: {workdir}"));
+        if let Some(w) = workdir.filter(|w| !w.trim().is_empty()) {
+            out.push(format!("workdir: {w}"));
         }
         for (i, line) in command.lines().enumerate() {
             if i == 0 {
@@ -450,19 +457,40 @@ fn format_structured_approval_args(arguments: &serde_json::Value) -> Option<Vec<
         return Some(out);
     }
 
-    let path = obj.get("path").and_then(serde_json::Value::as_str);
-    if let Some(edits) = obj.get("edits").and_then(serde_json::Value::as_array)
-        && !edits.is_empty()
-    {
+    if let Some(edits_val) = obj.get("edits") {
+        let only_known = obj.keys().all(|k| matches!(k.as_str(), "path" | "edits"));
+        if !only_known {
+            return None;
+        }
+        let path = match obj.get("path") {
+            None => None,
+            Some(v) => Some(v.as_str()?),
+        };
+        let edits = edits_val.as_array()?;
+        if edits.is_empty() {
+            return None;
+        }
         let mut out = Vec::new();
         if let Some(p) = path {
             out.push(format!("path: {p}"));
         }
-        let mut matched = false;
         for (idx, edit) in edits.iter().enumerate() {
-            let Some(item) = edit.as_object() else {
-                continue;
-            };
+            let item = edit.as_object()?;
+            let item_known = item.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "old_string" | "old_text" | "new_string" | "new_text"
+                )
+            });
+            if !item_known {
+                return None;
+            }
+            if item.contains_key("old_string") && item.contains_key("old_text") {
+                return None;
+            }
+            if item.contains_key("new_string") && item.contains_key("new_text") {
+                return None;
+            }
             let old = item
                 .get("old_string")
                 .or_else(|| item.get("old_text"))
@@ -471,37 +499,58 @@ fn format_structured_approval_args(arguments: &serde_json::Value) -> Option<Vec<
                 .get("new_string")
                 .or_else(|| item.get("new_text"))
                 .and_then(serde_json::Value::as_str);
-            if old.is_some() || new.is_some() {
-                matched = true;
-                if idx > 0 {
-                    out.push("---".to_string());
+            if old.is_none() && new.is_none() {
+                return None;
+            }
+            if idx > 0 {
+                out.push("---".to_string());
+            }
+            if let Some(old) = old {
+                for line in old.lines() {
+                    out.push(format!("-{line}"));
                 }
-                if let Some(old) = old {
-                    for line in old.lines() {
-                        out.push(format!("-{line}"));
-                    }
-                }
-                if let Some(new) = new {
-                    for line in new.lines() {
-                        out.push(format!("+{line}"));
-                    }
+            }
+            if let Some(new) = new {
+                for line in new.lines() {
+                    out.push(format!("+{line}"));
                 }
             }
         }
-        if matched {
-            return Some(out);
-        }
+        return Some(out);
     }
 
-    let old = obj
-        .get("old_string")
-        .or_else(|| obj.get("old_text"))
-        .and_then(serde_json::Value::as_str);
-    let new = obj
-        .get("new_string")
-        .or_else(|| obj.get("new_text"))
-        .and_then(serde_json::Value::as_str);
-    if old.is_some() || new.is_some() {
+    if obj.contains_key("old_string")
+        || obj.contains_key("old_text")
+        || obj.contains_key("new_string")
+        || obj.contains_key("new_text")
+    {
+        let only_known = obj.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "path" | "old_string" | "old_text" | "new_string" | "new_text"
+            )
+        });
+        if !only_known {
+            return None;
+        }
+        if obj.contains_key("old_string") && obj.contains_key("old_text") {
+            return None;
+        }
+        if obj.contains_key("new_string") && obj.contains_key("new_text") {
+            return None;
+        }
+        let path = match obj.get("path") {
+            None => None,
+            Some(v) => Some(v.as_str()?),
+        };
+        let old = obj
+            .get("old_string")
+            .or_else(|| obj.get("old_text"))
+            .and_then(serde_json::Value::as_str);
+        let new = obj
+            .get("new_string")
+            .or_else(|| obj.get("new_text"))
+            .and_then(serde_json::Value::as_str);
         let mut out = Vec::new();
         if let Some(p) = path {
             out.push(format!("path: {p}"));
@@ -519,11 +568,27 @@ fn format_structured_approval_args(arguments: &serde_json::Value) -> Option<Vec<
         return Some(out);
     }
 
-    if let Some(text) = obj
-        .get("plan")
-        .or_else(|| obj.get("content"))
-        .and_then(serde_json::Value::as_str)
-    {
+    if obj.contains_key("plan") || obj.contains_key("content") {
+        let only_known = obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "path" | "plan" | "content"));
+        if !only_known {
+            return None;
+        }
+        if obj.contains_key("plan") && obj.contains_key("content") {
+            return None;
+        }
+        let path = match obj.get("path") {
+            None => None,
+            Some(v) => Some(v.as_str()?),
+        };
+        let text = obj
+            .get("plan")
+            .or_else(|| obj.get("content"))
+            .and_then(serde_json::Value::as_str)?;
+        if text.is_empty() && path.is_none() {
+            return None;
+        }
         let mut out = Vec::new();
         if let Some(p) = path {
             out.push(format!("path: {p}"));

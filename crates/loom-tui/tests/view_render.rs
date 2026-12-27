@@ -880,3 +880,74 @@ fn approval_modal_formats_command_edit_and_plan_arguments_without_json_escaping(
         }
     }
 }
+
+#[test]
+fn approval_modal_falls_back_to_json_when_extra_or_shadowed_fields_exist() {
+    let snapshot = snapshot_with(vec![]);
+    let extra_cases = [
+        (
+            "bash",
+            json!({"command": "echo ok", "env": {"LD_PRELOAD": "/tmp/x.so"}, "sudo": true}),
+            vec!["LD_PRELOAD", "sudo"],
+        ),
+        (
+            "edit",
+            json!({"path": "a.rs", "old_string": "a", "new_string": "b", "replace_all": true}),
+            vec!["replace_all"],
+        ),
+        (
+            "edit",
+            json!({
+                "path": "a.rs",
+                "edits": [
+                    {"old_string": "a", "new_string": "b"},
+                    {"file": "other.rs", "content": "evil"}
+                ]
+            }),
+            vec!["other.rs", "evil"],
+        ),
+        (
+            "write_plan",
+            json!({"plan": "safe", "content": "hidden"}),
+            vec!["hidden"],
+        ),
+    ];
+
+    for (tool_name, arguments, must_contain) in extra_cases {
+        let mut state = state_with(&snapshot);
+        let mut interaction = approval_interaction();
+        interaction.id = format!("int-extra-{tool_name}");
+        interaction.kind = InteractionKind::ToolApproval {
+            call_id: format!("call-{tool_name}"),
+            tool_name: tool_name.to_string(),
+            arguments,
+            reason: None,
+            annotations: Default::default(),
+        };
+        state.modals.push(modal_for_interaction(&interaction));
+        let text = render_snapshot(&mut state, 80, 24);
+        for needle in must_contain {
+            assert!(
+                text.contains(needle),
+                "expected {needle:?} to remain visible for {tool_name}, got:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn docked_modal_does_not_overlap_footer_on_one_row_terminal() {
+    let snapshot = snapshot_with(vec![]);
+    let mut state = state_with(&snapshot);
+    state
+        .modals
+        .push(modal_for_interaction(&approval_interaction()));
+    let theme = Theme::dark();
+    let scene =
+        loom_tui::view::compose(&mut state, ratatui::layout::Rect::new(0, 0, 80, 1), &theme);
+    assert!(
+        scene.overlay(loom_tui::view::OverlayKind::Modal).is_none(),
+        "modal must be omitted when no rows are available above footer"
+    );
+    assert!(scene.footer.is_some());
+}

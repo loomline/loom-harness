@@ -351,6 +351,21 @@ fn palette_enter_on_exact_match_submits_immediately() {
 }
 
 #[test]
+fn palette_enter_on_exact_match_submits_in_vim_insert_mode() {
+    let mut state = new_state();
+    state.vim.toggle();
+    press(&mut state, ch('i'));
+    type_text(&mut state, "/help");
+    assert!(state.palette.is_active());
+    press(&mut state, key(KeyCode::Enter));
+    assert!(!state.palette.is_active());
+    assert!(
+        !state.modals.is_empty(),
+        "Enter on exact /help match in Vim insert mode must submit instead of inserting a newline"
+    );
+}
+
+#[test]
 fn esc_with_active_palette_does_not_cancel_running_turn() {
     let mut state = new_state();
     state.running = true;

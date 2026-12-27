@@ -132,10 +132,10 @@ impl AppState {
                     && self
                         .palette
                         .selected()
-                        .is_some_and(|cmd| cmd.name == self.palette.query());
+                        .is_some_and(|cmd| cmd.name.eq_ignore_ascii_case(self.palette.query()));
                 if exact_enter {
                     self.palette.reset();
-                    return DispatchOutcome::Declined;
+                    return DispatchOutcome::Handled(self.submit(false));
                 }
                 self.complete_palette();
                 DispatchOutcome::Handled(Vec::new())

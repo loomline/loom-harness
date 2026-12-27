@@ -99,24 +99,24 @@ pub(crate) fn compose_inline_live(
     let mut modal_dock_height = 0u16;
     if modal_open {
         let chrome_below = u16::from(max_height >= 1) + strip_rows as u16;
-        let tab_rows = u16::from(has_tab_bar && max_height > descriptor_rows + chrome_below + 1);
-        let max_modal_h = max_height
-            .saturating_sub(descriptor_rows + chrome_below + tab_rows)
-            .max(1);
-        let dock_bounds = Rect::new(0, 0, width, max_modal_h);
-        if let Some(modal) = state.modals.top()
-            && let Some(ms) = compose_modal(
-                dock_bounds,
-                modal,
-                modal
-                    .interaction()
-                    .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
-                state.capabilities.approval_recorder,
-                theme,
-            )
-        {
-            modal_dock_height = ms.area.height;
-            modal_scene_opt = Some(ms);
+        let tab_rows = u16::from(has_tab_bar && max_height > descriptor_rows + chrome_below);
+        let max_modal_h = max_height.saturating_sub(descriptor_rows + chrome_below + tab_rows);
+        if max_modal_h > 0 {
+            let dock_bounds = Rect::new(0, 0, width, max_modal_h);
+            if let Some(modal) = state.modals.top()
+                && let Some(ms) = compose_modal(
+                    dock_bounds,
+                    modal,
+                    modal
+                        .interaction()
+                        .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
+                    state.capabilities.approval_recorder,
+                    theme,
+                )
+            {
+                modal_dock_height = ms.area.height;
+                modal_scene_opt = Some(ms);
+            }
         }
     }
     let eff_composer_lines = if modal_dock_height > 0 {
@@ -195,12 +195,19 @@ pub(crate) fn compose_inline_live(
             .unwrap_or(body.y + body.height);
         let tab_bottom = layout.tab_bar.map(|r| r.y + r.height).unwrap_or(body.y);
         let avail = bottom_chrome_top.saturating_sub(tab_bottom);
-        let used = modal_dock_height.min(avail);
-        let dock_y = bottom_chrome_top.saturating_sub(used);
-        layout.composer = None;
-        layout.attachments = None;
-        layout.transcript = Rect::new(0, tab_bottom, width, dock_y.saturating_sub(tab_bottom));
-        modal_dock_y = Some(dock_y);
+        if avail == 0 {
+            modal_scene_opt = None;
+        } else {
+            let used = modal_dock_height.min(avail);
+            let dock_y = bottom_chrome_top.saturating_sub(used);
+            if let Some(ref mut ms) = modal_scene_opt {
+                ms.area.height = used;
+            }
+            layout.composer = None;
+            layout.attachments = None;
+            layout.transcript = Rect::new(0, tab_bottom, width, dock_y.saturating_sub(tab_bottom));
+            modal_dock_y = Some(dock_y);
+        }
     }
     let (main_area, side_panel_area) =
         split_transcript(layout.transcript, state.side_panel.is_some());

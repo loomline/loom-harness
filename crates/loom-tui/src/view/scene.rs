@@ -246,22 +246,24 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     let mut modal_dock_height = 0u16;
     if modal_open {
         let chrome_below = u16::from(body.height >= 1) + strip_rows as u16;
-        let tab_rows = u16::from(tab_bar_visible(state) && body.height > chrome_below + 1);
-        let max_modal_h = body.height.saturating_sub(chrome_below + tab_rows).max(1);
-        let dock_bounds = Rect::new(body.x, body.y, body.width, max_modal_h);
-        if let Some(modal) = state.modals.top()
-            && let Some(ms) = compose_modal(
-                dock_bounds,
-                modal,
-                modal
-                    .interaction()
-                    .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
-                state.capabilities.approval_recorder,
-                theme,
-            )
-        {
-            modal_dock_height = ms.area.height;
-            modal_scene_opt = Some(ms);
+        let tab_rows = u16::from(tab_bar_visible(state) && body.height > chrome_below);
+        let max_modal_h = body.height.saturating_sub(chrome_below + tab_rows);
+        if max_modal_h > 0 {
+            let dock_bounds = Rect::new(body.x, body.y, body.width, max_modal_h);
+            if let Some(modal) = state.modals.top()
+                && let Some(ms) = compose_modal(
+                    dock_bounds,
+                    modal,
+                    modal
+                        .interaction()
+                        .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
+                    state.capabilities.approval_recorder,
+                    theme,
+                )
+            {
+                modal_dock_height = ms.area.height;
+                modal_scene_opt = Some(ms);
+            }
         }
     }
     let mut layout = compute_layout_full(
@@ -284,17 +286,24 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             .unwrap_or(body.y + body.height);
         let tab_bottom = layout.tab_bar.map(|r| r.y + r.height).unwrap_or(body.y);
         let avail = bottom_chrome_top.saturating_sub(tab_bottom);
-        let used = modal_dock_height.min(avail);
-        let dock_y = bottom_chrome_top.saturating_sub(used);
-        layout.composer = None;
-        layout.attachments = None;
-        layout.transcript = Rect::new(
-            body.x,
-            tab_bottom,
-            body.width,
-            dock_y.saturating_sub(tab_bottom),
-        );
-        modal_dock_y = Some(dock_y);
+        if avail == 0 {
+            modal_scene_opt = None;
+        } else {
+            let used = modal_dock_height.min(avail);
+            let dock_y = bottom_chrome_top.saturating_sub(used);
+            if let Some(ref mut ms) = modal_scene_opt {
+                ms.area.height = used;
+            }
+            layout.composer = None;
+            layout.attachments = None;
+            layout.transcript = Rect::new(
+                body.x,
+                tab_bottom,
+                body.width,
+                dock_y.saturating_sub(tab_bottom),
+            );
+            modal_dock_y = Some(dock_y);
+        }
     }
     let tab_bar = layout.tab_bar.and_then(|rect| {
         tab_bar_line(state, rect.width as usize, theme).map(|line| SceneRegion {

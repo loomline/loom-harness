@@ -132,27 +132,16 @@ impl InlineRenderer {
             self.live_height = 0;
             self.cursor_row = 0;
             self.cursor_col = 0;
-        } else if size_changed && rows_shrunk && !safe_relative {
-            // A clipped cursor may have been clamped onto the last committed
-            // row. Move to a fresh line first; scrolling preserves that row in
-            // scrollback instead of erasing it.
+        } else if size_changed && (width_shrunk || (rows_shrunk && !safe_relative)) {
+            // A clipped or soft-wrapped cursor after a shrink cannot be
+            // reliably inverted across terminals with differing reflow rules.
+            // Move to a fresh line first so committed scrollback is preserved
+            // rather than erased.
             out.extend_from_slice(b"\r\n\x1b[0m\r\x1b[J");
         } else {
             out.extend_from_slice(b"\r\x1b[0m");
-            let up_rows = if width_shrunk && width > 0 {
-                let old_width = previous_size.map(|(w, _)| w).unwrap_or(width);
-                let wrap_factor = old_width.div_ceil(width).max(1);
-                // Soft-wrapped live rows above the cursor grow vertically when
-                // the terminal narrows; step up by the wrapped factor so old
-                // full-width box borders are erased rather than orphaned.
-                self.cursor_row
-                    .saturating_mul(wrap_factor)
-                    .min(height.saturating_sub(1))
-            } else {
-                self.cursor_row
-            };
-            if up_rows > 0 {
-                out.extend_from_slice(format!("\x1b[{up_rows}A").as_bytes());
+            if self.cursor_row > 0 {
+                out.extend_from_slice(format!("\x1b[{}A", self.cursor_row).as_bytes());
             }
             out.extend_from_slice(b"\x1b[J");
         }
@@ -826,5 +815,30 @@ mod tests {
         assert!(out_live_a.contains("LIVE_A"), "{out_live_a}");
         let out_live_b = frame(&mut renderer, &mut live_b, 80, 24);
         assert!(out_live_b.contains("LIVE_B"), "{out_live_b}");
+    }
+
+    #[test]
+    fn width_shrink_preserves_committed_scrollback_history() {
+        let mut state = state_from(vec![
+            Message::user("COMMITTED_MARKER_ONE"),
+            Message::user("COMMITTED_MARKER_TWO"),
+        ]);
+        let mut renderer = InlineRenderer::default();
+        let mut parser = vt100::Parser::new(24, 80, 0);
+
+        let initial = frame(&mut renderer, &mut state, 80, 24);
+        parser.process(initial.as_bytes());
+        assert!(parser.screen().contents().contains("COMMITTED_MARKER_ONE"));
+        assert!(parser.screen().contents().contains("COMMITTED_MARKER_TWO"));
+
+        // Narrow without shrinking height: committed history must stay intact.
+        let narrowed = frame(&mut renderer, &mut state, 39, 24);
+        parser.set_size(24, 39);
+        parser.process(narrowed.as_bytes());
+        let contents = parser.screen().contents();
+        assert!(
+            contents.contains("COMMITTED_MARKER_ONE") && contents.contains("COMMITTED_MARKER_TWO"),
+            "width shrink erased committed scrollback:\n{contents}"
+        );
     }
 }

@@ -367,6 +367,27 @@ fn subagent_renderer_formats_header_progress_and_strips_untrusted_framing() {
         !rendered.contains("untrusted subagent output"),
         "LLM framing must not leak into TUI preview: {rendered:?}"
     );
+
+    let expanded = lines_to_text(&render_tool_with(renderer, &view, true, &theme, 80));
+    assert!(
+        expanded.contains("subagent session: child-123"),
+        "expanded view must preserve one child session line: {expanded:?}"
+    );
+    assert_eq!(
+        expanded.matches("subagent session: child-123").count(),
+        1,
+        "expanded view must deduplicate session line: {expanded:?}"
+    );
+
+    let error_view = ToolView {
+        is_error: true,
+        ..view
+    };
+    let error_rendered = lines_to_text(&render_tool_with(renderer, &error_view, false, &theme, 80));
+    assert!(
+        error_rendered.contains("subagent session: child-123"),
+        "error output must not be stripped: {error_rendered:?}"
+    );
 }
 
 #[test]
