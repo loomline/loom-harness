@@ -471,3 +471,180 @@ async fn live_extension_content_update_emits_message_events_without_reload() {
         .await;
     assert_eq!(snapshot_texts(&loaded), vec!["live extension note"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_snapshot_does_not_suppress_concurrent_extension_content_persisted_after_drain() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use common::{MemoryBlobStore, TestClient};
+    use loom_app_server::{
+        BackendFactory, BackendRequest, ServerConfig, SessionBackend, SteerSink, serve,
+    };
+    use loom_core::{
+        AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError, Message,
+        PermissionBroker,
+    };
+    use loom_session::FileSessionStore;
+    use tempfile::TempDir;
+
+    type WakerSlot = Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+    struct NullSteer;
+    impl SteerSink for NullSteer {
+        fn steer(&self, _input: AgentInput) -> bool {
+            true
+        }
+    }
+
+    struct RaceAfterDrainBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        pending: Arc<std::sync::Mutex<Vec<(String, Message)>>>,
+        waker: WakerSlot,
+        race_armed: Arc<std::sync::atomic::AtomicBool>,
+        entry_id: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl SessionBackend for RaceAfterDrainBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            Some("test-model".to_string())
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        fn set_wake_notifier(&mut self, notifier: Arc<dyn Fn() + Send + Sync>) {
+            *self.waker.lock().unwrap() = Some(notifier);
+        }
+        fn take_extension_content_updates(&mut self) -> Vec<(String, Message)> {
+            let drained = std::mem::take(&mut *self.pending.lock().unwrap());
+            // Simulate concurrent append_content persisting to the store right
+            // after the idle drain returns and before snapshot_locked calls
+            // store.load().
+            if self
+                .race_armed
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let message = Message::user("ext-after-drain");
+                let entry = self
+                    .store
+                    .append(
+                        &self.session_id,
+                        EntryKind::Message {
+                            message: message.clone(),
+                        },
+                    )
+                    .unwrap();
+                *self.entry_id.lock().unwrap() = Some(entry.id.clone());
+                self.pending.lock().unwrap().push((entry.id, message));
+            }
+            drained
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let ownership = Arc::new(loom_app_server::SessionOwnershipRegistry::new());
+    let pending: Arc<std::sync::Mutex<Vec<(String, Message)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let waker: WakerSlot = Arc::new(std::sync::Mutex::new(None));
+    let race_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entry_id = Arc::new(std::sync::Mutex::new(None));
+
+    let store_ref = store.clone();
+    let pending_ref = pending.clone();
+    let waker_ref = waker.clone();
+    let race_ref = race_armed.clone();
+    let entry_id_ref = entry_id.clone();
+    let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
+        let id = request
+            .session_id
+            .unwrap_or_else(|| store_ref.create().unwrap().id);
+        Ok(Box::new(RaceAfterDrainBackend {
+            session_id: id,
+            store: store_ref.clone(),
+            pending: pending_ref.clone(),
+            waker: waker_ref.clone(),
+            race_armed: race_ref.clone(),
+            entry_id: entry_id_ref.clone(),
+        }))
+    });
+    let blobs = Arc::new(MemoryBlobStore::default());
+    let config_a = ServerConfig::new(blobs.clone())
+        .with_store(store.clone())
+        .with_ownership(ownership.clone());
+    let config_b = ServerConfig::new(blobs)
+        .with_store(store)
+        .with_ownership(ownership);
+    let (client_a_io, server_a_io) = tokio::io::duplex(64 * 1024);
+    let (sr_a, sw_a) = tokio::io::split(server_a_io);
+    let factory_b = factory.clone();
+    let _task_a = tokio::spawn(serve(sr_a, sw_a, config_a, factory));
+    let (client_b_io, server_b_io) = tokio::io::duplex(64 * 1024);
+    let (sr_b, sw_b) = tokio::io::split(server_b_io);
+    let _task_b = tokio::spawn(serve(sr_b, sw_b, config_b, factory_b));
+
+    let mut client_a = TestClient::new(client_a_io);
+    let mut client_b = TestClient::new(client_b_io);
+    client_a.initialize().await;
+    client_b.initialize().await;
+
+    let session_id = create_session(&mut client_a).await;
+    race_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let loaded_b = client_b
+        .call("session/load", json!({ "session_id": session_id }))
+        .await;
+    assert_eq!(
+        snapshot_texts(&loaded_b),
+        vec!["ext-after-drain"],
+        "client B snapshot saw the concurrently persisted entry"
+    );
+    let target_id = entry_id.lock().unwrap().clone().expect("entry persisted");
+
+    if let Some(notify) = waker.lock().unwrap().clone() {
+        notify();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = client_a
+        .call("session/cancel", json!({ "session_id": session_id }))
+        .await;
+
+    let live_count_a = client_a
+        .inbox
+        .drain(..)
+        .filter(|raw| {
+            raw.get("method").and_then(serde_json::Value::as_str) == Some("session/event")
+        })
+        .map(common::parse_event)
+        .filter(|ev| {
+            matches!(
+                &ev.event,
+                SessionEvent::MessageEnd { message_id, .. } if message_id == &target_id
+            )
+        })
+        .count();
+    assert_eq!(
+        live_count_a, 1,
+        "existing subscriber must still receive entry persisted between drain and store.load()"
+    );
+}

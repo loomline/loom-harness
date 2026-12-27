@@ -931,3 +931,143 @@ async fn concurrent_auto_routed_waiter_reuses_cached_idempotency_after_child_sto
     assert_eq!(*deliveries.lock().unwrap(), 1);
     assert_eq!(*child_turns.lock().unwrap(), 0);
 }
+
+#[tokio::test]
+async fn auto_routed_prompt_waits_for_in_flight_explicit_parent_claim_when_idle() {
+    struct IdleGatedControl {
+        child_id: String,
+        deliveries: Arc<Mutex<usize>>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl SubsessionControl for IdleGatedControl {
+        fn owns_subsession(&self, child_session_id: &str) -> bool {
+            child_session_id == self.child_id
+        }
+        fn is_subsession_running(&self, _child_session_id: &str) -> bool {
+            false
+        }
+        async fn prompt_subsession(
+            &self,
+            _child_session_id: &str,
+            _input: AgentInput,
+            _behavior: StreamingBehavior,
+        ) -> Result<SessionPromptResult, LoomError> {
+            *self.deliveries.lock().unwrap() += 1;
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(SessionPromptResult {
+                turn_id: Some("explicit-resumed".to_string()),
+                queued: false,
+            })
+        }
+        async fn cancel_subsession(
+            &self,
+            _child_session_id: &str,
+        ) -> Result<CancelStatus, LoomError> {
+            Ok(CancelStatus::NoActiveTurn)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let child_id = store.create().unwrap().id;
+    let deliveries = Arc::new(Mutex::new(0usize));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let child_turns = Arc::new(Mutex::new(0usize));
+    let control = Arc::new(IdleGatedControl {
+        child_id: child_id.clone(),
+        deliveries: deliveries.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+
+    let store_ref = store.clone();
+    let child_id_ref = child_id.clone();
+    let child_turns_ref = child_turns.clone();
+    let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
+        let id = request
+            .session_id
+            .clone()
+            .unwrap_or_else(|| store_ref.create().unwrap().id);
+        let backend_control = if request.session_id.is_none() {
+            Some(control.clone() as Arc<dyn SubsessionControl>)
+        } else {
+            None
+        };
+        let turn_runs = if id == child_id_ref {
+            child_turns_ref.clone()
+        } else {
+            Arc::new(Mutex::new(0))
+        };
+        Ok(Box::new(DummyBackend {
+            session_id: id,
+            store: store_ref.clone(),
+            control: backend_control,
+            turn_runs,
+        }))
+    });
+    let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))))
+        .with_store(store);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(server_io);
+    let _task = tokio::spawn(serve(read, write, config, factory));
+    let mut client = TestClient::new(client_io);
+    client.initialize().await;
+
+    let parent_id = client.call(methods::SESSION_CREATE, json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = client
+        .call(methods::SESSION_SUBSCRIBE, json!({"session_id": child_id}))
+        .await;
+
+    let explicit_req = json!({
+        "jsonrpc": "2.0",
+        "id": 300,
+        "method": methods::SESSION_PROMPT,
+        "params": {
+            "session_id": child_id,
+            "parent_session_id": parent_id,
+            "client_request_id": "k-inflight",
+            "content": [{"type": "text", "text": "resume once"}],
+            "streaming_behavior": "follow_up"
+        }
+    });
+    let auto_req = json!({
+        "jsonrpc": "2.0",
+        "id": 301,
+        "method": methods::SESSION_PROMPT,
+        "params": {
+            "session_id": child_id,
+            "client_request_id": "k-inflight",
+            "content": [{"type": "text", "text": "resume once"}],
+            "streaming_behavior": "follow_up"
+        }
+    });
+    client.send_line(&explicit_req.to_string()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("explicit-parent prompt entered control");
+    client.send_line(&auto_req.to_string()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    release.notify_waiters();
+
+    let mut responses = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let msg = client.read_raw().await;
+        responses.insert(msg["id"].as_u64().unwrap(), msg["result"].clone());
+    }
+    assert_eq!(responses[&300]["turn_id"], "explicit-resumed");
+    assert_eq!(responses[&301]["turn_id"], "explicit-resumed");
+    assert_eq!(*deliveries.lock().unwrap(), 1);
+    assert_eq!(
+        *child_turns.lock().unwrap(),
+        0,
+        "auto-routed prompt must wait for in-flight explicit-parent claim instead of starting a standalone turn"
+    );
+}

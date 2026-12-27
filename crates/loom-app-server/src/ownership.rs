@@ -114,6 +114,12 @@ pub(crate) enum SubsessionClaim {
     Leader(SubsessionClaimGuard),
 }
 
+pub(crate) enum SubsessionLookup {
+    Cached(Value),
+    Wait(SubsessionWatchRx),
+    Missing,
+}
+
 pub(crate) struct SubsessionClaimGuard {
     inner: Arc<StdMutex<SubsessionIdempotencyInner>>,
     key: SubsessionKey,
@@ -209,15 +215,23 @@ impl SubsessionIdempotency {
         }
     }
 
-    pub(crate) fn get(&self, child_session_id: &str, client_request_id: &str) -> Option<Value> {
+    pub(crate) fn lookup(
+        &self,
+        child_session_id: &str,
+        client_request_id: &str,
+    ) -> SubsessionLookup {
         let inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner
-            .entries
-            .get(&(child_session_id.to_string(), client_request_id.to_string()))
-            .cloned()
+        let key = (child_session_id.to_string(), client_request_id.to_string());
+        if let Some(cached) = inner.entries.get(&key) {
+            return SubsessionLookup::Cached(cached.clone());
+        }
+        if let Some((_, tx)) = inner.in_flight.get(&key) {
+            return SubsessionLookup::Wait(tx.subscribe());
+        }
+        SubsessionLookup::Missing
     }
 
     pub(crate) fn claim(&self, key: SubsessionKey) -> SubsessionClaim {

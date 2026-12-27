@@ -20,7 +20,7 @@ use super::get_registered;
 use crate::backend::SubsessionControl;
 use crate::error::map_loom_error;
 use crate::handlers::{parse_params, to_value};
-use crate::ownership::{SubsessionClaim, check_expected_revision};
+use crate::ownership::{SubsessionClaim, SubsessionLookup, check_expected_revision};
 use crate::runtime::{
     ActiveTurnState, QueuedTurn, SessionRuntime, apply_context_info, merge_runtime_info_identity,
 };
@@ -165,6 +165,22 @@ async fn prompt_via_subsession_control(
     Ok(())
 }
 
+async fn await_subsession_wait(
+    mut rx: tokio::sync::watch::Receiver<Option<Result<Value, RpcError>>>,
+) -> Option<Result<Value, RpcError>> {
+    loop {
+        let observed = rx.borrow_and_update().clone();
+        match observed {
+            Some(result) => return Some(result),
+            None => {
+                if rx.changed().await.is_err() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 async fn prompt_via_subsession_control_with_input(
     params: SessionPromptParams,
     parent_runtime: Arc<SessionRuntime>,
@@ -182,20 +198,11 @@ async fn prompt_via_subsession_control_with_input(
                 SubsessionClaim::Cached(cached) => {
                     return Ok(cached);
                 }
-                SubsessionClaim::Wait(mut rx) => loop {
-                    let observed = rx.borrow_and_update().clone();
-                    match observed {
-                        Some(Ok(cached)) => {
-                            return Ok(cached);
-                        }
-                        Some(Err(err)) => return Err(err),
-                        None => {
-                            if rx.changed().await.is_err() {
-                                break;
-                            }
-                        }
+                SubsessionClaim::Wait(rx) => {
+                    if let Some(result) = await_subsession_wait(rx).await {
+                        return result;
                     }
-                },
+                }
                 SubsessionClaim::Leader(guard) => break Some(guard),
             }
         }
@@ -323,17 +330,47 @@ async fn try_prompt(
                 state.send_result(request_id.clone(), cached).await;
                 return Ok(());
             }
-            if let Some((parent_runtime, _)) = subsession_control.as_ref()
-                && let Some(cached) = parent_runtime
+            if let Some((parent_runtime, _)) = subsession_control.as_ref() {
+                match parent_runtime
                     .shared
                     .subsession_idempotency
-                    .get(&params.session_id, key)
-            {
-                runtime_state
-                    .idempotency
-                    .insert(key.to_string(), cached.clone());
-                state.send_result(request_id.clone(), cached).await;
-                return Ok(());
+                    .lookup(&params.session_id, key)
+                {
+                    SubsessionLookup::Cached(cached) => {
+                        runtime_state
+                            .idempotency
+                            .insert(key.to_string(), cached.clone());
+                        state.send_result(request_id.clone(), cached).await;
+                        return Ok(());
+                    }
+                    SubsessionLookup::Wait(rx) => {
+                        let route_guard =
+                            SubsessionRouteGuard::enter(&shared.routing_to_subsession);
+                        let key = key.to_string();
+                        drop(runtime_state);
+                        let waited = await_subsession_wait(rx).await;
+                        match waited {
+                            Some(Ok(value)) => {
+                                {
+                                    let mut runtime_state = shared.state.lock().await;
+                                    runtime_state.idempotency.insert(key, value.clone());
+                                }
+                                drop(route_guard);
+                                state.send_result(request_id.clone(), value).await;
+                                return Ok(());
+                            }
+                            Some(Err(err)) => {
+                                drop(route_guard);
+                                return Err(err);
+                            }
+                            None => {
+                                drop(route_guard);
+                                continue;
+                            }
+                        }
+                    }
+                    SubsessionLookup::Missing => {}
+                }
             }
         }
         if runtime_state.compacting {

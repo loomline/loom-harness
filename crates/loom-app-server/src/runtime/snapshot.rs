@@ -56,9 +56,8 @@ impl SessionRuntime {
     /// blocking and emits them while the caller holds `state`. Used before
     /// subscribing a new client and taking a snapshot so live subscribers
     /// still receive queued updates and the snapshot covers them atomically.
-    /// Returns `true` when the backend lock was acquired and all update queues
-    /// were drained; when busy, still drains extension content updates via any
-    /// lock-free drainer exposed by the backend.
+    /// When the backend lock is busy, still drains extension content updates
+    /// via any lock-free drainer exposed by the backend.
     pub async fn flush_backend_updates_locked(&self, state: &mut RuntimeState) -> bool {
         let updates = match self.backend.try_lock() {
             Ok(mut backend) => (
@@ -90,30 +89,16 @@ impl SessionRuntime {
 
     /// Builds a snapshot from the locked runtime state; callers hold the state
     /// lock so the snapshot is consistent with journal/seq.
+    ///
+    /// Persisted extension content IDs are intentionally NOT seeded into
+    /// `seen_extension_content_ids` here: `emit_extension_content_updates_locked`
+    /// already records every drained ID before emitting, so seeding from
+    /// `store.load()` could only suppress entries persisted concurrently
+    /// between drain and load before existing subscribers received them live.
     pub fn snapshot_locked(&self, state: &mut RuntimeState) -> Result<Snapshot, LoomError> {
-        self.snapshot_locked_with_seen_seed(state, false)
-    }
-
-    /// Builds a snapshot from the locked runtime state, optionally seeding
-    /// `seen_extension_content_ids` with persisted entry IDs when the caller
-    /// just drained an idle backend. When a turn holds the backend lock,
-    /// seeding is skipped so un-emitted extension content updates are never
-    /// dropped for existing subscribers.
-    pub(crate) fn snapshot_locked_with_seen_seed(
-        &self,
-        state: &mut RuntimeState,
-        seed_seen_content_ids: bool,
-    ) -> Result<Snapshot, LoomError> {
         let session = self.shared.store.load(&self.shared.session_id)?;
         let mut entries = session.project_client_entries()?;
         let entry_snapshot = entries.clone();
-        if seed_seen_content_ids {
-            for (entry_id, _) in &entry_snapshot {
-                if let Some(id) = entry_id {
-                    state.seen_extension_content_ids.insert(id.clone());
-                }
-            }
-        }
         let store_messages: Vec<Message> =
             entries.iter().map(|(_, message)| message.clone()).collect();
         // A synthesized user message_end may have advanced seq before the
