@@ -789,3 +789,232 @@ async fn narrowed_child_clamps_approved_always_and_attributes_pending_interactio
         .expect("agent_end");
     assert_eq!(end_reason, AgentEndReason::Completed);
 }
+
+#[tokio::test]
+async fn emit_subsession_updated_uses_each_runtimes_epoch_without_grandparent_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let grandparent_id = store.create().unwrap().id;
+    let parent_id = store.create().unwrap().id;
+    let child_id = store.create().unwrap().id;
+
+    let ownership = Arc::new(loom_app_server::SessionOwnershipRegistry::new());
+    let store_ref = store.clone();
+    let gp_ref = grandparent_id.clone();
+    let parent_ref = parent_id.clone();
+    let child_ref = child_id.clone();
+    let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
+        let id = request.session_id.unwrap();
+        let descriptor = if id == parent_ref {
+            Some(SubsessionDescriptor {
+                child_session_id: parent_ref.clone(),
+                parent_session_id: gp_ref.clone(),
+                label: "parent".to_string(),
+                description: String::new(),
+                state: SubsessionState::Running,
+                pause_reason: None,
+                phase: SubsessionPhase::Running,
+                started_at_ms: None,
+                ended_at_ms: None,
+                duration_ms: None,
+                model: None,
+                color: None,
+                tool_use_id: None,
+                pending_approvals: 0,
+                interactive: true,
+            })
+        } else if id == child_ref {
+            Some(SubsessionDescriptor {
+                child_session_id: child_ref.clone(),
+                parent_session_id: parent_ref.clone(),
+                label: "child".to_string(),
+                description: String::new(),
+                state: SubsessionState::Running,
+                pause_reason: None,
+                phase: SubsessionPhase::Running,
+                started_at_ms: None,
+                ended_at_ms: None,
+                duration_ms: None,
+                model: None,
+                color: None,
+                tool_use_id: None,
+                pending_approvals: 0,
+                interactive: true,
+            })
+        } else {
+            None
+        };
+        Ok(Box::new(SubsessionTestBackend {
+            session_id: id,
+            store: store_ref.clone(),
+            model: Arc::new(Mutex::new(None)),
+            killed: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            pause_reason: Arc::new(Mutex::new(None)),
+            running: Arc::new(AtomicBool::new(false)),
+            queued_models: Arc::new(Mutex::new(Vec::new())),
+            narrowed_child: false,
+            descriptor,
+            children: Arc::new(Mutex::new(Vec::new())),
+            broker: None,
+            recorder: None,
+            turn_started: None,
+            turn_release: None,
+            fork_profiles: Arc::new(Mutex::new(Vec::new())),
+            trigger_approval_once: false,
+        }))
+    });
+    let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))))
+        .with_ownership(ownership.clone())
+        .with_store(store.clone());
+    let (mut client, _handle) = spawn_with_factory(dir.path(), config, factory);
+    client.initialize().await;
+
+    let gp_sub = client
+        .call(
+            methods::SESSION_SUBSCRIBE,
+            json!({"session_id": grandparent_id}),
+        )
+        .await;
+    let parent_sub = client
+        .call(methods::SESSION_SUBSCRIBE, json!({"session_id": parent_id}))
+        .await;
+    let child_sub = client
+        .call(methods::SESSION_SUBSCRIBE, json!({"session_id": child_id}))
+        .await;
+    let gp_epoch = gp_sub["snapshot"]["log_epoch"].as_u64().unwrap();
+    let parent_epoch = parent_sub["snapshot"]["log_epoch"].as_u64().unwrap();
+    let child_epoch = child_sub["snapshot"]["log_epoch"].as_u64().unwrap();
+    assert!(gp_epoch >= 1 && parent_epoch >= 1 && child_epoch >= 1);
+
+    let desc = SubsessionDescriptor {
+        child_session_id: child_id.clone(),
+        parent_session_id: parent_id.clone(),
+        label: "child".to_string(),
+        description: "nested".to_string(),
+        state: SubsessionState::Running,
+        pause_reason: None,
+        phase: SubsessionPhase::Running,
+        started_at_ms: None,
+        ended_at_ms: None,
+        duration_ms: None,
+        model: None,
+        color: None,
+        tool_use_id: None,
+        pending_approvals: 0,
+        interactive: true,
+    };
+    ownership.emit_subsession_updated(desc.clone()).await;
+    ownership.emit_subsession_updated(desc).await;
+
+    let mut parent_seqs = Vec::new();
+    let mut child_seqs = Vec::new();
+    let mut grandparent_hits = 0usize;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while (parent_seqs.len() < 2 || child_seqs.len() < 2) && tokio::time::Instant::now() < deadline
+    {
+        let batch = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client.events_until(|p| matches!(p.event, SessionEvent::SubsessionUpdated { .. })),
+        )
+        .await
+        .expect("subsession_updated event");
+        for p in batch {
+            if !matches!(p.event, SessionEvent::SubsessionUpdated { .. }) {
+                continue;
+            }
+            if p.session_id == parent_id {
+                assert_eq!(p.log_epoch, parent_epoch);
+                parent_seqs.push(p.seq);
+            } else if p.session_id == child_id {
+                assert_eq!(p.log_epoch, child_epoch);
+                child_seqs.push(p.seq);
+            } else if p.session_id == grandparent_id {
+                grandparent_hits += 1;
+            }
+        }
+    }
+    assert_eq!(parent_seqs, vec![1, 2]);
+    assert_eq!(child_seqs, vec![1, 2]);
+    assert_eq!(grandparent_hits, 0);
+
+    // Confirm no extra event was leaked to grandparent or emitted for unknown sessions.
+    let unknown_desc = SubsessionDescriptor {
+        child_session_id: "unknown-child".to_string(),
+        parent_session_id: "unknown-parent".to_string(),
+        label: "ghost".to_string(),
+        description: String::new(),
+        state: SubsessionState::Idle,
+        pause_reason: None,
+        phase: SubsessionPhase::Finished,
+        started_at_ms: None,
+        ended_at_ms: None,
+        duration_ms: None,
+        model: None,
+        color: None,
+        tool_use_id: None,
+        pending_approvals: 0,
+        interactive: false,
+    };
+    ownership.emit_subsession_updated(unknown_desc).await;
+
+    // Also prove child_shared waiter lookup works even while child_runtime is open.
+    let child_shared = Arc::new(
+        loom_app_server::runtime::RuntimeShared::with_ownership_and_journal(
+            child_id.clone(),
+            store,
+            ownership.clone(),
+            16,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    child_shared.set_narrowed_child(true);
+    child_shared.set_parent_session_id(Some(parent_id.clone()));
+    ownership.register_child_shared_sync(child_id.clone(), child_shared.clone());
+    let broker = loom_app_server::broker::ProtocolPermissionBroker::new(child_shared.clone());
+    let approval_task = tokio::spawn(async move {
+        broker
+            .request_approval(&PermissionRequest::new(
+                "call-1",
+                "demo",
+                json!({}),
+                PermissionMode::new("default"),
+                false,
+            ))
+            .await
+    });
+    let pending_batch = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.events_until(|p| matches!(p.event, SessionEvent::InteractionPending { .. })),
+    )
+    .await
+    .expect("bubbled approval");
+    let interaction_id = pending_batch
+        .into_iter()
+        .find_map(|p| match p.event {
+            SessionEvent::InteractionPending { interaction } => Some(interaction.id),
+            _ => None,
+        })
+        .expect("interaction id");
+    let resolved_child = ownership.get_child_shared(&child_id).await.unwrap();
+    assert!(resolved_child.has_interaction_waiter(&interaction_id).await);
+    let res = client
+        .call(
+            methods::INTERACTION_RESOLVE,
+            json!({
+                "session_id": child_id,
+                "interaction_id": interaction_id,
+                "resolution": {"type": "approved"}
+            }),
+        )
+        .await;
+    assert_eq!(res["status"], "resolved");
+    let decision = tokio::time::timeout(std::time::Duration::from_secs(5), approval_task)
+        .await
+        .expect("child waiter must unblock")
+        .unwrap();
+    assert!(matches!(decision, PermissionDecision::Allow));
+}

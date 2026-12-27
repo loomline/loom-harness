@@ -9,7 +9,6 @@ use loom_app_server::broker::ProtocolPermissionBroker;
 use loom_app_server::ownership::SessionOwnershipRegistry;
 use loom_app_server::runtime::RuntimeShared;
 use loom_core::PermissionBroker;
-use loom_protocol::SessionEvent;
 use loom_protocol::subsession::{SubsessionDescriptor, SubsessionPhase, SubsessionState};
 use loom_session::{EntryKind, Session, SessionStore};
 use loom_subagent::{ChildPhase, ChildServiceGrants, ChildState, PauseReason};
@@ -300,7 +299,10 @@ pub fn install_child_approval_bubbling(
             let ownership = cleanup_ownership.clone();
             let child_id = child_id.to_string();
             handle.spawn(async move {
-                if let Some(shared) = ownership.get_shared(&child_id).await {
+                if let Some(shared) = ownership.get_child_shared(&child_id).await {
+                    let _ =
+                        loom_app_server::broker::resolve_all_pending(&shared, "cancelled").await;
+                } else if let Some(shared) = ownership.get_shared(&child_id).await {
                     let _ =
                         loom_app_server::broker::resolve_all_pending(&shared, "cancelled").await;
                 }
@@ -523,8 +525,8 @@ pub(crate) fn child_subsession_descriptors(
     descriptors
 }
 
-/// Broadcasts a `SubsessionUpdated` event to parent and child subscribers when
-/// an ownership registry is available.
+/// Emits a `SubsessionUpdated` event through the live parent (and open child)
+/// runtimes when an ownership registry is available.
 pub(crate) async fn emit_subsession_updated(
     ownership: Option<&SessionOwnershipRegistry>,
     descriptor: SubsessionDescriptor,
@@ -532,25 +534,5 @@ pub(crate) async fn emit_subsession_updated(
     let Some(ownership) = ownership else {
         return;
     };
-    let parent_id = descriptor.parent_session_id.clone();
-    let child_id = descriptor.child_session_id.clone();
-    let params = loom_protocol::SessionEventParams {
-        session_id: parent_id.clone(),
-        log_epoch: 0,
-        seq: 0,
-        event_id: uuid::Uuid::new_v4().simple().to_string(),
-        timestamp: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0),
-        execution: None,
-        frame: None,
-        event: SessionEvent::SubsessionUpdated { descriptor },
-    };
-    let value = serde_json::to_value(&params).expect("subsession_updated serializes");
-    let notification =
-        loom_protocol::Notification::new(loom_protocol::methods::SESSION_EVENT).with_params(value);
-    ownership
-        .broadcast_to_sessions(&parent_id, &child_id, notification)
-        .await;
+    ownership.emit_subsession_updated(descriptor).await;
 }

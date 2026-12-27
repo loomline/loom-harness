@@ -183,17 +183,51 @@ impl SessionOwnershipRegistry {
             .remove(child_session_id)
     }
 
+    /// Returns a parent-registered child broker [`RuntimeShared`], if any,
+    /// without falling back to standalone session owners.
+    pub async fn get_child_shared(&self, session_id: &str) -> Option<Arc<RuntimeShared>> {
+        self.child_shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .cloned()
+    }
+
     /// Resolves the [`RuntimeShared`] for `session_id`, checking direct owners
     /// first and falling back to parent-registered child brokers.
     pub async fn get_shared(&self, session_id: &str) -> Option<Arc<RuntimeShared>> {
         if let Some(runtime) = self.get(session_id).await {
             return Some(runtime.shared.clone());
         }
-        self.child_shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(session_id)
-            .cloned()
+        self.get_child_shared(session_id).await
+    }
+
+    /// Emits `SessionEvent::SubsessionUpdated` through each live owning runtime
+    /// (parent and, when distinct and open, child) so every recipient observes
+    /// its own real `log_epoch`, monotonic `seq`, and journal entry without
+    /// cross-session bubbling or epoch mismatches.
+    pub async fn emit_subsession_updated(
+        &self,
+        descriptor: loom_protocol::subsession::SubsessionDescriptor,
+    ) {
+        let parent_id = descriptor.parent_session_id.clone();
+        let child_id = descriptor.child_session_id.clone();
+        if let Some(parent_runtime) = self.get(&parent_id).await {
+            parent_runtime
+                .shared
+                .emit_local(SessionEvent::SubsessionUpdated {
+                    descriptor: descriptor.clone(),
+                })
+                .await;
+        }
+        if child_id != parent_id
+            && let Some(child_runtime) = self.get(&child_id).await
+        {
+            child_runtime
+                .shared
+                .emit_local(SessionEvent::SubsessionUpdated { descriptor })
+                .await;
+        }
     }
 
     pub async fn is_deleting(&self, session_id: &str) -> bool {

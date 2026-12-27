@@ -699,3 +699,256 @@ async fn child_approval_bubbles_with_attribution_and_clamps_approved_always() {
         "narrowed child approved_always must never write global config.toml"
     );
 }
+
+#[tokio::test]
+async fn subsession_updated_uses_runtime_epoch_and_monotonic_seq_without_resync() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let config_dir = dir.path().join("cfg");
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    let provider = Arc::new(RecordingProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("child-done"),
+    )]]));
+    let options = SessionOptions::new().with_config_dir(config_dir);
+    let (mut client, _handle, registry, _store) =
+        spawn_with_registry(&workspace, test_config(), Some(provider), options);
+    client.initialize().await;
+
+    let parent_id = client.call(methods::SESSION_CREATE, json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let parent_sub = client
+        .call(methods::SESSION_SUBSCRIBE, json!({"session_id": parent_id}))
+        .await;
+    let parent_epoch = parent_sub["snapshot"]["log_epoch"].as_u64().unwrap();
+    let parent_seq = parent_sub["snapshot"]["seq"].as_u64().unwrap();
+    assert!(parent_epoch >= 1, "parent log_epoch must start >= 1");
+    let mut parent_cursor =
+        loom_app_client::SessionCursor::new(&parent_id, parent_epoch, parent_seq);
+    let parent_snapshot: loom_protocol::Snapshot =
+        serde_json::from_value(parent_sub["snapshot"].clone()).unwrap();
+    let mut parent_state = loom_tui::AppState::from_snapshot(&parent_snapshot);
+
+    let host = registry.host_for_parent(&parent_id).unwrap();
+    let def = SubagentDefinition::named("worker");
+    let spec = ChildSessionSpec::new(&parent_id, ChildSessionMode::Fresh)
+        .with_name("worker")
+        .with_definition(def);
+    let child_id = host
+        .spawn_child_with_worktree(spec, false)
+        .await
+        .unwrap()
+        .child_session_id;
+
+    let child_sub = client
+        .call(methods::SESSION_SUBSCRIBE, json!({"session_id": child_id}))
+        .await;
+    let child_epoch = child_sub["snapshot"]["log_epoch"].as_u64().unwrap();
+    let child_seq = child_sub["snapshot"]["seq"].as_u64().unwrap();
+    assert!(child_epoch >= 1, "child log_epoch must start >= 1");
+    let mut child_cursor = loom_app_client::SessionCursor::new(&child_id, child_epoch, child_seq);
+
+    client
+        .call(
+            methods::SESSION_PROMPT,
+            text_prompt(&child_id, "say done", "follow_up"),
+        )
+        .await;
+
+    let events = tokio::time::timeout(std::time::Duration::from_secs(10), client.until_agent_end())
+        .await
+        .expect("child turn should finish");
+
+    let parent_updates: Vec<_> = events
+        .iter()
+        .filter(|params| {
+            params.session_id == parent_id
+                && matches!(params.event, SessionEvent::SubsessionUpdated { .. })
+        })
+        .collect();
+    assert!(
+        parent_updates.len() >= 2,
+        "expected starting and finished SubsessionUpdated on parent, got {parent_updates:?}"
+    );
+    let mut prev_seq = parent_seq;
+    for params in parent_updates {
+        assert_eq!(
+            params.log_epoch, parent_epoch,
+            "SubsessionUpdated must use parent runtime log_epoch"
+        );
+        assert!(
+            params.seq > prev_seq,
+            "SubsessionUpdated seq {} must increase past {prev_seq}",
+            params.seq
+        );
+        prev_seq = params.seq;
+        let advance = parent_cursor.advance(params);
+        assert_eq!(
+            advance,
+            loom_app_client::CursorAdvance::Advanced,
+            "SubsessionUpdated must advance parent SessionCursor without EpochChanged/Gap"
+        );
+        let effects = parent_state.handle_session_event(params);
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, loom_tui::Effect::ResyncTranscript)),
+            "SubsessionUpdated must not trigger ResyncTranscript: {effects:?}"
+        );
+    }
+    assert_eq!(parent_state.subsessions.len(), 1);
+    assert_eq!(
+        parent_state.subsessions[0].state,
+        loom_protocol::subsession::SubsessionState::Idle
+    );
+
+    // Advance child_cursor across the entire child runtime stream in order
+    // (skipping parent-forwarded child events, which carry `parent_epoch` and
+    // feed the read-only side panel rather than the child tab cursor).
+    let mut child_update_count = 0usize;
+    for params in events.iter().filter(|p| p.session_id == child_id) {
+        if params.log_epoch != child_epoch {
+            assert_eq!(
+                params.log_epoch, parent_epoch,
+                "unexpected epoch on child event {:?}: {:?}",
+                params.event, params.log_epoch
+            );
+            continue;
+        }
+        let advance = child_cursor.advance(params);
+        assert!(
+            matches!(
+                advance,
+                loom_app_client::CursorAdvance::Advanced
+                    | loom_app_client::CursorAdvance::Transient
+            ),
+            "unexpected child cursor result for {:?}: {advance:?}",
+            params.event
+        );
+        if matches!(params.event, SessionEvent::SubsessionUpdated { .. }) {
+            child_update_count += 1;
+        }
+    }
+    assert!(
+        child_update_count >= 2,
+        "expected starting and finished SubsessionUpdated on child, got {child_update_count}"
+    );
+}
+
+#[tokio::test]
+async fn child_approval_resolves_when_both_parent_and_child_are_subscribed() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let config_dir = dir.path().join("cfg");
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    let provider = Arc::new(RecordingProvider::new(vec![
+        vec![ModelEvent::Message(Message {
+            provenance: None,
+            provider: None,
+            model: None,
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_call(
+                "call-write-both",
+                "write",
+                json!({"path": "both.txt", "content": "ok"}),
+            )],
+            stop_reason: Some(StopReason::ToolUse),
+            usage: None,
+        })],
+        vec![ModelEvent::Message(Message::assistant_text("both-done"))],
+    ]));
+
+    let mut config = test_config();
+    config.permission_mode = Some("default".to_string());
+    let options = SessionOptions::new().with_config_dir(config_dir);
+    let (mut client, _handle, registry, _store) =
+        spawn_with_registry(&workspace, config, Some(provider), options);
+    client.initialize().await;
+
+    let parent_id = client.call(methods::SESSION_CREATE, json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = client
+        .call(methods::SESSION_SUBSCRIBE, json!({"session_id": parent_id}))
+        .await;
+    let host = registry.host_for_parent(&parent_id).unwrap();
+
+    let mut def = SubagentDefinition::named("editor");
+    def.tools = Some(vec!["write".to_string()]);
+    def.permission_mode = Some(loom_core::PermissionMode::new("default"));
+    let spec = ChildSessionSpec::new(&parent_id, ChildSessionMode::Fresh)
+        .with_name("editor")
+        .with_definition(def);
+    let child_id = host
+        .spawn_child_with_worktree(spec, false)
+        .await
+        .unwrap()
+        .child_session_id;
+
+    // Subscribe directly to child_id as well (so child_runtime exists in owners).
+    let _ = client
+        .call(methods::SESSION_SUBSCRIBE, json!({"session_id": child_id}))
+        .await;
+    client
+        .call(
+            methods::SESSION_PROMPT,
+            text_prompt(&child_id, "create both.txt", "follow_up"),
+        )
+        .await;
+
+    let events = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client
+            .events_until(|params| matches!(params.event, SessionEvent::InteractionPending { .. })),
+    )
+    .await
+    .expect("interaction_pending");
+    let interaction = events
+        .into_iter()
+        .find_map(|p| match p.event {
+            SessionEvent::InteractionPending { interaction } => Some(interaction),
+            _ => None,
+        })
+        .expect("pending interaction");
+    assert_eq!(interaction.session_id.as_deref(), Some(child_id.as_str()));
+    assert_eq!(
+        interaction.parent_session_id.as_deref(),
+        Some(parent_id.as_str())
+    );
+
+    let resolved = client
+        .call(
+            methods::INTERACTION_RESOLVE,
+            json!({
+                "session_id": child_id,
+                "interaction_id": interaction.id,
+                "resolution": {"type": "approved"}
+            }),
+        )
+        .await;
+    assert_eq!(resolved["status"], "resolved");
+
+    // Child waiter must wake and finish the turn rather than hanging forever.
+    let end_events = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.events_until(|params| {
+            params.session_id == child_id && matches!(params.event, SessionEvent::AgentEnd { .. })
+        }),
+    )
+    .await
+    .expect("child turn must complete after approval resolve");
+    assert!(
+        end_events.iter().any(|p| matches!(
+            &p.event,
+            SessionEvent::InteractionResolved { interaction_id, .. } if interaction_id == &interaction.id
+        )),
+        "expected InteractionResolved event before AgentEnd"
+    );
+    assert!(workspace.join("both.txt").exists());
+}

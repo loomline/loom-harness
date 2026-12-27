@@ -339,6 +339,30 @@ impl RuntimeShared {
     /// Used when an event pair must be ordered atomically with turn setup or
     /// steering against snapshot/delete decisions.
     pub async fn emit_locked(&self, state: &mut RuntimeState, event: SessionEvent) {
+        self.emit_with_routing_locked(state, event, true).await;
+    }
+
+    /// Emits an event on this runtime's own log epoch and sequence stream
+    /// (recording it in the journal unless transient) and delivers it only to
+    /// subscribers of `self.session_id`, without bubbling to a parent session.
+    pub async fn emit_local(&self, event: SessionEvent) {
+        if self.is_deleted() || self.is_unsubscribed() {
+            return;
+        }
+        let mut state = self.state.lock().await;
+        if self.is_deleted() || self.is_unsubscribed() {
+            return;
+        }
+        self.emit_with_routing_locked(&mut state, event, false)
+            .await;
+    }
+
+    async fn emit_with_routing_locked(
+        &self,
+        state: &mut RuntimeState,
+        event: SessionEvent,
+        bubble_to_parent: bool,
+    ) {
         let prompt_transition = match &event {
             SessionEvent::InteractionPending { interaction } => {
                 Some((true, format!("interaction:{}", interaction.id)))
@@ -348,7 +372,7 @@ impl RuntimeShared {
             }
             _ => None,
         };
-        self.emit_raw_locked(state, event).await;
+        self.emit_raw_locked(state, event, bubble_to_parent).await;
         if let Some((opened, key)) = prompt_transition {
             if opened {
                 self.register_ui_prompt_locked(state, key).await;
@@ -358,7 +382,12 @@ impl RuntimeShared {
         }
     }
 
-    async fn emit_raw_locked(&self, state: &mut RuntimeState, event: SessionEvent) {
+    async fn emit_raw_locked(
+        &self,
+        state: &mut RuntimeState,
+        event: SessionEvent,
+        bubble_to_parent: bool,
+    ) {
         if self.is_deleted() || self.is_unsubscribed() || self.outbound_close.is_cancelled() {
             return;
         }
@@ -393,7 +422,8 @@ impl RuntimeShared {
         }
         let value = serde_json::to_value(&params).expect("session event params serialize");
         let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
-        if let Some(parent_id) = self.parent_session_id()
+        if bubble_to_parent
+            && let Some(parent_id) = self.parent_session_id()
             && parent_id != self.session_id
             && matches!(
                 params.event,
@@ -669,6 +699,12 @@ impl RuntimeShared {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
     }
 
+    pub async fn has_interaction_waiter(&self, interaction_id: &str) -> bool {
+        let state = self.state.lock().await;
+        state.waiters.contains_key(interaction_id)
+            || state.input_waiters.contains_key(interaction_id)
+    }
+
     pub fn pending_ui_prompt_count(&self) -> usize {
         self.pending_ui_prompt_ids
             .lock()
@@ -706,6 +742,7 @@ impl RuntimeShared {
                     depth: active_count,
                     waiting_for_input: active_count > 0,
                 },
+                false,
             )
             .await;
         }
@@ -731,6 +768,7 @@ impl RuntimeShared {
                     depth: active_count,
                     waiting_for_input: active_count > 0,
                 },
+                false,
             )
             .await;
         }
@@ -823,6 +861,7 @@ impl RuntimeShared {
                     depth: active_count,
                     waiting_for_input: active_count > 0,
                 },
+                false,
             )
             .await;
         }

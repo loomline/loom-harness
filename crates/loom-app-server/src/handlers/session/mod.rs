@@ -363,7 +363,18 @@ pub(super) async fn resolve_interaction(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: InteractionResolveParams = parse_params(request)?;
-    let Some(shared) = state.ownership.get_shared(&params.session_id).await else {
+    // Parent-hosted child brokers hold live approval waiters in `child_shared`
+    // even when a standalone child tab runtime is also open in `owners`.
+    let shared = if let Some(child_shared) =
+        state.ownership.get_child_shared(&params.session_id).await
+        && child_shared
+            .has_interaction_waiter(&params.interaction_id)
+            .await
+    {
+        child_shared
+    } else if let Some(shared) = state.ownership.get_shared(&params.session_id).await {
+        shared
+    } else {
         return to_value(InteractionResolveResult {
             interaction_id: params.interaction_id,
             status: InteractionResolveStatus::Unknown,
