@@ -16,6 +16,8 @@ use loom_policy::PolicyEngine;
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
 use crate::context::anti_loop::RuntimeAntiLoopHook;
+use crate::context::capability_health::CapabilityHealthHook;
+use crate::context::error_evidence::RuntimeErrorEvidenceHook;
 use crate::context::projector_commit::{ProjectionCommitMiddleware, ProjectorPressureEstimator};
 use crate::context::s3_budget::RuntimeRequestHook;
 use crate::context_files::load_context_files;
@@ -785,6 +787,12 @@ impl RuntimeSession {
         agent_hooks.add(Arc::new(RuntimeAntiLoopHook::new(Arc::clone(
             &self.anti_loop,
         ))));
+        agent_hooks.add(Arc::new(RuntimeErrorEvidenceHook::from_store(
+            self.error_evidence.clone(),
+        )));
+        agent_hooks.add(Arc::new(CapabilityHealthHook::new(Arc::clone(
+            &self.capability_health,
+        ))));
         agent_hooks.add(Arc::new(RuntimeRequestHook::new(
             Arc::clone(&self.request_projector),
             Arc::clone(&self.s3_budget),
@@ -973,6 +981,9 @@ impl RuntimeSession {
         self.activated_tools = next_activated_tools;
         self.tools = prepared.tools;
         self.tool_origins = prepared.tool_origins;
+        self.error_evidence
+            .set_tool_origins(self.tool_origins.clone());
+        self.sync_capability_health();
         self.toolkit = prepared.toolkit;
         self.system_prompt = prepared.system_prompt;
         self.hooks = prepared.merged_hooks;

@@ -33,9 +33,9 @@ pub(super) fn find_admitted_request_outcome(
                 matched_invocation_id = Some(execution.invocation_id.clone());
                 ended_status = None;
             }
-            EntryKind::InvocationEnded { execution, status }
-                if matched_invocation_id.as_deref() == Some(execution.invocation_id.as_str()) =>
-            {
+            EntryKind::InvocationEnded {
+                execution, status, ..
+            } if matched_invocation_id.as_deref() == Some(execution.invocation_id.as_str()) => {
                 ended_status = Some(*status);
             }
             _ => {}

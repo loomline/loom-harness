@@ -683,6 +683,19 @@ impl CompositeExtensionHost {
         errors
     }
 
+    /// Non-destructive snapshot of active load/error records. Unlike
+    /// [`Self::take_runtime_errors`], this never drains adapter error queues.
+    pub fn runtime_error_summary(&self) -> Vec<ExtensionLoadError> {
+        let current = self.active.read().expect("composite active lock poisoned");
+        let mut errors = current.load_errors.clone();
+        for err in current.adapters.iter().flat_map(|a| a.load_errors()) {
+            if !errors.contains(err) {
+                errors.push(err.clone());
+            }
+        }
+        errors
+    }
+
     pub async fn check_session_mutation(
         &self,
         mutation: &SessionMutation,

@@ -631,7 +631,7 @@ async fn sibling_outcome_persists_and_resume_load_closes_only_orphan() {
     let after_cont = env.store.load(&session_id).unwrap();
     assert!(after_cont.entries.iter().any(|e| matches!(
         &e.kind,
-        EntryKind::InvocationEnded { execution, status: InvocationEndStatus::Interrupted }
+        EntryKind::InvocationEnded { execution, status: InvocationEndStatus::Interrupted, .. }
             if execution.invocation_id == "inv-crash"
     )));
 }

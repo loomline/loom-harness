@@ -27,7 +27,7 @@ use crate::catalog::{EnvKeys, ResolvedModel};
 use crate::config::RuntimeConfig;
 use crate::context::{
     AntiLoopConfig, ClockFn, ContextReportObserver, DefaultProvenanceFormatter,
-    ProvenanceFormatter, S3BudgetConfig,
+    ErrorEvidenceConfig, ProvenanceFormatter, S3BudgetConfig,
 };
 use crate::context_files::ContextFilePolicy;
 use crate::extensions::ResourcePolicyFn;
@@ -260,6 +260,8 @@ pub struct RuntimeHooks {
     /// [`AntiLoopConfig::default`] (`error_threshold = 2`,
     /// `non_error_threshold = 4`, `window_size = 16`, enabled).
     pub anti_loop: AntiLoopConfig,
+    /// Bounded, provenance-split S3 error evidence contributor configuration.
+    pub error_evidence: ErrorEvidenceConfig,
     /// Opt-in configuration for built-in context recovery tools (`context_read`
     /// and deferred `context_search`). Disabled by default in `loom-runtime`.
     pub context_tools: ContextToolsConfig,
@@ -334,6 +336,7 @@ impl Default for RuntimeHooks {
             s3_budget: S3BudgetConfig::default(),
             provenance_formatter: Some(Arc::new(DefaultProvenanceFormatter)),
             anti_loop: AntiLoopConfig::default(),
+            error_evidence: ErrorEvidenceConfig::default(),
             context_tools: ContextToolsConfig::disabled(),
             tool_search_index: None,
             microcompact_config: None,
@@ -735,6 +738,18 @@ impl RuntimeHooks {
     /// Disable the tiered error-aware anti-loop S3 contributor.
     pub fn without_anti_loop(mut self) -> Self {
         self.anti_loop = AntiLoopConfig::disabled();
+        self
+    }
+
+    /// Configure the bounded S3 error evidence contributor.
+    pub fn with_error_evidence(mut self, config: ErrorEvidenceConfig) -> Self {
+        self.error_evidence = config;
+        self
+    }
+
+    /// Disable the bounded S3 error evidence contributor.
+    pub fn without_error_evidence(mut self) -> Self {
+        self.error_evidence = ErrorEvidenceConfig::disabled();
         self
     }
 

@@ -180,7 +180,9 @@ fn entry_label(entry: &SessionEntry) -> Option<String> {
         EntryKind::InvocationStarted { execution, .. } => {
             format!("invocation started: {}", execution.invocation_id)
         }
-        EntryKind::InvocationEnded { execution, status } => {
+        EntryKind::InvocationEnded {
+            execution, status, ..
+        } => {
             format!("invocation ended: {} ({status:?})", execution.invocation_id)
         }
         EntryKind::OperationIntent { intent } => {

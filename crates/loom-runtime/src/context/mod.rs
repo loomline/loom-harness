@@ -2,7 +2,9 @@
 //! per-request context reporting for `loom-runtime`.
 
 pub mod anti_loop;
+pub mod capability_health;
 pub mod epoch;
+pub mod error_evidence;
 pub mod ledger;
 pub mod pressure;
 pub mod projector;
@@ -14,9 +16,17 @@ pub mod s3_budget;
 mod s3_compress;
 
 pub use anti_loop::{AntiLoopConfig, AntiLoopHook, PRIORITY_ANTI_LOOP};
+pub use capability_health::{
+    CAPABILITY_HEALTH_KIND, CAPABILITY_HEALTH_SOURCE, CapabilityHealthHook,
+    CapabilityHealthSnapshot, PRIORITY_CAPABILITY_HEALTH,
+};
 pub use epoch::{
     EpochSwitchReason, sha256_hex, system_prompt_digest, tool_definition_digest,
     tool_definitions_with_digests, tool_schema_digest,
+};
+pub use error_evidence::{
+    ERROR_EVIDENCE_KIND, ERROR_EVIDENCE_SOURCE_TRUSTED, ErrorEvidenceConfig, ErrorEvidenceStore,
+    PRIORITY_ERROR_EVIDENCE, RuntimeErrorEvidenceHook,
 };
 pub use ledger::{CompactedView, FrozenOverrideKey, ProjectionLedger, S0Evaluation};
 pub use pressure::{AnchorState, EpochUsageAnchor, delta_since_anchor, effective_pressure};

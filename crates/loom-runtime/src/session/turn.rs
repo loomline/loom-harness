@@ -518,6 +518,7 @@ impl RuntimeSession {
         let mut result_ids: HashSet<String> = HashSet::new();
         let mut pending_calls: Vec<(String, String)> = Vec::new();
         let mut end_reason: Option<AgentEndReason> = None;
+        let mut last_error: Option<LoomError> = None;
 
         let run_loop = async {
             let (mut run, core_steer) = agent.start(context, agent_input, cancel)?;
@@ -688,13 +689,20 @@ impl RuntimeSession {
                                 }
                             }
                         } else {
-                            if message.role == Role::Assistant {
-                                for block in &message.content {
-                                    if let ContentBlock::ToolCall { id, name, .. } = block {
-                                        pending_calls.push((id.clone(), name.clone()));
-                                    }
-                                }
-                            }
+                            let assistant_calls = if message.role == Role::Assistant {
+                                message
+                                    .content
+                                    .iter()
+                                    .filter_map(|block| match block {
+                                        ContentBlock::ToolCall { id, name, .. } => {
+                                            Some((id.clone(), name.clone()))
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect::<Vec<_>>()
+                            } else {
+                                Vec::new()
+                            };
                             if message.role == Role::Tool {
                                 let mut delivered = Vec::new();
                                 for block in &message.content {
@@ -718,6 +726,10 @@ impl RuntimeSession {
                                     message: message.clone(),
                                 },
                             )?;
+                            // Register pending calls strictly after the
+                            // assistant entry commits so an append failure
+                            // cannot leave orphan synthetic tool results.
+                            pending_calls.extend(assistant_calls);
                             if let Some(usage) = message.usage {
                                 let model = message
                                     .model
@@ -762,6 +774,16 @@ impl RuntimeSession {
                         self.skill_load_cache.clear();
                         self.request_projector.discard_staged();
                     }
+                    AgentEvent::CompactionEnd {
+                        outcome: loom_core::CompactionOutcome::Failed,
+                        error: Some(err),
+                        ..
+                    } => {
+                        self.error_evidence.record_compaction_error(&err.message);
+                    }
+                    AgentEvent::Error { error } => {
+                        last_error = Some(error.clone());
+                    }
                     AgentEvent::AgentEnd { reason } => {
                         end_reason = Some(reason.clone());
                     }
@@ -790,7 +812,25 @@ impl RuntimeSession {
             controller.jobs.cancel_session(&self.session_id).await;
         }
         turn_guard.finish(interrupted);
-        if loop_result.is_err() {
+        if let Err(err) = &loop_result {
+            let failure_error = last_error.as_ref().unwrap_or(err);
+            let failure_record =
+                super::turn_reconcile::failure_record_for_error(failure_error, end_reason.as_ref());
+            super::turn_reconcile::reconcile_failed_turn(
+                store.as_ref(),
+                raw_store.as_ref(),
+                &session_id,
+                lease.as_ref(),
+                &branch_id,
+                &invocation_ref,
+                invocation_started_committed,
+                std::mem::take(&mut turn_tool_results),
+                std::mem::take(&mut pending_calls),
+                &result_ids,
+                end_reason.as_ref(),
+                &failure_record,
+            );
+            self.error_evidence.record_failure(&failure_record);
             // Best-effort persistence so activations completed before a
             // failure are not lost without masking the original turn error.
             let _ = self.sync_toolkit_activation();
@@ -802,6 +842,8 @@ impl RuntimeSession {
             {
                 let _ = self.rebuild_agent();
             }
+            #[cfg(feature = "mcp")]
+            self.sync_capability_health();
         }
         loop_result?;
         // Persist activations BEFORE `rebuild_agent()` updates
@@ -816,6 +858,7 @@ impl RuntimeSession {
             if lazy_changed {
                 let _ = self.rebuild_agent();
             }
+            self.sync_capability_health();
         }
 
         if !turn_tool_results.is_empty() {
@@ -828,10 +871,12 @@ impl RuntimeSession {
             )?;
         }
         if !matches!(end_reason, Some(AgentEndReason::Suspended)) {
+            let suspended =
+                super::turn_reconcile::suspended_tool_call_ids(store.as_ref(), &session_id);
             let synthetic_result = super::turn_reconcile::synthetic_end_result(end_reason.as_ref());
             let synthetic: Vec<ContentBlock> = pending_calls
                 .into_iter()
-                .filter(|(id, _)| !result_ids.contains(id))
+                .filter(|(id, _)| !result_ids.contains(id) && !suspended.contains(id))
                 .map(|(id, name)| ContentBlock::from_tool_result(id, Some(name), &synthetic_result))
                 .collect();
             if !synthetic.is_empty() {
@@ -863,6 +908,17 @@ impl RuntimeSession {
         record_prompt_snapshot(store.as_ref(), &session_id, &prompt, &sections, &tools)?;
         let final_reason =
             end_reason.ok_or_else(|| LoomError::session("agent stream ended without agent_end"))?;
+        let invocation_error = if matches!(
+            final_reason,
+            AgentEndReason::Error | AgentEndReason::Cancelled
+        ) {
+            let err_opt = last_error
+                .or_else(|| (final_reason == AgentEndReason::Cancelled).then(LoomError::cancel));
+            err_opt
+                .map(|e| super::turn_reconcile::failure_record_for_error(&e, Some(&final_reason)))
+        } else {
+            None
+        };
         if invocation_started_committed {
             raw_store.commit_batch(
                 &session_id,
@@ -871,11 +927,17 @@ impl RuntimeSession {
                 vec![EntryKind::InvocationEnded {
                     execution: invocation_ref,
                     status: end_status_for_reason(&final_reason),
+                    error: invocation_error.clone(),
                 }],
                 None,
                 None,
                 DurabilityLevel::PowerLoss,
             )?;
+        }
+        if let Some(ref record) = invocation_error {
+            self.error_evidence.record_failure(record);
+        } else if final_reason == AgentEndReason::Completed {
+            self.error_evidence.record_successful_turn();
         }
         self.request_projector.sync_session_leaf();
         self.flush_turn_observability();

@@ -305,6 +305,7 @@ impl RuntimeSession {
             let _ = self.raw_store.release_writer(&lease);
         }
         self.skill_load_cache.clear();
+        self.error_evidence.clear();
         self.steer_router.reset();
         let _ = self.model_switch_slot.take();
         self.settled_wake_continuations = 0;

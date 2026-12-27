@@ -172,6 +172,11 @@ impl RuntimeSession {
             let mut partial_audit_entry_id = None;
             if !erased_blob_ids.is_empty() {
                 self.skill_load_cache.clear();
+                self.error_evidence.clear();
+                self.capability_health
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .purge_session_bound();
                 self.reset_context_epoch(EpochSwitchReason::SecurityErasure);
                 if let Ok(partial) = self.store.erase_entries(
                     &self.session_id,
@@ -211,6 +216,11 @@ impl RuntimeSession {
             Err(err) => {
                 if !erased_blob_ids.is_empty() {
                     self.skill_load_cache.clear();
+                    self.error_evidence.clear();
+                    self.capability_health
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .purge_session_bound();
                     self.reset_context_epoch(EpochSwitchReason::SecurityErasure);
                     let _ = self.restore_activation_from_store_and_rebuild();
                     let details = match err.details.clone() {
@@ -239,6 +249,11 @@ impl RuntimeSession {
         // rebuilding so a rebuild-hook rejection cannot leave stale overrides
         // or suppress the SecurityErasure epoch transition.
         self.skill_load_cache.clear();
+        self.error_evidence.clear();
+        self.capability_health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_session_bound();
         self.reset_context_epoch(EpochSwitchReason::SecurityErasure);
         self.restore_activation_from_store_and_rebuild()?;
 

@@ -1,7 +1,7 @@
 use loom_core::{
-    ArtifactRef, CommitSeq, ContentBlock, ExecutionRef, ExecutionTrigger, InteractionResolution,
-    LoomError, Message, MessageProvenance, OperationIntentRecord, OperationOutcomeRecord,
-    PendingInteraction, PromptSection, Role, SuspensionRequest, Usage,
+    ArtifactRef, CommitSeq, ContentBlock, ExecutionRef, ExecutionTrigger, FailureRecord,
+    InteractionResolution, LoomError, Message, MessageProvenance, OperationIntentRecord,
+    OperationOutcomeRecord, PendingInteraction, PromptSection, Role, SuspensionRequest, Usage,
 };
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -216,6 +216,8 @@ pub enum EntryKind {
     InvocationEnded {
         execution: ExecutionRef,
         status: InvocationEndStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<FailureRecord>,
     },
     /// Write-ahead logical operation intent committed before execution.
     OperationIntent {

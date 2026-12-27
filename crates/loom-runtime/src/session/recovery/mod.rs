@@ -9,9 +9,9 @@ use std::sync::Arc;
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, ApprovalAuditEvent, ApprovalReason, CancellationToken,
     CommitSeq, DecisionSource, ErrorKind, ExecutionFrame, ExecutionRef, ExecutionTrigger,
-    InteractionResolution, InvocationIdentity, LoomError, ModelProvider, OperationKind,
-    OperationOutcomeRecord, OperationOutcomeStatus, PermissionDecision, PermissionPolicy,
-    PermissionRequest, SuspensionRequest, SuspensionResolutionEntry, ToolOrigin,
+    FailureRecord, InteractionResolution, InvocationIdentity, LoomError, ModelProvider,
+    OperationKind, OperationOutcomeRecord, OperationOutcomeStatus, PermissionDecision,
+    PermissionPolicy, PermissionRequest, SuspensionRequest, SuspensionResolutionEntry, ToolOrigin,
 };
 use loom_session::{
     AuditProjection, BranchId, ClientProjection, CommitReceipt, DEFAULT_BRANCH_ID, DurabilityLevel,
@@ -91,6 +91,33 @@ struct BranchRecoveryScan {
     orphan_intents: Vec<loom_core::OperationIntentRecord>,
     pending_suspensions: Vec<SuspensionRequest>,
     abandoned_invocation: Option<(ExecutionRef, String)>,
+    latest_failure: Option<FailureRecord>,
+}
+
+fn format_recovery_note(failure: &FailureRecord) -> String {
+    let kind = crate::context::error_evidence::error_kind_label(failure.kind);
+    let retryable = if failure.retryable { "yes" } else { "no" };
+    let tail = crate::context::error_evidence::redacted_tail(&failure.message, 240);
+    let handle =
+        crate::context::error_evidence::extract_context_handle(&failure.message).or_else(|| {
+            failure
+                .hint
+                .as_deref()
+                .and_then(crate::context::error_evidence::extract_context_handle)
+        });
+    let mut note = format!(
+        "Previous execution failed (kind: {kind}, retryable: {retryable}): {tail}. Inspect current state before repeating any action that may already have completed."
+    );
+    if let Some(hint) = failure.hint.as_deref().filter(|h| !h.trim().is_empty()) {
+        note.push_str(&format!(
+            " Hint: {}.",
+            crate::context::error_evidence::redacted_tail(hint, 120)
+        ));
+    }
+    if let Some(handle) = handle {
+        note.push_str(&format!(" Handle: {handle}."));
+    }
+    note
 }
 
 fn scan_branch_for_recovery(session: &Session) -> Result<BranchRecoveryScan, LoomError> {
@@ -105,6 +132,7 @@ fn scan_branch_for_recovery(session: &Session) -> Result<BranchRecoveryScan, Loo
 
     let mut open_invocations: BTreeMap<String, (ExecutionRef, String)> = BTreeMap::new();
     let mut invocation_order: Vec<String> = Vec::new();
+    let mut latest_failure: Option<FailureRecord> = None;
 
     for entry in path {
         match &entry.kind {
@@ -142,8 +170,13 @@ fn scan_branch_for_recovery(session: &Session) -> Result<BranchRecoveryScan, Loo
                 }
                 open_invocations.insert(inv_id, (execution.clone(), root_invocation_id.clone()));
             }
-            EntryKind::InvocationEnded { execution, .. } => {
+            EntryKind::InvocationEnded {
+                execution, error, ..
+            } => {
                 open_invocations.remove(&execution.invocation_id);
+                if let Some(record) = error {
+                    latest_failure = Some(record.clone());
+                }
             }
             _ => {}
         }
@@ -174,6 +207,7 @@ fn scan_branch_for_recovery(session: &Session) -> Result<BranchRecoveryScan, Loo
         orphan_intents,
         pending_suspensions,
         abandoned_invocation,
+        latest_failure,
     })
 }
 
@@ -426,6 +460,7 @@ impl RuntimeSession {
                 vec![EntryKind::InvocationEnded {
                     execution: abandoned_exec.clone(),
                     status: InvocationEndStatus::Interrupted,
+                    error: None,
                 }],
                 DurabilityLevel::PowerLoss,
             )?;
@@ -447,9 +482,12 @@ impl RuntimeSession {
             .with_branch(Some(branch_id))
         };
 
-        let note = policy
-            .recovery_note
-            .unwrap_or_else(|| DEFAULT_RECOVERY_NOTE.to_string());
+        let note = policy.recovery_note.unwrap_or_else(|| {
+            scan.latest_failure
+                .as_ref()
+                .map(format_recovery_note)
+                .unwrap_or_else(|| DEFAULT_RECOVERY_NOTE.to_string())
+        });
         let reason = self
             .run_turn_with_identity(
                 AgentInput::text(note),

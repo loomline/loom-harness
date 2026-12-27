@@ -222,6 +222,7 @@ async fn snapshot_resumable_reflects_idle_abandoned_paused_running_and_killed() 
             EntryKind::InvocationEnded {
                 execution: exec,
                 status: InvocationEndStatus::Completed,
+                error: None,
             },
         )
         .unwrap();

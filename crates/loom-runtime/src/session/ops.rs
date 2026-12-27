@@ -226,6 +226,7 @@ impl RuntimeSession {
             ));
         };
         let outcome = manager.handle_command(arg).await?;
+        self.sync_capability_health();
         if outcome.changed {
             self.rebuild_agent()?;
             self.sync_commands_changed();
@@ -394,6 +395,7 @@ impl RuntimeSession {
         {
             Ok(replaced) => replaced,
             Err(error) => {
+                self.error_evidence.record_compaction_error(&error.message);
                 let _ = self
                     .hooks
                     .emit(&HookEvent::CompactFailed {
@@ -475,6 +477,9 @@ impl RuntimeSession {
             let outcome = switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?;
             let _ = self.sync_branch_from_store();
             self.skill_load_cache.clear();
+            if let Ok(session) = self.load_session() {
+                self.error_evidence.reload_from_session(&session);
+            }
             self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
             self.restore_activation_from_store_and_rebuild()?;
             #[cfg(feature = "extensions")]
@@ -517,6 +522,9 @@ impl RuntimeSession {
         .await?;
         let _ = self.sync_branch_from_store();
         self.skill_load_cache.clear();
+        if let Ok(session) = self.load_session() {
+            self.error_evidence.reload_from_session(&session);
+        }
         self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
         self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]
@@ -588,6 +596,9 @@ impl RuntimeSession {
         .await?;
         let _ = self.sync_branch_from_store();
         self.skill_load_cache.clear();
+        if let Ok(session) = self.load_session() {
+            self.error_evidence.reload_from_session(&session);
+        }
         self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
         self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]

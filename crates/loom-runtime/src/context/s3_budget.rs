@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use super::anti_loop::PRIORITY_ANTI_LOOP;
 use super::epoch::sha256_hex;
+use super::error_evidence::PRIORITY_ERROR_EVIDENCE;
 use super::projector::RuntimeRequestProjector;
 use super::provenance::{ProvenanceFormatter, format_unformatted_s2_message};
 use super::s3_compress::{
@@ -473,7 +474,13 @@ fn singleton_dedupe_key(provenance: Option<&MessageProvenance>) -> Option<String
     let prov = provenance?;
     let is_singleton = matches!(
         prov.kind.as_str(),
-        "goal_objective" | "goal_reminder" | "plan_context" | "plan" | "reminder" | "anti_loop"
+        "goal_objective"
+            | "goal_reminder"
+            | "plan_context"
+            | "plan"
+            | "reminder"
+            | "anti_loop"
+            | "error_evidence"
     );
     is_singleton.then(|| format!("{}:{}", prov.source, prov.kind))
 }
@@ -485,7 +492,8 @@ pub fn priority_for_provenance(provenance: Option<&MessageProvenance>) -> u8 {
     };
     match prov.kind.as_str() {
         "goal_objective" | "goal_reminder" | "goal" | "next_step" | "blocker"
-        | "error_evidence" | "recovery_handle" => ContextItem::PRIORITY_GOAL,
+        | "recovery_handle" => ContextItem::PRIORITY_GOAL,
+        "error_evidence" => PRIORITY_ERROR_EVIDENCE,
         "plan_context" | "plan" => ContextItem::PRIORITY_PLAN,
         "anti_loop" => PRIORITY_ANTI_LOOP,
         "retrieval" | "semantic_memory" | "external_reference" => ContextItem::PRIORITY_RETRIEVAL,

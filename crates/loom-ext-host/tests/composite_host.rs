@@ -376,6 +376,16 @@ async fn composite_host_exposes_infos_errors_scopes_mutations_and_services() {
     assert_eq!(broken_info.errors.len(), 1);
     assert!(broken_info.errors[0].message.contains("missing:cap"));
 
+    // runtime_error_summary is non-destructive and must not drain take_runtime_errors.
+    let summary = host.runtime_error_summary();
+    assert!(
+        summary
+            .iter()
+            .any(|e| e.extension_id == "broken-missing-cap")
+    );
+    let summary_again = host.runtime_error_summary();
+    assert_eq!(summary, summary_again);
+
     // take_runtime_errors drains across active adapters.
     let runtime_errors = host.take_runtime_errors();
     assert_eq!(runtime_errors.len(), 1);

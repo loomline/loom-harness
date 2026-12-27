@@ -927,6 +927,7 @@ impl RuntimeSession {
         }
         if session_id != old_id {
             self.request_projector.reset_for_session_switch();
+            self.error_evidence.reload_from_session(&target_session);
             if let Some(lease) = old_lease {
                 let _ = self.raw_store.release_writer(&lease);
             }

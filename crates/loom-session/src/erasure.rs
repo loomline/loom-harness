@@ -520,9 +520,13 @@ fn redact_entry_kind(kind: EntryKind) -> EntryKind {
             trigger,
             client_request_id: None,
         },
-        EntryKind::InvocationEnded { execution, status } => {
-            EntryKind::InvocationEnded { execution, status }
-        }
+        EntryKind::InvocationEnded {
+            execution, status, ..
+        } => EntryKind::InvocationEnded {
+            execution,
+            status,
+            error: None,
+        },
         EntryKind::OperationIntent { mut intent } => {
             intent.arguments = None;
             intent.argument_digest.clear();
@@ -593,6 +597,8 @@ pub fn apply_erasure_in_memory(
     }
 
     let mut related_call_ids: HashSet<String> = HashSet::new();
+    let mut related_invocation_ids: HashSet<String> = HashSet::new();
+    let target_id_set: HashSet<&str> = target_entry_ids.iter().map(String::as_str).collect();
     for target_id in target_entry_ids {
         let idx = index_by_id[target_id];
         match &entries[idx].kind {
@@ -603,15 +609,32 @@ pub fn apply_erasure_in_memory(
                 if !intent.tool_call_id.is_empty() {
                     related_call_ids.insert(intent.tool_call_id.clone());
                 }
+                if !intent.execution.invocation_id.is_empty() {
+                    related_invocation_ids.insert(intent.execution.invocation_id.clone());
+                }
             }
             EntryKind::OperationOutcome { outcome } => {
                 if !outcome.tool_call_id.is_empty() {
                     related_call_ids.insert(outcome.tool_call_id.clone());
                 }
+                if !outcome.execution.invocation_id.is_empty() {
+                    related_invocation_ids.insert(outcome.execution.invocation_id.clone());
+                }
             }
-            EntryKind::SuspensionRecord { request, .. } => {
+            EntryKind::SuspensionRecord { execution, request } => {
                 if !request.tool_call_id().is_empty() {
                     related_call_ids.insert(request.tool_call_id().to_string());
+                }
+                if !execution.invocation_id.is_empty() {
+                    related_invocation_ids.insert(execution.invocation_id.clone());
+                }
+            }
+            EntryKind::SuspensionResolved { execution, .. }
+            | EntryKind::InvocationStarted { execution, .. }
+            | EntryKind::InvocationEnded { execution, .. }
+            | EntryKind::StateDelta { execution, .. } => {
+                if !execution.invocation_id.is_empty() {
+                    related_invocation_ids.insert(execution.invocation_id.clone());
                 }
             }
             EntryKind::PendingInteraction { interaction } => {
@@ -633,13 +656,67 @@ pub fn apply_erasure_in_memory(
         entries[idx].kind = redact_entry_kind(old_kind);
     }
 
+    // Any erased entry lying on the parent chain between an invocation's
+    // `InvocationStarted` and `InvocationEnded` (such as a `Message` from that
+    // turn) also scrubs `InvocationEnded.error`.
+    for entry in entries.iter() {
+        let EntryKind::InvocationEnded {
+            execution,
+            error: Some(_),
+            ..
+        } = &entry.kind
+        else {
+            continue;
+        };
+        if related_invocation_ids.contains(&execution.invocation_id) {
+            continue;
+        }
+        let mut cursor = entry.parent_id.as_deref();
+        let mut visited: HashSet<&str> = HashSet::new();
+        visited.insert(entry.id.as_str());
+        let mut span_hit = false;
+        let mut found_start = false;
+        while let Some(parent_id) = cursor {
+            if !visited.insert(parent_id) {
+                break;
+            }
+            let Some(&parent_idx) = index_by_id.get(parent_id) else {
+                break;
+            };
+            if target_id_set.contains(parent_id) {
+                span_hit = true;
+            }
+            if let EntryKind::InvocationStarted {
+                execution: start_exec,
+                ..
+            } = &entries[parent_idx].kind
+                && start_exec.invocation_id == execution.invocation_id
+            {
+                found_start = true;
+                break;
+            }
+            cursor = entries[parent_idx].parent_id.as_deref();
+        }
+        if found_start && span_hit {
+            related_invocation_ids.insert(execution.invocation_id.clone());
+        }
+    }
+
     let erased_blobs: HashSet<String> = erased_blob_ids
         .iter()
         .map(|id| id.to_ascii_lowercase())
         .collect();
-    if !related_call_ids.is_empty() || !erased_blobs.is_empty() {
+    if !related_call_ids.is_empty()
+        || !related_invocation_ids.is_empty()
+        || !erased_blobs.is_empty()
+    {
         for entry in entries.iter_mut() {
             match &mut entry.kind {
+                EntryKind::InvocationEnded {
+                    execution, error, ..
+                } if related_invocation_ids.contains(&execution.invocation_id) => {
+                    *error = None;
+                }
                 EntryKind::OperationIntent { intent }
                     if related_call_ids.contains(&intent.tool_call_id) =>
                 {

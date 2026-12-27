@@ -883,3 +883,173 @@ fn pending_interactions_suppresses_raw_tool_call_args_after_suspension_erasure_w
         other => panic!("expected ToolApproval, got {other:?}"),
     }
 }
+
+#[test]
+fn legacy_v2_invocation_ended_without_error_deserializes_as_none() {
+    let line = json!({
+        "id": "e1",
+        "parentId": null,
+        "v": 2,
+        "type": "invocation_ended",
+        "execution": ExecutionRef::new("s1", "runtime", "inv-legacy"),
+        "status": "error"
+    })
+    .to_string();
+    let parsed = loom_session::parse_entry_line(&line).unwrap();
+    match parsed {
+        loom_session::ParsedLine::Entry(entry) => match entry.kind {
+            EntryKind::InvocationEnded {
+                execution,
+                status,
+                error,
+            } => {
+                assert_eq!(execution.invocation_id, "inv-legacy");
+                assert_eq!(status, loom_session::InvocationEndStatus::Error);
+                assert_eq!(error, None);
+            }
+            other => panic!("expected InvocationEnded, got {other:?}"),
+        },
+        other => panic!("expected Entry, got {other:?}"),
+    }
+}
+
+#[test]
+fn erasing_invocation_ended_or_same_invocation_message_scrubs_invocation_error() {
+    let dir = TempDirGuard::new("loom-session-erasure-inv-error");
+    let store = FileSessionStore::new(dir.path());
+    let created = store.create().unwrap();
+    let id = &created.id;
+
+    let make_failure = |msg: &str| {
+        loom_core::FailureRecord::from_error(
+            &loom_core::LoomError::new(loom_core::ErrorKind::Upstream, msg),
+            loom_core::FailureOrigin::Provider,
+            loom_core::ErrorDisposition::AbortTurn,
+            loom_core::SideEffectState::NotStarted,
+            loom_core::ErrorVisibility::Both,
+        )
+    };
+
+    // Invocation 1: erase a message in its span -> scrubs inv-1 error.
+    let exec1 = ExecutionRef::new(id, "runtime", "inv-1");
+    store
+        .append(
+            id,
+            EntryKind::InvocationStarted {
+                execution: exec1.clone(),
+                parent_invocation_id: None,
+                root_invocation_id: "inv-1".into(),
+                trigger: loom_core::ExecutionTrigger::UserInput,
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+    let msg1 = store
+        .append(
+            id,
+            EntryKind::Message {
+                message: Message::user("SENSITIVE_PROMPT_1"),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            id,
+            EntryKind::InvocationEnded {
+                execution: exec1,
+                status: loom_session::InvocationEndStatus::Error,
+                error: Some(make_failure("SENSITIVE_ERR_1")),
+            },
+        )
+        .unwrap();
+
+    // Invocation 2: erase the InvocationEnded entry itself -> scrubs inv-2 error.
+    let exec2 = ExecutionRef::new(id, "runtime", "inv-2");
+    store
+        .append(
+            id,
+            EntryKind::InvocationStarted {
+                execution: exec2.clone(),
+                parent_invocation_id: None,
+                root_invocation_id: "inv-2".into(),
+                trigger: loom_core::ExecutionTrigger::UserInput,
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+    let end2 = store
+        .append(
+            id,
+            EntryKind::InvocationEnded {
+                execution: exec2,
+                status: loom_session::InvocationEndStatus::Error,
+                error: Some(make_failure("SENSITIVE_ERR_2")),
+            },
+        )
+        .unwrap();
+
+    // Invocation 3: untouched -> keeps its error intact.
+    let exec3 = ExecutionRef::new(id, "runtime", "inv-3");
+    store
+        .append(
+            id,
+            EntryKind::InvocationStarted {
+                execution: exec3.clone(),
+                parent_invocation_id: None,
+                root_invocation_id: "inv-3".into(),
+                trigger: loom_core::ExecutionTrigger::UserInput,
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            id,
+            EntryKind::Message {
+                message: Message::user("SAFE_PROMPT_3"),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            id,
+            EntryKind::InvocationEnded {
+                execution: exec3,
+                status: loom_session::InvocationEndStatus::Error,
+                error: Some(make_failure("KEEP_ERR_3")),
+            },
+        )
+        .unwrap();
+
+    store
+        .erase_entries(
+            id,
+            None,
+            EntryErasureRequest::new("purge sensitive invocations")
+                .with_entry_ids(vec![msg1.id, end2.id]),
+        )
+        .unwrap();
+
+    let loaded = store.load(id).unwrap();
+    let ended_errors: Vec<(String, Option<String>)> = loaded
+        .entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntryKind::InvocationEnded {
+                execution, error, ..
+            } => Some((
+                execution.invocation_id.clone(),
+                error.as_ref().map(|r| r.message.clone()),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ended_errors,
+        vec![
+            ("inv-1".to_string(), None),
+            ("inv-2".to_string(), None),
+            ("inv-3".to_string(), Some("KEEP_ERR_3".to_string())),
+        ]
+    );
+}
