@@ -46,7 +46,7 @@ fn state_with_panel() -> AppState {
         }]),
         applied_seq: None,
         buffered_events: Vec::new(),
-        pending_loads: 0,
+        load_id: 0,
     });
     state
 }

@@ -316,3 +316,55 @@ fn active_background_work_renders_in_footer() {
     assert!(!idle_rendered.contains("task"), "{idle_rendered}");
     assert!(!idle_rendered.contains("agent"), "{idle_rendered}");
 }
+
+#[test]
+fn failed_child_approval_requeued_behind_parent_modal_reappears_when_parent_closes() {
+    let mut state = new_state();
+    let parent = correlated_approval("parent-1", "shell");
+    let child = PendingInteraction::tool_approval(
+        "child-1",
+        "call-child-1",
+        "write",
+        serde_json::json!({"path": "out.txt"}),
+        Some("child write".to_string()),
+    )
+    .with_session_id("child-sess")
+    .with_parent_session_id(SESSION);
+
+    state.handle_session_event(&event(
+        11,
+        SessionEvent::InteractionPending {
+            interaction: parent.clone(),
+        },
+    ));
+    assert!(
+        state.handle_child_session_event(&loom_app_client::SessionEventParams {
+            session_id: "child-sess".to_string(),
+            log_epoch: 1,
+            seq: 1,
+            event_id: "ev-child-1".to_string(),
+            timestamp: 1_000,
+            execution: None,
+            frame: None,
+            event: SessionEvent::InteractionPending { interaction: child },
+        })
+    );
+    assert!(state.modals.has_interaction("parent-1"));
+    assert_eq!(state.child_pending_approval_count(), 1);
+
+    // Failed resolve for the child approval must queue behind the active parent modal.
+    state.apply_rpc(RpcOutcome::Resolved {
+        interaction_id: "child-1".to_string(),
+        result: Err(rpc_error()),
+    });
+    assert!(state.modals.has_interaction("parent-1"));
+    assert_eq!(state.interaction_queue.len(), 1);
+    assert_eq!(state.interaction_queue[0].id, "child-1");
+
+    // Closing the parent modal advances the queue and shows the child approval.
+    let _ = press(&mut state, ch('y'));
+    assert!(
+        state.modals.has_interaction("child-1"),
+        "requeued child approval must reopen when parent modal closes"
+    );
+}

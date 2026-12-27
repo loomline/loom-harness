@@ -86,12 +86,10 @@ fn subagent_panel_requires_registered_renderer_metadata() {
     // Registering the renderer for the tool name exposes the session.
     let mut registered = state_with_subagent_renderers(&snap);
     let effects = press(&mut registered, alt_o());
-    assert_eq!(
-        effects,
-        vec![Effect::LoadSubagentHistory {
-            session_id: "child-1".to_string()
-        }]
-    );
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::LoadSubagentHistory { session_id, .. }] if session_id == "child-1"
+    ));
     assert!(registered.side_panel.is_some());
 }
 
@@ -152,12 +150,18 @@ fn panel_text(state: &mut AppState) -> String {
 
 fn ready_panel(state: &mut AppState, messages: Vec<Message>) {
     let effects = press(state, alt_o());
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::LoadSubagentHistory { session_id }] if session_id == "child-1"
-    ));
+    let load_id = match effects.as_slice() {
+        [
+            Effect::LoadSubagentHistory {
+                session_id,
+                load_id,
+            },
+        ] if session_id == "child-1" => *load_id,
+        other => panic!("expected LoadSubagentHistory, got {other:?}"),
+    };
     let outcome = state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
+        load_id,
         result: Ok(history_result("child-1", messages)),
     });
     assert!(outcome.is_empty());
@@ -171,12 +175,10 @@ fn ready_panel(state: &mut AppState, messages: Vec<Message>) {
 fn default_alt_o_toggles_panel_open_emits_load_and_closes_without_side_effects() {
     let mut state = delegate_state();
     let effects = press(&mut state, alt_o());
-    assert_eq!(
-        effects,
-        vec![Effect::LoadSubagentHistory {
-            session_id: "child-1".to_string()
-        }]
-    );
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::LoadSubagentHistory { session_id, .. }] if session_id == "child-1"
+    ));
     let panel = state.side_panel.as_ref().expect("panel open");
     assert_eq!(panel.session_id, "child-1");
     assert_eq!(panel.status, SidePanelStatus::Loading);
@@ -268,6 +270,7 @@ fn subagent_history_outcome_populates_panel_and_reports_errors() {
     // A second outcome while Ready is ignored and does not replace content.
     state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
+        load_id: 1,
         result: Ok(history_result(
             "child-1",
             vec![assistant_message("replacement")],
@@ -278,9 +281,13 @@ fn subagent_history_outcome_populates_panel_and_reports_errors() {
 
     // Error outcome sets Error with the client error text.
     let mut error_state = delegate_state();
-    press(&mut error_state, alt_o());
+    let error_load_id = match press(&mut error_state, alt_o()).as_slice() {
+        [Effect::LoadSubagentHistory { load_id, .. }] => *load_id,
+        other => panic!("expected LoadSubagentHistory, got {other:?}"),
+    };
     error_state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
+        load_id: error_load_id,
         result: Err(rpc_error()),
     });
     match &error_state.side_panel.as_ref().expect("panel").status {
@@ -290,9 +297,13 @@ fn subagent_history_outcome_populates_panel_and_reports_errors() {
 
     // Mismatched successful history marks an error instead of trusting it.
     let mut mismatch = delegate_state();
-    press(&mut mismatch, alt_o());
+    let mismatch_load_id = match press(&mut mismatch, alt_o()).as_slice() {
+        [Effect::LoadSubagentHistory { load_id, .. }] => *load_id,
+        other => panic!("expected LoadSubagentHistory, got {other:?}"),
+    };
     mismatch.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
+        load_id: mismatch_load_id,
         result: Ok(history_result("child-other", vec![assistant_message("x")])),
     });
     match &mismatch.side_panel.as_ref().expect("panel").status {
@@ -306,6 +317,7 @@ fn subagent_history_outcome_populates_panel_and_reports_errors() {
     let mut closed = delegate_state();
     closed.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
+        load_id: 1,
         result: Ok(history_result(
             "child-1",
             vec![assistant_message("ignored")],
@@ -382,9 +394,13 @@ fn side_panel_events_append_live_messages_and_tools_only_when_ready_and_matching
 
     // Error panels ignore events.
     let mut failed = delegate_state();
-    press(&mut failed, alt_o());
+    let failed_load_id = match press(&mut failed, alt_o()).as_slice() {
+        [Effect::LoadSubagentHistory { load_id, .. }] => *load_id,
+        other => panic!("expected LoadSubagentHistory, got {other:?}"),
+    };
     failed.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
+        load_id: failed_load_id,
         result: Err(rpc_error()),
     });
     assert!(!failed.handle_side_panel_event(&child_params(
@@ -631,6 +647,7 @@ fn loading_panel_buffers_matching_events_and_applies_after_history_with_cursor_g
 
     state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
+        load_id: 1,
         result: Ok(history_result(
             "child-1",
             vec![assistant_message("history first")],
@@ -688,6 +705,7 @@ fn resumed_child_user_prompt_renders_as_user_cell_in_side_panel() {
     )));
     state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
+        load_id: 1,
         result: Ok(history_result(
             "child-1",
             vec![assistant_message("history")],
@@ -755,6 +773,7 @@ fn history_cursor_filters_buffered_events_and_suppresses_replays() {
     ];
     state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
+        load_id: 1,
         result: Ok(history_result_with_cursor("child-1", history, Some(6))),
     });
     let text = panel_text(&mut state);
@@ -797,6 +816,7 @@ fn history_cursor_above_buffered_events_discards_all_replays() {
     )));
     state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
+        load_id: 1,
         result: Ok(history_result_with_cursor(
             "child-1",
             vec![assistant_message("persisted reply")],
@@ -837,12 +857,10 @@ fn side_panel_target_uses_generic_session_metadata() {
     );
     let mut state = state_with(&snap);
     let effects = press(&mut state, alt_o());
-    assert_eq!(
-        effects,
-        vec![Effect::LoadSubagentHistory {
-            session_id: "child-meta".to_string()
-        }]
-    );
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::LoadSubagentHistory { session_id, .. }] if session_id == "child-meta"
+    ));
     assert_eq!(
         state
             .side_panel
@@ -850,4 +868,56 @@ fn side_panel_target_uses_generic_session_metadata() {
             .map(|panel| panel.session_id.as_str()),
         Some("child-meta")
     );
+}
+
+#[test]
+fn stale_child_history_from_previous_open_does_not_overwrite_reopened_panel() {
+    let mut state = delegate_state();
+    let first_load_id = match press(&mut state, alt_o()).as_slice() {
+        [
+            Effect::LoadSubagentHistory {
+                session_id,
+                load_id,
+            },
+        ] if session_id == "child-1" => *load_id,
+        other => panic!("expected first LoadSubagentHistory, got {other:?}"),
+    };
+    // Close and reopen the same child session before the first load returns.
+    assert!(press(&mut state, alt_o()).is_empty());
+    let second_load_id = match press(&mut state, alt_o()).as_slice() {
+        [
+            Effect::LoadSubagentHistory {
+                session_id,
+                load_id,
+            },
+        ] if session_id == "child-1" => *load_id,
+        other => panic!("expected second LoadSubagentHistory, got {other:?}"),
+    };
+    assert_ne!(first_load_id, second_load_id);
+
+    // Late error from the first open is ignored.
+    state.apply_rpc(RpcOutcome::ChildSessionHistory {
+        session_id: "child-1".to_string(),
+        load_id: first_load_id,
+        result: Err(rpc_error()),
+    });
+    assert_eq!(
+        state.side_panel.as_ref().expect("panel").status,
+        SidePanelStatus::Loading
+    );
+
+    // The second open's history applies cleanly.
+    state.apply_rpc(RpcOutcome::ChildSessionHistory {
+        session_id: "child-1".to_string(),
+        load_id: second_load_id,
+        result: Ok(history_result(
+            "child-1",
+            vec![assistant_message("fresh reopen")],
+        )),
+    });
+    assert_eq!(
+        state.side_panel.as_ref().expect("panel").status,
+        SidePanelStatus::Ready
+    );
+    assert!(panel_text(&mut state).contains("fresh reopen"));
 }

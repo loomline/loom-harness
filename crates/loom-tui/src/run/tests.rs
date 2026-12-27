@@ -234,15 +234,14 @@ fn run_options_keymap_applies_before_event_loop_dispatch() {
     );
     assert_eq!(state.composer.expanded_text(), "hello");
     let effects = state.handle_term(TermInput::Key(KeyStroke::ctrl('s')));
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "hello".to_string()
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "hello".to_string() }]
+    ));
 }
 
 #[test]

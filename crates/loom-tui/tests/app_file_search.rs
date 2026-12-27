@@ -200,15 +200,16 @@ fn enter_accepts_and_submission_sends_plain_mention_text() {
     assert!(!state.file_search.is_open());
 
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "open @crates/loom-tui/src/main.rs ".to_string()
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
+            ..
+        }] if content == &[PromptContent::Text {
+            text: "open @crates/loom-tui/src/main.rs ".to_string()
         }]
-    );
+    ));
     assert!(state.composer.is_empty());
 }
 
@@ -224,15 +225,14 @@ fn submit_clears_open_search_and_sends_normal_text() {
     assert!(state.file_search.is_open());
 
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "@missing".to_string()
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "@missing".to_string() }]
+    ));
     assert!(!state.file_search.is_open());
     assert!(state.composer.is_empty());
 }

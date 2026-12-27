@@ -261,16 +261,22 @@ fn stale_reload_and_refresh_for_another_session_are_ignored() {
 #[test]
 fn prompt_ok_is_silent_and_error_is_reported() {
     let mut state = new_state();
-    let effects = state.apply_rpc(RpcOutcome::Prompt(Ok(SessionPromptResult {
-        turn_id: Some("turn-1".to_string()),
-        queued: false,
-    })));
+    let effects = state.apply_rpc(RpcOutcome::Prompt {
+        prompt_id: 1,
+        result: Ok(SessionPromptResult {
+            turn_id: Some("turn-1".to_string()),
+            queued: false,
+        }),
+    });
     assert!(effects.is_empty());
     assert!(state.status_hint.is_none());
     assert!(!render(&mut state).contains("prompt"));
 
     let mut state = new_state();
-    state.apply_rpc(RpcOutcome::Prompt(Err(rpc_error())));
+    state.apply_rpc(RpcOutcome::Prompt {
+        prompt_id: 1,
+        result: Err(rpc_error()),
+    });
     assert!(render(&mut state).contains("prompt: rpc error (-32000): boom"));
 }
 
@@ -618,15 +624,16 @@ fn command_run_output_action_drives_submit_to_model_vs_display() {
             output_action: CommandOutputAction::SubmitToModel,
         }),
     });
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "Please review the latest diff".to_string()
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
+            ..
+        }] if content == &[PromptContent::Text {
+            text: "Please review the latest diff".to_string()
         }]
-    );
+    ));
 
     // Empty/whitespace SubmitToModel output is skipped rather than submitted.
     let empty_submit = state.apply_rpc(RpcOutcome::CommandRun {
@@ -650,15 +657,16 @@ fn command_run_output_action_drives_submit_to_model_vs_display() {
             output_action: CommandOutputAction::SubmitToModel,
         }),
     });
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "Summarize today's changes".to_string()
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::Steer,
+            ..
+        }] if content == &[PromptContent::Text {
+            text: "Summarize today's changes".to_string()
         }]
-    );
+    ));
 
     let effects = state.apply_rpc(RpcOutcome::CommandRun {
         session_id: SESSION.to_string(),
@@ -702,15 +710,16 @@ fn hidden_submit_to_model_command_submits_output_to_model() {
             output_action: CommandOutputAction::SubmitToModel,
         }),
     });
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "Generated prompt body".to_string(),
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
+            ..
+        }] if content == &[PromptContent::Text {
+            text: "Generated prompt body".to_string(),
         }]
-    );
+    ));
     assert!(!render(&mut state).contains("Generated prompt body"));
 }
 

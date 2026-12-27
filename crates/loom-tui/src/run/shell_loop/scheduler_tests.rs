@@ -53,6 +53,7 @@ fn request(tab_id: u64, session_id: &str, effect: Effect) -> EffectRequest {
 
 fn prompt(text: &str) -> Effect {
     Effect::Prompt {
+        prompt_id: 1,
         content: vec![PromptContent::Text {
             text: text.to_string(),
         }],
@@ -174,7 +175,10 @@ async fn other_tab_effects_are_not_blocked_by_slow_request() {
     .await;
     let envelope = next_outcome(&mut fx.outcomes).await;
     assert_eq!(envelope.tab_id, 2);
-    assert!(matches!(envelope.outcome, RpcOutcome::Prompt(Ok(_))));
+    assert!(matches!(
+        envelope.outcome,
+        RpcOutcome::Prompt { result: Ok(_), .. }
+    ));
 }
 
 #[tokio::test]
@@ -194,7 +198,10 @@ async fn same_tab_effects_run_in_submission_order() {
 
     for _ in 0..2 {
         let envelope = next_outcome(&mut fx.outcomes).await;
-        assert!(matches!(envelope.outcome, RpcOutcome::Prompt(Ok(_))));
+        assert!(matches!(
+            envelope.outcome,
+            RpcOutcome::Prompt { result: Ok(_), .. }
+        ));
     }
 }
 

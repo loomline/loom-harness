@@ -78,15 +78,14 @@ fn insert_enter_inserts_newline_and_normal_enter_submits() {
     press(&mut state, esc());
     assert_eq!(state.vim.mode(), VimMode::Normal);
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "line1\nline2".to_string(),
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "line1\nline2".to_string() }]
+    ));
     assert!(state.composer.is_empty());
     assert_eq!(state.vim.mode(), VimMode::Normal);
 }
@@ -97,15 +96,14 @@ fn alt_enter_and_custom_vim_submit_binding_still_submit_in_insert() {
     press(&mut state, ch('i'));
     type_text(&mut state, "queued");
     let effects = press(&mut state, alt_enter());
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "queued".to_string(),
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "queued".to_string() }]
+    ));
     assert_eq!(state.vim.mode(), VimMode::Normal);
 
     let mut keymap = default_keymap();
@@ -117,15 +115,14 @@ fn alt_enter_and_custom_vim_submit_binding_still_submit_in_insert() {
     press(&mut state, ch('i'));
     type_text(&mut state, "custom");
     let effects = press(&mut state, ctrl('s'));
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "custom".to_string(),
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "custom".to_string() }]
+    ));
     assert_eq!(state.vim.mode(), VimMode::Normal);
 }
 

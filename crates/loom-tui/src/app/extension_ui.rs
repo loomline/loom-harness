@@ -411,6 +411,9 @@ impl AppState {
         request_id: String,
         result: Result<ExtensionUiResolveResult, ClientError>,
     ) {
+        if session_id != self.session_id {
+            return;
+        }
         let tracked = self
             .pending_extension_ui
             .get(&request_id)

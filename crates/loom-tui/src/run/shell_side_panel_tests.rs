@@ -98,7 +98,7 @@ fn attach_panel(tab: &mut Tab, child_session_id: &str, status: SidePanelStatus, 
         transcript: Transcript::from_snapshot_messages(&panel_messages(marker)),
         applied_seq: None,
         buffered_events: Vec::new(),
-        pending_loads: 0,
+        load_id: 0,
     });
 }
 
@@ -243,6 +243,7 @@ async fn child_event_buffers_while_loading_and_is_ignored_when_error_or_wrong_se
         .state
         .apply_rpc(RpcOutcome::ChildSessionHistory {
             session_id: "child-1".to_string(),
+            load_id: 0,
             result: Ok(SessionHistoryResult {
                 session_id: "child-1".to_string(),
                 leaf: None,

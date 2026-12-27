@@ -135,6 +135,8 @@ pub enum Modal {
         feedback: Option<Composer>,
         /// Top visual line offset for scrolling long tool arguments.
         scroll: usize,
+        /// Cached pretty-printed and wrapped argument lines keyed by wrap width.
+        cached_args: Option<(usize, Vec<String>)>,
     },
     /// Free-form question prompt for a pending user-input interaction.
     AskUser {
@@ -271,13 +273,22 @@ impl Modal {
         }
     }
 
-    /// Mutably borrow the pending interaction carried by approval and user-input modals.
-    pub(crate) fn interaction_mut(&mut self) -> Option<&mut PendingInteraction> {
+    /// Replace the pending interaction carried by approval and user-input
+    /// modals, invalidating any cached approval formatting.
+    pub(crate) fn replace_interaction(&mut self, next: PendingInteraction) {
         match self {
-            Self::Approval { interaction, .. } | Self::AskUser { interaction, .. } => {
-                Some(interaction)
+            Self::Approval {
+                interaction,
+                cached_args,
+                ..
+            } => {
+                *interaction = next;
+                *cached_args = None;
             }
-            _ => None,
+            Self::AskUser { interaction, .. } => {
+                *interaction = next;
+            }
+            _ => {}
         }
     }
 }
@@ -290,7 +301,11 @@ pub(crate) fn allow_always_enabled(
     approval_recorder && !super::subsessions::is_child_approval(interaction)
 }
 
-/// Format pretty-printed tool approval arguments wrapped to `width` columns.
+/// Maximum pretty-printed JSON byte length formatted for an approval dialog.
+const MAX_APPROVAL_ARGS_BYTES: usize = 64 * 1024;
+
+/// Format pretty-printed tool approval arguments wrapped to `width` columns,
+/// bounding large payloads so rendering and navigation stay responsive.
 pub(crate) fn format_approval_arg_lines(
     interaction: &PendingInteraction,
     width: usize,
@@ -298,7 +313,17 @@ pub(crate) fn format_approval_arg_lines(
     let InteractionKind::ToolApproval { arguments, .. } = &interaction.kind else {
         return Vec::new();
     };
-    let pretty = serde_json::to_string_pretty(arguments).unwrap_or_else(|_| "null".to_string());
+    let mut pretty = serde_json::to_string_pretty(arguments).unwrap_or_else(|_| "null".to_string());
+    let truncated = if pretty.len() > MAX_APPROVAL_ARGS_BYTES {
+        let mut end = MAX_APPROVAL_ARGS_BYTES;
+        while end > 0 && !pretty.is_char_boundary(end) {
+            end -= 1;
+        }
+        pretty.truncate(end);
+        true
+    } else {
+        false
+    };
     let wrap_width = width.max(1);
     let mut rows = Vec::new();
     for line in pretty.lines() {
@@ -307,7 +332,27 @@ pub(crate) fn format_approval_arg_lines(
             wrap_width,
         ));
     }
+    if truncated {
+        rows.push("... (arguments truncated)".to_string());
+    }
     rows
+}
+
+/// Reuse cached wrapped approval argument lines when `width` matches.
+pub(crate) fn cached_approval_arg_lines<'a>(
+    interaction: &PendingInteraction,
+    width: usize,
+    cache: &'a mut Option<(usize, Vec<String>)>,
+) -> &'a [String] {
+    let wrap_width = width.max(1);
+    let needs_rebuild = !matches!(cache, Some((cached_width, _)) if *cached_width == wrap_width);
+    if needs_rebuild {
+        *cache = Some((
+            wrap_width,
+            format_approval_arg_lines(interaction, wrap_width),
+        ));
+    }
+    &cache.as_ref().expect("populated above").1
 }
 
 /// Build the modal shown for one pending interaction.
@@ -318,6 +363,7 @@ pub fn modal_for_interaction(interaction: &PendingInteraction) -> Modal {
             selected: ApprovalChoice::Approve,
             feedback: None,
             scroll: 0,
+            cached_args: None,
         },
         InteractionKind::UserInput { options, .. } => Modal::AskUser {
             interaction: interaction.clone(),

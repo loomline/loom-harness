@@ -138,6 +138,8 @@ pub enum Effect {
     LoadSubagentHistory {
         /// Child session whose read-only history is loaded for the side panel.
         session_id: String,
+        /// Monotonic generation assigned when opening or reloading the panel.
+        load_id: u64,
     },
     /// Fetch one older page of persisted messages via `session/history`,
     /// before the given entry id (or the oldest loaded entry). Report
@@ -148,6 +150,8 @@ pub enum Effect {
     },
     /// Send a prompt to the current session. Report [`RpcOutcome::Prompt`].
     Prompt {
+        /// Monotonic correlation id assigned by `AppState`.
+        prompt_id: u64,
         /// Ordered text and attachment blocks.
         content: Vec<PromptContent>,
         /// Steering or follow-up behavior on the wire.
@@ -156,6 +160,8 @@ pub enum Effect {
     /// Send a direct message to a specific child session without posting to
     /// the parent transcript. Report [`RpcOutcome::Prompt`].
     PromptTarget {
+        /// Monotonic correlation id assigned by `AppState`.
+        prompt_id: u64,
         /// Target child session id.
         session_id: String,
         /// Ordered text and attachment blocks.
@@ -429,11 +435,18 @@ pub enum RpcOutcome {
     ChildSessionHistory {
         /// Child session whose history was requested.
         session_id: String,
+        /// Generation matching the originating [`Effect::LoadSubagentHistory`].
+        load_id: u64,
         /// Chronological messages for the read-only side panel transcript.
         result: Result<SessionHistoryResult, ClientError>,
     },
-    /// Result of [`Effect::Prompt`].
-    Prompt(Result<SessionPromptResult, ClientError>),
+    /// Result of [`Effect::Prompt`] or [`Effect::PromptTarget`].
+    Prompt {
+        /// Correlation id matching the originating prompt effect.
+        prompt_id: u64,
+        /// Prompt result or error.
+        result: Result<SessionPromptResult, ClientError>,
+    },
     /// Result of [`Effect::LoadSessions`].
     Sessions(Result<SessionListResult, ClientError>),
     /// Result of [`Effect::LoadSubsessions`].

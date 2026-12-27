@@ -48,11 +48,17 @@ fn prompt_failure_restores_draft_text_and_attachments_when_composer_empty() {
     type_text(&mut state, "check this file");
 
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert!(matches!(effects.as_slice(), [Effect::Prompt { .. }]));
+    let prompt_id = match effects.as_slice() {
+        [Effect::Prompt { prompt_id, .. }] => *prompt_id,
+        other => panic!("expected Prompt, got {other:?}"),
+    };
     assert!(state.composer.is_empty());
     assert!(state.attachments.is_empty());
 
-    state.apply_rpc(RpcOutcome::Prompt(Err(rpc_error())));
+    state.apply_rpc(RpcOutcome::Prompt {
+        prompt_id,
+        result: Err(rpc_error()),
+    });
 
     assert_eq!(state.composer.expanded_text(), "check this file");
     assert_eq!(state.attachments.len(), 1);
@@ -64,13 +70,20 @@ fn prompt_failure_preserves_new_composer_draft_and_restores_attachments() {
     let mut state = new_state();
     state.attachments.push(chip("first.png"));
     type_text(&mut state, "first draft");
-    let _ = press(&mut state, key(KeyCode::Enter));
+    let effects = press(&mut state, key(KeyCode::Enter));
+    let prompt_id = match effects.as_slice() {
+        [Effect::Prompt { prompt_id, .. }] => *prompt_id,
+        other => panic!("expected Prompt, got {other:?}"),
+    };
 
     // User begins composing a second draft before the first prompt fails.
     type_text(&mut state, "second draft");
     state.attachments.push(chip("second.png"));
 
-    state.apply_rpc(RpcOutcome::Prompt(Err(rpc_error())));
+    state.apply_rpc(RpcOutcome::Prompt {
+        prompt_id,
+        result: Err(rpc_error()),
+    });
 
     assert_eq!(state.composer.expanded_text(), "second draft");
     let names: Vec<&str> = state
@@ -87,7 +100,11 @@ fn prompt_failure_from_previous_session_does_not_overwrite_new_session() {
     let mut state = new_state();
     state.attachments.push(chip("old.txt"));
     type_text(&mut state, "old session draft");
-    let _ = press(&mut state, key(KeyCode::Enter));
+    let effects = press(&mut state, key(KeyCode::Enter));
+    let prompt_id = match effects.as_slice() {
+        [Effect::Prompt { prompt_id, .. }] => *prompt_id,
+        other => panic!("expected Prompt, got {other:?}"),
+    };
 
     let mut next_snapshot = snapshot();
     next_snapshot.session_id = "session-2".to_string();
@@ -101,7 +118,10 @@ fn prompt_failure_from_previous_session_does_not_overwrite_new_session() {
     })));
     type_text(&mut state, "new session draft");
 
-    state.apply_rpc(RpcOutcome::Prompt(Err(rpc_error())));
+    state.apply_rpc(RpcOutcome::Prompt {
+        prompt_id,
+        result: Err(rpc_error()),
+    });
 
     assert_eq!(state.composer.expanded_text(), "new session draft");
     assert!(state.attachments.is_empty());
@@ -120,20 +140,32 @@ fn command_run_submit_does_not_pop_user_prompt_draft() {
             output_action: CommandOutputAction::SubmitToModel,
         }),
     });
-    assert!(matches!(cmd_effects.as_slice(), [Effect::Prompt { .. }]));
+    let cmd_id = match cmd_effects.as_slice() {
+        [Effect::Prompt { prompt_id, .. }] => *prompt_id,
+        other => panic!("expected Prompt, got {other:?}"),
+    };
 
     // Then user submits their own prompt with text and an attachment.
     state.attachments.push(chip("user.txt"));
     type_text(&mut state, "user prompt");
     let user_effects = press(&mut state, key(KeyCode::Enter));
-    assert!(matches!(user_effects.as_slice(), [Effect::Prompt { .. }]));
+    let user_id = match user_effects.as_slice() {
+        [Effect::Prompt { prompt_id, .. }] => *prompt_id,
+        other => panic!("expected Prompt, got {other:?}"),
+    };
 
     // The command-run prompt succeeds first; the user prompt fails second.
-    state.apply_rpc(RpcOutcome::Prompt(Ok(SessionPromptResult {
-        turn_id: Some("t1".to_string()),
-        queued: false,
-    })));
-    state.apply_rpc(RpcOutcome::Prompt(Err(rpc_error())));
+    state.apply_rpc(RpcOutcome::Prompt {
+        prompt_id: cmd_id,
+        result: Ok(SessionPromptResult {
+            turn_id: Some("t1".to_string()),
+            queued: false,
+        }),
+    });
+    state.apply_rpc(RpcOutcome::Prompt {
+        prompt_id: user_id,
+        result: Err(rpc_error()),
+    });
 
     assert_eq!(state.composer.expanded_text(), "user prompt");
     assert_eq!(state.attachments.len(), 1);
@@ -158,11 +190,17 @@ fn dm_prompt_failure_restores_mention_atom_and_attachments() {
     state.attachments.push(chip("trace.log"));
 
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert!(matches!(effects.as_slice(), [Effect::PromptTarget { .. }]));
+    let prompt_id = match effects.as_slice() {
+        [Effect::PromptTarget { prompt_id, .. }] => *prompt_id,
+        other => panic!("expected PromptTarget, got {other:?}"),
+    };
     assert!(state.composer.is_empty());
     assert!(state.attachments.is_empty());
 
-    state.apply_rpc(RpcOutcome::Prompt(Err(rpc_error())));
+    state.apply_rpc(RpcOutcome::Prompt {
+        prompt_id,
+        result: Err(rpc_error()),
+    });
 
     assert_eq!(state.composer.expanded_text(), "@worker: check logs");
     assert!(matches!(
@@ -186,15 +224,16 @@ fn submit_while_running_falls_back_to_follow_up_without_steering_capability() {
     state.running = true;
 
     let effects = submit_text(&mut state, "wait for turn");
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "wait for turn".to_string(),
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
+            ..
+        }] if content == &[PromptContent::Text {
+            text: "wait for turn".to_string(),
         }]
-    );
+    ));
 }
 
 #[test]
@@ -217,16 +256,16 @@ fn dm_submit_falls_back_to_follow_up_without_steering_capability() {
     type_text(&mut state, "status");
 
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert_eq!(
-        effects,
-        vec![Effect::PromptTarget {
-            session_id: "child-w1".to_string(),
-            content: vec![PromptContent::Text {
-                text: "status".to_string(),
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::PromptTarget {
+            session_id,
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if session_id == "child-w1"
+            && content == &[PromptContent::Text { text: "status".to_string() }]
+    ));
 }
 
 #[test]
@@ -246,24 +285,26 @@ fn command_run_submit_while_running_falls_back_to_follow_up_without_steering_cap
             output_action: CommandOutputAction::SubmitToModel,
         }),
     });
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "Summarize".to_string(),
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "Summarize".to_string() }]
+    ));
 }
 
 #[test]
 fn prompt_ok_queued_sets_status_hint() {
     let mut state = new_state();
-    let effects = state.apply_rpc(RpcOutcome::Prompt(Ok(SessionPromptResult {
-        turn_id: None,
-        queued: true,
-    })));
+    let effects = state.apply_rpc(RpcOutcome::Prompt {
+        prompt_id: 1,
+        result: Ok(SessionPromptResult {
+            turn_id: None,
+            queued: true,
+        }),
+    });
     assert!(effects.is_empty());
     assert!(
         state
@@ -287,4 +328,56 @@ fn prompt_ok_queued_sets_status_hint() {
         .map(|s| s.content.as_ref())
         .collect::<String>();
     assert!(footer.contains("queued"), "footer missing queued: {footer}");
+}
+
+#[test]
+fn out_of_order_prompt_error_restores_only_matching_prompt_draft() {
+    let mut state = new_state();
+
+    state.attachments.push(chip("first.txt"));
+    type_text(&mut state, "first prompt");
+    let first_effects = press(&mut state, key(KeyCode::Enter));
+    let first_id = match first_effects.as_slice() {
+        [Effect::Prompt { prompt_id, .. }] => *prompt_id,
+        other => panic!("expected Prompt 1, got {other:?}"),
+    };
+
+    state.attachments.push(chip("second.txt"));
+    type_text(&mut state, "second prompt");
+    let second_effects = press(&mut state, key(KeyCode::Enter));
+    let second_id = match second_effects.as_slice() {
+        [Effect::Prompt { prompt_id, .. }] => *prompt_id,
+        other => panic!("expected Prompt 2, got {other:?}"),
+    };
+    assert_ne!(first_id, second_id);
+
+    // Deliver Prompt 2's failure out of order before Prompt 1's success.
+    state.apply_rpc(RpcOutcome::Prompt {
+        prompt_id: second_id,
+        result: Err(rpc_error()),
+    });
+    assert_eq!(state.composer.expanded_text(), "second prompt");
+    assert_eq!(state.attachments.len(), 1);
+    assert_eq!(state.attachments[0].name, "second.txt");
+
+    // Prompt 1's Ok leaves Prompt 2's restored draft untouched.
+    state.apply_rpc(RpcOutcome::Prompt {
+        prompt_id: first_id,
+        result: Ok(SessionPromptResult {
+            turn_id: Some("t1".to_string()),
+            queued: false,
+        }),
+    });
+    assert_eq!(state.composer.expanded_text(), "second prompt");
+    assert_eq!(state.attachments.len(), 1);
+    assert_eq!(state.attachments[0].name, "second.txt");
+
+    // A duplicate failure for already-completed Prompt 1 is ignored.
+    state.apply_rpc(RpcOutcome::Prompt {
+        prompt_id: first_id,
+        result: Err(rpc_error()),
+    });
+    assert_eq!(state.composer.expanded_text(), "second prompt");
+    assert_eq!(state.attachments.len(), 1);
+    assert_eq!(state.attachments[0].name, "second.txt");
 }

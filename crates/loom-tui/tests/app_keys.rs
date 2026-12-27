@@ -47,15 +47,14 @@ fn typing_and_enter_submits_prompt() {
     type_text(&mut state, "hello world");
     assert_eq!(state.composer.expanded_text(), "hello world");
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "hello world".to_string()
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "hello world".to_string() }]
+    ));
     assert!(state.composer.is_empty());
     assert_eq!(state.composer.history(), &["hello world".to_string()]);
     assert!(!state.palette.is_active());
@@ -66,41 +65,38 @@ fn enter_steers_while_running_and_alt_enter_follows_up() {
     let mut state = new_state();
     state.running = true;
     let effects = submit_text(&mut state, "steer me");
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "steer me".to_string()
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::Steer,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "steer me".to_string() }]
+    ));
 
     state.running = true;
     type_text(&mut state, "later");
     let effects = press(&mut state, alt_enter());
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "later".to_string()
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "later".to_string() }]
+    ));
 
     state.running = false;
     type_text(&mut state, "plain");
     let effects = press(&mut state, alt_enter());
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "plain".to_string()
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "plain".to_string() }]
+    ));
 }
 
 #[test]

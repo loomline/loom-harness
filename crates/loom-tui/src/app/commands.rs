@@ -54,11 +54,16 @@ impl AppState {
                 return Vec::new();
             }
             let behavior = self.streaming_behavior(false, self.running);
-            self.pending_prompts.push_back(PendingPrompt {
-                session_id: self.session_id.clone(),
-                draft: None,
-            });
+            let prompt_id = self.allocate_prompt_id();
+            self.pending_prompts.insert(
+                prompt_id,
+                PendingPrompt {
+                    session_id: self.session_id.clone(),
+                    draft: None,
+                },
+            );
             return vec![Effect::Prompt {
+                prompt_id,
                 content: vec![PromptContent::Text {
                     text: outcome.output,
                 }],
@@ -154,18 +159,26 @@ impl AppState {
         if !text_is_blank {
             self.composer.push_history(&text);
         }
-        self.pending_prompts.push_back(PendingPrompt {
-            session_id: self.session_id.clone(),
-            draft: Some(PendingPromptDraft {
-                atoms: saved_atoms,
-                attachments: saved_attachments,
-            }),
-        });
+        let prompt_id = self.allocate_prompt_id();
+        self.pending_prompts.insert(
+            prompt_id,
+            PendingPrompt {
+                session_id: self.session_id.clone(),
+                draft: Some(PendingPromptDraft {
+                    atoms: saved_atoms,
+                    attachments: saved_attachments,
+                }),
+            },
+        );
         self.composer.set_text("");
         self.vim.after_submit();
         self.palette.reset();
         let mut effects = search_effects;
-        effects.push(Effect::Prompt { content, behavior });
+        effects.push(Effect::Prompt {
+            prompt_id,
+            content,
+            behavior,
+        });
         effects
     }
 

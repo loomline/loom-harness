@@ -533,15 +533,14 @@ fn modal_enter_effect_submits_prompt_through_main_composer() {
     assert!(state.modals.is_empty());
     assert_eq!(state.composer.expanded_text(), "before");
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "before".to_string()
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "before".to_string() }]
+    ));
 }
 
 #[test]
@@ -680,4 +679,50 @@ fn approval_modal_scrolls_long_arguments_past_twelfth_line() {
         }
         other => panic!("expected approval feedback mode, got {other:?}"),
     }
+}
+
+#[test]
+fn approval_modal_truncates_large_payload_and_clamps_navigation_scroll() {
+    use loom_app_client::{PendingInteraction, SessionEvent};
+
+    let huge_value = "a".repeat(200 * 1024);
+    let interaction = PendingInteraction::tool_approval(
+        "i-huge",
+        "call-huge",
+        "write",
+        serde_json::json!({"content": huge_value}),
+        None,
+    );
+    let mut state = new_state();
+    state.set_viewport(80, 24);
+    state.handle_session_event(&event(11, SessionEvent::InteractionPending { interaction }));
+
+    // Navigating to End and past it clamps cleanly without overflowing or formatting unbounded output.
+    press(&mut state, key(KeyCode::End));
+    let end_scroll = match state.modals.top() {
+        Some(Modal::Approval { scroll, .. }) => *scroll,
+        other => panic!("expected approval, got {other:?}"),
+    };
+    assert!(
+        end_scroll < 1_500,
+        "expected bounded approval arg lines, got scroll {end_scroll}"
+    );
+    press(&mut state, key(KeyCode::Down));
+    match state.modals.top() {
+        Some(Modal::Approval { scroll, .. }) => assert_eq!(*scroll, end_scroll),
+        other => panic!("expected approval, got {other:?}"),
+    }
+
+    let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+    let scene = loom_tui::view::compose(&mut state, area, &loom_tui::Theme::dark());
+    let text = lines_to_text(
+        &scene
+            .overlay(loom_tui::view::OverlayKind::Modal)
+            .unwrap()
+            .lines,
+    );
+    assert!(
+        text.contains("truncated"),
+        "expected truncation marker for oversized approval arguments:\n{text}"
+    );
 }

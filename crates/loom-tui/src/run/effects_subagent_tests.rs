@@ -56,6 +56,7 @@ async fn load_subagent_history_effect_reads_child_session_with_bounded_limit() {
             execute_effect(
                 Effect::LoadSubagentHistory {
                     session_id: "child-1".to_string(),
+                    load_id: 7,
                 },
                 &client,
                 "parent-session",
@@ -88,9 +89,11 @@ async fn load_subagent_history_effect_reads_child_session_with_bounded_limit() {
     match outcome {
         RpcOutcome::ChildSessionHistory {
             session_id,
+            load_id,
             result: Ok(page),
         } => {
             assert_eq!(session_id, "child-1");
+            assert_eq!(load_id, 7);
             assert_eq!(page.session_id, "child-1");
             assert!(page.messages.is_empty());
         }

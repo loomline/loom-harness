@@ -66,12 +66,18 @@ fn delegate_state() -> AppState {
 
 fn open_ready(state: &mut AppState, child_messages: Vec<Message>) {
     let effects = press(state, alt_o());
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::LoadSubagentHistory { session_id }] if session_id == "child-panel"
-    ));
+    let load_id = match effects.as_slice() {
+        [
+            Effect::LoadSubagentHistory {
+                session_id,
+                load_id,
+            },
+        ] if session_id == "child-panel" => *load_id,
+        other => panic!("expected LoadSubagentHistory, got {other:?}"),
+    };
     let effects = state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-panel".to_string(),
+        load_id,
         result: Ok(history_result("child-panel", child_messages)),
     });
     assert!(effects.is_empty());
@@ -203,7 +209,11 @@ fn side_panel_width_is_clamped_and_hidden_below_minimum_viewport_width() {
 #[test]
 fn loading_and_error_panel_states_render_placeholders_beside_header() {
     let mut state = delegate_state();
-    press(&mut state, alt_o());
+    let effects = press(&mut state, alt_o());
+    let load_id = match effects.as_slice() {
+        [Effect::LoadSubagentHistory { load_id, .. }] => *load_id,
+        other => panic!("expected LoadSubagentHistory, got {other:?}"),
+    };
     let loading = compose_scene(&mut state, 100, 20);
     let panel = loading.side_panel.as_ref().expect("panel scene");
     assert!(line_text(&panel.header.lines[0]).contains("session child-panel"));
@@ -211,6 +221,7 @@ fn loading_and_error_panel_states_render_placeholders_beside_header() {
 
     state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-panel".to_string(),
+        load_id,
         result: Err(rpc_error()),
     });
     let failed = compose_scene(&mut state, 100, 20);

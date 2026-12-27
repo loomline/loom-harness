@@ -34,22 +34,26 @@ pub struct SubagentSidePanel {
     pub(crate) applied_seq: Option<u64>,
     /// Matching child events received while history is still loading.
     pub(crate) buffered_events: Vec<SessionEventParams>,
-    /// History requests issued and not yet answered. Only the answer to the
-    /// last one is applied: an earlier request may have been sent on a
-    /// previous connection whose forwarded-event sequence no longer applies.
-    pub(crate) pending_loads: usize,
+    /// Generation counter for the active history request. Only outcomes with a
+    /// matching `load_id` are applied so stale responses from earlier opens or
+    /// reloads cannot overwrite the current panel.
+    pub(crate) load_id: u64,
 }
 
 impl SubagentSidePanel {
     /// Create a panel in the loading state with an empty transcript.
     pub fn loading(session_id: impl Into<String>) -> Self {
+        Self::loading_with_id(session_id, 0)
+    }
+
+    pub(crate) fn loading_with_id(session_id: impl Into<String>, load_id: u64) -> Self {
         Self {
             session_id: session_id.into(),
             status: SidePanelStatus::Loading,
             transcript: Transcript::new(),
             applied_seq: None,
             buffered_events: Vec::new(),
-            pending_loads: 1,
+            load_id,
         }
     }
 
@@ -103,12 +107,16 @@ impl AppState {
                 .push_notice("no related session in this transcript", NoticeLevel::Dim);
             return Vec::new();
         };
-        let mut panel = SubagentSidePanel::loading(session_id.clone());
+        let load_id = self.allocate_side_panel_load_id();
+        let mut panel = SubagentSidePanel::loading_with_id(session_id.clone(), load_id);
         panel
             .transcript
             .set_tool_renderers(self.transcript.tool_renderers().clone());
         self.side_panel = Some(panel);
-        vec![Effect::LoadSubagentHistory { session_id }]
+        vec![Effect::LoadSubagentHistory {
+            session_id,
+            load_id,
+        }]
     }
 
     /// Close the side panel if one is open, leaving parent state untouched.
@@ -124,15 +132,24 @@ impl AppState {
     /// to a previous server and would drop every newer live event. The
     /// reloaded page reseeds the gate.
     pub(crate) fn reload_side_panel(&mut self) -> Vec<Effect> {
+        let Some(session_id) = self
+            .side_panel
+            .as_ref()
+            .map(|panel| panel.session_id.clone())
+        else {
+            return Vec::new();
+        };
+        let load_id = self.allocate_side_panel_load_id();
         let Some(panel) = self.side_panel.as_mut() else {
             return Vec::new();
         };
         panel.status = SidePanelStatus::Loading;
         panel.applied_seq = None;
         panel.buffered_events.clear();
-        panel.pending_loads += 1;
+        panel.load_id = load_id;
         vec![Effect::LoadSubagentHistory {
-            session_id: panel.session_id.clone(),
+            session_id,
+            load_id,
         }]
     }
 
@@ -184,16 +201,16 @@ impl AppState {
     pub(crate) fn apply_child_history_outcome(
         &mut self,
         session_id: &str,
+        load_id: u64,
         result: Result<SessionHistoryResult, ClientError>,
     ) {
         let Some(panel) = self.side_panel.as_mut() else {
             return;
         };
-        if panel.session_id != session_id {
+        if panel.session_id != session_id || panel.load_id != load_id {
             return;
         }
-        panel.pending_loads = panel.pending_loads.saturating_sub(1);
-        if panel.pending_loads > 0 || !matches!(&panel.status, SidePanelStatus::Loading) {
+        if !matches!(&panel.status, SidePanelStatus::Loading) {
             return;
         }
         match result {

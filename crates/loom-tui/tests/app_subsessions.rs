@@ -519,7 +519,7 @@ fn promote_side_panel_opens_interactive_or_read_only_tab() {
     let effects = press(&mut state, KeyStroke::alt('o'));
     assert!(matches!(
         effects.as_slice(),
-        [Effect::LoadSubagentHistory { session_id }] if session_id == "child-panel"
+        [Effect::LoadSubagentHistory { session_id, .. }] if session_id == "child-panel"
     ));
     let effects = press(&mut state, alt_shift_o());
     assert_eq!(
@@ -664,16 +664,16 @@ fn unified_mentions_typed_atom_dm_routing_and_non_collision() {
     // Type message and submit -> routes DM directly to child-w2.
     type_text(&mut state, "check status");
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert_eq!(
-        effects,
-        vec![Effect::PromptTarget {
-            session_id: "child-w2".to_string(),
-            content: vec![PromptContent::Text {
-                text: "check status".to_string(),
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::PromptTarget {
+            session_id,
+            content,
             behavior: StreamingBehavior::Steer,
-        }]
-    );
+            ..
+        }] if session_id == "child-w2"
+            && content == &[PromptContent::Text { text: "check status".to_string() }]
+    ));
 
     // Ambiguous bare `@worker: hi` shows warning notice and keeps draft.
     type_text(&mut state, "@worker: hi");
@@ -691,15 +691,14 @@ fn unified_mentions_typed_atom_dm_routing_and_non_collision() {
     state.composer.set_text("");
     type_text(&mut state, "@src/lib.rs:42 fix");
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "@src/lib.rs:42 fix".to_string(),
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "@src/lib.rs:42 fix".to_string() }]
+    ));
 }
 
 #[test]
@@ -737,4 +736,97 @@ fn quote_selection_inserts_markdown_block_in_fullscreen_and_warns_in_inline() {
             .as_deref()
             .is_some_and(|hint| hint.contains("fullscreen mode"))
     );
+}
+
+#[test]
+fn child_session_event_rejects_mismatched_interaction_session_id_and_cross_child_overwrite() {
+    let mut state = new_state();
+    state.subsessions = vec![
+        descriptor(
+            "child-a",
+            SESSION,
+            "worker-a",
+            SubsessionState::Running,
+            SubsessionPhase::Running,
+            true,
+        ),
+        descriptor(
+            "child-b",
+            SESSION,
+            "worker-b",
+            SubsessionState::Running,
+            SubsessionPhase::Running,
+            true,
+        ),
+    ];
+
+    let mismatched = PendingInteraction::tool_approval(
+        "apr-mismatch",
+        "call-1",
+        "write",
+        json!({"path": "a.txt"}),
+        None,
+    )
+    .with_session_id("child-b")
+    .with_parent_session_id(SESSION);
+    assert!(!state.handle_child_session_event(&SessionEventParams {
+        session_id: "child-a".to_string(),
+        log_epoch: 1,
+        seq: 1,
+        event_id: "ev-1".to_string(),
+        timestamp: 1_000,
+        execution: None,
+        frame: None,
+        event: SessionEvent::InteractionPending {
+            interaction: mismatched,
+        },
+    }));
+    assert_eq!(state.child_pending_approval_count(), 0);
+
+    // A valid child-a approval cannot be overwritten by child-b reusing the same interaction id.
+    let child_a = PendingInteraction::tool_approval(
+        "apr-shared",
+        "call-a",
+        "write",
+        json!({"path": "a.txt"}),
+        None,
+    )
+    .with_session_id("child-a")
+    .with_parent_session_id(SESSION);
+    assert!(state.handle_child_session_event(&SessionEventParams {
+        session_id: "child-a".to_string(),
+        log_epoch: 1,
+        seq: 2,
+        event_id: "ev-2".to_string(),
+        timestamp: 1_001,
+        execution: None,
+        frame: None,
+        event: SessionEvent::InteractionPending {
+            interaction: child_a,
+        },
+    }));
+
+    let child_b = PendingInteraction::tool_approval(
+        "apr-shared",
+        "call-b",
+        "write",
+        json!({"path": "b.txt"}),
+        None,
+    )
+    .with_session_id("child-b")
+    .with_parent_session_id(SESSION);
+    assert!(!state.handle_child_session_event(&SessionEventParams {
+        session_id: "child-b".to_string(),
+        log_epoch: 1,
+        seq: 3,
+        event_id: "ev-3".to_string(),
+        timestamp: 1_002,
+        execution: None,
+        frame: None,
+        event: SessionEvent::InteractionPending {
+            interaction: child_b,
+        },
+    }));
+    assert_eq!(state.child_pending_approvals_for("child-a"), 1);
+    assert_eq!(state.child_pending_approvals_for("child-b"), 0);
 }

@@ -751,6 +751,7 @@ async fn effects_fail_immediately_while_disconnected_or_resubscribing() {
     ));
     let outcome = failure_outcome(
         Effect::Prompt {
+            prompt_id: 1,
             content: vec![PromptContent::Text {
                 text: "never resend".to_string(),
             }],
@@ -761,8 +762,10 @@ async fn effects_fail_immediately_while_disconnected_or_resubscribing() {
     );
     assert!(matches!(
         &outcome,
-        RpcOutcome::Prompt(Err(ClientError::Protocol(message)))
-            if message.contains("connection disconnected")
+        RpcOutcome::Prompt {
+            prompt_id: 1,
+            result: Err(ClientError::Protocol(message)),
+        } if message.contains("connection disconnected")
     ));
     let effects = shell.tabs[0].state.apply_rpc(outcome);
     assert!(

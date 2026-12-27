@@ -164,3 +164,82 @@ async fn reload_resources_and_continue_effects_hit_wire_and_map_failures() {
     server.abort();
     let _ = server.await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attach_file_rejects_fifo_without_blocking() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipe.txt");
+    let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    let (client_io, _server_io) = tokio::io::duplex(4096);
+    let (client, _events) = connect_stream(client_io, ClientConfig::new("tui-test", "0.1.0"))
+        .await
+        .unwrap();
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        execute_effect(Effect::AttachFile { path: fifo }, &client, "s-1"),
+    )
+    .await
+    .expect("attach_file blocked on FIFO");
+    match outcome {
+        RpcOutcome::Attachment {
+            result: Err(err), ..
+        } => {
+            assert!(err.to_string().contains("not a regular file"), "got: {err}");
+        }
+        other => panic!("expected regular-file rejection, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn attach_file_rejects_directory_and_oversized_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let huge = dir.path().join("huge.bin");
+    let file = std::fs::File::create(&huge).unwrap();
+    file.set_len(loom_app_client::MAX_ATTACHMENT_BYTES as u64 + 1)
+        .unwrap();
+    drop(file);
+
+    let (client_io, _server_io) = tokio::io::duplex(4096);
+    let (client, _events) = connect_stream(client_io, ClientConfig::new("tui-test", "0.1.0"))
+        .await
+        .unwrap();
+
+    let dir_outcome = execute_effect(
+        Effect::AttachFile {
+            path: dir.path().to_path_buf(),
+        },
+        &client,
+        "s-1",
+    )
+    .await;
+    match dir_outcome {
+        RpcOutcome::Attachment {
+            result: Err(err), ..
+        } => {
+            assert!(err.to_string().contains("not a regular file"), "got: {err}");
+        }
+        other => panic!("expected directory rejection, got {other:?}"),
+    }
+
+    let huge_outcome = execute_effect(Effect::AttachFile { path: huge }, &client, "s-1").await;
+    match huge_outcome {
+        RpcOutcome::Attachment {
+            result: Err(err), ..
+        } => {
+            assert!(
+                err.to_string().contains("exceeds maximum size"),
+                "got: {err}"
+            );
+        }
+        other => panic!("expected oversized-file rejection, got {other:?}"),
+    }
+}

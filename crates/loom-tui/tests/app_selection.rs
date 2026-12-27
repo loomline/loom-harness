@@ -512,15 +512,21 @@ fn state_with_ready_panel() -> AppState {
     let mut state = state_with_subagent_renderers(&snapshot_with(messages));
     let alt_o = KeyStroke::new(KeyCode::Char('o'), KeyModifiers::ALT);
     let effects = press(&mut state, alt_o);
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::LoadSubagentHistory { session_id }] if session_id == "child-1"
-    ));
+    let load_id = match effects.as_slice() {
+        [
+            Effect::LoadSubagentHistory {
+                session_id,
+                load_id,
+            },
+        ] if session_id == "child-1" => *load_id,
+        other => panic!("expected LoadSubagentHistory, got {other:?}"),
+    };
     let child_messages: Vec<_> = (0..40)
         .map(|index| assistant_message(&format!("child line {index}")))
         .collect();
     let outcome = state.apply_rpc(RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
+        load_id,
         result: Ok(panel_history("child-1", child_messages)),
     });
     assert!(outcome.is_empty());

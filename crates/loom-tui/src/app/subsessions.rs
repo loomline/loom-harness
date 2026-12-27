@@ -145,6 +145,13 @@ impl AppState {
         }
         match &params.event {
             SessionEvent::InteractionPending { interaction } => {
+                if interaction
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|sid| sid != params.session_id)
+                {
+                    return false;
+                }
                 let owns_child = interaction.parent_session_id.as_deref()
                     == Some(self.session_id.as_str())
                     || self
@@ -152,6 +159,11 @@ impl AppState {
                         .iter()
                         .any(|desc| desc.child_session_id == params.session_id);
                 if !owns_child {
+                    return false;
+                }
+                if let Some(existing) = self.child_pending_approvals.get(&interaction.id)
+                    && existing.session_id.as_deref() != Some(params.session_id.as_str())
+                {
                     return false;
                 }
                 let mut owned = interaction.clone();
@@ -500,13 +512,17 @@ impl AppState {
                 let behavior = self.streaming_behavior(follow_up, true);
                 let full_text = self.composer.expanded_text();
                 self.composer.push_history(&full_text);
-                self.pending_prompts.push_back(PendingPrompt {
-                    session_id: self.session_id.clone(),
-                    draft: Some(PendingPromptDraft {
-                        atoms: saved_atoms,
-                        attachments: saved_attachments,
-                    }),
-                });
+                let prompt_id = self.allocate_prompt_id();
+                self.pending_prompts.insert(
+                    prompt_id,
+                    PendingPrompt {
+                        session_id: self.session_id.clone(),
+                        draft: Some(PendingPromptDraft {
+                            atoms: saved_atoms,
+                            attachments: saved_attachments,
+                        }),
+                    },
+                );
                 self.composer.set_text("");
                 self.vim.after_submit();
                 self.palette.reset();
@@ -514,6 +530,7 @@ impl AppState {
                 self.triggers.reset();
                 self.command_completion.reset();
                 effects.push(Effect::PromptTarget {
+                    prompt_id,
                     session_id,
                     content,
                     behavior,

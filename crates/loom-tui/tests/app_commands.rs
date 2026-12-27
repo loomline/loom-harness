@@ -647,20 +647,17 @@ fn attachments_are_sent_as_blocks_and_cleared() {
     });
     type_text(&mut state, "check this");
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![
-                PromptContent::Text {
-                    text: "check this".to_string()
-                },
-                PromptContent::Attachment {
-                    attachment: attachment_ref()
-                },
-            ],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[
+            PromptContent::Text { text: "check this".to_string() },
+            PromptContent::Attachment { attachment: attachment_ref() },
+        ]
+    ));
     assert!(state.attachments.is_empty());
     assert!(state.composer.is_empty());
 }
@@ -673,15 +670,14 @@ fn attachment_only_prompt_omits_text_block_and_history() {
         name: "note.txt".to_string(),
     });
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Attachment {
-                attachment: attachment_ref()
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Attachment { attachment: attachment_ref() }]
+    ));
     assert!(state.composer.history().is_empty());
     assert!(state.attachments.is_empty());
 }
@@ -694,20 +690,17 @@ fn slash_text_with_attachments_is_sent_as_prompt() {
         name: "note.txt".to_string(),
     });
     let effects = run_slash(&mut state, "/compact");
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![
-                PromptContent::Text {
-                    text: "/compact".to_string()
-                },
-                PromptContent::Attachment {
-                    attachment: attachment_ref()
-                },
-            ],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[
+            PromptContent::Text { text: "/compact".to_string() },
+            PromptContent::Attachment { attachment: attachment_ref() },
+        ]
+    ));
     assert!(state.modals.is_empty());
 }
 
@@ -729,15 +722,14 @@ fn blank_slash_text_is_sent_as_prompt_only_when_composer_has_text() {
     type_text(&mut state, "/");
     press(&mut state, key(KeyCode::Esc));
     let effects = press(&mut state, key(KeyCode::Enter));
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "/".to_string()
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "/".to_string() }]
+    ));
 }
 
 #[test]
@@ -784,15 +776,14 @@ fn keymap_command_reflects_remapped_submit_behavior() {
     assert!(press(&mut state, key(KeyCode::Enter)).is_empty());
     assert_eq!(state.composer.expanded_text(), "hello");
     let effects = press(&mut state, ctrl('s'));
-    assert_eq!(
-        effects,
-        vec![Effect::Prompt {
-            content: vec![PromptContent::Text {
-                text: "hello".to_string()
-            }],
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
             behavior: StreamingBehavior::FollowUp,
-        }]
-    );
+            ..
+        }] if content == &[PromptContent::Text { text: "hello".to_string() }]
+    ));
 }
 
 #[test]

@@ -160,8 +160,12 @@ pub struct AppState {
     pub vim: VimState,
     /// Committed attachment chips for the next prompt.
     pub attachments: Vec<AttachmentChip>,
-    /// FIFO entries for in-flight prompt RPCs awaiting completion or failure recovery.
-    pub(crate) pending_prompts: VecDeque<PendingPrompt>,
+    /// Pending prompt correlation entries keyed by monotonic `prompt_id`.
+    pub(crate) pending_prompts: BTreeMap<u64, PendingPrompt>,
+    /// Next monotonic id assigned to outgoing prompt RPCs.
+    pub(crate) next_prompt_id: u64,
+    /// Next monotonic id assigned to side-panel history loads.
+    pub(crate) next_side_panel_load_id: u64,
     /// Spinner and status activity.
     pub activity: Activity,
     /// Whether the session status is running.
@@ -304,7 +308,9 @@ impl AppState {
             keymap: KeyMap::default_keymap(),
             vim: VimState::default(),
             attachments: Vec::new(),
-            pending_prompts: VecDeque::new(),
+            pending_prompts: BTreeMap::new(),
+            next_prompt_id: 1,
+            next_side_panel_load_id: 1,
             activity: if running {
                 Activity::Working
             } else {
@@ -381,6 +387,20 @@ impl AppState {
         } else {
             loom_app_client::StreamingBehavior::FollowUp
         }
+    }
+
+    /// Allocate a non-zero monotonic correlation id for a prompt RPC.
+    pub(crate) fn allocate_prompt_id(&mut self) -> u64 {
+        let id = self.next_prompt_id;
+        self.next_prompt_id = self.next_prompt_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Allocate a non-zero monotonic generation id for a side-panel history load.
+    pub(crate) fn allocate_side_panel_load_id(&mut self) -> u64 {
+        let id = self.next_side_panel_load_id;
+        self.next_side_panel_load_id = self.next_side_panel_load_id.wrapping_add(1).max(1);
+        id
     }
 
     /// Restore a failed prompt's draft and attachments into the originating
@@ -721,9 +741,7 @@ impl AppState {
     /// otherwise keeps it queued behind the active modal.
     pub(crate) fn enqueue_interaction(&mut self, interaction: &PendingInteraction) {
         if let Some(modal) = self.modals.interaction_modal_mut(&interaction.id) {
-            if let Some(slot) = modal.interaction_mut() {
-                *slot = interaction.clone();
-            }
+            modal.replace_interaction(interaction.clone());
             return;
         }
         if let Some(existing) = self
@@ -773,7 +791,9 @@ impl AppState {
             return;
         }
         while let Some(next) = self.interaction_queue.pop_front() {
-            if self.pending.get(&next.id).is_some() {
+            if self.pending.get(&next.id).is_some()
+                || self.child_pending_approvals.contains_key(&next.id)
+            {
                 self.modals.push(modal_for_interaction(&next));
                 break;
             }
@@ -787,10 +807,8 @@ impl AppState {
         self.pending = PendingInteractions::from_snapshot(snapshot);
         if let Some(active_id) = self.modals.active_interaction_id().map(str::to_string) {
             if let Some(updated) = self.pending.get(&active_id).cloned() {
-                if let Some(modal) = self.modals.interaction_modal_mut(&active_id)
-                    && let Some(slot) = modal.interaction_mut()
-                {
-                    *slot = updated;
+                if let Some(modal) = self.modals.interaction_modal_mut(&active_id) {
+                    modal.replace_interaction(updated);
                 }
             } else {
                 self.modals.remove_interaction(&active_id);

@@ -364,20 +364,30 @@ impl AppState {
                 before_entry_id,
                 result,
             } => self.apply_history_outcome(&session_id, before_entry_id, result),
-            RpcOutcome::ChildSessionHistory { session_id, result } => {
-                self.apply_child_history_outcome(&session_id, result);
+            RpcOutcome::ChildSessionHistory {
+                session_id,
+                load_id,
+                result,
+            } => {
+                self.apply_child_history_outcome(&session_id, load_id, result);
                 Vec::new()
             }
-            RpcOutcome::Prompt(Ok(result)) => {
-                let _ = self.pending_prompts.pop_front();
+            RpcOutcome::Prompt {
+                prompt_id,
+                result: Ok(result),
+            } => {
+                self.pending_prompts.remove(&prompt_id);
                 if result.queued {
                     self.status_hint = Some("prompt queued behind active turn".to_string());
                 }
                 Vec::new()
             }
-            RpcOutcome::Prompt(Err(error)) => {
+            RpcOutcome::Prompt {
+                prompt_id,
+                result: Err(error),
+            } => {
                 self.report_error("prompt", &error);
-                if let Some(pending) = self.pending_prompts.pop_front() {
+                if let Some(pending) = self.pending_prompts.remove(&prompt_id) {
                     return self.restore_failed_prompt(pending);
                 }
                 Vec::new()

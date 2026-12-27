@@ -124,26 +124,37 @@ pub(crate) async fn execute_effect_with_workspace(
                 .await,
             before_entry_id,
         },
-        Effect::LoadSubagentHistory { session_id: target } => RpcOutcome::ChildSessionHistory {
+        Effect::LoadSubagentHistory {
+            session_id: target,
+            load_id,
+        } => RpcOutcome::ChildSessionHistory {
             session_id: target.clone(),
+            load_id,
             result: client
                 .session_history(&target, None, Some(SUBAGENT_HISTORY_LIMIT))
                 .await,
         },
-        Effect::Prompt { content, behavior } => {
-            RpcOutcome::Prompt(client.session_prompt(session_id, content, behavior).await)
-        }
+        Effect::Prompt {
+            prompt_id,
+            content,
+            behavior,
+        } => RpcOutcome::Prompt {
+            prompt_id,
+            result: client.session_prompt(session_id, content, behavior).await,
+        },
         Effect::PromptTarget {
+            prompt_id,
             session_id: target,
             content,
             behavior,
         } => {
             let parent = (target != session_id).then_some(session_id);
-            RpcOutcome::Prompt(
-                client
+            RpcOutcome::Prompt {
+                prompt_id,
+                result: client
                     .session_prompt_with_parent(&target, parent, content, behavior)
                     .await,
-            )
+            }
         }
         Effect::Cancel => RpcOutcome::Mutation {
             label: "cancel",
@@ -429,11 +440,20 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
             before_entry_id,
             result: Err(error),
         },
-        Effect::LoadSubagentHistory { session_id } => RpcOutcome::ChildSessionHistory {
+        Effect::LoadSubagentHistory {
             session_id,
+            load_id,
+        } => RpcOutcome::ChildSessionHistory {
+            session_id,
+            load_id,
             result: Err(error),
         },
-        Effect::Prompt { .. } | Effect::PromptTarget { .. } => RpcOutcome::Prompt(Err(error)),
+        Effect::Prompt { prompt_id, .. } | Effect::PromptTarget { prompt_id, .. } => {
+            RpcOutcome::Prompt {
+                prompt_id,
+                result: Err(error),
+            }
+        }
         Effect::Cancel => RpcOutcome::Mutation {
             label: "cancel",
             result: Err(error),
@@ -574,6 +594,14 @@ pub fn resolve_attachment_path(path: &Path, workspace: Option<&Path>) -> PathBuf
     path.to_path_buf()
 }
 
+async fn open_attachment_file(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    opts.open(path).await
+}
+
 async fn attach_file(
     client: &AppClient,
     session_id: &str,
@@ -585,7 +613,21 @@ async fn attach_file(
     let resolved = resolve_attachment_path(&path, workspace);
     let name = attachment_name(&resolved);
     let mime = mime_for_path(&resolved);
-    let metadata = match tokio::fs::metadata(&resolved).await {
+    // Open first (non-blocking on Unix so a FIFO/device never hangs open) and
+    // inspect metadata on the opened handle to eliminate metadata-to-open TOCTOU.
+    let file = match open_attachment_file(&resolved).await {
+        Ok(file) => file,
+        Err(error) => {
+            return RpcOutcome::Attachment {
+                name,
+                result: Err(ClientError::Transport(format!(
+                    "read {}: {error}",
+                    resolved.display()
+                ))),
+            };
+        }
+    };
+    let metadata = match file.metadata().await {
         Ok(metadata) => metadata,
         Err(error) => {
             return RpcOutcome::Attachment {
@@ -616,18 +658,6 @@ async fn attach_file(
             ))),
         };
     }
-    let file = match tokio::fs::File::open(&resolved).await {
-        Ok(file) => file,
-        Err(error) => {
-            return RpcOutcome::Attachment {
-                name,
-                result: Err(ClientError::Transport(format!(
-                    "read {}: {error}",
-                    resolved.display()
-                ))),
-            };
-        }
-    };
     let mut bytes = Vec::new();
     let max_read = (MAX_ATTACHMENT_BYTES as u64).saturating_add(1);
     if let Err(error) = file.take(max_read).read_to_end(&mut bytes).await {
@@ -743,6 +773,7 @@ mod tests {
             .unwrap();
         let prompt_outcome = execute_effect(
             Effect::PromptTarget {
+                prompt_id: 9,
                 session_id: "child-1".to_string(),
                 content: vec![PromptContent::Text {
                     text: "ping".to_string(),
@@ -755,7 +786,10 @@ mod tests {
         .await;
         assert!(matches!(
             prompt_outcome,
-            crate::app::RpcOutcome::Prompt(Ok(_))
+            crate::app::RpcOutcome::Prompt {
+                prompt_id: 9,
+                result: Ok(_),
+            }
         ));
 
         let cancel_outcome = execute_effect(

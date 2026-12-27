@@ -110,11 +110,13 @@ impl Modal {
                 selected,
                 feedback,
                 scroll,
+                cached_args,
             } => approval_key(
                 interaction,
                 selected,
                 feedback,
                 scroll,
+                cached_args,
                 approval_recorder,
                 key,
                 action,
@@ -275,6 +277,7 @@ fn approval_key(
     selected: &mut ApprovalChoice,
     feedback: &mut Option<Composer>,
     scroll: &mut usize,
+    cached_args: &mut Option<(usize, Vec<String>)>,
     approval_recorder: bool,
     key: KeyStroke,
     action: Option<Action>,
@@ -310,7 +313,7 @@ fn approval_key(
         return ModalKeyOutcome::None;
     }
     let allow_always = super::modals::allow_always_enabled(interaction, approval_recorder);
-    let max_scroll = super::modals::format_approval_arg_lines(interaction, width)
+    let max_scroll = super::modals::cached_approval_arg_lines(interaction, width, cached_args)
         .len()
         .saturating_sub(1);
     match action {

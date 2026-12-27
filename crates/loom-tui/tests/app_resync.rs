@@ -63,9 +63,10 @@ fn child_message(seq: u64, text: &str) -> SessionEventParams {
     )
 }
 
-fn child_history(text: &str, child_event_cursor: Option<u64>) -> RpcOutcome {
+fn child_history(text: &str, child_event_cursor: Option<u64>, load_id: u64) -> RpcOutcome {
     RpcOutcome::ChildSessionHistory {
         session_id: "child-1".to_string(),
+        load_id,
         result: Ok(SessionHistoryResult {
             session_id: "child-1".to_string(),
             leaf: None,
@@ -177,25 +178,29 @@ fn stale_snapshot_does_not_rewind_cursor_or_transcript() {
 fn resync_reloads_open_side_panel_history() {
     let mut state = new_state();
     state.side_panel = Some(loom_tui::SubagentSidePanel::loading("child-1"));
-    state.apply_rpc(child_history("first history", Some(40)));
+    state.apply_rpc(child_history("first history", Some(40), 0));
     assert!(state.side_panel.as_ref().expect("panel").is_ready());
 
     let mut snap = snapshot();
     snap.seq = 20;
     let effects = state.apply_rpc(resynced(snap));
-    assert!(
-        effects.contains(&Effect::LoadSubagentHistory {
-            session_id: "child-1".to_string(),
-        }),
-        "{effects:?}"
-    );
+    let reload_id = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::LoadSubagentHistory {
+                session_id,
+                load_id,
+            } if session_id == "child-1" => Some(*load_id),
+            _ => None,
+        })
+        .expect("expected LoadSubagentHistory reload effect");
     let panel = state.side_panel.as_ref().expect("panel");
     assert_eq!(panel.status, SidePanelStatus::Loading);
 
     // After a reconnect the forwarded sequence restarted; the reloaded page
     // reseeds the gate so newer live events apply again.
     state.handle_side_panel_event(&child_message(3, "buffered after reconnect"));
-    state.apply_rpc(child_history("reloaded history", Some(2)));
+    state.apply_rpc(child_history("reloaded history", Some(2), reload_id));
     assert!(state.side_panel.as_ref().expect("panel").is_ready());
     assert!(state.handle_side_panel_event(&child_message(4, "live after reconnect")));
     let cells = state
@@ -212,7 +217,7 @@ fn resync_reloads_open_side_panel_history() {
 fn side_panel_ignores_events_outside_the_forwarded_child_stream() {
     let mut state = new_state();
     state.side_panel = Some(loom_tui::SubagentSidePanel::loading("child-1"));
-    state.apply_rpc(child_history("history", Some(5)));
+    state.apply_rpc(child_history("history", Some(5), 0));
 
     // The child's own runtime broadcasts to parent subscribers in its own
     // log epoch and sequence; it must not move the forwarded-event gate.

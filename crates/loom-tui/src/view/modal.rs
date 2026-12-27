@@ -162,12 +162,14 @@ fn build_modal(
             selected,
             feedback,
             scroll,
+            cached_args,
         } => {
             let (view, approval_scroll) = approval_view(
                 interaction,
                 *selected,
                 feedback.as_ref(),
                 *scroll,
+                cached_args.as_ref(),
                 approval_recorder,
                 queue_position,
                 width,
@@ -361,6 +363,7 @@ fn approval_view(
     selected: ApprovalChoice,
     feedback: Option<&Composer>,
     scroll: usize,
+    cached_args: Option<&(usize, Vec<String>)>,
     approval_recorder: bool,
     queue_position: Option<(usize, usize)>,
     width: usize,
@@ -523,7 +526,15 @@ fn approval_view(
         footer_lines = wrap_line(Line::from(button_spans), width.max(1));
     }
 
-    let arg_lines = crate::app::format_approval_arg_lines(interaction, width);
+    let wrap_width = width.max(1);
+    let owned_arg_lines;
+    let arg_lines: &[String] = match cached_args {
+        Some((cached_width, lines)) if *cached_width == wrap_width => lines.as_slice(),
+        _ => {
+            owned_arg_lines = crate::app::format_approval_arg_lines(interaction, wrap_width);
+            &owned_arg_lines
+        }
+    };
     let total_args = arg_lines.len();
     let footer_rows = footer_lines.len().min(body_cap);
     let remaining = body_cap - footer_rows;
@@ -565,7 +576,7 @@ fn approval_view(
             } else {
                 approval_scroll = Some(0);
                 lines.push(line_with_style("arguments:".to_string(), theme.dim));
-                for row in &arg_lines {
+                for row in arg_lines {
                     lines.push(line_with_style(row.clone(), theme.dim));
                 }
             }

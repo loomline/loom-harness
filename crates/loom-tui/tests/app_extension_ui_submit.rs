@@ -310,3 +310,28 @@ fn extension_ui_close_closes_modal_after_submit_error() {
     }));
     assert!(state.modals.is_empty());
 }
+
+#[test]
+fn late_extension_ui_resolve_error_from_previous_session_does_not_pollute_transcript() {
+    let mut state = new_state();
+    let mut next_snap = snapshot();
+    next_snap.session_id = "session-b".to_string();
+    state.apply_rpc(RpcOutcome::Opened(Ok(loom_tui::OpenedSession {
+        session_id: "session-b".to_string(),
+        snapshot: Box::new(next_snap),
+        commands: Vec::new(),
+        command_diagnostics: Vec::new(),
+        models: Vec::new(),
+        capabilities: test_capabilities(),
+    })));
+    let before = state.transcript.cells().len();
+
+    state.apply_rpc(RpcOutcome::ExtensionUiResolved {
+        session_id: SESSION.to_string(),
+        request_id: REQUEST.to_string(),
+        result: Err(rpc_error()),
+    });
+
+    assert_eq!(state.transcript.cells().len(), before);
+    assert!(!render(&mut state).contains("resolve extension UI:"));
+}
