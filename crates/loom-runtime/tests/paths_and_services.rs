@@ -164,7 +164,7 @@ async fn services_injected_options_override_defaults() {
         &no_env,
     )
     .unwrap();
-    let used = services.summarizer(provider, &resolved, None, None);
+    let used = services.summarizer(provider, &resolved, None, None, None);
     assert!(Arc::ptr_eq(&used, &summarizer));
 
     // An explicitly injected blob store is shared for child workspaces.

@@ -10,9 +10,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_artifacts::extract_context_handle_refs;
+use loom_core::observability::redact_text;
 use loom_core::{
-    CancellationToken, ContentBlock, LoomError, MediaKind, MediaSource, Message, ModelEvent,
-    ModelParams, ModelProvider, ModelRequest, Role, StopReason,
+    CancellationToken, ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, MediaSource,
+    Message, ModelEvent, ModelParams, ModelProvider, ModelRequest, RetryConfig, Role, StopReason,
+    ToolFailure, retry_with_backoff,
 };
 use loom_session::Summarizer;
 use loom_subagent::RolloutBudget;
@@ -81,6 +83,7 @@ pub struct ProviderSummarizer {
     params: ModelParams,
     cancel: Option<CancellationToken>,
     budget: Option<Arc<RolloutBudget>>,
+    retry: RetryConfig,
 }
 
 /// Summarization is a plain text completion: tool selection, structured
@@ -111,6 +114,7 @@ impl ProviderSummarizer {
             params,
             cancel: None,
             budget: None,
+            retry: RetryConfig::default(),
         }
     }
 
@@ -127,31 +131,18 @@ impl ProviderSummarizer {
         self
     }
 
-    async fn summarize_inner(
+    /// Override the retry policy applied to transient provider failures during
+    /// summarization.
+    pub fn with_retry(mut self, retry: RetryConfig) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    async fn summarize_once(
         &self,
-        messages: &[Message],
-        instructions: Option<&str>,
-        base_prompt: &str,
+        request: ModelRequest,
         cancel: &CancellationToken,
     ) -> Result<String, LoomError> {
-        if cancel.is_cancelled() {
-            return Err(LoomError::cancel());
-        }
-        let system = match instructions.map(str::trim) {
-            Some(instructions) if !instructions.is_empty() => {
-                format!("{base_prompt}\n\n{instructions}")
-            }
-            _ => base_prompt.to_string(),
-        };
-        let request = ModelRequest {
-            model: self.model.clone(),
-            system: Some(system),
-            messages: vec![Message::user(render_transcript(messages))],
-            tools: Vec::new(),
-            params: summarizer_params(&self.params),
-            attempt: loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
-            ..Default::default()
-        };
         let mut stream = self.provider.stream(request);
         loop {
             let event = tokio::select! {
@@ -170,13 +161,17 @@ impl ProviderSummarizer {
                         Some(StopReason::MaxTokens) => {
                             return Err(LoomError::provider(
                                 "summarizer response was truncated (max_tokens)",
-                            ));
+                            )
+                            .with_retryable(false)
+                            .with_phase(ErrorPhase::Compaction));
                         }
                         Some(StopReason::Cancelled) => return Err(LoomError::cancel()),
                         Some(StopReason::Error) => {
                             return Err(LoomError::provider(
                                 "summarizer response ended with an error",
-                            ));
+                            )
+                            .with_retryable(false)
+                            .with_phase(ErrorPhase::Compaction));
                         }
                         _ => {}
                     }
@@ -187,7 +182,9 @@ impl ProviderSummarizer {
                     {
                         return Err(LoomError::provider(
                             "summarizer returned a tool call instead of a summary",
-                        ));
+                        )
+                        .with_retryable(false)
+                        .with_phase(ErrorPhase::Compaction));
                     }
                     let text: String = message
                         .content
@@ -198,20 +195,107 @@ impl ProviderSummarizer {
                         })
                         .collect();
                     if text.trim().is_empty() {
-                        return Err(LoomError::provider("summarizer returned no text"));
+                        return Err(LoomError::provider("summarizer returned no text")
+                            .with_retryable(false)
+                            .with_phase(ErrorPhase::Compaction));
                     }
                     return Ok(text);
                 }
                 Some(ModelEvent::Error(error)) => return Err(error),
                 Some(_) => {}
                 None => {
-                    return Err(LoomError::provider(
-                        "summarizer stream ended without a message",
-                    ));
+                    return Err(
+                        LoomError::provider("summarizer stream ended without a message")
+                            .with_retryable(true)
+                            .with_phase(ErrorPhase::Stream),
+                    );
                 }
             }
         }
     }
+
+    async fn summarize_inner(
+        &self,
+        messages: &[Message],
+        instructions: Option<&str>,
+        base_prompt: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+        let system = match instructions.map(str::trim) {
+            Some(instructions) if !instructions.is_empty() => {
+                format!("{base_prompt}\n\n{instructions}")
+            }
+            _ => base_prompt.to_string(),
+        };
+        let user_prompt = render_transcript(messages);
+        let params = summarizer_params(&self.params);
+        let base_attempt = loom_core::ModelAttemptContext::from_cancel(cancel.clone());
+        let result = retry_with_backoff(&self.retry, cancel, |retry_attempt| {
+            let mut attempt = base_attempt.clone();
+            for _ in 0..retry_attempt {
+                attempt = attempt.next_attempt();
+            }
+            let request = ModelRequest {
+                model: self.model.clone(),
+                system: Some(system.clone()),
+                messages: vec![Message::user(user_prompt.clone())],
+                tools: Vec::new(),
+                params: params.clone(),
+                attempt,
+                retry_attempt,
+                ..Default::default()
+            };
+            self.summarize_once(request, cancel)
+        })
+        .await;
+        result.map_err(|error| {
+            if error.kind == ErrorKind::Cancelled {
+                error
+            } else {
+                attach_compaction_error(error)
+            }
+        })
+    }
+}
+
+fn attach_compaction_error(mut error: LoomError) -> LoomError {
+    let mut summary = serde_json::Map::new();
+    summary.insert(
+        "kind".to_string(),
+        serde_json::to_value(error.kind).unwrap_or(serde_json::Value::Null),
+    );
+    if let Some(attempts) = error.attempts {
+        summary.insert("attempts".to_string(), serde_json::json!(attempts));
+    }
+    if let Some(code) = error.provider_code.as_deref() {
+        summary.insert("provider_code".to_string(), serde_json::json!(code));
+    }
+    if let Some(request_id) = error.request_id.as_deref() {
+        summary.insert("request_id".to_string(), serde_json::json!(request_id));
+    }
+    summary.insert(
+        "message".to_string(),
+        serde_json::json!(redact_text(&error.message)),
+    );
+    let mut details = error
+        .details
+        .take()
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = details.as_object_mut() {
+        obj.insert(
+            "compaction_error".to_string(),
+            serde_json::Value::Object(summary),
+        );
+    } else {
+        details = serde_json::json!({
+            "cause": details,
+            "compaction_error": serde_json::Value::Object(summary),
+        });
+    }
+    error.with_details(details)
 }
 
 #[async_trait]
@@ -324,46 +408,102 @@ fn take_tail_lines(text: &str, max_chars: usize) -> &str {
     tail
 }
 
-fn append_missing_handles(original: &str, rendered: &mut String) {
-    let all_handles = extract_context_handle_refs(original);
-    if all_handles.is_empty() {
-        return;
-    }
-    let kept: HashSet<String> = extract_context_handle_refs(rendered)
-        .into_iter()
-        .map(|h| h.canonical())
-        .collect();
-    let missing: Vec<String> = all_handles
-        .into_iter()
-        .map(|h| h.canonical())
-        .filter(|h| !kept.contains(h))
-        .collect();
-    if !missing.is_empty() {
-        if !rendered.is_empty() {
-            rendered.push('\n');
-        }
-        rendered.push_str(&format!("[handles: {}]", missing.join(", ")));
-    }
-}
-
 fn truncate_summary_text(text: &str, max_chars: usize, is_error: bool) -> String {
     let total_chars = text.chars().count();
     if total_chars <= max_chars {
         return text.to_string();
     }
-    let omitted = total_chars - max_chars;
-    let mut truncated = if is_error {
-        let tail = take_tail_lines(text, max_chars);
-        format!("[... {omitted} earlier characters truncated]\n\n{tail}")
+    if max_chars == 0 {
+        return String::new();
+    }
+    let all_handles: Vec<String> = extract_context_handle_refs(text)
+        .into_iter()
+        .map(|h| h.canonical())
+        .collect();
+    let mut body_budget = max_chars;
+    for _ in 0..8 {
+        let omitted = total_chars.saturating_sub(body_budget);
+        let marker = if is_error {
+            format!("[... {omitted} earlier characters truncated]\n\n")
+        } else {
+            format!("\n\n[... {omitted} more characters truncated]\n\n")
+        };
+        let marker_chars = marker.chars().count();
+        if marker_chars >= max_chars {
+            break;
+        }
+        let content_cap = body_budget.saturating_sub(marker_chars);
+        let mut candidate = if is_error {
+            let tail = take_tail_lines(text, content_cap);
+            format!("{marker}{tail}")
+        } else {
+            let head_chars = ((content_cap * 3) / 5).max(usize::from(content_cap > 0));
+            let tail_chars = content_cap.saturating_sub(head_chars);
+            let head = take_head_chars(text, head_chars);
+            let tail = take_tail_chars(text, tail_chars);
+            format!("{head}{marker}{tail}")
+        };
+        if !all_handles.is_empty() {
+            let kept: HashSet<String> = extract_context_handle_refs(&candidate)
+                .into_iter()
+                .map(|h| h.canonical())
+                .collect();
+            let missing: Vec<&str> = all_handles
+                .iter()
+                .map(String::as_str)
+                .filter(|h| !kept.contains(*h))
+                .collect();
+            if !missing.is_empty() {
+                let suffix = format!("\n[handles: {}]", missing.join(", "));
+                let suffix_chars = suffix.chars().count();
+                let candidate_chars = candidate.chars().count();
+                if candidate_chars + suffix_chars <= max_chars {
+                    candidate.push_str(&suffix);
+                    return candidate;
+                }
+                let excess = (candidate_chars + suffix_chars) - max_chars;
+                if body_budget > marker_chars + excess {
+                    body_budget -= excess;
+                    continue;
+                }
+                let handles_only = format!("[handles: {}]", missing.join(", "));
+                if handles_only.chars().count() <= max_chars {
+                    return handles_only;
+                }
+                break;
+            }
+        }
+        let candidate_chars = candidate.chars().count();
+        if candidate_chars <= max_chars {
+            return candidate;
+        }
+        let excess = candidate_chars - max_chars;
+        if body_budget <= excess {
+            break;
+        }
+        body_budget -= excess;
+    }
+    if is_error {
+        take_tail_chars(text, max_chars).to_string()
     } else {
-        let head_chars = ((max_chars * 3) / 5).max(1);
-        let tail_chars = max_chars.saturating_sub(head_chars);
-        let head = take_head_chars(text, head_chars);
-        let tail = take_tail_chars(text, tail_chars);
-        format!("{head}\n\n[... {omitted} more characters truncated]\n\n{tail}")
-    };
-    append_missing_handles(text, &mut truncated);
-    truncated
+        take_head_chars(text, max_chars).to_string()
+    }
+}
+
+fn format_failure_meta(failure: &ToolFailure) -> String {
+    let kind = crate::context::error_evidence::error_kind_label(failure.kind);
+    let mut parts = vec![format!("kind={kind}")];
+    if let Some(code) = failure.code.as_deref()
+        && !code.is_empty()
+    {
+        parts.push(format!("code={}", redact_text(code)));
+    }
+    if let Some(hint) = failure.hint.as_deref()
+        && !hint.is_empty()
+    {
+        parts.push(format!("hint={}", redact_text(hint)));
+    }
+    format!(" [failure: {}]", parts.join(", "))
 }
 
 fn render_media_block(kind: &MediaKind, source: &MediaSource) -> String {
@@ -401,7 +541,18 @@ fn collect_tool_result_parts(
             ContentBlock::Media { kind, source, .. } => {
                 media_parts.push(render_media_block(kind, source));
             }
-            ContentBlock::ToolResult { content, .. } => {
+            ContentBlock::ToolResult {
+                content,
+                synthetic,
+                failure,
+                ..
+            } => {
+                if *synthetic {
+                    text_parts.push("[synthetic]".to_string());
+                }
+                if let Some(failure) = failure {
+                    text_parts.push(format_failure_meta(failure).trim().to_string());
+                }
                 collect_tool_result_parts(content, text_parts, media_parts);
             }
             ContentBlock::Custom { kind, .. } => {
@@ -420,15 +571,21 @@ fn render_block(block: &ContentBlock) -> String {
             id,
             name,
             arguments,
-            ..
+            arguments_error,
         } => {
             let args = serde_json::to_string(arguments).unwrap_or_else(|_| arguments.to_string());
-            format!("tool_call {name}({id}): {args}")
+            let err_suffix = match arguments_error.as_deref() {
+                Some(err) if !err.is_empty() => format!(" [arguments_error: {err}]"),
+                _ => String::new(),
+            };
+            format!("tool_call {name}({id}): {args}{err_suffix}")
         }
         ContentBlock::ToolResult {
             tool_call_id,
             content,
             is_error,
+            synthetic,
+            failure,
             ..
         } => {
             let mut text_parts = Vec::new();
@@ -443,8 +600,15 @@ fn render_block(block: &ContentBlock) -> String {
                 }
                 body.push_str(&media_parts.join("\n"));
             }
-            let marker = if *is_error { " [error]" } else { "" };
-            format!("tool_result {tool_call_id}{marker}: {body}")
+            let error_marker = if *is_error { " [error]" } else { "" };
+            let synthetic_marker = if *synthetic { " [synthetic]" } else { "" };
+            let failure_marker = failure
+                .as_ref()
+                .map(format_failure_meta)
+                .unwrap_or_default();
+            format!(
+                "tool_result {tool_call_id}{error_marker}{synthetic_marker}{failure_marker}: {body}"
+            )
         }
         ContentBlock::Media { kind, source, .. } => render_media_block(kind, source),
         ContentBlock::Hint { hint } => format!("[hint] {hint}"),

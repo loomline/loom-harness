@@ -929,6 +929,10 @@ impl RuntimeSession {
             self.request_projector.reset_for_session_switch();
             self.error_evidence.reload_from_session(&target_session);
             self.clear_loop_guard();
+            self.compaction_thrash
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset_all();
             if let Some(lease) = old_lease {
                 let _ = self.raw_store.release_writer(&lease);
             }

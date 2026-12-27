@@ -213,7 +213,7 @@ async fn transport_error_is_network_retryable_with_transport_phase() {
 }
 
 #[tokio::test]
-async fn malformed_sse_json_is_non_retryable_stream_protocol_error() {
+async fn malformed_sse_json_is_retryable_stream_transport_error() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
@@ -228,7 +228,7 @@ async fn malformed_sse_json_is_non_retryable_stream_protocol_error() {
     match events.as_slice() {
         [ModelEvent::Error(err)] => {
             assert_eq!(err.kind, ErrorKind::Upstream, "error: {err:?}");
-            assert!(!err.retryable);
+            assert!(err.retryable);
             assert_eq!(err.phase, Some(ErrorPhase::Stream));
             assert!(
                 err.message.contains("invalid JSON"),
@@ -236,7 +236,7 @@ async fn malformed_sse_json_is_non_retryable_stream_protocol_error() {
                 err.message
             );
         }
-        other => panic!("expected stream protocol error, got {other:?}"),
+        other => panic!("expected stream transport error, got {other:?}"),
     }
 
     let server = MockServer::start().await;
@@ -250,16 +250,16 @@ async fn malformed_sse_json_is_non_retryable_stream_protocol_error() {
     match events.as_slice() {
         [ModelEvent::Error(err)] => {
             assert_eq!(err.kind, ErrorKind::Upstream);
-            assert!(!err.retryable);
+            assert!(err.retryable);
             assert_eq!(err.phase, Some(ErrorPhase::Stream));
             assert!(err.message.contains("invalid JSON"));
         }
-        other => panic!("expected stream protocol error, got {other:?}"),
+        other => panic!("expected stream transport error, got {other:?}"),
     }
 }
 
 #[tokio::test]
-async fn truncated_stream_is_non_retryable_stream_protocol_error() {
+async fn truncated_stream_is_retryable_stream_transport_error() {
     let server = MockServer::start().await;
     let body = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n";
     Mock::given(method("POST"))
@@ -275,7 +275,7 @@ async fn truncated_stream_is_non_retryable_stream_protocol_error() {
     match events.as_slice() {
         [ModelEvent::Error(err)] => {
             assert_eq!(err.kind, ErrorKind::Upstream);
-            assert!(!err.retryable);
+            assert!(err.retryable);
             assert_eq!(err.phase, Some(ErrorPhase::Stream));
             assert!(err.message.contains("message_stop"));
         }
@@ -301,7 +301,7 @@ async fn truncated_stream_is_non_retryable_stream_protocol_error() {
     match events.last() {
         Some(ModelEvent::Error(err)) => {
             assert_eq!(err.kind, ErrorKind::Upstream);
-            assert!(!err.retryable);
+            assert!(err.retryable);
             assert_eq!(err.phase, Some(ErrorPhase::Stream));
             assert!(err.message.contains("before [DONE]"));
         }
@@ -407,4 +407,234 @@ async fn invalid_tool_arguments_json_becomes_malformed_tool_call_message() {
         }
         other => panic!("expected terminal message, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn http_should_retry_false_disables_transient_retry_and_sets_request_id() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("x-should-retry", "true")
+                .append_header("x-should-retry", "false")
+                .insert_header("retry-after-ms", "250")
+                .insert_header("x-request-id", "req_abc123")
+                .set_body_json(anthropic_body("rate_limit_error", "slow down")),
+        )
+        .mount(&server)
+        .await;
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
+    let events: Vec<ModelEvent> = provider
+        .stream(anthropic_request("claude-sonnet-4-5"))
+        .collect()
+        .await;
+    match events.as_slice() {
+        [ModelEvent::Error(err)] => {
+            assert_eq!(err.kind, ErrorKind::RateLimit);
+            assert!(!err.retryable, "x-should-retry: false must fail closed");
+            assert_eq!(err.retry_after_ms, Some(250));
+            assert_eq!(err.request_id.as_deref(), Some("req_abc123"));
+            assert_eq!(loom_providers::http_status_of(err), Some(429));
+        }
+        other => panic!("expected single error event, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn http_401_refresh_proceeds_even_with_should_retry_false() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct OneShotRefresh(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl loom_providers::AuthProvider for OneShotRefresh {
+        async fn apply_auth(
+            &self,
+            parts: &mut loom_providers::RequestParts,
+        ) -> Result<(), LoomError> {
+            parts.set_header("authorization", "Bearer stale");
+            Ok(())
+        }
+
+        async fn on_unauthorized(&self) -> Result<bool, LoomError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("x-should-retry", "false")
+                .insert_header("request-id", "req_401")
+                .set_body_json(anthropic_body("authentication_error", "expired")),
+        )
+        .mount(&server)
+        .await;
+    let auth = Arc::new(OneShotRefresh(AtomicUsize::new(0)));
+    let provider = AnthropicMessagesProvider::from_api_key("ignored")
+        .with_auth_provider(auth.clone())
+        .with_base_url(server.uri());
+    let events: Vec<ModelEvent> = provider
+        .stream(anthropic_request("claude-sonnet-4-5"))
+        .collect()
+        .await;
+    assert_eq!(auth.0.load(Ordering::SeqCst), 1);
+    match events.as_slice() {
+        [ModelEvent::Error(err)] => {
+            assert_eq!(err.kind, ErrorKind::Auth);
+            assert!(
+                err.retryable,
+                "401 refresh must still allow single-shot retry even with x-should-retry: false"
+            );
+            assert_eq!(err.request_id.as_deref(), Some("req_401"));
+        }
+        other => panic!("expected single error event, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn anthropic_model_context_window_exceeded_splits_zero_content_and_post_content() {
+    // Zero-content phase -> ContextOverflow so CompactionMiddleware can compact and retry.
+    let server = MockServer::start().await;
+    let zero_content = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":0}}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":0}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(sse_template(zero_content))
+        .mount(&server)
+        .await;
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
+    let events: Vec<ModelEvent> = provider
+        .stream(anthropic_request("claude-sonnet-4-5"))
+        .collect()
+        .await;
+    match events.as_slice() {
+        [ModelEvent::Error(err)] => {
+            assert_eq!(err.kind, ErrorKind::ContextOverflow);
+            assert!(!err.retryable);
+            assert_eq!(err.phase, Some(ErrorPhase::Stream));
+            assert_eq!(
+                err.provider_code.as_deref(),
+                Some("model_context_window_exceeded")
+            );
+        }
+        other => panic!("expected ContextOverflow error, got {other:?}"),
+    }
+
+    // Post-content phase -> StopReason::MaxTokens preserving partial content.
+    let server = MockServer::start().await;
+    let post_content = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":0}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"partial\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":5}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(sse_template(post_content))
+        .mount(&server)
+        .await;
+    let provider = AnthropicMessagesProvider::new("test-key").with_base_url(server.uri());
+    let events: Vec<ModelEvent> = provider
+        .stream(anthropic_request("claude-sonnet-4-5"))
+        .collect()
+        .await;
+    let message = events
+        .iter()
+        .find_map(|event| match event {
+            ModelEvent::Message(msg) => Some(msg),
+            _ => None,
+        })
+        .expect("post-content overflow must finalize partial message");
+    assert_eq!(message.stop_reason, Some(loom_core::StopReason::MaxTokens));
+    assert_eq!(
+        message.content,
+        vec![loom_core::ContentBlock::text("partial")]
+    );
+}
+
+#[tokio::test]
+async fn retry_middleware_handles_content_filter_cancelled_and_stream_eof_properly() {
+    use loom_core::middleware::BoxFuture;
+    use loom_core::{MiddlewareRegistry, ModelStream, RetryConfig, RetryMiddleware};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    async fn run_with_retry(sse: &str, sse_headers: &[(&str, &str)]) -> (Vec<ModelEvent>, usize) {
+        let server = MockServer::start().await;
+        let mut template = sse_template(sse);
+        for (name, value) in sse_headers {
+            template = template.insert_header(*name, *value);
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+        let provider =
+            Arc::new(AnthropicMessagesProvider::new("test-key").with_base_url(server.uri()));
+        let terminal_provider = provider.clone();
+        let terminal = move |req: ModelRequest| -> BoxFuture<'static, ModelStream> {
+            let p = terminal_provider.clone();
+            Box::pin(async move { p.stream(req) })
+        };
+        let registry = MiddlewareRegistry::new().with(Arc::new(RetryMiddleware::new(
+            RetryConfig::new(2, Duration::from_millis(1), Duration::from_millis(5))
+                .with_jitter(false),
+        )));
+        let events = registry
+            .run_model_call(anthropic_request("claude-sonnet-4-5"), terminal)
+            .await
+            .collect()
+            .await;
+        let requests = server.received_requests().await.unwrap().len();
+        (events, requests)
+    }
+
+    // Zero-content refusal -> non-retryable ContentFiltered (1 request).
+    let (events, requests) = run_with_retry(
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":0}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 1);
+    assert!(matches!(
+        events.last(),
+        Some(ModelEvent::Error(e)) if e.kind == ErrorKind::ContentFiltered && !e.retryable
+    ));
+
+    // Pre-content invalid SSE JSON -> retried up to max_retries (3 requests).
+    let (events, requests) = run_with_retry("data: {bad\n\n", &[]).await;
+    assert_eq!(requests, 3);
+    assert!(matches!(
+        events.last(),
+        Some(ModelEvent::Error(e)) if e.kind == ErrorKind::Upstream && e.retryable
+    ));
+
+    // Pre-content invalid SSE JSON with x-should-retry: false -> 1 request.
+    let (events, requests) = run_with_retry("data: {bad\n\n", &[("x-should-retry", "false")]).await;
+    assert_eq!(requests, 1);
+    assert!(matches!(
+        events.last(),
+        Some(ModelEvent::Error(e)) if e.kind == ErrorKind::Upstream && !e.retryable
+    ));
+
+    // Post-content EOF -> NOT retried (1 request).
+    let (events, requests) = run_with_retry(
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\n",
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 1);
+    assert!(matches!(events.first(), Some(ModelEvent::TextDelta { .. })));
+    assert!(matches!(events.last(), Some(ModelEvent::Error(_))));
 }

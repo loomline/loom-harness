@@ -184,6 +184,8 @@ impl SessionRuntime {
             subsession.as_ref(),
             has_abandoned_invocation(&session),
         );
+        let mut info = state.info.clone();
+        info.last_error = latest_invocation_error(&session);
         Ok(Snapshot {
             session_id: self.shared.session_id.clone(),
             log_epoch: state.log_epoch,
@@ -205,7 +207,7 @@ impl SessionRuntime {
                 background_tasks,
                 subagents,
             }),
-            info: state.info.clone(),
+            info,
             messages,
             history_cursor,
             pending_interactions,
@@ -218,6 +220,21 @@ impl SessionRuntime {
             themes: state.themes.clone(),
         })
     }
+}
+
+/// Returns the sanitized [`loom_core::FailureRecord`] from the most recent
+/// `InvocationEnded` entry on the active branch, or `None` when the latest
+/// invocation succeeded, carried no error, or was marked `AuditOnly`.
+pub(crate) fn latest_invocation_error(session: &Session) -> Option<loom_core::FailureRecord> {
+    let path = session.current_path().ok()?;
+    for entry in path.into_iter().rev() {
+        if let loom_session::EntryKind::InvocationEnded { error, .. } = &entry.kind {
+            return error
+                .as_ref()
+                .and_then(crate::translate::sanitize_failure_record);
+        }
+    }
+    None
 }
 
 /// Returns `true` when the active branch carries an unclosed
@@ -512,4 +529,96 @@ pub fn resolve_stale_pending(
         resolved += 1;
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use loom_core::{
+        ErrorDisposition, ErrorKind, ErrorPhase, ErrorVisibility, ExecutionRef, FailureOrigin,
+        FailureRecord, SideEffectState,
+    };
+    use loom_session::{EntryKind, FileSessionStore, InvocationEndStatus};
+
+    use super::*;
+
+    fn exec_ref(session_id: &str, invocation_id: &str) -> ExecutionRef {
+        ExecutionRef {
+            session_id: session_id.into(),
+            agent_id: "test".into(),
+            invocation_id: invocation_id.into(),
+            branch_id: None,
+            operation_id: None,
+            parent_operation_id: None,
+        }
+    }
+
+    #[test]
+    fn latest_invocation_error_redacts_omits_audit_only_and_clears_on_success() {
+        let dir = std::env::temp_dir().join(format!("loom-snap-err-{}", uuid::Uuid::new_v4()));
+        let store = FileSessionStore::new(&dir);
+        let session = store.create().unwrap();
+        let secret = "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz";
+        let record = FailureRecord {
+            origin: FailureOrigin::Provider,
+            kind: ErrorKind::Auth,
+            phase: Some(ErrorPhase::Transport),
+            retryable: false,
+            disposition: ErrorDisposition::AskUser,
+            side_effect: SideEffectState::NotStarted,
+            visibility: ErrorVisibility::Both,
+            code: None,
+            provider_code: None,
+            http_status: Some(401),
+            retry_after_ms: None,
+            request_id: Some("req-1".into()),
+            attempts: 1,
+            message: format!("invalid key {secret}"),
+            hint: Some(format!("rotate {secret}")),
+        };
+        store
+            .append(
+                &session.id,
+                EntryKind::InvocationEnded {
+                    execution: exec_ref(&session.id, "inv-1"),
+                    status: InvocationEndStatus::Error,
+                    error: Some(record.clone()),
+                },
+            )
+            .unwrap();
+        let loaded = store.load(&session.id).unwrap();
+        let err = latest_invocation_error(&loaded).expect("sanitized failure record");
+        assert!(!err.message.contains(secret));
+        assert!(!err.hint.as_deref().unwrap_or_default().contains(secret));
+
+        // AuditOnly errors must not appear in client-facing SessionInfo.
+        let mut audit = record;
+        audit.visibility = ErrorVisibility::AuditOnly;
+        store
+            .append(
+                &session.id,
+                EntryKind::InvocationEnded {
+                    execution: exec_ref(&session.id, "inv-2"),
+                    status: InvocationEndStatus::Error,
+                    error: Some(audit),
+                },
+            )
+            .unwrap();
+        let loaded = store.load(&session.id).unwrap();
+        assert_eq!(latest_invocation_error(&loaded), None);
+
+        // Subsequent succeeding invocation clears last_error.
+        store
+            .append(
+                &session.id,
+                EntryKind::InvocationEnded {
+                    execution: exec_ref(&session.id, "inv-3"),
+                    status: InvocationEndStatus::Completed,
+                    error: None,
+                },
+            )
+            .unwrap();
+        let loaded = store.load(&session.id).unwrap();
+        assert_eq!(latest_invocation_error(&loaded), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -661,16 +661,12 @@ impl ModelCatalog {
             return Ok(CatalogRefreshOutcome::NotModified);
         }
         if !status.is_success() {
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string);
+            let raw_headers = response.headers().clone();
             let body = response.text().await.unwrap_or_default();
             return Err(crate::errors::classify_http_error(
                 "catalog",
                 status,
-                retry_after.as_deref(),
+                &raw_headers,
                 &body,
             ));
         }

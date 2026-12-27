@@ -80,8 +80,8 @@ pub use commands::{
     is_reserved_skill_prefix,
 };
 pub use compaction::{
-    RuntimeCompactionHandler, latest_relevant_usage, latest_relevant_usage_and_delta,
-    should_compact_for_threshold,
+    CompactionThrashState, DEFAULT_COMPACTION_THRASH_THRESHOLD, RuntimeCompactionHandler,
+    latest_relevant_usage, latest_relevant_usage_and_delta, should_compact_for_threshold,
 };
 pub use erasure::{SecurityErasureReport, SecurityErasureRequest};
 pub use hooks::{
@@ -185,6 +185,7 @@ pub struct RuntimeSession {
     pub(crate) loop_guard_state: Arc<Mutex<FailureLoopState>>,
     pub(crate) error_evidence: ErrorEvidenceStore,
     pub(crate) capability_health: Arc<Mutex<CapabilityHealthSnapshot>>,
+    pub(crate) compaction_thrash: Arc<Mutex<compaction::CompactionThrashState>>,
     pub(crate) prompt_capture: PromptCapture,
     pub(crate) steer_router: SteerRouter,
     pub(crate) model_switch_slot: loom_core::ModelSwitchSlot,
@@ -536,8 +537,20 @@ impl RuntimeSession {
         let s3_budget = Arc::new(Mutex::new(hooks.s3_budget));
         let loop_guard = Arc::new(Mutex::new(hooks.loop_guard));
         let loop_guard_state = Arc::new(Mutex::new(FailureLoopState::new()));
+        let loop_reader_state = Arc::clone(&loop_guard_state);
+        request_projector.set_loop_counters_reader(Some(Arc::new(move || {
+            let stats = loop_reader_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stats();
+            (
+                stats.nudges_emitted as usize,
+                stats.escalations_triggered as usize,
+            )
+        })));
         let error_evidence = ErrorEvidenceStore::new(hooks.error_evidence);
         let capability_health = Arc::new(Mutex::new(CapabilityHealthSnapshot::new()));
+        let compaction_thrash = Arc::new(Mutex::new(compaction::CompactionThrashState::default()));
         let permission_broker = hooks.permission_broker.clone();
         let hook_config = hooks;
         let user_input_slot = services.user_input_slot().unwrap_or_default();
@@ -615,6 +628,7 @@ impl RuntimeSession {
             loop_guard_state,
             error_evidence,
             capability_health,
+            compaction_thrash,
             prompt_capture: PromptCapture::new(),
             steer_router,
             model_switch_slot: loom_core::ModelSwitchSlot::new(),

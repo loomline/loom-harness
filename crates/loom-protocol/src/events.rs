@@ -6,8 +6,8 @@ use serde_json::Value;
 use loom_core::event::MessageDelta as CoreMessageDelta;
 use loom_core::{
     AgentEndReason, ArtifactRef, CompactionOutcome, CompactionTrigger, ExecutionFrame,
-    ExecutionRef, InteractionResolution, LoomError, Message, PendingInteraction, RetryOutcome,
-    Role, StopReason, ToolResult, Usage,
+    ExecutionRef, FailureRecord, InteractionResolution, LoomError, Message, PendingInteraction,
+    RetryOutcome, Role, StopReason, ToolResult, Usage,
 };
 
 use crate::board::BoardPostDto;
@@ -140,6 +140,8 @@ pub struct SessionInfo {
     pub thinking_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<FailureRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, Value>,
 }

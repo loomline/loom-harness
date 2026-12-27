@@ -368,6 +368,7 @@ impl RuntimeSession {
                     resolved,
                     self.hook_config.summarizer_budget.clone(),
                     None,
+                    Some(self.config.retry.resolved()),
                 );
                 let config = self.config.compaction_config(&resolved.info);
                 let resolver = compaction_middleware_resolver(&self.compaction_middlewares);
@@ -382,6 +383,7 @@ impl RuntimeSession {
                     .with_hooks(merged_hooks.clone())
                     .with_skill_cache(Arc::clone(&self.skill_load_cache))
                     .with_request_projector(Arc::clone(&self.request_projector))
+                    .with_thrash_state(Arc::clone(&self.compaction_thrash))
                     .with_max_output_tokens(self.config.params.max_tokens.map(|v| v as usize))
                     .with_before_hook(false),
                 );

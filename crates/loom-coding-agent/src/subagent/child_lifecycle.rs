@@ -178,6 +178,7 @@ impl ChildModelHandles {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = next_compaction;
         if let Some((provider, params)) = target_provider {
+            let retry_config = self.config.retry.resolved();
             let new_summarizer: Arc<dyn Summarizer> = match &self.services {
                 Some(services) => {
                     let resolved = config::ResolvedModel {
@@ -187,13 +188,12 @@ impl ChildModelHandles {
                         params,
                         info: model_info,
                     };
-                    services.summarizer(provider, &resolved, None, None)
+                    services.summarizer(provider, &resolved, None, None, Some(retry_config))
                 }
-                None => Arc::new(crate::compaction::ProviderSummarizer::new(
-                    provider,
-                    model.to_string(),
-                    params,
-                )),
+                None => Arc::new(
+                    crate::compaction::ProviderSummarizer::new(provider, model.to_string(), params)
+                        .with_retry(retry_config),
+                ),
             };
             *self.summarizer.write().unwrap_or_else(|e| e.into_inner()) = new_summarizer;
         }

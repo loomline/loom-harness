@@ -650,6 +650,14 @@ mod tests {
             cold_start_or_ttl: false,
             hook_summary: None,
             middleware_report: None,
+            error_evidence_count: 0,
+            last_error_kind: None,
+            retry_count: 0,
+            loop_nudge_count: 0,
+            loop_escalation_count: 0,
+            synthetic_tool_result_count: 0,
+            compaction_failure_count: 0,
+            compaction_thrash_count: 0,
         });
         let reports = collector.reports();
 

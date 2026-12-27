@@ -5,7 +5,7 @@ use serde_json::Value;
 
 mod events;
 
-use crate::shared::stream_protocol_error;
+use crate::shared::stream_transport_error;
 use crate::transport::StreamDecoder;
 use events::{handle_responses_payload, has_replay_signature, merge_reasoning_signature};
 
@@ -518,6 +518,6 @@ impl StreamDecoder for ResponsesState {
     }
 
     fn missing_termination(&self) -> LoomError {
-        stream_protocol_error("openai-responses stream ended before response.completed")
+        stream_transport_error("openai-responses stream ended before response.completed")
     }
 }

@@ -148,19 +148,6 @@ fn truncate_text_head_tail(text: &str, max_chars: usize) -> String {
     format!("{head}{MIDDLE_OMITTED_MARKER}{tail}")
 }
 
-fn truncate_text_error_tail(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let marker_chars = EARLIER_OMITTED_MARKER.chars().count();
-    if max_chars <= marker_chars + 16 {
-        return take_tail_chars(text, max_chars).to_string();
-    }
-    let tail_budget = max_chars - marker_chars;
-    let tail = take_tail_lines(text, tail_budget);
-    format!("{EARLIER_OMITTED_MARKER}{tail}")
-}
-
 fn has_nested_tool_result(blocks: &[ContentBlock]) -> bool {
     blocks
         .iter()
@@ -170,16 +157,25 @@ fn has_nested_tool_result(blocks: &[ContentBlock]) -> bool {
 /// Truncate blocks using a text-level strategy (`head_tail` for normal output,
 /// `error_tail` for errors) while keeping zero-cost media blocks and fitting
 /// `Custom` blocks intact.
+///
+/// When `is_error` is true, blocks are truncated from the trailing root cause
+/// backward while recursively preserving nested `ToolResult` structures
+/// (`tool_call_id`, `tool_name`, `is_error`, `synthetic`, `failure`) and
+/// zero-cost `Media` blocks. `EARLIER_OMITTED_MARKER` is reserved inside
+/// `max_chars` when `max_chars` exceeds the small-budget threshold.
 fn truncate_blocks_with_strategy(
     blocks: &[ContentBlock],
     max_chars: usize,
     is_error: bool,
 ) -> Vec<ContentBlock> {
-    if !is_error && max_chars <= MIDDLE_OMITTED_MARKER.chars().count() + 16 {
+    if is_error {
+        return truncate_error_blocks_tail(blocks, max_chars);
+    }
+    if max_chars <= MIDDLE_OMITTED_MARKER.chars().count() + 16 {
         let mut budget = max_chars;
         return truncate_blocks(blocks, &mut budget);
     }
-    if has_nested_tool_result(blocks) && !is_error {
+    if has_nested_tool_result(blocks) {
         let mut budget = max_chars;
         return truncate_blocks(blocks, &mut budget);
     }
@@ -212,24 +208,12 @@ fn truncate_blocks_with_strategy(
                     kept_non_text.push((idx, block.clone()));
                 }
             }
-            ContentBlock::ToolResult { content, .. } => {
-                let mut inner_text = Vec::new();
-                collect_tool_result_text(content, &mut inner_text);
-                let joined = inner_text.join("\n");
-                if !combined_text.is_empty() && !joined.is_empty() {
-                    combined_text.push('\n');
-                }
-                combined_text.push_str(&joined);
-                text_indices.push(idx);
-            }
             other => kept_non_text.push((idx, other.clone())),
         }
     }
 
     let formatted_text = if text_indices.is_empty() || remaining == 0 {
         None
-    } else if is_error {
-        Some(truncate_text_error_tail(&combined_text, remaining))
     } else {
         Some(truncate_text_head_tail(&combined_text, remaining))
     };
@@ -252,15 +236,117 @@ fn truncate_blocks_with_strategy(
     out
 }
 
-fn collect_tool_result_text(blocks: &[ContentBlock], out: &mut Vec<String>) {
-    for block in blocks {
-        match block {
-            ContentBlock::Text { text } => out.push(text.clone()),
-            ContentBlock::Hint { hint } => out.push(hint.clone()),
-            ContentBlock::ToolResult { content, .. } => collect_tool_result_text(content, out),
-            _ => {}
+fn truncate_error_blocks_tail(blocks: &[ContentBlock], max_chars: usize) -> Vec<ContentBlock> {
+    if content_chars(blocks) <= max_chars {
+        return blocks.to_vec();
+    }
+    let marker_chars = EARLIER_OMITTED_MARKER.chars().count();
+    let reserve_marker = max_chars > marker_chars + 16;
+    let mut remaining = if reserve_marker {
+        max_chars - marker_chars
+    } else {
+        max_chars
+    };
+    let mut truncated_any = false;
+    let mut out = truncate_error_slice_rev(blocks, &mut remaining, &mut truncated_any);
+    if truncated_any && reserve_marker {
+        if let Some(ContentBlock::Text { text }) = out.first_mut() {
+            text.insert_str(0, EARLIER_OMITTED_MARKER);
+        } else {
+            out.insert(0, ContentBlock::text(EARLIER_OMITTED_MARKER));
         }
     }
+    out
+}
+
+fn truncate_error_slice_rev(
+    blocks: &[ContentBlock],
+    remaining: &mut usize,
+    truncated_any: &mut bool,
+) -> Vec<ContentBlock> {
+    let mut rev_out = Vec::with_capacity(blocks.len());
+    for block in blocks.iter().rev() {
+        match block {
+            ContentBlock::Text { text } => {
+                if text.is_empty() {
+                    continue;
+                }
+                if *remaining == 0 {
+                    *truncated_any = true;
+                    continue;
+                }
+                let len = text.chars().count();
+                if len <= *remaining {
+                    *remaining -= len;
+                    rev_out.push(ContentBlock::Text { text: text.clone() });
+                } else {
+                    let tail = take_tail_lines(text, *remaining);
+                    *remaining = 0;
+                    *truncated_any = true;
+                    if !tail.is_empty() {
+                        rev_out.push(ContentBlock::Text {
+                            text: tail.to_string(),
+                        });
+                    }
+                }
+            }
+            ContentBlock::Hint { hint } => {
+                if hint.is_empty() {
+                    continue;
+                }
+                if *remaining == 0 {
+                    *truncated_any = true;
+                    continue;
+                }
+                let len = hint.chars().count();
+                if len <= *remaining {
+                    *remaining -= len;
+                    rev_out.push(ContentBlock::Hint { hint: hint.clone() });
+                } else {
+                    let tail = take_tail_lines(hint, *remaining);
+                    *remaining = 0;
+                    *truncated_any = true;
+                    if !tail.is_empty() {
+                        rev_out.push(ContentBlock::Hint {
+                            hint: tail.to_string(),
+                        });
+                    }
+                }
+            }
+            ContentBlock::ToolResult {
+                tool_call_id,
+                tool_name,
+                content,
+                is_error,
+                synthetic,
+                failure,
+            } => {
+                let nested = truncate_error_slice_rev(content, remaining, truncated_any);
+                if !nested.is_empty() || content.is_empty() {
+                    rev_out.push(ContentBlock::ToolResult {
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        content: nested,
+                        is_error: *is_error,
+                        synthetic: *synthetic,
+                        failure: failure.clone(),
+                    });
+                }
+            }
+            ContentBlock::Custom { .. } => {
+                let cost = block_chars(block);
+                if cost <= *remaining {
+                    *remaining -= cost;
+                    rev_out.push(block.clone());
+                } else {
+                    *truncated_any = true;
+                }
+            }
+            other => rev_out.push(other.clone()),
+        }
+    }
+    rev_out.reverse();
+    rev_out
 }
 
 /// Keeps original block structure and truncates Text/Hint head-first on char

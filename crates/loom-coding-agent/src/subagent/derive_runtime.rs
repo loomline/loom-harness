@@ -347,6 +347,7 @@ pub(crate) fn child_runtime_middlewares(
         config::compaction_config_for_model_info(&model_info, &context.config);
     apply_context_budget_ceiling(&mut initial_compaction, context_budget);
     let compaction_cfg = Arc::new(std::sync::RwLock::new(initial_compaction));
+    let retry_config = context.config.retry.resolved();
     let summarizer: Arc<dyn Summarizer> = match &context.services {
         Some(services) => {
             let resolved = crate::config::ResolvedModel {
@@ -361,6 +362,7 @@ pub(crate) fn child_runtime_middlewares(
                 &resolved,
                 context.budget.clone(),
                 None,
+                Some(retry_config),
             )
         }
         None => Arc::new(
@@ -369,7 +371,8 @@ pub(crate) fn child_runtime_middlewares(
                 context.model.clone(),
                 context.params.clone(),
             )
-            .with_budget(context.budget.clone()),
+            .with_budget(context.budget.clone())
+            .with_retry(retry_config),
         ),
     };
     let shared_summarizer = Arc::new(std::sync::RwLock::new(summarizer));

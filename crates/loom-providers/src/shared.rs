@@ -71,6 +71,7 @@ pub(crate) fn code_indicates_overflow(token: &str) -> bool {
     let token = token.to_lowercase();
     token.contains("context_length")
         || token.contains("context length")
+        || token.contains("context_window_exceeded")
         || token.contains("prompt_too_long")
         || token.contains("context_overflow")
 }
@@ -97,6 +98,9 @@ pub(crate) fn is_quota_exhausted(code: Option<&str>, lowered_message: &str) -> b
         || code.contains("billing_hard_limit")
         || code.contains("credit_balance_too_low")
         || code.contains("billing")
+        || code.contains("spend_cap")
+        || code.contains("spend_limit")
+        || code.contains("spending_limit")
         || lowered_message.contains("insufficient_quota")
         || lowered_message.contains("exceeded your current quota")
         || lowered_message.contains("quota exceeded")
@@ -105,6 +109,10 @@ pub(crate) fn is_quota_exhausted(code: Option<&str>, lowered_message: &str) -> b
         || lowered_message.contains("credit balance is too low")
         || lowered_message.contains("out of budget")
         || lowered_message.contains("billing details")
+        || lowered_message.contains("spend cap")
+        || lowered_message.contains("spend_cap")
+        || lowered_message.contains("spend limit")
+        || lowered_message.contains("spending limit")
 }
 
 fn token_classification(tokens: &str) -> Option<(ErrorKind, bool)> {
@@ -209,10 +217,26 @@ pub(crate) fn provider_error_from_message(message: String, meta: StreamErrorMeta
     error
 }
 
-/// Stream decode/truncation failure: the response arrived but violated the
-/// expected wire format. Not retryable because bytes may already have been
-/// surfaced to the caller by the time the failure is noticed.
-pub(crate) fn stream_protocol_error(message: impl Into<String>) -> LoomError {
+/// Retryable stream transport/framing failure: truncated SSE, missing terminal
+/// event, or malformed SSE JSON. `RetryMiddleware` only retries this when no
+/// assistant content has been emitted yet.
+pub(crate) fn stream_transport_error(message: impl Into<String>) -> LoomError {
+    LoomError::new(ErrorKind::Upstream, message)
+        .with_retryable(true)
+        .with_phase(ErrorPhase::Stream)
+}
+
+/// Non-retryable provider content-filter/refusal terminal stop.
+pub(crate) fn stream_content_filtered_error(message: impl Into<String>) -> LoomError {
+    LoomError::new(ErrorKind::ContentFiltered, message)
+        .with_retryable(false)
+        .with_phase(ErrorPhase::Stream)
+}
+
+/// Non-retryable terminal stream error (unknown stop/finish reason,
+/// `response.cancelled`, unattributed `response.failed`, or missing stop
+/// metadata on a completed frame).
+pub(crate) fn stream_terminal_error(message: impl Into<String>) -> LoomError {
     LoomError::new(ErrorKind::Upstream, message)
         .with_retryable(false)
         .with_phase(ErrorPhase::Stream)

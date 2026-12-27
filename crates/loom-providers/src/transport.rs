@@ -19,6 +19,7 @@ use crate::hooks::{
     truncate_observation_summary,
 };
 use crate::images::{MediaLimits, validate_request_media};
+use crate::retry_after::RetryHeaders;
 use crate::shared::{
     NextOutcome, next_stream_or_cancel_with_timeout, race_cancel, stream_idle_timeout_error,
 };
@@ -225,6 +226,18 @@ impl Drop for ResponseObservationTracker {
     }
 }
 
+fn apply_response_retry_headers(mut error: LoomError, retry_headers: &RetryHeaders) -> LoomError {
+    if error.request_id.is_none()
+        && let Some(request_id) = &retry_headers.request_id
+    {
+        error = error.with_request_id(request_id.clone());
+    }
+    if retry_headers.should_retry == Some(false) && error.kind != ErrorKind::ContextOverflow {
+        error.retryable = false;
+    }
+    error
+}
+
 /// Execute a single streaming SSE POST request with validation, header hooks,
 /// one-shot 401 refresh signaling, idle timeout, and cancellation handling.
 pub(crate) fn stream_sse<B, D, M>(
@@ -346,6 +359,7 @@ where
             }
         };
 
+        let response_retry_headers = RetryHeaders::from_header_map(response.headers());
         let mut observer_state = ResponseObservationTracker::new(
             config.provider_name.clone(),
             request.model.clone(),
@@ -375,7 +389,10 @@ where
                     break 'read;
                 }
                 NextOutcome::TimedOut => {
-                    let error = stream_idle_timeout_error();
+                    let error = apply_response_retry_headers(
+                        stream_idle_timeout_error(),
+                        &response_retry_headers,
+                    );
                     observer_state.set_error(&error.message);
                     observer_state.emit_once();
                     yield ModelEvent::Error(error);
@@ -386,6 +403,12 @@ where
                     for payload in decoder.finish() {
                         let (events, done) = state.handle_payload(&payload);
                         for event in events {
+                            let event = match event {
+                                ModelEvent::Error(err) => ModelEvent::Error(
+                                    apply_response_retry_headers(err, &response_retry_headers),
+                                ),
+                                other => other,
+                            };
                             observer_state.record_event(&event);
                             yield event;
                         }
@@ -401,6 +424,12 @@ where
                     for payload in decoder.push(&bytes) {
                         let (events, done) = state.handle_payload(&payload);
                         for event in events {
+                            let event = match event {
+                                ModelEvent::Error(err) => ModelEvent::Error(
+                                    apply_response_retry_headers(err, &response_retry_headers),
+                                ),
+                                other => other,
+                            };
                             observer_state.record_event(&event);
                             yield event;
                         }
@@ -412,7 +441,10 @@ where
                     }
                 }
                 NextOutcome::Item(Err(error)) => {
-                    let error = classify_stream_read_error(config.error_label, &error);
+                    let error = apply_response_retry_headers(
+                        classify_stream_read_error(config.error_label, &error),
+                        &response_retry_headers,
+                    );
                     observer_state.set_error(&error.message);
                     observer_state.emit_once();
                     {
@@ -427,7 +459,8 @@ where
         }
 
         if !cancelled && !terminated {
-            let error = state.missing_termination();
+            let error =
+                apply_response_retry_headers(state.missing_termination(), &response_retry_headers);
             observer_state.set_error(&error.message);
             observer_state.emit_once();
             yield ModelEvent::Error(error);
@@ -452,7 +485,7 @@ mod tests {
     use crate::auth::AuthProvider;
     use crate::hooks::StaticHeaderHook;
     use crate::images::OPENAI_MEDIA_LIMITS;
-    use crate::shared::stream_protocol_error;
+    use crate::shared::stream_transport_error;
 
     struct DummyDecoder {
         label: &'static str,
@@ -485,7 +518,7 @@ mod tests {
         }
 
         fn missing_termination(&self) -> LoomError {
-            stream_protocol_error(format!("{} stream ended before [DONE]", self.label))
+            stream_transport_error(format!("{} stream ended before [DONE]", self.label))
         }
     }
 

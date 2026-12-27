@@ -65,6 +65,22 @@ pub struct ContextReport {
     pub hook_summary: Option<loom_core::HookDispatchSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub middleware_report: Option<loom_core::MiddlewareReport>,
+    #[serde(default)]
+    pub error_evidence_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_kind: Option<loom_core::ErrorKind>,
+    #[serde(default)]
+    pub retry_count: u32,
+    #[serde(default)]
+    pub loop_nudge_count: usize,
+    #[serde(default)]
+    pub loop_escalation_count: usize,
+    #[serde(default)]
+    pub synthetic_tool_result_count: usize,
+    #[serde(default)]
+    pub compaction_failure_count: usize,
+    #[serde(default)]
+    pub compaction_thrash_count: usize,
 }
 
 /// Optional host observer notified after every request projection.

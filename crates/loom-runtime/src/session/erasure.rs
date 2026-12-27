@@ -174,6 +174,11 @@ impl RuntimeSession {
                 self.skill_load_cache.clear();
                 self.error_evidence.clear();
                 self.clear_loop_guard();
+                self.compaction_thrash
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reset_all();
+                self.request_projector.reset_all_error_telemetry();
                 self.capability_health
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -219,6 +224,11 @@ impl RuntimeSession {
                     self.skill_load_cache.clear();
                     self.error_evidence.clear();
                     self.clear_loop_guard();
+                    self.compaction_thrash
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reset_all();
+                    self.request_projector.reset_all_error_telemetry();
                     self.capability_health
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -253,6 +263,11 @@ impl RuntimeSession {
         self.skill_load_cache.clear();
         self.error_evidence.clear();
         self.clear_loop_guard();
+        self.compaction_thrash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_all();
+        self.request_projector.reset_all_error_telemetry();
         self.capability_health
             .lock()
             .unwrap_or_else(|e| e.into_inner())

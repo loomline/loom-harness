@@ -130,10 +130,13 @@ impl CompactionHandler for DynamicCompactionHandler {
         let resolved = self.state.resolved();
         let provider = self.state.provider_or_deferred();
         let compaction_config = crate::config::compaction_config(&resolved, &config);
-        let summarizer =
-            self.state
-                .services()
-                .summarizer(provider, &resolved, self.state.budget(), None);
+        let summarizer = self.state.services().summarizer(
+            provider,
+            &resolved,
+            self.state.budget(),
+            None,
+            Some(config.retry.resolved()),
+        );
         let handler = CodingCompactionHandler::new(
             self.state.store(),
             self.state.session_id(),

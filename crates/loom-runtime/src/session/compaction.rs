@@ -15,8 +15,8 @@ use loom_compaction::{
 #[cfg(feature = "extensions")]
 use loom_core::ContentBlock;
 use loom_core::{
-    CancellationToken, CompactionTrigger, HookEvent, HookRegistry, LoomError, Message,
-    MiddlewareRegistry, Role, Usage,
+    CancellationToken, CompactionTrigger, ErrorKind, ErrorPhase, HookEvent, HookRegistry,
+    LoomError, Message, MiddlewareRegistry, Role, Usage,
 };
 #[cfg(feature = "extensions")]
 use loom_ext::abi::{
@@ -34,6 +34,141 @@ use loom_session::{EntryId, SessionEntry};
 
 use crate::context::pressure::{AnchorState, delta_since_anchor};
 use crate::context::projector::RuntimeRequestProjector;
+
+/// Default number of consecutive low-gain or limit-re-hitting compactions
+/// before tripping [`ErrorKind::CompactionThrashing`].
+pub const DEFAULT_COMPACTION_THRASH_THRESHOLD: u32 = 2;
+
+/// Tracks cross-turn and intra-turn compaction effectiveness to stop
+/// unproductive compaction loops with [`ErrorKind::CompactionThrashing`].
+#[derive(Debug, Clone)]
+pub struct CompactionThrashState {
+    threshold: u32,
+    consecutive_low_gain: u32,
+    consecutive_rehit: u32,
+    last_compacted_tokens: Option<usize>,
+    total_failures: u64,
+    total_thrash_trips: u64,
+}
+
+impl Default for CompactionThrashState {
+    fn default() -> Self {
+        Self::new(DEFAULT_COMPACTION_THRASH_THRESHOLD)
+    }
+}
+
+impl CompactionThrashState {
+    pub fn new(threshold: u32) -> Self {
+        Self {
+            threshold,
+            consecutive_low_gain: 0,
+            consecutive_rehit: 0,
+            last_compacted_tokens: None,
+            total_failures: 0,
+            total_thrash_trips: 0,
+        }
+    }
+
+    /// Clear active thrash streaks (used on branch switch, fork, or meaningful
+    /// forward progress).
+    pub fn reset_streaks(&mut self) {
+        self.consecutive_low_gain = 0;
+        self.consecutive_rehit = 0;
+        self.last_compacted_tokens = None;
+    }
+
+    /// Reset all streaks and counters (used on new session, session switch, or
+    /// security erasure).
+    pub fn reset_all(&mut self) {
+        self.reset_streaks();
+        self.total_failures = 0;
+        self.total_thrash_trips = 0;
+    }
+
+    /// Record that a request re-evaluated compaction pressure after a prior
+    /// compaction. Returns `Err(CompactionThrashing)` when repeated
+    /// post-compaction re-hits reach `threshold`.
+    pub fn record_request_pressure(
+        &mut self,
+        request_tokens: usize,
+        limit: Option<usize>,
+    ) -> Result<(), LoomError> {
+        let Some(lim) = limit.filter(|&l| l > 0) else {
+            self.last_compacted_tokens = None;
+            return Ok(());
+        };
+        if self.last_compacted_tokens.is_some() {
+            if request_tokens >= lim {
+                self.consecutive_rehit = self.consecutive_rehit.saturating_add(1);
+                self.last_compacted_tokens = None;
+                if self.threshold > 0 && self.consecutive_rehit >= self.threshold {
+                    self.total_thrash_trips = self.total_thrash_trips.saturating_add(1);
+                    return Err(self.thrash_error(format!(
+                        "compaction thrashing detected: request re-hit limit ({request_tokens} >= {lim}) {count} consecutive times",
+                        count = self.consecutive_rehit
+                    )));
+                }
+            } else {
+                self.last_compacted_tokens = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record net token reduction of a committed compaction and detect
+    /// consecutive low-gain or still-over-limit outcomes.
+    pub fn record_compaction_result(
+        &mut self,
+        tokens_before: usize,
+        tokens_after: usize,
+        limit: Option<usize>,
+    ) -> Result<(), LoomError> {
+        let net_savings = tokens_before.saturating_sub(tokens_after);
+        let min_savings = (tokens_before / 20).max(1);
+        if tokens_before > 0 && net_savings < min_savings {
+            self.consecutive_low_gain = self.consecutive_low_gain.saturating_add(1);
+        } else {
+            self.consecutive_low_gain = 0;
+        }
+        if let Some(lim) = limit.filter(|&l| l > 0) {
+            if tokens_after >= lim {
+                self.consecutive_rehit = self.consecutive_rehit.saturating_add(1);
+            } else {
+                self.consecutive_rehit = 0;
+            }
+        }
+        self.last_compacted_tokens = Some(tokens_after);
+        if self.threshold > 0 && self.consecutive_low_gain >= self.threshold {
+            self.total_thrash_trips = self.total_thrash_trips.saturating_add(1);
+            return Err(self.thrash_error(format!(
+                "compaction thrashing detected: low net reduction ({tokens_before} -> {tokens_after}, saved {net_savings} < {min_savings}) for {count} consecutive compactions",
+                count = self.consecutive_low_gain
+            )));
+        }
+        if self.threshold > 0 && self.consecutive_rehit >= self.threshold {
+            self.total_thrash_trips = self.total_thrash_trips.saturating_add(1);
+            return Err(self.thrash_error(format!(
+                "compaction thrashing detected: compacted transcript ({tokens_after} tokens) remains at or above limit {limit:?} for {count} consecutive compactions",
+                count = self.consecutive_rehit
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn record_failure(&mut self) {
+        self.total_failures = self.total_failures.saturating_add(1);
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (self.total_failures, self.total_thrash_trips)
+    }
+
+    fn thrash_error(&self, message: String) -> LoomError {
+        LoomError::new(ErrorKind::CompactionThrashing, message)
+            .with_phase(ErrorPhase::Compaction)
+            .with_retryable(false)
+    }
+}
 
 /// Resolves the live middleware registry applied to compaction summarization.
 pub type MiddlewareRegistryResolver = Arc<dyn Fn() -> MiddlewareRegistry + Send + Sync>;
@@ -667,6 +802,7 @@ pub struct RuntimeCompactionHandler {
     hooks: Option<HookRegistry>,
     skill_load_cache: Option<Arc<dyn SkillLoadCache>>,
     request_projector: Option<Arc<RuntimeRequestProjector>>,
+    thrash_state: Option<Arc<std::sync::Mutex<CompactionThrashState>>>,
     max_output_tokens: Option<usize>,
     run_before_hook: bool,
 }
@@ -687,9 +823,20 @@ impl RuntimeCompactionHandler {
             hooks: None,
             skill_load_cache: None,
             request_projector: None,
+            thrash_state: None,
             max_output_tokens: None,
             run_before_hook: true,
         }
+    }
+
+    /// Attach a shared [`CompactionThrashState`] to detect cross-turn and
+    /// intra-turn low-gain or limit-re-hitting compaction loops.
+    pub fn with_thrash_state(
+        mut self,
+        state: Arc<std::sync::Mutex<CompactionThrashState>>,
+    ) -> Self {
+        self.thrash_state = Some(state);
+        self
     }
 
     /// Attach the session's [`RuntimeRequestProjector`] so threshold checks
@@ -744,6 +891,17 @@ impl RuntimeCompactionHandler {
         instructions: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Option<Vec<Message>>, LoomError> {
+        let pre_tokens = self
+            .store
+            .load(&self.session_id)
+            .and_then(|s| s.project())
+            .map(|msgs| estimate_messages_tokens(&msgs))
+            .unwrap_or(0);
+        let limit = self
+            .request_projector
+            .as_ref()
+            .and_then(|p| p.soft_limit_tokens().or_else(|| p.input_limit_tokens()))
+            .or_else(|| (self.config.context_window > 0).then(|| self.config.input_budget()));
         if let Some(hooks) = &self.hooks
             && self.run_before_hook
         {
@@ -752,6 +910,7 @@ impl RuntimeCompactionHandler {
                 Ok(true) => {}
                 Ok(false) => return Ok(None),
                 Err(error) => {
+                    self.record_compaction_error(&error);
                     let _ = hooks
                         .emit(&HookEvent::CompactFailed {
                             error: error.message.clone(),
@@ -783,6 +942,7 @@ impl RuntimeCompactionHandler {
         {
             Ok(entry) => entry,
             Err(error) => {
+                self.record_compaction_error(&error);
                 if self.run_before_hook
                     && let Some(hooks) = &self.hooks
                 {
@@ -796,6 +956,16 @@ impl RuntimeCompactionHandler {
             }
         };
         let Some(entry) = entry else {
+            if let Some(state) = &self.thrash_state {
+                let err = state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_compaction_result(pre_tokens, pre_tokens, limit);
+                if let Err(thrash_err) = err {
+                    self.record_compaction_error(&thrash_err);
+                    return Err(thrash_err);
+                }
+            }
             return Ok(None);
         };
         // Once the compaction entry is committed to the session store, always
@@ -807,6 +977,7 @@ impl RuntimeCompactionHandler {
         let projected = match self.store.load(&self.session_id).and_then(|s| s.project()) {
             Ok(projected) => projected,
             Err(error) => {
+                self.record_compaction_error(&error);
                 if self.run_before_hook
                     && let Some(hooks) = &self.hooks
                 {
@@ -819,6 +990,26 @@ impl RuntimeCompactionHandler {
                 return Err(error);
             }
         };
+        let post_tokens = estimate_messages_tokens(&projected);
+        if let Some(state) = &self.thrash_state {
+            let thrash_check = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_compaction_result(pre_tokens, post_tokens, limit);
+            if let Err(thrash_err) = thrash_check {
+                self.record_compaction_error(&thrash_err);
+                if self.run_before_hook
+                    && let Some(hooks) = &self.hooks
+                {
+                    let _ = hooks
+                        .emit(&HookEvent::CompactFailed {
+                            error: thrash_err.message.clone(),
+                        })
+                        .await;
+                }
+                return Err(thrash_err);
+            }
+        }
         if self.run_before_hook
             && let Some(hooks) = &self.hooks
         {
@@ -829,6 +1020,24 @@ impl RuntimeCompactionHandler {
             let _ = hooks.emit(&HookEvent::CompactAfter { summary_len }).await;
         }
         Ok(Some(projected))
+    }
+
+    fn record_compaction_error(&self, error: &LoomError) {
+        if error.kind == ErrorKind::Cancelled {
+            return;
+        }
+        let is_thrash = error.kind == ErrorKind::CompactionThrashing;
+        if let Some(state) = &self.thrash_state
+            && !is_thrash
+        {
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_failure();
+        }
+        if let Some(projector) = &self.request_projector {
+            projector.record_compaction_failure(error.kind, is_thrash);
+        }
     }
 }
 
@@ -873,6 +1082,23 @@ impl CompactionHandler for RuntimeCompactionHandler {
                     self.max_output_tokens,
                 )? {
                     return Ok(None);
+                }
+                if let Some(state) = &self.thrash_state {
+                    let limit = self
+                        .request_projector
+                        .as_ref()
+                        .and_then(|p| p.soft_limit_tokens().or_else(|| p.input_limit_tokens()))
+                        .or_else(|| {
+                            (self.config.context_window > 0).then(|| self.config.input_budget())
+                        });
+                    if let Err(thrash_err) = state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_request_pressure(estimated_tokens, limit)
+                    {
+                        self.record_compaction_error(&thrash_err);
+                        return Err(thrash_err);
+                    }
                 }
                 self.compact_forced(instructions, cancel).await
             }

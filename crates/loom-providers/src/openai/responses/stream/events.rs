@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::shared::{
     StreamErrorMeta, build_tool_call_block, json_status, provider_error_from_message,
-    stream_protocol_error,
+    stream_content_filtered_error, stream_terminal_error, stream_transport_error,
 };
 
 use super::{OutputKey, ResponsesSlot, ResponsesState, SlotKind};
@@ -60,7 +60,7 @@ pub(crate) fn handle_responses_payload(
         Ok(value) => value,
         Err(error) => {
             return (
-                vec![ModelEvent::Error(stream_protocol_error(format!(
+                vec![ModelEvent::Error(stream_transport_error(format!(
                     "openai-responses stream invalid JSON: {error}"
                 )))],
                 true,
@@ -176,7 +176,7 @@ pub(crate) fn handle_responses_payload(
                     &value,
                 )));
             } else {
-                events.push(ModelEvent::Error(stream_protocol_error(
+                events.push(ModelEvent::Error(stream_terminal_error(
                     "openai-responses response failed",
                 )));
             }
@@ -396,14 +396,14 @@ fn finalize_responses(
     if status == Some("failed") {
         let error = response.get("error").filter(|error| !error.is_null());
         let error = error.map_or_else(
-            || stream_protocol_error("openai-responses response failed"),
+            || stream_terminal_error("openai-responses response failed"),
             |error| responses_stream_error(Some(error), response),
         );
         return (vec![ModelEvent::Error(error)], true);
     }
     if status == Some("cancelled") {
         return (
-            vec![ModelEvent::Error(stream_protocol_error(
+            vec![ModelEvent::Error(stream_terminal_error(
                 "openai-responses response cancelled",
             ))],
             true,
@@ -422,19 +422,21 @@ fn finalize_responses(
         match incomplete_reason {
             Some("max_output_tokens") => {}
             Some(reason) => {
+                let error = if reason == "content_filter" {
+                    stream_content_filtered_error(format!(
+                        "openai-responses response incomplete: {reason}"
+                    ))
+                } else {
+                    stream_terminal_error(format!("openai-responses response incomplete: {reason}"))
+                };
                 return (
-                    vec![ModelEvent::Error(
-                        stream_protocol_error(format!(
-                            "openai-responses response incomplete: {reason}"
-                        ))
-                        .with_provider_code(reason),
-                    )],
+                    vec![ModelEvent::Error(error.with_provider_code(reason))],
                     true,
                 );
             }
             None => {
                 return (
-                    vec![ModelEvent::Error(stream_protocol_error(
+                    vec![ModelEvent::Error(stream_terminal_error(
                         "openai-responses response incomplete without a provider reason",
                     ))],
                     true,
@@ -584,5 +586,58 @@ fn responses_usage(usage: Option<&Value>) -> Usage {
         cache_read_input_tokens: cached,
         cache_creation_input_tokens: cache_write,
         budget_units,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use loom_core::ErrorKind;
+
+    use super::*;
+    use crate::transport::StreamDecoder;
+
+    #[test]
+    fn responses_content_filter_cancelled_failed_and_framing_errors_split_retryability() {
+        let mut cf = ResponsesState::new("openai-responses".into(), "gpt-4.1".into());
+        let (events, done) = handle_responses_payload(
+            r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[]}}"#,
+            &mut cf,
+        );
+        assert!(done);
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Error(e)] if e.kind == ErrorKind::ContentFiltered && !e.retryable
+        ));
+
+        let mut cancelled = ResponsesState::new("openai-responses".into(), "gpt-4.1".into());
+        let (events, done) = handle_responses_payload(
+            r#"{"type":"response.completed","response":{"status":"cancelled","output":[]}}"#,
+            &mut cancelled,
+        );
+        assert!(done);
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Error(e)] if e.kind == ErrorKind::Upstream && !e.retryable
+        ));
+
+        let mut failed = ResponsesState::new("openai-responses".into(), "gpt-4.1".into());
+        let (events, done) = handle_responses_payload(
+            r#"{"type":"response.failed","response":{"status":"failed","output":[]}}"#,
+            &mut failed,
+        );
+        assert!(done);
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Error(e)] if e.kind == ErrorKind::Upstream && !e.retryable
+        ));
+
+        let mut bad = ResponsesState::new("openai-responses".into(), "gpt-4.1".into());
+        let (events, done) = handle_responses_payload("{bad", &mut bad);
+        assert!(done);
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Error(e)] if e.kind == ErrorKind::Upstream && e.retryable
+        ));
+        assert!(bad.missing_termination().retryable);
     }
 }

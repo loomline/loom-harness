@@ -433,18 +433,21 @@ impl SessionServices {
     }
 
     /// Summarizer used by compaction middleware and branch summaries. An
-    /// injected summarizer is returned as-is (the host owns its budget and
-    /// cancellation behavior); otherwise a `ProviderSummarizer` charges the
-    /// shared rollout budget and optionally remembers a cancellation token for
-    /// branch summary calls that have no explicit token argument.
+    /// injected summarizer is returned as-is (the host owns its budget, retry,
+    /// and cancellation behavior); otherwise a `ProviderSummarizer` charges
+    /// the shared rollout budget, applies `retry`, and optionally remembers a
+    /// cancellation token for branch summary calls that have no explicit token
+    /// argument.
     pub fn summarizer(
         &self,
         provider: Arc<dyn ModelProvider>,
         resolved: &ResolvedModel,
         budget: Option<Arc<RolloutBudget>>,
         cancel: Option<CancellationToken>,
+        retry: Option<loom_core::RetryConfig>,
     ) -> Arc<dyn Summarizer> {
-        self.inner.summarizer(provider, resolved, budget, cancel)
+        self.inner
+            .summarizer(provider, resolved, budget, cancel, retry)
     }
 }
 

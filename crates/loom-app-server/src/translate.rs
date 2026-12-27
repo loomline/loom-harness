@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use loom_core::observability::redact_text;
 use loom_core::{
-    AgentEndReason, AgentEvent, ArtifactRef, ContentBlock, LoomError, MediaKind, MediaSource, Role,
-    StopReason, ToolResult, Usage,
+    AgentEndReason, AgentEvent, ArtifactRef, ContentBlock, ErrorVisibility, FailureRecord,
+    LoomError, MediaKind, MediaSource, Role, StopReason, ToolFailure, ToolResult, Usage,
 };
 use loom_protocol::{ContextUsage, MessageDelta, SessionEvent, ToolUpdate, TruncatedOutput};
 use uuid::Uuid;
@@ -449,6 +450,78 @@ fn find_truncation(result: &ToolResult) -> Option<TruncatedOutput> {
         .find_map(parse_truncation_note)
 }
 
+const MAX_FAILURE_MESSAGE_CHARS: usize = 1000;
+const MAX_FAILURE_HINT_CHARS: usize = 240;
+const MAX_FAILURE_CODE_CHARS: usize = 120;
+const MAX_FAILURE_REQUEST_ID_CHARS: usize = 240;
+
+fn redact_and_truncate(text: &str, max_chars: usize) -> String {
+    let redacted = redact_text(text);
+    if redacted.chars().count() <= max_chars {
+        redacted
+    } else {
+        redacted.chars().take(max_chars).collect()
+    }
+}
+
+/// Re-redact and bound [`ToolFailure`] metadata before placing it on wire
+/// events so no credentials can escape even from unredacted tool constructions.
+pub(crate) fn sanitize_tool_failure(failure: &ToolFailure) -> ToolFailure {
+    ToolFailure {
+        origin: failure.origin,
+        kind: failure.kind,
+        phase: failure.phase,
+        retryable: failure.retryable,
+        side_effect: failure.side_effect,
+        code: failure
+            .code
+            .as_deref()
+            .map(|code| redact_and_truncate(code, MAX_FAILURE_CODE_CHARS)),
+        hint: failure
+            .hint
+            .as_deref()
+            .map(|hint| redact_and_truncate(hint, MAX_FAILURE_HINT_CHARS)),
+    }
+}
+
+/// Re-redact and bound a [`FailureRecord`] for client-facing snapshots.
+/// `AuditOnly` records are omitted so internal host details never leak on the
+/// wire.
+pub(crate) fn sanitize_failure_record(record: &FailureRecord) -> Option<FailureRecord> {
+    if record.visibility == ErrorVisibility::AuditOnly {
+        return None;
+    }
+    Some(FailureRecord {
+        origin: record.origin,
+        kind: record.kind,
+        phase: record.phase,
+        retryable: record.retryable,
+        disposition: record.disposition,
+        side_effect: record.side_effect,
+        visibility: record.visibility,
+        code: record
+            .code
+            .as_deref()
+            .map(|v| redact_and_truncate(v, MAX_FAILURE_CODE_CHARS)),
+        provider_code: record
+            .provider_code
+            .as_deref()
+            .map(|v| redact_and_truncate(v, MAX_FAILURE_CODE_CHARS)),
+        http_status: record.http_status,
+        retry_after_ms: record.retry_after_ms,
+        request_id: record
+            .request_id
+            .as_deref()
+            .map(|v| redact_and_truncate(v, MAX_FAILURE_REQUEST_ID_CHARS)),
+        attempts: record.attempts,
+        message: redact_and_truncate(&record.message, MAX_FAILURE_MESSAGE_CHARS),
+        hint: record
+            .hint
+            .as_deref()
+            .map(|v| redact_and_truncate(v, MAX_FAILURE_HINT_CHARS)),
+    })
+}
+
 /// Trims overly large text blocks, enforces an aggregate byte budget across all
 /// blocks, and drops oversized `structured_output` so the `tool_end` frame stays
 /// well under [`loom_protocol::DEFAULT_MAX_FRAME_BYTES`]. Smaller results are
@@ -474,7 +547,7 @@ fn preview_result(result: &ToolResult) -> ToolResult {
         is_error: result.is_error,
         synthetic: result.synthetic,
         error: result.error.clone(),
-        failure: result.failure.clone(),
+        failure: result.failure.as_ref().map(sanitize_tool_failure),
         structured_output,
     }
 }
@@ -550,13 +623,14 @@ fn preview_blocks_budgeted(
                 let bounded_name = tool_name
                     .as_deref()
                     .map(|name| truncate_utf8_prefix(name, MAX_PREVIEW_META_BYTES).to_string());
+                let sanitized_failure = failure.as_ref().map(sanitize_tool_failure);
                 let shell = ContentBlock::ToolResult {
                     tool_call_id: bounded_id.clone(),
                     tool_name: bounded_name.clone(),
                     content: Vec::new(),
                     is_error: *is_error,
                     synthetic: *synthetic,
-                    failure: failure.clone(),
+                    failure: sanitized_failure.clone(),
                 };
                 let meta_len = json_serialized_len(&shell);
                 if meta_len > *remaining {
@@ -574,7 +648,7 @@ fn preview_blocks_budgeted(
                     content: nested,
                     is_error: *is_error,
                     synthetic: *synthetic,
-                    failure: failure.clone(),
+                    failure: sanitized_failure,
                 });
             }
             ContentBlock::Media {

@@ -372,6 +372,7 @@ impl RuntimeSession {
                     &self.resolved,
                     self.hook_config.summarizer_budget.clone(),
                     Some(cancel.clone()),
+                    Some(self.config.retry.resolved()),
                 );
                 let resolver = compaction_middleware_resolver(&self.compaction_middlewares);
                 Arc::new(
@@ -385,6 +386,7 @@ impl RuntimeSession {
                     .with_hooks(self.hooks.clone())
                     .with_skill_cache(Arc::clone(&self.skill_load_cache))
                     .with_request_projector(Arc::clone(&self.request_projector))
+                    .with_thrash_state(Arc::clone(&self.compaction_thrash))
                     .with_max_output_tokens(self.config.params.max_tokens.map(|v| v as usize))
                     .with_before_hook(false),
                 )
@@ -488,6 +490,10 @@ impl RuntimeSession {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .reset_with_baseline();
+            self.compaction_thrash
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset_streaks();
             self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
             self.restore_activation_from_store_and_rebuild()?;
             #[cfg(feature = "extensions")]
@@ -517,6 +523,7 @@ impl RuntimeSession {
             &self.resolved,
             self.hook_config.summarizer_budget.clone(),
             Some(cancel),
+            Some(self.config.retry.resolved()),
         );
         let compaction = self.config.compaction_config(&self.resolved.info);
         let budget = (compaction.context_window > 0).then(|| compaction.input_budget());
@@ -537,6 +544,10 @@ impl RuntimeSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset_with_baseline();
+        self.compaction_thrash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_streaks();
         self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
         self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]
@@ -595,6 +606,7 @@ impl RuntimeSession {
             &self.resolved,
             self.hook_config.summarizer_budget.clone(),
             Some(cancel),
+            Some(self.config.retry.resolved()),
         );
         let compaction = self.config.compaction_config(&self.resolved.info);
         let budget = (compaction.context_window > 0).then(|| compaction.input_budget());
@@ -615,6 +627,10 @@ impl RuntimeSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset_with_baseline();
+        self.compaction_thrash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_streaks();
         self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
         self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]

@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 
-use loom_core::{ContentBlock, LoomError, Message, ModelEvent, Role, StopReason, Usage};
+use loom_core::{
+    ContentBlock, ErrorPhase, LoomError, Message, ModelEvent, Role, StopReason, Usage,
+};
 use serde_json::{Value, json};
 
 use super::REDACTED_THINKING_TEXT;
 use crate::shared::{
     StreamErrorMeta, build_tool_call_block, json_status, provider_error_from_message,
-    stream_protocol_error,
+    stream_content_filtered_error, stream_terminal_error, stream_transport_error,
 };
 use crate::transport::StreamDecoder;
 
@@ -84,6 +86,7 @@ pub(super) struct AnthropicState {
     provider_indices: BTreeMap<usize, usize>,
     usage: AnthropicUsageState,
     stop_reason: Option<StopReason>,
+    emitted_content: bool,
     pub(super) provider: String,
     pub(super) model: String,
 }
@@ -94,7 +97,7 @@ impl StreamDecoder for AnthropicState {
     }
 
     fn missing_termination(&self) -> LoomError {
-        stream_protocol_error("anthropic stream ended before message_stop")
+        stream_transport_error("anthropic stream ended before message_stop")
     }
 }
 
@@ -149,7 +152,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
         Ok(value) => value,
         Err(error) => {
             return (
-                vec![ModelEvent::Error(stream_protocol_error(format!(
+                vec![ModelEvent::Error(stream_transport_error(format!(
                     "anthropic stream invalid JSON: {error}"
                 )))],
                 true,
@@ -182,6 +185,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                     let dense =
                         state.insert_block(index, AnthropicBlockState::Text { text: text.clone() });
                     if !text.is_empty() {
+                        state.emitted_content = true;
                         events.push(ModelEvent::TextDelta {
                             index: dense,
                             delta: text,
@@ -207,6 +211,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         },
                     );
                     if !thinking.is_empty() {
+                        state.emitted_content = true;
                         events.push(ModelEvent::ThinkingDelta {
                             index: dense,
                             delta: thinking,
@@ -250,6 +255,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                             initial,
                         },
                     );
+                    state.emitted_content = true;
                     events.push(ModelEvent::ToolCallStart {
                         index: dense,
                         id,
@@ -275,6 +281,9 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         state.blocks.get_mut(dense)
                     {
                         acc.push_str(text);
+                        if !text.is_empty() {
+                            state.emitted_content = true;
+                        }
                         events.push(ModelEvent::TextDelta {
                             index: dense,
                             delta: text.to_string(),
@@ -287,6 +296,9 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         state.blocks.get_mut(dense)
                     {
                         acc.push_str(thinking);
+                        if !thinking.is_empty() {
+                            state.emitted_content = true;
+                        }
                         events.push(ModelEvent::ThinkingDelta {
                             index: dense,
                             delta: thinking.to_string(),
@@ -300,6 +312,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                     {
                         acc.push_str(signature);
                         if !signature.is_empty() {
+                            state.emitted_content = true;
                             events.push(ModelEvent::SignatureDelta {
                                 index: dense,
                                 delta: signature.to_string(),
@@ -316,6 +329,9 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         state.blocks.get_mut(dense)
                     {
                         acc.push_str(partial);
+                        if !partial.is_empty() {
+                            state.emitted_content = true;
+                        }
                         events.push(ModelEvent::ToolCallArgsDelta {
                             index: dense,
                             delta: partial.to_string(),
@@ -337,16 +353,33 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                 .and_then(|delta| delta.get("stop_reason"))
                 .and_then(Value::as_str)
             {
-                match map_anthropic_stop_reason(stop_reason) {
-                    Ok(mapped) => state.stop_reason = Some(mapped),
-                    Err(reason) => {
+                if stop_reason == "model_context_window_exceeded" {
+                    if state.emitted_content {
+                        state.stop_reason = Some(StopReason::MaxTokens);
+                    } else {
                         events.push(ModelEvent::Error(
-                            stream_protocol_error(format!(
-                                "anthropic stream stop_reason: {reason}"
-                            ))
-                            .with_provider_code(reason),
+                            LoomError::context_overflow("anthropic stream exceeded context window")
+                                .with_phase(ErrorPhase::Stream)
+                                .with_provider_code("model_context_window_exceeded"),
                         ));
                         return (events, true);
+                    }
+                } else {
+                    match map_anthropic_stop_reason(stop_reason) {
+                        Ok(mapped) => state.stop_reason = Some(mapped),
+                        Err(reason) => {
+                            let error = if matches!(reason.as_str(), "refusal" | "sensitive") {
+                                stream_content_filtered_error(format!(
+                                    "anthropic stream stop_reason: {reason}"
+                                ))
+                            } else {
+                                stream_terminal_error(format!(
+                                    "anthropic stream stop_reason: {reason}"
+                                ))
+                            };
+                            events.push(ModelEvent::Error(error.with_provider_code(reason)));
+                            return (events, true);
+                        }
                     }
                 }
             }
@@ -356,7 +389,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
         }
         "message_stop" => {
             let Some(stop_reason) = state.stop_reason.clone() else {
-                events.push(ModelEvent::Error(stream_protocol_error(
+                events.push(ModelEvent::Error(stream_terminal_error(
                     "anthropic stream ended without a stop_reason",
                 )));
                 return (events, true);
@@ -444,4 +477,79 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
     }
 
     (events, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use loom_core::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn model_context_window_exceeded_splits_zero_content_and_post_content() {
+        let mut zero_state = AnthropicState::new("anthropic".into(), "claude".into());
+        let (events, done) = handle_anthropic_payload(
+            r#"{"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},"usage":{"output_tokens":0}}"#,
+            &mut zero_state,
+        );
+        assert!(done);
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Error(e)] if e.kind == ErrorKind::ContextOverflow && !e.retryable
+        ));
+
+        let mut post_state = AnthropicState::new("anthropic".into(), "claude".into());
+        let _ = handle_anthropic_payload(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"partial"}}"#,
+            &mut post_state,
+        );
+        let (_, done) = handle_anthropic_payload(
+            r#"{"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},"usage":{"output_tokens":3}}"#,
+            &mut post_state,
+        );
+        assert!(!done);
+        let (events, done) =
+            handle_anthropic_payload(r#"{"type":"message_stop"}"#, &mut post_state);
+        assert!(done);
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Message(msg)] if msg.stop_reason == Some(StopReason::MaxTokens)
+        ));
+    }
+
+    #[test]
+    fn stream_stop_reasons_and_framing_errors_split_retryability() {
+        for reason in ["refusal", "sensitive"] {
+            let mut state = AnthropicState::new("anthropic".into(), "claude".into());
+            let (events, done) = handle_anthropic_payload(
+                &format!(r#"{{"type":"message_delta","delta":{{"stop_reason":"{reason}"}}}}"#),
+                &mut state,
+            );
+            assert!(done);
+            assert!(matches!(
+                events.as_slice(),
+                [ModelEvent::Error(e)] if e.kind == ErrorKind::ContentFiltered && !e.retryable
+            ));
+        }
+
+        let mut state = AnthropicState::new("anthropic".into(), "claude".into());
+        let (events, done) = handle_anthropic_payload("{bad json", &mut state);
+        assert!(done);
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Error(e)] if e.kind == ErrorKind::Upstream && e.retryable
+        ));
+        assert!(state.missing_termination().retryable);
+
+        let mut unknown = AnthropicState::new("anthropic".into(), "claude".into());
+        let (events, done) = handle_anthropic_payload(
+            r#"{"type":"message_delta","delta":{"stop_reason":"future_reason"}}"#,
+            &mut unknown,
+        );
+        assert!(done);
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Error(e)] if e.kind == ErrorKind::Upstream && !e.retryable
+        ));
+    }
 }

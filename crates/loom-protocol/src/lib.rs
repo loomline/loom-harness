@@ -73,10 +73,11 @@ pub use triggers::{TriggerGroup, TriggerItem, TriggerKind, TriggerListParams, Tr
 /// terminal frontend) do not need a direct `loom-core` dependency.
 pub use loom_core::{
     AgentEndReason, ApprovalReason, ArtifactRef, CommitSeq, CompactionOutcome, CompactionTrigger,
-    ContentBlock, ContextTrust, ErrorKind, ExecutionFrame, ExecutionRef, GrantScope,
-    InteractionKind, InteractionResolution, LoomError, MediaKind, MediaSource, Message,
-    MessageProvenance, OperationKind, PendingInteraction, PermissionMode, RetryOutcome, Role,
-    StopReason, ToolResult, Usage,
+    ContentBlock, ContextTrust, ErrorDisposition, ErrorKind, ErrorPhase, ErrorVisibility,
+    ExecutionFrame, ExecutionRef, FailureOrigin, FailureRecord, GrantScope, InteractionKind,
+    InteractionResolution, LoomError, MediaKind, MediaSource, Message, MessageProvenance,
+    OperationKind, PendingInteraction, PermissionMode, RetryOutcome, Role, SideEffectState,
+    StopReason, ToolFailure, ToolResult, Usage,
 };
 pub use schema::{protocol_schema, protocol_schema_json};
 pub use ui::{

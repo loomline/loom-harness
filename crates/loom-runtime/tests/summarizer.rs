@@ -236,8 +236,15 @@ async fn summarizer_fails_closed_on_cancellation_and_bad_responses() {
         .unwrap_err();
     assert!(error.message.contains("no text"));
 
+    let no_retry = loom_core::RetryConfig::new(
+        0,
+        std::time::Duration::from_millis(1),
+        std::time::Duration::from_millis(1),
+    )
+    .with_jitter(false);
     let provider = Arc::new(ScriptedProvider::new(vec![vec![]]));
-    let summarizer = ProviderSummarizer::new(provider, "m", ModelParams::default());
+    let summarizer =
+        ProviderSummarizer::new(provider, "m", ModelParams::default()).with_retry(no_retry.clone());
     let error = summarizer
         .summarize(&[Message::user("hi")])
         .await
@@ -247,7 +254,8 @@ async fn summarizer_fails_closed_on_cancellation_and_bad_responses() {
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Error(
         loom_core::LoomError::provider("upstream failed"),
     )]]));
-    let summarizer = ProviderSummarizer::new(provider, "m", ModelParams::default());
+    let summarizer =
+        ProviderSummarizer::new(provider, "m", ModelParams::default()).with_retry(no_retry);
     let error = summarizer
         .summarize(&[Message::user("hi")])
         .await
@@ -457,5 +465,116 @@ fn render_transcript_preserves_error_tails_handles_and_media_artifact_refs() {
     assert!(
         rendered.contains(&format!("[file blob:{top_media_blob_id}]")),
         "top-level media artifact ref must be preserved: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn summarizer_retries_transient_errors_and_attaches_compaction_error_on_exhaustion() {
+    use loom_core::{LoomError, RetryConfig};
+    use std::time::Duration;
+
+    let transient = LoomError::new(ErrorKind::RateLimit, "rate limited").with_retryable(true);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Error(transient.clone())],
+        vec![ModelEvent::Message(assistant_message(
+            vec![ContentBlock::text("recovered summary")],
+            Some(StopReason::EndTurn),
+        ))],
+    ]));
+    let retry =
+        RetryConfig::new(2, Duration::from_millis(1), Duration::from_millis(5)).with_jitter(false);
+    let summarizer = ProviderSummarizer::new(provider.clone(), "m", ModelParams::default())
+        .with_retry(retry.clone());
+    let summary = summarizer
+        .summarize_with_cancel(&[Message::user("hello")], &CancellationToken::new())
+        .await
+        .expect("should recover on retry");
+    assert_eq!(summary, "recovered summary");
+    assert_eq!(provider.requests().len(), 2);
+
+    // Exhaustion attaches details.compaction_error with attempt count.
+    let failing = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Error(
+            LoomError::new(ErrorKind::Upstream, "boom 1").with_retryable(true),
+        )],
+        vec![ModelEvent::Error(
+            LoomError::new(ErrorKind::Upstream, "boom 2").with_retryable(true),
+        )],
+    ]));
+    let summarizer = ProviderSummarizer::new(failing.clone(), "m", ModelParams::default())
+        .with_retry(
+            RetryConfig::new(1, Duration::from_millis(1), Duration::from_millis(5))
+                .with_jitter(false),
+        );
+    let err = summarizer
+        .summarize_with_cancel(&[Message::user("hello")], &CancellationToken::new())
+        .await
+        .expect_err("should exhaust retries");
+    assert_eq!(err.attempts, Some(2));
+    let compaction_err = err
+        .details
+        .as_ref()
+        .and_then(|d| d.get("compaction_error"))
+        .expect("details.compaction_error must be attached");
+    assert_eq!(compaction_err["attempts"], json!(2));
+    assert_eq!(compaction_err["kind"], json!("upstream"));
+}
+
+#[test]
+fn render_transcript_preserves_synthetic_arguments_error_and_tool_failure() {
+    use loom_core::{FailureOrigin, SideEffectState, ToolFailure};
+
+    let failure = ToolFailure::new(
+        FailureOrigin::Tool,
+        ErrorKind::InvalidRequest,
+        false,
+        SideEffectState::NotStarted,
+    )
+    .with_code("bad_args")
+    .with_hint("fix path");
+
+    let blob_id = "ab".repeat(32);
+    let long_output = format!("handle blob:{blob_id}\n{}\nTAIL_LINE", "x".repeat(2500));
+    let rendered = render_transcript(&[
+        Message::assistant(vec![ContentBlock::malformed_tool_call(
+            "c1",
+            "read",
+            "unexpected EOF",
+        )]),
+        Message::tool_results(vec![ContentBlock::ToolResult {
+            tool_call_id: "c1".into(),
+            tool_name: Some("read".into()),
+            content: vec![ContentBlock::text(long_output)],
+            is_error: true,
+            synthetic: true,
+            failure: Some(failure),
+        }]),
+    ]);
+    assert!(
+        rendered.contains("[arguments_error: unexpected EOF]"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("[synthetic]"), "{rendered}");
+    assert!(
+        rendered.contains("[failure: kind=invalid_request, code=bad_args, hint=fix path]"),
+        "{rendered}"
+    );
+    let tool_line = rendered
+        .lines()
+        .find(|line| line.starts_with("tool_result c1"))
+        .expect("tool_result line");
+    let (_, body) = rendered.split_once(tool_line).unwrap();
+    let body_after_colon = tool_line
+        .split_once("]: ")
+        .map(|(_, rest)| format!("{rest}{body}"))
+        .unwrap_or_default();
+    assert!(
+        body_after_colon.chars().count() <= 2000,
+        "truncated body including marker and handles must stay within 2000 chars, got {}",
+        body_after_colon.chars().count()
+    );
+    assert!(
+        rendered.contains(&format!("blob:{blob_id}")),
+        "handle must still be preserved inside budget: {rendered}"
     );
 }

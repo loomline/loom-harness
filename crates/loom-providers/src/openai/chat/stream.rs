@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::shared::{
     StreamErrorMeta, build_tool_call_block, json_status, provider_error_from_message,
-    stream_protocol_error,
+    stream_content_filtered_error, stream_terminal_error, stream_transport_error,
 };
 use crate::transport::StreamDecoder;
 
@@ -70,7 +70,7 @@ impl StreamDecoder for OpenAiState {
     }
 
     fn missing_termination(&self) -> LoomError {
-        stream_protocol_error("openai stream ended before [DONE]")
+        stream_transport_error("openai stream ended before [DONE]")
     }
 }
 
@@ -247,7 +247,7 @@ impl OpenAiState {
                 }
             }
             None => {
-                return vec![ModelEvent::Error(stream_protocol_error(
+                return vec![ModelEvent::Error(stream_terminal_error(
                     "openai stream ended without a finish_reason",
                 ))];
             }
@@ -284,7 +284,7 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
     let value: Value = match serde_json::from_str(payload) {
         Ok(value) => value,
         Err(error) => {
-            return vec![ModelEvent::Error(stream_protocol_error(format!(
+            return vec![ModelEvent::Error(stream_transport_error(format!(
                 "openai stream invalid JSON: {error}"
             )))];
         }
@@ -463,10 +463,14 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
                 match map_openai_finish_reason(reason) {
                     Ok(stop_reason) => state.stop_reason = Some(stop_reason),
                     Err(reason) => {
-                        events.push(ModelEvent::Error(
-                            stream_protocol_error(format!("openai stream finish_reason: {reason}"))
-                                .with_provider_code(reason),
-                        ));
+                        let error = if reason == "content_filter" {
+                            stream_content_filtered_error(format!(
+                                "openai stream finish_reason: {reason}"
+                            ))
+                        } else {
+                            stream_terminal_error(format!("openai stream finish_reason: {reason}"))
+                        };
+                        events.push(ModelEvent::Error(error.with_provider_code(reason)));
                         return events;
                     }
                 }
@@ -475,4 +479,42 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
     }
 
     events
+}
+
+#[cfg(test)]
+mod tests {
+    use loom_core::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn finish_reasons_and_framing_errors_split_retryability() {
+        let mut cf = OpenAiState::new("openai".into(), "gpt-4o".into(), true, None);
+        let events = handle_openai_payload(
+            r#"{"choices":[{"delta":{},"finish_reason":"content_filter"}]}"#,
+            &mut cf,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Error(e)] if e.kind == ErrorKind::ContentFiltered && !e.retryable
+        ));
+
+        let mut bad = OpenAiState::new("openai".into(), "gpt-4o".into(), true, None);
+        let events = handle_openai_payload("{bad", &mut bad);
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Error(e)] if e.kind == ErrorKind::Upstream && e.retryable
+        ));
+        assert!(bad.missing_termination().retryable);
+
+        let mut unknown = OpenAiState::new("openai".into(), "gpt-4o".into(), true, None);
+        let events = handle_openai_payload(
+            r#"{"choices":[{"delta":{},"finish_reason":"future_reason"}]}"#,
+            &mut unknown,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [ModelEvent::Error(e)] if e.kind == ErrorKind::Upstream && !e.retryable
+        ));
+    }
 }

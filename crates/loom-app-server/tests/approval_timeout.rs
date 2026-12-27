@@ -113,16 +113,15 @@ impl SessionBackend for BrokerCheckBackend {
     }
 }
 
-fn spawn_check_server(
-    mode: BrokerCheckMode,
-    timeout: Duration,
-) -> (
+type SpawnCheckServerResult = (
     TempDir,
     TestClient,
     Arc<Mutex<Option<PermissionDecision>>>,
     Arc<Mutex<Option<ErrorKind>>>,
     tokio::task::JoinHandle<Result<(), LoomError>>,
-) {
+);
+
+fn spawn_check_server(mode: BrokerCheckMode, timeout: Duration) -> SpawnCheckServerResult {
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("sessions");
     let observed_decision = Arc::new(Mutex::new(None));

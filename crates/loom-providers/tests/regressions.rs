@@ -100,6 +100,7 @@ async fn responses_incomplete_content_filter_is_an_error() {
     let events: Vec<ModelEvent> = provider.stream(stream_request("gpt-4.1")).collect().await;
     match events.as_slice() {
         [ModelEvent::Error(error)] => {
+            assert_eq!(error.kind, ErrorKind::ContentFiltered, "{error:?}");
             assert!(!error.retryable, "{error:?}");
             assert!(
                 error.message.contains("content_filter"),

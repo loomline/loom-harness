@@ -11,9 +11,12 @@ use async_trait::async_trait;
 use futures::Stream;
 use loom_compaction::estimate_messages_tokens;
 use loom_core::{
-    Message, Middleware, ModelCallNext, ModelEvent, ModelRequest, ModelStream, ToolDefinition,
-    Usage, normalize_ephemeral_tail_with_meta, normalize_request_messages,
+    ContentBlock, ErrorKind, Message, Middleware, ModelCallNext, ModelEvent, ModelRequest,
+    ModelStream, ToolDefinition, Usage, normalize_ephemeral_tail_with_meta,
+    normalize_request_messages,
 };
+
+use super::error_evidence::ERROR_EVIDENCE_KIND;
 
 use super::epoch::{
     EpochSwitchReason, sha256_hex, tool_definitions_with_digests, tool_schema_digest,
@@ -26,6 +29,267 @@ use super::pressure::{
 use super::projector::RuntimeRequestProjector;
 use super::report::ContextReport;
 use super::s3_budget::S3GateStats;
+
+/// Reader callback supplying `(nudges_emitted, escalations_triggered)` from
+/// the session's `FailureLoopState`.
+pub type LoopCountersReader = Arc<dyn Fn() -> (usize, usize) + Send + Sync>;
+
+/// Metadata-only error/retry/compaction counters attached to emitted
+/// [`ContextReport`] values.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ContextTelemetry {
+    pub last_error_kind: Option<ErrorKind>,
+    pub retry_count: u32,
+    pub compaction_failure_count: usize,
+    pub compaction_thrash_count: usize,
+}
+
+fn count_error_evidence_s3(ephemeral_tail: &[Message]) -> usize {
+    ephemeral_tail
+        .iter()
+        .filter(|msg| {
+            msg.provenance
+                .as_ref()
+                .is_some_and(|p| p.kind == ERROR_EVIDENCE_KIND)
+        })
+        .count()
+}
+
+fn count_synthetic_blocks(blocks: &[ContentBlock]) -> usize {
+    let mut count = 0usize;
+    for block in blocks {
+        if let ContentBlock::ToolResult {
+            synthetic, content, ..
+        } = block
+        {
+            if *synthetic {
+                count += 1;
+            }
+            count += count_synthetic_blocks(content);
+        }
+    }
+    count
+}
+
+fn count_synthetic_tool_results(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|msg| count_synthetic_blocks(&msg.content))
+        .sum()
+}
+
+impl RuntimeRequestProjector {
+    /// Bind a reader callback supplying `(nudges_emitted, escalations_triggered)`.
+    pub fn set_loop_counters_reader(&self, reader: Option<LoopCountersReader>) {
+        *self
+            .loop_counters_reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = reader;
+    }
+
+    pub(crate) fn current_telemetry_snapshot(&self) -> ContextTelemetry {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn current_loop_counters(&self) -> (usize, usize) {
+        let reader = self
+            .loop_counters_reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        reader.map_or((0, 0), |read| read())
+    }
+
+    /// Increment the per-turn retry counter.
+    pub fn record_retry(&self) {
+        let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        telemetry.retry_count = telemetry.retry_count.saturating_add(1);
+    }
+
+    /// Record the latest observed error kind and optional attempt count.
+    pub fn record_error_outcome(&self, kind: ErrorKind, attempts: Option<u32>) {
+        let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        telemetry.last_error_kind = Some(kind);
+        if let Some(attempts) = attempts
+            && attempts > 1
+        {
+            telemetry.retry_count = telemetry.retry_count.max(attempts - 1);
+        }
+    }
+
+    /// Record a compaction failure (or thrash trip) and emit a terminal
+    /// [`ContextReport`] without mutating the committed prefix baseline.
+    pub fn record_compaction_failure(&self, kind: ErrorKind, is_thrash: bool) {
+        {
+            let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            telemetry.last_error_kind = Some(kind);
+            telemetry.compaction_failure_count =
+                telemetry.compaction_failure_count.saturating_add(1);
+            if is_thrash {
+                telemetry.compaction_thrash_count =
+                    telemetry.compaction_thrash_count.saturating_add(1);
+            }
+        }
+        let report = self.build_terminal_failure_report(None);
+        self.finalize_and_notify(&report);
+    }
+
+    /// Reset per-turn error and retry counters at the start of a new turn.
+    pub fn reset_turn_error_counters(&self) {
+        let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        telemetry.last_error_kind = None;
+        telemetry.retry_count = 0;
+    }
+
+    /// Reset all telemetry counters (including compaction failure/thrash counts).
+    pub fn reset_all_error_telemetry(&self) {
+        *self.telemetry.lock().unwrap_or_else(|e| e.into_inner()) = ContextTelemetry::default();
+    }
+
+    fn apply_telemetry_to_report(
+        &self,
+        report: &mut ContextReport,
+        ephemeral_tail: Option<&[Message]>,
+        messages: Option<&[Message]>,
+    ) {
+        let telemetry = self.current_telemetry_snapshot();
+        let (loop_nudge_count, loop_escalation_count) = self.current_loop_counters();
+        report.last_error_kind = telemetry.last_error_kind;
+        report.retry_count = telemetry.retry_count;
+        report.loop_nudge_count = loop_nudge_count;
+        report.loop_escalation_count = loop_escalation_count;
+        report.compaction_failure_count = telemetry.compaction_failure_count;
+        report.compaction_thrash_count = telemetry.compaction_thrash_count;
+        if let Some(tail) = ephemeral_tail {
+            report.error_evidence_count = count_error_evidence_s3(tail);
+        }
+        if let Some(msgs) = messages {
+            report.synthetic_tool_result_count = count_synthetic_tool_results(msgs);
+        }
+    }
+
+    fn build_terminal_failure_report(&self, pending: Option<&PendingCallContext>) -> ContextReport {
+        if let Some(pending) = pending {
+            let s0_estimated_tokens = estimate_s0_rendered_tokens(
+                (!pending.rendered_system.is_empty()).then_some(pending.rendered_system.as_str()),
+                &pending.tools,
+            );
+            let (s1_estimated_tokens, s2_estimated_tokens) =
+                estimate_s1_s2_tokens(&pending.messages);
+            let s3_estimated_tokens = estimate_messages_tokens(&pending.ephemeral_tail);
+            let total_estimated_tokens = s0_estimated_tokens
+                .saturating_add(s1_estimated_tokens)
+                .saturating_add(s2_estimated_tokens)
+                .saturating_add(s3_estimated_tokens);
+            let (s3_trimmed_count, s3_dropped_count) = match &pending.staged.s3_stats {
+                Some(stats) => (stats.trimmed_count, stats.dropped_count),
+                None => (0, 0),
+            };
+            let s3_sources = if pending.ephemeral_tail.is_empty() {
+                pending
+                    .staged
+                    .s3_stats
+                    .as_ref()
+                    .map(|stats| stats.sources.clone())
+                    .unwrap_or_default()
+            } else {
+                extract_s3_sources(&pending.ephemeral_tail)
+            };
+            let (prefix_bytes, _) = encode_stable_prefix_parts(
+                &pending.rendered_system,
+                &pending.tools,
+                &pending.messages,
+            );
+            let mut report = ContextReport {
+                context_epoch: self.context_epoch(),
+                epoch_switch_reason: None,
+                s0_estimated_tokens,
+                s1_estimated_tokens,
+                s2_estimated_tokens,
+                s3_estimated_tokens,
+                total_estimated_tokens,
+                input_limit: self.input_limit_tokens(),
+                soft_limit: self.soft_limit_tokens(),
+                s3_sources,
+                s3_trimmed_count,
+                s3_dropped_count,
+                system_digest: sha256_hex(pending.rendered_system.as_bytes()),
+                tool_schema_digest: tool_schema_digest(&pending.tools),
+                stable_prefix_hash: sha256_hex(&prefix_bytes),
+                lcp_bytes: 0,
+                prefix_lcp_ratio: None,
+                first_unexpected_divergence: None,
+                tool_activation_extended: false,
+                microcompacted_count: pending.staged.microcompacted_count,
+                omitted_media_count: pending.staged.omitted_media_count,
+                input_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                cache_hit_ratio: None,
+                cold_start_or_ttl: false,
+                hook_summary: self.current_hook_summary(),
+                middleware_report: self.current_middleware_report(),
+                error_evidence_count: 0,
+                last_error_kind: None,
+                retry_count: 0,
+                loop_nudge_count: 0,
+                loop_escalation_count: 0,
+                synthetic_tool_result_count: 0,
+                compaction_failure_count: 0,
+                compaction_thrash_count: 0,
+            };
+            self.apply_telemetry_to_report(
+                &mut report,
+                Some(&pending.ephemeral_tail),
+                Some(&pending.messages),
+            );
+            return report;
+        }
+        let mut report = self.last_report().unwrap_or_else(|| ContextReport {
+            context_epoch: self.context_epoch(),
+            epoch_switch_reason: None,
+            s0_estimated_tokens: 0,
+            s1_estimated_tokens: 0,
+            s2_estimated_tokens: 0,
+            s3_estimated_tokens: 0,
+            total_estimated_tokens: 0,
+            input_limit: self.input_limit_tokens(),
+            soft_limit: self.soft_limit_tokens(),
+            s3_sources: Vec::new(),
+            s3_trimmed_count: 0,
+            s3_dropped_count: 0,
+            system_digest: String::new(),
+            tool_schema_digest: String::new(),
+            stable_prefix_hash: String::new(),
+            lcp_bytes: 0,
+            prefix_lcp_ratio: None,
+            first_unexpected_divergence: None,
+            tool_activation_extended: false,
+            microcompacted_count: 0,
+            omitted_media_count: 0,
+            input_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cache_hit_ratio: None,
+            cold_start_or_ttl: false,
+            hook_summary: self.current_hook_summary(),
+            middleware_report: self.current_middleware_report(),
+            error_evidence_count: 0,
+            last_error_kind: None,
+            retry_count: 0,
+            loop_nudge_count: 0,
+            loop_escalation_count: 0,
+            synthetic_tool_result_count: 0,
+            compaction_failure_count: 0,
+            compaction_thrash_count: 0,
+        });
+        self.apply_telemetry_to_report(&mut report, None, None);
+        report
+    }
+}
 
 /// Projection candidate staged during [`RuntimeRequestProjector::project`] and
 /// committed only when the request actually reaches the provider boundary.
@@ -158,6 +422,8 @@ pub(crate) fn commit_staged_into_ledger(
     soft_limit: Option<usize>,
     hook_summary: Option<loom_core::HookDispatchSummary>,
     middleware_report: Option<loom_core::MiddlewareReport>,
+    telemetry: ContextTelemetry,
+    loop_counters: (usize, usize),
 ) -> ContextReport {
     let prev_prefix_bytes = ledger.last_stable_prefix_bytes.clone();
     let prev_messages_bytes = ledger.last_messages_prefix_bytes.clone();
@@ -316,6 +582,14 @@ pub(crate) fn commit_staged_into_ledger(
         cold_start_or_ttl,
         hook_summary,
         middleware_report,
+        error_evidence_count: count_error_evidence_s3(ephemeral_tail),
+        last_error_kind: telemetry.last_error_kind,
+        retry_count: telemetry.retry_count,
+        loop_nudge_count: loop_counters.0,
+        loop_escalation_count: loop_counters.1,
+        synthetic_tool_result_count: count_synthetic_tool_results(messages),
+        compaction_failure_count: telemetry.compaction_failure_count,
+        compaction_thrash_count: telemetry.compaction_thrash_count,
     }
 }
 
@@ -516,21 +790,38 @@ impl Stream for CommitTelemetryStream {
                             // for terminal `Message` to attach `Usage` and emit.
                             let _ = this.commit_if_needed();
                         }
+                        ModelEvent::RetryStart { .. } => {
+                            this.projector.record_retry();
+                        }
                         ModelEvent::Error(err) => {
-                            if let Some(ctx) = this.committed.as_ref() {
+                            this.projector.record_error_outcome(err.kind, err.attempts);
+                            if let Some(ctx) = this.committed.as_mut() {
+                                this.projector.apply_telemetry_to_report(
+                                    &mut ctx.report,
+                                    None,
+                                    None,
+                                );
                                 this.notified = true;
                                 this.projector.finalize_and_notify(&ctx.report);
                             } else if !err.retryable
                                 && let Some(pending) = this.pending.take()
                             {
                                 // Rejected before content with a non-retryable
-                                // error (including `ContextOverflow`): do not
-                                // commit the rejected payload as prefix baseline
-                                // and do not emit an intermediate report.
+                                // error: keep the committed prefix baseline
+                                // untouched, and emit a terminal failure report
+                                // except on `ContextOverflow` (which triggers
+                                // compact-and-retry re-projection).
                                 this.projector.clear_pending_call_if(
                                     &pending.model_call_id,
                                     pending.reprojection_attempt,
                                 );
+                                if err.kind != ErrorKind::ContextOverflow {
+                                    let report = this
+                                        .projector
+                                        .build_terminal_failure_report(Some(&pending));
+                                    this.notified = true;
+                                    this.projector.finalize_and_notify(&report);
+                                }
                             }
                         }
                         _ => {}

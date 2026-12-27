@@ -593,11 +593,7 @@ async fn refresh_token(
         .await
         .map_err(|error| crate::errors::classify_transport_error("oauth token refresh", &error))?;
     let status = response.status();
-    let retry_after = response
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
+    let raw_headers = response.headers().clone();
     let body = response.text().await.map_err(|error| {
         crate::errors::classify_stream_read_error("oauth token refresh", &error)
     })?;
@@ -612,17 +608,23 @@ async fn refresh_token(
             return Err(crate::errors::classify_http_error(
                 "oauth token refresh",
                 status,
-                retry_after.as_deref(),
+                &raw_headers,
                 &body,
             ));
         }
         let message = crate::errors::format_http_error("oauth token refresh", status, &body);
-        return Err(crate::errors::attach_http_status(
+        let mut error = crate::errors::attach_http_status(
             LoomError::new(ErrorKind::Auth, message)
                 .with_retryable(false)
                 .with_phase(ErrorPhase::Transport),
             status.as_u16(),
-        ));
+        );
+        if let Some(request_id) =
+            crate::retry_after::RetryHeaders::from_header_map(&raw_headers).request_id
+        {
+            error = error.with_request_id(request_id);
+        }
+        return Err(error);
     }
     let payload: RefreshResponse = serde_json::from_str(&body).map_err(|error| {
         auth_error(format!(

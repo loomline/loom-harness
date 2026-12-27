@@ -76,11 +76,7 @@ impl AnthropicMessagesProvider {
             Err(()) => return Err(LoomError::cancel()),
         };
         let status = response.status();
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
+        let raw_headers = response.headers().clone();
         let text = match race_cancel(response.text(), cancel).await {
             Ok(result) => result
                 .map_err(|error| classify_stream_read_error("anthropic count_tokens", &error))?,
@@ -90,7 +86,7 @@ impl AnthropicMessagesProvider {
             return Err(classify_http_error(
                 "anthropic count_tokens",
                 status,
-                retry_after.as_deref(),
+                &raw_headers,
                 &text,
             ));
         }

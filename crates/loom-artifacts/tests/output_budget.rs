@@ -886,3 +886,149 @@ fn file_blob_store_for_layout_honors_custom_state_dir() {
     );
     std::fs::remove_dir_all(workspace).ok();
 }
+
+#[test]
+fn nested_error_result_truncation_preserves_structure_and_tail_within_budget() {
+    use loom_core::{ErrorKind, FailureOrigin, SideEffectState, ToolFailure};
+
+    let failure = ToolFailure::new(
+        FailureOrigin::Tool,
+        ErrorKind::ToolError,
+        false,
+        SideEffectState::Unknown,
+    )
+    .with_code("exit_nonzero")
+    .with_hint("check the failing command");
+
+    let media = ContentBlock::Media {
+        kind: MediaKind::Image,
+        media_type: "image/png".into(),
+        source: MediaSource::Base64 {
+            data: "AAAA".repeat(20),
+        },
+        name: Some("trace.png".into()),
+    };
+
+    let nested_first = ContentBlock::ToolResult {
+        tool_call_id: "inner-1".into(),
+        tool_name: Some("step_one".into()),
+        content: vec![ContentBlock::text("EARLIER_NOISE_".repeat(20))],
+        is_error: true,
+        synthetic: false,
+        failure: None,
+    };
+    let nested_root_cause = ContentBlock::ToolResult {
+        tool_call_id: "inner-2".into(),
+        tool_name: Some("step_two".into()),
+        content: vec![
+            ContentBlock::text("HEADER_CONTEXT_".repeat(10)),
+            media.clone(),
+            ContentBlock::text("ROOT_CAUSE_BOOM"),
+        ],
+        is_error: true,
+        synthetic: true,
+        failure: Some(failure.clone()),
+    };
+    let original = ToolResult {
+        content: vec![nested_first, nested_root_cause],
+        is_error: true,
+        synthetic: false,
+        error: None,
+        failure: None,
+        structured_output: None,
+    };
+
+    let max_chars = 100;
+    let out = block_on(apply_output_budget(
+        original, "outer", "runner", max_chars, None,
+    ));
+    assert!(out.is_error);
+
+    // Strip the trailing "[output truncated: ...]" note block added by apply_output_budget.
+    let body = &out.content[..out.content.len() - 1];
+    assert!(
+        matches!(body.first(), Some(ContentBlock::Text { text }) if text.contains("earlier output omitted")),
+        "expected omission marker at front of truncated error body: {body:?}"
+    );
+    let kept_nested = body.iter().find_map(|block| match block {
+        ContentBlock::ToolResult {
+            tool_call_id,
+            tool_name,
+            content,
+            is_error,
+            synthetic,
+            failure: f,
+        } if tool_call_id == "inner-2" => Some((tool_name, content, *is_error, *synthetic, f)),
+        _ => None,
+    });
+    let (tool_name, content, is_error, synthetic, kept_failure) =
+        kept_nested.expect("nested root-cause ToolResult structure must be preserved");
+    assert_eq!(tool_name.as_deref(), Some("step_two"));
+    assert!(is_error);
+    assert!(synthetic);
+    assert_eq!(kept_failure.as_ref(), Some(&failure));
+    assert!(
+        content.contains(&media),
+        "zero-cost media block must survive"
+    );
+    assert!(
+        content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("ROOT_CAUSE_BOOM"))),
+        "trailing root cause text must survive: {content:?}"
+    );
+
+    fn count_chars(blocks: &[ContentBlock]) -> usize {
+        blocks
+            .iter()
+            .map(|b| match b {
+                ContentBlock::Text { text } => text.chars().count(),
+                ContentBlock::Hint { hint } => hint.chars().count(),
+                ContentBlock::ToolResult { content, .. } => count_chars(content),
+                _ => 0,
+            })
+            .sum()
+    }
+    assert!(
+        count_chars(body) <= max_chars,
+        "truncated error body including omission marker must stay within max_chars={max_chars}, got {}",
+        count_chars(body)
+    );
+}
+
+#[test]
+fn nested_error_result_small_budget_preserves_structure_without_marker_overflow() {
+    let original = ToolResult {
+        content: vec![ContentBlock::ToolResult {
+            tool_call_id: "inner".into(),
+            tool_name: Some("cmd".into()),
+            content: vec![ContentBlock::text("012345678901234567890123456789")],
+            is_error: true,
+            synthetic: true,
+            failure: None,
+        }],
+        is_error: true,
+        synthetic: false,
+        error: None,
+        failure: None,
+        structured_output: None,
+    };
+    let out = block_on(apply_output_budget(original, "outer", "runner", 10, None));
+    let body = &out.content[..out.content.len() - 1];
+    assert_eq!(body.len(), 1);
+    match &body[0] {
+        ContentBlock::ToolResult {
+            tool_call_id,
+            content,
+            is_error,
+            synthetic,
+            ..
+        } => {
+            assert_eq!(tool_call_id, "inner");
+            assert!(is_error);
+            assert!(synthetic);
+            assert_eq!(content, &vec![ContentBlock::text("0123456789")]);
+        }
+        other => panic!("expected nested ToolResult, got {other:?}"),
+    }
+}

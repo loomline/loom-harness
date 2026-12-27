@@ -103,18 +103,18 @@ fn error_of_events(events: &[ModelEvent]) -> &loom_core::LoomError {
 
 #[tokio::test]
 async fn anthropic_refusal_sensitive_and_unknown_stop_reasons_are_terminal_errors() {
-    for reason in ["refusal", "sensitive", "future_stop_reason"] {
+    for (reason, expected_kind) in [
+        ("refusal", ErrorKind::ContentFiltered),
+        ("sensitive", ErrorKind::ContentFiltered),
+        ("future_stop_reason", ErrorKind::Upstream),
+    ] {
         let server = MockServer::start().await;
         let sse = format!(
             "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{reason}\"}},\"usage\":{{\"output_tokens\":1}}}}\n\ndata: {{\"type\":\"message_stop\"}}\n\n"
         );
         let events = stream_anthropic(&server, &sse).await;
         let error = error_of_events(&events);
-        assert_eq!(
-            error.kind,
-            ErrorKind::Upstream,
-            "reason {reason}: {error:?}"
-        );
+        assert_eq!(error.kind, expected_kind, "reason {reason}: {error:?}");
         assert!(!error.retryable, "reason {reason}: {error:?}");
         assert_eq!(error.phase, Some(ErrorPhase::Stream));
         assert!(
@@ -127,18 +127,18 @@ async fn anthropic_refusal_sensitive_and_unknown_stop_reasons_are_terminal_error
 
 #[tokio::test]
 async fn openai_content_filter_network_error_and_unknown_finish_reasons_are_terminal_errors() {
-    for reason in ["content_filter", "network_error", "future_finish_reason"] {
+    for (reason, expected_kind) in [
+        ("content_filter", ErrorKind::ContentFiltered),
+        ("network_error", ErrorKind::Upstream),
+        ("future_finish_reason", ErrorKind::Upstream),
+    ] {
         let server = MockServer::start().await;
         let sse = format!(
             "data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}},\"finish_reason\":\"{reason}\"}}]}}\n\ndata: [DONE]\n\n"
         );
         let events = stream_openai(&server, &sse).await;
         let error = error_of_events(&events);
-        assert_eq!(
-            error.kind,
-            ErrorKind::Upstream,
-            "reason {reason}: {error:?}"
-        );
+        assert_eq!(error.kind, expected_kind, "reason {reason}: {error:?}");
         assert!(!error.retryable, "reason {reason}: {error:?}");
         assert_eq!(error.phase, Some(ErrorPhase::Stream));
         assert!(

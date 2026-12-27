@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::hooks::redact_response_headers;
-use crate::retry_after::parse_retry_after;
+use crate::retry_after::RetryHeaders;
 use futures::future::Either;
 use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
 use reqwest::StatusCode;
@@ -69,19 +69,15 @@ where
                 return SendOutcome::Response(response);
             }
             let status_code = status.as_u16();
-            let redacted_headers = redact_response_headers(response.headers());
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string);
+            let raw_headers = response.headers().clone();
+            let redacted_headers = redact_response_headers(&raw_headers);
             let body = match crate::shared::race_cancel(response.text(), cancel).await {
                 Ok(Ok(body)) => body,
                 Ok(Err(_)) => String::new(),
                 Err(()) => return SendOutcome::Cancelled,
             };
             SendOutcome::Error(
-                classify_http_error(label, status, retry_after.as_deref(), &body),
+                classify_http_error(label, status, &raw_headers, &body),
                 Some(HttpErrorMeta {
                     status: status_code,
                     headers: redacted_headers,
@@ -197,12 +193,12 @@ fn reclassify_overflow(
     error
 }
 
-/// Classify a non-success HTTP response using its status code, optional
-/// `Retry-After` header value, and body.
+/// Classify a non-success HTTP response using its status code, raw response
+/// headers, and body.
 pub(crate) fn classify_http_error(
     label: &str,
     status: StatusCode,
-    retry_after: Option<&str>,
+    headers: &reqwest::header::HeaderMap,
     body: &str,
 ) -> LoomError {
     let code = status.as_u16();
@@ -221,6 +217,7 @@ pub(crate) fn classify_http_error(
         500..=599 => (ErrorKind::Upstream, true),
         _ => (ErrorKind::InvalidRequest, false),
     };
+    let retry_headers = RetryHeaders::from_header_map(headers);
     let message = format_http_error(label, status, body);
     let mut error = attach_http_status(
         LoomError::new(kind, message)
@@ -228,17 +225,25 @@ pub(crate) fn classify_http_error(
             .with_phase(ErrorPhase::Transport),
         code,
     );
-    let has_retry_after = retry_after.is_some_and(|value| !value.trim().is_empty());
-    if let Some(retry_after) = retry_after
-        && let Some(delay) = parse_retry_after(retry_after)
-    {
+    if let Some(request_id) = retry_headers.request_id {
+        error = error.with_request_id(request_id);
+    }
+    let has_retry_after = retry_headers.delay.is_some();
+    if let Some(delay) = retry_headers.delay {
         let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
         error = error.with_retry_after_ms(ms);
     }
     if let Some(provider_code) = provider_code_from_body(body) {
         error = error.with_provider_code(provider_code);
     }
-    reclassify_overflow(error, code, has_retry_after, body)
+    let mut error = reclassify_overflow(error, code, has_retry_after, body);
+    // `x-should-retry: false` (fail-closed across duplicates) disables
+    // identical-request transient retries. State-changing recoveries (401
+    // credential refresh and ContextOverflow compaction) still proceed.
+    if retry_headers.should_retry == Some(false) {
+        error.retryable = false;
+    }
+    error
 }
 
 /// Failure to reach the provider (DNS, connection refused, TLS, request
@@ -262,4 +267,60 @@ pub(crate) fn classify_stream_read_error(label: &str, error: &reqwest::Error) ->
     };
     LoomError::new(kind, format!("{label} stream read error: {error}"))
         .with_phase(ErrorPhase::Stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+    use super::*;
+
+    #[test]
+    fn classify_http_error_honors_should_retry_false_request_id_and_quota_precedence() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            HeaderName::from_static("x-should-retry"),
+            HeaderValue::from_static("true"),
+        );
+        headers.append(
+            HeaderName::from_static("x-should-retry"),
+            HeaderValue::from_static("FALSE"),
+        );
+        headers.insert("retry-after-ms", HeaderValue::from_static("175"));
+        headers.insert("x-request-id", HeaderValue::from_static("req-xyz"));
+        let err = classify_http_error(
+            "anthropic",
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+            r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+        );
+        assert_eq!(err.kind, ErrorKind::RateLimit);
+        assert!(!err.retryable);
+        assert_eq!(err.retry_after_ms, Some(175));
+        assert_eq!(err.request_id.as_deref(), Some("req-xyz"));
+        assert_eq!(http_status_of(&err), Some(429));
+
+        // Explicit quota/spend-cap token stays QuotaExhausted even with Retry-After.
+        let mut quota_headers = HeaderMap::new();
+        quota_headers.insert("retry-after", HeaderValue::from_static("5"));
+        quota_headers.insert("request-id", HeaderValue::from_static("req-quota"));
+        let err = classify_http_error(
+            "openai",
+            StatusCode::TOO_MANY_REQUESTS,
+            &quota_headers,
+            r#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#,
+        );
+        assert_eq!(err.kind, ErrorKind::QuotaExhausted);
+        assert!(!err.retryable);
+        assert_eq!(err.request_id.as_deref(), Some("req-quota"));
+
+        let err = classify_http_error(
+            "openai",
+            StatusCode::TOO_MANY_REQUESTS,
+            &quota_headers,
+            r#"{"error":{"code":"spend_cap_exceeded","message":"monthly spend cap hit"}}"#,
+        );
+        assert_eq!(err.kind, ErrorKind::QuotaExhausted);
+        assert!(!err.retryable);
+    }
 }

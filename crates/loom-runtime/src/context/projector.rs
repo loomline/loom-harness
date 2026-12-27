@@ -25,8 +25,8 @@ use super::epoch::{
 use super::ledger::ProjectionLedger;
 use super::pressure::{AnchorState, EpochUsageAnchor, effective_pressure, estimate_s0_tokens};
 use super::projector_commit::{
-    CommittedCallContext, PendingCallContext, ProjectionCommitMiddleware, StagedProjection,
-    commit_staged_into_ledger,
+    CommittedCallContext, ContextTelemetry, LoopCountersReader, PendingCallContext,
+    ProjectionCommitMiddleware, StagedProjection, commit_staged_into_ledger,
 };
 use super::projector_overrides::{
     align_message_entry_ids, apply_frozen_overrides, capture_microcompact_overrides,
@@ -90,6 +90,8 @@ pub struct RuntimeRequestProjector {
     catalog_generation_reader: Arc<Mutex<Option<CatalogGenerationReader>>>,
     provenance_formatter: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,
     last_formatted_s2_digests: Arc<Mutex<HashSet<String>>>,
+    pub(crate) telemetry: Arc<Mutex<ContextTelemetry>>,
+    pub(crate) loop_counters_reader: Arc<Mutex<Option<LoopCountersReader>>>,
 }
 
 impl RuntimeRequestProjector {
@@ -142,6 +144,8 @@ impl RuntimeRequestProjector {
             catalog_generation_reader: Arc::new(Mutex::new(None)),
             provenance_formatter: Arc::new(Mutex::new(None)),
             last_formatted_s2_digests: Arc::new(Mutex::new(HashSet::new())),
+            telemetry: Arc::new(Mutex::new(ContextTelemetry::default())),
+            loop_counters_reader: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -449,6 +453,8 @@ impl RuntimeRequestProjector {
         let soft_limit = self.soft_limit_tokens();
         let hook_summary = self.current_hook_summary();
         let middleware_report = self.current_middleware_report();
+        let telemetry = self.current_telemetry_snapshot();
+        let loop_counters = self.current_loop_counters();
         let report = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             commit_staged_into_ledger(
@@ -462,6 +468,8 @@ impl RuntimeRequestProjector {
                 soft_limit,
                 hook_summary,
                 middleware_report,
+                telemetry,
+                loop_counters,
             )
         };
         *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
@@ -512,6 +520,7 @@ impl RuntimeRequestProjector {
     pub fn reset_for_session_switch(&self) {
         self.discard_staged();
         *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.telemetry.lock().unwrap_or_else(|e| e.into_inner()) = ContextTelemetry::default();
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         ledger.reset(EpochSwitchReason::ExplicitReset);
         ledger.epoch_anchor = AnchorState::SeedFromSession;
@@ -967,6 +976,8 @@ impl RequestProjector for RuntimeRequestProjector {
             let input_limit = self.input_limit_tokens();
             let hook_summary = self.current_hook_summary();
             let middleware_report = self.current_middleware_report();
+            let telemetry = self.current_telemetry_snapshot();
+            let loop_counters = self.current_loop_counters();
             let report = {
                 let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
                 commit_staged_into_ledger(
@@ -980,6 +991,8 @@ impl RequestProjector for RuntimeRequestProjector {
                     soft_limit,
                     hook_summary,
                     middleware_report,
+                    telemetry,
+                    loop_counters,
                 )
             };
             self.finalize_and_notify(&report);

@@ -378,6 +378,8 @@ impl RuntimeSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
+        self.request_projector.reset_turn_error_counters();
+        let mut compacted_this_turn = false;
         let mut turn_guard = ActiveTurnGuard::begin(
             Arc::clone(&self.active_cancel),
             self.steer_router.clone(),
@@ -771,6 +773,7 @@ impl RuntimeSession {
                         outcome: loom_core::CompactionOutcome::Compacted,
                         ..
                     } => {
+                        compacted_this_turn = true;
                         self.skill_load_cache.clear();
                         self.loop_guard_state
                             .lock()
@@ -942,6 +945,12 @@ impl RuntimeSession {
             self.error_evidence.record_failure(record);
         } else if final_reason == AgentEndReason::Completed {
             self.error_evidence.record_successful_turn();
+            if !compacted_this_turn {
+                self.compaction_thrash
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reset_streaks();
+            }
         }
         self.request_projector.sync_session_leaf();
         self.flush_turn_observability();
