@@ -108,6 +108,7 @@ impl InlineRenderer {
         let mut out = Vec::with_capacity(1024);
         let previous_size = self.size;
         let size_changed = previous_size != Some((width, height));
+        let width_shrunk = previous_size.is_some_and(|(old_width, _)| width < old_width);
         let rows_shrunk = previous_size.is_some_and(|(_, old_height)| height < old_height);
         let safe_relative = if rows_shrunk {
             // Home row is at most old_height - live_height, so a parked cursor
@@ -138,8 +139,20 @@ impl InlineRenderer {
             out.extend_from_slice(b"\r\n\x1b[0m\r\x1b[J");
         } else {
             out.extend_from_slice(b"\r\x1b[0m");
-            if self.cursor_row > 0 {
-                out.extend_from_slice(format!("\x1b[{}A", self.cursor_row).as_bytes());
+            let up_rows = if width_shrunk && width > 0 {
+                let old_width = previous_size.map(|(w, _)| w).unwrap_or(width);
+                let wrap_factor = old_width.div_ceil(width).max(1);
+                // Soft-wrapped live rows above the cursor grow vertically when
+                // the terminal narrows; step up by the wrapped factor so old
+                // full-width box borders are erased rather than orphaned.
+                self.cursor_row
+                    .saturating_mul(wrap_factor)
+                    .min(height.saturating_sub(1))
+            } else {
+                self.cursor_row
+            };
+            if up_rows > 0 {
+                out.extend_from_slice(format!("\x1b[{up_rows}A").as_bytes());
             }
             out.extend_from_slice(b"\x1b[J");
         }
