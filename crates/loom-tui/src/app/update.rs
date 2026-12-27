@@ -490,7 +490,11 @@ impl AppState {
                 Ok(_) => Vec::new(),
                 Err(error) => {
                     self.report_error("resolve interaction", &error);
-                    let interaction = self.pending.get(&interaction_id).cloned();
+                    let interaction = self
+                        .pending
+                        .get(&interaction_id)
+                        .or_else(|| self.child_pending_approvals.get(&interaction_id))
+                        .cloned();
                     if let Some(interaction) = interaction {
                         self.requeue_interaction_front(&interaction);
                     }

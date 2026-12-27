@@ -47,11 +47,20 @@ fn descriptor(
 }
 
 fn event_params(session_id: &str, seq: u64, event: SessionEvent) -> SessionEventParams {
+    event_params_epoch(session_id, 1, seq, event)
+}
+
+fn event_params_epoch(
+    session_id: &str,
+    log_epoch: u64,
+    seq: u64,
+    event: SessionEvent,
+) -> SessionEventParams {
     SessionEventParams {
         session_id: session_id.to_string(),
-        log_epoch: 1,
+        log_epoch,
         seq,
-        event_id: format!("evt-{seq}"),
+        event_id: format!("{session_id}-{log_epoch}-{seq}"),
         timestamp: 1_700_000_000_000 + seq,
         execution: None,
         frame: None,
@@ -230,15 +239,23 @@ fn non_blocking_child_approval_badge_and_jump_hide_always_allow() {
         },
     ));
 
-    // Bubbled approval for child-a must NOT open a blocking modal.
+    // Bubbled approval for child-a arrives on the child's own envelope, epoch,
+    // and sequence; handle_session_event ignores it and handle_child_session_event
+    // records it without opening a blocking modal or disturbing parent cursor.
+    let cursor_before = state.cursor().cloned();
     let pending = child_approval("apr-child-1", "child-a", "alpha");
-    state.handle_session_event(&event_params(
-        SESSION,
-        12,
+    let pending_params = event_params_epoch(
+        "child-a",
+        99,
+        7,
         SessionEvent::InteractionPending {
             interaction: pending,
         },
-    ));
+    );
+    assert!(state.handle_session_event(&pending_params).is_empty());
+    assert_eq!(state.child_pending_approval_count(), 0);
+    assert!(state.handle_child_session_event(&pending_params));
+    assert_eq!(state.cursor(), cursor_before.as_ref());
     assert!(
         state.modals.is_empty(),
         "child approval must be non-blocking"
@@ -289,15 +306,18 @@ fn non_blocking_child_approval_badge_and_jump_hide_always_allow() {
         }]
     );
 
-    // Resolution event clears child_pending_approvals and descriptor badge.
-    state.handle_session_event(&event_params(
-        SESSION,
-        13,
+    // Resolution event on child-a's envelope clears child_pending_approvals and
+    // descriptor badge without touching the parent cursor.
+    assert!(state.handle_child_session_event(&event_params_epoch(
+        "child-a",
+        99,
+        8,
         SessionEvent::InteractionResolved {
             interaction_id: "apr-child-1".to_string(),
             resolution: InteractionResolution::Approved,
         },
-    ));
+    )));
+    assert_eq!(state.cursor(), cursor_before.as_ref());
     assert_eq!(state.child_pending_approval_count(), 0);
     assert_eq!(state.subsessions[0].pending_approvals, 0);
 
@@ -342,13 +362,14 @@ fn inspect_subsessions_modal_lists_filters_stops_opens_and_creates_with_profile(
             ),
         },
     ));
-    state.handle_session_event(&event_params(
-        SESSION,
-        13,
+    assert!(state.handle_child_session_event(&event_params_epoch(
+        "child-run",
+        99,
+        1,
         SessionEvent::InteractionPending {
             interaction: child_approval("apr-run", "child-run", "builder"),
         },
-    ));
+    )));
 
     // Dispatch via generic CommandActionKind::InspectSubsessions (no hardcoded /agents).
     let effects = run_slash(&mut state, "/dir");

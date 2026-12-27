@@ -27,6 +27,9 @@ pub(crate) const TAB_EVENT_BUFFER_CAPACITY: usize = 4096;
 #[derive(Debug, Clone)]
 pub(crate) enum BufferedEvent {
     Session(Box<SessionEventParams>),
+    /// Child-envelope approval or subsession updates routed to a parent tab
+    /// without touching the parent's durable cursor.
+    ChildSession(Box<SessionEventParams>),
     /// Extension UI requests are not part of the durable log and are not
     /// recoverable from a snapshot, so they survive buffer overflow.
     ExtensionUiShow(ExtensionUiShowParams),
@@ -54,6 +57,21 @@ impl EventBuffer {
         }
         self.events
             .push_back(BufferedEvent::Session(Box::new(params)));
+    }
+
+    /// Buffer a child-envelope event destined for a parent tab.
+    pub(crate) fn push_child_session(&mut self, params: SessionEventParams) {
+        if self.overflowed {
+            return;
+        }
+        if self.events.len() >= TAB_EVENT_BUFFER_CAPACITY {
+            self.events
+                .retain(|event| matches!(event, BufferedEvent::ExtensionUiShow(_)));
+            self.overflowed = true;
+            return;
+        }
+        self.events
+            .push_back(BufferedEvent::ChildSession(Box::new(params)));
     }
 
     /// Buffer an extension UI request; dropped only when the buffer is full
@@ -127,6 +145,9 @@ impl Tab {
             match event {
                 BufferedEvent::Session(params) => {
                     effects.extend(self.state.handle_session_event(&params));
+                }
+                BufferedEvent::ChildSession(params) => {
+                    let _ = self.state.handle_child_session_event(&params);
                 }
                 BufferedEvent::ExtensionUiShow(params) => {
                     if params.session_id == self.state.session_id {

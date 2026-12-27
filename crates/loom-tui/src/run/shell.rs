@@ -497,20 +497,51 @@ impl Shell {
         params: SessionEventParams,
         result: &mut ShellEventResult,
     ) {
-        if let Some(index) = self.tab_for_session(connection_id, &params.session_id) {
+        let direct_tab = self.tab_for_session(connection_id, &params.session_id);
+        if let Some(index) = direct_tab {
             let tab = &mut self.tabs[index];
             if tab.buffers_events() {
-                tab.buffered_events.push_session(params);
-                return;
+                tab.buffered_events.push_session(params.clone());
+            } else {
+                let effects = tab.state.handle_session_event(&params);
+                if index != self.active {
+                    tab.unread = true;
+                }
+                self.detach_watchers
+                    .remove(&(connection_id.to_string(), params.session_id.clone()));
+                push_tab_effects(result, tab.id, effects);
+                result.changed = true;
             }
-            let effects = tab.state.handle_session_event(&params);
-            if index != self.active {
-                tab.unread = true;
+        }
+
+        // Bubbled child approvals (and direct child-envelope subsession updates)
+        // carry the child's session id, epoch, and seq. Route them to owning
+        // parent tabs through `handle_child_session_event` so parent cursors
+        // stay untouched — including when the child tab itself is also open.
+        if matches!(
+            params.event,
+            SessionEvent::InteractionPending { .. }
+                | SessionEvent::InteractionResolved { .. }
+                | SessionEvent::SubsessionUpdated { .. }
+        ) {
+            let active = self.active;
+            let is_pending = matches!(params.event, SessionEvent::InteractionPending { .. });
+            for (index, tab) in self.tabs.iter_mut().enumerate() {
+                if tab.connection_id != connection_id || tab.state.session_id == params.session_id {
+                    continue;
+                }
+                if tab.buffers_events() {
+                    tab.buffered_events.push_child_session(params.clone());
+                } else if tab.state.handle_child_session_event(&params) {
+                    if index != active && is_pending {
+                        tab.unread = true;
+                    }
+                    result.changed = true;
+                }
             }
-            self.detach_watchers
-                .remove(&(connection_id.to_string(), params.session_id.clone()));
-            push_tab_effects(result, tab.id, effects);
-            result.changed = true;
+        }
+
+        if direct_tab.is_some() {
             return;
         }
 

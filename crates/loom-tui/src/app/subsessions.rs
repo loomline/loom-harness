@@ -2,13 +2,14 @@
 //! promotion, unified `@` trigger acceptance, and DM submit routing.
 
 use loom_app_client::{
-    ClientError, PendingInteraction, PromptContent, SessionListResult, SessionStatus,
-    StreamingBehavior, SubsessionDescriptor, SubsessionState, TriggerKind, TriggerListResult,
-    methods,
+    ClientError, PendingInteraction, PromptContent, SessionEvent, SessionEventParams,
+    SessionListResult, SessionStatus, StreamingBehavior, SubsessionDescriptor, SubsessionState,
+    TriggerKind, TriggerListResult, methods,
 };
 
 use crate::editor::MentionAtom;
 use crate::mentions::{DmRoute, MentionEntry, resolve_dm_route};
+use crate::notify::NotificationTrigger;
 use crate::transcript::NoticeLevel;
 
 use super::effects::{Activity, Effect, SessionTarget};
@@ -123,6 +124,66 @@ impl AppState {
                     state.upsert_descriptor(&merged, local_pending);
                 }
             }
+        }
+    }
+
+    /// Apply a child-envelope session event (approval pending/resolved or
+    /// subsession update) routed to this parent tab without touching the
+    /// parent's durable `SessionCursor`, transcript, or active turn.
+    ///
+    /// Returns `true` when the event matched this parent tab and was applied.
+    pub fn handle_child_session_event(&mut self, params: &SessionEventParams) -> bool {
+        if params.session_id == self.session_id {
+            return false;
+        }
+        match &params.event {
+            SessionEvent::InteractionPending { interaction } => {
+                let owns_child = interaction.parent_session_id.as_deref()
+                    == Some(self.session_id.as_str())
+                    || self
+                        .subsessions
+                        .iter()
+                        .any(|desc| desc.child_session_id == params.session_id);
+                if !owns_child {
+                    return false;
+                }
+                let mut owned = interaction.clone();
+                if owned.session_id.is_none() {
+                    owned.session_id = Some(params.session_id.clone());
+                }
+                if owned.parent_session_id.is_none() {
+                    owned.parent_session_id = Some(self.session_id.clone());
+                }
+                self.record_child_pending_approval(&owned);
+                let trigger = NotificationTrigger::Interaction {
+                    id: owned.id.clone(),
+                    kind: owned.kind.clone(),
+                };
+                self.queue_notification_trigger(&trigger);
+                true
+            }
+            SessionEvent::InteractionResolved { interaction_id, .. } => {
+                let matches_child = self
+                    .child_pending_approvals
+                    .get(interaction_id)
+                    .is_some_and(|item| {
+                        item.session_id.as_deref() == Some(params.session_id.as_str())
+                    });
+                if !matches_child {
+                    return false;
+                }
+                self.remove_child_pending_approval(interaction_id);
+                self.remove_interaction_from_ui(interaction_id);
+                true
+            }
+            SessionEvent::SubsessionUpdated { descriptor }
+                if descriptor.parent_session_id == self.session_id
+                    && descriptor.child_session_id == params.session_id =>
+            {
+                self.apply_subsession_updated(descriptor.clone());
+                true
+            }
+            _ => false,
         }
     }
 

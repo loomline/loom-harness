@@ -13,6 +13,8 @@ mod reconnect_tests;
 #[cfg(test)]
 mod shell_side_panel_tests;
 #[cfg(test)]
+mod shell_subsession_tests;
+#[cfg(test)]
 mod shell_tests;
 #[cfg(test)]
 mod tab_sync_tests;
