@@ -307,12 +307,32 @@ const SLASH_COMMAND_HELP: &[(&str, &str)] = &[
     ("/model [id]", "Show or switch the model"),
     ("/new", "Start a new session"),
     ("/sessions", "List sessions"),
-    ("/fork <entry-id>", "Fork the session at an entry"),
+    ("/rename <name>", "Rename the current session"),
+    ("/fork [entry-id]", "Fork the session at an entry"),
+    ("/tree", "Browse session tree and switch branches"),
     ("/compact", "Compact the session history"),
+    (
+        "/continue [note]",
+        "Continue a paused or interrupted session",
+    ),
     ("/mode [name]", "Show or set the permission mode"),
     ("/thinking [level]", "Show or set the thinking level"),
+    (
+        "/attach <path>",
+        "Attach a file or image to the next prompt",
+    ),
     ("/cost", "Show token usage and estimated cost"),
     ("/plan", "Show the current plan"),
+    (
+        "/tasks [list|stop <id>]",
+        "List or stop background bash tasks",
+    ),
+    ("/agents [list]", "Inspect or manage subsessions"),
+    (
+        "/board [board-id]",
+        "Inspect or post to collaboration boards",
+    ),
+    ("/artifacts [scope-id]", "Inspect named milestone artifacts"),
     ("/mcp [list]", "Show MCP server status"),
     (
         "/mcp add|remove|enable|disable|reload ...",
@@ -323,6 +343,9 @@ const SLASH_COMMAND_HELP: &[(&str, &str)] = &[
         "/ext list|search|install|remove|update ...",
         "Manage extension packages",
     ),
+    ("/extensions", "List loaded extensions"),
+    ("/reload-extensions", "Reload extensions"),
+    ("/reload-resources", "Reload skills, prompts, and themes"),
     (
         "/skills list | show <name> | reload",
         "List, inspect, or reload skills",
