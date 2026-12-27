@@ -40,6 +40,7 @@ pub type LoopCountersReader = Arc<dyn Fn() -> (usize, usize) + Send + Sync>;
 pub(crate) struct ContextTelemetry {
     pub last_error_kind: Option<ErrorKind>,
     pub retry_count: u32,
+    pub seen_retry_attempts: BTreeSet<(String, u32)>,
     pub compaction_failure_count: usize,
     pub compaction_thrash_count: usize,
 }
@@ -117,6 +118,19 @@ impl RuntimeRequestProjector {
         }
     }
 
+    pub(crate) fn record_retry_attempt_for_call(&self, model_call_id: &str, retry_attempt: u32) {
+        if retry_attempt == 0 {
+            return;
+        }
+        let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+        if telemetry
+            .seen_retry_attempts
+            .insert((model_call_id.to_string(), retry_attempt))
+        {
+            telemetry.retry_count = telemetry.retry_count.saturating_add(1).max(retry_attempt);
+        }
+    }
+
     /// Record the latest observed error kind and optional attempt count.
     pub fn record_error_outcome(&self, kind: ErrorKind, attempts: Option<u32>) {
         let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
@@ -168,6 +182,7 @@ impl RuntimeRequestProjector {
         let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         telemetry.last_error_kind = None;
         telemetry.retry_count = 0;
+        telemetry.seen_retry_attempts.clear();
     }
 
     /// Reset all telemetry counters (including compaction failure/thrash counts).
@@ -701,7 +716,10 @@ impl Middleware for ProjectionCommitMiddleware {
         );
 
         if request.retry_attempt > 0 {
-            self.projector.record_retry_attempt(request.retry_attempt);
+            self.projector.record_retry_attempt_for_call(
+                &request.attempt.model_call_id,
+                request.retry_attempt,
+            );
         }
 
         let pending = if let Some(staged) = self.projector.take_staged_projection() {

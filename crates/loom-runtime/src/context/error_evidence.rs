@@ -171,7 +171,8 @@ impl ErrorEvidenceStore {
         self.push_evidence(evidence, cfg.max_items.max(1));
     }
 
-    /// Record a compaction failure summary as trusted runtime error evidence.
+    /// Record a compaction failure with a static trusted summary and an
+    /// untrusted detail carrying the redacted error tail.
     pub fn record_compaction_error(&self, message: &str) {
         let cfg = self.config();
         if !cfg.enabled || cfg.retain_turns == 0 {
@@ -179,14 +180,18 @@ impl ErrorEvidenceStore {
         }
         let tail = redacted_tail(message, MAX_TAIL_CHARS);
         let handle = extract_context_handle(message);
-        let mut summary = format!("compaction failed: {tail}");
+        let mut trusted_summary = "compaction failed".to_string();
         if let Some(handle) = handle {
-            summary.push_str(&format!(" [handle: {handle}]"));
+            trusted_summary.push_str(&format!(" [handle: {handle}]"));
         }
+        let untrusted_detail = (!tail.is_empty()).then(|| UntrustedDetail {
+            source: "compaction:error".to_string(),
+            text: tail,
+        });
         self.push_evidence(
             BufferedEvidence {
-                trusted_summary: summary,
-                untrusted_detail: None,
+                trusted_summary,
+                untrusted_detail,
                 turns_remaining: cfg.retain_turns,
             },
             cfg.max_items.max(1),
