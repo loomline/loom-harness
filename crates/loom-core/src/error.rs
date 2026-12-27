@@ -43,6 +43,14 @@ pub enum ErrorKind {
     UnsupportedMedia,
     ToolError,
     ToolTimeout,
+    ToolUnavailable,
+    CompactionThrashing,
+    PolicyUnavailable,
+    ContentFiltered,
+    ApprovalTimeout,
+    UserRejected,
+    SuspensionExpired,
+    BudgetExhausted,
     Cancelled,
     Conflict,
     Config,
@@ -74,6 +82,8 @@ pub enum ErrorPhase {
     Hook,
     Middleware,
     Compaction,
+    Policy,
+    Budget,
     Session,
     Protocol,
     Unknown,
@@ -96,6 +106,10 @@ pub struct LoomError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<ErrorPhase>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
@@ -113,6 +127,8 @@ impl LoomError {
             retryable: kind.default_retryable(),
             retry_after_ms: None,
             provider_code: None,
+            request_id: None,
+            attempts: None,
             phase: None,
             details: None,
         }
@@ -190,6 +206,16 @@ impl LoomError {
 
     pub fn with_provider_code(mut self, code: impl Into<String>) -> Self {
         self.provider_code = Some(code.into());
+        self
+    }
+
+    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
+        self.request_id = Some(request_id.into());
+        self
+    }
+
+    pub fn with_attempts(mut self, attempts: u32) -> Self {
+        self.attempts = Some(attempts);
         self
     }
 

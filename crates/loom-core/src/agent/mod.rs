@@ -481,7 +481,10 @@ impl Agent {
         {
             PreflightOutcome::Cancelled => Err(LoomError::cancel()),
             PreflightOutcome::Abort { error } => Err(error),
-            PreflightOutcome::Result { result } => Ok(result),
+            PreflightOutcome::Result { mut result } => {
+                crate::tool_failure::finalize_preflight_result(&mut result);
+                Ok(result)
+            }
             PreflightOutcome::Execute {
                 tool,
                 call,
@@ -494,6 +497,7 @@ impl Agent {
                     post_delivery,
                     ..
                 } => {
+                    let result = *result;
                     post_delivery.run(&result);
                     Ok(result)
                 }
@@ -531,12 +535,12 @@ impl Agent {
             None => (self.tools.clone(), HashMap::new()),
         };
         let Some(tool) = tools.iter().find(|t| t.name() == tool_name).cloned() else {
-            return Ok(ResumedToolOutcome::Completed {
-                result: ToolResult::error_kind(
-                    ErrorKind::InvalidRequest,
-                    format!("unknown tool: {tool_name}"),
-                ),
-            });
+            let mut result = ToolResult::error_kind(
+                ErrorKind::InvalidRequest,
+                format!("unknown tool: {tool_name}"),
+            );
+            crate::tool_failure::finalize_preflight_result(&mut result);
+            return Ok(ResumedToolOutcome::Completed { result });
         };
         let pre_digest = canonical_arguments_digest(&arguments);
         if let Some(result) = coerce_and_validate(&tool, &tool_name, &mut arguments) {
@@ -636,6 +640,7 @@ impl Agent {
                 effects,
                 post_delivery,
             } => {
+                let result = *result;
                 let effects = *effects;
                 let suspended_req = effects.suspension.clone();
                 let is_suspended = suspended_req.is_some();
@@ -646,6 +651,14 @@ impl Agent {
                         }
                     } else {
                         match result.error_kind_of() {
+                            Some(
+                                ErrorKind::Permission
+                                | ErrorKind::PolicyUnavailable
+                                | ErrorKind::ToolUnavailable
+                                | ErrorKind::ApprovalTimeout
+                                | ErrorKind::UserRejected
+                                | ErrorKind::SuspensionExpired,
+                            ) => OperationOutcomeStatus::Denied,
                             Some(ErrorKind::Cancelled) => OperationOutcomeStatus::Cancelled,
                             Some(ErrorKind::ToolTimeout) => OperationOutcomeStatus::TimedOut,
                             _ => OperationOutcomeStatus::Completed,

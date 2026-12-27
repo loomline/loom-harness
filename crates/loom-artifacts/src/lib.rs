@@ -296,6 +296,7 @@ fn truncate_blocks(blocks: &[ContentBlock], budget: &mut usize) -> Vec<ContentBl
                 content,
                 is_error,
                 synthetic,
+                failure,
             } => {
                 let nested = truncate_blocks(content, budget);
                 out.push(ContentBlock::ToolResult {
@@ -304,6 +305,7 @@ fn truncate_blocks(blocks: &[ContentBlock], budget: &mut usize) -> Vec<ContentBl
                     content: nested,
                     is_error: *is_error,
                     synthetic: *synthetic,
+                    failure: failure.clone(),
                 });
             }
             ContentBlock::Custom { .. } => {
@@ -365,7 +367,9 @@ pub async fn apply_output_budget(
     let ToolResult {
         content: original_content,
         is_error,
+        synthetic,
         error,
+        failure,
         structured_output,
     } = result;
     let total = content_chars(&original_content);
@@ -373,7 +377,9 @@ pub async fn apply_output_budget(
         return ToolResult {
             content: original_content,
             is_error,
+            synthetic,
             error,
+            failure,
             structured_output,
         };
     }
@@ -398,14 +404,18 @@ pub async fn apply_output_budget(
                         ToolResult {
                             content: truncated,
                             is_error,
+                            synthetic,
                             error,
+                            failure,
                             structured_output,
                         }
                     }
                     Err(err) => ToolResult {
                         content: artifact.content,
                         is_error,
+                        synthetic,
                         error,
+                        failure,
                         structured_output: attach_spill_error_metadata(
                             structured_output,
                             &err.to_string(),
@@ -417,7 +427,9 @@ pub async fn apply_output_budget(
                 Err(err) => ToolResult {
                     content: artifact.content,
                     is_error,
+                    synthetic,
                     error,
+                    failure,
                     structured_output: attach_spill_error_metadata(
                         structured_output,
                         &err.to_string(),
@@ -437,7 +449,9 @@ pub async fn apply_output_budget(
             ToolResult {
                 content: truncated,
                 is_error,
+                synthetic,
                 error,
+                failure,
                 structured_output,
             }
         }

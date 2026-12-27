@@ -212,7 +212,9 @@ async fn execute_forwards_remote_name_and_maps_results() {
         ToolResult {
             content: vec![ContentBlock::text("result from server")],
             is_error: false,
+            synthetic: false,
             error: None,
+            failure: None,
             structured_output: None,
         }
     );

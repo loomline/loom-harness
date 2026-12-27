@@ -191,17 +191,60 @@ pub fn redact_json(value: &Value) -> Value {
 /// `key=value` / `key: value` pairs for sensitive keys without pulling in a
 /// regex engine dependency.
 pub fn redact_text(input: &str) -> String {
-    let mut text = redact_scheme_prefix(input, "Bearer ");
+    let mut text = redact_url_userinfo(input);
+    text = redact_scheme_prefix(&text, "Bearer ");
     text = redact_scheme_prefix(&text, "bearer ");
     text = redact_scheme_prefix(&text, "Basic ");
     text = redact_token_prefix(&text, "sk-");
     text = redact_token_prefix(&text, "ghp_");
     text = redact_token_prefix(&text, "gho_");
+    text = redact_token_prefix(&text, "ghs_");
+    text = redact_token_prefix(&text, "glpat-");
+    text = redact_token_prefix(&text, "AKIA");
+    text = redact_token_prefix(&text, "AIza");
     text = redact_token_prefix(&text, "xoxb-");
     text = redact_token_prefix(&text, "xoxp-");
+    text = redact_token_prefix(&text, "xoxs-");
     text = redact_token_prefix(&text, "lease-");
     text = redact_token_prefix(&text, "lease_");
     redact_kv_pairs(&text)
+}
+
+/// Scrub `userinfo@` segments inside URLs (`scheme://user:pass@host`) without
+/// touching `@` characters that appear after the authority delimiter (`/`, `?`,
+/// `#`, whitespace, or punctuation).
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("://") {
+        let authority_start = idx + 3;
+        out.push_str(&rest[..authority_start]);
+        let after = &rest[authority_start..];
+        let authority_end = after
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '/' | '?' | '#' | '"' | '\'' | ',' | ';' | ')' | '}' | ']'
+                    )
+            })
+            .unwrap_or(after.len());
+        let authority = &after[..authority_end];
+        if let Some(at_idx) = authority.rfind('@') {
+            let userinfo = &authority[..at_idx];
+            if !userinfo.is_empty() && userinfo != REDACTED_VALUE {
+                out.push_str(REDACTED_VALUE);
+                out.push_str(&authority[at_idx..]);
+            } else {
+                out.push_str(authority);
+            }
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after[authority_end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_secret_char(ch: char) -> bool {

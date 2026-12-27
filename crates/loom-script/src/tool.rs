@@ -113,7 +113,9 @@ fn convert_table(json: JsonValue) -> Result<ToolResult, String> {
     Ok(ToolResult {
         content: blocks,
         is_error,
+        synthetic: false,
         error,
+        failure: None,
         structured_output,
     })
 }

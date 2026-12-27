@@ -119,7 +119,9 @@ fn oversized_tool_result_message_end_is_wire_bounded() {
         result: ToolResult {
             content: vec![media.clone()],
             is_error: false,
+            synthetic: false,
             error: None,
+            failure: None,
             structured_output: None,
         },
         is_error: false,
@@ -173,7 +175,9 @@ fn oversized_tool_result_message_end_is_wire_bounded() {
     let small_result = preview_result(&ToolResult {
         content: vec![small.clone()],
         is_error: false,
+        synthetic: false,
         error: None,
+        failure: None,
         structured_output: None,
     });
     assert_eq!(small_result.content, vec![small]);
@@ -804,7 +808,9 @@ mod custom_and_structured_tests {
         let result = ToolResult {
             content: blocks.clone(),
             is_error: false,
+            synthetic: false,
             error: None,
+            failure: None,
             structured_output: None,
         };
         let mut translator = translator();
@@ -1002,7 +1008,9 @@ mod custom_and_structured_tests {
                     name: Some(huge_filename),
                 }],
                 is_error: false,
+                synthetic: false,
                 error: None,
+                failure: None,
                 structured_output: None,
             },
             is_error: false,

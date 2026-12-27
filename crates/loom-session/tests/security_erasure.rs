@@ -212,11 +212,13 @@ fn file_session_store_erases_entries_durably_and_preserves_tool_pairing() {
             content,
             is_error,
             synthetic,
+            failure,
         } => {
             assert_eq!(tool_call_id, "call-secret-1");
             assert_eq!(tool_name.as_deref(), Some("read_file"));
             assert!(!is_error);
             assert!(!synthetic, "paired tool result must not become synthetic");
+            assert!(failure.is_none(), "erased tool result must clear failure");
             assert_eq!(
                 content,
                 &vec![ContentBlock::text(REDACTED_CONTENT_PLACEHOLDER)]

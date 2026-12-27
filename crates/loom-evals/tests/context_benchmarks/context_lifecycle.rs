@@ -326,6 +326,7 @@ async fn bench_03_trailing_error_root_cause_preservation_and_fix() {
                 ))],
                 is_error: true,
                 synthetic: false,
+                failure: None,
             }],
         ),
     ];
@@ -344,6 +345,7 @@ async fn bench_03_trailing_error_root_cause_preservation_and_fix() {
                 content: vec![ContentBlock::text("X".repeat(5_000))],
                 is_error: false,
                 synthetic: false,
+                failure: None,
             }],
         ));
     }
@@ -420,6 +422,7 @@ async fn bench_03_trailing_error_root_cause_preservation_and_fix() {
                 ))],
                 is_error: true,
                 synthetic: false,
+                failure: None,
             }],
         ),
     ];

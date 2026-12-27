@@ -69,6 +69,7 @@ fn task_notification_projects_to_s2_and_is_excluded_from_microcompact() {
         }],
         is_error: false,
         synthetic: false,
+        failure: None,
     }]);
     let messages = vec![
         Message::user("user turn 1"),

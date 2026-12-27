@@ -8,8 +8,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::error::ErrorKind;
+use crate::error_records::{FailureOrigin, SideEffectState};
 use crate::execution::sha256_hex;
-use crate::message::{ContentBlock, Message, MessageProvenance, Role, StopReason};
+use crate::message::{ContentBlock, Message, MessageProvenance, Role, StopReason, ToolResult};
 use crate::provider::EphemeralItemMeta;
 
 const INTERRUPTED_TOOL_RESULT_MESSAGE: &str =
@@ -36,12 +38,12 @@ fn has_tool_result_block(message: &Message) -> bool {
 }
 
 fn synthetic_interrupted_result(id: &str, name: &str) -> ContentBlock {
-    ContentBlock::synthetic_tool_result(
-        id,
-        Some(name.to_string()),
-        vec![ContentBlock::text(INTERRUPTED_TOOL_RESULT_MESSAGE)],
-        true,
-    )
+    let result =
+        ToolResult::synthetic_error_kind(ErrorKind::Internal, INTERRUPTED_TOOL_RESULT_MESSAGE)
+            .with_origin(FailureOrigin::Harness)
+            .with_side_effect(SideEffectState::Unknown)
+            .with_hint("outcome unknown; verify current state before retrying");
+    ContentBlock::from_tool_result(id, Some(name.to_string()), &result)
 }
 
 fn relocated_user_message(

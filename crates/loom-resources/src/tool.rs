@@ -352,7 +352,9 @@ impl Tool for SkillTool {
         ToolResult {
             content: result_content,
             is_error: false,
+            synthetic: false,
             error: None,
+            failure: None,
             structured_output: None,
         }
     }

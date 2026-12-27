@@ -126,7 +126,9 @@ impl Hook for SecondaryConformanceHook {
                 let replaced = ToolResult {
                     content: vec![ContentBlock::text("sanitized")],
                     is_error: false,
+                    synthetic: false,
                     error: None,
+                    failure: None,
                     structured_output: None,
                 };
                 *result = replaced.clone();
@@ -289,7 +291,9 @@ impl Middleware for SecondaryConformanceMiddleware {
             "mw_short_circuit" => ToolResult {
                 content: vec![ContentBlock::text("cached-result")],
                 is_error: false,
+                synthetic: false,
                 error: None,
+                failure: None,
                 structured_output: None,
             },
             "mw_error" => {

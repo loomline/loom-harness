@@ -523,7 +523,9 @@ fn renderer_tool_end_error_and_empty_output() {
         result: ToolResult {
             content: vec![],
             is_error: false,
+            synthetic: false,
             error: None,
+            failure: None,
             structured_output: None,
         },
         is_error: false,

@@ -230,7 +230,7 @@ pub(crate) fn apply_tool_rewrite(
 
 pub(crate) enum AfterToolOutcome {
     Continue,
-    Replace(ToolResult),
+    Replace(Box<ToolResult>),
     Block(String),
 }
 
@@ -253,7 +253,9 @@ pub(crate) fn parse_after_tool_reply(
             })?;
         return match action {
             ToolResultAction::Continue => Ok(AfterToolOutcome::Continue),
-            ToolResultAction::Replace(replacement) => Ok(AfterToolOutcome::Replace(replacement)),
+            ToolResultAction::Replace(replacement) => {
+                Ok(AfterToolOutcome::Replace(Box::new(replacement)))
+            }
             ToolResultAction::Block { reason } => Ok(AfterToolOutcome::Block(reason)),
         };
     }
@@ -266,7 +268,7 @@ pub(crate) fn parse_after_tool_reply(
                 if let Some(value) = map.get("result") {
                     let parsed = serde_json::from_value(value.clone())
                         .map_err(|e| hook.fail(entry, format!("invalid `result`: {e}")))?;
-                    return Ok(AfterToolOutcome::Replace(parsed));
+                    return Ok(AfterToolOutcome::Replace(Box::new(parsed)));
                 }
                 return Ok(AfterToolOutcome::Continue);
             }
@@ -289,7 +291,7 @@ pub(crate) fn parse_after_tool_reply(
         if let Some(structured) = target.get("structured_output").filter(|v| !v.is_null()) {
             res.structured_output = Some(structured.clone());
         }
-        return Ok(AfterToolOutcome::Replace(res));
+        return Ok(AfterToolOutcome::Replace(Box::new(res)));
     }
     let mut updated = current.clone();
     if let Some(content) = target.get("content") {
@@ -319,7 +321,7 @@ pub(crate) fn parse_after_tool_reply(
             .filter(|v| !v.is_null())
             .cloned();
     }
-    Ok(AfterToolOutcome::Replace(updated))
+    Ok(AfterToolOutcome::Replace(Box::new(updated)))
 }
 
 pub(crate) fn parse_request_context_reply(

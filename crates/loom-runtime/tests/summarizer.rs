@@ -284,6 +284,7 @@ fn render_transcript_formats_blocks_and_truncates_tool_results() {
         content: vec![ContentBlock::text(long)],
         is_error: false,
         synthetic: false,
+        failure: None,
     };
     let media = ContentBlock::Media {
         kind: MediaKind::Image,
@@ -331,6 +332,7 @@ fn render_transcript_formats_blocks_and_truncates_tool_results() {
         content: vec![ContentBlock::text("boom")],
         is_error: true,
         synthetic: false,
+        failure: None,
     };
     let rendered = render_transcript(&[Message::tool_results(vec![error_result])]);
     assert!(rendered.contains("tool_result call-2 [error]: boom"));
@@ -386,6 +388,7 @@ fn render_transcript_preserves_error_tails_handles_and_media_artifact_refs() {
         content: vec![ContentBlock::text(error_output)],
         is_error: true,
         synthetic: false,
+        failure: None,
     };
 
     // Oversized normal tool result (> 2,000 chars) with head, tail, middle handle, and nested media ref.
@@ -411,6 +414,7 @@ fn render_transcript_preserves_error_tails_handles_and_media_artifact_refs() {
         content: vec![ContentBlock::text(normal_output), nested_media],
         is_error: false,
         synthetic: false,
+        failure: None,
     };
 
     let top_media = ContentBlock::Media {

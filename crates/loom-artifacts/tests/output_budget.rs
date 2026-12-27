@@ -164,7 +164,9 @@ fn truncation_spans_blocks_head_first_and_drops_trailing_text() {
             ContentBlock::text("ignored"),
         ],
         is_error: false,
+        synthetic: false,
         error: None,
+        failure: None,
         structured_output: None,
     };
     let out = block_on(apply_output_budget(result, "c1", "echo", 5, None));
@@ -351,7 +353,9 @@ fn store_error_preserves_non_object_structured_output_and_mixed_content_blocks()
             custom,
         ],
         is_error: false,
+        synthetic: false,
         error: None,
+        failure: None,
         structured_output: Some(json!([1, 2, 3])),
     };
 
@@ -398,7 +402,9 @@ fn nested_tool_result_truncates_recursively() {
             ContentBlock::text("trailing"),
         ],
         is_error: false,
+        synthetic: false,
         error: None,
+        failure: None,
         structured_output: None,
     };
     let out = block_on(apply_output_budget(result, "c1", "outer", 5, None));
@@ -444,7 +450,9 @@ fn custom_blocks_are_kept_and_count_toward_budget() {
             ContentBlock::text("0123456789"),
         ],
         is_error: false,
+        synthetic: false,
         error: None,
+        failure: None,
         structured_output: None,
     };
     // "citation" = 8 chars + `{"a":1}` = 7 chars => 15 chars consumed.
@@ -467,7 +475,9 @@ fn single_custom_over_budget_is_dropped_with_accurate_note() {
     let result = ToolResult {
         content: vec![ContentBlock::custom("citation", json!({"a": 1}))],
         is_error: false,
+        synthetic: false,
         error: None,
+        failure: None,
         structured_output: None,
     };
     let out = block_on(apply_output_budget(
@@ -502,7 +512,9 @@ fn oversized_custom_dropped_in_mixed_blocks_keeps_retained_chars_within_budget()
             ContentBlock::text("0123456789"),
         ],
         is_error: false,
+        synthetic: false,
         error: None,
+        failure: None,
         structured_output: None,
     };
     let out = block_on(apply_output_budget(result, "c1", "mixed", 10, None));
@@ -525,7 +537,9 @@ fn custom_at_cap_is_unchanged_without_artifact() {
             ContentBlock::custom("citation", json!({"a": 1})),
         ],
         is_error: false,
+        synthetic: false,
         error: None,
+        failure: None,
         structured_output: None,
     };
     // "abc" = 3 chars + custom 15 chars => exactly the 18-char cap.
@@ -556,7 +570,9 @@ fn nested_oversized_custom_block_is_dropped_and_counted() {
             ),
         ],
         is_error: false,
+        synthetic: false,
         error: None,
+        failure: None,
         structured_output: None,
     };
     let out = block_on(apply_output_budget(result, "c1", "outer", 10, None));
@@ -720,7 +736,9 @@ fn blob_store_roundtrip_preserves_media_error_and_sha256() {
     let original = ToolResult {
         content: vec![ContentBlock::text("0123456789"), media.clone()],
         is_error: true,
+        synthetic: false,
         error: Some(original_error.clone()),
+        failure: None,
         structured_output: None,
     };
     let out = block_on(apply_output_budget(
@@ -777,7 +795,9 @@ fn media_only_result_is_free_under_budget() {
     let original = ToolResult {
         content: vec![media.clone()],
         is_error: false,
+        synthetic: false,
         error: None,
+        failure: None,
         structured_output: None,
     };
     let out = block_on(apply_output_budget(

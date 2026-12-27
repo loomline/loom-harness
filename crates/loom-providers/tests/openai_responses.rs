@@ -90,6 +90,7 @@ fn responses_request_mapping_full() {
                 content: vec![ContentBlock::text("contents")],
                 is_error: false,
                 synthetic: false,
+                failure: None,
             },
             ContentBlock::ToolResult {
                 tool_call_id: "call_2".into(),
@@ -97,6 +98,7 @@ fn responses_request_mapping_full() {
                 content: vec![ContentBlock::text("a.rs"), ContentBlock::text("b.rs")],
                 is_error: false,
                 synthetic: false,
+                failure: None,
             },
         ]),
         // Tool message with no ToolResult blocks is skipped.
@@ -289,6 +291,7 @@ fn responses_tool_result_with_nested_image_uses_content_parts() {
             ],
             is_error: false,
             synthetic: false,
+            failure: None,
         }]),
     ]);
     let body = build_openai_responses_request(&req).unwrap();

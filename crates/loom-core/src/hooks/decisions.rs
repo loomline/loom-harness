@@ -43,6 +43,7 @@ pub enum ToolGate {
 }
 
 /// Outcome of a post-call `tool.after` hook for a single tool result.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ToolResultAction {

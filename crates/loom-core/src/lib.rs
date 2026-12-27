@@ -9,6 +9,7 @@ pub mod artifact;
 mod assistant;
 pub mod cancellation;
 pub mod error;
+mod error_records;
 pub mod event;
 pub mod execution;
 mod guard;
@@ -30,6 +31,7 @@ pub mod streaming_json;
 pub mod tool;
 mod tool_batch;
 mod tool_exec;
+mod tool_failure;
 pub mod tool_validate;
 pub mod toolkit;
 mod toolkit_migrate;
@@ -41,6 +43,10 @@ pub use agent::{
 pub use artifact::ArtifactRef;
 pub use cancellation::CancellationToken;
 pub use error::{ErrorInfo, ErrorKind, ErrorPhase, LoomError};
+pub use error_records::{
+    ErrorDisposition, ErrorVisibility, FailureOrigin, FailureRecord, MAX_FAILURE_HINT_CHARS,
+    MAX_FAILURE_MESSAGE_CHARS, SideEffectState, ToolFailure,
+};
 pub use event::{
     AgentEndReason, AgentEvent, CompactionOutcome, CompactionTrigger, MessageDelta, ModelEvent,
     RetryOutcome,
@@ -109,7 +115,7 @@ pub use provider::{
     EphemeralItemMeta, ModelParams, ModelProvider, ModelRequest, ModelStream, ThinkingConfig,
     ToolChoice,
 };
-pub use retry::{RetryConfig, RetryMiddleware, backoff_delay};
+pub use retry::{RetryConfig, RetryMiddleware, backoff_delay, retry_with_backoff};
 pub use run::{RunHandle, SteerHandle};
 pub use streaming_json::{StreamingJsonParser, parse_partial_json};
 pub use tool::{

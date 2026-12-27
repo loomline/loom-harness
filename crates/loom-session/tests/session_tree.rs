@@ -246,6 +246,7 @@ fn tree_labels_tool_results_thinking_and_prompt_snapshots() {
                 }],
                 is_error: false,
                 synthetic: false,
+                failure: None,
             },
             loom_core::ContentBlock::ToolResult {
                 tool_call_id: "call-2".into(),
@@ -253,6 +254,7 @@ fn tree_labels_tool_results_thinking_and_prompt_snapshots() {
                 content: Vec::new(),
                 is_error: true,
                 synthetic: false,
+                failure: None,
             },
         ],
     );

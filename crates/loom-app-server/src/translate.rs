@@ -472,7 +472,9 @@ fn preview_result(result: &ToolResult) -> ToolResult {
     ToolResult {
         content,
         is_error: result.is_error,
+        synthetic: result.synthetic,
         error: result.error.clone(),
+        failure: result.failure.clone(),
         structured_output,
     }
 }
@@ -541,6 +543,7 @@ fn preview_blocks_budgeted(
                 content,
                 is_error,
                 synthetic,
+                failure,
             } => {
                 let bounded_id =
                     truncate_utf8_prefix(tool_call_id, MAX_PREVIEW_META_BYTES).to_string();
@@ -553,6 +556,7 @@ fn preview_blocks_budgeted(
                     content: Vec::new(),
                     is_error: *is_error,
                     synthetic: *synthetic,
+                    failure: failure.clone(),
                 };
                 let meta_len = json_serialized_len(&shell);
                 if meta_len > *remaining {
@@ -570,6 +574,7 @@ fn preview_blocks_budgeted(
                     content: nested,
                     is_error: *is_error,
                     synthetic: *synthetic,
+                    failure: failure.clone(),
                 });
             }
             ContentBlock::Media {

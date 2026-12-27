@@ -22,6 +22,7 @@ use crate::permission::{PermissionBroker, PermissionDecision, PermissionRequest}
 use crate::tool::{
     ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolOrigin, ToolUpdateSender,
 };
+use crate::tool_failure::finalize_body_result;
 use crate::tool_validate::validate_tool_arguments;
 
 /// Owned snapshot of everything a tool call needs so concurrent calls can each
@@ -43,7 +44,7 @@ pub(crate) struct ToolExec {
 
 pub(crate) enum ToolOutcome {
     Done {
-        result: ToolResult,
+        result: Box<ToolResult>,
         effects: Box<ExecutionEffects>,
         post_delivery: PostDeliveryCallbacks,
     },
@@ -598,12 +599,12 @@ async fn execute_tool_call_inner(
     let timeout = match guard_sync(ErrorPhase::Tool, "tool timeout", || tool.timeout()) {
         Ok(timeout) => timeout,
         Err(error) => {
+            let mut result =
+                ToolResult::with_error(error.clone(), format!("tool metadata error: {error}"));
+            finalize_body_result(&mut result, false, false, &ToolAnnotations::default());
             cancel_guard.disarm();
             return ToolOutcome::Done {
-                result: ToolResult::with_error(
-                    error.clone(),
-                    format!("tool metadata error: {error}"),
-                ),
+                result: Box::new(result),
                 effects: Box::default(),
                 post_delivery: PostDeliveryCallbacks::default(),
             };
@@ -784,6 +785,14 @@ async fn execute_tool_call_inner(
         return ToolOutcome::Cancelled;
     }
 
+    let entered_body = (finished && body_ran) || (!finished && !cancelled_before_body);
+    let read_only_meta = || {
+        let is_read_only =
+            guard_sync(ErrorPhase::Tool, "tool read-only", || tool.is_read_only()).unwrap_or(false);
+        let annotations = guard_sync(ErrorPhase::Tool, "tool annotations", || tool.annotations())
+            .unwrap_or_default();
+        (is_read_only, annotations)
+    };
     let is_suspended = finished && body_ran && op_ctx.collector().has_suspension();
     let mut after_hook_ok = true;
     if finished && body_ran && !is_suspended {
@@ -796,12 +805,13 @@ async fn execute_tool_call_inner(
             Ok(payload) => payload,
             Err(error) => {
                 op_ctx.discard_effects();
+                let mut result =
+                    ToolResult::with_error(error.clone(), format!("tool metadata error: {error}"));
+                let (ro, ann) = read_only_meta();
+                finalize_body_result(&mut result, true, ro, &ann);
                 cancel_guard.disarm();
                 return ToolOutcome::Done {
-                    result: ToolResult::with_error(
-                        error.clone(),
-                        format!("tool metadata error: {error}"),
-                    ),
+                    result: Box::new(result),
                     effects: Box::default(),
                     post_delivery: PostDeliveryCallbacks::default(),
                 };
@@ -855,12 +865,15 @@ async fn execute_tool_call_inner(
                 }
                 tool_cancel.cancel();
                 let d = timeout.unwrap_or_default();
+                let mut result = ToolResult::error_kind(
+                    ErrorKind::ToolTimeout,
+                    format!("tool timed out after {}s", d.as_secs_f64()),
+                );
+                let (ro, ann) = read_only_meta();
+                finalize_body_result(&mut result, true, ro, &ann);
                 cancel_guard.disarm();
                 return ToolOutcome::Done {
-                    result: ToolResult::error_kind(
-                        ErrorKind::ToolTimeout,
-                        format!("tool timed out after {}s", d.as_secs_f64()),
-                    ),
+                    result: Box::new(result),
                     effects: Box::default(),
                     post_delivery: PostDeliveryCallbacks::default(),
                 };
@@ -897,9 +910,13 @@ async fn execute_tool_call_inner(
         effects.suspension = Some(stamped);
     }
 
+    if result.is_error {
+        let (ro, ann) = read_only_meta();
+        finalize_body_result(&mut result, entered_body, ro, &ann);
+    }
     cancel_guard.disarm();
     ToolOutcome::Done {
-        result,
+        result: Box::new(result),
         effects: Box::new(effects),
         post_delivery,
     }

@@ -790,11 +790,10 @@ impl SubagentHost {
                                 }));
                             }
                             if result_ids.insert(tool_call_id.clone()) {
-                                tool_results.push(ContentBlock::tool_result(
+                                tool_results.push(ContentBlock::from_tool_result(
                                     tool_call_id.clone(),
                                     Some(tool_name.clone()),
-                                    result.content.clone(),
-                                    *is_error,
+                                    result,
                                 ));
                             }
                         }
@@ -851,24 +850,46 @@ impl SubagentHost {
                 },
             )?;
         }
-        let synthetic_reason = match end_reason {
-            Some(AgentEndReason::Cancelled) => "tool call cancelled",
-            Some(AgentEndReason::Error) => "tool call aborted: agent run ended with error",
-            Some(AgentEndReason::MaxTurns) => "tool call not completed: maximum turns reached",
-            Some(AgentEndReason::Suspended) => "tool call suspended awaiting resolution",
-            Some(AgentEndReason::Completed) | None => "tool call ended without a result",
+        let synthetic_result = match end_reason {
+            Some(AgentEndReason::Cancelled) => loom_core::ToolResult::synthetic_error_kind(
+                ErrorKind::Cancelled,
+                "tool call cancelled",
+            )
+            .with_origin(loom_core::FailureOrigin::Harness)
+            .with_side_effect(loom_core::SideEffectState::Unknown)
+            .with_hint("outcome unknown; verify current state before retrying"),
+            Some(AgentEndReason::Error) => loom_core::ToolResult::synthetic_error_kind(
+                ErrorKind::Internal,
+                "tool call aborted: agent run ended with error",
+            )
+            .with_origin(loom_core::FailureOrigin::Harness)
+            .with_side_effect(loom_core::SideEffectState::Unknown)
+            .with_hint("outcome unknown; verify current state before retrying"),
+            Some(AgentEndReason::MaxTurns) => loom_core::ToolResult::synthetic_error_kind(
+                ErrorKind::BudgetExhausted,
+                "tool call not completed: maximum turns reached",
+            )
+            .with_origin(loom_core::FailureOrigin::Harness)
+            .with_side_effect(loom_core::SideEffectState::Unknown)
+            .with_hint("outcome unknown; verify current state before retrying"),
+            Some(AgentEndReason::Suspended) => loom_core::ToolResult::synthetic_error_kind(
+                ErrorKind::Conflict,
+                "tool call suspended awaiting resolution",
+            )
+            .with_origin(loom_core::FailureOrigin::Harness)
+            .with_side_effect(loom_core::SideEffectState::NotStarted),
+            Some(AgentEndReason::Completed) | None => loom_core::ToolResult::synthetic_error_kind(
+                ErrorKind::Internal,
+                "tool call ended without a result",
+            )
+            .with_origin(loom_core::FailureOrigin::Harness)
+            .with_side_effect(loom_core::SideEffectState::Unknown)
+            .with_hint("outcome unknown; verify current state before retrying"),
         };
         let synthetic: Vec<ContentBlock> = pending_calls
             .into_iter()
             .filter(|(id, _)| !result_ids.contains(id))
-            .map(|(id, name)| {
-                ContentBlock::tool_result(
-                    id,
-                    Some(name),
-                    vec![ContentBlock::text(synthetic_reason)],
-                    true,
-                )
-            })
+            .map(|(id, name)| ContentBlock::from_tool_result(id, Some(name), &synthetic_result))
             .collect();
         if !synthetic.is_empty() {
             append_child_entry(

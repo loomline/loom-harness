@@ -71,6 +71,7 @@ fn anthropic_request_mapping_full() {
                 content: vec![ContentBlock::text("file contents")],
                 is_error: false,
                 synthetic: false,
+                failure: None,
             },
             ContentBlock::ToolResult {
                 tool_call_id: "call_2".into(),
@@ -83,6 +84,7 @@ fn anthropic_request_mapping_full() {
                 ],
                 is_error: true,
                 synthetic: false,
+                failure: None,
             },
         ]),
         Message::user("steered follow-up"),
@@ -334,6 +336,7 @@ fn openai_request_mapping_full() {
                 content: vec![ContentBlock::text("contents")],
                 is_error: false,
                 synthetic: false,
+                failure: None,
             },
             ContentBlock::ToolResult {
                 tool_call_id: "call_2".into(),
@@ -341,6 +344,7 @@ fn openai_request_mapping_full() {
                 content: vec![ContentBlock::text("a.rs"), ContentBlock::text("b.rs")],
                 is_error: false,
                 synthetic: false,
+                failure: None,
             },
         ]),
         // Tool message with no ToolResult blocks is skipped.
@@ -534,6 +538,7 @@ fn anthropic_hint_renders_as_text_and_custom_is_skipped() {
             ],
             is_error: false,
             synthetic: false,
+            failure: None,
         }]),
     ];
     let body = build_anthropic_messages_request(&request(messages, vec![], ModelParams::default()))
@@ -601,6 +606,7 @@ fn openai_system_prepended_legacy_system_ignored_hint_text_and_custom_skipped() 
             ],
             is_error: false,
             synthetic: false,
+            failure: None,
         }]),
     ];
     let body = build_openai_chat_request(&request_with_system(
@@ -734,6 +740,7 @@ fn openai_request_replays_thinking_in_its_stream_reasoning_field() {
             content: vec![ContentBlock::text("ok")],
             is_error: false,
             synthetic: false,
+            failure: None,
         }]),
         Message::assistant(vec![
             ContentBlock::Thinking {

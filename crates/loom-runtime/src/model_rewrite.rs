@@ -975,6 +975,7 @@ fn classify_blocks_diff(orig: &[ContentBlock], curr: &[ContentBlock]) -> Message
                     content: content_a,
                     is_error: err_a,
                     synthetic: synth_a,
+                    failure: fail_a,
                 },
                 ContentBlock::ToolResult {
                     tool_call_id: id_b,
@@ -982,9 +983,15 @@ fn classify_blocks_diff(orig: &[ContentBlock], curr: &[ContentBlock]) -> Message
                     content: content_b,
                     is_error: err_b,
                     synthetic: synth_b,
+                    failure: fail_b,
                 },
             ) => {
-                if id_a != id_b || name_a != name_b || err_a != err_b || synth_a != synth_b {
+                if id_a != id_b
+                    || name_a != name_b
+                    || err_a != err_b
+                    || synth_a != synth_b
+                    || fail_a != fail_b
+                {
                     semantic = true;
                 }
                 match classify_blocks_diff(content_a, content_b) {

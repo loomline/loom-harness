@@ -4,10 +4,108 @@ use async_trait::async_trait;
 use futures::future::Either;
 use futures::{FutureExt, StreamExt};
 
-use crate::error::LoomError;
+use crate::cancellation::CancellationToken;
+use crate::error::{ErrorPhase, LoomError};
+use crate::error_records::redact_and_truncate;
 use crate::event::{CompactionOutcome, ModelEvent, RetryOutcome};
 use crate::middleware::{Middleware, MiddlewarePoint, ModelCallNext};
 use crate::provider::{ModelRequest, ModelStream};
+
+const MAX_INTERRUPTED_ERROR_MESSAGE_CHARS: usize = 500;
+const MAX_INTERRUPTED_ERROR_CODE_CHARS: usize = 120;
+const MAX_INTERRUPTED_ERROR_REQUEST_ID_CHARS: usize = 240;
+
+fn cancelled_with_interrupted_error(err: &LoomError, attempts: u32) -> LoomError {
+    let mut interrupted = serde_json::Map::new();
+    interrupted.insert(
+        "kind".to_string(),
+        serde_json::to_value(err.kind).unwrap_or(serde_json::Value::Null),
+    );
+    if let Some(code) = err.provider_code.as_deref() {
+        interrupted.insert(
+            "provider_code".to_string(),
+            serde_json::Value::String(redact_and_truncate(code, MAX_INTERRUPTED_ERROR_CODE_CHARS)),
+        );
+    }
+    if let Some(request_id) = err.request_id.as_deref() {
+        interrupted.insert(
+            "request_id".to_string(),
+            serde_json::Value::String(redact_and_truncate(
+                request_id,
+                MAX_INTERRUPTED_ERROR_REQUEST_ID_CHARS,
+            )),
+        );
+    }
+    interrupted.insert(
+        "message".to_string(),
+        serde_json::Value::String(redact_and_truncate(
+            &err.message,
+            MAX_INTERRUPTED_ERROR_MESSAGE_CHARS,
+        )),
+    );
+    LoomError::cancel()
+        .with_attempts(attempts)
+        .with_details(serde_json::json!({ "interrupted_error": interrupted }))
+}
+
+/// Retry an async fallible operation using [`RetryConfig`] and
+/// [`backoff_delay`], aborting promptly when `cancel` fires.
+///
+/// The closure receives the 0-based attempt index. Only errors with
+/// `retryable == true` are retried; terminal errors carry `attempts` set to
+/// the total number of attempts performed.
+pub async fn retry_with_backoff<F, Fut, T>(
+    config: &RetryConfig,
+    cancel: &CancellationToken,
+    mut op: F,
+) -> Result<T, LoomError>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<T, LoomError>>,
+{
+    let mut attempt: u32 = 0;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel().with_attempts(attempt));
+        }
+        let outcome = {
+            let fut = op(attempt);
+            futures::pin_mut!(fut);
+            let cancel_fut = cancel.cancelled();
+            futures::pin_mut!(cancel_fut);
+            match futures::future::select(fut, cancel_fut).await {
+                Either::Left((result, _)) => result,
+                Either::Right(_) => return Err(LoomError::cancel().with_attempts(attempt + 1)),
+            }
+        };
+        match outcome {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    return Err(cancelled_with_interrupted_error(&err, attempt + 1));
+                }
+                if err.retryable && attempt < config.max_retries {
+                    attempt += 1;
+                    let retry_after = err.retry_after_ms.map(Duration::from_millis);
+                    let delay = backoff_delay(config, attempt, retry_after);
+                    // Poll cancellation first so a zero delay cannot beat a
+                    // cancelled token.
+                    let cancel_fut = cancel.cancelled();
+                    futures::pin_mut!(cancel_fut);
+                    let sleep = futures_timer::Delay::new(delay);
+                    futures::pin_mut!(sleep);
+                    match futures::future::select(cancel_fut, sleep).await {
+                        Either::Left(_) => {
+                            return Err(cancelled_with_interrupted_error(&err, attempt));
+                        }
+                        Either::Right(_) => continue,
+                    }
+                }
+                return Err(err.with_attempts(attempt + 1));
+            }
+        }
+    }
+}
 
 /// Retry policy for model calls: the single owner of retry decisions in the
 /// harness so providers only classify errors and never retry internally.
@@ -313,37 +411,69 @@ impl Middleware for RetryMiddleware {
                                     outcome: RetryOutcome::Cancelled,
                                 };
                             }
-                            yield ModelEvent::Error(LoomError::cancel());
+                            yield ModelEvent::Error(LoomError::cancel().with_attempts(attempt + 1));
                             break;
-                        }
-                        if !attempt_replaced_context
-                            && let Some(messages) = latest_context_replaced.take()
-                        {
-                            yield ModelEvent::ContextReplaced { messages };
-                        }
-                        for event in leading {
-                            yield event;
                         }
                         if attempt_replaced_context {
                             // Compaction ended the inner stream cleanly after
                             // emitting `ContextReplaced` so `Agent` can
                             // re-project. Close any open retry notice without
                             // synthesizing an empty-stream error.
+                            for event in leading {
+                                yield event;
+                            }
                             if attempt > 0 {
                                 yield ModelEvent::RetryEnd {
                                     attempt,
                                     outcome: RetryOutcome::Succeeded,
                                 };
                             }
-                        } else if attempt > 0 {
+                            break;
+                        }
+                        let empty_err = LoomError::provider("model stream ended without events")
+                            .with_phase(ErrorPhase::Stream)
+                            .with_attempts(attempt + 1);
+                        if attempt < max_retries {
+                            attempt += 1;
+                            let delay = backoff_delay(&config, attempt, None);
+                            let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                            yield ModelEvent::RetryStart {
+                                attempt,
+                                delay_ms,
+                                reason: empty_err.clone(),
+                            };
+                            let cancel_fut = cancel.cancelled();
+                            futures::pin_mut!(cancel_fut);
+                            let sleep = futures_timer::Delay::new(delay);
+                            futures::pin_mut!(sleep);
+                            match futures::future::select(cancel_fut, sleep).await {
+                                Either::Left(_) => {
+                                    yield ModelEvent::RetryEnd {
+                                        attempt,
+                                        outcome: RetryOutcome::Cancelled,
+                                    };
+                                    yield ModelEvent::Error(cancelled_with_interrupted_error(
+                                        &empty_err,
+                                        attempt,
+                                    ));
+                                    break;
+                                }
+                                Either::Right(_) => continue,
+                            }
+                        }
+                        if let Some(messages) = latest_context_replaced.take() {
+                            yield ModelEvent::ContextReplaced { messages };
+                        }
+                        for event in leading {
+                            yield event;
+                        }
+                        if attempt > 0 {
                             yield ModelEvent::RetryEnd {
                                 attempt,
                                 outcome: RetryOutcome::Exhausted,
                             };
-                            yield ModelEvent::Error(LoomError::provider(
-                                "model stream ended without events",
-                            ));
                         }
+                        yield ModelEvent::Error(empty_err);
                         break;
                     };
                     match first {
@@ -368,7 +498,10 @@ impl Middleware for RetryMiddleware {
                                         outcome: RetryOutcome::Cancelled,
                                     };
                                 }
-                                yield ModelEvent::Error(LoomError::cancel());
+                                yield ModelEvent::Error(cancelled_with_interrupted_error(
+                                    &err,
+                                    attempt + 1,
+                                ));
                                 break;
                             }
                             let can_retry = err.retryable && attempt < max_retries;
@@ -395,7 +528,10 @@ impl Middleware for RetryMiddleware {
                                             attempt,
                                             outcome: RetryOutcome::Cancelled,
                                         };
-                                        yield ModelEvent::Error(LoomError::cancel());
+                                        yield ModelEvent::Error(cancelled_with_interrupted_error(
+                                            &err,
+                                            attempt,
+                                        ));
                                         break;
                                     }
                                     Either::Right(_) => continue,
@@ -415,7 +551,7 @@ impl Middleware for RetryMiddleware {
                                     outcome: RetryOutcome::Exhausted,
                                 };
                             }
-                            yield ModelEvent::Error(err);
+                            yield ModelEvent::Error(err.with_attempts(attempt + 1));
                             break;
                         }
                         other => {

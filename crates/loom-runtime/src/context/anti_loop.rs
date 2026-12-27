@@ -170,6 +170,7 @@ fn detect_loop(messages: &[Message], config: AntiLoopConfig) -> Option<ContextIt
                     content,
                     is_error,
                     synthetic,
+                    ..
                 } => {
                     if *synthetic {
                         continue;

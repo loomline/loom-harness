@@ -163,6 +163,7 @@ fn truncate_blocks(blocks: &[ContentBlock], max_chars: usize) -> Vec<ContentBloc
                 content,
                 is_error,
                 synthetic,
+                failure,
             } => {
                 let content = if count_text_chars(content) > max_chars {
                     let mut text = String::new();
@@ -198,6 +199,7 @@ fn truncate_blocks(blocks: &[ContentBlock], max_chars: usize) -> Vec<ContentBloc
                     content,
                     is_error: *is_error,
                     synthetic: *synthetic,
+                    failure: failure.clone(),
                 }
             }
             other => other.clone(),
@@ -390,6 +392,7 @@ where
                 content,
                 is_error,
                 synthetic,
+                failure,
             } => {
                 if (config.protect_errors && *is_error)
                     || contains_media(content)
@@ -424,6 +427,7 @@ where
                     }],
                     is_error: *is_error,
                     synthetic: *synthetic,
+                    failure: failure.clone(),
                 }
             }
             other => other.clone(),

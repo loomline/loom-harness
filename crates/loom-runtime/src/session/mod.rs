@@ -28,6 +28,7 @@ pub mod steer;
 pub(crate) mod tool_control;
 pub mod turn;
 mod turn_helpers;
+mod turn_reconcile;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

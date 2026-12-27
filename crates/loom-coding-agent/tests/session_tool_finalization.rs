@@ -93,7 +93,7 @@ async fn cancelled_turn_persists_results_for_every_pending_tool_call() {
         .collect();
     assert_eq!(call_ids, vec!["call_a", "call_b"]);
 
-    let result_ids: Vec<(&str, bool)> = projected
+    let result_ids: Vec<(&str, bool, bool, bool)> = projected
         .iter()
         .filter(|message| message.role == Role::Tool)
         .flat_map(|message| message.content.iter())
@@ -101,15 +101,22 @@ async fn cancelled_turn_persists_results_for_every_pending_tool_call() {
             ContentBlock::ToolResult {
                 tool_call_id,
                 is_error,
+                synthetic,
+                failure,
                 ..
-            } => Some((tool_call_id.as_str(), *is_error)),
+            } => Some((
+                tool_call_id.as_str(),
+                *is_error,
+                *synthetic,
+                failure.is_some(),
+            )),
             _ => None,
         })
         .collect();
     assert_eq!(
         result_ids,
-        vec![("call_a", true), ("call_b", true)],
-        "every assistant tool call must be followed by a persisted tool result"
+        vec![("call_a", true, true, true), ("call_b", true, true, true)],
+        "every cancelled assistant tool call must persist a synthetic tool result with failure metadata"
     );
 
     // A subsequent turn must send a provider-valid transcript containing a

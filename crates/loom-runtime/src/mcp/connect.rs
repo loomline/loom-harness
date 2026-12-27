@@ -112,7 +112,9 @@ impl Tool for McpResourceTool {
             Ok(content) => ToolResult {
                 content,
                 is_error: false,
+                synthetic: false,
                 error: None,
+                failure: None,
                 structured_output: None,
             },
             Err(error) => ToolResult::with_error(error.clone(), format!("mcp tool error: {error}")),

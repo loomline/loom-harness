@@ -516,6 +516,7 @@ mod tests {
                 content: vec![ContentBlock::text("ROOT_CAUSE: disk full")],
                 is_error: true,
                 synthetic: false,
+                failure: None,
             }],
         );
         let r0 = req_with(
@@ -594,6 +595,7 @@ mod tests {
                 content: vec![ContentBlock::text("interrupted")],
                 is_error: true,
                 synthetic: true,
+                failure: None,
             }],
         );
         let req = req_with("sys", vec![synth_err], vec![]);

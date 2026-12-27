@@ -248,10 +248,31 @@ async fn unrelated_user_turn_abandons_pending_suspension_with_paired_error_resul
     );
     let loaded = env.store.load(session.session_id()).unwrap();
     assert!(pending_suspensions(&loaded).unwrap().is_empty());
-    let results = count_tool_results(&loaded.project().unwrap(), "call-ab");
+    let projected = loaded.project().unwrap();
+    let results = count_tool_results(&projected, "call-ab");
     assert_eq!(results.len(), 1);
     assert!(results[0].0);
     assert!(results[0].1.contains("abandoned"));
+    let abandoned_block = projected
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .find_map(|b| match b {
+            ContentBlock::ToolResult {
+                tool_call_id,
+                synthetic,
+                failure,
+                ..
+            } if tool_call_id == "call-ab" => Some((*synthetic, failure.clone())),
+            _ => None,
+        })
+        .expect("abandoned tool result block");
+    assert!(abandoned_block.0, "abandoned placeholder must be synthetic");
+    let ab_failure = abandoned_block.1.expect("abandoned failure metadata");
+    assert_eq!(ab_failure.kind, loom_core::ErrorKind::SuspensionExpired);
+    assert_eq!(
+        ab_failure.side_effect,
+        loom_core::SideEffectState::NotStarted
+    );
 }
 
 #[tokio::test]
@@ -301,10 +322,31 @@ async fn denied_suspension_closes_tool_call_without_running_body_and_continues_m
     assert_eq!(calls.lock().unwrap().len(), 1, "tool body must not re-run");
     assert_eq!(provider.requests().len(), 2);
 
-    let results = count_tool_results(&session.project().unwrap(), "call-d");
+    let projected = session.project().unwrap();
+    let results = count_tool_results(&projected, "call-d");
     assert_eq!(results.len(), 1);
     assert!(results[0].0);
     assert!(results[0].1.contains("no thanks"));
+    let denied_block = projected
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .find_map(|b| match b {
+            ContentBlock::ToolResult {
+                tool_call_id,
+                synthetic,
+                failure,
+                ..
+            } if tool_call_id == "call-d" => Some((*synthetic, failure.clone())),
+            _ => None,
+        })
+        .expect("denied tool result block");
+    assert!(denied_block.0, "denied placeholder must be synthetic");
+    let denied_failure = denied_block.1.expect("denied failure metadata");
+    assert_eq!(denied_failure.origin, loom_core::FailureOrigin::User);
+    assert_eq!(
+        denied_failure.side_effect,
+        loom_core::SideEffectState::NotStarted
+    );
 }
 
 #[tokio::test]

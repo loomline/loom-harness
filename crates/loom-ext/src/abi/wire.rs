@@ -84,9 +84,11 @@ impl WireToolResult {
         ToolResult {
             content: self.content,
             is_error: self.is_error,
+            synthetic: false,
             error: self
                 .error
                 .map(|err| err.to_loom_error(ErrorPhase::Middleware)),
+            failure: None,
             structured_output: self.structured_output,
         }
     }

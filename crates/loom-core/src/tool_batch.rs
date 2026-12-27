@@ -30,6 +30,9 @@ use crate::tool::{Tool, ToolUpdateSender};
 use crate::tool_exec::{
     ApprovedCall, PreflightOutcome, ToolExec, ToolOutcome, execute_tool_call, preflight_tool_call,
 };
+use crate::tool_failure::{
+    batch_terminal_result, finalize_preflight_result, status_for_result, truncated_tool_call_result,
+};
 
 const TRUNCATED_TOOL_CALL_MESSAGE: &str = "tool call not executed: response was truncated by the token limit; arguments may be incomplete";
 
@@ -127,30 +130,14 @@ impl Drop for CallTokensGuard {
 }
 
 fn tool_result_block(call: &ToolCallSpec, result: &ToolResult) -> ContentBlock {
-    ContentBlock::tool_result(
-        call.id.clone(),
-        Some(call.name.clone()),
-        result.content.clone(),
-        result.is_error,
-    )
+    ContentBlock::from_tool_result(call.id.clone(), Some(call.name.clone()), result)
 }
 
-fn terminal_result(end: &BatchEnd) -> ToolResult {
+fn terminal_result(end: &BatchEnd, started: bool) -> ToolResult {
     match end {
-        BatchEnd::Cancelled => ToolResult::error_kind(ErrorKind::Cancelled, "tool call cancelled"),
-        BatchEnd::Failed(error) => ToolResult::with_error(error.clone(), error.message.clone()),
-        BatchEnd::Completed => {
-            ToolResult::error_kind(ErrorKind::Internal, "tool call produced no result")
-        }
-    }
-}
-
-fn status_for_result(result: &ToolResult, preflight: bool) -> OperationOutcomeStatus {
-    match result.error_kind_of() {
-        Some(ErrorKind::Permission) if preflight => OperationOutcomeStatus::Denied,
-        Some(ErrorKind::Cancelled) => OperationOutcomeStatus::Cancelled,
-        Some(ErrorKind::ToolTimeout) => OperationOutcomeStatus::TimedOut,
-        _ => OperationOutcomeStatus::Completed,
+        BatchEnd::Cancelled => batch_terminal_result(None, true, started),
+        BatchEnd::Failed(error) => batch_terminal_result(Some(error), false, started),
+        BatchEnd::Completed => batch_terminal_result(None, false, started),
     }
 }
 
@@ -205,10 +192,7 @@ pub(crate) fn run_tool_batch(
                     tool_name: call.name.clone(),
                     arguments: call.arguments.clone(),
                 });
-                let result = ToolResult::error_kind(
-                    ErrorKind::InvalidRequest,
-                    TRUNCATED_TOOL_CALL_MESSAGE,
-                );
+                let result = truncated_tool_call_result(TRUNCATED_TOOL_CALL_MESSAGE);
                 yield ToolBatchEvent::Event(AgentEvent::ToolExecutionEnd {
                     tool_call_id: call.id.clone(),
                     tool_name: call.name.clone(),
@@ -303,7 +287,8 @@ pub(crate) fn run_tool_batch(
                         },
                     });
                 }
-                PreflightOutcome::Result { result } => {
+                PreflightOutcome::Result { mut result } => {
+                    finalize_preflight_result(&mut result);
                     results[index] = Some(result.clone());
                     prepared.push(PreparedCall {
                         index,
@@ -491,6 +476,7 @@ pub(crate) fn run_tool_batch(
                                     effects,
                                     post_delivery,
                                 } => {
+                                    let result = *result;
                                     let effects = *effects;
                                     let suspended = effects.is_suspended();
                                     let status = if suspended {
@@ -722,6 +708,7 @@ pub(crate) fn run_tool_batch(
                                     post_delivery,
                                 } => {
                                     let call = &calls[index];
+                                    let result = *result;
                                     let effects = *effects;
                                     let suspended = effects.is_suspended();
                                     let status = if suspended {
@@ -840,7 +827,7 @@ pub(crate) fn run_tool_batch(
             if !started[index] {
                 let result = results[index]
                     .clone()
-                    .unwrap_or_else(|| terminal_result(&end));
+                    .unwrap_or_else(|| terminal_result(&end, false));
                 results[index] = Some(result.clone());
                 if !outcome_committed[index] && !intent_commit_failed {
                     let status = if matches!(&end, BatchEnd::Cancelled) {
@@ -874,7 +861,7 @@ pub(crate) fn run_tool_batch(
             } else if !ended[index] {
                 let result = results[index]
                     .clone()
-                    .unwrap_or_else(|| terminal_result(&end));
+                    .unwrap_or_else(|| terminal_result(&end, true));
                 results[index] = Some(result.clone());
                 if !outcome_committed[index] && !intent_commit_failed {
                     let _ = commit_outcome_if_configured(
@@ -961,7 +948,7 @@ pub(crate) fn run_tool_batch(
                         for (index, call) in calls.iter().enumerate() {
                             let result = results[index]
                                 .clone()
-                                .unwrap_or_else(|| terminal_result(&end));
+                                .unwrap_or_else(|| terminal_result(&end, started[index]));
                             blocks.push(tool_result_block(call, &result));
                         }
                         yield ToolBatchEvent::Done {
@@ -978,7 +965,7 @@ pub(crate) fn run_tool_batch(
         for (index, call) in calls.iter().enumerate() {
             let result = results[index]
                 .clone()
-                .unwrap_or_else(|| terminal_result(&end));
+                .unwrap_or_else(|| terminal_result(&end, started[index]));
             blocks.push(tool_result_block(call, &result));
         }
         match end {

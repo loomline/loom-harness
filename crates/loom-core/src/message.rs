@@ -3,6 +3,7 @@ use serde_json::Value;
 
 use crate::artifact::ArtifactRef;
 use crate::error::{ErrorKind, LoomError};
+use crate::error_records::{FailureOrigin, SideEffectState, ToolFailure};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +75,9 @@ pub enum ContentBlock {
         /// to close an interrupted tool call during normalization) rather than
         /// produced by a real tool execution.
         synthetic: bool,
+        /// Structured failure classification kept off provider wire bytes so
+        /// prefix-cache keys stay invariant.
+        failure: Option<ToolFailure>,
     },
     Media {
         kind: MediaKind,
@@ -119,6 +123,8 @@ enum RawContentBlock {
         is_error: bool,
         #[serde(default)]
         synthetic: bool,
+        #[serde(default)]
+        failure: Option<ToolFailure>,
     },
     Media {
         kind: MediaKind,
@@ -181,12 +187,14 @@ impl<'de> Deserialize<'de> for ContentBlock {
                 content,
                 is_error,
                 synthetic,
+                failure,
             } => ContentBlock::ToolResult {
                 tool_call_id,
                 tool_name,
                 content,
                 is_error,
                 synthetic,
+                failure,
             },
             RawContentBlock::Media {
                 kind,
@@ -255,6 +263,7 @@ impl ContentBlock {
             content,
             is_error,
             synthetic: false,
+            failure: None,
         }
     }
 
@@ -270,6 +279,25 @@ impl ContentBlock {
             content,
             is_error,
             synthetic: true,
+            failure: None,
+        }
+    }
+
+    /// Canonical conversion from a finalized [`ToolResult`] into a transcript
+    /// [`ContentBlock::ToolResult`], keeping `synthetic` and `failure` aligned
+    /// across memory, session logs, and recovery paths.
+    pub fn from_tool_result(
+        tool_call_id: impl Into<String>,
+        tool_name: Option<String>,
+        result: &ToolResult,
+    ) -> Self {
+        Self::ToolResult {
+            tool_call_id: tool_call_id.into(),
+            tool_name,
+            content: result.content.clone(),
+            is_error: result.is_error,
+            synthetic: result.synthetic,
+            failure: result.failure.clone(),
         }
     }
 
@@ -363,8 +391,12 @@ pub struct ToolResult {
     pub content: Vec<ContentBlock>,
     #[serde(default)]
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub synthetic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<LoomError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ToolFailure>,
     /// Machine-readable result separate from the model-facing `content`.
     /// Hosts and nested callers read it; it is not injected into the
     /// transcript as text. Omitted from JSON when absent so legacy payloads
@@ -378,7 +410,9 @@ impl ToolResult {
         Self {
             content: vec![ContentBlock::text(text)],
             is_error: false,
+            synthetic: false,
             error: None,
+            failure: None,
             structured_output: None,
         }
     }
@@ -397,7 +431,9 @@ impl ToolResult {
         Self {
             content: vec![ContentBlock::text(text)],
             is_error: true,
+            synthetic: false,
             error: Some(error),
+            failure: None,
             structured_output: None,
         }
     }
@@ -407,8 +443,84 @@ impl ToolResult {
         Self::with_error(LoomError::new(kind, text.clone()), text)
     }
 
+    /// Build a harness-synthesized error result tagged with `synthetic: true`
+    /// and a conservative [`ToolFailure`] (`origin = Harness`,
+    /// `side_effect = Unknown` unless refined via builder methods).
+    pub fn synthetic_error_kind(kind: ErrorKind, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let error = LoomError::new(kind, text.clone());
+        let failure = ToolFailure::from_error(
+            &error,
+            FailureOrigin::Harness,
+            SideEffectState::Unknown,
+            None,
+        );
+        Self {
+            content: vec![ContentBlock::text(text)],
+            is_error: true,
+            synthetic: true,
+            error: Some(error),
+            failure: Some(failure),
+            structured_output: None,
+        }
+    }
+
     pub fn error_kind_of(&self) -> Option<ErrorKind> {
         self.error.as_ref().map(|error| error.kind)
+    }
+
+    pub fn with_synthetic(mut self, synthetic: bool) -> Self {
+        self.synthetic = synthetic;
+        self
+    }
+
+    pub fn with_failure(mut self, failure: ToolFailure) -> Self {
+        self.failure = Some(failure);
+        self
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        let hint = hint.into();
+        if let Some(failure) = self.failure.take() {
+            self.failure = Some(failure.with_hint(hint));
+        } else if let Some(error) = &self.error {
+            let failure = ToolFailure::from_error(
+                error,
+                FailureOrigin::Tool,
+                SideEffectState::Unknown,
+                Some(&hint),
+            );
+            self.failure = Some(failure);
+        }
+        self
+    }
+
+    pub fn with_side_effect(mut self, side_effect: SideEffectState) -> Self {
+        if let Some(failure) = self.failure.take() {
+            self.failure = Some(failure.with_side_effect(side_effect));
+        } else if let Some(error) = &self.error {
+            self.failure = Some(ToolFailure::from_error(
+                error,
+                FailureOrigin::Tool,
+                side_effect,
+                None,
+            ));
+        }
+        self
+    }
+
+    pub fn with_origin(mut self, origin: FailureOrigin) -> Self {
+        if let Some(failure) = self.failure.take() {
+            self.failure = Some(failure.with_origin(origin));
+        } else if let Some(error) = &self.error {
+            self.failure = Some(ToolFailure::from_error(
+                error,
+                origin,
+                SideEffectState::Unknown,
+                None,
+            ));
+        }
+        self
     }
 
     pub fn with_structured_output(mut self, value: serde_json::Value) -> Self {
@@ -578,12 +690,14 @@ impl Serialize for ContentBlock {
                 content,
                 is_error,
                 synthetic,
+                failure,
             } => SerializedContentBlock::ToolResult {
                 tool_call_id: tool_call_id.clone(),
                 tool_name: tool_name.clone(),
                 content: content.clone(),
                 is_error: *is_error,
                 synthetic: *synthetic,
+                failure: failure.clone(),
             },
             ContentBlock::Media {
                 kind,
@@ -632,6 +746,8 @@ enum SerializedContentBlock {
         is_error: bool,
         #[serde(skip_serializing_if = "is_false")]
         synthetic: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure: Option<ToolFailure>,
     },
     Media {
         kind: MediaKind,

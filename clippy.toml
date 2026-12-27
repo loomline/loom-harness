@@ -1,0 +1,4 @@
+# LoomError carries structured error metadata (kind, message, retry_after_ms,
+# provider_code, request_id, attempts, phase, details) by value (136 bytes on
+# 64-bit targets, 8 bytes over Clippy's default 128-byte threshold).
+large-error-threshold = 192

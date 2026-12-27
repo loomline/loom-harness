@@ -193,6 +193,7 @@ fn redact_tool_result_block(block: ContentBlock) -> ContentBlock {
             content: vec![ContentBlock::text(REDACTED_CONTENT_PLACEHOLDER)],
             is_error,
             synthetic,
+            failure: None,
         },
         other => other,
     }
@@ -258,7 +259,9 @@ fn redact_tool_result_struct(result: ToolResult) -> ToolResult {
     ToolResult {
         content: vec![ContentBlock::text(REDACTED_CONTENT_PLACEHOLDER)],
         is_error: result.is_error,
+        synthetic: result.synthetic,
         error: None,
+        failure: None,
         structured_output: None,
     }
 }

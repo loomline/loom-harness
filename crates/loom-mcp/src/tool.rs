@@ -212,7 +212,9 @@ impl Tool for McpToolAdapter {
                 ToolResult {
                     content: result.content,
                     is_error: result.is_error,
+                    synthetic: false,
                     error,
+                    failure: None,
                     structured_output: result.structured_content,
                 }
             }

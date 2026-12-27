@@ -131,7 +131,9 @@ fn read_image(
             name,
         }],
         is_error: false,
+        synthetic: false,
         error: None,
+        failure: None,
         structured_output: None,
     })
 }

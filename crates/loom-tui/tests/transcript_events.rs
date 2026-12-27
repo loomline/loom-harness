@@ -587,7 +587,9 @@ fn tool_end_without_start_and_error_fallbacks() {
         ToolResult {
             content: vec![],
             is_error: false,
+            synthetic: false,
             error: None,
+            failure: None,
             structured_output: None,
         },
         true,
@@ -629,7 +631,9 @@ fn tool_end_without_start_and_error_fallbacks() {
         ToolResult {
             content: vec![],
             is_error: true,
+            synthetic: false,
             error: Some(LoomError::new(ErrorKind::ToolError, "denied")),
+            failure: None,
             structured_output: None,
         },
         false,
@@ -654,7 +658,9 @@ fn tool_end_without_start_and_error_fallbacks() {
         ToolResult {
             content: vec![text_block("see"), media(MediaKind::Image, Some("plot.png")),],
             is_error: false,
+            synthetic: false,
             error: None,
+            failure: None,
             structured_output: None,
         },
         false,
@@ -866,7 +872,9 @@ fn snapshot_and_live_event_sequence_render_equivalently() {
     let result = ToolResult {
         content: vec![text_block("a.txt\nb.txt")],
         is_error: false,
+        synthetic: false,
         error: None,
+        failure: None,
         structured_output: None,
     };
     let sn = snapshot(vec![
@@ -1001,7 +1009,9 @@ fn tool_end_propagates_structured_output_to_cell_and_renderer() {
         ToolResult {
             content: vec![text_block("edited a.rs")],
             is_error: false,
+            synthetic: false,
             error: None,
+            failure: None,
             structured_output: Some(payload.clone()),
         },
         false,

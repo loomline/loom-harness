@@ -432,7 +432,7 @@ impl Hook for IsolatedHook {
             match parse_after_tool_reply(self, entry, result, reply)? {
                 AfterToolOutcome::Continue => {}
                 AfterToolOutcome::Replace(replacement) => {
-                    *result = replacement;
+                    *result = *replacement;
                     replaced = true;
                 }
                 AfterToolOutcome::Block(reason) => return Ok(ToolResultAction::Block { reason }),

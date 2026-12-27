@@ -153,7 +153,7 @@ fn non_retryable_error_is_forwarded_without_events() {
     let (next, calls) = make_next(vec![vec![ModelEvent::Error(err.clone())]]);
     let events = run_middleware(&middleware, request(), next);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(events, vec![ModelEvent::Error(err)]);
+    assert_eq!(events, vec![ModelEvent::Error(err.with_attempts(1))]);
 }
 
 #[test]
@@ -200,7 +200,7 @@ fn exhausted_retries_emit_retry_end_with_last_attempt() {
                 attempt: 2,
                 outcome: RetryOutcome::Exhausted,
             },
-            ModelEvent::Error(LoomError::provider("e3")),
+            ModelEvent::Error(LoomError::provider("e3").with_attempts(3)),
         ]
     );
 }
@@ -211,7 +211,12 @@ fn max_retries_zero_forwards_without_events() {
     let (next, calls) = make_next(vec![vec![ModelEvent::Error(LoomError::provider("boom"))]]);
     let events = run_middleware(&middleware, request(), next);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(events, vec![ModelEvent::Error(LoomError::provider("boom"))]);
+    assert_eq!(
+        events,
+        vec![ModelEvent::Error(
+            LoomError::provider("boom").with_attempts(1)
+        )]
+    );
 }
 
 #[test]
@@ -424,7 +429,19 @@ fn cancel_during_inflight_error_reports_cancelled() {
         events
     });
 
-    assert_eq!(events, vec![ModelEvent::Error(LoomError::cancel())]);
+    assert_eq!(
+        events,
+        vec![ModelEvent::Error(
+            LoomError::cancel()
+                .with_attempts(1)
+                .with_details(serde_json::json!({
+                    "interrupted_error": {
+                        "kind": "upstream",
+                        "message": "interrupted"
+                    }
+                }))
+        )]
+    );
 }
 
 #[test]
@@ -477,7 +494,14 @@ fn cancel_during_retry_attempt_error_emits_retry_end_cancelled() {
                 attempt: 1,
                 outcome: RetryOutcome::Cancelled,
             },
-            ModelEvent::Error(LoomError::cancel()),
+            ModelEvent::Error(LoomError::cancel().with_attempts(2).with_details(
+                serde_json::json!({
+                    "interrupted_error": {
+                        "kind": "upstream",
+                        "message": "interrupted"
+                    }
+                })
+            )),
         ]
     );
 }

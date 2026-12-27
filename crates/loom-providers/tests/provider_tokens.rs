@@ -99,6 +99,7 @@ fn heuristic_uses_flat_media_budgets_and_nested_tool_media() {
                 content: vec![image_block()],
                 is_error: false,
                 synthetic: false,
+                failure: None,
             },
         ])])
     };

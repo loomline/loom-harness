@@ -291,6 +291,7 @@ fn anthropic_filters_empty_text_and_omits_empty_tool_result_text() {
                 content: vec![ContentBlock::text(""), ContentBlock::text("  ")],
                 is_error: false,
                 synthetic: false,
+                failure: None,
             }]),
         ],
     );
@@ -332,6 +333,7 @@ fn anthropic_merges_consecutive_tool_messages_with_media_after_all_results() {
                 ],
                 is_error: true,
                 synthetic: false,
+                failure: None,
             }]),
             Message::tool_results(vec![ContentBlock::ToolResult {
                 tool_call_id: "call_2".into(),
@@ -339,6 +341,7 @@ fn anthropic_merges_consecutive_tool_messages_with_media_after_all_results() {
                 content: vec![ContentBlock::text("ok")],
                 is_error: false,
                 synthetic: false,
+                failure: None,
             }]),
         ],
     );
@@ -453,6 +456,7 @@ fn anthropic_prompt_cache_tool_result_block_is_allowed() {
                 content: vec![ContentBlock::text("contents")],
                 is_error: false,
                 synthetic: false,
+                failure: None,
             }]),
         ],
     );

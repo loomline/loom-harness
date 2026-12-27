@@ -569,14 +569,13 @@ impl RuntimeSession {
                         tool_call_id,
                         tool_name,
                         result,
-                        is_error,
+                        ..
                     } => {
                         if result_ids.insert(tool_call_id.clone()) {
-                            turn_tool_results.push(ContentBlock::tool_result(
+                            turn_tool_results.push(ContentBlock::from_tool_result(
                                 tool_call_id.clone(),
                                 Some(tool_name.clone()),
-                                result.content.clone(),
-                                *is_error,
+                                result,
                             ));
                         }
                     }
@@ -829,24 +828,11 @@ impl RuntimeSession {
             )?;
         }
         if !matches!(end_reason, Some(AgentEndReason::Suspended)) {
-            let synthetic_reason = match end_reason {
-                Some(AgentEndReason::Cancelled) => "tool call cancelled",
-                Some(AgentEndReason::Error) => "tool call aborted: agent run ended with error",
-                Some(AgentEndReason::MaxTurns) => "tool call not completed: maximum turns reached",
-                Some(AgentEndReason::Suspended) => unreachable!(),
-                Some(AgentEndReason::Completed) | None => "tool call ended without a result",
-            };
+            let synthetic_result = super::turn_reconcile::synthetic_end_result(end_reason.as_ref());
             let synthetic: Vec<ContentBlock> = pending_calls
                 .into_iter()
                 .filter(|(id, _)| !result_ids.contains(id))
-                .map(|(id, name)| {
-                    ContentBlock::tool_result(
-                        id,
-                        Some(name),
-                        vec![ContentBlock::text(synthetic_reason)],
-                        true,
-                    )
-                })
+                .map(|(id, name)| ContentBlock::from_tool_result(id, Some(name), &synthetic_result))
                 .collect();
             if !synthetic.is_empty() {
                 store.append(
@@ -930,67 +916,6 @@ impl RuntimeSession {
             )
             .await;
         self.process_controls_keep_result(result).await
-    }
-
-    /// Close any unresolved durable suspensions when a new unrelated user turn
-    /// begins, emitting `SuspensionResolved(denied)` and synthetic error
-    /// `ToolResult` blocks so provider `tool_use`/`tool_result` pairing stays
-    /// valid.
-    fn abandon_pending_suspensions(&self) -> Result<(), LoomError> {
-        let loaded = self.load_session()?;
-        let pending = loom_session::pending_suspensions(&loaded)?;
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let path = loaded.current_path()?;
-        let mut tool_names = std::collections::BTreeMap::<String, String>::new();
-        let mut answered_calls = HashSet::<String>::new();
-        for entry in path {
-            if let EntryKind::Message { message } = &entry.kind {
-                for block in &message.content {
-                    match block {
-                        ContentBlock::ToolCall { id, name, .. } => {
-                            tool_names.insert(id.clone(), name.clone());
-                        }
-                        ContentBlock::ToolResult { tool_call_id, .. } => {
-                            answered_calls.insert(tool_call_id.clone());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        let mut entries = Vec::new();
-        let mut result_blocks = Vec::new();
-        for (execution, request) in pending {
-            let reason = "tool call abandoned: superseded by a new user turn".to_string();
-            entries.push(EntryKind::SuspensionResolved {
-                execution,
-                interaction_id: request.interaction_id().to_string(),
-                resolution: loom_core::InteractionResolution::denied(Some(reason.clone())),
-                grant_ref: None,
-            });
-            let call_id = request.tool_call_id().to_string();
-            if answered_calls.insert(call_id.clone()) {
-                let tool_name = request
-                    .tool_name()
-                    .map(str::to_string)
-                    .or_else(|| tool_names.get(&call_id).cloned());
-                result_blocks.push(ContentBlock::tool_result(
-                    call_id,
-                    tool_name,
-                    vec![ContentBlock::text(reason)],
-                    true,
-                ));
-            }
-        }
-        if !result_blocks.is_empty() {
-            entries.push(EntryKind::Message {
-                message: Message::tool_results(result_blocks),
-            });
-        }
-        self.commit_entries(entries, DurabilityLevel::PowerLoss)?;
-        Ok(())
     }
 
     pub fn steering_handle(&self) -> SteerHandle {

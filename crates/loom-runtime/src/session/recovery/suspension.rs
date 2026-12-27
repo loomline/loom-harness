@@ -638,14 +638,16 @@ impl RuntimeSession {
             let msg = reason
                 .clone()
                 .unwrap_or_else(|| "suspended tool call denied by user".to_string());
-            let result = ToolResult::error_kind(ErrorKind::Permission, msg);
+            let result = ToolResult::synthetic_error_kind(ErrorKind::Permission, msg)
+                .with_origin(loom_core::FailureOrigin::User)
+                .with_side_effect(loom_core::SideEffectState::NotStarted)
+                .with_hint("action was denied and did not run");
             self.commit_entries(
                 vec![EntryKind::Message {
-                    message: Message::tool_results(vec![ContentBlock::tool_result(
+                    message: Message::tool_results(vec![ContentBlock::from_tool_result(
                         plan.tool_call_id.clone(),
                         Some(tool_name.clone()),
-                        result.content.clone(),
-                        true,
+                        &result,
                     )]),
                 }],
                 DurabilityLevel::PowerLoss,
@@ -743,15 +745,19 @@ impl RuntimeSession {
                     return Ok(AgentEndReason::Suspended);
                 }
                 ResumedToolOutcome::Cancelled => {
-                    let result =
-                        ToolResult::error_kind(ErrorKind::Cancelled, "tool call cancelled");
+                    let result = ToolResult::synthetic_error_kind(
+                        ErrorKind::Cancelled,
+                        "tool call cancelled",
+                    )
+                    .with_origin(loom_core::FailureOrigin::Harness)
+                    .with_side_effect(loom_core::SideEffectState::Unknown)
+                    .with_hint("outcome unknown; verify current state before retrying");
                     self.commit_entries(
                         vec![EntryKind::Message {
-                            message: Message::tool_results(vec![ContentBlock::tool_result(
+                            message: Message::tool_results(vec![ContentBlock::from_tool_result(
                                 plan.tool_call_id.clone(),
                                 Some(tool_name.clone()),
-                                result.content.clone(),
-                                true,
+                                &result,
                             )]),
                         }],
                         DurabilityLevel::PowerLoss,
@@ -770,11 +776,10 @@ impl RuntimeSession {
                 ResumedToolOutcome::Completed { result } => {
                     self.commit_entries(
                         vec![EntryKind::Message {
-                            message: Message::tool_results(vec![ContentBlock::tool_result(
+                            message: Message::tool_results(vec![ContentBlock::from_tool_result(
                                 plan.tool_call_id.clone(),
                                 Some(tool_name.clone()),
-                                result.content.clone(),
-                                result.is_error,
+                                &result,
                             )]),
                         }],
                         DurabilityLevel::PowerLoss,
