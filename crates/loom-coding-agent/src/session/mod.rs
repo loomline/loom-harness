@@ -230,6 +230,12 @@ impl CodingSession {
         self.host.session().provider_name()
     }
 
+    /// Name reported by the currently bound [`ModelProvider`] implementation
+    /// (for example `"unconfigured"` when running without credentials).
+    pub fn active_provider_name(&self) -> &str {
+        self.host.session().active_provider_name()
+    }
+
     pub fn info(&self) -> &loom_providers::ModelInfo {
         self.host.session().info()
     }

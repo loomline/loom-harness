@@ -30,9 +30,24 @@ struct InitCommandHandler;
 impl RuntimeCommandHandler for InitCommandHandler {
     async fn handle(
         &self,
-        _ctx: &mut CommandContext<'_>,
+        ctx: &mut CommandContext<'_>,
         _args: &str,
     ) -> Result<CommandExecutionOutcome, LoomError> {
+        if ctx.session().active_provider_name() == loom_runtime::UNCONFIGURED_PROVIDER_NAME {
+            let Some(broker) = super::setup_command::attached_ui_broker(ctx) else {
+                return Ok(CommandExecutionOutcome::new(
+                    "/init requires a configured model provider. Run `loom setup` or set ANTHROPIC_API_KEY / OPENAI_API_KEY.",
+                )
+                .with_output_action(CommandOutputAction::Display));
+            };
+            let _ = super::setup_command::run_setup_wizard(ctx, broker).await?;
+            if ctx.session().active_provider_name() == loom_runtime::UNCONFIGURED_PROVIDER_NAME {
+                return Ok(CommandExecutionOutcome::new(
+                    "/init requires a configured model provider; run /setup first.",
+                )
+                .with_output_action(CommandOutputAction::Display));
+            }
+        }
         Ok(CommandExecutionOutcome::new(INIT_PROMPT))
     }
 }

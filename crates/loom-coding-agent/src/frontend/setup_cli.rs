@@ -8,9 +8,8 @@
 use std::io::{self, IsTerminal, Write};
 
 use crate::config::{
-    Config, CredentialSource, CredentialsFile, OnboardingProviderPreset, OnboardingState,
-    ProbeOutcome, ProviderReadiness, apply_provider_selection_to_config, detect_provider_readiness,
-    probe_provider_connection,
+    Config, CredentialsFile, OnboardingProviderPreset, OnboardingState, ProbeOutcome,
+    apply_provider_selection_to_config, default_config_dir, probe_provider_connection,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,40 +225,12 @@ pub async fn run_setup(args: &[String]) -> Result<(), SetupCliError> {
 }
 
 fn print_status() -> Result<(), SetupCliError> {
-    let config = Config::load_paths(None, Config::user_config_path().as_deref())
-        .map_err(|error| SetupCliError::Failed(error.to_string()))?;
-    let creds = CredentialsFile::default_path()
-        .map(|path| CredentialsFile::load_from(&path))
-        .transpose()
-        .map_err(|error| SetupCliError::Failed(error.to_string()))?
-        .unwrap_or_default();
-    let state = OnboardingState::default_path()
-        .map(|path| OnboardingState::load_from(&path))
-        .transpose()
-        .map_err(|error| SetupCliError::Failed(error.to_string()))?
-        .unwrap_or_default();
-
-    let readiness = detect_provider_readiness(&config, &|key| std::env::var(key).ok(), &creds);
-    match readiness {
-        ProviderReadiness::Ready { provider, source } => {
-            let source_label = match source {
-                CredentialSource::Env(name) => format!("env:{name}"),
-                CredentialSource::CredentialsFile => "credentials.toml".to_string(),
-            };
-            println!("provider: ready ({provider}, via {source_label})");
-        }
-        ProviderReadiness::Missing => {
-            println!("provider: missing (run `loom setup`)");
-        }
-    }
-    println!(
-        "onboarding: {}",
-        if state.is_onboarding_complete() {
-            "complete"
-        } else {
-            "pending"
-        }
-    );
+    let config_dir = default_config_dir();
+    let cwd = std::env::current_dir().ok();
+    let output =
+        crate::host::setup_command::format_setup_status(cwd.as_deref(), config_dir.as_deref())
+            .map_err(|error| SetupCliError::Failed(error.to_string()))?;
+    println!("{output}");
     Ok(())
 }
 

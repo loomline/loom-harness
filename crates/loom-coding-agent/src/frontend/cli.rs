@@ -400,7 +400,7 @@ async fn run_print(workspace: PathBuf, parsed: CliArgs, prompt: String) -> i32 {
     };
     let mut session = match session {
         Ok(session) => session,
-        Err(error) => return fail(error),
+        Err(error) => return fail_loom(error),
     };
     let outcome = match headless::run_headless(
         &mut session,
@@ -411,7 +411,7 @@ async fn run_print(workspace: PathBuf, parsed: CliArgs, prompt: String) -> i32 {
     .await
     {
         Ok(outcome) => outcome,
-        Err(error) => return fail(error),
+        Err(error) => return fail_loom(error),
     };
     if outcome.end_reason == AgentEndReason::Completed {
         0

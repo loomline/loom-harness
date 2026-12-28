@@ -98,11 +98,11 @@ pub fn build_welcome_spec(ctx: &WelcomeContext) -> WelcomeSpec {
             WelcomeTone::Warning,
         ),
         (false, true, None) => (
-            "untrusted · AGENTS.md found".to_string(),
-            WelcomeTone::Warning,
+            "new workspace · AGENTS.md found".to_string(),
+            WelcomeTone::Normal,
         ),
         (false, false, None) => (
-            "untrusted · no AGENTS.md yet (run /init)".to_string(),
+            "new workspace · no AGENTS.md yet (run /init)".to_string(),
             WelcomeTone::Dim,
         ),
     };
@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn welcome_spec_includes_brand_shortcuts_and_status() {
+    fn welcome_spec_labels_empty_new_workspace_without_untrusted_warning() {
         let ctx = WelcomeContext {
             workspace_display: "~/workspace/demo".to_string(),
             model_label: "claude-sonnet-4-5".to_string(),
@@ -323,11 +323,17 @@ mod tests {
         assert!(spec.shortcuts.iter().any(|s| s.key == "/init"));
         assert_eq!(spec.shortcuts.len(), 3);
         assert_eq!(spec.examples.len(), 2);
-        assert!(
-            spec.card_lines
-                .iter()
-                .any(|line| line.value.contains("no AGENTS.md yet"))
+        let project_line = spec
+            .card_lines
+            .iter()
+            .find(|line| line.label.as_deref() == Some("Project"))
+            .unwrap();
+        assert_eq!(
+            project_line.value,
+            "new workspace · no AGENTS.md yet (run /init)"
         );
+        assert_eq!(project_line.tone, WelcomeTone::Dim);
+        assert!(!project_line.value.contains("untrusted"));
     }
 
     #[test]
@@ -344,12 +350,60 @@ mod tests {
         assert!(!spec.shortcuts.iter().any(|s| s.key == "/init"));
         assert_eq!(spec.shortcuts.len(), 2);
         assert_eq!(spec.card_lines[1].tone, WelcomeTone::Warning);
+        let project_line = spec
+            .card_lines
+            .iter()
+            .find(|line| line.label.as_deref() == Some("Project"))
+            .unwrap();
+        assert_eq!(project_line.value, "new workspace · AGENTS.md found");
+        assert_eq!(project_line.tone, WelcomeTone::Normal);
         assert!(
             spec.compact_hint
                 .as_deref()
                 .unwrap_or_default()
                 .contains("/setup")
         );
+    }
+
+    #[test]
+    fn welcome_spec_distinguishes_untrusted_resources_and_trusted_workspace() {
+        let untrusted_with_resources = WelcomeContext {
+            workspace_display: "~/repo".to_string(),
+            model_label: "claude-sonnet-4-5".to_string(),
+            provider_configured: true,
+            project_trusted: false,
+            has_agents_md: false,
+            untrusted_items: Some(".loom/config.toml".to_string()),
+        };
+        let spec = build_welcome_spec(&untrusted_with_resources);
+        let line = &spec.card_lines[2];
+        assert_eq!(line.value, "untrusted (.loom/config.toml) · run /trust");
+        assert_eq!(line.tone, WelcomeTone::Warning);
+
+        let untrusted_with_agents = WelcomeContext {
+            has_agents_md: true,
+            ..untrusted_with_resources
+        };
+        let spec = build_welcome_spec(&untrusted_with_agents);
+        let line = &spec.card_lines[2];
+        assert_eq!(
+            line.value,
+            "untrusted (.loom/config.toml) · run /trust · AGENTS.md found"
+        );
+        assert_eq!(line.tone, WelcomeTone::Warning);
+
+        let trusted = WelcomeContext {
+            workspace_display: "~/repo".to_string(),
+            model_label: "claude-sonnet-4-5".to_string(),
+            provider_configured: true,
+            project_trusted: true,
+            has_agents_md: true,
+            untrusted_items: None,
+        };
+        let spec = build_welcome_spec(&trusted);
+        let line = &spec.card_lines[2];
+        assert_eq!(line.value, "trusted · AGENTS.md found");
+        assert_eq!(line.tone, WelcomeTone::Success);
     }
 
     #[test]
