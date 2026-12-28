@@ -21,6 +21,7 @@ mod mouse;
 mod notifications;
 mod onboarding;
 mod permissions;
+mod probe;
 mod resources;
 mod subagent;
 mod vim;
@@ -49,6 +50,10 @@ pub use onboarding::{
 };
 pub(crate) use permissions::append_permission_rule;
 pub use permissions::{permission_rules, validate_tool_groups};
+pub use probe::{
+    PROBE_TIMEOUT, ProbeOutcome, classify_probe_error, probe_provider_connection,
+    probe_with_provider,
+};
 pub use resources::ResourcesSettings;
 pub use subagent::{
     detect_git_repo_root, discover_coding_subagents, resolve_subagent_model,

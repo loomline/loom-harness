@@ -9,7 +9,8 @@ use std::io::{self, IsTerminal, Write};
 
 use crate::config::{
     Config, CredentialSource, CredentialsFile, OnboardingProviderPreset, OnboardingState,
-    ProviderReadiness, apply_provider_selection_to_config, detect_provider_readiness,
+    ProbeOutcome, ProviderReadiness, apply_provider_selection_to_config, detect_provider_readiness,
+    probe_provider_connection,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,12 +107,15 @@ pub async fn run_setup(args: &[String]) -> Result<(), SetupCliError> {
 
     let mut creds = CredentialsFile::load_from(&creds_path)
         .map_err(|error| SetupCliError::Failed(error.to_string()))?;
+    let mut entered_key: Option<String> = None;
+    let mut effective_key: Option<String> = None;
     if let Some(env_name) = preset.env_var() {
-        let has_env = std::env::var(env_name)
+        let env_val = std::env::var(env_name)
             .ok()
-            .is_some_and(|v| !v.trim().is_empty());
-        if has_env {
+            .filter(|v| !v.trim().is_empty());
+        if let Some(val) = env_val {
             println!("Using API key from environment variable {env_name}.");
+            effective_key = Some(val);
         } else {
             let prompt = if preset.requires_api_key() {
                 format!(
@@ -125,11 +129,10 @@ pub async fn run_setup(args: &[String]) -> Result<(), SetupCliError> {
                 )
             };
             let key = prompt_secret(&prompt)?;
-            if !key.trim().is_empty() {
-                creds.set_api_key(preset.slug(), key);
-                creds
-                    .save_to(&creds_path)
-                    .map_err(|error| SetupCliError::Failed(error.to_string()))?;
+            let trimmed = key.trim().to_string();
+            if !trimmed.is_empty() {
+                entered_key = Some(trimmed.clone());
+                effective_key = Some(trimmed);
             } else if preset.requires_api_key() {
                 println!(
                     "No key entered; set {env_name} or run `loom setup` later before sending prompts."
@@ -145,6 +148,27 @@ pub async fn run_setup(args: &[String]) -> Result<(), SetupCliError> {
     } else {
         model_input.trim()
     };
+
+    println!("\nChecking connection...");
+    let probe =
+        probe_provider_connection(preset, model, base_url.as_deref(), effective_key.as_deref())
+            .await;
+    println!("Connectivity check: {}", probe.summary());
+    if !probe.is_ok() && !matches!(probe, ProbeOutcome::Skipped { .. }) {
+        let confirm = prompt_line("Save configuration anyway? [y/N]: ")?;
+        let trimmed = confirm.trim().to_ascii_lowercase();
+        if trimmed != "y" && trimmed != "yes" {
+            println!("Setup cancelled; no files were modified.");
+            return Ok(());
+        }
+    }
+
+    if let Some(key) = entered_key {
+        creds.set_api_key(preset.slug(), key);
+        creds
+            .save_to(&creds_path)
+            .map_err(|error| SetupCliError::Failed(error.to_string()))?;
+    }
 
     apply_provider_selection_to_config(&config_path, preset, model, base_url.as_deref())
         .map_err(|error| SetupCliError::Failed(error.to_string()))?;

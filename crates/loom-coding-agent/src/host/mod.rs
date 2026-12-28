@@ -13,6 +13,7 @@ mod extension_policy;
 mod hooks;
 mod pinned_store;
 mod rebuild;
+mod setup_command;
 mod skills_command;
 mod skills_watcher;
 mod state;

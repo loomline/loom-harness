@@ -1,0 +1,275 @@
+//! In-TUI `/setup` command driving a step-by-step modal wizard through
+//! [`loom_app_server::ExtensionUiBroker`].
+//!
+//! Because it uses standard `UiDocument` nodes (`Select`, `Form`, masked
+//! `Input`, and `Confirm`), `loom-tui` stays domain-agnostic while rendering
+//! native modals for provider configuration and connectivity probing.
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use loom_app_server::ExtensionUiRequest;
+use loom_core::LoomError;
+use loom_runtime::{CommandContext, CommandExecutionOutcome, RuntimeCommandHandler};
+use loom_ui_contract::{ExtensionUiAction, UiDocument, UiNode};
+
+use crate::config::{
+    Config, CredentialSource, CredentialsFile, OnboardingProviderPreset, OnboardingState,
+    ProbeOutcome, ProviderReadiness, apply_provider_selection_to_config, detect_provider_readiness,
+    probe_provider_connection,
+};
+
+const SETUP_EXTENSION_ID: &str = "loom.setup";
+
+pub(crate) struct SetupCommandHandler;
+
+#[async_trait]
+impl RuntimeCommandHandler for SetupCommandHandler {
+    async fn handle(
+        &self,
+        ctx: &mut CommandContext<'_>,
+        args: &str,
+    ) -> Result<CommandExecutionOutcome, LoomError> {
+        let arg = args.trim().to_ascii_lowercase();
+        if arg == "status" {
+            return Ok(CommandExecutionOutcome::new(format_setup_status()));
+        }
+
+        let broker = {
+            let slot = ctx.session().extension_ui_slot();
+            let guard = slot.lock().ok();
+            guard.and_then(|g| g.clone())
+        };
+        let Some(broker) = broker else {
+            return Ok(CommandExecutionOutcome::new(format!(
+                "{}\n\nNo interactive UI is attached. Run `loom setup` in a terminal or set ANTHROPIC_API_KEY / OPENAI_API_KEY.",
+                format_setup_status()
+            )));
+        };
+
+        let session_id = ctx.session_id().to_string();
+
+        // Step 1: select provider preset.
+        let options: Vec<String> = OnboardingProviderPreset::ALL
+            .iter()
+            .map(|preset| preset.label().to_string())
+            .collect();
+        let step1 = UiDocument {
+            title: Some("Loom Setup (1/2) — Choose Provider".to_string()),
+            body: vec![
+                UiNode::Text {
+                    text: "Select the model provider to configure. Environment variables are always preferred over stored keys.".to_string(),
+                    link: None,
+                },
+                UiNode::Select {
+                    id: "provider".to_string(),
+                    label: "Provider".to_string(),
+                    options: options.clone(),
+                    default: Some(options[0].clone()),
+                },
+            ],
+        };
+        let handle1 = broker
+            .show(ExtensionUiRequest {
+                session_id: session_id.clone(),
+                extension: SETUP_EXTENSION_ID.to_string(),
+                generation: 1,
+                document: step1,
+            })
+            .await?;
+        let resp1 = broker.wait(&handle1).await?;
+        if resp1.action == ExtensionUiAction::Cancelled {
+            return Ok(CommandExecutionOutcome::new("setup cancelled"));
+        }
+        let chosen_label = string_value(&resp1.values, "provider").unwrap_or_default();
+        let preset = OnboardingProviderPreset::ALL
+            .iter()
+            .copied()
+            .find(|p| p.label() == chosen_label)
+            .unwrap_or(OnboardingProviderPreset::Anthropic);
+
+        // Step 2: credentials, base URL (if applicable), and default model.
+        let env_detected = preset.env_var().filter(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        });
+        let mut fields = Vec::new();
+        if matches!(
+            preset,
+            OnboardingProviderPreset::CustomOpenAi | OnboardingProviderPreset::Ollama
+        ) {
+            fields.push(UiNode::Input {
+                id: "base_url".to_string(),
+                label: "Base URL".to_string(),
+                placeholder: Some("https://api.deepseek.com/v1".to_string()),
+                default: preset.default_base_url().map(str::to_string),
+                secret: false,
+                multiline: false,
+            });
+        }
+        if let Some(env_name) = env_detected {
+            fields.push(UiNode::Text {
+                text: format!("Detected {env_name} in environment (will be used automatically)."),
+                link: None,
+            });
+        } else if preset.env_var().is_some() {
+            fields.push(UiNode::Input {
+                id: "api_key".to_string(),
+                label: if preset.requires_api_key() {
+                    "API Key (stored with 0600 perms)".to_string()
+                } else {
+                    "API Key (optional)".to_string()
+                },
+                placeholder: Some("sk-...".to_string()),
+                default: None,
+                secret: true,
+                multiline: false,
+            });
+        }
+        fields.push(UiNode::Input {
+            id: "model".to_string(),
+            label: "Default model".to_string(),
+            placeholder: None,
+            default: Some(preset.default_model().to_string()),
+            secret: false,
+            multiline: false,
+        });
+
+        let step2 = UiDocument {
+            title: Some(format!("Loom Setup (2/2) — {}", preset.slug())),
+            body: vec![UiNode::Form {
+                fields,
+                submit_label: Some("Check & Save".to_string()),
+            }],
+        };
+        let handle2 = broker
+            .show(ExtensionUiRequest {
+                session_id: session_id.clone(),
+                extension: SETUP_EXTENSION_ID.to_string(),
+                generation: 1,
+                document: step2,
+            })
+            .await?;
+        let resp2 = broker.wait(&handle2).await?;
+        if resp2.action == ExtensionUiAction::Cancelled {
+            return Ok(CommandExecutionOutcome::new("setup cancelled"));
+        }
+
+        let model = string_value(&resp2.values, "model")
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| preset.default_model().to_string());
+        let base_url = string_value(&resp2.values, "base_url")
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        let entered_key = string_value(&resp2.values, "api_key")
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        let effective_key = entered_key
+            .clone()
+            .or_else(|| env_detected.and_then(|name| std::env::var(name).ok()));
+
+        // Step 3: single-attempt connectivity probe before saving.
+        let probe = probe_provider_connection(
+            preset,
+            &model,
+            base_url.as_deref(),
+            effective_key.as_deref(),
+        )
+        .await;
+        if !probe.is_ok() && !matches!(probe, ProbeOutcome::Skipped { .. }) {
+            let confirm_doc = UiDocument {
+                title: Some("Connectivity Check Failed".to_string()),
+                body: vec![
+                    UiNode::Text {
+                        text: probe.summary(),
+                        link: None,
+                    },
+                    UiNode::Confirm {
+                        id: "save_anyway".to_string(),
+                        label: "Save configuration anyway?".to_string(),
+                        default: Some(false),
+                    },
+                ],
+            };
+            let handle3 = broker
+                .show(ExtensionUiRequest {
+                    session_id,
+                    extension: SETUP_EXTENSION_ID.to_string(),
+                    generation: 1,
+                    document: confirm_doc,
+                })
+                .await?;
+            let resp3 = broker.wait(&handle3).await?;
+            let save_anyway = resp3
+                .values
+                .get("save_anyway")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if resp3.action == ExtensionUiAction::Cancelled || !save_anyway {
+                return Ok(CommandExecutionOutcome::new(format!(
+                    "setup cancelled ({})",
+                    probe.summary()
+                )));
+            }
+        }
+
+        let config_path = Config::user_config_path()
+            .ok_or_else(|| LoomError::config("could not locate user config directory"))?;
+        apply_provider_selection_to_config(&config_path, preset, &model, base_url.as_deref())?;
+
+        if let Some(key) = entered_key
+            && let Some(creds_path) = CredentialsFile::default_path()
+        {
+            let mut creds = CredentialsFile::load_from(&creds_path).unwrap_or_default();
+            creds.set_api_key(preset.slug(), key);
+            creds.save_to(&creds_path)?;
+        }
+
+        if let Some(state_path) = OnboardingState::default_path() {
+            let mut state = OnboardingState::load_from(&state_path).unwrap_or_default();
+            state.mark_onboarding_complete();
+            state.save_to(&state_path)?;
+        }
+
+        Ok(CommandExecutionOutcome::new(format!(
+            "saved provider `{}` (model `{model}`) — {}\nrestart or start a new session to apply.",
+            preset.slug(),
+            probe.summary()
+        )))
+    }
+}
+
+fn string_value(values: &BTreeMap<String, serde_json::Value>, key: &str) -> Option<String> {
+    values.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+fn format_setup_status() -> String {
+    let config =
+        Config::load_paths(None, Config::user_config_path().as_deref()).unwrap_or_default();
+    let creds = CredentialsFile::default_path()
+        .and_then(|path| CredentialsFile::load_from(&path).ok())
+        .unwrap_or_default();
+    let state = OnboardingState::default_path()
+        .and_then(|path| OnboardingState::load_from(&path).ok())
+        .unwrap_or_default();
+
+    let readiness = detect_provider_readiness(&config, &|key| std::env::var(key).ok(), &creds);
+    let provider_line = match readiness {
+        ProviderReadiness::Ready { provider, source } => {
+            let via = match source {
+                CredentialSource::Env(name) => format!("env:{name}"),
+                CredentialSource::CredentialsFile => "credentials.toml".to_string(),
+                CredentialSource::LocalEndpoint => "local endpoint".to_string(),
+            };
+            format!("provider: ready ({provider}, via {via})")
+        }
+        ProviderReadiness::Missing => "provider: missing (run /setup or `loom setup`)".to_string(),
+    };
+    let onboarding_line = if state.is_onboarding_complete() {
+        "onboarding: complete"
+    } else {
+        "onboarding: pending"
+    };
+    format!("{provider_line}\n{onboarding_line}")
+}

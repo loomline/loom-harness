@@ -354,6 +354,10 @@ pub(crate) fn coding_command_specs(
     for descriptor in crate::commands::coding_command_infos(disabled) {
         let spec = match descriptor.name.as_str() {
             "init" => CommandSpec::handler(descriptor, Arc::new(InitCommandHandler)),
+            "setup" => CommandSpec::handler(
+                descriptor,
+                Arc::new(super::setup_command::SetupCommandHandler),
+            ),
             "mode" => CommandSpec::handler(
                 descriptor,
                 Arc::new(ModeCommandHandler {
