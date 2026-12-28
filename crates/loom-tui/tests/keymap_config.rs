@@ -426,7 +426,7 @@ fn report_groups_effective_bindings_and_shows_tombstones() {
         "{report}"
     );
     assert!(report.contains("[modal]"), "{report}");
-    assert!(report.contains("modal_cancel: Esc"), "{report}");
+    assert!(report.contains("modal_cancel: Ctrl+C, Esc"), "{report}");
     assert!(report.contains("[vim]"), "{report}");
     assert!(report.contains("submit: Enter"), "{report}");
     assert!(!report.contains("Char("), "{report}");

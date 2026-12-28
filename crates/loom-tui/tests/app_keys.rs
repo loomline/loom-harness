@@ -510,17 +510,20 @@ fn tick_increments_spinner() {
 }
 
 #[test]
-fn ctrl_c_and_ctrl_d_are_routed_to_open_modal() {
+fn ctrl_c_cancels_open_modal_and_ctrl_d_stays_captured() {
     let mut state = new_state();
     state
         .modals
         .push(loom_tui::app::modal_for_interaction(&approval("int-1")));
-    assert!(press(&mut state, ctrl('c')).is_empty());
-    assert!(!state.quit);
-    assert!(!state.quit_armed);
     assert!(press(&mut state, ctrl('d')).is_empty());
     assert!(!state.quit);
     assert_eq!(state.modals.len(), 1);
+
+    let effects = press(&mut state, ctrl('c'));
+    assert_eq!(effects.len(), 1);
+    assert!(!state.quit);
+    assert!(!state.quit_armed);
+    assert!(state.modals.is_empty());
 }
 
 #[test]

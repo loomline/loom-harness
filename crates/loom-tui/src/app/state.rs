@@ -187,6 +187,8 @@ pub struct AppState {
     pub quit: bool,
     /// First Ctrl+C observed on an empty composer.
     pub quit_armed: bool,
+    /// Persistent flag set while the tab's connection is lost and reconnecting.
+    pub connection_lost: bool,
     /// Transient status-line hint (quit prompt or last error toast).
     pub status_hint: Option<String>,
     /// Fork points derived from snapshot user messages.
@@ -340,6 +342,7 @@ impl AppState {
             spinner_tick: 0,
             quit: false,
             quit_armed: false,
+            connection_lost: false,
             status_hint: None,
             fork_choices,
             viewport_width: DEFAULT_VIEWPORT_WIDTH,
@@ -726,12 +729,21 @@ impl AppState {
         self.file_search.sync(token, self.spinner_tick)
     }
 
-    /// Advance the spinner animation tick, smooth streaming reveal, and emit
-    /// any due file-search effect.
+    /// Advance the spinner animation tick, smooth streaming reveal, flush any
+    /// expired Vim escape-sequence prefix, and emit any due file-search effect.
     pub fn handle_tick(&mut self) -> Vec<Effect> {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
-        self.transcript.advance_reveal(std::time::Instant::now());
-        self.file_search.on_tick(self.spinner_tick)
+        let now = std::time::Instant::now();
+        self.transcript.advance_reveal(now);
+        let mut effects = self.file_search.on_tick(self.spinner_tick);
+        if self
+            .vim
+            .flush_expired_escape(self.composer.editor_mut(), now)
+        {
+            self.sync_palette();
+            effects.extend(self.sync_mentions());
+        }
+        effects
     }
 
     /// Queue position `(1-based current, total)` for the active or queued
@@ -875,11 +887,12 @@ impl AppState {
     /// surfaces a reconnect hint; reconnectable connections recover their
     /// session by resubscribing.
     pub fn mark_connection_lost(&mut self, _detail: Option<String>) {
-        self.status_hint = Some("connection lost; reconnecting...".to_string());
+        self.connection_lost = true;
     }
 
     /// Clear the reconnect hint after a successful resubscribe.
     pub fn mark_reconnected(&mut self) {
+        self.connection_lost = false;
         self.status_hint = Some("reconnected".to_string());
     }
 

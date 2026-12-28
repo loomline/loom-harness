@@ -314,3 +314,61 @@ fn open_resync_and_reload_classify_snapshot_with_item_renderers() {
         state.transcript.cells()[0].kind()
     );
 }
+
+#[test]
+fn resync_adopts_missing_pending_extension_ui_without_clobbering_existing() {
+    let mut state = new_state();
+    show_extension_ui(&mut state, "existing-ui");
+    if let Some(Modal::ExtensionUi { focus, .. }) = state.modals.top_mut() {
+        *focus = 1;
+    }
+
+    let mut snap = snapshot();
+    snap.seq = 20;
+    snap.pending_extension_ui = vec![
+        ExtensionUiShowParams {
+            session_id: SESSION.to_string(),
+            request_id: "existing-ui".to_string(),
+            extension: "demo-ext".to_string(),
+            generation: 1,
+            document: UiDocument {
+                title: Some("Replacement".to_string()),
+                body: vec![UiNode::Text {
+                    text: "should not overwrite".to_string(),
+                    link: None,
+                }],
+            },
+        },
+        ExtensionUiShowParams {
+            session_id: SESSION.to_string(),
+            request_id: "restored-ui".to_string(),
+            extension: "demo-ext".to_string(),
+            generation: 2,
+            document: UiDocument {
+                title: Some("Restored".to_string()),
+                body: vec![UiNode::Text {
+                    text: "reconnected prompt".to_string(),
+                    link: None,
+                }],
+            },
+        },
+    ];
+
+    state.apply_rpc(resynced(snap));
+    assert!(has_extension_ui_modal(&state, "existing-ui"));
+    assert!(has_extension_ui_modal(&state, "restored-ui"));
+    let existing = state
+        .modals
+        .iter()
+        .find_map(|modal| match modal {
+            Modal::ExtensionUi {
+                request_id,
+                focus,
+                document,
+                ..
+            } if request_id == "existing-ui" => Some((*focus, document.title.as_deref())),
+            _ => None,
+        })
+        .expect("existing modal");
+    assert_eq!(existing, (1, Some("Pick")));
+}

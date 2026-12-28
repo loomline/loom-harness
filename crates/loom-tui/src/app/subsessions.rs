@@ -364,6 +364,7 @@ impl AppState {
             return;
         }
         self.triggers.apply_result(query, result);
+        self.sync_mention_selection();
         let profiles = self.triggers.items_of_kind(TriggerKind::Profile);
         let session_list_supported = self.method_supported(methods::SESSION_LIST);
         for modal in self.modals.iter_mut() {
@@ -427,6 +428,18 @@ impl AppState {
             .triggers
             .flattened(self.file_search.query(), self.file_search.matches());
         total
+    }
+
+    /// Keep trigger and file-search selection indices aligned with the unified
+    /// `@` popup item list after navigation or async result updates.
+    pub(crate) fn sync_mention_selection(&mut self) {
+        let total = self.unified_mention_count();
+        self.triggers.clamp_selection(total);
+        let file_count = self.file_search.matches().len();
+        let trigger_count = total.saturating_sub(file_count);
+        let selected = self.triggers.selected_index();
+        let file_selected = selected.saturating_sub(trigger_count);
+        self.file_search.set_selected(file_selected);
     }
 
     /// Accept the selected item in the unified `@` popup (typed `Atom::Mention`

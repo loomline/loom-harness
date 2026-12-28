@@ -267,6 +267,7 @@ fn build_wide_lines_with_image(
                 ]))
             }
         });
+        let card_inner_width = content_width.saturating_sub(4);
         let label_width = spec
             .card_lines
             .iter()
@@ -277,7 +278,7 @@ fn build_wide_lines_with_image(
         let inner_lines: Vec<Line<'static>> = spec
             .card_lines
             .iter()
-            .map(|row| format_card_line(row, label_width, theme))
+            .map(|row| format_card_line(row, label_width, card_inner_width, theme))
             .collect();
         for box_line in framed_box(card_rect, title_line.as_ref(), theme.border, &inner_lines) {
             let mut spans = vec![Span::raw(indent.clone())];
@@ -366,7 +367,12 @@ fn render_logo_lines(spec: &WelcomeSpec, use_color: bool) -> Vec<Line<'static>> 
     }
 }
 
-fn format_card_line(row: &WelcomeCardLine, label_width: usize, theme: &Theme) -> Line<'static> {
+fn format_card_line(
+    row: &WelcomeCardLine,
+    label_width: usize,
+    inner_width: usize,
+    theme: &Theme,
+) -> Line<'static> {
     let value_style = match row.tone {
         WelcomeTone::Normal => theme.base,
         WelcomeTone::Dim => theme.dim,
@@ -380,13 +386,18 @@ fn format_card_line(row: &WelcomeCardLine, label_width: usize, theme: &Theme) ->
         Some(raw_label) => {
             let label = sanitize_inline(raw_label);
             let pad = label_width.saturating_sub(display_width(&label));
+            let prefix_width = label_width.saturating_add(2);
+            let value_budget = inner_width.saturating_sub(prefix_width);
             Line::from(vec![
                 Span::styled(format!("{label}:"), theme.dim),
                 Span::raw(" ".repeat(pad + 1)),
-                Span::styled(value, value_style),
+                Span::styled(truncate_with_ellipsis(&value, value_budget), value_style),
             ])
         }
-        None => Line::from(Span::styled(value, value_style)),
+        None => Line::from(Span::styled(
+            truncate_with_ellipsis(&value, inner_width),
+            value_style,
+        )),
     }
 }
 
@@ -555,5 +566,27 @@ mod tests {
         let mut started = crate::app::AppState::from_snapshot(&with_user);
         started.set_welcome(Some(sample_spec()));
         assert!(!should_show_welcome(&started));
+    }
+
+    #[test]
+    fn card_line_values_truncate_with_ellipsis_inside_frame() {
+        let long_path = format!("/workspace/{}", "segment/".repeat(12));
+        let spec = WelcomeSpec::new("app").with_card_lines(vec![WelcomeCardLine::labeled(
+            "Path",
+            long_path,
+            WelcomeTone::Normal,
+        )]);
+        let lines = compose_welcome(&spec, Rect::new(0, 0, 64, 20), &Theme::dark(), false);
+        let path_line = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .find(|line| line.contains("Path:"))
+            .expect("path line");
+        assert!(path_line.contains('…'), "expected ellipsis: {path_line:?}");
     }
 }

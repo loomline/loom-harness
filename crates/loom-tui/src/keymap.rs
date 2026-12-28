@@ -775,6 +775,11 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         ),
         KeyBinding::action(
             Context::Modal,
+            KeyStroke::new(KeyCode::Char('c'), ctrl),
+            Action::ModalCancel,
+        ),
+        KeyBinding::action(
+            Context::Modal,
             KeyStroke::new(KeyCode::Enter, none),
             Action::ModalConfirm,
         ),

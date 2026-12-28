@@ -1,5 +1,7 @@
 //! Insert-mode key handling and escape-sequence buffering.
 
+use std::time::{Duration, Instant};
+
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use super::motion;
@@ -8,6 +10,10 @@ use super::{InsertEntry, InsertPrepare, LastChange, Operator, VimMode, VimState}
 use crate::editor::Editor;
 use crate::input::KeyStroke;
 use crate::width::sanitize_text;
+
+/// Maximum time to wait for the second character of a configured two-key
+/// Insert-mode escape sequence before flushing the first character literally.
+pub(crate) const ESCAPE_PENDING_TIMEOUT: Duration = Duration::from_millis(250);
 
 impl VimState {
     /// Pre-process an Insert-mode key for Esc and the configured two-character
@@ -29,17 +35,16 @@ impl VimState {
             let chars: Vec<char> = sequence.chars().collect();
             if chars.len() == 2 {
                 let (first, second) = (chars[0], chars[1]);
-                if let Some(pending) = self.escape_pending {
+                if let Some((_pending, _since)) = self.escape_pending {
                     let completes = plain && matches!(key.code, KeyCode::Char(ch) if ch == second);
                     if completes {
                         self.escape_pending = None;
                         self.exit_insert(editor);
                         return InsertPrepare::Exit;
                     }
-                    let _ = pending;
                     self.flush_escape_pending(editor);
                 } else if plain && matches!(key.code, KeyCode::Char(ch) if ch == first) {
-                    self.escape_pending = Some(first);
+                    self.escape_pending = Some((first, Instant::now()));
                     return InsertPrepare::Buffered;
                 }
             }
@@ -114,8 +119,19 @@ impl VimState {
         true
     }
 
+    /// Flush a buffered escape-sequence prefix once its timeout has elapsed.
+    pub(crate) fn flush_expired_escape(&mut self, editor: &mut Editor, now: Instant) -> bool {
+        if let Some((_, since)) = self.escape_pending
+            && now.saturating_duration_since(since) >= ESCAPE_PENDING_TIMEOUT
+        {
+            self.flush_escape_pending(editor);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn flush_escape_pending(&mut self, editor: &mut Editor) {
-        if let Some(ch) = self.escape_pending.take() {
+        if let Some((ch, _)) = self.escape_pending.take() {
             self.insert_typed_char(editor, ch);
         }
     }

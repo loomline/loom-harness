@@ -189,12 +189,12 @@ impl AppState {
             }
             Some(Action::PalettePrev) if total > 0 => {
                 self.triggers.move_selection(-1, total);
-                self.file_search.move_selection(-1);
+                self.sync_mention_selection();
                 DispatchOutcome::Handled(Vec::new())
             }
             Some(Action::PaletteNext) if total > 0 => {
                 self.triggers.move_selection(1, total);
-                self.file_search.move_selection(1);
+                self.sync_mention_selection();
                 DispatchOutcome::Handled(Vec::new())
             }
             Some(Action::PaletteAccept) if total > 0 => {
@@ -383,6 +383,16 @@ impl AppState {
             Action::ClearOrQuit => self.handle_ctrl_c(),
             Action::ToggleTools => {
                 self.options.tools_expanded = !self.options.tools_expanded;
+                if self.terminal_mode == crate::term::TerminalMode::Inline {
+                    let state = if self.options.tools_expanded {
+                        "expanded"
+                    } else {
+                        "collapsed"
+                    };
+                    self.status_hint = Some(format!(
+                        "tools {state} (new output only; Alt+I or /display fullscreen for history)"
+                    ));
+                }
                 Vec::new()
             }
             Action::ToggleThinking => {

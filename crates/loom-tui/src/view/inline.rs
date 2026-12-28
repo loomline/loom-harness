@@ -136,6 +136,21 @@ pub(crate) fn compose_inline_live(
     } else {
         0
     };
+    let cmd_complete_active = !modal_open
+        && !palette_active
+        && !file_palette_active
+        && state.command_completion.is_open()
+        && !state.command_completion.items().is_empty();
+    let cmd_complete_height = if cmd_complete_active {
+        (state
+            .command_completion
+            .items()
+            .len()
+            .min(PALETTE_MAX_VISIBLE_ROWS)
+            + 2) as u16
+    } else {
+        0
+    };
 
     let show_welcome = super::welcome::should_show_welcome(state);
     let welcome_lines = if show_welcome {
@@ -189,6 +204,9 @@ pub(crate) fn compose_inline_live(
         }
         if file_palette_active {
             wanted_transcript = wanted_transcript.max(file_palette_height);
+        }
+        if cmd_complete_active {
+            wanted_transcript = wanted_transcript.max(cmd_complete_height);
         }
         let wanted_transcript = wanted_transcript.min(max_height);
         let mut desired = chrome.saturating_add(wanted_transcript);
@@ -398,8 +416,7 @@ pub(crate) fn compose_inline_live(
             .style(theme.base)
             .render(palette.area, &mut buffer);
     }
-    if !palette_active
-        && state.modals.is_empty()
+    if cmd_complete_active
         && let Some(cmd_palette) =
             compose_command_complete_palette(area, layout.transcript, state, theme)
     {
@@ -458,6 +475,8 @@ pub(crate) fn compose_inline_live(
         modal_cursor
     } else if state.search.is_active() {
         footer_cursor
+    } else if state.agent_strip.focused {
+        None
     } else {
         composer_cursor
     };

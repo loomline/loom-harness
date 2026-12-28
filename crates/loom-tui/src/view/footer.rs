@@ -78,6 +78,14 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
     {
         push_segment(&mut spans, &format!("! {badge}"), theme.warning, theme);
     }
+    if state.connection_lost {
+        push_segment(
+            &mut spans,
+            "connection lost; reconnecting...",
+            theme.warning,
+            theme,
+        );
+    }
     if let Some(hint) = state.status_hint.as_deref() {
         let hint = sanitize_inline(hint);
         let hint = hint.trim();

@@ -596,7 +596,9 @@ impl AppState {
                 query,
                 result,
             } => {
-                self.file_search.apply_result(&search_id, &query, result);
+                if self.file_search.apply_result(&search_id, &query, result) {
+                    self.sync_mention_selection();
+                }
                 Vec::new()
             }
             RpcOutcome::FileSearchCancelled { .. } => Vec::new(),
@@ -647,6 +649,7 @@ impl AppState {
         .with_tool_renderers(renderers)
         .with_markdown_transforms(markdown_transforms);
         self.side_panel = None;
+        self.connection_lost = false;
         self.status_hint = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
@@ -802,7 +805,13 @@ impl AppState {
         } else {
             Activity::Idle
         };
+        self.connection_lost = false;
         self.reconcile_interaction_queue(snapshot);
+        for pending in &snapshot.pending_extension_ui {
+            if !self.pending_extension_ui.contains_key(&pending.request_id) {
+                let _ = self.apply_extension_ui_show(pending.clone());
+            }
+        }
         self.notify_pending_interactions();
         if self.method_supported(methods::COMMAND_LIST) {
             effects.push(Effect::RefreshCommands);
@@ -872,6 +881,7 @@ impl AppState {
         };
         self.modals.clear();
         self.interaction_queue.clear();
+        self.connection_lost = false;
         self.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
         self.notify_pending_interactions();
         if self.method_supported(methods::COMMAND_LIST) {

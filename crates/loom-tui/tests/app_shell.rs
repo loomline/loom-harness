@@ -73,23 +73,18 @@ fn tab_actions_are_rebindable_through_keymap_settings() {
 }
 
 #[test]
-fn tab_actions_work_while_modal_is_open_unless_modal_binds_the_key() {
+fn open_modal_suppresses_shell_tab_actions() {
     let mut state = pending_state();
     state.modals.push(Modal::CloseTabConfirm {
         selected: CloseTabChoice::CancelRunAndClose,
     });
-    assert_eq!(state.shell_tab_action(ctrl('n')), Some(Action::NewTab));
-    assert_eq!(
-        state.shell_tab_action(alt(KeyCode::Char('w'))),
-        Some(Action::CloseTab)
-    );
-
-    let mut keymap = default_keymap();
-    keymap
-        .bind(Context::Modal, ctrl('n'), Action::ModalCancel)
-        .expect("bind modal");
-    state.set_keymap(keymap);
     assert_eq!(state.shell_tab_action(ctrl('n')), None);
+    assert_eq!(state.shell_tab_action(alt(KeyCode::Char('w'))), None);
+    assert_eq!(state.shell_tab_action(alt(KeyCode::Right)), None);
+    assert_eq!(state.shell_tab_action(alt(KeyCode::Left)), None);
+
+    state.modals.pop();
+    assert_eq!(state.shell_tab_action(ctrl('n')), Some(Action::NewTab));
     assert_eq!(
         state.shell_tab_action(alt(KeyCode::Char('w'))),
         Some(Action::CloseTab)

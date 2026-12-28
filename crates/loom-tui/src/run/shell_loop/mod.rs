@@ -36,6 +36,38 @@ use super::{
 use scheduler::EffectScheduler;
 
 const CLOSING_SESSION_TEXT: &str = "Closing session... press Ctrl+C or Ctrl+D to exit";
+const INLINE_RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
+
+#[derive(Debug, Default)]
+pub(super) struct InlineResizeDebounce {
+    due: Option<Duration>,
+}
+
+impl InlineResizeDebounce {
+    pub(super) fn schedule(&mut self, now: Duration) -> Duration {
+        let deadline = now.saturating_add(INLINE_RESIZE_DEBOUNCE);
+        self.due = Some(deadline);
+        deadline
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<Duration> {
+        self.due
+    }
+
+    pub(super) fn take_due(&mut self, now: Duration) -> bool {
+        match self.due {
+            Some(deadline) if deadline <= now => {
+                self.due = None;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+fn should_debounce_resize(mode: TerminalMode, input: &TermInput) -> bool {
+    mode == TerminalMode::Inline && matches!(input, TermInput::Resize { .. })
+}
 
 pub(in crate::run) fn should_exit_after_close_state(
     shell: &Shell,
@@ -180,6 +212,7 @@ pub(crate) async fn run_shell_loop(
         open_tasks: JoinSet::new(),
         unsubscribe_tasks: JoinSet::new(),
         coalescer: FrameCoalescer::new(FRAME_INTERVAL),
+        inline_resize: InlineResizeDebounce::default(),
         start: Instant::now(),
         pending_opens: 0,
         pending_unsubscribes: 0,
@@ -271,6 +304,7 @@ pub(super) struct Runner<'a> {
     pub(super) open_tasks: JoinSet<()>,
     pub(super) unsubscribe_tasks: JoinSet<()>,
     pub(super) coalescer: FrameCoalescer,
+    pub(super) inline_resize: InlineResizeDebounce,
     pub(super) start: Instant,
     pub(super) pending_opens: usize,
     pub(super) pending_unsubscribes: usize,
@@ -289,8 +323,13 @@ impl Runner<'_> {
         let mut ticker = interval_at(tokio::time::Instant::now() + TICK_INTERVAL, TICK_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            let now = self.start.elapsed();
             let frame_target = self.coalescer.next_deadline().map(|deadline| {
-                let remaining = deadline.saturating_sub(self.start.elapsed());
+                let remaining = deadline.saturating_sub(now);
+                tokio::time::Instant::now() + remaining
+            });
+            let resize_target = self.inline_resize.next_deadline().map(|deadline| {
+                let remaining = deadline.saturating_sub(now);
                 tokio::time::Instant::now() + remaining
             });
 
@@ -299,8 +338,14 @@ impl Runner<'_> {
                     match term {
                         Some(Ok(event)) => {
                             if let Some(input) = convert_event(event) {
+                                let debounce = should_debounce_resize(self.session.mode(), &input);
                                 self.handle_term(input)?;
-                                self.coalescer.request_immediate(self.start.elapsed());
+                                let elapsed = self.start.elapsed();
+                                if debounce {
+                                    self.inline_resize.schedule(elapsed);
+                                } else {
+                                    self.coalescer.request_immediate(elapsed);
+                                }
                             }
                         }
                         Some(Err(_)) | None => break Ok(()),
@@ -327,11 +372,21 @@ impl Runner<'_> {
                 Some(_) = self.search_tasks.join_next(), if !self.search_tasks.is_empty() => {}
                 Some(_) = self.effects.join_next(), if self.effects.has_tasks() => {}
                 _ = wait_for_frame(frame_target) => {}
+                _ = wait_for_frame(resize_target) => {
+                    let elapsed = self.start.elapsed();
+                    if self.inline_resize.take_due(elapsed) {
+                        self.coalescer.request_immediate(elapsed);
+                    }
+                }
                 _ = ticker.tick() => self.handle_tick()?,
             }
 
+            let elapsed = self.start.elapsed();
+            if self.inline_resize.take_due(elapsed) {
+                self.coalescer.request_immediate(elapsed);
+            }
             self.shell.refresh_tab_bar();
-            if self.coalescer.take_due(self.start.elapsed()) {
+            if self.coalescer.take_due(elapsed) {
                 let session = &mut *self.session;
                 let base_theme = *self.theme;
                 if let Some(tab) = self.shell.active_tab_mut() {
@@ -468,8 +523,13 @@ impl Runner<'_> {
 
     fn handle_tick(&mut self) -> Result<(), TuiError> {
         let mut batches = Vec::new();
+        let mut vim_flushed = false;
         for tab in &mut self.shell.tabs {
+            let had_escape_pending = tab.state.vim.has_escape_pending();
             let effects = tab.state.handle_tick();
+            if had_escape_pending && !tab.state.vim.has_escape_pending() {
+                vim_flushed = true;
+            }
             if !effects.is_empty() {
                 batches.push(TabEffects {
                     tab_id: tab.id,
@@ -488,7 +548,7 @@ impl Runner<'_> {
         let active_busy = self.shell.active_tab().is_some_and(|tab| {
             tab.state.activity.is_busy() || tab.state.transcript.has_pending_reveal()
         });
-        if active_busy || search_due {
+        if active_busy || search_due || vim_flushed {
             self.coalescer.request(self.start.elapsed());
         }
         Ok(())
@@ -540,5 +600,39 @@ impl Runner<'_> {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_resize_debounce_pushes_deadline_until_quiet() {
+        let mut debounce = InlineResizeDebounce::default();
+        assert_eq!(debounce.next_deadline(), None);
+        assert_eq!(
+            debounce.schedule(Duration::from_millis(10)),
+            Duration::from_millis(70)
+        );
+        assert!(!debounce.take_due(Duration::from_millis(50)));
+        assert_eq!(
+            debounce.schedule(Duration::from_millis(50)),
+            Duration::from_millis(110)
+        );
+        assert!(!debounce.take_due(Duration::from_millis(109)));
+        assert!(debounce.take_due(Duration::from_millis(110)));
+        assert!(!debounce.take_due(Duration::from_millis(200)));
+
+        let resize = TermInput::Resize {
+            width: 80,
+            height: 24,
+        };
+        assert!(should_debounce_resize(TerminalMode::Inline, &resize));
+        assert!(!should_debounce_resize(TerminalMode::Fullscreen, &resize));
+        assert!(!should_debounce_resize(
+            TerminalMode::Inline,
+            &TermInput::FocusGained
+        ));
     }
 }

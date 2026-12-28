@@ -15,6 +15,7 @@ mod visual;
 mod tests;
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -229,7 +230,7 @@ pub struct VimState {
     insert_entry: Option<InsertEntry>,
     insert_prefix: Option<(ChangeTarget, Option<char>)>,
     insert_capture: String,
-    escape_pending: Option<char>,
+    escape_pending: Option<(char, Instant)>,
 }
 
 impl Default for VimState {
@@ -383,6 +384,11 @@ impl VimState {
             self.visual_anchor = None;
             motion::clamp_normal_cursor(editor);
         }
+    }
+
+    /// Whether an Insert-mode escape-sequence prefix is currently buffered.
+    pub(crate) fn has_escape_pending(&self) -> bool {
+        self.escape_pending.is_some()
     }
 
     /// Whether a Normal/Visual command is partially entered.

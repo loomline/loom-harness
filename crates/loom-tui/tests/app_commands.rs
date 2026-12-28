@@ -755,7 +755,7 @@ fn keymap_command_shows_effective_bindings_and_tombstones() {
                 "{body}"
             );
             assert!(body.contains("[modal]"), "{body}");
-            assert!(body.contains("modal_cancel: Esc"), "{body}");
+            assert!(body.contains("modal_cancel: Ctrl+C, Esc"), "{body}");
         }
         other => panic!("expected keymap modal, got {other:?}"),
     }

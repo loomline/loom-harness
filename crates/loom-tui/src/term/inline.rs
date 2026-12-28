@@ -7,6 +7,8 @@
 //! at the scene cursor or hidden at the live-region home so the next frame can
 //! return home without cursor-position queries.
 
+use std::collections::HashMap;
+
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
@@ -22,6 +24,7 @@ pub(crate) struct InlineRenderer {
     committed_cells: usize,
     committed_content: bool,
     generation: Option<u64>,
+    watermarks: HashMap<u64, (usize, bool)>,
     anchor_known: bool,
     live_height: u16,
     /// Cursor position relative to the live-region home (row, column).
@@ -31,9 +34,14 @@ pub(crate) struct InlineRenderer {
 }
 
 impl InlineRenderer {
-    /// Forget the physical cursor anchor; the next frame starts a new segment
-    /// at the current cursor line without moving up or clearing history.
+    /// Forget the physical cursor anchor and per-transcript commit watermarks;
+    /// the next frame starts a new segment at the current cursor line without
+    /// moving up or clearing history.
     pub(crate) fn reset_anchor(&mut self) {
+        self.watermarks.clear();
+        self.generation = None;
+        self.committed_cells = 0;
+        self.committed_content = false;
         self.anchor_known = false;
         self.live_height = 0;
         self.cursor_row = 0;
@@ -74,8 +82,13 @@ impl InlineRenderer {
         let generation = state.transcript.generation();
         if self.generation != Some(generation) {
             self.generation = Some(generation);
-            self.committed_cells = 0;
-            self.committed_content = false;
+            let (cells, content) = self
+                .watermarks
+                .get(&generation)
+                .copied()
+                .unwrap_or((0, false));
+            self.committed_cells = cells;
+            self.committed_content = content;
         }
         let options = state.render_options();
         // Finalized rows become native scrollback and cannot re-wrap later, so
@@ -91,6 +104,7 @@ impl InlineRenderer {
         );
         self.committed_cells = next_cell;
         self.committed_content = content;
+        self.watermarks.insert(generation, (next_cell, content));
 
         let live = compose_inline_live(
             state,
@@ -780,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn switching_between_different_transcripts_resets_committed_cells() {
+    fn switching_tabs_preserves_per_transcript_commit_watermarks() {
         let mut tab_a = state_from(vec![
             Message::user("TAB_A_ONE"),
             Message::assistant_text("TAB_A_TWO"),
@@ -802,11 +816,11 @@ mod tests {
         assert_eq!(renderer.committed_cells, 2);
 
         let back_to_a = frame(&mut renderer, &mut tab_a, 80, 24);
-        assert!(back_to_a.contains("TAB_A_ONE"), "{back_to_a}");
-        assert!(back_to_a.contains("TAB_A_TWO"), "{back_to_a}");
+        assert!(!back_to_a.contains("TAB_A_ONE"), "{back_to_a}");
+        assert!(!back_to_a.contains("TAB_A_TWO"), "{back_to_a}");
         assert_eq!(renderer.committed_cells, 2);
 
-        // Reloading via a fresh empty live-only transcript also resets.
+        // Reloading via a fresh live-only transcript starts at watermark 0.
         let mut live_a = state_from(Vec::new());
         live_a.transcript = Transcript::new();
         live_a

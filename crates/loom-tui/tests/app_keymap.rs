@@ -54,18 +54,34 @@ fn modal_context_overrides_global_and_composer() {
 }
 
 #[test]
-fn modal_context_swallows_unbound_keys_without_mutation() {
+fn modal_context_cancels_on_ctrl_c_and_swallows_unbound_keys() {
     let mut state = new_state();
     state.composer.set_text("keep me");
     state.modals.push(modal_for_interaction(&approval("int-1")));
     let before = state.composer.expanded_text();
-    // Ctrl+C has no Modal binding; modal capture must still prevent global
-    // clear/quit handling.
-    assert!(press(&mut state, ctrl('c')).is_empty());
+    // Unbound keys are swallowed by the modal without leaking to global/composer.
+    assert!(press(&mut state, ctrl('q')).is_empty());
     assert!(!state.quit);
     assert!(!state.quit_armed);
     assert_eq!(state.composer.expanded_text(), before);
     assert_eq!(state.modals.len(), 1);
+
+    // Ctrl+C cancels the active modal via ModalCancel without quitting or
+    // clearing the composer draft.
+    let effects = press(&mut state, ctrl('c'));
+    assert_eq!(
+        effects,
+        vec![resolution_effect(
+            "int-1",
+            InteractionResolution::Denied {
+                reason: Some("denied by user".to_string()),
+            },
+        )]
+    );
+    assert!(!state.quit);
+    assert!(!state.quit_armed);
+    assert_eq!(state.composer.expanded_text(), before);
+    assert!(state.modals.is_empty());
 }
 
 #[test]

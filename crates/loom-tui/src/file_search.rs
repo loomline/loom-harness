@@ -131,6 +131,20 @@ impl FileSearchState {
         self.loading
     }
 
+    /// Whether a search is currently debouncing or waiting for its response.
+    pub fn is_searching(&self) -> bool {
+        self.loading || self.debounce_due.is_some()
+    }
+
+    /// Set the selected match index, clamped to the current match list.
+    pub fn set_selected(&mut self, index: usize) {
+        if self.matches.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = index.min(self.matches.len() - 1);
+        }
+    }
+
     /// Whether the server truncated the match list.
     pub fn is_truncated(&self) -> bool {
         self.truncated

@@ -907,3 +907,173 @@ fn visible_input_window_keeps_cursor_and_tail_in_view() {
     assert!(mid.ends_with('…'));
     assert!(mid_cursor < 6);
 }
+
+#[test]
+fn file_palette_shows_searching_during_debounce_window() {
+    use super::inline::compose_inline_live;
+
+    let mut state = test_state();
+    state.composer.set_text("@ma");
+    let _ = state.sync_file_search();
+    assert!(state.file_search.is_searching());
+    assert!(!state.file_search.is_loading());
+
+    let live = compose_inline_live(&mut state, 0, false, 80, 24, &Theme::dark());
+    let rendered = (0..live.height)
+        .map(|y| buffer_row_text(&live.buffer, y, 80))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Searching files…"), "{rendered}");
+    assert!(!rendered.contains("No matching files"), "{rendered}");
+}
+
+#[test]
+fn tab_bar_anchors_active_tab_and_compacts_path_connection_labels() {
+    use super::tab_bar::tab_bar_line;
+
+    let theme = Theme::dark();
+    let mut state = test_state();
+    state.set_tab_bar(Some(TabBarState::new(vec![
+        tab_summary(
+            "tab-1",
+            "alpha",
+            "/Users/alice/workspace/very-long-project-one",
+            false,
+            false,
+            false,
+        ),
+        tab_summary("tab-2", "beta", "remote-host", false, false, false),
+        tab_summary("tab-3", "gamma", "local", false, false, false),
+        tab_summary(
+            "tab-4",
+            "delta",
+            "/srv/work/active-repo",
+            true,
+            false,
+            false,
+        ),
+        tab_summary("tab-5", "epsilon", "local", false, false, false),
+    ])));
+
+    let line = tab_bar_line(&state, 42, &theme).expect("tab bar");
+    let text = spans_text(&line.spans);
+    assert!(text.contains("delta @ active-repo"), "{text}");
+    assert!(!text.contains("/srv/work/active-repo"), "{text}");
+    assert!(text.contains('‹'), "expected left overflow marker: {text}");
+    assert!(text.contains('›'), "expected right overflow marker: {text}");
+    assert!(crate::width::display_width(&text) <= 42, "{text}");
+}
+
+#[test]
+fn inline_live_reserves_command_completion_height_and_hides_cursor_on_strip_focus() {
+    use super::inline::compose_inline_live;
+    use loom_app_client::{
+        CommandCompleteResult, CommandInfo, CommandKind, CommandOutputAction, TriggerItem,
+        TriggerKind,
+    };
+
+    let mut state = test_state();
+    state.set_capabilities(loom_app_client::ServerCapabilities {
+        methods: vec![loom_app_client::methods::COMMAND_COMPLETE.to_string()],
+        ..loom_app_client::ServerCapabilities::default()
+    });
+    state.set_commands(vec![CommandInfo {
+        name: "deploy".to_string(),
+        description: "Deploy".to_string(),
+        kind: CommandKind::Extension,
+        source: Some("ext".to_string()),
+        argument_hint: Some("<env>".to_string()),
+        output_action: CommandOutputAction::Display,
+        action: None,
+        hidden: false,
+        overrides_local: false,
+        aliases: Vec::new(),
+        has_completions: true,
+        keybinding_hint: None,
+    }]);
+    state.composer.set_text("/deploy ");
+    let _ = state.sync_mentions();
+    state.command_completion.apply_result(
+        "deploy",
+        "",
+        Ok(CommandCompleteResult {
+            items: vec![
+                TriggerItem {
+                    kind: TriggerKind::Custom,
+                    id: "staging".to_string(),
+                    label: "staging".to_string(),
+                    insert_text: "staging".to_string(),
+                    description: "Staging env".to_string(),
+                    disambiguator: None,
+                    color: None,
+                    group: None,
+                },
+                TriggerItem {
+                    kind: TriggerKind::Custom,
+                    id: "production".to_string(),
+                    label: "production".to_string(),
+                    insert_text: "production".to_string(),
+                    description: "Prod env".to_string(),
+                    disambiguator: None,
+                    color: None,
+                    group: None,
+                },
+            ],
+            truncated: false,
+        }),
+    );
+
+    let live = compose_inline_live(&mut state, 0, false, 80, 24, &Theme::dark());
+    let rendered = (0..live.height)
+        .map(|y| buffer_row_text(&live.buffer, y, 80))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("/deploy"), "{rendered}");
+    assert!(rendered.contains("staging"), "{rendered}");
+    assert!(rendered.contains("production"), "{rendered}");
+    assert!(live.cursor.is_some());
+
+    state.agent_strip.focused = true;
+    let focused_live = compose_inline_live(&mut state, 0, false, 80, 24, &Theme::dark());
+    assert!(focused_live.cursor.is_none());
+}
+
+#[test]
+fn footer_keeps_connection_lost_visible_after_keypress_clears_status_hint() {
+    use crate::input::{KeyStroke, TermInput};
+
+    let mut state = test_state();
+    state.mark_connection_lost(Some("network drop".to_string()));
+    assert!(state.connection_lost);
+
+    state.handle_term(TermInput::Key(KeyStroke::char('a')));
+    assert!(state.status_hint.is_none());
+    assert!(state.connection_lost);
+
+    let text = spans_text(&footer_line(&state, 120, &Theme::dark()).spans);
+    assert!(text.contains("connection lost; reconnecting..."), "{text}");
+
+    state.mark_reconnected();
+    assert!(!state.connection_lost);
+    let after = spans_text(&footer_line(&state, 120, &Theme::dark()).spans);
+    assert!(
+        !after.contains("connection lost; reconnecting..."),
+        "{after}"
+    );
+    assert!(after.contains("reconnected"), "{after}");
+}
+
+#[test]
+fn toggle_tools_in_inline_mode_sets_status_hint() {
+    use crate::input::{KeyStroke, TermInput};
+    use crate::term::TerminalMode;
+
+    let mut state = test_state();
+    state.terminal_mode = TerminalMode::Inline;
+    state.handle_term(TermInput::Key(KeyStroke::ctrl('o')));
+    assert!(state.options.tools_expanded);
+    let hint = state.status_hint.as_deref().unwrap_or_default();
+    assert!(hint.contains("expanded"), "{hint}");
+    assert!(hint.contains("new output"), "{hint}");
+    assert!(hint.contains("Alt+I"), "{hint}");
+}

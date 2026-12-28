@@ -122,7 +122,7 @@ pub(crate) fn compose_file_palette(
                 "Type a file name after @"
             };
             inner_lines.push(message_line(prompt, theme.dim, inner_width));
-        } else if files.is_empty() && state.file_search.is_loading() {
+        } else if files.is_empty() && state.file_search.is_searching() {
             inner_lines.push(message_line("Searching files…", theme.dim, inner_width));
         } else if files.is_empty() {
             inner_lines.push(message_line("No matching files", theme.dim, inner_width));

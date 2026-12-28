@@ -109,19 +109,14 @@ impl AppState {
 
     /// Resolve a key to a shell tab action using the tab's active contexts.
     ///
-    /// Returns `None` when select mode captures input or when a
-    /// higher-precedence context binds the key to another action or unbinds
-    /// it. Modal keys keep precedence, so a modal can still shadow a tab
-    /// shortcut; unbound global shortcuts remain available while a modal is
-    /// open.
+    /// Returns `None` when select mode or an open modal captures input, or when
+    /// a higher-precedence context binds the key to another action or unbinds
+    /// it.
     pub fn shell_tab_action(&self, key: KeyStroke) -> Option<Action> {
-        if self.select_mode.is_active() {
+        if self.select_mode.is_active() || !self.modals.is_empty() {
             return None;
         }
-        let mut contexts = Vec::with_capacity(7);
-        if !self.modals.is_empty() {
-            contexts.push(Context::Modal);
-        }
+        let mut contexts = Vec::with_capacity(6);
         if (self.palette.is_active() && !self.palette.matches().is_empty())
             || self.file_search.is_open()
         {

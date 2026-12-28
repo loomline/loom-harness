@@ -373,3 +373,86 @@ fn direct_state_error_and_unicode_detection_smoke() {
     press(&mut state, ch(' '));
     assert!(!state.file_search.is_open());
 }
+
+#[test]
+fn unified_mention_selection_stays_aligned_when_async_file_results_arrive() {
+    use loom_app_client::{TriggerGroup, TriggerItem, TriggerKind};
+
+    let mut state = new_state();
+    state.triggers.set_groups(vec![TriggerGroup {
+        prefix: "@".to_string(),
+        kind: TriggerKind::Profile,
+        title: "Profiles".to_string(),
+        items: vec![TriggerItem {
+            kind: TriggerKind::Profile,
+            id: "review".to_string(),
+            label: "review".to_string(),
+            insert_text: "@review ".to_string(),
+            description: "Review profile".to_string(),
+            disambiguator: None,
+            color: None,
+            group: None,
+        }],
+    }]);
+
+    type_text(&mut state, "@r");
+    let Effect::FileSearch { search_id, query } = search_after_debounce(&mut state) else {
+        panic!("expected FileSearch");
+    };
+    state.apply_rpc(result_outcome(
+        &search_id,
+        &query,
+        vec![
+            found("src/router.rs", &[4]),
+            found("src/runner.rs", &[4]),
+            found("src/render.rs", &[4]),
+        ],
+        false,
+    ));
+    // Move selection to the last file match (index 3 = 1 trigger + 2nd file index).
+    press(&mut state, key(KeyCode::Down));
+    press(&mut state, key(KeyCode::Down));
+    press(&mut state, key(KeyCode::Down));
+    assert_eq!(state.triggers.selected_index(), 3);
+    assert_eq!(state.file_search.selected_index(), 2);
+
+    // Newer result shrinks the list; selection must clamp in bounds and stay aligned.
+    press(&mut state, ch('u'));
+    let Effect::FileSearch { search_id, query } = search_after_debounce(&mut state) else {
+        panic!("expected FileSearch");
+    };
+    state.apply_rpc(result_outcome(
+        &search_id,
+        &query,
+        vec![found("src/runner.rs", &[4, 5])],
+        false,
+    ));
+    assert_eq!(state.triggers.selected_index(), 0);
+    assert_eq!(state.file_search.selected_index(), 0);
+
+    // File-only popup keeps file selection synced via unified navigation.
+    state.triggers.set_groups(Vec::new());
+    state.triggers.reset();
+    state.composer.set_text("@ma");
+    let _ = state.sync_file_search();
+    let Effect::FileSearch { search_id, query } = search_after_debounce(&mut state) else {
+        panic!("expected FileSearch");
+    };
+    state.apply_rpc(result_outcome(
+        &search_id,
+        &query,
+        vec![found("a.rs", &[]), found("b.rs", &[])],
+        false,
+    ));
+    press(&mut state, key(KeyCode::Down));
+    assert_eq!(state.triggers.selected_index(), 1);
+    assert_eq!(state.file_search.selected_index(), 1);
+    state.apply_rpc(result_outcome(
+        &search_id,
+        &query,
+        vec![found("a.rs", &[])],
+        false,
+    ));
+    assert_eq!(state.triggers.selected_index(), 0);
+    assert_eq!(state.file_search.selected_index(), 0);
+}

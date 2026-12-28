@@ -409,6 +409,29 @@ fn configured_escape_sequence_jj() {
 }
 
 #[test]
+fn buffered_escape_prefix_flushes_after_timeout() {
+    let mut state = VimState::default();
+    state.set_settings(VimSettings::enabled(true).with_escape_sequence(Some("jj".to_string())));
+    let mut editor = new_editor("");
+    press_normal(&mut state, &mut editor, 'i');
+
+    let start = std::time::Instant::now();
+    assert_eq!(
+        state.prepare_insert_key(KeyStroke::char('j'), &mut editor),
+        InsertPrepare::Buffered
+    );
+    assert!(state.has_escape_pending());
+    assert!(!state.flush_expired_escape(&mut editor, start));
+    assert_eq!(editor.expanded_text(), "");
+
+    let after = start + std::time::Duration::from_millis(300);
+    assert!(state.flush_expired_escape(&mut editor, after));
+    assert!(!state.has_escape_pending());
+    assert_eq!(state.mode(), VimMode::Insert);
+    assert_eq!(editor.expanded_text(), "j");
+}
+
+#[test]
 fn undo_and_redo() {
     let mut state = new_state();
     let mut editor = new_editor("abc");

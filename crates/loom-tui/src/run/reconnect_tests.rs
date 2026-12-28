@@ -277,10 +277,7 @@ async fn reconnectable_disconnect_keeps_tabs_without_fatal_error_but_plain_disco
     assert!(shell.tabs[0].disconnected);
     assert!(shell.tabs[1].disconnected);
     assert!(!shell.tabs[2].disconnected);
-    assert_eq!(
-        shell.tabs[0].state.status_hint.as_deref(),
-        Some("connection lost; reconnecting...")
-    );
+    assert!(shell.tabs[0].state.connection_lost);
     assert!(
         shell.tabs[0].state.transcript.cells().is_empty(),
         "reconnectable loss must not push a fatal transcript error"
@@ -468,10 +465,7 @@ async fn replayed_resubscribe_adopts_authoritative_snapshot_and_applies_buffered
         ClientEvent::Disconnected(Some("lost".to_string())),
     );
     assert!(shell.tabs[0].disconnected);
-    assert_eq!(
-        shell.tabs[0].state.status_hint.as_deref(),
-        Some("connection lost; reconnecting...")
-    );
+    assert!(shell.tabs[0].state.connection_lost);
     let request = shell
         .attach_reconnected("conn-a", new_client)
         .expect("attached")
@@ -513,6 +507,7 @@ async fn replayed_resubscribe_adopts_authoritative_snapshot_and_applies_buffered
     assert!(!shell.tabs[0].disconnected);
     assert!(!shell.tabs[0].resubscribing);
     assert!(!shell.connection("conn-a").unwrap().resubscribing);
+    assert!(!shell.tabs[0].state.connection_lost);
     assert_eq!(
         shell.tabs[0].state.status_hint.as_deref(),
         Some("reconnected")
@@ -720,10 +715,7 @@ async fn resubscribe_transport_failure_requests_reconnect_again() {
     assert!(applied.restart_reconnect);
     assert!(shell.tabs[0].disconnected);
     assert!(!shell.connection_connected("conn-a"));
-    assert_eq!(
-        shell.tabs[0].state.status_hint.as_deref(),
-        Some("connection lost; reconnecting...")
-    );
+    assert!(shell.tabs[0].state.connection_lost);
     assert!(shell.start_reconnect("conn-a").is_some());
 }
 
@@ -818,10 +810,7 @@ async fn tab_bar_and_status_hint_clear_after_resubscribe() {
     );
     let bar = shell.tabs[0].state.tab_bar().expect("tab bar").clone();
     assert!(bar.tabs.iter().all(|tab| tab.disconnected));
-    assert_eq!(
-        shell.tabs[0].state.status_hint.as_deref(),
-        Some("connection lost; reconnecting...")
-    );
+    assert!(shell.tabs[0].state.connection_lost);
 
     let requests = shell
         .attach_reconnected("conn-a", new_client)
@@ -842,6 +831,7 @@ async fn tab_bar_and_status_hint_clear_after_resubscribe() {
     }
     let bar = shell.tabs[0].state.tab_bar().expect("tab bar").clone();
     assert!(bar.tabs.iter().all(|tab| !tab.disconnected));
+    assert!(!shell.tabs[0].state.connection_lost);
     assert_eq!(
         shell.tabs[0].state.status_hint.as_deref(),
         Some("reconnected")

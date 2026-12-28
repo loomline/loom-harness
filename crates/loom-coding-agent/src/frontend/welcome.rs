@@ -230,20 +230,64 @@ fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
+const MAX_WORKSPACE_DISPLAY_CHARS: usize = 52;
+
 fn shorten_home(path: &Path) -> String {
-    let display = path.display().to_string();
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let home_str = home.to_string_lossy();
-        if !home_str.is_empty() && display.starts_with(home_str.as_ref()) {
-            let rest = &display[home_str.len()..];
-            return if rest.is_empty() {
-                "~".to_string()
+    let display =
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            if !home.is_empty()
+                && let Ok(rest) = path.strip_prefix(&home)
+            {
+                let rest_str = rest.display().to_string();
+                if rest_str.is_empty() {
+                    "~".to_string()
+                } else {
+                    format!("~{}{rest_str}", std::path::MAIN_SEPARATOR)
+                }
             } else {
-                format!("~{rest}")
-            };
-        }
+                path.display().to_string()
+            }
+        } else {
+            path.display().to_string()
+        };
+    compact_middle_path(&display, MAX_WORKSPACE_DISPLAY_CHARS)
+}
+
+fn compact_middle_path(display: &str, max_chars: usize) -> String {
+    if display.chars().count() <= max_chars {
+        return display.to_string();
     }
-    display
+    let sep = if display.contains('\\') && !display.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let parts: Vec<&str> = display.split(sep).collect();
+    if parts.len() <= 2 {
+        return display.to_string();
+    }
+    let head = parts[0];
+    let tail = parts[parts.len() - 1];
+    let candidate = format!("{head}{sep}…{sep}{tail}");
+    if candidate.chars().count() <= max_chars && parts.len() >= 3 {
+        let mut suffix_start = parts.len() - 1;
+        let mut best = candidate;
+        while suffix_start > 1 {
+            let next_start = suffix_start - 1;
+            let next = format!(
+                "{head}{sep}…{sep}{}",
+                parts[next_start..].join(&sep.to_string())
+            );
+            if next.chars().count() <= max_chars {
+                best = next;
+                suffix_start = next_start;
+            } else {
+                break;
+            }
+        }
+        return best;
+    }
+    candidate
 }
 
 #[cfg(test)]
@@ -306,5 +350,17 @@ mod tests {
                 .unwrap_or_default()
                 .contains("/setup")
         );
+    }
+
+    #[test]
+    fn compact_middle_path_preserves_head_and_tail_for_long_paths() {
+        let long = "~/workspace/organization/division/team/nested/project-name";
+        let compacted = compact_middle_path(long, 40);
+        assert!(compacted.chars().count() <= 40, "{compacted}");
+        assert!(compacted.starts_with("~/…/"), "{compacted}");
+        assert!(compacted.ends_with("/project-name"), "{compacted}");
+
+        let short = "~/workspace/demo";
+        assert_eq!(compact_middle_path(short, 40), short);
     }
 }
