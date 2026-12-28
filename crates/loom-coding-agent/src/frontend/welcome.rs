@@ -6,12 +6,16 @@
 
 use std::path::Path;
 
-use loom_tui::{WelcomeCardLine, WelcomeLogoSpan, WelcomeShortcut, WelcomeSpec, WelcomeTone};
+use loom_tui::{
+    WelcomeCardLine, WelcomeImage, WelcomeLogoSpan, WelcomeShortcut, WelcomeSpec, WelcomeTone,
+};
 
 use crate::config::Config;
 
 const LOGO_WIDTH: usize = 12;
 const LOGO_PIXEL_HEIGHT: usize = 12;
+/// 4× supersampled 160×160 RGBA PNG rasterized from `assets/loom-logo.svg`.
+const LOOM_LOGO_PNG: &[u8] = include_bytes!("../../assets/loom-logo.png");
 
 /// Subtle inline brand mark kept in the footer after conversation starts.
 pub const BRAND_LABEL: &str = "◆ loom";
@@ -121,6 +125,7 @@ pub fn build_welcome_spec(ctx: &WelcomeContext) -> WelcomeSpec {
     WelcomeSpec::new(format!("loom  v{}", env!("CARGO_PKG_VERSION")))
         .with_brand_label(BRAND_LABEL)
         .with_tagline("Weave code, tools & context")
+        .with_logo_image(WelcomeImage::new(LOOM_LOGO_PNG.to_vec(), 12, 6))
         .with_logo_color(loom_logo_half_blocks())
         .with_logo_plain(loom_logo_plain())
         .with_card_title("Workspace")
