@@ -108,6 +108,16 @@ pub fn build_welcome_spec(ctx: &WelcomeContext) -> WelcomeSpec {
         "No provider configured · Run /setup or `loom setup`".to_string()
     };
 
+    let mut shortcuts = Vec::new();
+    if !ctx.has_agents_md {
+        shortcuts.push(WelcomeShortcut::new("/init", "Create or update AGENTS.md"));
+    }
+    shortcuts.push(WelcomeShortcut::new("/model", "Switch provider or model"));
+    shortcuts.push(WelcomeShortcut::new(
+        "/setup",
+        "Configure provider and onboarding",
+    ));
+
     WelcomeSpec::new(format!("loom  v{}", env!("CARGO_PKG_VERSION")))
         .with_brand_label(BRAND_LABEL)
         .with_tagline("Weave code, tools & context")
@@ -124,11 +134,7 @@ pub fn build_welcome_spec(ctx: &WelcomeContext) -> WelcomeSpec {
             "Summarize this repository's architecture".to_string(),
             "Find and fix the failing test".to_string(),
         ])
-        .with_shortcuts(vec![
-            WelcomeShortcut::new("/init", "Create or update AGENTS.md"),
-            WelcomeShortcut::new("/model", "Switch provider or model"),
-            WelcomeShortcut::new("/setup", "Configure provider and onboarding"),
-        ])
+        .with_shortcuts(shortcuts)
         .with_compact_hint(compact_hint)
 }
 
@@ -144,17 +150,36 @@ pub fn loom_logo_plain() -> Vec<String> {
     ]
 }
 
+/// Hand-aligned 12×12 pixel matrix matching `assets/loom-logo.svg`.
+///
+/// Every shape aligns to exact half-block row pairs so interior strokes render
+/// as crisp solid blocks (`█`) with no jagged fringing, while keeping a clean
+/// 1-column gap between the left `L` stroke and the woven white weft bar.
+const LOGO_GRID: [&[u8; LOGO_WIDTH]; LOGO_PIXEL_HEIGHT] = [
+    b".bbbbbbbbbb.",
+    b"bbbbbbbbbbbb",
+    b"bb11bb22bbbb",
+    b"bb11bb22bbbb",
+    b"bb11bWWWWWbb",
+    b"bb11bWWWWWbb",
+    b"bb11bb22bbbb",
+    b"bb11bb22bbbb",
+    b"bbGGGGGGGGbb",
+    b"bbGGGGGGGGbb",
+    b"bbbbbbbbbbbb",
+    b".bbbbbbbbbb.",
+];
+
 /// Rasterize `assets/loom-logo.svg` into 6 rows × 12 columns of half-blocks.
 pub fn loom_logo_half_blocks() -> Vec<Vec<WelcomeLogoSpan>> {
     let mut rows = Vec::with_capacity(LOGO_PIXEL_HEIGHT / 2);
     for pair in 0..(LOGO_PIXEL_HEIGHT / 2) {
         let mut row = Vec::with_capacity(LOGO_WIDTH);
-        for col in 0..LOGO_WIDTH {
-            let x = (col as f32 + 0.5) * (256.0 / LOGO_WIDTH as f32);
-            let y_top = (pair as f32 * 2.0 + 0.5) * (256.0 / LOGO_PIXEL_HEIGHT as f32);
-            let y_bot = (pair as f32 * 2.0 + 1.5) * (256.0 / LOGO_PIXEL_HEIGHT as f32);
-            let top = sample_svg_pixel(x, y_top);
-            let bot = sample_svg_pixel(x, y_bot);
+        let top_row = LOGO_GRID[pair * 2];
+        let bot_row = LOGO_GRID[pair * 2 + 1];
+        for (col, (&top_cell, &bot_cell)) in top_row.iter().zip(bot_row.iter()).enumerate() {
+            let top = color_for_cell(top_cell, col, pair * 2);
+            let bot = color_for_cell(bot_cell, col, pair * 2 + 1);
             let span = match (top, bot) {
                 (None, None) => WelcomeLogoSpan::new(" ", None, None),
                 (Some(fg), None) => WelcomeLogoSpan::new("▀", Some(fg), None),
@@ -169,65 +194,33 @@ pub fn loom_logo_half_blocks() -> Vec<Vec<WelcomeLogoSpan>> {
     rows
 }
 
-/// Exact geometric sampler matching `crates/loom-coding-agent/assets/loom-logo.svg`.
-fn sample_svg_pixel(x: f32, y: f32) -> Option<(u8, u8, u8)> {
-    if !in_rounded_rect(x, y, 0.0, 0.0, 256.0, 256.0, 56.0) {
-        return None;
+fn color_for_cell(cell: u8, col: usize, row: usize) -> Option<(u8, u8, u8)> {
+    let t_bg = ((col + row) as f32 / (2.0 * (LOGO_WIDTH - 1) as f32)).clamp(0.0, 1.0);
+    let bg = lerp_rgb((0x1E, 0x1B, 0x4B), (0x31, 0x2E, 0x81), t_bg);
+    match cell {
+        b'.' => None,
+        b'b' => Some(bg),
+        b'1' => {
+            let t = ((col as f32 + row as f32) / 14.0).clamp(0.0, 1.0);
+            Some(lerp_rgb((0x38, 0xBD, 0xF8), (0x81, 0x8C, 0xF8), t))
+        }
+        b'2' => {
+            let t = ((col as f32 + row as f32) / 14.0).clamp(0.0, 1.0);
+            let weave1 = lerp_rgb((0x38, 0xBD, 0xF8), (0x81, 0x8C, 0xF8), t);
+            Some(lerp_rgb(bg, weave1, 0.85))
+        }
+        b'W' => Some((0xFF, 0xFF, 0xFF)),
+        b'G' => {
+            let t = ((col.saturating_sub(2)) as f32 / 7.0).clamp(0.0, 1.0);
+            Some(lerp_rgb((0x34, 0xD3, 0x99), (0x3B, 0x82, 0xF6), t))
+        }
+        _ => Some(bg),
     }
-    let t_bg = ((x + y) / 512.0).clamp(0.0, 1.0);
-    let mut color = lerp_rgb((0x1E, 0x1B, 0x4B), (0x31, 0x2E, 0x81), t_bg);
-
-    let t_w1 = (((x - 48.0) + (y - 48.0)) / 320.0).clamp(0.0, 1.0);
-    let weave1 = lerp_rgb((0x38, 0xBD, 0xF8), (0x81, 0x8C, 0xF8), t_w1);
-    if in_rounded_rect(x, y, 64.0, 56.0, 36.0, 144.0, 18.0) {
-        color = weave1;
-    }
-    if in_rounded_rect(x, y, 136.0, 56.0, 36.0, 104.0, 18.0) {
-        color = blend_rgb(color, weave1, 0.85);
-    }
-
-    let t_w2 = (((208.0 - x) + (y - 48.0)) / 320.0).clamp(0.0, 1.0);
-    let weave2 = lerp_rgb((0x34, 0xD3, 0x99), (0x3B, 0x82, 0xF6), t_w2);
-    if in_rounded_rect(x, y, 64.0, 164.0, 128.0, 36.0, 18.0) {
-        color = weave2;
-    }
-    if in_rounded_rect(x, y, 108.0, 92.0, 84.0, 36.0, 18.0) {
-        color = blend_rgb(color, (0xFF, 0xFF, 0xFF), 0.92);
-    }
-
-    Some(color)
-}
-
-fn in_rounded_rect(x: f32, y: f32, rx: f32, ry: f32, rw: f32, rh: f32, r: f32) -> bool {
-    if x < rx || x > rx + rw || y < ry || y > ry + rh {
-        return false;
-    }
-    let cx = if x < rx + r {
-        rx + r
-    } else if x > rx + rw - r {
-        rx + rw - r
-    } else {
-        return true;
-    };
-    let cy = if y < ry + r {
-        ry + r
-    } else if y > ry + rh - r {
-        ry + rh - r
-    } else {
-        return true;
-    };
-    let dx = x - cx;
-    let dy = y - cy;
-    dx * dx + dy * dy <= r * r
 }
 
 fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     let mix = |ca: u8, cb: u8| -> u8 { (ca as f32 + (cb as f32 - ca as f32) * t).round() as u8 };
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
-}
-
-fn blend_rgb(dst: (u8, u8, u8), src: (u8, u8, u8), alpha: f32) -> (u8, u8, u8) {
-    lerp_rgb(dst, src, alpha)
 }
 
 fn shorten_home(path: &Path) -> String {
@@ -276,6 +269,7 @@ mod tests {
         let spec = build_welcome_spec(&ctx);
         assert_eq!(spec.brand_label.as_deref(), Some("◆ loom"));
         assert!(spec.title.starts_with("loom  v"));
+        assert!(spec.shortcuts.iter().any(|s| s.key == "/init"));
         assert_eq!(spec.shortcuts.len(), 3);
         assert_eq!(spec.examples.len(), 2);
         assert!(
@@ -286,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn unconfigured_provider_shows_setup_warning() {
+    fn hides_init_shortcut_when_agents_md_exists() {
         let ctx = WelcomeContext {
             workspace_display: "~/demo".to_string(),
             model_label: "Not configured — run /setup".to_string(),
@@ -296,6 +290,8 @@ mod tests {
             untrusted_items: None,
         };
         let spec = build_welcome_spec(&ctx);
+        assert!(!spec.shortcuts.iter().any(|s| s.key == "/init"));
+        assert_eq!(spec.shortcuts.len(), 2);
         assert_eq!(spec.card_lines[1].tone, WelcomeTone::Warning);
         assert!(
             spec.compact_hint
