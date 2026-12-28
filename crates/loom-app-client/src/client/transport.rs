@@ -44,7 +44,7 @@ where
         tasks: Mutex::new(Vec::new()),
     });
     let reader_handle = tokio::spawn(reader_task(
-        BufReader::new(reader),
+        reader,
         Arc::downgrade(&inner),
         max_frame_bytes,
         events_tx.clone(),

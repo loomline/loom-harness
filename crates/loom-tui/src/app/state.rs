@@ -729,12 +729,23 @@ impl AppState {
         self.file_search.sync(token, self.spinner_tick)
     }
 
-    /// Advance the spinner animation tick, smooth streaming reveal, flush any
-    /// expired Vim escape-sequence prefix, and emit any due file-search effect.
+    /// Advance the spinner animation tick, smooth streaming reveal (for the
+    /// active tab only), flush any expired Vim escape-sequence prefix, and emit
+    /// any due file-search effect.
     pub fn handle_tick(&mut self) -> Vec<Effect> {
+        self.handle_tick_reporting_reveal().0
+    }
+
+    /// Like [`Self::handle_tick`], also reporting whether smooth reveal emitted
+    /// new transcript text on this tick.
+    pub(crate) fn handle_tick_reporting_reveal(&mut self) -> (Vec<Effect>, bool) {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
         let now = std::time::Instant::now();
-        self.transcript.advance_reveal(now);
+        let reveal_changed = if self.background {
+            false
+        } else {
+            self.transcript.advance_reveal(now)
+        };
         let mut effects = self.file_search.on_tick(self.spinner_tick);
         if self
             .vim
@@ -743,7 +754,7 @@ impl AppState {
             self.sync_palette();
             effects.extend(self.sync_mentions());
         }
-        effects
+        (effects, reveal_changed)
     }
 
     /// Queue position `(1-based current, total)` for the active or queued

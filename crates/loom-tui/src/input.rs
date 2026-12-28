@@ -140,26 +140,29 @@ pub fn convert_event(event: Event) -> Option<TermInput> {
         Event::Resize(width, height) => Some(TermInput::Resize { width, height }),
         Event::FocusGained => Some(TermInput::FocusGained),
         Event::FocusLost => Some(TermInput::FocusLost),
-        Event::Mouse(mouse) => Some(TermInput::Mouse(MouseInput {
-            action: convert_mouse_kind(mouse.kind),
-            column: mouse.column,
-            row: mouse.row,
-            modifiers: mouse.modifiers,
-        })),
+        Event::Mouse(mouse) => convert_mouse_kind(mouse.kind).map(|action| {
+            TermInput::Mouse(MouseInput {
+                action,
+                column: mouse.column,
+                row: mouse.row,
+                modifiers: mouse.modifiers,
+            })
+        }),
     }
 }
 
-fn convert_mouse_kind(kind: crossterm::event::MouseEventKind) -> MouseAction {
+fn convert_mouse_kind(kind: crossterm::event::MouseEventKind) -> Option<MouseAction> {
     use crossterm::event::MouseEventKind as CKind;
     match kind {
-        CKind::Down(button) => MouseAction::Down(convert_mouse_button(button)),
-        CKind::Up(button) => MouseAction::Up(convert_mouse_button(button)),
-        CKind::Drag(button) => MouseAction::Drag(convert_mouse_button(button)),
-        CKind::Moved => MouseAction::Moved,
-        CKind::ScrollUp => MouseAction::ScrollUp,
-        CKind::ScrollDown => MouseAction::ScrollDown,
-        CKind::ScrollLeft => MouseAction::ScrollLeft,
-        CKind::ScrollRight => MouseAction::ScrollRight,
+        CKind::Down(button) => Some(MouseAction::Down(convert_mouse_button(button))),
+        CKind::Up(button) => Some(MouseAction::Up(convert_mouse_button(button))),
+        CKind::Drag(button) => Some(MouseAction::Drag(convert_mouse_button(button))),
+        // Ignore hover motion so moving the cursor does not schedule full-frame redraws.
+        CKind::Moved => None,
+        CKind::ScrollUp => Some(MouseAction::ScrollUp),
+        CKind::ScrollDown => Some(MouseAction::ScrollDown),
+        CKind::ScrollLeft => Some(MouseAction::ScrollLeft),
+        CKind::ScrollRight => Some(MouseAction::ScrollRight),
     }
 }
 
@@ -385,7 +388,6 @@ mod tests {
                 CKind::Drag(CButton::Left),
                 MouseAction::Drag(MouseButton::Left),
             ),
-            (CKind::Moved, MouseAction::Moved),
             (CKind::ScrollUp, MouseAction::ScrollUp),
             (CKind::ScrollDown, MouseAction::ScrollDown),
             (CKind::ScrollLeft, MouseAction::ScrollLeft),
@@ -408,6 +410,18 @@ mod tests {
                 }))
             );
         }
+    }
+
+    #[test]
+    fn drops_mouse_moved_events() {
+        use crossterm::event::{MouseEvent, MouseEventKind as CKind};
+        let event = Event::Mouse(MouseEvent {
+            kind: CKind::Moved,
+            column: 4,
+            row: 9,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(convert_event(event), None);
     }
 
     #[test]

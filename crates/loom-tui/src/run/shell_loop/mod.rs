@@ -390,13 +390,21 @@ impl Runner<'_> {
                 let session = &mut *self.session;
                 let base_theme = *self.theme;
                 if let Some(tab) = self.shell.active_tab_mut() {
-                    tab.state
+                    let advanced = tab
+                        .state
                         .transcript
                         .advance_reveal(std::time::Instant::now());
                     let effective = tab.state.resolved_theme(base_theme);
                     session.draw_state(&mut tab.state, &effective)?;
                     if tab.state.transcript.has_pending_reveal() {
-                        self.coalescer.request(self.start.elapsed());
+                        let now = std::time::Instant::now();
+                        let elapsed = now.saturating_duration_since(self.start);
+                        if advanced {
+                            self.coalescer.request(elapsed);
+                        } else if let Some(wakeup) = tab.state.transcript.next_reveal_wakeup() {
+                            let remaining = wakeup.saturating_duration_since(now);
+                            self.coalescer.request_at(elapsed.saturating_add(remaining));
+                        }
                     }
                 } else if session.mode() == TerminalMode::Fullscreen {
                     session.draw(|frame| {
@@ -524,9 +532,11 @@ impl Runner<'_> {
     fn handle_tick(&mut self) -> Result<(), TuiError> {
         let mut batches = Vec::new();
         let mut vim_flushed = false;
+        let mut reveal_advanced = false;
         for tab in &mut self.shell.tabs {
             let had_escape_pending = tab.state.vim.has_escape_pending();
-            let effects = tab.state.handle_tick();
+            let (effects, changed_reveal) = tab.state.handle_tick_reporting_reveal();
+            reveal_advanced |= changed_reveal;
             if had_escape_pending && !tab.state.vim.has_escape_pending() {
                 vim_flushed = true;
             }
@@ -545,11 +555,22 @@ impl Runner<'_> {
         for task in tasks {
             self.spawn_unsubscribe(task);
         }
-        let active_busy = self.shell.active_tab().is_some_and(|tab| {
-            tab.state.activity.is_busy() || tab.state.transcript.has_pending_reveal()
-        });
-        if active_busy || search_due || vim_flushed {
-            self.coalescer.request(self.start.elapsed());
+        let now = std::time::Instant::now();
+        let elapsed = now.saturating_duration_since(self.start);
+        let active_busy = self
+            .shell
+            .active_tab()
+            .is_some_and(|tab| tab.state.activity.is_busy());
+        if active_busy || search_due || vim_flushed || reveal_advanced {
+            self.coalescer.request(elapsed);
+        } else if let Some(wakeup) = self
+            .shell
+            .active_tab()
+            .filter(|tab| tab.state.transcript.has_pending_reveal())
+            .and_then(|tab| tab.state.transcript.next_reveal_wakeup())
+        {
+            let remaining = wakeup.saturating_duration_since(now);
+            self.coalescer.request_at(elapsed.saturating_add(remaining));
         }
         Ok(())
     }

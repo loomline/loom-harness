@@ -16,6 +16,7 @@ use crate::transcript::Transcript;
 
 use super::dispatch::DispatchOutcome;
 use super::effects::Effect;
+use super::modals::Modal;
 use super::state::AppState;
 
 /// Maximum wheel rows scrolled per mouse wheel event.
@@ -45,8 +46,15 @@ enum SelectMotion {
 
 impl AppState {
     pub(crate) fn handle_mouse(&mut self, mouse: MouseInput) -> Vec<Effect> {
-        if self.terminal_mode != TerminalMode::Fullscreen || !self.modals.is_empty() {
+        if self.terminal_mode != TerminalMode::Fullscreen {
             return Vec::new();
+        }
+        if !self.modals.is_empty() {
+            return match mouse.action {
+                MouseAction::ScrollUp => self.scroll_modal_wheel(true),
+                MouseAction::ScrollDown => self.scroll_modal_wheel(false),
+                _ => Vec::new(),
+            };
         }
         match mouse.action {
             MouseAction::Down(MouseButton::Left) => self.mouse_left_down(&mouse),
@@ -62,6 +70,37 @@ impl AppState {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn scroll_modal_wheel(&mut self, up: bool) -> Vec<Effect> {
+        let action = if up {
+            Action::ModalUp
+        } else {
+            Action::ModalDown
+        };
+        let key = KeyStroke::new(
+            if up { KeyCode::Up } else { KeyCode::Down },
+            KeyModifiers::NONE,
+        );
+        // Step line-scrolling modals by wheel rows; keep list/picker modals at
+        // one item per tick so selection stays controllable and artifact
+        // previews do not burst RPCs.
+        let steps = match self.modals.top() {
+            Some(Modal::Info { .. } | Modal::Approval { .. }) => WHEEL_SCROLL_ROWS,
+            _ => 1,
+        };
+        let mut effects = Vec::new();
+        for _ in 0..steps {
+            if self.modals.is_empty() {
+                break;
+            }
+            if let DispatchOutcome::Handled(step_effects) =
+                self.dispatch_modal_action(key, Some(action.clone()))
+            {
+                effects.extend(step_effects);
+            }
+        }
+        effects
     }
 
     fn scroll_wheel_up(&mut self, column: u16, row: u16) -> Vec<Effect> {
@@ -124,23 +163,32 @@ impl AppState {
     }
 
     fn mouse_left_drag(&mut self, mouse: &MouseInput) {
-        if !self.selection.is_dragging() || !self.transcript_view.contains_column(mouse.column) {
+        if !self.selection.is_dragging()
+            || self.transcript_view.width == 0
+            || self.wheel_targets_side_panel(mouse.column, mouse.row)
+        {
             return;
         }
-        if let Some(point) = self.transcript_view.point_at(mouse.column, mouse.row) {
+        let min_col = self.transcript_view.origin_x;
+        let max_col = self
+            .transcript_view
+            .origin_x
+            .saturating_add(self.transcript_view.width - 1);
+        let column = mouse.column.clamp(min_col, max_col);
+        if let Some(point) = self.transcript_view.point_at(column, mouse.row) {
             self.selection.drag_to(point);
             return;
         }
         match self.transcript_view.row_direction(mouse.row) {
             -1 => {
                 self.transcript.scroll_up(1);
-                if let Some(point) = self.transcript_view.edge_point(false, mouse.column) {
+                if let Some(point) = self.transcript_view.edge_point(false, column) {
                     self.selection.drag_to(point);
                 }
             }
             1 => {
                 self.transcript.scroll_down(1);
-                if let Some(point) = self.transcript_view.edge_point(true, mouse.column) {
+                if let Some(point) = self.transcript_view.edge_point(true, column) {
                     self.selection.drag_to(point);
                 }
             }
@@ -492,4 +540,176 @@ fn row_text(transcript: &Transcript, row: &DocumentRow) -> String {
         .and_then(|cell| cell.cached_lines().get(row.line_index))
         .map(line_text)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::artifact_modal::ArtifactModalState;
+    use crate::editor::Composer;
+    use crate::selection::SelectionViewport;
+    use crate::transcript::TranscriptRow;
+    use loom_app_client::{ModelSummary, NamedArtifactEntry, SessionInfo, SessionStatus, Snapshot};
+    use ratatui::text::Line;
+
+    fn test_state() -> AppState {
+        let mut state = AppState::from_snapshot(&Snapshot {
+            session_id: "s1".to_string(),
+            log_epoch: 1,
+            seq: 1,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            info: SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+        });
+        state.terminal_mode = TerminalMode::Fullscreen;
+        state
+    }
+
+    fn wheel(action: MouseAction) -> MouseInput {
+        MouseInput {
+            action,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_topmost_info_picker_and_artifact_modals() {
+        let mut state = test_state();
+        state.modals.push(Modal::Info {
+            title: "Help".to_string(),
+            body: (0..20)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            scroll: 0,
+        });
+        let _ = state.handle_mouse(wheel(MouseAction::ScrollDown));
+        match state.modals.top() {
+            Some(Modal::Info { scroll, .. }) => assert_eq!(*scroll, WHEEL_SCROLL_ROWS),
+            other => panic!("expected info modal, got {other:?}"),
+        }
+        let _ = state.handle_mouse(wheel(MouseAction::ScrollUp));
+        match state.modals.top() {
+            Some(Modal::Info { scroll, .. }) => assert_eq!(*scroll, 0),
+            other => panic!("expected info modal, got {other:?}"),
+        }
+
+        state.modals.clear();
+        state.modals.push(Modal::ModelPicker {
+            models: (0..4)
+                .map(|i| ModelSummary {
+                    id: format!("m-{i}"),
+                    provider: "p".to_string(),
+                    api: None,
+                    context_window: 1000,
+                    max_output_tokens: 256,
+                    capabilities: None,
+                    pricing: None,
+                    base_url_override: None,
+                    context_window_overridden: None,
+                })
+                .collect(),
+            selected: 0,
+            filter: Composer::new(),
+            current: None,
+            current_provider: None,
+        });
+        let _ = state.handle_mouse(wheel(MouseAction::ScrollDown));
+        match state.modals.top() {
+            Some(Modal::ModelPicker { selected, .. }) => assert_eq!(*selected, 1),
+            other => panic!("expected model picker, got {other:?}"),
+        }
+
+        state.modals.clear();
+        let mut artifacts = ArtifactModalState::new(None, false);
+        artifacts.artifacts = (0..2)
+            .map(|i| NamedArtifactEntry {
+                id: format!("a-{i}"),
+                scope_id: "s1".to_string(),
+                name: format!("artifact-{i}"),
+                kind: "text".to_string(),
+                artifact_id: format!("blob-{i}"),
+                byte_len: 10,
+                media_type: "text/plain".to_string(),
+                version: 1,
+                author: None,
+                created_at_ms: 0,
+            })
+            .collect();
+        state.modals.push(Modal::Artifacts(artifacts));
+        let effects = state.handle_mouse(wheel(MouseAction::ScrollDown));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::LoadArtifactPreview { entry, .. }] if entry.id == "a-1"
+        ));
+        match state.modals.top() {
+            Some(Modal::Artifacts(art)) => assert_eq!(art.selected, 1),
+            other => panic!("expected artifact modal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mouse_left_drag_clamps_column_to_transcript_viewport_bounds() {
+        let mut state = test_state();
+        let cell_id = crate::transcript::CellId::new(1);
+        state.transcript_view = SelectionViewport {
+            origin_x: 4,
+            origin_y: 2,
+            width: 6,
+            height: 2,
+            rows: vec![TranscriptRow {
+                line: Line::from("abcdef"),
+                cell_id: Some(cell_id),
+                line_index: Some(0),
+                document_row: 0,
+                finalized: true,
+            }],
+        };
+        let anchor = SelectionPoint {
+            cell_id,
+            line_index: 0,
+            char_offset: 2,
+        };
+        state.selection.begin_drag(anchor);
+
+        // Dragging past the right edge clamps to origin_x + width - 1 (= 9 -> col 5).
+        let _ = state.handle_mouse(MouseInput {
+            action: MouseAction::Drag(MouseButton::Left),
+            column: 50,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(state.selection.head().map(|p| p.char_offset), Some(5));
+
+        // Dragging left of origin_x clamps to origin_x (= 4 -> col 0).
+        let _ = state.handle_mouse(MouseInput {
+            action: MouseAction::Drag(MouseButton::Left),
+            column: 0,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(state.selection.head().map(|p| p.char_offset), Some(0));
+    }
 }

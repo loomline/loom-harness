@@ -230,6 +230,11 @@ impl Transcript {
         !self.reveal.is_empty()
     }
 
+    /// Earliest instant when held-back smooth reveal chunks age out and flush.
+    pub fn next_reveal_wakeup(&self) -> Option<std::time::Instant> {
+        self.reveal.next_wakeup()
+    }
+
     /// Advance the smooth reveal queue by one tick; returns true if visible
     /// transcript text changed.
     pub fn advance_reveal(&mut self, now: std::time::Instant) -> bool {

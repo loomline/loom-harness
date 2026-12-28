@@ -5,6 +5,7 @@ use loom_app_client::{
 };
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::app::{ForkChoice, PickerMode, filter_models, filter_sessions, model_matches_current};
 use crate::editor::Composer;
@@ -94,9 +95,8 @@ pub(crate) fn visible_input_window(text: &str, cursor_col: usize, width: usize) 
     let mut used = 0usize;
     let mut cursor_out = left_reserve;
     let mut cursor_placed = false;
-    for ch in text.chars() {
-        let mut buf = [0u8; 4];
-        let cw = display_width(ch.encode_utf8(&mut buf));
+    for grapheme in text.graphemes(true) {
+        let cw = display_width(grapheme);
         if col < content_start {
             col += cw;
             continue;
@@ -108,7 +108,7 @@ pub(crate) fn visible_input_window(text: &str, cursor_col: usize, width: usize) 
         if used + cw > content_budget {
             break;
         }
-        out.push(ch);
+        out.push_str(grapheme);
         col += cw;
         used += cw;
     }
@@ -593,5 +593,42 @@ pub(crate) fn fork_picker_view(
         lines,
         hints: HINTS_FORK_PICKER,
         cursor: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_input_window_preserves_zwj_emoji_and_combining_marks() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        let input = format!("ab{family}e\u{0301}cd");
+
+        // content_start = 2 aligns with the start of the family emoji (width 2).
+        let (shown, cursor) = visible_input_window(&input, 5, 5);
+        assert!(shown.contains(family), "family emoji was sliced: {shown:?}");
+        assert!(
+            shown.contains("e\u{0301}"),
+            "combining mark was dropped: {shown:?}"
+        );
+        assert!(cursor < 5, "cursor out of window: {cursor}");
+
+        // content_start = 3 falls inside the family emoji; skip the whole grapheme
+        // instead of emitting partial ZWJ codepoints.
+        let (skipped, skipped_cursor) = visible_input_window(&input, 6, 5);
+        assert_eq!(skipped, "…e\u{301}cd");
+        assert!(skipped_cursor < 5, "cursor out of window: {skipped_cursor}");
+        for grapheme in skipped.graphemes(true) {
+            if grapheme == "\u{0301}" {
+                panic!("combining mark detached from base character: {skipped:?}");
+            }
+        }
+
+        let end_cursor = display_width(&input);
+        let (tail, tail_cursor) = visible_input_window(&input, end_cursor, 4);
+        assert!(tail.starts_with('…'), "{tail:?}");
+        assert!(tail.ends_with("cd"), "{tail:?}");
+        assert_eq!(tail_cursor, 3);
     }
 }

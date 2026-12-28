@@ -45,9 +45,14 @@ impl FrameCoalescer {
     /// The deadline is due at `now`; `last_frame` is not updated until the
     /// frame is actually taken.
     pub fn request_immediate(&mut self, now: Duration) -> Duration {
+        self.request_at(now)
+    }
+
+    /// Schedule a frame at `target`, preserving any earlier pending deadline.
+    pub fn request_at(&mut self, target: Duration) -> Duration {
         let deadline = match self.pending {
-            Some(pending) => pending.min(now),
-            None => now,
+            Some(pending) => pending.min(target),
+            None => target,
         };
         self.pending = Some(deadline);
         deadline

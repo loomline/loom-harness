@@ -431,7 +431,9 @@ impl Shell {
     pub(crate) fn refresh_tab_bar(&mut self) {
         if self.tabs.len() <= 1 {
             for tab in &mut self.tabs {
-                tab.state.set_tab_bar(None);
+                if tab.state.tab_bar().is_some() {
+                    tab.state.set_tab_bar(None);
+                }
             }
             return;
         }
@@ -457,7 +459,9 @@ impl Shell {
             .collect();
         let bar = TabBarState::new(summaries);
         for tab in &mut self.tabs {
-            tab.state.set_tab_bar(Some(bar.clone()));
+            if tab.state.tab_bar() != Some(&bar) {
+                tab.state.set_tab_bar(Some(bar.clone()));
+            }
         }
     }
 

@@ -79,6 +79,13 @@ impl RevealBuffer {
         self.items.is_empty()
     }
 
+    /// Earliest instant when queued chunks hit the catch-up age deadline.
+    pub(super) fn next_wakeup(&self) -> Option<Instant> {
+        self.items
+            .front()
+            .map(|front| front.enqueued_at + CATCH_UP_AGE)
+    }
+
     pub(super) fn clear(&mut self) {
         self.items.clear();
         self.total_chars = 0;
@@ -246,5 +253,21 @@ mod tests {
         let flushed = buf.drain_tick(future);
         assert_eq!(flushed[0].text, "small delayed text");
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn next_wakeup_tracks_held_back_chunk_deadline() {
+        let mut buf = RevealBuffer::default();
+        assert_eq!(buf.next_wakeup(), None);
+
+        let before = Instant::now();
+        buf.push("m1", 0, PartKind::Text, "| col1 | co");
+        let wakeup = buf.next_wakeup().expect("pending wakeup");
+        let after = Instant::now();
+        assert!(wakeup >= before + CATCH_UP_AGE);
+        assert!(wakeup <= after + CATCH_UP_AGE);
+        assert!(buf.drain_tick(before).is_empty());
+        assert_eq!(buf.drain_tick(wakeup).len(), 1);
+        assert_eq!(buf.next_wakeup(), None);
     }
 }

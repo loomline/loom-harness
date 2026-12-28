@@ -77,6 +77,14 @@ impl AppState {
             return DispatchOutcome::Declined;
         }
         let action = self.keymap.resolve(&[Context::Modal], key);
+        self.dispatch_modal_action(key, action)
+    }
+
+    pub(super) fn dispatch_modal_action(
+        &mut self,
+        key: KeyStroke,
+        action: Option<Action>,
+    ) -> DispatchOutcome {
         let width = self.modal_content_width();
         let approval_recorder = self.capabilities.approval_recorder;
         let outcome = {

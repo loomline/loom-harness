@@ -6,7 +6,6 @@
 //! host-configured ignored directory names; this module emits only
 //! workspace-relative paths with `/` separators.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -322,79 +321,120 @@ fn is_ignored(rules: &[IgnoreRule], rel: &str, name: &str, is_dir: bool) -> bool
 /// Path-aware glob matching: `*` and `?` do not cross `/`, while `**` crosses
 /// segments and `**/` also matches zero segments.
 fn glob_match(pattern: &str, text: &str) -> bool {
+    if !pattern.contains(['*', '?', '\\']) {
+        return pattern == text;
+    }
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_match_slice(pattern.as_bytes(), text.as_bytes(), b'*', b'?', b'/', b'\\');
+    }
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
-    let mut memo = HashMap::new();
-    glob_rec(&pattern, &text, 0, 0, &mut memo)
+    glob_match_slice(&pattern, &text, '*', '?', '/', '\\')
 }
 
-fn glob_rec(
-    pattern: &[char],
-    text: &[char],
-    pi: usize,
-    ti: usize,
-    memo: &mut HashMap<(usize, usize), bool>,
+fn glob_match_slice<T: Copy + PartialEq>(
+    pattern: &[T],
+    text: &[T],
+    star: T,
+    qmark: T,
+    slash: T,
+    backslash: T,
 ) -> bool {
-    if let Some(&value) = memo.get(&(pi, ti)) {
-        return value;
-    }
-    let value = if pi == pattern.len() {
-        ti == text.len()
-    } else if pattern[pi] == '*' {
-        if pi + 1 < pattern.len() && pattern[pi + 1] == '*' {
-            let mut next = pi + 2;
-            while next < pattern.len() && pattern[next] == '*' {
-                next += 1;
-            }
-            if next < pattern.len() && pattern[next] == '/' {
-                let after = next + 1;
-                let mut matched = glob_rec(pattern, text, after, ti, memo);
-                if !matched {
-                    let mut k = ti;
-                    while k < text.len() {
-                        if text[k] == '/' && glob_rec(pattern, text, after, k + 1, memo) {
-                            matched = true;
-                            break;
+    let tlen = text.len();
+    let mut dp = vec![false; tlen + 1];
+    let mut next_dp = Vec::new();
+    dp[0] = true;
+
+    let mut pi = 0;
+    while pi < pattern.len() {
+        let token = pattern[pi];
+        if token == star {
+            if pi + 1 < pattern.len() && pattern[pi + 1] == star {
+                let mut after_stars = pi + 2;
+                while after_stars < pattern.len() && pattern[after_stars] == star {
+                    after_stars += 1;
+                }
+                if after_stars < pattern.len() && pattern[after_stars] == slash {
+                    next_dp.clear();
+                    next_dp.resize(tlen + 1, false);
+                    let mut seen_true = false;
+                    let mut any = false;
+                    for i in 0..=tlen {
+                        if dp[i] {
+                            seen_true = true;
+                            next_dp[i] = true;
+                            any = true;
                         }
-                        k += 1;
+                        if seen_true && i < tlen && text[i] == slash {
+                            next_dp[i + 1] = true;
+                            any = true;
+                        }
                     }
+                    if !any {
+                        return false;
+                    }
+                    std::mem::swap(&mut dp, &mut next_dp);
+                    pi = after_stars + 1;
+                } else {
+                    let mut seen_true = false;
+                    for flag in &mut dp {
+                        if *flag {
+                            seen_true = true;
+                        } else if seen_true {
+                            *flag = true;
+                        }
+                    }
+                    if !seen_true {
+                        return false;
+                    }
+                    pi = after_stars;
                 }
-                matched
             } else {
-                let mut matched = false;
-                for k in ti..=text.len() {
-                    if glob_rec(pattern, text, next, k, memo) {
-                        matched = true;
-                        break;
+                let mut any = dp[0];
+                for i in 1..=tlen {
+                    if text[i - 1] != slash && dp[i - 1] {
+                        dp[i] = true;
                     }
+                    any |= dp[i];
                 }
-                matched
+                if !any {
+                    return false;
+                }
+                pi += 1;
             }
+        } else if token == qmark {
+            let mut any = false;
+            for i in (1..=tlen).rev() {
+                let matched = dp[i - 1] && text[i - 1] != slash;
+                dp[i] = matched;
+                any |= matched;
+            }
+            dp[0] = false;
+            if !any {
+                return false;
+            }
+            pi += 1;
         } else {
-            let mut matched = glob_rec(pattern, text, pi + 1, ti, memo);
-            if !matched {
-                let mut k = ti;
-                while k < text.len() && text[k] != '/' {
-                    k += 1;
-                    if glob_rec(pattern, text, pi + 1, k, memo) {
-                        matched = true;
-                        break;
-                    }
-                }
+            let (literal, next_pi) = if token == backslash && pi + 1 < pattern.len() {
+                (pattern[pi + 1], pi + 2)
+            } else {
+                (token, pi + 1)
+            };
+            let mut any = false;
+            for i in (1..=tlen).rev() {
+                let matched = dp[i - 1] && text[i - 1] == literal;
+                dp[i] = matched;
+                any |= matched;
             }
-            matched
+            dp[0] = false;
+            if !any {
+                return false;
+            }
+            pi = next_pi;
         }
-    } else if pattern[pi] == '?' {
-        ti < text.len() && text[ti] != '/' && glob_rec(pattern, text, pi + 1, ti + 1, memo)
-    } else if pattern[pi] == '\\' && pi + 1 < pattern.len() {
-        ti < text.len()
-            && text[ti] == pattern[pi + 1]
-            && glob_rec(pattern, text, pi + 2, ti + 1, memo)
-    } else {
-        ti < text.len() && text[ti] == pattern[pi] && glob_rec(pattern, text, pi + 1, ti + 1, memo)
-    };
-    memo.insert((pi, ti), value);
-    value
+    }
+
+    dp[tlen]
 }
 
 fn lowercase_chars(text: &str) -> Vec<char> {
@@ -469,4 +509,124 @@ fn fuzzy_match(path: &str, query: &[char]) -> Option<(i64, Vec<usize>)> {
         score += 200;
     }
     Some((score, indices))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glob_match;
+
+    fn glob_match_reference(pattern: &str, text: &str) -> bool {
+        fn rec(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
+            if pi == p.len() {
+                return ti == t.len();
+            }
+            if p[pi] == '*' {
+                if pi + 1 < p.len() && p[pi + 1] == '*' {
+                    let mut next = pi + 2;
+                    while next < p.len() && p[next] == '*' {
+                        next += 1;
+                    }
+                    if next < p.len() && p[next] == '/' {
+                        let after = next + 1;
+                        if rec(p, t, after, ti) {
+                            return true;
+                        }
+                        for k in ti..t.len() {
+                            if t[k] == '/' && rec(p, t, after, k + 1) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    return (ti..=t.len()).any(|k| rec(p, t, next, k));
+                }
+                if rec(p, t, pi + 1, ti) {
+                    return true;
+                }
+                for k in ti..t.len() {
+                    if t[k] == '/' {
+                        break;
+                    }
+                    if rec(p, t, pi + 1, k + 1) {
+                        return true;
+                    }
+                }
+                false
+            } else if p[pi] == '?' {
+                ti < t.len() && t[ti] != '/' && rec(p, t, pi + 1, ti + 1)
+            } else if p[pi] == '\\' && pi + 1 < p.len() {
+                ti < t.len() && t[ti] == p[pi + 1] && rec(p, t, pi + 2, ti + 1)
+            } else {
+                ti < t.len() && t[ti] == p[pi] && rec(p, t, pi + 1, ti + 1)
+            }
+        }
+        let p: Vec<char> = pattern.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        rec(&p, &t, 0, 0)
+    }
+
+    #[test]
+    fn glob_match_matches_reference_semantics() {
+        let patterns = [
+            "",
+            "foo.rs",
+            "*.rs",
+            "src/*.rs",
+            "**/*.rs",
+            "a/**/b/**/c",
+            "a/***/b",
+            "a/**b",
+            "a/b?",
+            "a/\\*b",
+            "trailing\\",
+            "src/**/tests/*.rs",
+            "café/*",
+            "**/é?.txt",
+            "***",
+            "a/**/",
+        ];
+        let texts = [
+            "",
+            "foo.rs",
+            "src/foo.rs",
+            "src/sub/foo.rs",
+            "a/b/c",
+            "a/x/b/y/b/z/c",
+            "a/b",
+            "a/xb",
+            "a/x/yb",
+            "a/b1",
+            "a/b/",
+            "a/*b",
+            "trailing\\",
+            "src/tests/one.rs",
+            "src/mod/sub/tests/two.rs",
+            "src/mod/tests/sub/two.rs",
+            "café/latte",
+            "café/a/b",
+            "dir/éx.txt",
+            "é1.txt",
+            "a/",
+            "a/x/",
+            "a/x/y",
+        ];
+        for pattern in patterns {
+            for text in texts {
+                assert_eq!(
+                    glob_match(pattern, text),
+                    glob_match_reference(pattern, text),
+                    "mismatch for pattern={pattern:?} text={text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn glob_match_handles_repeated_star_backtracking_without_exponential_blowup() {
+        let pattern = "a**a**a**a**a**a**a**b";
+        let text = "a".repeat(40);
+        assert!(!glob_match(pattern, &text));
+        assert!(glob_match("**/end.txt", "a/b/c/d/end.txt"));
+        assert!(!glob_match("*.txt", "a/end.txt"));
+    }
 }

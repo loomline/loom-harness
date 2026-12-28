@@ -271,3 +271,40 @@ fn background_flag_cleared_on_activation_is_reversible() {
     state.set_tab_bar(Some(bar.clone()));
     assert_eq!(state.tab_bar(), Some(&bar));
 }
+
+#[test]
+fn tick_advances_smooth_reveal_only_for_active_tab() {
+    use loom_protocol::MessageDelta;
+    use loom_tui::transcript::StreamingRevealMode;
+
+    let mut state = pending_state();
+    let initial_cells = state.transcript.cells().len();
+    state
+        .transcript
+        .set_reveal_mode(StreamingRevealMode::Smooth);
+    state.set_background(true);
+    state.handle_session_event(&event(
+        11,
+        SessionEvent::MessageDelta {
+            message_id: "m1".to_string(),
+            delta: MessageDelta::TextDelta {
+                index: 0,
+                delta: "hello world stream".to_string(),
+            },
+        },
+    ));
+    assert!(state.transcript.has_pending_reveal());
+    let _ = state.handle_tick();
+    assert_eq!(
+        state.transcript.cells().len(),
+        initial_cells,
+        "background tab tick must not advance smooth reveal"
+    );
+
+    state.set_background(false);
+    let _ = state.handle_tick();
+    assert!(
+        state.transcript.cells().len() > initial_cells,
+        "active tab tick must advance smooth reveal"
+    );
+}

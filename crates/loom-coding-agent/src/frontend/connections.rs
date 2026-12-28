@@ -1,6 +1,7 @@
 //! Connection wiring for the coding-agent terminal UI: in-process app-servers
 //! for local workspaces and shell-spawned app-servers for remote connects.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -12,7 +13,8 @@ use loom_tui::{
     Connection, KeyMap, MouseSettings, NotificationSettings, ReconnectFuture, Reconnector,
     SessionTarget, TerminalMode, ThemeMode, VimSettings,
 };
-use tokio::process::Child;
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, ChildStderr};
 use tokio::task::JoinHandle;
 
 use crate::config::{self, Config};
@@ -22,6 +24,10 @@ use crate::frontend::tui::{connect_in_process, tui_client_config};
 pub const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 /// Bound on waiting for a killed remote child to be reaped.
 const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Bound on waiting for the stderr drain task to flush after child teardown.
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+/// Maximum remote child stderr bytes retained for error diagnostics.
+const MAX_STDERR_TAIL_BYTES: usize = 4 * 1024;
 const REMOTE_LABEL_CHARS: usize = 40;
 
 /// Presentation settings resolved once from the primary configuration.
@@ -221,9 +227,100 @@ fn remote_command(command: &str) -> tokio::process::Command {
     child
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    child.process_group(0);
     child
+}
+
+#[derive(Debug, Default)]
+struct StderrTail {
+    bytes: VecDeque<u8>,
+}
+
+impl StderrTail {
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.len() >= MAX_STDERR_TAIL_BYTES {
+            self.bytes.clear();
+            self.bytes
+                .extend(&chunk[chunk.len() - MAX_STDERR_TAIL_BYTES..]);
+            return;
+        }
+        let overflow = (self.bytes.len() + chunk.len()).saturating_sub(MAX_STDERR_TAIL_BYTES);
+        if overflow > 0 {
+            self.bytes.drain(..overflow);
+        }
+        self.bytes.extend(chunk);
+    }
+
+    fn snapshot(&self) -> String {
+        let (first, second) = self.bytes.as_slices();
+        let mut raw = Vec::with_capacity(first.len() + second.len());
+        raw.extend_from_slice(first);
+        raw.extend_from_slice(second);
+        String::from_utf8_lossy(&raw).trim().to_string()
+    }
+}
+
+fn spawn_stderr_drain(stderr: ChildStderr) -> (Arc<Mutex<StderrTail>>, JoinHandle<()>) {
+    let tail = Arc::new(Mutex::new(StderrTail::default()));
+    let sink = Arc::clone(&tail);
+    let handle = tokio::spawn(async move {
+        let mut stderr = stderr;
+        let mut buf = [0u8; 1024];
+        loop {
+            match stderr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    sink.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(&buf[..n]);
+                }
+            }
+        }
+    });
+    (tail, handle)
+}
+
+fn format_with_stderr(message: String, stderr: &str) -> String {
+    if stderr.is_empty() {
+        message
+    } else {
+        format!("{message} (stderr: {stderr})")
+    }
+}
+
+struct ChildHandle {
+    child: Child,
+    pid: Option<u32>,
+    stderr_tail: Arc<Mutex<StderrTail>>,
+    stderr_task: Option<JoinHandle<()>>,
+}
+
+impl ChildHandle {
+    fn snapshot_stderr(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshot()
+    }
+}
+
+fn kill_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid
+        && pid > 0
+        && let Ok(pgid) = libc::pid_t::try_from(pid)
+    {
+        // Negative pid signals the entire process group created via
+        // `process_group(0)` so descendant processes (for example ssh) die too.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 async fn spawn_remote_process(
@@ -235,29 +332,56 @@ async fn spawn_remote_process(
     let mut child = cmd
         .spawn()
         .map_err(|error| format!("failed to start remote command `{command}`: {error}"))?;
+    let pid = child.id();
+    let (stderr_tail, stderr_task) = match child.stderr.take() {
+        Some(stderr) => {
+            let (tail, task) = spawn_stderr_drain(stderr);
+            (tail, Some(task))
+        }
+        None => (Arc::new(Mutex::new(StderrTail::default())), None),
+    };
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        kill_child(&mut child).await;
-        return Err(format!(
-            "failed to capture stdio for remote command `{command}`"
+        let mut handle = ChildHandle {
+            child,
+            pid,
+            stderr_tail,
+            stderr_task,
+        };
+        kill_child_handle(&mut handle).await;
+        let stderr = handle.snapshot_stderr();
+        return Err(format_with_stderr(
+            format!("failed to capture stdio for remote command `{command}`"),
+            &stderr,
         ));
     };
-    let previous = slot.replace(child);
+    let stderr_for_error = Arc::clone(&stderr_tail);
+    let previous = slot.replace(ChildHandle {
+        child,
+        pid,
+        stderr_tail,
+        stderr_task,
+    });
     if let Some(mut previous) = previous {
-        kill_child(&mut previous).await;
+        kill_child_handle(&mut previous).await;
     }
     match loom_app_client::connect(stdout, stdin, client_config).await {
         Ok((client, events)) => Ok((client, events)),
         Err(error) => {
             slot.kill().await;
-            Err(format!(
-                "failed to connect remote command `{command}`: {error}"
+            let stderr = stderr_for_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .snapshot();
+            Err(format_with_stderr(
+                format!("failed to connect remote command `{command}`: {error}"),
+                &stderr,
             ))
         }
     }
 }
 
 struct ChildSlot {
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<ChildHandle>>,
 }
 
 impl ChildSlot {
@@ -267,30 +391,39 @@ impl ChildSlot {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<ChildHandle>> {
         self.child
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn replace(&self, child: Child) -> Option<Child> {
+    fn replace(&self, child: ChildHandle) -> Option<ChildHandle> {
         self.lock().replace(child)
     }
 
-    fn take(&self) -> Option<Child> {
+    fn take(&self) -> Option<ChildHandle> {
         self.lock().take()
     }
 
     async fn kill(&self) {
         if let Some(mut child) = self.take() {
-            kill_child(&mut child).await;
+            kill_child_handle(&mut child).await;
         }
     }
 }
 
-async fn kill_child(child: &mut Child) {
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(CHILD_WAIT_TIMEOUT, child.wait()).await;
+async fn kill_child_handle(handle: &mut ChildHandle) {
+    kill_process_group(handle.pid);
+    let _ = handle.child.start_kill();
+    let _ = tokio::time::timeout(CHILD_WAIT_TIMEOUT, handle.child.wait()).await;
+    if let Some(mut task) = handle.stderr_task.take()
+        && tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut task)
+            .await
+            .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 /// Registry of every remote child spawned by this frontend.
@@ -343,13 +476,17 @@ impl Drop for ChildRegistry {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
         for slot in slots {
-            let Some(mut child) = slot.take() else {
+            let Some(mut handle) = slot.take() else {
                 continue;
             };
-            let _ = child.start_kill();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = tokio::time::timeout(CHILD_WAIT_TIMEOUT, child.wait()).await;
+            kill_process_group(handle.pid);
+            let _ = handle.child.start_kill();
+            if let Some(task) = handle.stderr_task.take() {
+                task.abort();
+            }
+            if let Ok(handle_rt) = tokio::runtime::Handle::try_current() {
+                handle_rt.spawn(async move {
+                    let _ = tokio::time::timeout(CHILD_WAIT_TIMEOUT, handle.child.wait()).await;
                 });
             }
         }
@@ -408,5 +545,123 @@ async fn abort_servers(mut servers: Vec<JoinHandle<Result<(), LoomError>>>) {
     }
     for server in servers {
         let _ = server.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stderr_tail_retains_last_four_kib() {
+        let mut tail = StderrTail::default();
+        let prefix = vec![b'a'; MAX_STDERR_TAIL_BYTES];
+        let suffix = b"final-error-line\n";
+        tail.push(&prefix);
+        tail.push(suffix);
+        let snap = tail.snapshot();
+        assert!(snap.len() <= MAX_STDERR_TAIL_BYTES);
+        assert!(snap.ends_with("final-error-line"));
+        assert!(!snap.starts_with(&"a".repeat(MAX_STDERR_TAIL_BYTES)));
+
+        let single_big = format!("{}END", "x".repeat(MAX_STDERR_TAIL_BYTES + 200));
+        tail.push(single_big.as_bytes());
+        let snap2 = tail.snapshot();
+        assert_eq!(snap2.len(), MAX_STDERR_TAIL_BYTES);
+        assert!(snap2.ends_with("END"));
+    }
+
+    #[test]
+    fn format_with_stderr_appends_only_when_non_empty() {
+        assert_eq!(
+            format_with_stderr("failed to connect".to_string(), ""),
+            "failed to connect"
+        );
+        assert_eq!(
+            format_with_stderr("failed to connect".to_string(), "permission denied"),
+            "failed to connect (stderr: permission denied)"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_remote_process_captures_stderr_output() {
+        let slot = Arc::new(ChildSlot::new());
+        let cmd = if cfg!(windows) {
+            "echo remote-stderr-boom 1>&2"
+        } else {
+            "echo remote-stderr-boom >&2; sleep 1"
+        };
+        let (client, _events) = spawn_remote_process(cmd, &slot, tui_client_config())
+            .await
+            .expect("spawn remote process");
+        let tail_ref = slot
+            .lock()
+            .as_ref()
+            .map(|h| Arc::clone(&h.stderr_tail))
+            .expect("child handle installed");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let captured = loop {
+            let text = tail_ref
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .snapshot();
+            if text.contains("remote-stderr-boom") || tokio::time::Instant::now() >= deadline {
+                break text;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        drop(client);
+        slot.kill().await;
+        assert!(
+            captured.contains("remote-stderr-boom"),
+            "expected stderr capture, got {captured:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_all_terminates_remote_process_group_descendants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+        let command = format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}' && wait",
+            pid_file.display()
+        );
+        let registry = ChildRegistry::new();
+        let slot = Arc::new(ChildSlot::new());
+        registry.register(Arc::clone(&slot));
+        let (_client, _events) = spawn_remote_process(&command, &slot, tui_client_config())
+            .await
+            .expect("spawn remote process");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let grandchild_pid: libc::pid_t = loop {
+            if let Ok(contents) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = contents.trim().parse::<libc::pid_t>()
+            {
+                break pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for grandchild pid file"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        assert_eq!(unsafe { libc::kill(grandchild_pid, 0) }, 0);
+        registry.kill_all().await;
+
+        let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < exit_deadline,
+                "grandchild process {grandchild_pid} survived kill_all"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
