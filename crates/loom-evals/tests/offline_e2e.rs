@@ -268,14 +268,14 @@ async fn multi_turn_approval_suspension_correlation_and_recovery_e2e() {
     tampered.argument_digest = Some("sha256:0000000000000000".to_string());
     let mismatch = conn1
         .client
-        .interaction_resolve_for(&tampered, InteractionResolution::Approved)
+        .interaction_resolve_for(&tampered, InteractionResolution::approved())
         .await;
     assert!(mismatch.is_err(), "tampered argument_digest must fail");
 
     // Authoritative resolution with matching correlation succeeds.
     let resolved = conn1
         .client
-        .interaction_resolve_for(&pending, InteractionResolution::Approved)
+        .interaction_resolve_for(&pending, InteractionResolution::approved())
         .await
         .expect("valid resolve");
     assert_eq!(

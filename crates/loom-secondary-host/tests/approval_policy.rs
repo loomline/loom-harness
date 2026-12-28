@@ -321,7 +321,7 @@ async fn prepare_suspension_resume_rechecks_policy_generation_and_emits_metadata
     )
     .unwrap();
     let deny_err = hardened
-        .prepare_suspension_resume("ix-1", InteractionResolution::Approved)
+        .prepare_suspension_resume("ix-1", InteractionResolution::approved())
         .unwrap_err();
     assert_eq!(deny_err.kind, ErrorKind::Permission);
     drop(hardened);
@@ -348,7 +348,7 @@ async fn prepare_suspension_resume_rechecks_policy_generation_and_emits_metadata
     )
     .unwrap();
     let stale_err = reloaded
-        .prepare_suspension_resume("ix-1", InteractionResolution::Approved)
+        .prepare_suspension_resume("ix-1", InteractionResolution::approved())
         .unwrap_err();
     assert_eq!(stale_err.kind, ErrorKind::Conflict);
     assert_eq!(

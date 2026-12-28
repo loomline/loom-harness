@@ -388,6 +388,9 @@ fn trigger_matrix_builds_reasons_and_dedupes() {
                 kind: InteractionKind::UserInput {
                     prompt: "which file?".to_string(),
                     options: Vec::new(),
+                    option_descriptions: Vec::new(),
+                    multi_select: false,
+                    questions: Vec::new(),
                 },
             },
             &ctx,

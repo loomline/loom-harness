@@ -106,7 +106,7 @@ fn fifo_modal_queue_deduplicates_shows_count_and_advances() {
         15,
         SessionEvent::InteractionResolved {
             interaction_id: "i-1".to_string(),
-            resolution: InteractionResolution::Approved,
+            resolution: InteractionResolution::approved(),
         },
     ));
     assert_eq!(state.modals.len(), 1);
@@ -131,7 +131,7 @@ fn fifo_modal_queue_deduplicates_shows_count_and_advances() {
             operation_id: Some("op-i-2".to_string()),
             attempt: Some(2),
             argument_digest: Some("sha256:digest-i-2".to_string()),
-            resolution: InteractionResolution::Approved,
+            resolution: InteractionResolution::approved_with_scope(GrantScope::Once),
         }]
     );
     assert_eq!(state.modals.len(), 1);
@@ -263,9 +263,14 @@ fn approval_modal_shows_reason_suggestions_scope_timeout_and_submits_feedback() 
     );
     assert!(rendered.contains("timeout: 12s"), "{rendered}");
     assert!(rendered.contains("command: rm -rf /tmp/test"), "{rendered}");
-    assert!(rendered.contains("once"), "{rendered}");
-    assert!(rendered.contains("session (rm:/tmp/test)"), "{rendered}");
-    assert!(rendered.contains("persistent (user)"), "{rendered}");
+    assert!(rendered.contains("Once"), "{rendered}");
+    assert!(rendered.contains("Session (rm:/tmp/test)"), "{rendered}");
+    assert!(
+        rendered.contains("Always (user): rm -rf /tmp/test"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("[ Once ]"), "{rendered}");
+    assert!(rendered.contains("[ Deny ]"), "{rendered}");
 
     // Enter deny-with-feedback mode, type reason, verify editor renders, submit.
     press(&mut state, ch('f'));

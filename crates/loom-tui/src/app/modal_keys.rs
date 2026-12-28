@@ -1,9 +1,11 @@
 //! Pure key and paste handling for each modal dialog.
 
+use std::time::Instant;
+
 use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::{
-    InteractionKind, InteractionResolution, ModelSummary, PendingInteraction,
-    PermissionModeDescriptor, PermissionModeRisk, SessionListEntry,
+    GrantScope, InteractionResolution, ModelSummary, PendingInteraction, PermissionModeDescriptor,
+    PermissionModeRisk, SessionListEntry,
 };
 
 use crate::action::Action;
@@ -82,7 +84,7 @@ fn filter_line_count(contents: Option<&str>) -> usize {
     contents.map_or(0, |text| text.lines().count())
 }
 
-fn close_resolved(
+pub(crate) fn close_resolved(
     interaction: &PendingInteraction,
     resolution: InteractionResolution,
 ) -> ModalKeyOutcome {
@@ -98,6 +100,7 @@ fn close_resolved(
 }
 
 impl Modal {
+    #[allow(dead_code)]
     pub(crate) fn handle_key(
         &mut self,
         key: KeyStroke,
@@ -105,29 +108,56 @@ impl Modal {
         width: usize,
         approval_recorder: bool,
     ) -> ModalKeyOutcome {
+        self.handle_key_at(key, action, width, approval_recorder, Instant::now())
+    }
+
+    pub(crate) fn handle_key_at(
+        &mut self,
+        key: KeyStroke,
+        action: Option<Action>,
+        width: usize,
+        approval_recorder: bool,
+        now: Instant,
+    ) -> ModalKeyOutcome {
         match self {
             Self::Approval {
                 interaction,
                 selected,
+                selected_scope,
                 feedback,
                 scroll,
                 cached_args,
+                guard_until,
             } => approval_key(
                 interaction,
                 selected,
+                selected_scope,
                 feedback,
                 scroll,
                 cached_args,
+                guard_until,
                 approval_recorder,
                 key,
                 action,
                 width,
+                now,
             ),
             Self::AskUser {
                 interaction,
                 composer,
                 selected_option,
-            } => ask_user_key(interaction, composer, selected_option, key, action, width),
+                multi_selected,
+                wizard,
+            } => super::ask_user::ask_user_key(
+                interaction,
+                composer,
+                selected_option,
+                multi_selected,
+                wizard,
+                key,
+                action,
+                width,
+            ),
             Self::SessionPicker {
                 entries,
                 filter,
@@ -225,10 +255,10 @@ impl Modal {
             Self::AskUser {
                 composer,
                 selected_option,
+                wizard,
                 ..
             } => {
-                *selected_option = None;
-                composer.insert_str(text);
+                super::ask_user::ask_user_paste(composer, selected_option, wizard, text);
             }
             Self::SessionPicker {
                 filter,
@@ -288,14 +318,22 @@ impl Modal {
 fn approval_key(
     interaction: &PendingInteraction,
     selected: &mut ApprovalChoice,
+    selected_scope: &mut usize,
     feedback: &mut Option<Composer>,
     scroll: &mut usize,
     cached_args: &mut Option<(usize, Vec<String>)>,
+    guard_until: &mut Option<Instant>,
     approval_recorder: bool,
     key: KeyStroke,
     action: Option<Action>,
     width: usize,
+    now: Instant,
 ) -> ModalKeyOutcome {
+    if guard_until.is_some_and(|until| now >= until) {
+        *guard_until = None;
+    }
+    let guard_active = guard_until.is_some_and(|until| now < until);
+
     if let Some(composer) = feedback.as_mut() {
         match action {
             Some(Action::ModalCancel) => {
@@ -325,22 +363,38 @@ fn approval_key(
         handle_single_line_key(composer, key, width);
         return ModalKeyOutcome::None;
     }
+
+    let scopes = super::modals::effective_scope_options(interaction, approval_recorder);
+    let has_deny_scope = scopes.iter().any(|s| matches!(s, GrantScope::Deny { .. }));
+    let use_scopes = !scopes.is_empty();
+    let scope_choice_count = scopes.len() + usize::from(!has_deny_scope);
+    if use_scopes && *selected_scope >= scope_choice_count {
+        *selected_scope = 0;
+    }
     let allow_always = super::modals::allow_always_enabled(interaction, approval_recorder);
     let max_scroll = super::modals::cached_approval_arg_lines(interaction, width, cached_args)
         .len()
         .saturating_sub(1);
     match action {
         Some(Action::ModalPrev) => {
-            *selected = selected.prev();
-            if !allow_always && *selected == ApprovalChoice::ApproveAlways {
-                *selected = ApprovalChoice::Approve;
+            if use_scopes {
+                *selected_scope = (*selected_scope + scope_choice_count - 1) % scope_choice_count;
+            } else {
+                *selected = selected.prev();
+                if !allow_always && *selected == ApprovalChoice::ApproveAlways {
+                    *selected = ApprovalChoice::Approve;
+                }
             }
             return ModalKeyOutcome::None;
         }
         Some(Action::ModalNext) => {
-            *selected = selected.next();
-            if !allow_always && *selected == ApprovalChoice::ApproveAlways {
-                *selected = ApprovalChoice::Deny;
+            if use_scopes {
+                *selected_scope = (*selected_scope + 1) % scope_choice_count;
+            } else {
+                *selected = selected.next();
+                if !allow_always && *selected == ApprovalChoice::ApproveAlways {
+                    *selected = ApprovalChoice::Deny;
+                }
             }
             return ModalKeyOutcome::None;
         }
@@ -377,15 +431,30 @@ fn approval_key(
             );
         }
         Some(Action::ModalConfirm) => {
-            let resolution = match *selected {
-                ApprovalChoice::Approve => InteractionResolution::Approved,
-                ApprovalChoice::ApproveAlways if allow_always => {
-                    InteractionResolution::ApprovedAlways
+            if guard_active {
+                return ModalKeyOutcome::None;
+            }
+            let resolution = if use_scopes {
+                match scopes.get(*selected_scope) {
+                    Some(GrantScope::Deny { rule }) => InteractionResolution::Denied {
+                        reason: Some(rule.clone().unwrap_or_else(|| "denied by user".to_string())),
+                    },
+                    Some(scope) => InteractionResolution::approved_with_scope(scope.clone()),
+                    None => InteractionResolution::Denied {
+                        reason: Some("denied by user".to_string()),
+                    },
                 }
-                ApprovalChoice::ApproveAlways => InteractionResolution::Approved,
-                ApprovalChoice::Deny => InteractionResolution::Denied {
-                    reason: Some("denied by user".to_string()),
-                },
+            } else {
+                match *selected {
+                    ApprovalChoice::Approve => InteractionResolution::approved(),
+                    ApprovalChoice::ApproveAlways if allow_always => {
+                        InteractionResolution::ApprovedAlways
+                    }
+                    ApprovalChoice::ApproveAlways => InteractionResolution::approved(),
+                    ApprovalChoice::Deny => InteractionResolution::Denied {
+                        reason: Some("denied by user".to_string()),
+                    },
+                }
             };
             return close_resolved(interaction, resolution);
         }
@@ -394,9 +463,36 @@ fn approval_key(
     }
     if let Some(ch) = plain_char(key) {
         match ch.to_ascii_lowercase() {
-            'y' => return close_resolved(interaction, InteractionResolution::Approved),
+            'y' => {
+                if guard_active {
+                    return ModalKeyOutcome::None;
+                }
+                let resolution = if use_scopes {
+                    InteractionResolution::approved_with_scope(GrantScope::Once)
+                } else {
+                    InteractionResolution::approved()
+                };
+                return close_resolved(interaction, resolution);
+            }
             'a' if allow_always => {
-                return close_resolved(interaction, InteractionResolution::ApprovedAlways);
+                if guard_active {
+                    return ModalKeyOutcome::None;
+                }
+                let resolution = if use_scopes {
+                    if let Some(scope) = scopes.iter().find(|s| {
+                        matches!(
+                            s,
+                            GrantScope::Persistent { .. } | GrantScope::RuleAmendment { .. }
+                        )
+                    }) {
+                        InteractionResolution::approved_with_scope(scope.clone())
+                    } else {
+                        InteractionResolution::ApprovedAlways
+                    }
+                } else {
+                    InteractionResolution::ApprovedAlways
+                };
+                return close_resolved(interaction, resolution);
             }
             'n' => {
                 return close_resolved(
@@ -421,83 +517,6 @@ fn approval_key(
             }
             _ => {}
         }
-    }
-    ModalKeyOutcome::None
-}
-
-fn ask_user_options(interaction: &PendingInteraction) -> &[String] {
-    match &interaction.kind {
-        InteractionKind::UserInput { options, .. } => options,
-        _ => &[],
-    }
-}
-
-fn ask_user_key(
-    interaction: &PendingInteraction,
-    composer: &mut Composer,
-    selected_option: &mut Option<usize>,
-    key: KeyStroke,
-    action: Option<Action>,
-    width: usize,
-) -> ModalKeyOutcome {
-    if action == Some(Action::ModalCancel) {
-        return close_resolved(
-            interaction,
-            InteractionResolution::Denied {
-                reason: Some("cancelled".to_string()),
-            },
-        );
-    }
-    let options = ask_user_options(interaction);
-    if !options.is_empty()
-        && let Some(index) = *selected_option
-    {
-        match action {
-            Some(Action::ModalUp) => {
-                *selected_option = Some(move_selection(index, -1, options.len()));
-                return ModalKeyOutcome::None;
-            }
-            Some(Action::ModalDown) => {
-                *selected_option = Some(move_selection(index, 1, options.len()));
-                return ModalKeyOutcome::None;
-            }
-            Some(Action::ModalConfirm) => {
-                if let Some(answer) = options.get(index).cloned() {
-                    return close_resolved(interaction, InteractionResolution::Answered { answer });
-                }
-            }
-            _ => {}
-        }
-    }
-    match action {
-        Some(Action::ModalNewline) => {
-            composer.newline();
-            *selected_option = None;
-            return ModalKeyOutcome::None;
-        }
-        Some(Action::ModalConfirm) => {
-            let answer = composer.expanded_text();
-            if answer.trim().is_empty() {
-                return ModalKeyOutcome::None;
-            }
-            return close_resolved(interaction, InteractionResolution::Answered { answer });
-        }
-        Some(Action::ModalUp | Action::ModalDown)
-        | Some(Action::ModalPrev | Action::ModalNext)
-        | Some(Action::ModalTop | Action::ModalBottom)
-        | Some(Action::ModalPageUp | Action::ModalPageDown) => {
-            if composer.handle_edit_key(key, width) {
-                *selected_option = None;
-            }
-            return ModalKeyOutcome::None;
-        }
-        Some(Action::Cancel | Action::Submit | Action::FollowUp) => {
-            return ModalKeyOutcome::None;
-        }
-        Some(_) | None => {}
-    }
-    if composer.handle_edit_key(key, width) {
-        *selected_option = None;
     }
     ModalKeyOutcome::None
 }

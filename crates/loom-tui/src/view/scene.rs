@@ -19,7 +19,9 @@ use crate::transcript::TranscriptRow;
 use super::agent_strip::{agent_strip_lines, agent_strip_row_count};
 use super::chrome::{box_inner, framed_box};
 use super::command_complete::compose_command_complete_palette;
-use super::composer::{attachments_line, composer_window, compute_layout_with_queue};
+use super::composer::{
+    attachments_line, composer_border, composer_window, compute_layout_with_queue,
+};
 use super::file_palette::compose_file_palette;
 use super::footer::footer_line;
 use super::modal::compose_modal;
@@ -266,6 +268,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
                         .interaction()
                         .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
                     state.capabilities.approval_recorder,
+                    state.transcript.tool_renderers(),
                     theme,
                 )
             {
@@ -446,7 +449,8 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
                 ));
             }
         }
-        let lines = framed_box(rect, None, theme.border, &inner_lines);
+        let (border_style, border_title) = composer_border(state, theme);
+        let lines = framed_box(rect, border_title.as_ref(), border_style, &inner_lines);
         SceneRegion { area: rect, lines }
     });
 

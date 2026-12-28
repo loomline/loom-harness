@@ -1083,6 +1083,7 @@
       "oneOf": [
         {
           "properties": {
+            "grant_scope": {},
             "type": {
               "const": "approved"
             }

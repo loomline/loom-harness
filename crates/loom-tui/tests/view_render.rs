@@ -835,62 +835,81 @@ fn usage_without_cost_hides_cost_segment() {
 }
 
 #[test]
-fn approval_modal_formats_command_edit_and_plan_arguments_without_json_escaping() {
-    let snapshot = snapshot_with(vec![]);
-
-    let cases = [
-        (
-            "bash",
-            json!({"command": "python3 -m unittest", "workdir": "/repo"}),
-            vec!["workdir: /repo", "$ python3 -m unittest"],
-            vec!["\"command\""],
-        ),
-        (
-            "edit",
-            json!({
-                "path": "calc.py",
-                "edits": [
-                    {"old_string": "a = 1", "new_string": "a = 2"},
-                    {"old_string": "b = 1", "new_string": "b = 3"}
-                ]
-            }),
-            vec!["path: calc.py", "-a = 1", "+a = 2", "-b = 1", "+b = 3"],
-            vec!["\"old_string\""],
-        ),
-        (
-            "exit_plan_mode",
-            json!({"plan": "# Plan\n\n1. Add test\n2. Run unittest"}),
-            vec!["# Plan", "1. Add test", "2. Run unittest"],
-            vec!["\\n"],
-        ),
-    ];
-
-    for (tool_name, arguments, must_contain, must_not_contain) in cases {
-        let mut state = state_with(&snapshot);
-        let mut interaction = approval_interaction();
-        interaction.id = format!("int-{tool_name}");
-        interaction.kind = InteractionKind::ToolApproval {
-            call_id: format!("call-{tool_name}"),
-            tool_name: tool_name.to_string(),
-            arguments,
-            reason: None,
-            annotations: Default::default(),
-        };
-        state.modals.push(modal_for_interaction(&interaction));
-        let text = render_snapshot(&mut state, 80, 24);
-        for needle in must_contain {
-            assert!(
-                text.contains(needle),
-                "expected {needle:?} for {tool_name}, got:\n{text}"
-            );
+fn approval_modal_delegates_preview_to_tool_renderer_and_falls_back_to_json() {
+    struct PreviewRenderer;
+    impl loom_tui::tool::ToolRenderer for PreviewRenderer {
+        fn render_header(
+            &self,
+            name: &str,
+            _arguments: &serde_json::Value,
+            theme: &Theme,
+            _width: usize,
+        ) -> Vec<ratatui::text::Line<'static>> {
+            vec![ratatui::text::Line::from(ratatui::text::Span::styled(
+                name.to_string(),
+                theme.tool,
+            ))]
         }
-        for forbidden in must_not_contain {
-            assert!(
-                !text.contains(forbidden),
-                "did not expect {forbidden:?} for {tool_name}, got:\n{text}"
-            );
+
+        fn render_output(
+            &self,
+            _view: &loom_tui::tool::ToolView<'_>,
+            _expanded: bool,
+            _theme: &Theme,
+            _width: usize,
+        ) -> Vec<ratatui::text::Line<'static>> {
+            Vec::new()
+        }
+
+        fn render_approval_args(
+            &self,
+            _name: &str,
+            arguments: &serde_json::Value,
+            theme: &Theme,
+            _width: usize,
+        ) -> Option<Vec<ratatui::text::Line<'static>>> {
+            let summary = arguments.get("summary")?.as_str()?;
+            Some(vec![ratatui::text::Line::from(
+                ratatui::text::Span::styled(format!("preview: {summary}"), theme.accent),
+            )])
         }
     }
+
+    let snapshot = snapshot_with(vec![]);
+    let mut state = state_with(&snapshot);
+    let mut registry = loom_tui::ToolRendererRegistry::new();
+    registry.register("custom_tool", std::sync::Arc::new(PreviewRenderer));
+    state.set_tool_renderers(registry);
+
+    let mut custom = approval_interaction();
+    custom.id = "int-custom".to_string();
+    custom.kind = InteractionKind::ToolApproval {
+        call_id: "call-custom".to_string(),
+        tool_name: "custom_tool".to_string(),
+        arguments: json!({"summary": "safe change"}),
+        reason: None,
+        annotations: Default::default(),
+    };
+    state.modals.push(modal_for_interaction(&custom));
+    let text = render_snapshot(&mut state, 80, 24);
+    assert!(text.contains("preview: safe change"), "{text}");
+    assert!(!text.contains("\"summary\""), "{text}");
+
+    // Unregistered tools fall back to pretty-printed JSON without coding shapes.
+    state.modals.clear();
+    let mut generic = approval_interaction();
+    generic.id = "int-generic".to_string();
+    generic.kind = InteractionKind::ToolApproval {
+        call_id: "call-generic".to_string(),
+        tool_name: "unregistered".to_string(),
+        arguments: json!({"command": "echo hi", "workdir": "/repo"}),
+        reason: None,
+        annotations: Default::default(),
+    };
+    state.modals.push(modal_for_interaction(&generic));
+    let fallback_text = render_snapshot(&mut state, 80, 24);
+    assert!(fallback_text.contains("\"command\""), "{fallback_text}");
+    assert!(fallback_text.contains("\"workdir\""), "{fallback_text}");
 }
 
 #[test]

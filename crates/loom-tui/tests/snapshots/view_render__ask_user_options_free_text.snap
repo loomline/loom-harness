@@ -7,11 +7,11 @@ expression: text
 
 
 
-
   ┌Input requested───────────────────────────────────────────────────────────┐
   │ Pick one                                                                 │
   │   [1] alpha                                                              │
   │   [2] beta                                                               │
+  │   Other                                                                  │
   │ typing switches to free text                                             │
   │ answer:                                                                  │
   │ custom                                                                   │

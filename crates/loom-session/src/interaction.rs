@@ -87,6 +87,9 @@ fn suspension_to_pending_interaction_with_args(
             InteractionKind::UserInput {
                 prompt,
                 options: Vec::new(),
+                option_descriptions: Vec::new(),
+                multi_select: false,
+                questions: Vec::new(),
             }
         }
         SuspensionRequest::UserInput {
@@ -94,6 +97,9 @@ fn suspension_to_pending_interaction_with_args(
         } => InteractionKind::UserInput {
             prompt: prompt.clone(),
             options: options.clone(),
+            option_descriptions: Vec::new(),
+            multi_select: false,
+            questions: Vec::new(),
         },
     };
     let mut pending = PendingInteraction::new(interaction_id, kind)

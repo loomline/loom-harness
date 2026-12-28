@@ -578,7 +578,7 @@ async fn client_flow_against_real_server() {
         .interaction_resolve(
             &session_id,
             &interaction_id,
-            InteractionResolution::Approved,
+            InteractionResolution::approved(),
         )
         .await
         .expect("resolve interaction");
@@ -604,7 +604,7 @@ async fn client_flow_against_real_server() {
             } => {
                 assert!(changed);
                 assert_eq!(id, &interaction_id);
-                assert_eq!(resolution, &InteractionResolution::Approved);
+                assert_eq!(resolution, &InteractionResolution::approved());
                 saw_resolved = true;
             }
             SessionEvent::ToolEnd {

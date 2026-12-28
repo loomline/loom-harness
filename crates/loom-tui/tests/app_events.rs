@@ -468,7 +468,7 @@ fn interaction_pending_and_resolved_update_pending_and_modals() {
         13,
         SessionEvent::InteractionResolved {
             interaction_id: "int-b".to_string(),
-            resolution: InteractionResolution::Approved,
+            resolution: InteractionResolution::approved(),
         },
     ));
     assert!(state.pending.is_empty());
@@ -499,7 +499,7 @@ fn resolving_one_interaction_advances_queued_modal() {
         13,
         SessionEvent::InteractionResolved {
             interaction_id: "int-a".to_string(),
-            resolution: InteractionResolution::Approved,
+            resolution: InteractionResolution::approved(),
         },
     ));
     assert_eq!(state.pending.len(), 1);

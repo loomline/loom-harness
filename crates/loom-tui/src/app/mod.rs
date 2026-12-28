@@ -57,6 +57,7 @@
 
 mod agent_strip;
 mod artifact_modal;
+mod ask_user;
 mod board_modal;
 mod commands;
 mod diagnostics;
@@ -80,6 +81,7 @@ mod update;
 
 pub use agent_strip::{AGENT_STRIP_MAX_VISIBLE_ROWS, AgentStripEntry, AgentStripState};
 pub use artifact_modal::{ARTIFACT_PREVIEW_BYTES, ArtifactModalState};
+pub use ask_user::{AskUserStepState, AskUserWizard};
 pub use board_modal::{
     BoardModalMode, BoardModalState, DEFAULT_BOARD_MEMBER_ID, DEFAULT_BOARD_READ_LIMIT,
 };
@@ -90,10 +92,14 @@ pub use extension_ui::{
     ExtensionUiControlState, controls_from_document, extension_ui_prompt, extension_ui_values,
 };
 pub use modals::{
-    ApprovalChoice, CloseTabChoice, MODAL_SCROLL_PAGE, Modal, ModalStack, PickerMode,
-    filter_models, filter_sessions, modal_for_interaction, model_matches_current,
+    APPROVAL_IDLE_GUARD, ApprovalChoice, CloseTabChoice, MODAL_SCROLL_PAGE, Modal, ModalStack,
+    PickerMode, filter_models, filter_sessions, modal_for_interaction, modal_for_interaction_at,
+    model_matches_current,
 };
-pub(crate) use modals::{allow_always_enabled, format_approval_arg_lines, modal_outer_width};
+pub(crate) use modals::{
+    allow_always_enabled, effective_scope_options, format_approval_arg_lines,
+    format_grant_scope_label, modal_outer_width,
+};
 pub use shell::{TabBarState, TabSummary};
 pub use side_panel::{SUBAGENT_HISTORY_LIMIT, SidePanelStatus, SubagentSidePanel};
 pub use state::{

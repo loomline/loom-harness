@@ -89,11 +89,12 @@ impl AppState {
     ) -> DispatchOutcome {
         let width = self.modal_content_width();
         let approval_recorder = self.capabilities.approval_recorder;
+        let now = Instant::now();
         let outcome = {
             let Some(modal) = self.modals.top_mut() else {
                 return DispatchOutcome::Declined;
             };
-            modal.handle_key(key, action, width, approval_recorder)
+            modal.handle_key_at(key, action, width, approval_recorder, now)
         };
         match outcome {
             ModalKeyOutcome::None => DispatchOutcome::Handled(Vec::new()),
@@ -107,6 +108,22 @@ impl AppState {
             ModalKeyOutcome::CloseWith(effect) => {
                 let closed_interaction = if let Some(modal) = self.modals.pop() {
                     let was_interaction = modal.interaction().is_some();
+                    match &effect {
+                        Effect::ResolveInteraction {
+                            interaction_id,
+                            resolution: loom_app_client::InteractionResolution::Answered { .. },
+                            ..
+                        } => {
+                            self.clear_ask_user_draft(interaction_id);
+                        }
+                        Effect::ResolveInteraction {
+                            resolution: loom_app_client::InteractionResolution::Denied { .. },
+                            ..
+                        } => {
+                            self.preserve_ask_user_draft(&modal);
+                        }
+                        _ => {}
+                    }
                     self.cleanup_closed_modal(&modal);
                     was_interaction
                 } else {
@@ -364,6 +381,7 @@ impl AppState {
         };
         let mut effects = Vec::new();
         if handled {
+            self.record_composer_key_at(Instant::now());
             self.sync_palette();
             effects.extend(self.sync_mentions());
         }
@@ -704,6 +722,7 @@ impl AppState {
         let handled = self.composer.handle_edit_key(key, width);
         let mut effects = Vec::new();
         if handled {
+            self.record_composer_key_at(Instant::now());
             self.vim.reconcile(self.composer.editor_mut());
             self.sync_palette();
             effects.extend(self.sync_mentions());

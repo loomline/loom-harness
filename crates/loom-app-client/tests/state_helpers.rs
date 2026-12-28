@@ -167,7 +167,7 @@ fn pending_interactions_apply_events_and_report_changes() {
 
     let resolved_event = SessionEvent::InteractionResolved {
         interaction_id: "interaction-1".to_string(),
-        resolution: InteractionResolution::Approved,
+        resolution: InteractionResolution::approved(),
     };
     assert!(pending.apply(&resolved_event));
     assert!(!pending.apply(&resolved_event));

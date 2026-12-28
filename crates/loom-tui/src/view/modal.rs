@@ -1,5 +1,7 @@
 //! Centered modal dialog composition and modal geometry.
 
+use std::time::Instant;
+
 use loom_app_client::{ApprovalReason, GrantScope, InteractionKind, PendingInteraction};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
@@ -8,7 +10,8 @@ use ratatui::text::{Line, Span};
 use crate::app::{ApprovalChoice, CloseTabChoice, Modal};
 use crate::editor::Composer;
 use crate::theme::Theme;
-use crate::width::{display_width, sanitize_text, truncate_with_ellipsis, wrap_line, wrap_text};
+use crate::tool::ToolRendererRegistry;
+use crate::width::{sanitize_text, truncate_with_ellipsis, wrap_line, wrap_text};
 
 use super::chrome::{box_inner, framed_box};
 use super::composer::composer_window;
@@ -18,13 +21,13 @@ use super::tree;
 
 /// Cursor position relative to the modal inner content area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CursorSpec {
+pub(super) struct CursorSpec {
     pub row: usize,
     pub col: usize,
 }
 
 /// Content prepared by a modal-specific builder before clipping and layout.
-pub(crate) struct ModalView {
+pub(super) struct ModalView {
     pub title: String,
     pub lines: Vec<Line<'static>>,
     pub hints: &'static str,
@@ -79,6 +82,7 @@ pub(crate) fn compose_modal(
     modal: &Modal,
     queue_position: Option<(usize, usize)>,
     approval_recorder: bool,
+    tool_renderers: &ToolRendererRegistry,
     theme: &Theme,
 ) -> Option<ModalScene> {
     let max_width = modal_width(area);
@@ -109,6 +113,7 @@ pub(crate) fn compose_modal(
         modal,
         queue_position,
         approval_recorder,
+        tool_renderers,
         content_width,
         body_cap,
         theme,
@@ -163,11 +168,12 @@ pub(crate) fn compose_modal(
     })
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn build_modal(
     modal: &Modal,
     queue_position: Option<(usize, usize)>,
     approval_recorder: bool,
+    tool_renderers: &ToolRendererRegistry,
     width: usize,
     body_cap: usize,
     theme: &Theme,
@@ -186,17 +192,23 @@ fn build_modal(
         Modal::Approval {
             interaction,
             selected,
+            selected_scope,
             feedback,
             scroll,
             cached_args,
+            guard_until,
         } => {
+            let guard_active = guard_until.is_some_and(|until| Instant::now() < until);
             let (view, approval_scroll, approval_cached_args) = approval_view(
                 interaction,
                 *selected,
+                *selected_scope,
                 feedback.as_ref(),
                 *scroll,
                 cached_args.as_ref(),
+                guard_active,
                 approval_recorder,
+                tool_renderers,
                 queue_position,
                 width,
                 body_cap,
@@ -208,10 +220,14 @@ fn build_modal(
             interaction,
             composer,
             selected_option,
-        } => ask_user_view(
+            multi_selected,
+            wizard,
+        } => super::ask_user::ask_user_view(
             interaction,
             composer,
             *selected_option,
+            multi_selected,
+            wizard.as_ref(),
             queue_position,
             width,
             body_cap,
@@ -325,11 +341,7 @@ fn build_modal(
 }
 
 fn approval_arg_style(row: &str, theme: &Theme) -> Style {
-    if row.starts_with('+') && !row.starts_with("+++") {
-        theme.tool_diff_add
-    } else if row.starts_with('-') && row != "---" && !row.starts_with("---") {
-        theme.tool_diff_del
-    } else if row.starts_with("$ ") || row.starts_with("path: ") {
+    if row.starts_with("$ ") || row.starts_with("path: ") {
         theme.base
     } else {
         theme.dim
@@ -350,13 +362,12 @@ fn wrap_text_line(text: &str, width: usize, style: Style) -> Vec<Line<'static>> 
 const HINTS_APPROVAL: &str =
     "y approve · a always · n deny · f note · ←/→ · ↑/↓ scroll · Enter/Esc";
 const HINTS_APPROVAL_NO_ALWAYS: &str = "y approve · n deny · f note · ←/→ · ↑/↓ scroll · Enter/Esc";
+const HINTS_APPROVAL_GUARD: &str = "wait 1s before confirming · n/Esc deny · ↑/↓ scroll";
 const HINTS_APPROVAL_FEEDBACK: &str = "Enter deny with feedback · Esc back";
-const HINTS_ASK_USER: &str =
-    "↑/↓ choose · type for free text · Enter submit · Alt+Enter newline · Esc cancel";
 const HINTS_INFO: &str = "↑/↓ PgUp/PgDn scroll · Esc/Enter close";
 const HINTS_CLOSE_TAB: &str = "↑/↓ ←/→ choose · Enter confirm · Esc keep tab open";
 
-fn title_with_queue(base: &str, queue_position: Option<(usize, usize)>) -> String {
+pub(super) fn title_with_queue(base: &str, queue_position: Option<(usize, usize)>) -> String {
     match queue_position {
         Some((current, total)) if total > 1 => format!("{base} ({current}/{total})"),
         _ => base.to_string(),
@@ -380,16 +391,31 @@ fn format_approval_reason(reason: &ApprovalReason) -> String {
 }
 
 fn format_grant_scope(scope: &GrantScope) -> String {
-    match scope {
-        GrantScope::Once => "once".to_string(),
-        GrantScope::Session { key } => format!("session ({key})"),
-        GrantScope::RuleAmendment { rule } => format!("rule: {rule}"),
-        GrantScope::Persistent { rule, destination } => {
-            format!("persistent ({destination}): {rule}")
+    crate::app::format_grant_scope_label(scope)
+}
+
+fn wrap_buttons(buttons: Vec<(&str, Style)>, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    for (label, style) in buttons {
+        let label_w = crate::width::display_width(label);
+        let sep_w = if current.is_empty() { 0 } else { 2 };
+        if !current.is_empty() && used + sep_w + label_w > width {
+            lines.push(Line::from(std::mem::take(&mut current)));
+            used = 0;
         }
-        GrantScope::Deny { rule: Some(rule) } => format!("deny: {rule}"),
-        GrantScope::Deny { rule: None } => "deny".to_string(),
+        if !current.is_empty() {
+            current.push(Span::raw("  "));
+            used += 2;
+        }
+        current.push(Span::styled(label.to_string(), style));
+        used += label_w;
     }
+    if !current.is_empty() {
+        lines.push(Line::from(current));
+    }
+    lines
 }
 
 fn format_remaining_timeout(ms: u64) -> String {
@@ -406,10 +432,13 @@ fn format_remaining_timeout(ms: u64) -> String {
 fn approval_view(
     interaction: &PendingInteraction,
     selected: ApprovalChoice,
+    selected_scope: usize,
     feedback: Option<&Composer>,
     scroll: usize,
     cached_args: Option<&(usize, Vec<String>)>,
+    guard_active: bool,
     approval_recorder: bool,
+    tool_renderers: &ToolRendererRegistry,
     queue_position: Option<(usize, usize)>,
     width: usize,
     body_cap: usize,
@@ -417,6 +446,8 @@ fn approval_view(
 ) -> (ModalView, Option<usize>, Option<(usize, Vec<String>)>) {
     let child_approval = crate::app::is_child_approval(interaction);
     let allow_always = crate::app::allow_always_enabled(interaction, approval_recorder);
+    let scopes = crate::app::effective_scope_options(interaction, approval_recorder);
+    let use_scopes = !scopes.is_empty();
     let base_title = if child_approval || interaction.source_label.is_some() {
         let source = interaction
             .source_label
@@ -440,6 +471,8 @@ fn approval_view(
     let title = title_with_queue(&base_title, queue_position);
     let hints = if feedback.is_some() {
         HINTS_APPROVAL_FEEDBACK
+    } else if guard_active {
+        HINTS_APPROVAL_GUARD
     } else if !allow_always {
         HINTS_APPROVAL_NO_ALWAYS
     } else {
@@ -458,7 +491,10 @@ fn approval_view(
         );
     }
     let InteractionKind::ToolApproval {
-        tool_name, reason, ..
+        tool_name,
+        arguments,
+        reason,
+        ..
     } = &interaction.kind
     else {
         return (
@@ -511,14 +547,10 @@ fn approval_view(
             ));
         }
     }
-    if !interaction.scope_options.is_empty() {
-        let scopes: Vec<String> = interaction
-            .scope_options
-            .iter()
-            .map(format_grant_scope)
-            .collect();
+    if !scopes.is_empty() {
+        let scope_labels: Vec<String> = scopes.iter().map(format_grant_scope).collect();
         header.extend(wrap_text_line(
-            &format!("scopes: {}", sanitize_inline(&scopes.join(", "))),
+            &format!("scopes: {}", sanitize_inline(&scope_labels.join(", "))),
             width,
             theme.dim,
         ));
@@ -545,6 +577,31 @@ fn approval_view(
                 col: rendered.cursor_col as usize,
             });
         }
+    } else if use_scopes {
+        let has_deny = scopes.iter().any(|s| matches!(s, GrantScope::Deny { .. }));
+        let mut labels: Vec<String> = scopes
+            .iter()
+            .map(|s| format!("[ {} ]", sanitize_inline(&format_grant_scope(s))))
+            .collect();
+        if !has_deny {
+            labels.push("[ Deny ]".to_string());
+        }
+        let active = selected_scope.min(labels.len().saturating_sub(1));
+        footer_lines = wrap_buttons(
+            labels
+                .iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    let style = if index == active {
+                        theme.selection
+                    } else {
+                        theme.base
+                    };
+                    (label.as_str(), style)
+                })
+                .collect(),
+            width.max(1),
+        );
     } else {
         let choices: &[(ApprovalChoice, &str)] = if !allow_always {
             &[
@@ -575,14 +632,25 @@ fn approval_view(
 
     let wrap_width = width.max(1);
     let mut new_cached_args: Option<(usize, Vec<String>)> = None;
-    let arg_lines: &[String] = match cached_args {
-        Some((cached_width, lines)) if *cached_width == wrap_width => lines.as_slice(),
-        _ => {
-            let formatted = crate::app::format_approval_arg_lines(interaction, wrap_width);
-            &new_cached_args.insert((wrap_width, formatted)).1
-        }
+    let renderer_lines = tool_renderers
+        .resolve(tool_name)
+        .render_approval_args(tool_name, arguments, theme, wrap_width);
+    let styled_args: Vec<Line<'static>> = if let Some(lines) = renderer_lines {
+        lines
+    } else {
+        let arg_lines: &[String] = match cached_args {
+            Some((cached_width, lines)) if *cached_width == wrap_width => lines.as_slice(),
+            _ => {
+                let formatted = crate::app::format_approval_arg_lines(interaction, wrap_width);
+                &new_cached_args.insert((wrap_width, formatted)).1
+            }
+        };
+        arg_lines
+            .iter()
+            .map(|row| line_with_style(row.clone(), approval_arg_style(row, theme)))
+            .collect()
     };
-    let total_args = arg_lines.len();
+    let total_args = styled_args.len();
     let footer_rows = footer_lines.len().min(body_cap);
     let remaining = body_cap - footer_rows;
     let header_budget = if remaining >= 2 {
@@ -617,15 +685,11 @@ fn approval_view(
                     ),
                     theme.dim,
                 ));
-                for row in arg_lines.iter().skip(start).take(arg_window) {
-                    lines.push(line_with_style(row.clone(), approval_arg_style(row, theme)));
-                }
+                lines.extend(styled_args.into_iter().skip(start).take(arg_window));
             } else {
                 approval_scroll = Some(0);
                 lines.push(line_with_style("arguments:".to_string(), theme.dim));
-                for row in arg_lines {
-                    lines.push(line_with_style(row.clone(), approval_arg_style(row, theme)));
-                }
+                lines.extend(styled_args);
             }
         }
     }
@@ -648,116 +712,6 @@ fn approval_view(
         approval_scroll,
         new_cached_args,
     )
-}
-
-fn push_selectable_options(
-    lines: &mut Vec<Line<'static>>,
-    options: &[String],
-    selected_option: Option<usize>,
-    width: usize,
-    theme: &Theme,
-) {
-    for (index, option) in options.iter().enumerate() {
-        let selected = selected_option == Some(index);
-        let marker = if selected { "› " } else { "  " };
-        let text = format!("{marker}[{}] {}", index + 1, sanitize_inline(option));
-        if selected {
-            let truncated = truncate_with_ellipsis(&text, width);
-            let used = display_width(&truncated);
-            let mut spans = vec![Span::styled(truncated, theme.selection)];
-            if used < width {
-                spans.push(Span::styled(" ".repeat(width - used), theme.selection));
-            }
-            lines.push(Line::from(spans));
-        } else {
-            lines.push(line_with_style(
-                truncate_with_ellipsis(&text, width),
-                theme.dim,
-            ));
-        }
-    }
-    if selected_option.is_none() {
-        lines.push(line_with_style(
-            truncate_with_ellipsis("typing switches to free text", width),
-            theme.dim,
-        ));
-    }
-}
-
-fn ask_user_view(
-    interaction: &PendingInteraction,
-    composer: &Composer,
-    selected_option: Option<usize>,
-    queue_position: Option<(usize, usize)>,
-    width: usize,
-    body_cap: usize,
-    theme: &Theme,
-) -> ModalView {
-    let title = title_with_queue("Input requested", queue_position);
-    let mut lines = Vec::new();
-    let mut cursor = None;
-    if body_cap == 0 {
-        return ModalView {
-            title,
-            lines,
-            hints: HINTS_ASK_USER,
-            cursor: None,
-        };
-    }
-    let (prompt, options) = match &interaction.kind {
-        InteractionKind::UserInput { prompt, options } => (prompt.as_str(), options.as_slice()),
-        _ => ("", &[][..]),
-    };
-    let mut top = Vec::new();
-    if !prompt.is_empty() {
-        top.extend(wrap_text_line(prompt, width, theme.base));
-    }
-    if !options.is_empty() {
-        push_selectable_options(&mut top, options, selected_option, width, theme);
-    }
-
-    let composer_cap = 4.min(body_cap.saturating_sub(1));
-    if composer_cap == 0 {
-        lines.extend(top.into_iter().take(body_cap));
-    } else {
-        let rendered = composer.render(width, theme);
-        let (offset, rows) = composer_window(
-            rendered.lines.len(),
-            rendered.cursor_row as usize,
-            composer_cap,
-        );
-        let reserved = 1 + rows;
-        let top_budget = body_cap.saturating_sub(reserved);
-        let top_truncated = top.len() > top_budget;
-        if top_truncated {
-            top.truncate(top_budget.saturating_sub(1));
-            if top_budget > 0 {
-                top.push(line_with_style("…".to_string(), theme.dim));
-            }
-        }
-        lines.extend(top);
-        lines.push(line_with_style("answer:".to_string(), theme.dim));
-        let composer_row_start = lines.len();
-        for line in rendered.lines.iter().skip(offset).take(rows) {
-            lines.push(line.clone());
-        }
-        if selected_option.is_none() {
-            let cursor_row = rendered.cursor_row as usize;
-            if cursor_row >= offset && cursor_row < offset + rows {
-                cursor = Some(CursorSpec {
-                    row: composer_row_start + (cursor_row - offset),
-                    col: rendered.cursor_col as usize,
-                });
-            }
-        }
-    }
-
-    ModalView {
-        title,
-        lines,
-        hints: HINTS_ASK_USER,
-        cursor,
-    }
 }
 
 fn scrollable_lines(

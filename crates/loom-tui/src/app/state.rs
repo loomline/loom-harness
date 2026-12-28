@@ -32,7 +32,7 @@ use crate::width::{sanitize_text, truncate_with_ellipsis};
 
 use super::effects::{Activity, AttachmentChip, Effect, ForkChoice};
 use super::extension_ui::PendingExtensionUi;
-use super::modals::{ModalStack, modal_for_interaction};
+use super::modals::{ModalStack, modal_for_interaction_at};
 use super::search::SearchResume;
 use super::selection::ClickState;
 use super::shell::TabBarState;
@@ -235,6 +235,12 @@ pub struct AppState {
     pub(crate) transcript_view: SelectionViewport,
     /// Rendered side panel area recorded by the last scene, cleared when hidden.
     pub(crate) side_panel_view: Option<Rect>,
+    /// Timestamp of the last normal composer keystroke, used to arm the
+    /// approval modal typing idle guard.
+    pub last_key_input_at: Option<std::time::Instant>,
+    /// Unsubmitted `AskUser` draft text preserved when a prompt is cancelled or
+    /// interrupted, keyed by interaction id.
+    pub ask_user_drafts: BTreeMap<String, String>,
     /// Last left-button click used for double/triple-click detection.
     pub(crate) last_click: Option<ClickState>,
     /// Whether this tab is in the background.
@@ -372,6 +378,8 @@ impl AppState {
             pending_resync: false,
             transcript_view: SelectionViewport::default(),
             side_panel_view: None,
+            last_key_input_at: None,
+            ask_user_drafts: BTreeMap::new(),
             last_click: None,
             background: false,
             tab_bar: None,
@@ -813,6 +821,13 @@ impl AppState {
                 self.status_hint = None;
             }
         }
+        for modal in self.modals.iter_mut() {
+            if let super::modals::Modal::Approval { guard_until, .. } = modal
+                && guard_until.is_some_and(|until| now >= until)
+            {
+                *guard_until = None;
+            }
+        }
         if self
             .vim
             .flush_expired_escape(self.composer.editor_mut(), now)
@@ -847,11 +862,26 @@ impl AppState {
         }
     }
 
+    /// Record normal composer keystroke timing for the approval idle guard.
+    pub(crate) fn record_composer_key_at(&mut self, now: std::time::Instant) {
+        self.last_key_input_at = Some(now);
+    }
+
     /// Enqueue a pending interaction in FIFO order deduplicated by id.
     ///
     /// Opens its modal immediately when no interaction modal is active;
     /// otherwise keeps it queued behind the active modal.
     pub(crate) fn enqueue_interaction(&mut self, interaction: &PendingInteraction) {
+        self.enqueue_interaction_at(interaction, std::time::Instant::now());
+    }
+
+    /// Like [`Self::enqueue_interaction`] with an explicit clock instant for
+    /// deterministic idle-guard testing.
+    pub(crate) fn enqueue_interaction_at(
+        &mut self,
+        interaction: &PendingInteraction,
+        now: std::time::Instant,
+    ) {
         if let Some(modal) = self.modals.interaction_modal_mut(&interaction.id) {
             modal.replace_interaction(interaction.clone());
             return;
@@ -867,7 +897,11 @@ impl AppState {
         if self.modals.active_interaction_id().is_some() {
             self.interaction_queue.push_back(interaction.clone());
         } else {
-            self.modals.push(modal_for_interaction(interaction));
+            self.modals.push(modal_for_interaction_at(
+                interaction,
+                self.last_key_input_at,
+                now,
+            ));
         }
     }
 
@@ -883,13 +917,27 @@ impl AppState {
         if self.modals.active_interaction_id().is_some() {
             self.interaction_queue.push_front(interaction.clone());
         } else {
-            self.modals.push(modal_for_interaction(interaction));
+            self.modals.push(modal_for_interaction_at(
+                interaction,
+                self.last_key_input_at,
+                std::time::Instant::now(),
+            ));
         }
     }
 
     /// Remove an interaction from both the modal stack and the waiting queue,
-    /// then advance the queue so the next pending interaction opens.
+    /// preserving any unsubmitted `AskUser` draft, then advance the queue so
+    /// the next pending interaction opens.
     pub(crate) fn remove_interaction_from_ui(&mut self, interaction_id: &str) {
+        let removed: Vec<_> = self
+            .modals
+            .iter()
+            .filter(|modal| modal.interaction().is_some_and(|i| i.id == interaction_id))
+            .cloned()
+            .collect();
+        for modal in &removed {
+            self.preserve_ask_user_draft(modal);
+        }
         self.modals.remove_interaction(interaction_id);
         self.interaction_queue
             .retain(|item| item.id != interaction_id);
@@ -899,6 +947,11 @@ impl AppState {
     /// Pop and display the next queued pending interaction when no interaction
     /// modal is currently active.
     pub(crate) fn advance_interaction_queue(&mut self) {
+        self.advance_interaction_queue_at(std::time::Instant::now());
+    }
+
+    /// Like [`Self::advance_interaction_queue`] with an explicit clock instant.
+    pub(crate) fn advance_interaction_queue_at(&mut self, now: std::time::Instant) {
         if self.modals.active_interaction_id().is_some() {
             return;
         }
@@ -906,7 +959,8 @@ impl AppState {
             if self.pending.get(&next.id).is_some()
                 || self.child_pending_approvals.contains_key(&next.id)
             {
-                self.modals.push(modal_for_interaction(&next));
+                self.modals
+                    .push(modal_for_interaction_at(&next, self.last_key_input_at, now));
                 break;
             }
         }

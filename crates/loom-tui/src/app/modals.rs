@@ -1,20 +1,26 @@
 //! Modal dialog state and the modal stack.
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use loom_app_client::InteractionKind;
 use loom_app_client::{
-    ModelSummary, PendingInteraction, PermissionModeDescriptor, SessionListEntry,
+    GrantScope, ModelSummary, PendingInteraction, PermissionModeDescriptor, SessionListEntry,
     SessionTreeResult, UiDocument,
 };
 
 use crate::editor::Composer;
 
 use super::artifact_modal::ArtifactModalState;
+use super::ask_user::AskUserWizard;
 use super::board_modal::BoardModalState;
 use super::effects::{ForkChoice, SessionTarget};
 use super::extension_ui::ExtensionUiControlState;
 use super::subsession_modal::SubsessionsModalState;
+
+/// Duration of the typing-activity idle guard armed when an approval modal
+/// opens shortly after normal composer keystrokes.
+pub const APPROVAL_IDLE_GUARD: Duration = Duration::from_secs(1);
 
 /// Rows moved by PageUp and PageDown inside scrollable modals.
 pub const MODAL_SCROLL_PAGE: usize = 10;
@@ -130,16 +136,20 @@ pub enum Modal {
     Approval {
         /// Pending interaction being resolved.
         interaction: PendingInteraction,
-        /// Currently highlighted choice.
+        /// Currently highlighted choice (used when `scope_options` is empty).
         selected: ApprovalChoice,
+        /// Currently highlighted scope index when `scope_options` is non-empty.
+        selected_scope: usize,
         /// Optional deny-with-feedback editor when active.
         feedback: Option<Composer>,
         /// Top visual line offset for scrolling long tool arguments.
         scroll: usize,
         /// Cached pretty-printed and wrapped argument lines keyed by wrap width.
         cached_args: Option<(usize, Vec<String>)>,
+        /// Confirm keys are ignored until this instant when armed by recent typing.
+        guard_until: Option<Instant>,
     },
-    /// Free-form question prompt for a pending user-input interaction.
+    /// Free-form or structured question prompt for a pending user-input interaction.
     AskUser {
         /// Pending interaction being resolved; its prompt and optional
         /// selectable choices are in `InteractionKind::UserInput`.
@@ -149,6 +159,10 @@ pub enum Modal {
         /// Highlighted choice when the interaction carries options; `None`
         /// means free-text editing.
         selected_option: Option<usize>,
+        /// Selected option indices when `multi_select` is enabled.
+        multi_selected: BTreeSet<usize>,
+        /// Multi-step wizard state when `questions` is non-empty.
+        wizard: Option<AskUserWizard>,
     },
     /// Session list with filter, resume, rename, delete, and new-session
     /// actions.
@@ -312,10 +326,47 @@ pub(crate) fn allow_always_enabled(
     interaction.scope_options.iter().any(|scope| {
         matches!(
             scope,
-            loom_app_client::GrantScope::Persistent { .. }
-                | loom_app_client::GrantScope::RuleAmendment { .. }
+            GrantScope::Persistent { .. } | GrantScope::RuleAmendment { .. }
         )
     })
+}
+
+/// Selectable [`GrantScope`] options filtered by host capability and child
+/// session isolation.
+pub(crate) fn effective_scope_options(
+    interaction: &PendingInteraction,
+    approval_recorder: bool,
+) -> Vec<GrantScope> {
+    if interaction.scope_options.is_empty() {
+        return Vec::new();
+    }
+    let child = super::subsessions::is_child_approval(interaction);
+    interaction
+        .scope_options
+        .iter()
+        .filter(|scope| match scope {
+            GrantScope::Once | GrantScope::Deny { .. } => true,
+            GrantScope::Session { .. } => approval_recorder && !child,
+            GrantScope::RuleAmendment { .. } | GrantScope::Persistent { .. } => {
+                approval_recorder && !child
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// Short human-readable label for a [`GrantScope`] button or summary.
+pub(crate) fn format_grant_scope_label(scope: &GrantScope) -> String {
+    match scope {
+        GrantScope::Once => "Once".to_string(),
+        GrantScope::Session { key } => format!("Session ({key})"),
+        GrantScope::RuleAmendment { rule } => format!("Rule: {rule}"),
+        GrantScope::Persistent { rule, destination } => {
+            format!("Always ({destination}): {rule}")
+        }
+        GrantScope::Deny { rule: Some(rule) } => format!("Deny: {rule}"),
+        GrantScope::Deny { rule: None } => "Deny".to_string(),
+    }
 }
 
 /// Maximum pretty-printed JSON byte length formatted for an approval dialog.
@@ -373,12 +424,9 @@ impl std::io::Write for BoundedStringWriter {
     }
 }
 
-/// Format tool approval arguments for human review wrapped to `width` columns.
-///
-/// Common structured argument shapes (shell command, single/multi edit diffs,
-/// and raw text/plan payloads) are rendered directly without JSON escaping so
-/// reviewers can see the target path and changes immediately. Unrecognized
-/// shapes fall back to bounded pretty-printed JSON.
+/// Format tool approval arguments as bounded pretty-printed JSON wrapped to
+/// `width` columns. Domain-specific argument shapes are supplied by host
+/// [`crate::tool::ToolRenderer::render_approval_args`] implementations.
 pub(crate) fn format_approval_arg_lines(
     interaction: &PendingInteraction,
     width: usize,
@@ -387,30 +435,6 @@ pub(crate) fn format_approval_arg_lines(
         return Vec::new();
     };
     let wrap_width = width.max(1);
-    if let Some(lines) = format_structured_approval_args(arguments) {
-        let mut writer = BoundedStringWriter::new(MAX_APPROVAL_ARGS_BYTES);
-        for (i, line) in lines.iter().enumerate() {
-            if i > 0 {
-                let _ = std::io::Write::write_all(&mut writer, b"\n");
-            }
-            let _ = std::io::Write::write_all(&mut writer, line.as_bytes());
-            if writer.truncated {
-                break;
-            }
-        }
-        let (bounded, truncated) = writer.finish();
-        let mut rows = Vec::new();
-        for line in bounded.lines() {
-            rows.extend(crate::width::wrap_text(
-                &crate::width::sanitize_text(line),
-                wrap_width,
-            ));
-        }
-        if truncated {
-            rows.push("... (arguments truncated)".to_string());
-        }
-        return rows;
-    }
     let mut writer = BoundedStringWriter::new(MAX_APPROVAL_ARGS_BYTES);
     let result = serde_json::to_writer_pretty(&mut writer, arguments);
     let (pretty, truncated) = if result.is_err() && !writer.truncated {
@@ -431,180 +455,6 @@ pub(crate) fn format_approval_arg_lines(
     rows
 }
 
-fn format_structured_approval_args(arguments: &serde_json::Value) -> Option<Vec<String>> {
-    let obj = arguments.as_object()?;
-    if obj.contains_key("command") {
-        let command = obj.get("command").and_then(serde_json::Value::as_str)?;
-        let only_known = obj
-            .keys()
-            .all(|k| matches!(k.as_str(), "command" | "workdir"));
-        if !only_known {
-            return None;
-        }
-        let workdir = match obj.get("workdir") {
-            None => None,
-            Some(v) => Some(v.as_str()?),
-        };
-        let mut out = Vec::new();
-        if let Some(w) = workdir.filter(|w| !w.trim().is_empty()) {
-            out.push(format!("workdir: {w}"));
-        }
-        for (i, line) in command.lines().enumerate() {
-            if i == 0 {
-                out.push(format!("$ {line}"));
-            } else {
-                out.push(format!("  {line}"));
-            }
-        }
-        if command.is_empty() {
-            out.push("$".to_string());
-        }
-        return Some(out);
-    }
-
-    if let Some(edits_val) = obj.get("edits") {
-        let only_known = obj.keys().all(|k| matches!(k.as_str(), "path" | "edits"));
-        if !only_known {
-            return None;
-        }
-        let path = match obj.get("path") {
-            None => None,
-            Some(v) => Some(v.as_str()?),
-        };
-        let edits = edits_val.as_array()?;
-        if edits.is_empty() {
-            return None;
-        }
-        let mut out = Vec::new();
-        if let Some(p) = path {
-            out.push(format!("path: {p}"));
-        }
-        for (idx, edit) in edits.iter().enumerate() {
-            let item = edit.as_object()?;
-            let item_known = item.keys().all(|k| {
-                matches!(
-                    k.as_str(),
-                    "old_string" | "old_text" | "new_string" | "new_text"
-                )
-            });
-            if !item_known {
-                return None;
-            }
-            if item.contains_key("old_string") && item.contains_key("old_text") {
-                return None;
-            }
-            if item.contains_key("new_string") && item.contains_key("new_text") {
-                return None;
-            }
-            let old = match item.get("old_string").or_else(|| item.get("old_text")) {
-                None => None,
-                Some(v) => Some(v.as_str()?),
-            };
-            let new = match item.get("new_string").or_else(|| item.get("new_text")) {
-                None => None,
-                Some(v) => Some(v.as_str()?),
-            };
-            if old.is_none() && new.is_none() {
-                return None;
-            }
-            if idx > 0 {
-                out.push("---".to_string());
-            }
-            if let Some(old) = old {
-                for line in old.lines() {
-                    out.push(format!("-{line}"));
-                }
-            }
-            if let Some(new) = new {
-                for line in new.lines() {
-                    out.push(format!("+{line}"));
-                }
-            }
-        }
-        return Some(out);
-    }
-
-    if obj.contains_key("old_string")
-        || obj.contains_key("old_text")
-        || obj.contains_key("new_string")
-        || obj.contains_key("new_text")
-    {
-        let only_known = obj.keys().all(|k| {
-            matches!(
-                k.as_str(),
-                "path" | "old_string" | "old_text" | "new_string" | "new_text"
-            )
-        });
-        if !only_known {
-            return None;
-        }
-        if obj.contains_key("old_string") && obj.contains_key("old_text") {
-            return None;
-        }
-        if obj.contains_key("new_string") && obj.contains_key("new_text") {
-            return None;
-        }
-        let path = match obj.get("path") {
-            None => None,
-            Some(v) => Some(v.as_str()?),
-        };
-        let old = match obj.get("old_string").or_else(|| obj.get("old_text")) {
-            None => None,
-            Some(v) => Some(v.as_str()?),
-        };
-        let new = match obj.get("new_string").or_else(|| obj.get("new_text")) {
-            None => None,
-            Some(v) => Some(v.as_str()?),
-        };
-        let mut out = Vec::new();
-        if let Some(p) = path {
-            out.push(format!("path: {p}"));
-        }
-        if let Some(old) = old {
-            for line in old.lines() {
-                out.push(format!("-{line}"));
-            }
-        }
-        if let Some(new) = new {
-            for line in new.lines() {
-                out.push(format!("+{line}"));
-            }
-        }
-        return Some(out);
-    }
-
-    if obj.contains_key("plan") || obj.contains_key("content") {
-        let only_known = obj
-            .keys()
-            .all(|k| matches!(k.as_str(), "path" | "plan" | "content"));
-        if !only_known {
-            return None;
-        }
-        if obj.contains_key("plan") && obj.contains_key("content") {
-            return None;
-        }
-        let path = match obj.get("path") {
-            None => None,
-            Some(v) => Some(v.as_str()?),
-        };
-        let text = obj
-            .get("plan")
-            .or_else(|| obj.get("content"))
-            .and_then(serde_json::Value::as_str)?;
-        if text.is_empty() && path.is_none() {
-            return None;
-        }
-        let mut out = Vec::new();
-        if let Some(p) = path {
-            out.push(format!("path: {p}"));
-        }
-        out.extend(text.lines().map(str::to_string));
-        return Some(out);
-    }
-
-    None
-}
-
 /// Reuse cached wrapped approval argument lines when `width` matches.
 pub(crate) fn cached_approval_arg_lines<'a>(
     interaction: &PendingInteraction,
@@ -622,21 +472,47 @@ pub(crate) fn cached_approval_arg_lines<'a>(
     &cache.as_ref().expect("populated above").1
 }
 
-/// Build the modal shown for one pending interaction.
+/// Build the modal shown for one pending interaction without arming the typing
+/// idle guard.
 pub fn modal_for_interaction(interaction: &PendingInteraction) -> Modal {
+    modal_for_interaction_at(interaction, None, Instant::now())
+}
+
+/// Build the modal shown for one pending interaction at `now`, arming the
+/// 1-second approval idle guard when a normal composer keystroke occurred
+/// within [`APPROVAL_IDLE_GUARD`].
+pub fn modal_for_interaction_at(
+    interaction: &PendingInteraction,
+    last_key_input_at: Option<Instant>,
+    now: Instant,
+) -> Modal {
     match &interaction.kind {
-        InteractionKind::ToolApproval { .. } => Modal::Approval {
-            interaction: interaction.clone(),
-            selected: ApprovalChoice::Approve,
-            feedback: None,
-            scroll: 0,
-            cached_args: None,
-        },
-        InteractionKind::UserInput { options, .. } => Modal::AskUser {
-            interaction: interaction.clone(),
-            composer: Composer::new(),
-            selected_option: (!options.is_empty()).then_some(0),
-        },
+        InteractionKind::ToolApproval { .. } => {
+            let guard_until = last_key_input_at
+                .filter(|t| now.saturating_duration_since(*t) < APPROVAL_IDLE_GUARD)
+                .map(|_| now + APPROVAL_IDLE_GUARD);
+            Modal::Approval {
+                interaction: interaction.clone(),
+                selected: ApprovalChoice::Approve,
+                selected_scope: 0,
+                feedback: None,
+                scroll: 0,
+                cached_args: None,
+                guard_until,
+            }
+        }
+        InteractionKind::UserInput {
+            options, questions, ..
+        } => {
+            let wizard = (!questions.is_empty()).then(|| AskUserWizard::from_questions(questions));
+            Modal::AskUser {
+                interaction: interaction.clone(),
+                composer: Composer::new(),
+                selected_option: (!options.is_empty() && wizard.is_none()).then_some(0),
+                multi_selected: BTreeSet::new(),
+                wizard,
+            }
+        }
     }
 }
 

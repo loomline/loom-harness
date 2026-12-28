@@ -25,6 +25,7 @@ impl RememberedApproval for ExactApproval {
 
 struct TestRecorder {
     calls: Mutex<Vec<PendingInteraction>>,
+    scopes: Mutex<Vec<loom_core::GrantScope>>,
     fail: Mutex<Option<LoomError>>,
 }
 
@@ -32,12 +33,17 @@ impl TestRecorder {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
+            scopes: Mutex::new(Vec::new()),
             fail: Mutex::new(None),
         })
     }
 
     fn calls(&self) -> Vec<PendingInteraction> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn scopes(&self) -> Vec<loom_core::GrantScope> {
+        self.scopes.lock().unwrap().clone()
     }
 
     fn fail_next(&self, error: LoomError) {
@@ -69,6 +75,15 @@ impl ApprovalRecorder for TestRecorder {
             tool_name: tool_name.clone(),
             arguments: arguments.clone(),
         }))
+    }
+
+    fn remember_tool_approval_with_scope(
+        &self,
+        interaction: &PendingInteraction,
+        scope: &loom_core::GrantScope,
+    ) -> Result<Arc<dyn RememberedApproval>, LoomError> {
+        self.scopes.lock().unwrap().push(scope.clone());
+        self.remember_tool_approval(interaction)
     }
 }
 
@@ -297,7 +312,7 @@ async fn approved_always_recorder_failure_leaves_pending_until_approved() {
         params.event
             == SessionEvent::InteractionResolved {
                 interaction_id: interaction_id.clone(),
-                resolution: InteractionResolution::Approved,
+                resolution: InteractionResolution::approved(),
             }
     }));
     assert_eq!(
@@ -306,7 +321,7 @@ async fn approved_always_recorder_failure_leaves_pending_until_approved() {
     );
     assert_eq!(
         stored_resolution(&env, &session_id, &interaction_id),
-        Some(InteractionResolution::Approved)
+        Some(InteractionResolution::approved())
     );
     assert_eq!(recorder.calls().len(), 1);
 }
@@ -442,5 +457,107 @@ async fn approved_always_is_rejected_for_user_input() {
         SessionEvent::AgentEnd {
             reason: AgentEndReason::Completed
         }
+    );
+}
+
+#[tokio::test]
+async fn approved_grant_scope_variants_honor_once_session_and_deny() {
+    let recorder = TestRecorder::new();
+    let env = TestEnv::new(vec![
+        approval_behavior("call-once"),
+        approval_behavior("call-session"),
+        RunBehavior::Approval {
+            call_id: "call-deny".to_string(),
+            tool_name: "shell".to_string(),
+        },
+    ]);
+    env.set_approval_recorder(Some(recorder.clone()));
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    // GrantScope::Once approves without calling the recorder.
+    let _ = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "one", "follow_up"),
+        )
+        .await;
+    let p1 = wait_for_pending(&mut client).await;
+    let _ = client
+        .call(
+            "interaction/resolve",
+            json!({
+                "session_id": session_id,
+                "interaction_id": p1.id,
+                "resolution": {"type": "approved", "grant_scope": {"type": "once"}}
+            }),
+        )
+        .await;
+    let _ = client.until_agent_end().await;
+    assert!(recorder.calls().is_empty());
+    assert_eq!(
+        stored_resolution(&env, &session_id, &p1.id),
+        Some(InteractionResolution::approved_with_scope(
+            loom_core::GrantScope::Once
+        ))
+    );
+
+    // GrantScope::Session invokes remember_tool_approval_with_scope with Session.
+    let _ = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "two", "follow_up"),
+        )
+        .await;
+    let p2 = wait_for_pending(&mut client).await;
+    let session_scope = loom_core::GrantScope::Session {
+        key: "shell:echo".to_string(),
+    };
+    let _ = client
+        .call(
+            "interaction/resolve",
+            json!({
+                "session_id": session_id,
+                "interaction_id": p2.id,
+                "resolution": InteractionResolution::approved_with_scope(session_scope.clone())
+            }),
+        )
+        .await;
+    let _ = client.until_agent_end().await;
+    assert_eq!(recorder.scopes(), vec![session_scope.clone()]);
+    assert_eq!(
+        stored_resolution(&env, &session_id, &p2.id),
+        Some(InteractionResolution::approved_with_scope(session_scope))
+    );
+
+    // GrantScope::Deny resolves as Denied without calling the recorder.
+    let _ = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "three", "follow_up"),
+        )
+        .await;
+    let p3 = wait_for_pending(&mut client).await;
+    let _ = client
+        .call(
+            "interaction/resolve",
+            json!({
+                "session_id": session_id,
+                "interaction_id": p3.id,
+                "resolution": {
+                    "type": "approved",
+                    "grant_scope": {"type": "deny", "rule": "blocked by user"}
+                }
+            }),
+        )
+        .await;
+    let _ = client.until_agent_end().await;
+    assert_eq!(recorder.calls().len(), 1);
+    assert_eq!(
+        stored_resolution(&env, &session_id, &p3.id),
+        Some(InteractionResolution::denied(Some(
+            "blocked by user".to_string()
+        )))
     );
 }

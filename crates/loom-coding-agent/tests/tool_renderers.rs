@@ -539,3 +539,89 @@ fn coding_explore_tools_expose_shared_activity_group_hint() {
         );
     }
 }
+
+#[test]
+fn coding_renderer_formats_approval_args_and_returns_none_for_unknown_shapes() {
+    let registry = coding_tool_renderers();
+    let theme = Theme::dark();
+
+    let bash_lines = registry
+        .resolve("bash")
+        .render_approval_args(
+            "bash",
+            &json!({"command": "echo hi\necho bye", "workdir": "sub"}),
+            &theme,
+            80,
+        )
+        .expect("bash approval preview");
+    let bash_text = lines_to_text(&bash_lines);
+    assert_eq!(bash_text, "workdir: sub\n$ echo hi\n  echo bye");
+
+    let edit_lines = registry
+        .resolve("edit")
+        .render_approval_args(
+            "edit",
+            &json!({"path": "a.rs", "old_string": "old", "new_string": "new"}),
+            &theme,
+            80,
+        )
+        .expect("edit approval preview");
+    let edit_text = lines_to_text(&edit_lines);
+    assert!(edit_text.contains("path: a.rs"), "{edit_text}");
+    assert!(edit_text.contains("-old"), "{edit_text}");
+    assert!(edit_text.contains("+new"), "{edit_text}");
+
+    let multi_lines = registry
+        .resolve("edit")
+        .render_approval_args(
+            "edit",
+            &json!({
+                "path": "a.rs",
+                "edits": [
+                    {"old_text": "x", "new_text": "y"},
+                    {"old_string": "p", "new_string": "q"}
+                ]
+            }),
+            &theme,
+            80,
+        )
+        .expect("multi-edit approval preview");
+    let multi_text = lines_to_text(&multi_lines);
+    assert!(multi_text.contains("-x"), "{multi_text}");
+    assert!(multi_text.contains("+y"), "{multi_text}");
+    assert!(multi_text.contains("---"), "{multi_text}");
+    assert!(multi_text.contains("-p"), "{multi_text}");
+    assert!(multi_text.contains("+q"), "{multi_text}");
+
+    let write_lines = registry
+        .resolve("write")
+        .render_approval_args(
+            "write",
+            &json!({"path": "notes.md", "content": "hello\n"}),
+            &theme,
+            80,
+        )
+        .expect("write approval preview");
+    let write_text = lines_to_text(&write_lines);
+    assert!(write_text.contains("path: notes.md"), "{write_text}");
+    assert!(write_text.contains("+hello"), "{write_text}");
+
+    let plan_lines = registry
+        .resolve("write")
+        .render_approval_args("write", &json!({"plan": "step 1\nstep 2"}), &theme, 80)
+        .expect("plan approval preview");
+    assert_eq!(lines_to_text(&plan_lines), "step 1\nstep 2");
+
+    assert!(
+        registry
+            .resolve("bash")
+            .render_approval_args("bash", &json!({"command": "ls", "extra": 1}), &theme, 80)
+            .is_none()
+    );
+    assert!(
+        registry
+            .resolve("mystery")
+            .render_approval_args("mystery", &json!({"command": "ls"}), &theme, 80)
+            .is_none()
+    );
+}

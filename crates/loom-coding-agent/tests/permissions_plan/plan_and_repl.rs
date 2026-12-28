@@ -468,7 +468,7 @@ async fn repl_approval_allow_persists_pending_and_resolved_entries() {
         }
         other => panic!("unexpected interaction kind: {other:?}"),
     }
-    assert_eq!(resolution, InteractionResolution::Approved);
+    assert_eq!(resolution, InteractionResolution::approved());
     assert!(
         loom_session::pending_interactions(&loaded)
             .unwrap()

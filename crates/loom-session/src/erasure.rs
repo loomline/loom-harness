@@ -283,6 +283,9 @@ fn redact_pending_interaction(mut interaction: PendingInteraction) -> PendingInt
         InteractionKind::UserInput { .. } => InteractionKind::UserInput {
             prompt: REDACTED_CONTENT_PLACEHOLDER.to_string(),
             options: Vec::new(),
+            option_descriptions: Vec::new(),
+            multi_select: false,
+            questions: Vec::new(),
         },
     };
     interaction.source_label = None;
@@ -294,7 +297,9 @@ fn redact_pending_interaction(mut interaction: PendingInteraction) -> PendingInt
 
 fn redact_interaction_resolution(resolution: InteractionResolution) -> InteractionResolution {
     match resolution {
-        InteractionResolution::Approved => InteractionResolution::Approved,
+        InteractionResolution::Approved { .. } => {
+            InteractionResolution::Approved { grant_scope: None }
+        }
         InteractionResolution::ApprovedAlways => InteractionResolution::ApprovedAlways,
         InteractionResolution::Denied { reason } => InteractionResolution::Denied {
             reason: reason.map(|_| REDACTED_CONTENT_PLACEHOLDER.to_string()),
@@ -749,6 +754,9 @@ pub fn apply_erasure_in_memory(
                                 InteractionKind::UserInput {
                                     prompt: String::new(),
                                     options: Vec::new(),
+                                    option_descriptions: Vec::new(),
+                                    multi_select: false,
+                                    questions: Vec::new(),
                                 },
                             ),
                         );

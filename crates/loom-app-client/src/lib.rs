@@ -93,5 +93,5 @@ pub use loom_core::{
     ContentBlock, ContextTrust, ErrorKind, ExecutionFrame, ExecutionRef, GrantScope,
     InteractionKind, InteractionResolution, LoomError, MediaKind, MediaSource, Message,
     MessageProvenance, OperationKind, PendingInteraction, PermissionMode, RetryOutcome, Role,
-    StopReason, ToolResult, Usage,
+    StopReason, ToolResult, Usage, UserInputQuestion,
 };

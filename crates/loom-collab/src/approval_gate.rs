@@ -72,7 +72,7 @@ pub fn parse_approval_gate_resolution(
     resolution: &InteractionResolution,
 ) -> Result<ApprovalGateOutcome, LoomError> {
     match resolution {
-        InteractionResolution::Approved | InteractionResolution::ApprovedAlways => {
+        InteractionResolution::Approved { .. } | InteractionResolution::ApprovedAlways => {
             Ok(ApprovalGateOutcome::Approved)
         }
         InteractionResolution::Denied { .. } => Ok(ApprovalGateOutcome::Rejected),

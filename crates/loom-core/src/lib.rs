@@ -73,7 +73,7 @@ pub use hooks::{
     ToolResultAction, TurnControl, TurnEndAction, Verdict, validate_boundary_entries,
 };
 pub use interaction::{
-    InteractionKind, InteractionResolution, PendingInteraction, UserInputBroker,
+    InteractionKind, InteractionResolution, PendingInteraction, UserInputBroker, UserInputQuestion,
 };
 pub use loadout::{ToolDescriptor, ToolLoadout};
 pub use message::{

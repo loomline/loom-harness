@@ -47,7 +47,10 @@ fn modal_context_overrides_global_and_composer() {
     let effects = press(&mut state, key(KeyCode::Enter));
     assert_eq!(
         effects,
-        vec![resolution_effect("int-1", InteractionResolution::Approved)]
+        vec![resolution_effect(
+            "int-1",
+            InteractionResolution::approved()
+        )]
     );
     assert_eq!(state.composer.expanded_text(), "draft prompt");
     assert!(state.modals.is_empty());

@@ -144,7 +144,7 @@ fn entry_label(entry: &SessionEntry) -> Option<String> {
             InteractionKind::UserInput { prompt, .. } => format!("input: {prompt}"),
         },
         EntryKind::InteractionResolved { resolution, .. } => match resolution {
-            loom_core::InteractionResolution::Approved => "approved",
+            loom_core::InteractionResolution::Approved { .. } => "approved",
             loom_core::InteractionResolution::ApprovedAlways => "approved always",
             loom_core::InteractionResolution::Denied { .. } => "denied",
             loom_core::InteractionResolution::Answered { .. } => "answered",

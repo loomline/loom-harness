@@ -116,7 +116,7 @@ async fn approval_approve_resolves_waiter_and_persists_idempotently() {
             params.event
                 == SessionEvent::InteractionResolved {
                     interaction_id: interaction_id.clone(),
-                    resolution: InteractionResolution::Approved,
+                    resolution: InteractionResolution::approved(),
                 }
         })
         .expect("interaction_resolved");
@@ -157,7 +157,7 @@ async fn approval_approve_resolves_waiter_and_persists_idempotently() {
         &env,
         &session_id,
         &interaction_id,
-        &InteractionResolution::Approved,
+        &InteractionResolution::approved(),
     );
     let snap = client
         .call("session/load", json!({"session_id": session_id}))
@@ -392,7 +392,7 @@ async fn loading_session_resolves_stale_pending_interactions_without_events() {
         resolved_event.event,
         SessionEvent::InteractionResolved {
             interaction_id: stale_id.clone(),
-            resolution: InteractionResolution::Approved,
+            resolution: InteractionResolution::approved(),
         }
     );
     let prompt_state = client.next_event().await;

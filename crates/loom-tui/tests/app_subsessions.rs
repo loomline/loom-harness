@@ -306,7 +306,7 @@ fn non_blocking_child_approval_badge_and_jump_hide_always_allow() {
             operation_id: None,
             attempt: None,
             argument_digest: None,
-            resolution: InteractionResolution::Approved,
+            resolution: InteractionResolution::approved(),
         }]
     );
 
@@ -318,7 +318,7 @@ fn non_blocking_child_approval_badge_and_jump_hide_always_allow() {
         8,
         SessionEvent::InteractionResolved {
             interaction_id: "apr-child-1".to_string(),
-            resolution: InteractionResolution::Approved,
+            resolution: InteractionResolution::approved(),
         },
     )));
     assert_eq!(state.cursor(), cursor_before.as_ref());

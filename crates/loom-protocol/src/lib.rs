@@ -79,7 +79,7 @@ pub use loom_core::{
     ExecutionFrame, ExecutionRef, FailureOrigin, FailureRecord, GrantScope, InteractionKind,
     InteractionResolution, LoomError, MediaKind, MediaSource, Message, MessageProvenance,
     OperationKind, PendingInteraction, PermissionMode, RetryOutcome, Role, SideEffectState,
-    StopReason, ToolFailure, ToolResult, Usage,
+    StopReason, ToolFailure, ToolResult, Usage, UserInputQuestion,
 };
 pub use schema::{protocol_schema, protocol_schema_json};
 pub use ui::{

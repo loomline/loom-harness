@@ -37,6 +37,17 @@ pub trait ApprovalRecorder: Send + Sync {
         interaction: &PendingInteraction,
     ) -> Result<Arc<dyn RememberedApproval>, LoomError>;
 
+    /// Persists and registers a remembered approval for an explicit
+    /// [`loom_core::GrantScope`]. Defaults to [`Self::remember_tool_approval`]
+    /// so existing recorders keep working unchanged.
+    fn remember_tool_approval_with_scope(
+        &self,
+        interaction: &PendingInteraction,
+        _scope: &loom_core::GrantScope,
+    ) -> Result<Arc<dyn RememberedApproval>, LoomError> {
+        self.remember_tool_approval(interaction)
+    }
+
     /// Returns a human-readable reason when `approved_always` cannot create a
     /// scoped rule for `interaction`, allowing hosts and frontends to hide or
     /// disable the option upfront instead of failing after selection.

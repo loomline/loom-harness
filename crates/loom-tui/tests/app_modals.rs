@@ -134,6 +134,7 @@ fn modal_for_interaction_builds_matching_modal() {
             interaction,
             composer,
             selected_option,
+            ..
         } => {
             assert_eq!(interaction.id, "b");
             assert!(composer.is_empty());
@@ -171,7 +172,7 @@ fn approval_enter_accepts_default_selection() {
     let effects = press(&mut state, key(KeyCode::Enter));
     assert_eq!(
         effects,
-        vec![resolved("int-1", InteractionResolution::Approved)]
+        vec![resolved("int-1", InteractionResolution::approved())]
     );
     assert!(state.modals.is_empty());
 }
@@ -222,7 +223,7 @@ fn approval_letter_shortcuts() {
     let mut state = approval_state("int-1");
     assert_eq!(
         press(&mut state, ch('y')),
-        vec![resolved("int-1", InteractionResolution::Approved)]
+        vec![resolved("int-1", InteractionResolution::approved())]
     );
     assert!(state.modals.is_empty());
 

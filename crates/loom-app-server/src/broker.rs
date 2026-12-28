@@ -372,7 +372,7 @@ fn input_result_from_resolution(resolution: &InteractionResolution) -> Result<St
                 .unwrap_or_else(|| "user input rejected by user".to_string()),
         )
         .with_retryable(false)),
-        InteractionResolution::Approved | InteractionResolution::ApprovedAlways => Err(
+        InteractionResolution::Approved { .. } | InteractionResolution::ApprovedAlways => Err(
             LoomError::new(ErrorKind::ToolError, "unexpected approval for user input"),
         ),
     }
@@ -380,7 +380,13 @@ fn input_result_from_resolution(resolution: &InteractionResolution) -> Result<St
 
 pub fn decision_from_resolution(resolution: &InteractionResolution) -> PermissionDecision {
     match resolution {
-        InteractionResolution::Approved | InteractionResolution::ApprovedAlways => {
+        InteractionResolution::Approved {
+            grant_scope: Some(loom_core::GrantScope::Deny { rule }),
+        } => PermissionDecision::user_rejected(
+            rule.clone()
+                .unwrap_or_else(|| "rejected by user".to_string()),
+        ),
+        InteractionResolution::Approved { .. } | InteractionResolution::ApprovedAlways => {
             PermissionDecision::allow()
         }
         InteractionResolution::Denied { reason } => PermissionDecision::user_rejected(
@@ -506,35 +512,85 @@ pub async fn resolve_interaction_authoritative(
             .with_retryable(false));
         }
         let mut effective_resolution = resolution.clone();
-        if matches!(resolution, InteractionResolution::ApprovedAlways) {
-            if !matches!(
-                pending_interaction.kind,
-                loom_core::InteractionKind::ToolApproval { .. }
-            ) {
-                return Err(LoomError::new(
-                    ErrorKind::InvalidRequest,
-                    "approved_always is only valid for tool approvals",
-                ));
-            }
-            if shared.is_narrowed_child() {
-                // Narrowed child sessions never persist always-allow grants to
-                // the global recorder; clamp to a single-use approval.
-                effective_resolution = InteractionResolution::Approved;
-            } else {
-                let recorder = {
-                    let state = shared.state.lock().await;
-                    state.approval_recorder.clone()
-                };
-                let Some(recorder) = recorder else {
+        match &resolution {
+            InteractionResolution::ApprovedAlways => {
+                if !matches!(
+                    pending_interaction.kind,
+                    loom_core::InteractionKind::ToolApproval { .. }
+                ) {
                     return Err(LoomError::new(
                         ErrorKind::InvalidRequest,
-                        "backend does not support remembered approvals",
+                        "approved_always is only valid for tool approvals",
                     ));
-                };
-                let approval = recorder.remember_tool_approval(&pending_interaction)?;
-                let mut state = shared.state.lock().await;
-                state.remembered_approvals.push(approval);
+                }
+                if shared.is_narrowed_child() {
+                    // Narrowed child sessions never persist always-allow grants to
+                    // the global recorder; clamp to a single-use approval.
+                    effective_resolution = InteractionResolution::approved();
+                } else {
+                    let recorder = {
+                        let state = shared.state.lock().await;
+                        state.approval_recorder.clone()
+                    };
+                    let Some(recorder) = recorder else {
+                        return Err(LoomError::new(
+                            ErrorKind::InvalidRequest,
+                            "backend does not support remembered approvals",
+                        ));
+                    };
+                    let approval = recorder.remember_tool_approval(&pending_interaction)?;
+                    let mut state = shared.state.lock().await;
+                    state.remembered_approvals.push(approval);
+                }
             }
+            InteractionResolution::Approved {
+                grant_scope: Some(scope),
+            } => {
+                if !matches!(
+                    pending_interaction.kind,
+                    loom_core::InteractionKind::ToolApproval { .. }
+                ) {
+                    return Err(LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        "approval grant_scope is only valid for tool approvals",
+                    ));
+                }
+                match scope {
+                    loom_core::GrantScope::Once => {}
+                    loom_core::GrantScope::Deny { rule } => {
+                        effective_resolution = InteractionResolution::Denied {
+                            reason: Some(
+                                rule.clone().unwrap_or_else(|| "denied by user".to_string()),
+                            ),
+                        };
+                    }
+                    loom_core::GrantScope::Session { .. }
+                    | loom_core::GrantScope::RuleAmendment { .. }
+                    | loom_core::GrantScope::Persistent { .. } => {
+                        if shared.is_narrowed_child() {
+                            effective_resolution = InteractionResolution::approved_with_scope(
+                                loom_core::GrantScope::Once,
+                            );
+                        } else {
+                            let recorder = {
+                                let state = shared.state.lock().await;
+                                state.approval_recorder.clone()
+                            };
+                            let Some(recorder) = recorder else {
+                                return Err(LoomError::new(
+                                    ErrorKind::InvalidRequest,
+                                    "backend does not support remembered approvals",
+                                ));
+                            };
+                            let approval = recorder
+                                .remember_tool_approval_with_scope(&pending_interaction, scope)?;
+                            let mut state = shared.state.lock().await;
+                            state.remembered_approvals.push(approval);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         let waiter = take_waiter(shared, interaction_id).await;
         if let Err(error) = loom_session::resolve_interaction(

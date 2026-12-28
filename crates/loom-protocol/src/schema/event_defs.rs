@@ -121,7 +121,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
     add(
         "InteractionResolution",
         one_of(vec![
-            tagged_variant("type", "approved", &[], vec![]),
+            tagged_variant("type", "approved", &[], vec![("grant_scope", any())]),
             tagged_variant("type", "approved_always", &[], vec![]),
             tagged_variant("type", "denied", &[], vec![("reason", string())]),
             tagged_variant("type", "answered", &["answer"], vec![("answer", string())]),

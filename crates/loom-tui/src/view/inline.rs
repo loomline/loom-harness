@@ -18,7 +18,9 @@ use crate::theme::Theme;
 use super::agent_strip::{agent_strip_lines, agent_strip_row_count};
 use super::chrome::box_inner;
 use super::command_complete::compose_command_complete_palette;
-use super::composer::{attachments_line, composer_window, compute_layout_with_queue};
+use super::composer::{
+    attachments_line, composer_border, composer_window, compute_layout_with_queue,
+};
 use super::file_palette::{compose_file_palette, popup_rows as file_popup_rows};
 use super::footer::footer_line;
 use super::modal::compose_modal;
@@ -112,6 +114,7 @@ pub(crate) fn compose_inline_live(
                         .interaction()
                         .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
                     state.capabilities.approval_recorder,
+                    state.transcript.tool_renderers(),
                     theme,
                 )
             {
@@ -398,7 +401,9 @@ pub(crate) fn compose_inline_live(
                 ));
             }
         }
-        let lines = super::chrome::framed_box(rect, None, theme.border, &inner_lines);
+        let (border_style, border_title) = composer_border(state, theme);
+        let lines =
+            super::chrome::framed_box(rect, border_title.as_ref(), border_style, &inner_lines);
         Paragraph::new(lines)
             .style(theme.base)
             .render(rect, &mut buffer);

@@ -7,6 +7,7 @@
 
 mod agent_strip;
 mod artifact_modal;
+mod ask_user;
 mod board_modal;
 mod chrome;
 mod command_complete;

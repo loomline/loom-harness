@@ -62,7 +62,10 @@ async fn user_input_answer_resolves_waiter_and_persists_idempotently() {
 
     let interaction = wait_for_pending(&mut client).await;
     let interaction_id = interaction.id.clone();
-    let InteractionKind::UserInput { prompt, options } = &interaction.kind else {
+    let InteractionKind::UserInput {
+        prompt, options, ..
+    } = &interaction.kind
+    else {
         panic!("expected user input interaction");
     };
     assert_eq!(prompt, "which file?");
@@ -304,7 +307,10 @@ async fn structured_user_input_options_survive_pending_event_and_snapshot() {
         .await;
 
     let interaction = wait_for_pending(&mut client).await;
-    let InteractionKind::UserInput { prompt, options } = &interaction.kind else {
+    let InteractionKind::UserInput {
+        prompt, options, ..
+    } = &interaction.kind
+    else {
         panic!("expected user input interaction");
     };
     assert_eq!(prompt, "which file?");

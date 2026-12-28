@@ -509,7 +509,7 @@ impl RuntimeSession {
             && !(is_confirmation
                 && matches!(
                     resolution,
-                    InteractionResolution::Approved | InteractionResolution::ApprovedAlways
+                    InteractionResolution::Approved { .. } | InteractionResolution::ApprovedAlways
                 ));
         let outcome = if is_user_denial {
             "resume_user_denied"
@@ -519,7 +519,7 @@ impl RuntimeSession {
             "resume_ask_unbrokered_denied"
         } else {
             match &resolution {
-                InteractionResolution::Approved | InteractionResolution::ApprovedAlways => {
+                InteractionResolution::Approved { .. } | InteractionResolution::ApprovedAlways => {
                     "resume_allowed"
                 }
                 InteractionResolution::Answered { .. } => "resume_answered",

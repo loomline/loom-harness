@@ -1,12 +1,45 @@
 //! Bottom-panel layout, composer windowing, and attachment line rendering.
 
+use loom_app_client::PermissionModeRisk;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
+use crate::app::AppState;
 use crate::theme::Theme;
 use crate::width::truncate_with_ellipsis;
 
 use super::format::sanitize_inline;
+
+/// Resolve composer border style and optional risk label from the active
+/// permission mode descriptor. Domain-agnostic: only inspects
+/// `PermissionModeRisk` advertised by the host.
+pub(crate) fn composer_border(state: &AppState, theme: &Theme) -> (Style, Option<Line<'static>>) {
+    let Some(mode) = state.info.permission_mode.as_deref() else {
+        return (theme.border, None);
+    };
+    let descriptor = state
+        .capabilities
+        .permission_mode_descriptors
+        .iter()
+        .find(|d| d.id == mode);
+    match descriptor.and_then(|d| d.risk) {
+        Some(PermissionModeRisk::High) => {
+            let label = descriptor
+                .and_then(|d| d.label.as_deref())
+                .map(sanitize_inline)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| sanitize_inline(mode));
+            let title = Line::from(Span::styled(
+                format!(" ! {label} · high risk "),
+                theme.error,
+            ));
+            (theme.error, Some(title))
+        }
+        Some(PermissionModeRisk::Medium) => (theme.warning, None),
+        Some(PermissionModeRisk::Low) | None => (theme.border, None),
+    }
+}
 
 /// Maximum number of composer content rows drawn at once.
 const MAX_COMPOSER_ROWS: usize = 8;

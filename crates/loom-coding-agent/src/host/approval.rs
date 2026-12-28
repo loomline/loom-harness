@@ -123,6 +123,57 @@ impl ApprovalRecorder for CodingApprovalRecorder {
         Ok(Arc::new(PermissionRuleMatcher(rules)))
     }
 
+    fn remember_tool_approval_with_scope(
+        &self,
+        interaction: &PendingInteraction,
+        scope: &loom_core::GrantScope,
+    ) -> Result<Arc<dyn RememberedApproval>, LoomError> {
+        match scope {
+            loom_core::GrantScope::Session { .. } => {
+                let InteractionKind::ToolApproval {
+                    tool_name,
+                    arguments,
+                    annotations,
+                    ..
+                } = &interaction.kind
+                else {
+                    return Err(LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        "only tool approvals can be remembered",
+                    ));
+                };
+                let request = PermissionRequest::new(
+                    &interaction.id,
+                    tool_name,
+                    arguments.clone(),
+                    loom_core::PermissionMode::new(loom_core::PermissionMode::DEFAULT),
+                    false,
+                )
+                .with_annotations(annotations.clone());
+                let rules =
+                    crate::permission::scoped_always_allow_rules_checked(&request, None, &[])
+                        .map_err(|reason| {
+                            LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        format!(
+                            "no scoped always-allow rule available for tool `{tool_name}`: {reason}"
+                        ),
+                    )
+                    .with_retryable(false)
+                        })?;
+                Ok(Arc::new(PermissionRuleMatcher(rules)))
+            }
+            loom_core::GrantScope::RuleAmendment { .. }
+            | loom_core::GrantScope::Persistent { .. } => self.remember_tool_approval(interaction),
+            loom_core::GrantScope::Once | loom_core::GrantScope::Deny { .. } => {
+                Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    "grant scope cannot be recorded as a remembered approval",
+                ))
+            }
+        }
+    }
+
     fn always_allow_unavailable_reason(&self, interaction: &PendingInteraction) -> Option<String> {
         let InteractionKind::ToolApproval {
             tool_name,

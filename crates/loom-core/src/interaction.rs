@@ -9,6 +9,24 @@ fn annotations_are_empty(annotations: &ToolAnnotations) -> bool {
     annotations == &ToolAnnotations::default()
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Structured question carried by a multi-question [`InteractionKind::UserInput`]
+/// wizard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserInputQuestion {
+    pub header: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub option_descriptions: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub multi_select: bool,
+}
+
 /// Stateless interaction vocabulary: describe a pending interaction and its
 /// resolution without owning any runtime waiting state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -30,6 +48,15 @@ pub enum InteractionKind {
         /// Optional choices the client may offer alongside free-form input.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<String>,
+        /// Optional descriptions aligned with `options` by index.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        option_descriptions: Vec<String>,
+        /// Whether multiple choices may be selected simultaneously.
+        #[serde(default, skip_serializing_if = "is_false")]
+        multi_select: bool,
+        /// Optional structured questions for a multi-step wizard.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        questions: Vec<UserInputQuestion>,
     },
 }
 
@@ -176,6 +203,9 @@ impl PendingInteraction {
             InteractionKind::UserInput {
                 prompt: prompt.into(),
                 options: options.into_iter().map(Into::into).collect(),
+                option_descriptions: Vec::new(),
+                multi_select: false,
+                questions: Vec::new(),
             },
         )
     }
@@ -184,7 +214,10 @@ impl PendingInteraction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InteractionResolution {
-    Approved,
+    Approved {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_scope: Option<GrantScope>,
+    },
     ApprovedAlways,
     Denied {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,7 +230,20 @@ pub enum InteractionResolution {
 
 impl InteractionResolution {
     pub fn approved() -> Self {
-        Self::Approved
+        Self::Approved { grant_scope: None }
+    }
+
+    pub fn approved_with_scope(grant_scope: GrantScope) -> Self {
+        Self::Approved {
+            grant_scope: Some(grant_scope),
+        }
+    }
+
+    pub fn grant_scope(&self) -> Option<&GrantScope> {
+        match self {
+            Self::Approved { grant_scope } => grant_scope.as_ref(),
+            _ => None,
+        }
     }
 
     pub fn approved_always() -> Self {

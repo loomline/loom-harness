@@ -245,7 +245,7 @@ async fn shared_ownership_fans_out_resolves_authoritatively_and_reconnects() {
     // Connection 2 resolves authoritatively forwarding all correlation fields.
     let resolved = conn2
         .client
-        .interaction_resolve_for(&pending2, InteractionResolution::Approved)
+        .interaction_resolve_for(&pending2, InteractionResolution::approved())
         .await
         .expect("resolve for");
     assert_eq!(resolved.interaction_id, pending2.id);

@@ -90,7 +90,11 @@ fn host_ui_descriptors(session: &CodingSession) -> Vec<UiDescriptor> {
         descriptors.push(host_descriptor("model", model));
     }
     if let Some(mode) = info.permission_mode {
-        descriptors.push(host_descriptor("permission", mode));
+        let mut descriptor = host_descriptor("permission", mode.clone());
+        if mode == loom_core::PermissionMode::BYPASS {
+            descriptor.level = Some(loom_protocol::ui_descriptors::UiDescriptorLevel::Error);
+        }
+        descriptors.push(descriptor);
     }
     if let Some(level) = info.thinking_level {
         descriptors.push(host_descriptor("thinking", format!("thinking: {level}")));

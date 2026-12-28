@@ -134,7 +134,7 @@ async fn approval_flow_resolves_pending_interaction_and_runs_write() {
             params.event
                 == SessionEvent::InteractionResolved {
                     interaction_id: interaction_id.clone(),
-                    resolution: InteractionResolution::Approved,
+                    resolution: InteractionResolution::approved(),
                 }
         })
         .expect("interaction_resolved event");
@@ -190,7 +190,7 @@ async fn approval_flow_resolves_pending_interaction_and_runs_write() {
         kind,
         EntryKind::InteractionResolved {
             interaction_id: id,
-            resolution: InteractionResolution::Approved,
+            resolution: InteractionResolution::Approved { .. },
         } if id == &interaction_id
     )));
 }

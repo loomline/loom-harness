@@ -358,6 +358,239 @@ impl ToolRenderer for CodingToolRenderer {
             item_summary,
         })
     }
+
+    fn render_approval_args(
+        &self,
+        name: &str,
+        arguments: &Value,
+        theme: &Theme,
+        width: usize,
+    ) -> Option<Vec<Line<'static>>> {
+        use loom_tui::width::wrap_line;
+        let obj = arguments.as_object()?;
+        let wrap_width = width.max(1);
+
+        if name == "bash" || obj.contains_key("command") {
+            let command = obj.get("command").and_then(Value::as_str)?;
+            let only_known = obj
+                .keys()
+                .all(|k| matches!(k.as_str(), "command" | "workdir"));
+            if !only_known {
+                return None;
+            }
+            let workdir = match obj.get("workdir") {
+                None => None,
+                Some(v) => Some(v.as_str()?),
+            };
+            let mut out = Vec::new();
+            if let Some(w) = workdir.filter(|w| !w.trim().is_empty()) {
+                out.extend(wrap_line(
+                    Line::from(dim_span(format!("workdir: {}", sanitize_text(w)), theme)),
+                    wrap_width,
+                ));
+            }
+            if command.is_empty() {
+                out.push(Line::from(base_span("$", theme)));
+            } else {
+                for (i, line) in sanitize_text(command).lines().enumerate() {
+                    let prefix = if i == 0 { "$ " } else { "  " };
+                    out.extend(wrap_line(
+                        Line::from(base_span(format!("{prefix}{line}"), theme)),
+                        wrap_width,
+                    ));
+                }
+            }
+            return Some(out);
+        }
+
+        if let Some(edits_val) = obj.get("edits") {
+            let only_known = obj.keys().all(|k| matches!(k.as_str(), "path" | "edits"));
+            if !only_known {
+                return None;
+            }
+            let path = match obj.get("path") {
+                None => None,
+                Some(v) => Some(v.as_str()?),
+            };
+            let edits = edits_val.as_array()?;
+            if edits.is_empty() {
+                return None;
+            }
+            let diff_options = DiffRenderOptions {
+                layout: DiffLayout::default(),
+                file_path: path,
+                ..DiffRenderOptions::default()
+            };
+            let mut out = Vec::new();
+            if let Some(p) = path {
+                out.extend(wrap_line(
+                    Line::from(base_span(format!("path: {}", sanitize_text(p)), theme)),
+                    wrap_width,
+                ));
+            }
+            for (idx, edit) in edits.iter().enumerate() {
+                let item = edit.as_object()?;
+                let item_known = item.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "old_string" | "old_text" | "new_string" | "new_text"
+                    )
+                });
+                if !item_known
+                    || (item.contains_key("old_string") && item.contains_key("old_text"))
+                    || (item.contains_key("new_string") && item.contains_key("new_text"))
+                {
+                    return None;
+                }
+                let old = match item.get("old_string").or_else(|| item.get("old_text")) {
+                    None => None,
+                    Some(v) => Some(v.as_str()?),
+                };
+                let new = match item.get("new_string").or_else(|| item.get("new_text")) {
+                    None => None,
+                    Some(v) => Some(v.as_str()?),
+                };
+                if old.is_none() && new.is_none() {
+                    return None;
+                }
+                if idx > 0 {
+                    out.push(Line::from(dim_span("---", theme)));
+                }
+                let diff = render_file_diff_with_options(
+                    &sanitize_text(old.unwrap_or("")),
+                    &sanitize_text(new.unwrap_or("")),
+                    path,
+                    theme,
+                    wrap_width,
+                    &diff_options,
+                );
+                if diff.is_empty() {
+                    if let Some(old_text) = old {
+                        for line in sanitize_text(old_text).lines() {
+                            out.extend(wrap_line(
+                                Line::from(Span::styled(format!("-{line}"), theme.tool_diff_del)),
+                                wrap_width,
+                            ));
+                        }
+                    }
+                    if let Some(new_text) = new {
+                        for line in sanitize_text(new_text).lines() {
+                            out.extend(wrap_line(
+                                Line::from(Span::styled(format!("+{line}"), theme.tool_diff_add)),
+                                wrap_width,
+                            ));
+                        }
+                    }
+                } else {
+                    out.extend(diff);
+                }
+            }
+            return Some(out);
+        }
+
+        if obj.contains_key("old_string")
+            || obj.contains_key("old_text")
+            || obj.contains_key("new_string")
+            || obj.contains_key("new_text")
+        {
+            let only_known = obj.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "path" | "old_string" | "old_text" | "new_string" | "new_text"
+                )
+            });
+            if !only_known
+                || (obj.contains_key("old_string") && obj.contains_key("old_text"))
+                || (obj.contains_key("new_string") && obj.contains_key("new_text"))
+            {
+                return None;
+            }
+            let path = match obj.get("path") {
+                None => None,
+                Some(v) => Some(v.as_str()?),
+            };
+            let old = match obj.get("old_string").or_else(|| obj.get("old_text")) {
+                None => None,
+                Some(v) => Some(v.as_str()?),
+            };
+            let new = match obj.get("new_string").or_else(|| obj.get("new_text")) {
+                None => None,
+                Some(v) => Some(v.as_str()?),
+            };
+            let diff_options = DiffRenderOptions {
+                layout: DiffLayout::default(),
+                file_path: path,
+                ..DiffRenderOptions::default()
+            };
+            let mut out = Vec::new();
+            if let Some(p) = path {
+                out.extend(wrap_line(
+                    Line::from(base_span(format!("path: {}", sanitize_text(p)), theme)),
+                    wrap_width,
+                ));
+            }
+            let diff = render_file_diff_with_options(
+                &sanitize_text(old.unwrap_or("")),
+                &sanitize_text(new.unwrap_or("")),
+                path,
+                theme,
+                wrap_width,
+                &diff_options,
+            );
+            out.extend(diff);
+            return (!out.is_empty()).then_some(out);
+        }
+
+        if obj.contains_key("plan") || obj.contains_key("content") {
+            let only_known = obj
+                .keys()
+                .all(|k| matches!(k.as_str(), "path" | "plan" | "content"));
+            if !only_known || (obj.contains_key("plan") && obj.contains_key("content")) {
+                return None;
+            }
+            let path = match obj.get("path") {
+                None => None,
+                Some(v) => Some(v.as_str()?),
+            };
+            let text = obj
+                .get("plan")
+                .or_else(|| obj.get("content"))
+                .and_then(Value::as_str)?;
+            if text.is_empty() && path.is_none() {
+                return None;
+            }
+            let mut out = Vec::new();
+            if let Some(p) = path {
+                out.extend(wrap_line(
+                    Line::from(base_span(format!("path: {}", sanitize_text(p)), theme)),
+                    wrap_width,
+                ));
+            }
+            if obj.contains_key("content") && name == "write" {
+                let diff_options = DiffRenderOptions {
+                    layout: DiffLayout::default(),
+                    file_path: path,
+                    ..DiffRenderOptions::default()
+                };
+                let diff = render_file_diff_with_options(
+                    "",
+                    &sanitize_text(text),
+                    path,
+                    theme,
+                    wrap_width,
+                    &diff_options,
+                );
+                out.extend(diff);
+            } else {
+                for line in sanitize_text(text).lines() {
+                    out.extend(wrap_line(Line::from(dim_span(line, theme)), wrap_width));
+                }
+            }
+            return Some(out);
+        }
+
+        None
+    }
 }
 
 /// Renderer for subagent delegation tool output.

@@ -768,7 +768,7 @@ fn tool_resume_context_roundtrips_and_stamps_missing_digest_on_suspend() {
     assert_eq!(decoded, resume);
     assert_eq!(
         decoded.latest_resolution(),
-        Some(&InteractionResolution::Approved)
+        Some(&InteractionResolution::approved())
     );
 
     futures::executor::block_on(async {

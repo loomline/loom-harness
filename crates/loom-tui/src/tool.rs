@@ -134,6 +134,20 @@ pub trait ToolRenderer: Send + Sync {
     fn activity_group(&self, _name: &str, _arguments: &Value) -> Option<ToolGroupHint> {
         None
     }
+
+    /// Optional host-formatted approval argument preview lines.
+    ///
+    /// Returning `Some(lines)` replaces the generic pretty-printed JSON preview
+    /// inside approval dialogs without teaching `loom-tui` domain argument shapes.
+    fn render_approval_args(
+        &self,
+        _name: &str,
+        _arguments: &Value,
+        _theme: &Theme,
+        _width: usize,
+    ) -> Option<Vec<Line<'static>>> {
+        None
+    }
 }
 
 /// Pre-truncate a single logical line exceeding [`MAX_TOOL_LINE_BYTES`],

@@ -439,7 +439,9 @@ fn approval_gate_round_trips_through_pending_interaction() {
         Some("approval_gate:scope-1")
     );
     match &interaction.kind {
-        InteractionKind::UserInput { prompt, options } => {
+        InteractionKind::UserInput {
+            prompt, options, ..
+        } => {
             assert!(prompt.contains("Review Scope"));
             assert!(prompt.contains("milestone:spec@v2"));
             assert_eq!(options, &vec!["approve", "reject", "request_revision"]);

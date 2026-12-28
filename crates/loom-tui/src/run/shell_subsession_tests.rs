@@ -202,7 +202,7 @@ async fn child_envelope_approvals_route_to_parent_without_disturbing_parent_curs
         8,
         SessionEvent::InteractionResolved {
             interaction_id: "apr-1".to_string(),
-            resolution: InteractionResolution::Approved,
+            resolution: InteractionResolution::approved(),
         },
     ));
     let routed = shell.handle_connection_event("conn-a", resolved);
@@ -283,7 +283,7 @@ async fn child_envelope_approvals_update_both_open_child_and_parent_tabs() {
             4,
             SessionEvent::InteractionResolved {
                 interaction_id: "apr-both".to_string(),
-                resolution: InteractionResolution::Approved,
+                resolution: InteractionResolution::approved(),
             },
         )),
     );
@@ -352,7 +352,7 @@ async fn child_approval_fallback_routes_by_known_subsessions_and_ignores_unrelat
             1,
             SessionEvent::InteractionResolved {
                 interaction_id: "apr-bare".to_string(),
-                resolution: InteractionResolution::Approved,
+                resolution: InteractionResolution::approved(),
             },
         )),
     );
