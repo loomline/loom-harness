@@ -471,6 +471,7 @@ fn sample_descriptor(id: &str, text: &str) -> UiDescriptor {
         custom_type: None,
         ephemeral: false,
         ttl_ms: None,
+        lines: Vec::new(),
     }
 }
 

@@ -24,6 +24,7 @@ fn descriptor(extension: &str, id: &str, slot: UiSlot, text: &str) -> UiDescript
         custom_type: None,
         ephemeral: false,
         ttl_ms: None,
+        lines: Vec::new(),
     }
 }
 
@@ -160,7 +161,7 @@ fn header_widget_footer_status_and_toast_render_plain_fallback_text() {
         "header row must render fallback text: {lines:?}"
     );
     assert!(
-        lines[1].contains("Widget: WIDGET TEXT 2/5"),
+        lines[1].contains("Widget: WIDGET TEXT [███░░░░░] 2/5"),
         "widget row must render title, fallback text, and progress: {lines:?}"
     );
     let footer_line = lines.last().expect("footer line");

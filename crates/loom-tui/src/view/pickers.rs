@@ -1,7 +1,8 @@
 //! Modal views for the session, model, thinking, permission, and fork pickers.
 
 use loom_app_client::{
-    ModelSummary, PermissionModeDescriptor, PermissionModeRisk, SessionListEntry,
+    ModelCapabilitiesSummary, ModelPricingSummary, ModelSummary, PermissionModeDescriptor,
+    PermissionModeRisk, SessionListEntry, ThemeDescriptor,
 };
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -25,6 +26,7 @@ const HINTS_SESSION_PICKER: &str =
     "Enter open · Alt+Enter tab · n/^N new · r/^R ren · d/^D del · Esc";
 const HINTS_MODEL_PICKER: &str = "Enter select · Esc close";
 const HINTS_THINKING_PICKER: &str = "↑/↓ select · Enter confirm · Esc close";
+const HINTS_THEME_PICKER: &str = "↑/↓ preview · Enter apply · Esc revert";
 const HINTS_PERMISSION_PICKER: &str = "↑/↓ select · 1-9 jump · Enter confirm · Esc close";
 const HINTS_PERMISSION_CONFIRM: &str = "Enter / y confirm · Esc / n cancel";
 const HINTS_FORK_PICKER: &str = "Enter fork · Esc close";
@@ -282,6 +284,43 @@ pub(crate) fn session_picker_view(
     }
 }
 
+fn format_usd_per_million(value: f64) -> String {
+    let formatted = format!("{value:.2}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    format!("${trimmed}")
+}
+
+fn format_model_pricing(pricing: &ModelPricingSummary) -> Option<String> {
+    match (pricing.input_per_million, pricing.output_per_million) {
+        (Some(input), Some(output)) => Some(format!(
+            "{}/{}/1M",
+            format_usd_per_million(input),
+            format_usd_per_million(output)
+        )),
+        (Some(input), None) => Some(format!("in {}/1M", format_usd_per_million(input))),
+        (None, Some(output)) => Some(format!("out {}/1M", format_usd_per_million(output))),
+        (None, None) => None,
+    }
+}
+
+fn format_model_capabilities(caps: &ModelCapabilitiesSummary) -> Option<String> {
+    let mut tags = Vec::new();
+    if caps
+        .input_modalities
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case("image"))
+    {
+        tags.push("vision");
+    }
+    if caps.reasoning {
+        tags.push("thinking");
+    }
+    if caps.tool_call {
+        tags.push("tools");
+    }
+    (!tags.is_empty()).then(|| tags.join(","))
+}
+
 pub(crate) fn model_picker_view(
     models: &[ModelSummary],
     selected: usize,
@@ -329,12 +368,25 @@ pub(crate) fn model_picker_view(
                 } else {
                     ""
                 };
-                let text = format!(
+                let mut text = format!(
                     "{star} {} ({}) · ctx {}{ctx_mark}",
                     sanitize_inline(&model.id),
                     sanitize_inline(&model.provider),
                     compact_tokens(model.context_window as u64)
                 );
+                if let Some(price) = model.pricing.as_ref().and_then(format_model_pricing) {
+                    text.push_str(" · ");
+                    text.push_str(&price);
+                }
+                if let Some(caps) = model
+                    .capabilities
+                    .as_ref()
+                    .and_then(format_model_capabilities)
+                {
+                    text.push_str(" · [");
+                    text.push_str(&caps);
+                    text.push(']');
+                }
                 lines.push(styled_row(&text, index == selected, width, theme));
             }
         }
@@ -385,6 +437,53 @@ pub(crate) fn thinking_picker_view(
         title: "Thinking".to_string(),
         lines,
         hints: HINTS_THINKING_PICKER,
+        cursor: None,
+    }
+}
+
+pub(crate) fn theme_picker_view(
+    themes: &[ThemeDescriptor],
+    selected: usize,
+    original_theme: Option<&str>,
+    area: PickerArea<'_>,
+) -> ModalView {
+    let PickerArea {
+        width,
+        body_cap,
+        theme,
+    } = area;
+    let mut lines = Vec::new();
+    if body_cap > 0 {
+        if themes.is_empty() {
+            lines.push(placeholder_line("no themes", width, theme));
+        } else {
+            let selected = selected.min(themes.len() - 1);
+            let (offset, rows) = composer_window(themes.len(), selected, body_cap);
+            for (index, entry) in themes.iter().enumerate().skip(offset).take(rows) {
+                let marker = if original_theme
+                    .is_some_and(|value| value.eq_ignore_ascii_case(&entry.name))
+                {
+                    "*"
+                } else {
+                    " "
+                };
+                let label = match entry
+                    .description
+                    .as_deref()
+                    .map(sanitize_inline)
+                    .filter(|desc| !desc.trim().is_empty())
+                {
+                    Some(desc) => format!("{marker} {} — {desc}", sanitize_inline(&entry.name)),
+                    None => format!("{marker} {}", sanitize_inline(&entry.name)),
+                };
+                lines.push(styled_row(&label, index == selected, width, theme));
+            }
+        }
+    }
+    ModalView {
+        title: "Theme".to_string(),
+        lines,
+        hints: HINTS_THEME_PICKER,
         cursor: None,
     }
 }

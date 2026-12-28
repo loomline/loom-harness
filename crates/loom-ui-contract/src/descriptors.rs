@@ -21,6 +21,10 @@ pub const MAX_UI_RENDER_DESCRIPTORS: usize = 64;
 pub const MAX_UI_DESCRIPTOR_BYTES: usize = MAX_UI_DOCUMENT_BYTES;
 /// Maximum serialized byte length of a structured content payload.
 pub const MAX_UI_STRUCTURED_CONTENT_BYTES: usize = 16 * 1024;
+/// Maximum number of lines in a multi-line descriptor widget.
+pub const MAX_UI_DESCRIPTOR_LINES: usize = 16;
+/// Maximum byte length of a single line in a multi-line descriptor widget.
+pub const MAX_UI_DESCRIPTOR_LINE_BYTES: usize = 1024;
 
 /// Structured reason for malformed descriptors.
 pub const REASON_INVALID_UI_DESCRIPTOR: &str = "invalid_ui_descriptor";
@@ -37,15 +41,19 @@ pub enum UiSlot {
     Header,
     Footer,
     Toast,
+    AboveEditor,
+    BelowEditor,
 }
 
 impl UiSlot {
-    pub const ALL: [UiSlot; 5] = [
+    pub const ALL: [UiSlot; 7] = [
         UiSlot::Status,
         UiSlot::Widget,
         UiSlot::Header,
         UiSlot::Footer,
         UiSlot::Toast,
+        UiSlot::AboveEditor,
+        UiSlot::BelowEditor,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -55,6 +63,8 @@ impl UiSlot {
             UiSlot::Header => "header",
             UiSlot::Footer => "footer",
             UiSlot::Toast => "toast",
+            UiSlot::AboveEditor => "above_editor",
+            UiSlot::BelowEditor => "below_editor",
         }
     }
 
@@ -65,6 +75,8 @@ impl UiSlot {
             "header" => Some(UiSlot::Header),
             "footer" => Some(UiSlot::Footer),
             "toast" => Some(UiSlot::Toast),
+            "above_editor" => Some(UiSlot::AboveEditor),
+            "below_editor" => Some(UiSlot::BelowEditor),
             _ => None,
         }
     }
@@ -114,6 +126,9 @@ pub struct UiDescriptor {
     /// Optional auto-dismiss duration in milliseconds (for transient slots such as `toast`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<u64>,
+    /// Optional multi-line widget rows (primarily for `above_editor` / `below_editor` slots).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
 }
 
 /// Kind of structured renderer a [`UiRenderDescriptor`] overrides.
@@ -257,6 +272,21 @@ pub fn validate_ui_descriptor(descriptor: &UiDescriptor) -> Result<(), UiContrac
             ));
         }
     }
+    if descriptor.lines.len() > MAX_UI_DESCRIPTOR_LINES {
+        return Err(UiContractError::invalid(
+            reason,
+            "lines",
+            format!("descriptor lines exceed {MAX_UI_DESCRIPTOR_LINES} entries"),
+        ));
+    }
+    for (index, line) in descriptor.lines.iter().enumerate() {
+        check_text(
+            line,
+            &format!("lines[{index}]"),
+            MAX_UI_DESCRIPTOR_LINE_BYTES,
+            reason,
+        )?;
+    }
     Ok(())
 }
 
@@ -390,16 +420,20 @@ pub enum UiCapabilitySlot {
     Header,
     Footer,
     Toast,
+    AboveEditor,
+    BelowEditor,
     Render,
 }
 
 impl UiCapabilitySlot {
-    pub const ALL: [UiCapabilitySlot; 6] = [
+    pub const ALL: [UiCapabilitySlot; 8] = [
         UiCapabilitySlot::Status,
         UiCapabilitySlot::Widget,
         UiCapabilitySlot::Header,
         UiCapabilitySlot::Footer,
         UiCapabilitySlot::Toast,
+        UiCapabilitySlot::AboveEditor,
+        UiCapabilitySlot::BelowEditor,
         UiCapabilitySlot::Render,
     ];
 
@@ -410,6 +444,8 @@ impl UiCapabilitySlot {
             UiCapabilitySlot::Header => "header",
             UiCapabilitySlot::Footer => "footer",
             UiCapabilitySlot::Toast => "toast",
+            UiCapabilitySlot::AboveEditor => "above_editor",
+            UiCapabilitySlot::BelowEditor => "below_editor",
             UiCapabilitySlot::Render => "render",
         }
     }
@@ -421,6 +457,8 @@ impl UiCapabilitySlot {
             "header" => Some(UiCapabilitySlot::Header),
             "footer" => Some(UiCapabilitySlot::Footer),
             "toast" => Some(UiCapabilitySlot::Toast),
+            "above_editor" => Some(UiCapabilitySlot::AboveEditor),
+            "below_editor" => Some(UiCapabilitySlot::BelowEditor),
             "render" => Some(UiCapabilitySlot::Render),
             _ => None,
         }
@@ -433,6 +471,8 @@ impl UiCapabilitySlot {
             UiSlot::Header => UiCapabilitySlot::Header,
             UiSlot::Footer => UiCapabilitySlot::Footer,
             UiSlot::Toast => UiCapabilitySlot::Toast,
+            UiSlot::AboveEditor => UiCapabilitySlot::AboveEditor,
+            UiSlot::BelowEditor => UiCapabilitySlot::BelowEditor,
         }
     }
 }

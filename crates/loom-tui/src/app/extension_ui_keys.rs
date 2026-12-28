@@ -116,7 +116,39 @@ pub(crate) fn extension_ui_key(
     if *submitting {
         return ModalKeyOutcome::None;
     }
+    // Alt+R toggles reveal/mask on a focused secret input.
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('r' | 'R'))
+        && let Some(ExtensionUiControlState::Input {
+            secret: true,
+            revealed,
+            ..
+        }) = controls.get_mut(*focus)
+    {
+        *revealed = !*revealed;
+        return ModalKeyOutcome::None;
+    }
+    // Ctrl+S submits immediately from any field.
+    let explicit_submit = key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('s' | 'S'));
+    if explicit_submit {
+        *submitting = true;
+        *error = None;
+        return ModalKeyOutcome::Effect(Effect::ExtensionUiResolve {
+            session_id: bindings.session_id.to_string(),
+            request_id: bindings.request_id.to_string(),
+            action: ExtensionUiAction::Submitted,
+            values: extension_ui_values(controls),
+        });
+    }
     if action == Some(Action::ModalConfirm) {
+        if !controls.is_empty() && *focus + 1 < controls.len() {
+            *focus += 1;
+            *follow_focus = true;
+            return ModalKeyOutcome::None;
+        }
         *submitting = true;
         *error = None;
         return ModalKeyOutcome::Effect(Effect::ExtensionUiResolve {

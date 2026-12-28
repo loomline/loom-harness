@@ -31,6 +31,7 @@ fn make_descriptor(extension: &str, id: &str, text: &str) -> UiDescriptor {
         custom_type: None,
         ephemeral: false,
         ttl_ms: None,
+        lines: Vec::new(),
     }
 }
 

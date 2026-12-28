@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use loom_app_client::InteractionKind;
 use loom_app_client::{
     GrantScope, ModelSummary, PendingInteraction, PermissionModeDescriptor, SessionListEntry,
-    SessionTreeResult, UiDocument,
+    SessionTreeResult, ThemeDescriptor, UiDocument,
 };
 
 use crate::editor::Composer;
@@ -203,6 +203,15 @@ pub enum Modal {
         /// Host-supplied thinking level options.
         options: Vec<String>,
     },
+    /// Theme selector with live preview and revert on cancel.
+    ThemePicker {
+        /// Selectable themes (server-advertised or built-in dark/light).
+        themes: Vec<ThemeDescriptor>,
+        /// Highlighted index in `themes`.
+        selected: usize,
+        /// Original theme name saved on open so `Esc` reverts.
+        original_theme: Option<String>,
+    },
     /// Permission-mode selector.
     PermissionModePicker {
         /// Selectable permission mode names.
@@ -293,6 +302,29 @@ pub enum Modal {
 }
 
 impl Modal {
+    /// Whether this modal is a read-only inspection overlay that floats over
+    /// the transcript in fullscreen mode while keeping the composer visible.
+    pub(crate) fn is_floating_overlay(&self) -> bool {
+        match self {
+            Self::Info { .. }
+            | Self::Artifacts(_)
+            | Self::Board(_)
+            | Self::Subsessions(_)
+            | Self::Diagnostics(_) => true,
+            Self::ExtensionUi { controls, .. } => controls.is_empty(),
+            Self::Approval { .. }
+            | Self::AskUser { .. }
+            | Self::SessionPicker { .. }
+            | Self::ModelPicker { .. }
+            | Self::ThinkingPicker { .. }
+            | Self::ThemePicker { .. }
+            | Self::PermissionModePicker { .. }
+            | Self::ForkPicker { .. }
+            | Self::TreePicker { .. }
+            | Self::CloseTabConfirm { .. } => false,
+        }
+    }
+
     /// Pending interaction carried by approval and user-input modals.
     pub fn interaction(&self) -> Option<&PendingInteraction> {
         match self {

@@ -128,11 +128,35 @@ pub(crate) fn compose_inline_live(
     } else {
         composer_lines
     };
+    let above_lines = if modal_dock_height > 0 {
+        Vec::new()
+    } else {
+        super::ui_descriptors::slot_lines(
+            state,
+            UiSlot::AboveEditor,
+            width as usize,
+            super::ui_descriptors::MAX_WIDGET_SLOT_LINES,
+            theme,
+        )
+    };
+    let below_lines = if modal_dock_height > 0 {
+        Vec::new()
+    } else {
+        super::ui_descriptors::slot_lines(
+            state,
+            UiSlot::BelowEditor,
+            width as usize,
+            super::ui_descriptors::MAX_WIDGET_SLOT_LINES,
+            theme,
+        )
+    };
     let queued_rows = if modal_dock_height > 0 {
         0
     } else {
         queued_inputs_row_count(state, max_height)
     };
+    let total_above_rows = queued_rows + above_lines.len();
+    let total_below_rows = strip_rows + below_lines.len();
     let palette_active = !modal_open && !state.palette.matches().is_empty();
     let palette_height = if palette_active {
         (state.palette.matches().len().min(PALETTE_MAX_VISIBLE_ROWS) + 2) as u16
@@ -216,8 +240,8 @@ pub(crate) fn compose_inline_live(
             has_attachments && modal_dock_height == 0,
             eff_composer_lines,
             has_tab_bar,
-            strip_rows,
-            queued_rows,
+            total_below_rows,
+            total_above_rows,
         );
         let chrome = if modal_dock_height > 0 {
             descriptor_rows
@@ -261,9 +285,29 @@ pub(crate) fn compose_inline_live(
         has_attachments && modal_dock_height == 0,
         eff_composer_lines,
         has_tab_bar,
-        strip_rows,
-        queued_rows,
+        total_below_rows,
+        total_above_rows,
     );
+    let mut above_editor_rect = None;
+    let mut below_editor_rect = None;
+    if !above_lines.is_empty()
+        && let Some(q_rect) = layout.queued_inputs
+    {
+        let a_h = (above_lines.len() as u16).min(q_rect.height);
+        above_editor_rect = Some(Rect::new(q_rect.x, q_rect.y, q_rect.width, a_h));
+        let rem = q_rect.height.saturating_sub(a_h);
+        layout.queued_inputs =
+            (rem > 0).then_some(Rect::new(q_rect.x, q_rect.y + a_h, q_rect.width, rem));
+    }
+    if !below_lines.is_empty()
+        && let Some(s_rect) = layout.agent_strip
+    {
+        let b_h = (below_lines.len() as u16).min(s_rect.height);
+        below_editor_rect = Some(Rect::new(s_rect.x, s_rect.y, s_rect.width, b_h));
+        let rem = s_rect.height.saturating_sub(b_h);
+        layout.agent_strip =
+            (rem > 0).then_some(Rect::new(s_rect.x, s_rect.y + b_h, s_rect.width, rem));
+    }
     let mut modal_dock_y = None;
     if modal_dock_height > 0 {
         let bottom_chrome_top = layout
@@ -381,6 +425,14 @@ pub(crate) fn compose_inline_live(
             .style(theme.base)
             .render(panel.body, &mut buffer);
     }
+    if let Some(rect) = above_editor_rect {
+        let lines: Vec<_> = above_lines.into_iter().take(rect.height as usize).collect();
+        if !lines.is_empty() {
+            Paragraph::new(lines)
+                .style(theme.base)
+                .render(rect, &mut buffer);
+        }
+    }
     if let Some(rect) = layout.queued_inputs {
         let lines = queued_inputs_lines(state, rect.width as usize, max_height, theme);
         if !lines.is_empty() {
@@ -430,6 +482,14 @@ pub(crate) fn compose_inline_live(
         Paragraph::new(lines)
             .style(theme.base)
             .render(rect, &mut buffer);
+    }
+    if let Some(rect) = below_editor_rect {
+        let lines: Vec<_> = below_lines.into_iter().take(rect.height as usize).collect();
+        if !lines.is_empty() {
+            Paragraph::new(lines)
+                .style(theme.base)
+                .render(rect, &mut buffer);
+        }
     }
     if let Some(rect) = layout.agent_strip {
         let lines = agent_strip_lines(state, rect.width as usize, theme);
@@ -510,6 +570,12 @@ pub(crate) fn compose_inline_live(
             }) = state.modals.top_mut()
         {
             *state_cached_args = Some(cached_args);
+        }
+        if let Some((scroll, total_lines)) = modal_scene.artifact_preview_sync
+            && let Some(crate::app::Modal::Artifacts(artifacts)) = state.modals.top_mut()
+        {
+            artifacts.preview_scroll = scroll;
+            artifacts.preview_rendered_lines = total_lines;
         }
         Clear.render(modal_scene.area, &mut buffer);
         Paragraph::new(modal_scene.lines)

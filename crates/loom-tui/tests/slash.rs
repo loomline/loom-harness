@@ -21,6 +21,7 @@ fn builtin_commands_are_unique_ordered_and_described() {
             "verbose",
             "reveal",
             "diff",
+            "theme",
             "dequeue",
             "tasks",
             "diagnostics",

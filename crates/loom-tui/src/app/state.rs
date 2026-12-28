@@ -641,8 +641,11 @@ impl AppState {
     /// Re-applies `fallback.color_depth` so server-advertised theme descriptors
     /// cannot bypass `NO_COLOR` or lower color depths.
     pub fn resolved_theme(&self, fallback: crate::theme::Theme) -> crate::theme::Theme {
-        crate::theme::resolve_theme_descriptor(self.theme_name.as_deref(), &self.themes, fallback)
-            .adapt_for_color_depth(fallback.color_depth)
+        super::theme_picker::resolve_effective_theme(
+            self.theme_name.as_deref(),
+            &self.themes,
+            fallback,
+        )
     }
 
     /// Replace extension states from a snapshot, sorted by `(extension, key)`

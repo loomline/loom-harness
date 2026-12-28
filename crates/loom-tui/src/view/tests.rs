@@ -201,60 +201,28 @@ fn footer_line_combines_hint_status_and_activity_within_width() {
     info.permission_mode = Some("default".to_string());
     info.thinking_level = Some("off".to_string());
     state.info = info;
+    fn footer_desc(id: &str, text: &str) -> loom_app_client::UiDescriptor {
+        loom_app_client::UiDescriptor {
+            extension: "host".to_string(),
+            id: id.to_string(),
+            slot: loom_app_client::UiSlot::Footer,
+            text: text.to_string(),
+            title: None,
+            detail: None,
+            level: None,
+            progress: None,
+            custom_type: None,
+            ephemeral: false,
+            ttl_ms: None,
+            lines: Vec::new(),
+        }
+    }
     state.set_ui_descriptors(
         &[
-            loom_app_client::UiDescriptor {
-                extension: "host".to_string(),
-                id: "model".to_string(),
-                slot: loom_app_client::UiSlot::Footer,
-                text: "claude-sonnet".to_string(),
-                title: None,
-                detail: None,
-                level: None,
-                progress: None,
-                custom_type: None,
-                ephemeral: false,
-                ttl_ms: None,
-            },
-            loom_app_client::UiDescriptor {
-                extension: "host".to_string(),
-                id: "permission".to_string(),
-                slot: loom_app_client::UiSlot::Footer,
-                text: "default".to_string(),
-                title: None,
-                detail: None,
-                level: None,
-                progress: None,
-                custom_type: None,
-                ephemeral: false,
-                ttl_ms: None,
-            },
-            loom_app_client::UiDescriptor {
-                extension: "host".to_string(),
-                id: "plan".to_string(),
-                slot: loom_app_client::UiSlot::Footer,
-                text: "plan".to_string(),
-                title: None,
-                detail: None,
-                level: None,
-                progress: None,
-                custom_type: None,
-                ephemeral: false,
-                ttl_ms: None,
-            },
-            loom_app_client::UiDescriptor {
-                extension: "host".to_string(),
-                id: "thinking".to_string(),
-                slot: loom_app_client::UiSlot::Footer,
-                text: "thinking: off".to_string(),
-                title: None,
-                detail: None,
-                level: None,
-                progress: None,
-                custom_type: None,
-                ephemeral: false,
-                ttl_ms: None,
-            },
+            footer_desc("model", "claude-sonnet"),
+            footer_desc("permission", "default"),
+            footer_desc("plan", "plan"),
+            footer_desc("thinking", "thinking: off"),
         ],
         &[],
     );
@@ -760,6 +728,7 @@ fn inline_live_renders_header_and_widget_descriptors() {
                 custom_type: None,
                 ephemeral: false,
                 ttl_ms: None,
+                lines: Vec::new(),
             },
             UiDescriptor {
                 extension: "ext".to_string(),
@@ -776,6 +745,7 @@ fn inline_live_renders_header_and_widget_descriptors() {
                 custom_type: None,
                 ephemeral: false,
                 ttl_ms: None,
+                lines: Vec::new(),
             },
         ],
         &[],
@@ -785,7 +755,10 @@ fn inline_live_renders_header_and_widget_descriptors() {
     let header = buffer_row_text(&live.buffer, 0, 80);
     let widget = buffer_row_text(&live.buffer, 1, 80);
     assert!(header.contains("HEADER TEXT"), "{header}");
-    assert!(widget.contains("Widget: WIDGET TEXT 2/5"), "{widget}");
+    assert!(
+        widget.contains("Widget: WIDGET TEXT [███░░░░░] 2/5"),
+        "{widget}"
+    );
 
     for (width, height) in [(10, 1), (4, 2), (0, 0)] {
         let _ = compose_inline_live(&mut state, 0, false, width, height, &theme);

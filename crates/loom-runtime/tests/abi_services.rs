@@ -961,6 +961,7 @@ async fn ui_descriptors_interactive_show_wait_and_resources() {
         custom_type: None,
         ephemeral: false,
         ttl_ms: None,
+        lines: Vec::new(),
     };
     call_service(
         &controller,

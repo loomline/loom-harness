@@ -3977,6 +3977,12 @@
           ],
           "type": "string"
         },
+        "lines": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "progress": {
           "$ref": "#/definitions/UiDescriptorProgress"
         },
@@ -3986,7 +3992,9 @@
             "widget",
             "header",
             "footer",
-            "toast"
+            "toast",
+            "above_editor",
+            "below_editor"
           ],
           "type": "string"
         },

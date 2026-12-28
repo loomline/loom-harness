@@ -304,6 +304,8 @@ fn artifact_modal_lists_named_artifacts_and_previews_content() {
         [Effect::LoadArtifactPreview {
             entry: preview_entry,
             artifact_ref: None,
+            offset: 0,
+            append: false,
         }] if preview_entry.id == "ms-1"
     ));
 
@@ -402,6 +404,8 @@ fn truncated_tool_output_preserves_artifact_ref_and_opens_preview_modal() {
             Effect::LoadArtifactPreview {
                 entry,
                 artifact_ref: Some(r),
+                offset: 0,
+                append: false,
             } if entry.artifact_id == "art-trunc-1" && r.as_ref() == &expected_ref
         )),
         "expected LoadArtifactPreview with exact artifact_ref, got {effects:?}"
@@ -434,6 +438,8 @@ fn truncated_tool_output_preserves_artifact_ref_and_opens_preview_modal() {
             Effect::LoadArtifactPreview {
                 entry,
                 artifact_ref: Some(r),
+                offset: 0,
+                append: false,
             } if entry.artifact_id == valid_sha
                 && r.location.is_empty()
                 && r.bytes == 900

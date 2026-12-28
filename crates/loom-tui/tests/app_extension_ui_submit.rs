@@ -8,7 +8,7 @@ use loom_app_client::{
     ClientEvent, ExtensionUiAction, ExtensionUiCloseParams, ExtensionUiResolveResult,
     ExtensionUiShowParams, SessionEvent, UiDocument, UiNode,
 };
-use loom_tui::{AppState, Effect, Modal, RpcOutcome, TermInput, Theme, render_frame};
+use loom_tui::{AppState, Effect, KeyStroke, Modal, RpcOutcome, TermInput, Theme, render_frame};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::{Value as JsonValue, json};
@@ -100,7 +100,10 @@ fn submit_keeps_modal_and_pending_tracking_until_server_confirms() {
     state.handle_client_event(show(REQUEST, input_document("Ada")));
     let _ = state.take_notifications();
 
-    let effects = press(&mut state, key(KeyCode::Enter));
+    let effects = press(
+        &mut state,
+        KeyStroke::new(KeyCode::Char('s'), crossterm::event::KeyModifiers::CONTROL),
+    );
     let (session_id, request_id, values) = submitted(effects);
     assert_eq!(session_id, SESSION);
     assert_eq!(request_id, REQUEST);
@@ -143,7 +146,10 @@ fn submit_rpc_error_keeps_draft_shows_error_and_allows_resubmit_or_cancel() {
     state.handle_client_event(show(REQUEST, input_document("")));
     type_text(&mut state, &long_draft);
 
-    let effects = press(&mut state, key(KeyCode::Enter));
+    let effects = press(
+        &mut state,
+        KeyStroke::new(KeyCode::Char('s'), crossterm::event::KeyModifiers::CONTROL),
+    );
     assert_eq!(submitted(effects).2.get("name"), Some(&json!(long_draft)));
     assert!(state.modals.has_extension_ui(REQUEST));
 
@@ -162,7 +168,10 @@ fn submit_rpc_error_keeps_draft_shows_error_and_allows_resubmit_or_cancel() {
 
     // User draft is intact and editable; resubmitting sends the edited value.
     press(&mut state, key(KeyCode::Backspace));
-    let effects = press(&mut state, key(KeyCode::Enter));
+    let effects = press(
+        &mut state,
+        KeyStroke::new(KeyCode::Char('s'), crossterm::event::KeyModifiers::CONTROL),
+    );
     let (_, _, values) = submitted(effects);
     assert_eq!(
         values.get("name").and_then(JsonValue::as_str).map(str::len),
@@ -191,7 +200,10 @@ fn submit_resolved_false_closes_modal_and_notifies_user() {
     state.handle_client_event(show(REQUEST, input_document("Ada")));
     let _ = state.take_notifications();
 
-    let effects = press(&mut state, key(KeyCode::Enter));
+    let effects = press(
+        &mut state,
+        KeyStroke::new(KeyCode::Char('s'), crossterm::event::KeyModifiers::CONTROL),
+    );
     let _ = submitted(effects);
     assert!(state.modals.has_extension_ui(REQUEST));
 
@@ -226,7 +238,10 @@ fn submit_resolved_false_closes_modal_and_notifies_user() {
 fn submit_resolve_correlates_by_request_id_and_session_id() {
     let mut state = new_state();
     state.handle_client_event(show(REQUEST, input_document("Ada")));
-    let _ = submitted(press(&mut state, key(KeyCode::Enter)));
+    let _ = submitted(press(
+        &mut state,
+        KeyStroke::new(KeyCode::Char('s'), crossterm::event::KeyModifiers::CONTROL),
+    ));
 
     // Another extension UI request arrives on top while req-1 is submitting.
     state.handle_client_event(show("req-2", input_document("Grace")));
@@ -269,7 +284,10 @@ fn submit_resolve_correlates_by_request_id_and_session_id() {
 fn cancel_while_submitting_closes_modal_and_ignores_late_resolved_false() {
     let mut state = new_state();
     state.handle_client_event(show(REQUEST, input_document("Ada")));
-    let _ = submitted(press(&mut state, key(KeyCode::Enter)));
+    let _ = submitted(press(
+        &mut state,
+        KeyStroke::new(KeyCode::Char('s'), crossterm::event::KeyModifiers::CONTROL),
+    ));
     assert!(state.modals.has_extension_ui(REQUEST));
 
     let effects = press(&mut state, key(KeyCode::Esc));
@@ -296,7 +314,10 @@ fn cancel_while_submitting_closes_modal_and_ignores_late_resolved_false() {
 fn extension_ui_close_closes_modal_after_submit_error() {
     let mut state = new_state();
     state.handle_client_event(show(REQUEST, input_document("Ada")));
-    let _ = submitted(press(&mut state, key(KeyCode::Enter)));
+    let _ = submitted(press(
+        &mut state,
+        KeyStroke::new(KeyCode::Char('s'), crossterm::event::KeyModifiers::CONTROL),
+    ));
     state.apply_rpc(RpcOutcome::ExtensionUiResolved {
         session_id: SESSION.to_string(),
         request_id: REQUEST.to_string(),

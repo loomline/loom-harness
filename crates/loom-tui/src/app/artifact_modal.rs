@@ -39,6 +39,12 @@ pub struct ArtifactModalState {
     pub preview_artifact_id: Option<String>,
     /// Top line offset inside the preview pane.
     pub preview_scroll: usize,
+    /// Rendered visual line count from the most recent view pass (for scroll clamping).
+    pub preview_rendered_lines: usize,
+    /// Byte offset for loading the next preview page, when truncated.
+    pub preview_next_offset: Option<u64>,
+    /// True when the in-flight preview read should append instead of replace.
+    pub preview_appending: bool,
     /// Whether `preview` was truncated at [`ARTIFACT_PREVIEW_BYTES`].
     pub preview_truncated: bool,
     /// Whether an `artifact/read` preview call is in flight.
@@ -60,6 +66,9 @@ impl ArtifactModalState {
             preview: None,
             preview_artifact_id: None,
             preview_scroll: 0,
+            preview_rendered_lines: 0,
+            preview_next_offset: None,
+            preview_appending: false,
             preview_truncated: false,
             preview_loading: false,
             loading,
@@ -99,6 +108,9 @@ impl ArtifactModalState {
                 self.preview_artifact_id = Some(entry.artifact_id.clone());
                 self.preview = None;
                 self.preview_scroll = 0;
+                self.preview_rendered_lines = 0;
+                self.preview_next_offset = None;
+                self.preview_appending = false;
                 self.preview_truncated = false;
                 return Some(entry);
             }
@@ -106,6 +118,9 @@ impl ArtifactModalState {
             self.preview = None;
             self.preview_artifact_id = None;
             self.preview_loading = false;
+            self.preview_rendered_lines = 0;
+            self.preview_next_offset = None;
+            self.preview_appending = false;
             self.preview_truncated = false;
         }
         None
@@ -116,20 +131,31 @@ impl ArtifactModalState {
         if self.preview_artifact_id.as_deref() != Some(artifact_id) {
             return;
         }
+        let append = self.preview_appending;
         self.preview_loading = false;
+        self.preview_appending = false;
+        self.preview_next_offset = result.next_offset.map(|n| n as u64);
         self.preview_truncated = result.next_offset.is_some();
-        self.preview_scroll = 0;
+        if !append {
+            self.preview_scroll = 0;
+            self.preview_rendered_lines = 0;
+        }
         self.error = None;
-        match decode_base64(&result.data_base64) {
+        let decoded = match decode_base64(&result.data_base64) {
             Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => self.preview = Some(text),
-                Err(_) => {
-                    self.preview = Some(format!("[binary artifact: {} bytes]", result.total_bytes));
-                }
+                Ok(text) => text,
+                Err(_) => format!("[binary artifact: {} bytes]", result.total_bytes),
             },
-            Err(err) => {
-                self.preview = Some(format!("[failed to decode preview: {err}]"));
+            Err(err) => format!("[failed to decode preview: {err}]"),
+        };
+        if append {
+            if let Some(existing) = self.preview.as_mut() {
+                existing.push_str(&decoded);
+            } else {
+                self.preview = Some(decoded);
             }
+        } else {
+            self.preview = Some(decoded);
         }
     }
 }
@@ -192,10 +218,36 @@ fn preview_effect(state: &mut ArtifactModalState) -> Option<Effect> {
     state.preview_artifact_id = Some(entry.artifact_id.clone());
     state.preview = None;
     state.preview_scroll = 0;
+    state.preview_rendered_lines = 0;
+    state.preview_next_offset = None;
+    state.preview_appending = false;
     state.preview_truncated = false;
     Some(Effect::LoadArtifactPreview {
         entry,
         artifact_ref,
+        offset: 0,
+        append: false,
+    })
+}
+
+fn load_more_preview_effect(state: &mut ArtifactModalState) -> Option<Effect> {
+    if state.preview_loading {
+        return None;
+    }
+    let offset = state.preview_next_offset?;
+    let entry = state.selected_entry()?.clone();
+    let artifact_ref = state
+        .artifact_refs
+        .get(&entry.artifact_id)
+        .cloned()
+        .map(Box::new);
+    state.preview_loading = true;
+    state.preview_appending = true;
+    Some(Effect::LoadArtifactPreview {
+        entry,
+        artifact_ref,
+        offset,
+        append: true,
     })
 }
 
@@ -238,25 +290,38 @@ pub(crate) fn artifact_modal_key(
             ModalKeyOutcome::None
         }
         Some(Action::ModalPageDown) => {
-            let max = state
-                .preview
-                .as_deref()
-                .map_or(0, |text| text.lines().count().saturating_sub(1));
+            let max = if state.preview_rendered_lines > 0 {
+                state.preview_rendered_lines.saturating_sub(1)
+            } else {
+                state
+                    .preview
+                    .as_deref()
+                    .map_or(0, |text| text.lines().count().saturating_sub(1))
+            };
             state.preview_scroll = state
                 .preview_scroll
                 .saturating_add(MODAL_SCROLL_PAGE)
                 .min(max);
             ModalKeyOutcome::None
         }
-        _ => {
-            if matches!(plain_char(key), Some('r')) {
+        _ => match plain_char(key) {
+            Some('r') => {
                 state.loading = true;
-                return ModalKeyOutcome::Effect(Effect::LoadArtifacts {
+                ModalKeyOutcome::Effect(Effect::LoadArtifacts {
                     scope_id: state.scope_id.clone(),
-                });
+                })
             }
-            ModalKeyOutcome::None
-        }
+            Some('m') => load_more_preview_effect(state)
+                .map_or(ModalKeyOutcome::None, ModalKeyOutcome::Effect),
+            Some('y') => state
+                .preview
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .map_or(ModalKeyOutcome::None, |text| {
+                    ModalKeyOutcome::Effect(Effect::CopySelection(text.to_string()))
+                }),
+            _ => ModalKeyOutcome::None,
+        },
     }
 }
 
@@ -397,6 +462,8 @@ impl AppState {
                         effects.push(Effect::LoadArtifactPreview {
                             entry,
                             artifact_ref: None,
+                            offset: 0,
+                            append: false,
                         });
                     }
                 }
@@ -435,6 +502,7 @@ impl AppState {
                         && state.preview_artifact_id.as_deref() == Some(artifact_id)
                     {
                         state.preview_loading = false;
+                        state.preview_appending = false;
                         state.error = Some(message.clone());
                     }
                 }

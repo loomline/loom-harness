@@ -43,6 +43,8 @@ pub(crate) const TREE_DESCRIPTION: &str = "Browse the session tree and switch br
 pub(crate) const COMPACT_DESCRIPTION: &str = "Compact the conversation context";
 pub(crate) const THINKING_DESCRIPTION: &str = "Show or set the thinking level";
 pub(crate) const COST_DESCRIPTION: &str = "Show token usage and estimated cost";
+pub(crate) const STATUS_DESCRIPTION: &str =
+    "Show session, model, context, MCP, and extension status";
 pub(crate) const ATTACH_DESCRIPTION: &str = "Attach a file path to the next prompt";
 pub(crate) const SHELL_DESCRIPTION: &str =
     "Run a local shell command and record its output in session context";
@@ -250,6 +252,14 @@ fn coding_commands() -> Vec<CodingCommand> {
             hint: None,
             output_action: CommandOutputAction::Display,
             action: action(CommandActionKind::ShowUsage),
+        },
+        CodingCommand {
+            name: "status",
+            description: STATUS_DESCRIPTION,
+            kind: CommandKind::Builtin,
+            hint: None,
+            output_action: CommandOutputAction::Display,
+            action: None,
         },
         CodingCommand {
             name: "attach",

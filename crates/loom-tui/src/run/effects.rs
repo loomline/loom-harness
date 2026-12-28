@@ -322,6 +322,8 @@ pub(crate) async fn execute_effect_with_workspace(
         Effect::LoadArtifactPreview {
             entry,
             artifact_ref,
+            offset,
+            append: _,
         } => {
             let artifact_id = entry.artifact_id.clone();
             let resolved_ref = artifact_ref
@@ -330,7 +332,7 @@ pub(crate) async fn execute_effect_with_workspace(
             let result = client
                 .artifact_read(loom_app_client::ArtifactReadParams {
                     artifact_ref: resolved_ref,
-                    offset: 0,
+                    offset: usize::try_from(offset).unwrap_or(usize::MAX),
                     limit: ARTIFACT_PREVIEW_BYTES,
                 })
                 .await;

@@ -3,18 +3,18 @@ use std::collections::BTreeMap;
 use loom_ui_contract::{
     ClientUiCapabilities, ExtensionStateLevel, ExtensionStateStatus, ExtensionUiAction,
     ExtensionUiHandle, ExtensionUiResponse, MAX_UI_CSP_ENTRIES, MAX_UI_CSP_ORIGIN_BYTES,
-    MAX_UI_DEPTH, MAX_UI_DESCRIPTOR_BYTES, MAX_UI_DESCRIPTORS, MAX_UI_DOCUMENT_BYTES,
-    MAX_UI_ID_BYTES, MAX_UI_LIST_ITEMS, MAX_UI_NODES, MAX_UI_OPTIONS, MAX_UI_RENDER_DESCRIPTORS,
-    MAX_UI_RESOURCE_MESSAGE_BYTES, MAX_UI_RESOURCE_PERMISSIONS, MAX_UI_RESOURCES,
-    MAX_UI_STRUCTURED_CONTENT_BYTES, MAX_UI_TEXT_BYTES, MAX_UI_VALUE_BYTES, MAX_UI_VALUES,
-    REASON_INVALID_UI_DESCRIPTOR, REASON_INVALID_UI_DOCUMENT, REASON_INVALID_UI_RESOURCE,
-    REASON_INVALID_UI_VALUES, REASON_UI_UNSUPPORTED, UiCapabilitySlot, UiContractError,
-    UiCspPolicy, UiDescriptor, UiDescriptorLevel, UiDescriptorProgress, UiDocument, UiListItem,
-    UiNode, UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, UiResourceError,
-    UiResourceMessage, UiResourcePermission, UiSlot, parse_client_ui_capabilities,
-    parse_ui_resource_uri, validate_render_custom_type, validate_ui_descriptor,
-    validate_ui_descriptor_id, validate_ui_descriptors, validate_ui_document,
-    validate_ui_render_descriptor, validate_ui_render_descriptors,
+    MAX_UI_DEPTH, MAX_UI_DESCRIPTOR_BYTES, MAX_UI_DESCRIPTOR_LINE_BYTES, MAX_UI_DESCRIPTOR_LINES,
+    MAX_UI_DESCRIPTORS, MAX_UI_DOCUMENT_BYTES, MAX_UI_ID_BYTES, MAX_UI_LIST_ITEMS, MAX_UI_NODES,
+    MAX_UI_OPTIONS, MAX_UI_RENDER_DESCRIPTORS, MAX_UI_RESOURCE_MESSAGE_BYTES,
+    MAX_UI_RESOURCE_PERMISSIONS, MAX_UI_RESOURCES, MAX_UI_STRUCTURED_CONTENT_BYTES,
+    MAX_UI_TEXT_BYTES, MAX_UI_VALUE_BYTES, MAX_UI_VALUES, REASON_INVALID_UI_DESCRIPTOR,
+    REASON_INVALID_UI_DOCUMENT, REASON_INVALID_UI_RESOURCE, REASON_INVALID_UI_VALUES,
+    REASON_UI_UNSUPPORTED, UiCapabilitySlot, UiContractError, UiCspPolicy, UiDescriptor,
+    UiDescriptorLevel, UiDescriptorProgress, UiDocument, UiListItem, UiNode, UiRenderDescriptor,
+    UiRenderKind, UiResourceDeclaration, UiResourceError, UiResourceMessage, UiResourcePermission,
+    UiSlot, parse_client_ui_capabilities, parse_ui_resource_uri, validate_render_custom_type,
+    validate_ui_descriptor, validate_ui_descriptor_id, validate_ui_descriptors,
+    validate_ui_document, validate_ui_render_descriptor, validate_ui_render_descriptors,
     validate_ui_resource_declaration, validate_ui_resource_message, validate_ui_resources,
     validate_ui_response, validate_ui_values,
 };
@@ -33,6 +33,7 @@ fn descriptor(extension: &str, id: &str, slot: UiSlot, text: &str) -> UiDescript
         custom_type: None,
         ephemeral: false,
         ttl_ms: None,
+        lines: Vec::new(),
     }
 }
 
@@ -840,5 +841,69 @@ fn extension_state_serde_roundtrip() {
             "level": "critical"
         }))
         .is_err()
+    );
+}
+
+#[test]
+fn markdown_node_and_multiline_editor_slots_validate_bounds() {
+    let doc = UiDocument {
+        title: Some("Plan".into()),
+        body: vec![UiNode::Markdown {
+            text: "# Heading\n\n- item".into(),
+        }],
+    };
+    validate_ui_document(&doc).unwrap();
+    let encoded = serde_json::to_value(&doc).unwrap();
+    assert_eq!(encoded["body"][0]["type"], "markdown");
+    let decoded: UiDocument = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, doc);
+
+    let oversized_doc = UiDocument {
+        title: None,
+        body: vec![UiNode::Markdown {
+            text: "x".repeat(MAX_UI_TEXT_BYTES + 1),
+        }],
+    };
+    let err = validate_ui_document(&oversized_doc).unwrap_err();
+    assert_eq!(err.reason, REASON_INVALID_UI_DOCUMENT);
+
+    for (slot, wire) in [
+        (UiSlot::AboveEditor, "above_editor"),
+        (UiSlot::BelowEditor, "below_editor"),
+    ] {
+        assert_eq!(slot.as_str(), wire);
+        assert_eq!(UiSlot::parse(wire), Some(slot));
+        assert_eq!(
+            UiCapabilitySlot::parse(wire).map(|c| c.as_str()),
+            Some(wire)
+        );
+        let mut d = descriptor("ext", "widget", slot, "fallback");
+        d.lines = vec!["line 1".into(), "line 2".into()];
+        validate_ui_descriptor(&d).unwrap();
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["slot"], wire);
+        assert_eq!(json["lines"], json!(["line 1", "line 2"]));
+    }
+
+    let empty_lines = descriptor("ext", "widget", UiSlot::AboveEditor, "fallback");
+    assert!(
+        serde_json::to_value(&empty_lines)
+            .unwrap()
+            .get("lines")
+            .is_none()
+    );
+
+    let mut too_many = descriptor("ext", "widget", UiSlot::AboveEditor, "fallback");
+    too_many.lines = vec!["ok".into(); MAX_UI_DESCRIPTOR_LINES + 1];
+    assert_eq!(
+        validate_ui_descriptor(&too_many).unwrap_err().reason,
+        REASON_INVALID_UI_DESCRIPTOR
+    );
+
+    let mut too_long = descriptor("ext", "widget", UiSlot::BelowEditor, "fallback");
+    too_long.lines = vec!["z".repeat(MAX_UI_DESCRIPTOR_LINE_BYTES + 1)];
+    assert_eq!(
+        validate_ui_descriptor(&too_long).unwrap_err().reason,
+        REASON_INVALID_UI_DESCRIPTOR
     );
 }

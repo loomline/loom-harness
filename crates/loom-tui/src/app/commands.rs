@@ -226,6 +226,7 @@ impl AppState {
                 | "verbose"
                 | "reveal"
                 | "diff"
+                | "theme"
                 | "dequeue"
                 | "tasks"
                 | "help"
@@ -440,6 +441,37 @@ impl AppState {
                     self.transcript.invalidate_all();
                 }
                 self.status_hint = Some(format!("diff layout: {}", layout.as_str()));
+                Vec::new()
+            }
+            "theme" => {
+                let themes = super::theme_picker::effective_theme_list(&self.themes);
+                let trimmed = arguments.trim();
+                if !trimmed.is_empty() {
+                    if let Some(found) =
+                        themes.iter().find(|t| t.name.eq_ignore_ascii_case(trimmed))
+                    {
+                        self.set_theme_name(Some(found.name.clone()));
+                        self.status_hint = Some(format!("theme: {}", found.name));
+                    } else {
+                        self.transcript
+                            .push_error(format!("unknown theme: {trimmed}"));
+                    }
+                    return Vec::new();
+                }
+                let original_theme = self.theme_name.clone();
+                let selected = original_theme
+                    .as_deref()
+                    .and_then(|name| {
+                        themes
+                            .iter()
+                            .position(|t| t.name.eq_ignore_ascii_case(name))
+                    })
+                    .unwrap_or(0);
+                self.modals.push(Modal::ThemePicker {
+                    themes,
+                    selected,
+                    original_theme,
+                });
                 Vec::new()
             }
             "dequeue" => self.request_dequeue_last_input(),

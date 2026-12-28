@@ -762,6 +762,7 @@ async fn ui_service_uses_typed_contract_payloads() {
                 custom_type: None,
                 ephemeral: false,
                 ttl_ms: None,
+                lines: Vec::new(),
             },
         )
         .await

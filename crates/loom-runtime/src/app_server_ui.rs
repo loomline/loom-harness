@@ -8,6 +8,8 @@ fn protocol_ui_slot(slot: loom_ui_contract::UiSlot) -> loom_protocol::ui_descrip
         loom_ui_contract::UiSlot::Header => Wire::Header,
         loom_ui_contract::UiSlot::Footer => Wire::Footer,
         loom_ui_contract::UiSlot::Toast => Wire::Toast,
+        loom_ui_contract::UiSlot::AboveEditor => Wire::AboveEditor,
+        loom_ui_contract::UiSlot::BelowEditor => Wire::BelowEditor,
     }
 }
 
@@ -37,6 +39,7 @@ fn protocol_ui_descriptor(
         custom_type: descriptor.custom_type,
         ephemeral: descriptor.ephemeral,
         ttl_ms: descriptor.ttl_ms,
+        lines: descriptor.lines,
     }
 }
 

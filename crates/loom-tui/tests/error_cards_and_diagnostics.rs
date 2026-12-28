@@ -375,6 +375,7 @@ fn toast_descriptor_auto_expires_after_ttl() {
                 custom_type: None,
                 ephemeral: true,
                 ttl_ms: Some(0),
+                lines: Vec::new(),
             }],
             render_descriptors: Vec::new(),
         },

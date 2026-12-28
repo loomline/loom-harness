@@ -19,6 +19,29 @@ pub(crate) fn level_style(level: Option<UiDescriptorLevel>, theme: &Theme) -> St
     }
 }
 
+/// Maximum number of visual rows rendered for multi-line editor-adjacent slots.
+pub(crate) const MAX_WIDGET_SLOT_LINES: usize = 6;
+/// Width in cells of the inline progress bar rendered in descriptors.
+const PROGRESS_BAR_WIDTH: usize = 8;
+
+/// Format a descriptor progress value as a compact bar `[███░░░] current/total`.
+fn format_progress_bar(current: u64, total: Option<u64>) -> String {
+    match total {
+        Some(total) if total > 0 => {
+            let clamped = current.min(total);
+            let filled = ((clamped as u128).saturating_mul(PROGRESS_BAR_WIDTH as u128)
+                / total as u128) as usize;
+            let filled = filled.min(PROGRESS_BAR_WIDTH);
+            format!(
+                "[{}{}] {clamped}/{total}",
+                "█".repeat(filled),
+                "░".repeat(PROGRESS_BAR_WIDTH - filled)
+            )
+        }
+        _ => current.to_string(),
+    }
+}
+
 /// Plain-text display label for one descriptor.
 ///
 /// The required `text` fallback is always rendered, optionally prefixed by the
@@ -50,12 +73,53 @@ pub(crate) fn descriptor_label(descriptor: &UiDescriptor) -> String {
         }
     }
     if let Some(progress) = descriptor.progress {
-        match progress.total {
-            Some(total) => label.push_str(&format!(" {}/{}", progress.current, total)),
-            None => label.push_str(&format!(" {}", progress.current)),
-        }
+        label.push(' ');
+        label.push_str(&format_progress_bar(progress.current, progress.total));
     }
     label
+}
+
+/// Multi-line rows for all descriptors in `slot`, capped at `max_lines`.
+///
+/// Uses `descriptor.lines` when non-empty, falling back to `descriptor_label`.
+pub(crate) fn slot_lines(
+    state: &AppState,
+    slot: UiSlot,
+    width: usize,
+    max_lines: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    if width == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for descriptor in state.ui_descriptors.values() {
+        if descriptor.slot != slot {
+            continue;
+        }
+        let style = level_style(descriptor.level, theme);
+        if descriptor.lines.is_empty() {
+            let label = descriptor_label(descriptor);
+            if !label.is_empty() {
+                let spans = vec![Span::styled(label, style)];
+                out.push(Line::from(truncate_spans(&spans, width)));
+            }
+        } else {
+            for raw in &descriptor.lines {
+                if out.len() >= max_lines {
+                    return out;
+                }
+                let cleaned = sanitize_inline(raw);
+                let spans = vec![Span::styled(cleaned, style)];
+                out.push(Line::from(truncate_spans(&spans, width)));
+            }
+        }
+        if out.len() >= max_lines {
+            out.truncate(max_lines);
+            return out;
+        }
+    }
+    out
 }
 
 /// One line containing all descriptors in `slot`, or `None` when empty.

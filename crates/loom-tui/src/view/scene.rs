@@ -24,7 +24,7 @@ use super::composer::{
 };
 use super::file_palette::compose_file_palette;
 use super::footer::footer_line;
-use super::modal::compose_modal;
+use super::modal::{compose_floating_modal, compose_modal};
 use super::palette::compose_palette;
 use super::queued_inputs::{queued_inputs_lines, queued_inputs_row_count};
 use super::side_panel::{compose_side_panel, split_transcript};
@@ -62,10 +62,14 @@ pub struct Scene {
     pub side_panel: Option<SidePanelScene>,
     /// Optional preview of queued steer/follow-up inputs directly above the composer.
     pub queued_inputs: Option<SceneRegion>,
+    /// Optional multi-line widget rows directly above the composer/queued inputs.
+    pub above_editor: Option<SceneRegion>,
     /// Optional attachment summary row.
     pub attachments: Option<SceneRegion>,
     /// Optional bordered composer box.
     pub composer: Option<SceneRegion>,
+    /// Optional multi-line widget rows directly between the composer and footer.
+    pub below_editor: Option<SceneRegion>,
     /// Optional unified bottom vertical agent selector strip.
     pub agent_strip: Option<SceneRegion>,
     /// Optional footer status row.
@@ -183,8 +187,10 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             welcome: None,
             side_panel: None,
             queued_inputs: None,
+            above_editor: None,
             attachments: None,
             composer: None,
+            below_editor: None,
             agent_strip: None,
             footer: None,
             overlays: Vec::new(),
@@ -253,9 +259,13 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         });
     let strip_rows = agent_strip_row_count(state);
     let modal_open = !state.modals.is_empty();
+    let floating_modal = state
+        .modals
+        .top()
+        .is_some_and(|modal| modal.is_floating_overlay());
     let mut modal_scene_opt = None;
     let mut modal_dock_height = 0u16;
-    if modal_open {
+    if modal_open && !floating_modal {
         let chrome_below = u16::from(body.height >= 1) + strip_rows as u16;
         let tab_rows = u16::from(tab_bar_visible(state) && body.height > chrome_below);
         let max_modal_h = body.height.saturating_sub(chrome_below + tab_rows);
@@ -278,6 +288,28 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             }
         }
     }
+    let above_lines = if modal_dock_height > 0 {
+        Vec::new()
+    } else {
+        super::ui_descriptors::slot_lines(
+            state,
+            UiSlot::AboveEditor,
+            body.width as usize,
+            super::ui_descriptors::MAX_WIDGET_SLOT_LINES,
+            theme,
+        )
+    };
+    let below_lines = if modal_dock_height > 0 {
+        Vec::new()
+    } else {
+        super::ui_descriptors::slot_lines(
+            state,
+            UiSlot::BelowEditor,
+            body.width as usize,
+            super::ui_descriptors::MAX_WIDGET_SLOT_LINES,
+            theme,
+        )
+    };
     let queued_rows = if modal_dock_height > 0 {
         0
     } else {
@@ -292,9 +324,29 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             composer_render.lines.len()
         },
         tab_bar_visible(state),
-        strip_rows,
-        queued_rows,
+        strip_rows + below_lines.len(),
+        queued_rows + above_lines.len(),
     );
+    let mut above_editor_rect = None;
+    let mut below_editor_rect = None;
+    if !above_lines.is_empty()
+        && let Some(q_rect) = layout.queued_inputs
+    {
+        let a_h = (above_lines.len() as u16).min(q_rect.height);
+        above_editor_rect = Some(Rect::new(q_rect.x, q_rect.y, q_rect.width, a_h));
+        let rem = q_rect.height.saturating_sub(a_h);
+        layout.queued_inputs =
+            (rem > 0).then_some(Rect::new(q_rect.x, q_rect.y + a_h, q_rect.width, rem));
+    }
+    if !below_lines.is_empty()
+        && let Some(s_rect) = layout.agent_strip
+    {
+        let b_h = (below_lines.len() as u16).min(s_rect.height);
+        below_editor_rect = Some(Rect::new(s_rect.x, s_rect.y, s_rect.width, b_h));
+        let rem = s_rect.height.saturating_sub(b_h);
+        layout.agent_strip =
+            (rem > 0).then_some(Rect::new(s_rect.x, s_rect.y + b_h, s_rect.width, rem));
+    }
     let mut modal_dock_y = None;
     if modal_dock_height > 0 {
         let bottom_chrome_top = layout
@@ -455,6 +507,14 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     let side_panel = side_panel_area.and_then(|rect| compose_side_panel(state, rect, theme));
     state.record_side_panel_view(side_panel.as_ref().map(|panel| panel.area));
 
+    let above_editor = above_editor_rect.map(|rect| SceneRegion {
+        area: rect,
+        lines: above_lines.into_iter().take(rect.height as usize).collect(),
+    });
+    let below_editor = below_editor_rect.map(|rect| SceneRegion {
+        area: rect,
+        lines: below_lines.into_iter().take(rect.height as usize).collect(),
+    });
     let queued_inputs = layout.queued_inputs.and_then(|rect| {
         let lines = queued_inputs_lines(state, rect.width as usize, area.height, theme);
         (!lines.is_empty()).then_some(SceneRegion { area: rect, lines })
@@ -556,6 +616,35 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             lines: file_palette.lines,
         });
     }
+    if floating_modal && modal_scene_opt.is_none() {
+        let tab_bottom = layout.tab_bar.map(|r| r.y + r.height).unwrap_or(body.y);
+        let footer_top = layout
+            .footer
+            .map(|r| r.y)
+            .unwrap_or(body.y.saturating_add(body.height));
+        let float_bounds = if layout.transcript.height >= 10 {
+            layout.transcript
+        } else {
+            Rect::new(
+                body.x,
+                tab_bottom,
+                body.width,
+                footer_top.saturating_sub(tab_bottom),
+            )
+        };
+        if let Some(modal) = state.modals.top() {
+            modal_scene_opt = compose_floating_modal(
+                float_bounds,
+                modal,
+                modal
+                    .interaction()
+                    .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
+                state.capabilities.approval_recorder,
+                state.transcript.tool_renderers(),
+                theme,
+            );
+        }
+    }
     let mut modal_cursor = None;
     if let Some(mut modal_scene) = modal_scene_opt {
         if let Some(dock_y) = modal_dock_y {
@@ -589,6 +678,12 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             }) = state.modals.top_mut()
         {
             *state_cached_args = Some(cached_args);
+        }
+        if let Some((scroll, total_lines)) = modal_scene.artifact_preview_sync
+            && let Some(crate::app::Modal::Artifacts(artifacts)) = state.modals.top_mut()
+        {
+            artifacts.preview_scroll = scroll;
+            artifacts.preview_rendered_lines = total_lines;
         }
         overlays.push(SceneOverlay {
             kind: OverlayKind::Modal,
@@ -630,8 +725,10 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         welcome,
         side_panel,
         queued_inputs,
+        above_editor,
         attachments,
         composer,
+        below_editor,
         agent_strip,
         footer,
         overlays,

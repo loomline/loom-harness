@@ -10,7 +10,7 @@ use super::composer::composer_window;
 use super::format::sanitize_inline;
 use super::modal::{CursorSpec, ModalView};
 
-const HINTS_POSTS: &str = "↑/↓ scroll · / search · s sender · @ mention · c clear · p post · m read · f follow · g graph · b board · Esc";
+const HINTS_POSTS: &str = "↑/↓ scroll · / search · s sender · @ mention · c clear · p post · r reply · m read · f follow · g graph · b board · R refresh · Esc";
 const HINTS_ADJACENCY: &str = "↑/↓ select · Enter filter sender · g/Esc back";
 const HINTS_PICK_BOARD: &str = "↑/↓ select · Enter open · Esc back";
 const HINTS_INPUT: &str = "Enter apply · Esc cancel";
@@ -142,18 +142,33 @@ fn posts_view(state: &BoardModalState, width: usize, body_cap: usize, theme: &Th
         ));
         let body_indent = "    ";
         let body_width = width.saturating_sub(display_width(body_indent)).max(1);
-        for wrapped in wrap_text(&sanitize_inline(&post.body), body_width) {
-            rows.push((
-                idx,
-                Line::from(Span::styled(
-                    format!("{body_indent}{wrapped}"),
-                    if is_selected {
-                        theme.selection
-                    } else {
-                        theme.base
-                    },
-                )),
-            ));
+        let rendered_body = crate::markdown::render_markdown(&post.body, body_width, theme);
+        let body_lines = if rendered_body.is_empty() {
+            wrap_text(&sanitize_inline(&post.body), body_width)
+                .into_iter()
+                .map(|row| Line::from(Span::styled(row, theme.base)))
+                .collect()
+        } else {
+            rendered_body
+        };
+        for md_line in body_lines {
+            let mut spans = vec![Span::styled(
+                body_indent,
+                if is_selected {
+                    theme.selection
+                } else {
+                    theme.base
+                },
+            )];
+            for span in md_line.spans {
+                let style = if is_selected {
+                    span.style.patch(theme.selection)
+                } else {
+                    span.style
+                };
+                spans.push(Span::styled(span.content, style));
+            }
+            rows.push((idx, Line::from(spans)));
         }
     }
 
@@ -279,9 +294,16 @@ fn pick_board_view(
 }
 
 fn input_view(state: &BoardModalState, width: usize, _body_cap: usize, theme: &Theme) -> ModalView {
+    let reply_title;
     let (title, prompt) = match state.mode {
         BoardModalMode::Search => ("Search board", "query: "),
-        BoardModalMode::Compose => ("Post to board", "post: "),
+        BoardModalMode::Compose => match state.compose_reply_to {
+            Some(seq) => {
+                reply_title = format!("Reply to #{seq}");
+                (reply_title.as_str(), "reply: ")
+            }
+            None => ("Post to board", "post: "),
+        },
         BoardModalMode::FilterSender => ("Filter by sender", "sender: "),
         BoardModalMode::FilterMention => ("Filter by mention", "mention: @"),
         _ => ("Board", "> "),

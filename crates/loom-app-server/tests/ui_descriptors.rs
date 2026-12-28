@@ -27,6 +27,7 @@ fn descriptor(extension: &str, id: &str, slot: UiSlot, text: &str) -> UiDescript
         custom_type: None,
         ephemeral: false,
         ttl_ms: None,
+        lines: Vec::new(),
     }
 }
 

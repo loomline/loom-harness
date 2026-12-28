@@ -163,7 +163,10 @@ fn node_has_interactive(node: &UiNode) -> bool {
         UiNode::Row { children } => children.iter().any(node_has_interactive),
         UiNode::Form { fields, .. } => fields.iter().any(node_has_interactive),
         UiNode::Select { .. } | UiNode::Confirm { .. } | UiNode::Input { .. } => true,
-        UiNode::Text { .. } | UiNode::List { .. } | UiNode::Progress { .. } => false,
+        UiNode::Text { .. }
+        | UiNode::Markdown { .. }
+        | UiNode::List { .. }
+        | UiNode::Progress { .. } => false,
     }
 }
 
@@ -456,6 +459,10 @@ fn flatten_node(node: &UiNode, steps: &mut Vec<Step>) {
         UiNode::Text { text, link } => steps.push(Step::Static(StaticStep::Text {
             text: text.clone(),
             link: link.clone(),
+        })),
+        UiNode::Markdown { text } => steps.push(Step::Static(StaticStep::Text {
+            text: text.clone(),
+            link: None,
         })),
         UiNode::Row { children } => {
             for child in children {

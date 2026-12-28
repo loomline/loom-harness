@@ -131,6 +131,20 @@ impl AppState {
                 }
                 DispatchOutcome::Handled(Vec::new())
             }
+            ModalKeyOutcome::PreviewTheme(name) => {
+                self.set_theme_name(name);
+                DispatchOutcome::Handled(Vec::new())
+            }
+            ModalKeyOutcome::CloseWithTheme(name) => {
+                if let Some(modal) = self.modals.pop() {
+                    self.cleanup_closed_modal(&modal);
+                }
+                self.set_theme_name(name.clone());
+                if let Some(label) = name {
+                    self.status_hint = Some(format!("theme: {label}"));
+                }
+                DispatchOutcome::Handled(Vec::new())
+            }
             ModalKeyOutcome::CloseWith(effect) => {
                 let closed_interaction = if let Some(modal) = self.modals.pop() {
                     let was_interaction = modal.interaction().is_some();

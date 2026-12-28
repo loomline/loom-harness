@@ -302,6 +302,10 @@ pub enum Effect {
         /// Exact artifact reference when available (for example from a truncated
         /// tool output whose `location` is not `blob:<id>`).
         artifact_ref: Option<Box<ArtifactRef>>,
+        /// Byte offset for paginated reads.
+        offset: u64,
+        /// When true, append decoded bytes onto the existing preview buffer.
+        append: bool,
     },
     /// Focus the pending child approval modal for an optional child session id.
     /// Handled synchronously by `AppState` when emitted from a modal.

@@ -137,6 +137,7 @@ fn sample_descriptor() -> UiDescriptor {
         custom_type: Some("custom".to_string()),
         ephemeral: true,
         ttl_ms: None,
+        lines: Vec::new(),
     }
 }
 

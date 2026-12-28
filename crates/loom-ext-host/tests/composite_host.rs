@@ -148,6 +148,7 @@ async fn scoped_ui_service_forwards_resources_to_mock_ui_broker() {
             custom_type: None,
             ephemeral: true,
             ttl_ms: None,
+            lines: Vec::new(),
         },
     )
     .await
@@ -167,6 +168,7 @@ async fn scoped_ui_service_forwards_resources_to_mock_ui_broker() {
             custom_type: None,
             ephemeral: false,
             ttl_ms: None,
+            lines: Vec::new(),
         },
     )
     .await

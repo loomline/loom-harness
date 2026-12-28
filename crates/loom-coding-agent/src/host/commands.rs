@@ -204,6 +204,100 @@ impl RuntimeCommandHandler for McpCommandHandler {
     }
 }
 
+struct StatusCommandHandler {
+    state: CodingHostState,
+}
+
+fn format_status_report(state: &CodingHostState, ctx: &CommandContext<'_>) -> String {
+    let session = ctx.session();
+    let mode = ctx.permission_mode();
+    let plan_suffix = if state.plan_ref().is_active() {
+        " (plan mode active)"
+    } else {
+        ""
+    };
+    let thinking = session.thinking_level().unwrap_or("off");
+    let mut lines = vec![
+        format!("session: {}", ctx.session_id()),
+        format!("workspace: {}", state.workspace().display()),
+        format!(
+            "model: {} ({})",
+            session.model(),
+            session.active_provider_name()
+        ),
+        format!("thinking: {thinking}"),
+        format!("permission mode: {mode}{plan_suffix}"),
+    ];
+    match session.context_usage() {
+        Ok(Some(usage)) => {
+            lines.push(format!(
+                "context: {} / {} tokens",
+                usage.prompt_tokens, usage.context_window
+            ));
+        }
+        _ => {
+            lines.push(format!(
+                "context: window {} tokens",
+                session.effective_context_window()
+            ));
+        }
+    }
+    let mcp_statuses = session.mcp_statuses();
+    if mcp_statuses.is_empty() {
+        lines.push("mcp: none".to_string());
+    } else {
+        let connected = mcp_statuses
+            .iter()
+            .filter(|s| matches!(s.state, loom_runtime::McpServerState::Connected { .. }))
+            .count();
+        let failed: Vec<&str> = mcp_statuses
+            .iter()
+            .filter(|s| {
+                matches!(s.state, loom_runtime::McpServerState::Failed { .. })
+                    || s.last_error.is_some()
+            })
+            .map(|s| s.name.as_str())
+            .collect();
+        if failed.is_empty() {
+            lines.push(format!("mcp: {connected}/{} connected", mcp_statuses.len()));
+        } else {
+            lines.push(format!(
+                "mcp: {connected}/{} connected (errors: {})",
+                mcp_statuses.len(),
+                failed.join(", ")
+            ));
+        }
+    }
+    let (generation, extensions) = host_extension_infos(session);
+    let ext_errors: usize = extensions.iter().map(|ext| ext.errors.len()).sum();
+    if ext_errors == 0 {
+        lines.push(format!(
+            "extensions: {} loaded (gen {generation})",
+            extensions.len()
+        ));
+    } else {
+        lines.push(format!(
+            "extensions: {} loaded (gen {generation}, {ext_errors} errors)",
+            extensions.len()
+        ));
+    }
+    lines.join("\n")
+}
+
+#[async_trait]
+impl RuntimeCommandHandler for StatusCommandHandler {
+    async fn handle(
+        &self,
+        ctx: &mut CommandContext<'_>,
+        _args: &str,
+    ) -> Result<CommandExecutionOutcome, LoomError> {
+        Ok(CommandExecutionOutcome::new(format_status_report(
+            &self.state,
+            ctx,
+        )))
+    }
+}
+
 struct AgentsCommandHandler {
     state: CodingHostState,
 }
@@ -396,6 +490,12 @@ pub(crate) fn coding_command_specs(
                     state: state.clone(),
                 }),
             ),
+            "status" => CommandSpec::handler(
+                descriptor,
+                Arc::new(StatusCommandHandler {
+                    state: state.clone(),
+                }),
+            ),
             "ext" => CommandSpec::handler(
                 descriptor,
                 Arc::new(ExtCommandHandler {
@@ -504,5 +604,20 @@ mod tests {
         assert!(describe_permission_mode(&PermissionMode::new("accept-edits")).contains("Auto"));
         assert!(describe_permission_mode(&PermissionMode::new("bypass")).contains("Turbo"));
         assert!(describe_permission_mode(&PermissionMode::new("dont-ask")).contains("Don't Ask"));
+    }
+
+    #[test]
+    fn status_command_and_plan_markdown_ui_are_wired() {
+        let infos = crate::commands::coding_command_infos(&BuiltinDisableSet::default());
+        assert!(infos.iter().any(|info| info.name == "status"));
+
+        let doc = crate::builtins::plan_ui_document(
+            std::path::Path::new("/tmp/plan.md"),
+            Some("# Step 1\n- verify"),
+        );
+        assert!(matches!(
+            doc.body.get(1),
+            Some(loom_ui_contract::UiNode::Markdown { text }) if text.contains("# Step 1")
+        ));
     }
 }

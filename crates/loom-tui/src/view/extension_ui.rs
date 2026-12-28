@@ -13,8 +13,11 @@ use super::format::{sanitize_inline, spans_width, truncate_spans};
 use super::modal::{CursorSpec, ModalView};
 
 const MAX_EXTENSION_UI_LINES: usize = 512;
-const HINTS_CONTROLS: &str =
-    "Tab/Shift+Tab focus · ↑/↓ adjust · ←/→ cycle/toggle · Enter submit · Esc cancel";
+const HINTS_CONTROLS: &str = "Tab/Shift+Tab focus · ↑/↓ adjust · ←/→ cycle/toggle · Enter next/submit · Ctrl+S submit · Esc cancel";
+const HINTS_CONTROLS_SECRET: &str =
+    "Tab focus · Alt+R reveal/hide · Enter next/submit · Ctrl+S submit · Esc cancel";
+const HINTS_CONTROLS_SECRET_SHOWN: &str =
+    "Tab focus · Alt+R hide · Enter next/submit · Ctrl+S submit · Esc cancel";
 const HINTS_PLAIN: &str = "↑/↓ PgUp/PgDn scroll · Enter submit · Esc cancel";
 const HINTS_SUBMITTING: &str = "submitting… · Esc cancel";
 
@@ -254,6 +257,7 @@ fn render_input(
     if let Some(ExtensionUiControlState::Input {
         composer,
         secret: state_secret,
+        revealed,
         ..
     }) = control
     {
@@ -274,7 +278,7 @@ fn render_input(
                 focus_range,
             };
         }
-        let (content_lines, cursor_row, cursor_col) = if secret {
+        let (content_lines, cursor_row, cursor_col) = if secret && !*revealed {
             masked_lines(composer, width, ctx.theme)
         } else {
             let rendered = composer.render(width, ctx.theme);
@@ -468,9 +472,26 @@ fn render_row(children: &[UiNode], ctx: &RenderContext<'_>, width: usize) -> Blo
     }
 }
 
+fn render_markdown_node(text: &str, ctx: &RenderContext<'_>, width: usize) -> Block {
+    let lines = if text.trim().is_empty() {
+        Vec::new()
+    } else {
+        crate::markdown::render_markdown(text, width.max(1), ctx.theme)
+            .into_iter()
+            .map(|line| fit_line(line, width))
+            .collect()
+    };
+    Block {
+        lines,
+        cursor: None,
+        focus_range: None,
+    }
+}
+
 fn render_node(node: &UiNode, ctx: &RenderContext<'_>, width: usize) -> Block {
     match node {
         UiNode::Text { text, link } => render_text(text, link.as_deref(), ctx, width),
+        UiNode::Markdown { text } => render_markdown_node(text, ctx, width),
         UiNode::Row { children } => render_row(children, ctx, width),
         UiNode::Select {
             id, label, options, ..
@@ -551,6 +572,17 @@ pub(crate) fn extension_ui_view(
         HINTS_SUBMITTING
     } else if controls.is_empty() {
         HINTS_PLAIN
+    } else if let Some(ExtensionUiControlState::Input {
+        secret: true,
+        revealed,
+        ..
+    }) = controls.get(focus)
+    {
+        if *revealed {
+            HINTS_CONTROLS_SECRET_SHOWN
+        } else {
+            HINTS_CONTROLS_SECRET
+        }
     } else {
         HINTS_CONTROLS
     };

@@ -282,6 +282,7 @@ impl RuntimeAdapter for ReloadTestAdapter {
                 custom_type: None,
                 ephemeral: false,
                 ttl_ms: None,
+                lines: Vec::new(),
             };
             router
                 .invoke(ServiceCall {

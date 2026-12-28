@@ -81,7 +81,7 @@ impl WelcomeContext {
             .or(info.provider.as_deref());
         let provider_configured = match active_provider {
             Some(name) => name != loom_runtime::UNCONFIGURED_PROVIDER_NAME,
-            None => false,
+            None => info.model.as_deref().is_some_and(|m| !m.trim().is_empty()),
         };
         let project_trusted = info
             .metadata
@@ -467,5 +467,24 @@ mod tests {
 
         let short = "~/workspace/demo";
         assert_eq!(compact_middle_path(short, 40), short);
+    }
+
+    #[test]
+    fn session_info_with_model_and_no_provider_marks_configured() {
+        let mut info = loom_protocol::SessionInfo::default();
+        info.model = Some("gpt-4.1".to_string());
+        let ctx = WelcomeContext::from_session_info(None, &info);
+        assert!(ctx.provider_configured);
+        assert_eq!(ctx.model_label, "gpt-4.1");
+
+        let mut unconfigured = loom_protocol::SessionInfo::default();
+        unconfigured.model = Some("gpt-4.1".to_string());
+        unconfigured.metadata.insert(
+            "active_provider".to_string(),
+            serde_json::Value::String(loom_runtime::UNCONFIGURED_PROVIDER_NAME.to_string()),
+        );
+        let unconf_ctx = WelcomeContext::from_session_info(None, &unconfigured);
+        assert!(!unconf_ctx.provider_configured);
+        assert_eq!(unconf_ctx.model_label, "Not configured — run /setup");
     }
 }

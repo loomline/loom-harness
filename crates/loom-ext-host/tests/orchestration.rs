@@ -607,6 +607,7 @@ async fn descriptor_overflow_rejects_only_offending_write() {
         custom_type: None,
         ephemeral: false,
         ttl_ms: None,
+        lines: Vec::new(),
     };
     ui.set_descriptor(&scope, "ext1", small.clone())
         .await
@@ -625,6 +626,7 @@ async fn descriptor_overflow_rejects_only_offending_write() {
         custom_type: None,
         ephemeral: false,
         ttl_ms: None,
+        lines: Vec::new(),
     };
     assert!(ui.set_descriptor(&scope, "ext1", oversized).await.is_err());
 

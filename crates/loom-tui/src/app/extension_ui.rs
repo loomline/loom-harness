@@ -55,6 +55,8 @@ pub enum ExtensionUiControlState {
         composer: Composer,
         /// Whether the value must be masked when rendered.
         secret: bool,
+        /// Whether a secret input is temporarily revealed by the user (`Alt+R`).
+        revealed: bool,
         /// Whether newline insertion is allowed.
         multiline: bool,
     },
@@ -127,12 +129,16 @@ fn collect_controls(nodes: &[UiNode], controls: &mut Vec<ExtensionUiControlState
                     id: id.clone(),
                     composer,
                     secret: *secret,
+                    revealed: false,
                     multiline: *multiline,
                 });
             }
             UiNode::Row { children } => collect_controls(children, controls),
             UiNode::Form { fields, .. } => collect_controls(fields, controls),
-            UiNode::Text { .. } | UiNode::List { .. } | UiNode::Progress { .. } => {}
+            UiNode::Text { .. }
+            | UiNode::Markdown { .. }
+            | UiNode::List { .. }
+            | UiNode::Progress { .. } => {}
         }
     }
 }
@@ -186,13 +192,17 @@ pub(crate) fn replace_extension_ui_document(modal: &mut Modal, new_document: UiD
                 *value = *previous_value;
             }
             (
-                ExtensionUiControlState::Input { composer, .. },
+                ExtensionUiControlState::Input {
+                    composer, revealed, ..
+                },
                 ExtensionUiControlState::Input {
                     composer: previous_composer,
+                    revealed: previous_revealed,
                     ..
                 },
             ) => {
                 *composer = previous_composer.clone();
+                *revealed = *previous_revealed;
             }
             _ => {}
         }
@@ -238,7 +248,7 @@ pub fn extension_ui_prompt(document: &UiDocument) -> String {
 fn first_text(nodes: &[UiNode]) -> Option<&str> {
     for node in nodes {
         match node {
-            UiNode::Text { text, .. } => {
+            UiNode::Text { text, .. } | UiNode::Markdown { text } => {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     return Some(trimmed);
@@ -272,7 +282,7 @@ fn non_empty_label(label: &str) -> Option<&str> {
 fn first_label(nodes: &[UiNode]) -> Option<&str> {
     for node in nodes {
         match node {
-            UiNode::Text { .. } => {}
+            UiNode::Text { .. } | UiNode::Markdown { .. } => {}
             UiNode::Row { children } => {
                 if let Some(label) = first_label(children) {
                     return Some(label);

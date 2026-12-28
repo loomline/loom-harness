@@ -30,6 +30,10 @@ pub(crate) enum ModalKeyOutcome {
     Minimize,
     /// Pop the modal and emit one effect.
     CloseWith(Effect),
+    /// Live-preview a theme name while keeping the theme picker open.
+    PreviewTheme(Option<String>),
+    /// Pop the theme picker and apply or revert the selected theme name.
+    CloseWithTheme(Option<String>),
 }
 
 enum PickerAction {
@@ -37,7 +41,7 @@ enum PickerAction {
     Close,
     CloseWith(Effect),
     Mode(PickerMode),
-    ModeWith(PickerMode, Effect),
+    ModeWith(PickerMode, Box<Effect>),
 }
 
 fn ctrl(key: KeyStroke) -> bool {
@@ -184,6 +188,11 @@ impl Modal {
             Self::ThinkingPicker {
                 selected, options, ..
             } => thinking_picker_key(options, selected, action),
+            Self::ThemePicker {
+                themes,
+                selected,
+                original_theme,
+            } => super::theme_picker::theme_picker_key(themes, selected, original_theme, action),
             Self::PermissionModePicker {
                 modes,
                 descriptors,
@@ -708,10 +717,10 @@ fn session_picker_key(
                 } else {
                     PickerAction::ModeWith(
                         PickerMode::Browse,
-                        Effect::Rename {
+                        Box::new(Effect::Rename {
                             session_id: session_id.clone(),
                             name: trimmed,
-                        },
+                        }),
                     )
                 }
             }
@@ -734,7 +743,7 @@ fn session_picker_key(
             if confirm {
                 PickerAction::ModeWith(
                     PickerMode::Browse,
-                    Effect::DeleteSession(session_id.clone()),
+                    Box::new(Effect::DeleteSession(session_id.clone())),
                 )
             } else if cancel {
                 PickerAction::Mode(PickerMode::Browse)
@@ -754,7 +763,7 @@ fn session_picker_key(
         }
         PickerAction::ModeWith(new_mode, effect) => {
             *mode = new_mode;
-            ModalKeyOutcome::Effect(effect)
+            ModalKeyOutcome::Effect(*effect)
         }
     }
 }

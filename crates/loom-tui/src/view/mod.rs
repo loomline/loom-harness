@@ -106,6 +106,9 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &mut AppState, theme: &Theme) 
         let lines: Vec<_> = panel.rows.into_iter().map(|row| row.line).collect();
         frame.render_widget(Paragraph::new(lines).style(base_style), panel.body);
     }
+    if let Some(region) = scene.above_editor {
+        frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
+    }
     if let Some(region) = scene.queued_inputs {
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }
@@ -113,6 +116,9 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &mut AppState, theme: &Theme) 
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }
     if let Some(region) = scene.composer {
+        frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
+    }
+    if let Some(region) = scene.below_editor {
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }
     if let Some(region) = scene.agent_strip {

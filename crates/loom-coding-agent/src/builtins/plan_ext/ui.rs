@@ -120,6 +120,7 @@ pub(super) async fn sync_footer_descriptor(
             custom_type: None,
             ephemeral: false,
             ttl_ms: None,
+            lines: Vec::new(),
         };
         ServiceCall::new(
             PLAN_EXTENSION_ID,
@@ -169,9 +170,8 @@ pub fn plan_ui_document(plan_path: &std::path::Path, contents: Option<&str>) -> 
             }
             idx
         };
-        body.push(UiNode::Text {
+        body.push(UiNode::Markdown {
             text: remaining[..end].to_string(),
-            link: None,
         });
         remaining = &remaining[end..];
         chunk_count += 1;

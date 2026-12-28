@@ -1,24 +1,25 @@
 ---
 source: crates/loom-tui/tests/view_render.rs
+assertion_line: 634
 expression: text
 ---
 
+      ┌Help──────────────────────────────────────────────────────────────┐
+      │ info line 4                                                      │
+      │ info line 5                                                      │
+      │ info line 6                                                      │
+      │ info line 7                                                      │
+      │ info line 8                                                      │
+      │ info line 9                                                      │
+      │ info line 10                                                     │
+      │ info line 11                                                     │
+      │ info line 12                                                     │
+      │ info line 13                                                     │
+      │ ↑/↓ PgUp/PgDn scroll · Esc/Enter close                           │
+      └──────────────────────────────────────────────────────────────────┘
 
-  ┌Help──────────────────────────────────────────────────────────────────────┐
-  │ info line 4                                                              │
-  │ info line 5                                                              │
-  │ info line 6                                                              │
-  │ info line 7                                                              │
-  │ info line 8                                                              │
-  │ info line 9                                                              │
-  │ info line 10                                                             │
-  │ info line 11                                                             │
-  │ info line 12                                                             │
-  │ info line 13                                                             │
-  │ info line 14                                                             │
-  │ info line 15                                                             │
-  │ info line 16                                                             │
-  │ info line 17                                                             │
-  │ ↑/↓ PgUp/PgDn scroll · Esc/Enter close                                   │
-  └──────────────────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
 demo · claude-sonnet · default · thinking: off          ctx 100/1k 10% · $0.0123

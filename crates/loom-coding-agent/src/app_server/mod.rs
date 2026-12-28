@@ -69,6 +69,7 @@ fn host_descriptor(id: &str, text: String) -> UiDescriptor {
         custom_type: None,
         ephemeral: false,
         ttl_ms: None,
+        lines: Vec::new(),
     }
 }
 

@@ -108,6 +108,7 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
         SlashCommand::builtin("verbose", "Toggle compact/verbose view (thinking & tools)"),
         SlashCommand::builtin("reveal", "Set streaming reveal mode (smooth|instant)"),
         SlashCommand::builtin("diff", "Set diff layout mode (auto|unified|split)"),
+        SlashCommand::builtin("theme", "Preview and switch the UI theme"),
         SlashCommand::builtin(
             "dequeue",
             "Restore the last queued prompt into the composer",

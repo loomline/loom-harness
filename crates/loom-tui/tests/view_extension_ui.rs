@@ -143,7 +143,7 @@ fn renders_every_node_kind_and_focus_moves_between_controls() {
     assert!(text.contains("3/4"), "{text}");
     assert!(text.contains('█'), "{text}");
     assert!(text.contains('░'), "{text}");
-    assert!(text.contains("Enter submit"), "{text}");
+    assert!(text.contains("Enter next/submit"), "{text}");
     assert!(!terminal.backend().cursor_visible());
 
     // The focused confirm row uses the selection style.

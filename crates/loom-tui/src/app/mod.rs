@@ -79,6 +79,7 @@ mod state;
 mod subsession_modal;
 mod subsessions;
 mod task_modal;
+mod theme_picker;
 mod tree;
 mod ui_descriptors;
 mod update;

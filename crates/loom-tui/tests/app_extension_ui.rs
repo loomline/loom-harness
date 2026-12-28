@@ -9,11 +9,19 @@ use loom_app_client::{
     UiListItem, UiNode,
 };
 use loom_tui::{
-    AppState, Effect, Modal, OpenedSession, RpcOutcome, TermInput, app::ExtensionUiControlState,
+    AppState, Effect, KeyStroke, Modal, OpenedSession, RpcOutcome, TermInput,
+    app::ExtensionUiControlState,
 };
 use serde_json::{Value as JsonValue, json};
 
 const REQUEST: &str = "req-1";
+
+fn ctrl_s() -> KeyStroke {
+    KeyStroke::new(
+        crossterm::event::KeyCode::Char('s'),
+        crossterm::event::KeyModifiers::CONTROL,
+    )
+}
 
 fn text(text: &str) -> UiNode {
     UiNode::Text {
@@ -218,7 +226,7 @@ fn submit_collects_select_confirm_and_input_values() {
     // Tab moves to the input, which starts with its default and appends.
     press(&mut state, key(crossterm::event::KeyCode::Tab));
     type_text(&mut state, "!");
-    let effects = press(&mut state, key(crossterm::event::KeyCode::Enter));
+    let effects = press(&mut state, ctrl_s());
     let (session_id, request_id, values) = submitted(effects);
     assert_eq!(session_id, SESSION);
     assert_eq!(request_id, REQUEST);
@@ -296,7 +304,7 @@ fn select_cycles_wrap_in_both_directions() {
         &controls[0],
         ExtensionUiControlState::Select { selected: 1, .. }
     ));
-    let effects = press(&mut state, key(crossterm::event::KeyCode::Enter));
+    let effects = press(&mut state, ctrl_s());
     assert_eq!(
         submitted(effects).2,
         BTreeMap::from([("mode".to_string(), json!("b"))])
@@ -336,7 +344,7 @@ fn confirm_toggles_with_keyboard_shortcuts() {
         &extension_modal(&state).1[0],
         ExtensionUiControlState::Confirm { value: true, .. }
     ));
-    let effects = press(&mut state, key(crossterm::event::KeyCode::Enter));
+    let effects = press(&mut state, ctrl_s());
     assert_eq!(
         submitted(effects).2,
         BTreeMap::from([("ok".to_string(), json!(true))])
@@ -397,7 +405,7 @@ fn form_collects_nested_defaults_edits_and_newlines() {
     type_text(&mut state, "line1");
     press(&mut state, alt_enter());
     type_text(&mut state, "line2");
-    let effects = press(&mut state, key(crossterm::event::KeyCode::Enter));
+    let effects = press(&mut state, ctrl_s());
     let (_, _, values) = submitted(effects);
     assert_eq!(
         values,
@@ -452,6 +460,11 @@ fn form_defaults_submit_without_edits() {
         },
     ));
     let effects = press(&mut state, key(crossterm::event::KeyCode::Enter));
+    assert!(
+        effects.is_empty(),
+        "Enter on non-last field should advance focus"
+    );
+    let effects = press(&mut state, ctrl_s());
     assert_eq!(
         submitted(effects).2,
         BTreeMap::from([
@@ -482,7 +495,7 @@ fn multiline_newline_shortcut_is_ignored_for_single_line_input() {
     ));
     press(&mut state, alt_enter());
     type_text(&mut state, "b");
-    let effects = press(&mut state, key(crossterm::event::KeyCode::Enter));
+    let effects = press(&mut state, ctrl_s());
     assert_eq!(
         submitted(effects).2,
         BTreeMap::from([("single".to_string(), json!("ab"))])
@@ -519,7 +532,7 @@ fn paste_goes_to_focused_input_and_flattens_single_line() {
     paste(&mut state, "one\ntwo");
     press(&mut state, key(crossterm::event::KeyCode::Tab));
     paste(&mut state, "one\ntwo");
-    let effects = press(&mut state, key(crossterm::event::KeyCode::Enter));
+    let effects = press(&mut state, ctrl_s());
     assert_eq!(
         submitted(effects).2,
         BTreeMap::from([
@@ -583,6 +596,11 @@ fn update_preserves_matching_values_focus_and_resets_missing_controls() {
     assert_eq!(controls[0].id(), "name");
     type_text(&mut state, "?");
     let effects = press(&mut state, key(crossterm::event::KeyCode::Enter));
+    assert!(
+        effects.is_empty(),
+        "Enter on non-last field should advance focus"
+    );
+    let effects = press(&mut state, ctrl_s());
     assert_eq!(
         submitted(effects).2,
         BTreeMap::from([
@@ -656,7 +674,7 @@ fn update_preserves_matching_values_focus_and_resets_missing_controls() {
     let (_, controls, focus) = extension_modal(&state);
     assert_eq!(focus, 0);
     assert_eq!(controls.len(), 2);
-    let effects = press(&mut state, key(crossterm::event::KeyCode::Enter));
+    let effects = press(&mut state, ctrl_s());
     assert_eq!(
         submitted(effects).2,
         BTreeMap::from([
@@ -688,7 +706,7 @@ fn non_interactive_document_submits_or_cancels() {
         ],
     };
     state.handle_client_event(show(REQUEST, document.clone()));
-    let effects = press(&mut state, key(crossterm::event::KeyCode::Enter));
+    let effects = press(&mut state, ctrl_s());
     let (_, _, values) = submitted(effects);
     assert!(values.is_empty());
     assert!(state.modals.has_extension_ui(REQUEST));

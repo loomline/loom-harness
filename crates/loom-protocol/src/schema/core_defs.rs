@@ -385,7 +385,15 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("id", string()),
                 (
                     "slot",
-                    enum_strings(&["status", "widget", "header", "footer", "toast"]),
+                    enum_strings(&[
+                        "status",
+                        "widget",
+                        "header",
+                        "footer",
+                        "toast",
+                        "above_editor",
+                        "below_editor",
+                    ]),
                 ),
                 ("text", string()),
                 ("title", string()),
@@ -398,6 +406,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("custom_type", string()),
                 ("ephemeral", boolean()),
                 ("ttl_ms", non_negative_integer()),
+                ("lines", array(string())),
             ],
         ),
     );

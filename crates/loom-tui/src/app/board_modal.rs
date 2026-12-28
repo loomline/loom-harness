@@ -84,6 +84,8 @@ pub struct BoardModalState {
     pub loading: bool,
     /// Last RPC error displayed inline inside the modal.
     pub error: Option<String>,
+    /// Parent post sequence number when composing a reply (`r`).
+    pub compose_reply_to: Option<u64>,
 }
 
 impl BoardModalState {
@@ -109,6 +111,7 @@ impl BoardModalState {
             input: Composer::new(),
             loading,
             error: None,
+            compose_reply_to: None,
         }
     }
 
@@ -358,6 +361,7 @@ fn posts_mode_key(
                     }
                     'p' => {
                         if state.selected_board_id.is_some() {
+                            state.compose_reply_to = None;
                             state.input.set_text("");
                             state.mode = BoardModalMode::Compose;
                         }
@@ -403,6 +407,15 @@ fn posts_mode_key(
                         }
                     }
                     'r' => {
+                        if state.selected_board_id.is_some()
+                            && let Some(post) = state.posts.get(state.selected_post)
+                        {
+                            state.compose_reply_to = Some(post.seq);
+                            state.input.set_text("");
+                            state.mode = BoardModalMode::Compose;
+                        }
+                    }
+                    'R' => {
                         state.loading = true;
                         if let Some(effect) = read_effect(state, session_id) {
                             return ModalKeyOutcome::Effect(effect);
@@ -425,6 +438,7 @@ fn adjacency_mode_key(
 ) -> ModalKeyOutcome {
     match action {
         Some(Action::ModalCancel) => {
+            state.compose_reply_to = None;
             state.mode = BoardModalMode::Posts;
             ModalKeyOutcome::None
         }
@@ -466,6 +480,7 @@ fn pick_board_key(
 ) -> ModalKeyOutcome {
     match action {
         Some(Action::ModalCancel) => {
+            state.compose_reply_to = None;
             state.mode = BoardModalMode::Posts;
             ModalKeyOutcome::None
         }
@@ -505,6 +520,7 @@ fn input_mode_key(
 ) -> ModalKeyOutcome {
     match action {
         Some(Action::ModalCancel) => {
+            state.compose_reply_to = None;
             state.mode = BoardModalMode::Posts;
             ModalKeyOutcome::None
         }
@@ -534,12 +550,13 @@ fn input_mode_key(
                         .map_or(ModalKeyOutcome::None, ModalKeyOutcome::Effect)
                 }
                 BoardModalMode::Compose => {
+                    let reply_to = state.compose_reply_to.take();
                     if let (Some(board_id), Some(body)) = (state.selected_board_id.clone(), value) {
                         ModalKeyOutcome::Effect(Effect::BoardPost {
                             board_id,
                             sender: Some(DEFAULT_BOARD_MEMBER_ID.to_string()),
                             body,
-                            reply_to: None,
+                            reply_to,
                         })
                     } else {
                         ModalKeyOutcome::None

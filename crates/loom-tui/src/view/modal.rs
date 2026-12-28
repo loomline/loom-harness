@@ -49,6 +49,7 @@ pub(crate) fn modal_max_height(area: Rect) -> u16 {
     area.height.saturating_sub(2).max(5).min(area.height)
 }
 
+#[cfg(test)]
 pub(crate) fn modal_rect_with_width(area: Rect, width: u16, desired_height: u16) -> Rect {
     if area.width == 0 || area.height == 0 {
         return Rect::new(area.x, area.y, 0, 0);
@@ -74,6 +75,53 @@ pub(crate) struct ModalScene {
     pub extension_ui_scroll: Option<usize>,
     pub approval_scroll: Option<usize>,
     pub approval_cached_args: Option<(usize, Vec<String>)>,
+    pub artifact_preview_sync: Option<(usize, usize)>,
+}
+
+/// Outer `(max_width, max_height)` for a floating inspection overlay centered
+/// over `area`. Uses up to 85% of viewport width/height and clamps cleanly on
+/// small (`< 60×14`) terminals.
+fn floating_modal_bounds(area: Rect) -> (u16, u16) {
+    if area.width == 0 || area.height == 0 {
+        return (0, 0);
+    }
+    let max_width = if area.width < 60 {
+        area.width.saturating_sub(2).max(1).min(area.width)
+    } else {
+        ((u32::from(area.width) * 85) / 100)
+            .max(20)
+            .min(u32::from(area.width)) as u16
+    };
+    let max_height = if area.height < 14 {
+        area.height.saturating_sub(1).max(1).min(area.height)
+    } else {
+        ((u32::from(area.height) * 85) / 100)
+            .max(5)
+            .min(u32::from(area.height)) as u16
+    };
+    (max_width, max_height)
+}
+
+/// Compose a read-only inspection modal as a centered floating overlay.
+pub(crate) fn compose_floating_modal(
+    area: Rect,
+    modal: &Modal,
+    queue_position: Option<(usize, usize)>,
+    approval_recorder: bool,
+    tool_renderers: &ToolRendererRegistry,
+    theme: &Theme,
+) -> Option<ModalScene> {
+    let (max_width, max_height) = floating_modal_bounds(area);
+    compose_modal_with_bounds(
+        area,
+        max_width,
+        max_height,
+        modal,
+        queue_position,
+        approval_recorder,
+        tool_renderers,
+        theme,
+    )
 }
 
 /// Compose the topmost modal centered over `area`.
@@ -87,6 +135,29 @@ pub(crate) fn compose_modal(
 ) -> Option<ModalScene> {
     let max_width = modal_width(area);
     let max_height = modal_max_height(area);
+    compose_modal_with_bounds(
+        area,
+        max_width,
+        max_height,
+        modal,
+        queue_position,
+        approval_recorder,
+        tool_renderers,
+        theme,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_modal_with_bounds(
+    area: Rect,
+    max_width: u16,
+    max_height: u16,
+    modal: &Modal,
+    queue_position: Option<(usize, usize)>,
+    approval_recorder: bool,
+    tool_renderers: &ToolRendererRegistry,
+    theme: &Theme,
+) -> Option<ModalScene> {
     if max_width == 0 || max_height == 0 {
         return None;
     }
@@ -109,15 +180,16 @@ pub(crate) fn compose_modal(
     let hints_reserve = usize::from(max_inner >= 2);
     let body_cap = (max_inner as usize).saturating_sub(hints_reserve);
 
-    let (view, extension_ui_scroll, approval_scroll, approval_cached_args) = build_modal(
-        modal,
-        queue_position,
-        approval_recorder,
-        tool_renderers,
-        content_width,
-        body_cap,
-        theme,
-    );
+    let (view, extension_ui_scroll, approval_scroll, approval_cached_args, artifact_preview_sync) =
+        build_modal(
+            modal,
+            queue_position,
+            approval_recorder,
+            tool_renderers,
+            content_width,
+            body_cap,
+            theme,
+        );
     let mut body: Vec<Line<'static>> = view.lines;
     body.truncate(body_cap);
     let hint_line = (hints_reserve == 1 && !view.hints.is_empty()).then(|| {
@@ -128,7 +200,15 @@ pub(crate) fn compose_modal(
     });
     let total_lines = body.len() + usize::from(hint_line.is_some());
     let desired_height = (total_lines + 2).min(u16::MAX as usize) as u16;
-    let rect = modal_rect_with_width(area, width, desired_height);
+    let clamped_height = desired_height.max(1).min(max_height);
+    let rect_width = width.max(1).min(area.width);
+    let rect_height = clamped_height.min(area.height);
+    let rect = Rect::new(
+        area.x + (area.width - rect_width) / 2,
+        area.y + (area.height - rect_height) / 2,
+        rect_width,
+        rect_height,
+    );
     if rect.width == 0 || rect.height == 0 {
         return None;
     }
@@ -165,6 +245,7 @@ pub(crate) fn compose_modal(
         extension_ui_scroll,
         approval_scroll,
         approval_cached_args,
+        artifact_preview_sync,
     })
 }
 
@@ -182,6 +263,7 @@ fn build_modal(
     Option<usize>,
     Option<usize>,
     Option<(usize, Vec<String>)>,
+    Option<(usize, usize)>,
 ) {
     let picker_area = pickers::PickerArea {
         width,
@@ -214,7 +296,7 @@ fn build_modal(
                 body_cap,
                 theme,
             );
-            return (view, None, approval_scroll, approval_cached_args);
+            return (view, None, approval_scroll, approval_cached_args, None);
         }
         Modal::AskUser {
             interaction,
@@ -268,6 +350,11 @@ fn build_modal(
             selected,
             options,
         } => pickers::thinking_picker_view(options, current.as_deref(), *selected, picker_area),
+        Modal::ThemePicker {
+            themes,
+            selected,
+            original_theme,
+        } => pickers::theme_picker_view(themes, *selected, original_theme.as_deref(), picker_area),
         Modal::PermissionModePicker {
             modes,
             descriptors,
@@ -316,7 +403,9 @@ fn build_modal(
         }
         Modal::Board(state) => super::board_modal::board_modal_view(state, width, body_cap, theme),
         Modal::Artifacts(state) => {
-            super::artifact_modal::artifact_modal_view(state, width, body_cap, theme)
+            let (view, preview_sync) =
+                super::artifact_modal::artifact_modal_view(state, width, body_cap, theme);
+            return (view, None, None, None, preview_sync);
         }
         Modal::Diagnostics(state) => {
             super::diagnostics_modal::diagnostics_modal_view(state, width, body_cap, theme)
@@ -347,10 +436,10 @@ fn build_modal(
                 body_cap,
                 theme,
             );
-            return (view, extension_ui_scroll, None, None);
+            return (view, extension_ui_scroll, None, None, None);
         }
     };
-    (view, None, None, None)
+    (view, None, None, None, None)
 }
 
 fn approval_arg_style(row: &str, theme: &Theme) -> Style {

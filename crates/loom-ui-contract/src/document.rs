@@ -54,6 +54,9 @@ pub enum UiNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link: Option<String>,
     },
+    Markdown {
+        text: String,
+    },
     Row {
         children: Vec<UiNode>,
     },
@@ -230,6 +233,14 @@ impl DocValidator {
                 if let Some(link) = link {
                     check_link(link, &format!("{path}.link"))?;
                 }
+            }
+            UiNode::Markdown { text } => {
+                check_text(
+                    text,
+                    &format!("{path}.text"),
+                    MAX_UI_TEXT_BYTES,
+                    REASON_INVALID_UI_DOCUMENT,
+                )?;
             }
             UiNode::Row { children } => {
                 for (index, child) in children.iter().enumerate() {

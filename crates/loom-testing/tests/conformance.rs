@@ -42,6 +42,7 @@ fn sample_descriptor() -> UiDescriptor {
         custom_type: Some("goal_progress".to_string()),
         ephemeral: false,
         ttl_ms: None,
+        lines: Vec::new(),
     }
 }
 
