@@ -11,6 +11,7 @@ use crate::tool::ToolStatus;
 
 use super::cell::{AssistantPart, CellKind, NoticeLevel};
 use super::descriptors;
+use super::reveal::StreamingRevealMode;
 use super::{
     ActiveMessage, BlockSlot, PartKind, Transcript, assistant_parts, extract_content_output,
     user_cell_kind,
@@ -41,12 +42,16 @@ impl Transcript {
                 message_id,
                 message,
                 ..
-            } => self.apply_message_end(message_id, message),
+            } => {
+                self.flush_reveal();
+                self.apply_message_end(message_id, message)
+            }
             SessionEvent::ToolStart {
                 tool_call_id,
                 tool_name,
                 arguments,
             } => {
+                self.flush_reveal();
                 self.apply_tool_start(tool_call_id, tool_name, arguments);
                 true
             }
@@ -143,6 +148,7 @@ impl Transcript {
                 true
             }
             SessionEvent::Error { error, .. } => {
+                self.flush_reveal();
                 self.push_cell(
                     CellKind::Error {
                         message: error.message.clone(),
@@ -176,8 +182,8 @@ impl Transcript {
                 }
                 true
             }
+            SessionEvent::AgentEnd { .. } => self.flush_reveal(),
             SessionEvent::AgentStart
-            | SessionEvent::AgentEnd { .. }
             | SessionEvent::StateChanged { .. }
             | SessionEvent::TurnStart { .. }
             | SessionEvent::TurnEnd { .. }
@@ -205,6 +211,48 @@ impl Transcript {
         cell_index
     }
 
+    /// Change the streaming reveal mode; switching to `Instant` flushes any
+    /// queued text immediately.
+    pub fn set_reveal_mode(&mut self, mode: StreamingRevealMode) {
+        self.reveal_mode = mode;
+        if mode == StreamingRevealMode::Instant {
+            self.flush_reveal();
+        }
+    }
+
+    /// Current streaming reveal mode.
+    pub fn reveal_mode(&self) -> StreamingRevealMode {
+        self.reveal_mode
+    }
+
+    /// True when smooth reveal chunks are still waiting to appear.
+    pub fn has_pending_reveal(&self) -> bool {
+        !self.reveal.is_empty()
+    }
+
+    /// Advance the smooth reveal queue by one tick; returns true if visible
+    /// transcript text changed.
+    pub fn advance_reveal(&mut self, now: std::time::Instant) -> bool {
+        let chunks = self.reveal.drain_tick(now);
+        let mut changed = false;
+        for chunk in chunks {
+            changed |=
+                self.apply_part_chunk(&chunk.message_id, chunk.index, chunk.kind, &chunk.text);
+        }
+        changed
+    }
+
+    /// Immediately apply all queued smooth reveal chunks.
+    pub fn flush_reveal(&mut self) -> bool {
+        let chunks = self.reveal.drain_all();
+        let mut changed = false;
+        for chunk in chunks {
+            changed |=
+                self.apply_part_chunk(&chunk.message_id, chunk.index, chunk.kind, &chunk.text);
+        }
+        changed
+    }
+
     fn apply_delta(&mut self, message_id: &str, delta: &MessageDelta) -> bool {
         let (index, text, kind) = match delta {
             MessageDelta::TextDelta { index, delta } => (*index, delta.as_str(), PartKind::Text),
@@ -212,6 +260,7 @@ impl Transcript {
                 (*index, delta.as_str(), PartKind::Thinking)
             }
             MessageDelta::ToolCallStart { index, id, name } => {
+                self.flush_reveal();
                 return self.apply_tool_call_start(message_id, *index, id, name);
             }
             MessageDelta::ToolCallArgsDelta { index, delta } => {
@@ -222,6 +271,23 @@ impl Transcript {
             }
             _ => return false,
         };
+        if text.is_empty() || index >= MAX_STREAMING_BLOCKS {
+            return false;
+        }
+        if self.reveal_mode == StreamingRevealMode::Smooth {
+            self.reveal.push(message_id, index, kind, text);
+            return true;
+        }
+        self.apply_part_chunk(message_id, index, kind, text)
+    }
+
+    fn apply_part_chunk(
+        &mut self,
+        message_id: &str,
+        index: usize,
+        kind: PartKind,
+        text: &str,
+    ) -> bool {
         if text.is_empty() || index >= MAX_STREAMING_BLOCKS {
             return false;
         }

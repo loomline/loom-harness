@@ -4,10 +4,10 @@ expression: text
 ---
 › Fix the parser bug
 
+▸ Thought (22 chars) · Ctrl+T
+
 Summary
 
-• bold plan
-• code step
 ┌──────────────────────────────────────┐
 │ please summarize the changes and che │
 │ ck that every test passes            │

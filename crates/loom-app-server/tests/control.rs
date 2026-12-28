@@ -217,6 +217,8 @@ impl ControlEnv {
                     max_output_tokens: 100,
                     capabilities: None,
                     pricing: None,
+                    base_url_override: None,
+                    context_window_overridden: None,
                 },
                 ModelSummary {
                     id: "control-b".to_string(),
@@ -226,6 +228,8 @@ impl ControlEnv {
                     max_output_tokens: 200,
                     capabilities: None,
                     pricing: None,
+                    base_url_override: None,
+                    context_window_overridden: None,
                 },
             ],
         });
@@ -631,6 +635,8 @@ async fn model_list_closure_and_backend_sources() {
             max_output_tokens: 512,
             capabilities: None,
             pricing: None,
+            base_url_override: None,
+            context_window_overridden: None,
         }]
     });
     let config = env.config().with_models(catalog);

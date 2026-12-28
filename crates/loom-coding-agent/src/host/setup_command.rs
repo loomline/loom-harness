@@ -95,19 +95,17 @@ impl RuntimeCommandHandler for SetupCommandHandler {
                 .is_some_and(|v| !v.trim().is_empty())
         });
         let mut fields = Vec::new();
-        if matches!(
-            preset,
-            OnboardingProviderPreset::CustomOpenAi | OnboardingProviderPreset::Ollama
-        ) {
-            fields.push(UiNode::Input {
-                id: "base_url".to_string(),
-                label: "Base URL".to_string(),
-                placeholder: Some("https://api.deepseek.com/v1".to_string()),
-                default: preset.default_base_url().map(str::to_string),
-                secret: false,
-                multiline: false,
-            });
-        }
+        fields.push(UiNode::Input {
+            id: "base_url".to_string(),
+            label: "Base URL (optional, blank for default)".to_string(),
+            placeholder: preset
+                .default_base_url()
+                .map(str::to_string)
+                .or_else(|| Some("https://api.example.com/v1".to_string())),
+            default: preset.default_base_url().map(str::to_string),
+            secret: false,
+            multiline: false,
+        });
         if let Some(env_name) = env_detected {
             fields.push(UiNode::Text {
                 text: format!("Detected {env_name} in environment (will be used automatically)."),
@@ -132,6 +130,14 @@ impl RuntimeCommandHandler for SetupCommandHandler {
             label: "Default model".to_string(),
             placeholder: None,
             default: Some(preset.default_model().to_string()),
+            secret: false,
+            multiline: false,
+        });
+        fields.push(UiNode::Input {
+            id: "context_window".to_string(),
+            label: "Context window override (tokens, optional)".to_string(),
+            placeholder: Some("e.g. 128000 (affects compaction threshold)".to_string()),
+            default: None,
             secret: false,
             multiline: false,
         });
@@ -162,6 +168,11 @@ impl RuntimeCommandHandler for SetupCommandHandler {
         let base_url = string_value(&resp2.values, "base_url")
             .map(|u| u.trim().to_string())
             .filter(|u| !u.is_empty());
+        let context_window = string_value(&resp2.values, "context_window")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v > 0);
         let entered_key = string_value(&resp2.values, "api_key")
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty());
@@ -216,7 +227,13 @@ impl RuntimeCommandHandler for SetupCommandHandler {
 
         let config_path = Config::user_config_path()
             .ok_or_else(|| LoomError::config("could not locate user config directory"))?;
-        apply_provider_selection_to_config(&config_path, preset, &model, base_url.as_deref())?;
+        apply_provider_selection_to_config(
+            &config_path,
+            preset,
+            &model,
+            base_url.as_deref(),
+            context_window,
+        )?;
 
         if let Some(key) = entered_key
             && let Some(creds_path) = CredentialsFile::default_path()

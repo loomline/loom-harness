@@ -46,17 +46,21 @@ pub(crate) fn modal_max_height(area: Rect) -> u16 {
     area.height.saturating_sub(2).max(5).min(area.height)
 }
 
-/// Centered modal rectangle using the width cap and clamping the height.
-pub(crate) fn modal_rect(area: Rect, desired_height: u16) -> Rect {
+pub(crate) fn modal_rect_with_width(area: Rect, width: u16, desired_height: u16) -> Rect {
     if area.width == 0 || area.height == 0 {
         return Rect::new(area.x, area.y, 0, 0);
     }
-    let width = modal_width(area);
+    let width = width.max(1).min(area.width);
     let max_height = modal_max_height(area);
     let height = desired_height.max(1).min(max_height);
     let x = area.x + (area.width - width) / 2;
     let y = area.y + (area.height - height) / 2;
     Rect::new(x, y, width, height)
+}
+
+#[cfg(test)]
+pub(crate) fn modal_rect(area: Rect, desired_height: u16) -> Rect {
+    modal_rect_with_width(area, modal_width(area), desired_height)
 }
 
 /// Composed modal overlay lines, area, and cursor position.
@@ -77,12 +81,26 @@ pub(crate) fn compose_modal(
     approval_recorder: bool,
     theme: &Theme,
 ) -> Option<ModalScene> {
-    let width = modal_width(area);
+    let max_width = modal_width(area);
     let max_height = modal_max_height(area);
-    if width == 0 || max_height == 0 {
+    if max_width == 0 || max_height == 0 {
         return None;
     }
-    let content_width = crate::app::modal_content_width(area.width as usize);
+    let width = match modal {
+        Modal::PermissionModePicker {
+            modes,
+            descriptors,
+            confirming,
+            ..
+        } => pickers::permission_mode_desired_width(
+            modes,
+            descriptors,
+            *confirming,
+            max_width as usize,
+        ) as u16,
+        _ => max_width,
+    };
+    let content_width = width.saturating_sub(4).max(1) as usize;
     let max_inner = max_height.saturating_sub(2);
     let hints_reserve = usize::from(max_inner >= 2);
     let body_cap = (max_inner as usize).saturating_sub(hints_reserve);
@@ -105,7 +123,7 @@ pub(crate) fn compose_modal(
     });
     let total_lines = body.len() + usize::from(hint_line.is_some());
     let desired_height = (total_lines + 2).min(u16::MAX as usize) as u16;
-    let rect = modal_rect(area, desired_height);
+    let rect = modal_rect_with_width(area, width, desired_height);
     if rect.width == 0 || rect.height == 0 {
         return None;
     }
@@ -234,11 +252,18 @@ fn build_modal(
         } => pickers::thinking_picker_view(options, current.as_deref(), *selected, picker_area),
         Modal::PermissionModePicker {
             modes,
+            descriptors,
             current,
             selected,
-        } => {
-            pickers::permission_mode_picker_view(modes, current.as_deref(), *selected, picker_area)
-        }
+            confirming,
+        } => pickers::permission_mode_picker_view(
+            modes,
+            descriptors,
+            current.as_deref(),
+            *selected,
+            *confirming,
+            picker_area,
+        ),
         Modal::ForkPicker { choices, selected } => {
             pickers::fork_picker_view(choices, *selected, picker_area)
         }

@@ -1524,12 +1524,18 @@
         "api": {
           "type": "string"
         },
+        "base_url_override": {
+          "type": "string"
+        },
         "capabilities": {
           "$ref": "#/definitions/ModelCapabilitiesSummary"
         },
         "context_window": {
           "minimum": 0,
           "type": "integer"
+        },
+        "context_window_overridden": {
+          "type": "boolean"
         },
         "id": {
           "type": "string"
@@ -1686,6 +1692,40 @@
         "kind"
       ],
       "type": "object"
+    },
+    "PermissionModeDescriptor": {
+      "properties": {
+        "badge": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "disabled_reason": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "risk": {
+          "$ref": "#/definitions/PermissionModeRisk"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "PermissionModeRisk": {
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "type": "string"
     },
     "ProtocolVersion": {
       "const": 1
@@ -1909,6 +1949,12 @@
         "methods": {
           "items": {
             "$ref": "#/definitions/RequestMethod"
+          },
+          "type": "array"
+        },
+        "permission_mode_descriptors": {
+          "items": {
+            "$ref": "#/definitions/PermissionModeDescriptor"
           },
           "type": "array"
         },

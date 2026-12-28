@@ -228,6 +228,28 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("ui_rich_documents", boolean()),
                 ("ui_resources", boolean()),
                 ("permission_modes", array(string())),
+                (
+                    "permission_mode_descriptors",
+                    array(reference("PermissionModeDescriptor")),
+                ),
+            ],
+        ),
+    );
+    add(
+        "PermissionModeRisk",
+        enum_strings(&["low", "medium", "high"]),
+    );
+    add(
+        "PermissionModeDescriptor",
+        object(
+            &["id"],
+            vec![
+                ("id", string()),
+                ("label", string()),
+                ("description", string()),
+                ("risk", reference("PermissionModeRisk")),
+                ("badge", string()),
+                ("disabled_reason", string()),
             ],
         ),
     );
@@ -552,6 +574,8 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("max_output_tokens", non_negative_integer()),
                 ("capabilities", reference("ModelCapabilitiesSummary")),
                 ("pricing", reference("ModelPricingSummary")),
+                ("base_url_override", string()),
+                ("context_window_overridden", boolean()),
             ],
         ),
     );

@@ -23,8 +23,9 @@ use crate::session::{SessionOptions, sessions_dir};
 /// factory so embedded servers behave identically to `--app-server`.
 pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfig, BackendFactory) {
     let catalog = config::build_catalog(&config);
+    let runtime_config = config.runtime_config();
     let models: loom_app_server::server::ModelListSource =
-        Arc::new(move || loom_runtime::model_list_summaries(&catalog));
+        Arc::new(move || loom_runtime::model_list_summaries_with_config(&catalog, &runtime_config));
     let sessions_dir = sessions_dir(&workspace);
     let journal_dir = sessions_dir.join("journal");
     let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir));
@@ -52,9 +53,11 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
                 }
             });
         });
+    let configured_mode = config.permission_mode.clone();
     let capabilities = loom_app_server::BackendCapabilities {
         boards: true,
         artifact_list: true,
+        permission_mode_descriptors: coding_permission_mode_descriptors(configured_mode.as_deref()),
         ..loom_app_server::BackendCapabilities::default()
     };
     let server_config = ServerConfig::new(blobs)
@@ -78,6 +81,55 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
         registry,
     );
     (server_config, factory)
+}
+
+fn coding_permission_mode_descriptors(
+    configured_mode: Option<&str>,
+) -> Vec<loom_protocol::PermissionModeDescriptor> {
+    use loom_protocol::{PermissionMode, PermissionModeDescriptor, PermissionModeRisk};
+    let configured = configured_mode
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty());
+    let badge_for = |id: &str| (configured == Some(id)).then(|| "From settings".to_string());
+    vec![
+        PermissionModeDescriptor {
+            id: PermissionMode::DEFAULT.to_string(),
+            label: Some("Request Review".to_string()),
+            description: Some("Ask before editing files or running commands.".to_string()),
+            risk: Some(PermissionModeRisk::Low),
+            badge: badge_for(PermissionMode::DEFAULT),
+            disabled_reason: None,
+        },
+        PermissionModeDescriptor {
+            id: PermissionMode::ACCEPT_EDITS.to_string(),
+            label: Some("Accept Edits".to_string()),
+            description: Some(
+                "Automatically allow file edits; ask before running commands.".to_string(),
+            ),
+            risk: Some(PermissionModeRisk::Low),
+            badge: badge_for(PermissionMode::ACCEPT_EDITS),
+            disabled_reason: None,
+        },
+        PermissionModeDescriptor {
+            id: PermissionMode::DONT_ASK.to_string(),
+            label: Some("Auto".to_string()),
+            description: Some(
+                "Allow matching policy rules automatically; deny others without asking."
+                    .to_string(),
+            ),
+            risk: Some(PermissionModeRisk::Medium),
+            badge: badge_for(PermissionMode::DONT_ASK),
+            disabled_reason: None,
+        },
+        PermissionModeDescriptor {
+            id: PermissionMode::BYPASS.to_string(),
+            label: Some("Turbo (Bypass)".to_string()),
+            description: Some("Run all tool calls without approval restrictions.".to_string()),
+            risk: Some(PermissionModeRisk::High),
+            badge: badge_for(PermissionMode::BYPASS),
+            disabled_reason: None,
+        },
+    ]
 }
 
 fn workspace_info(workspace: &Path) -> WorkspaceInfo {

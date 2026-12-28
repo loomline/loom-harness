@@ -54,6 +54,12 @@ pub struct ModelSummary {
     pub capabilities: Option<ModelCapabilitiesSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<ModelPricingSummary>,
+    /// Non-secret base URL when overridden away from the provider default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url_override: Option<String>,
+    /// True when the context window comes from an explicit user override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_overridden: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

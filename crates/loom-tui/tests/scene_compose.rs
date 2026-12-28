@@ -460,6 +460,7 @@ fn scene_rows_expose_finalized_prefix_and_live_boundary() {
             .transcript
             .apply_event(&transcript_support::text_delta("a2", 0, "streaming"))
     );
+    state.transcript.flush_reveal();
     let scene = compose(&mut state, area, &theme);
     let prefix = scene.transcript.finalized_prefix_rows();
     assert!(prefix < scene.transcript.rows.len());

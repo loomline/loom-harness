@@ -82,6 +82,7 @@ fn pick_permission_mode_opens_picker_sets_direct_and_warns_when_unavailable() {
             modes,
             current,
             selected,
+            ..
         }) => {
             assert_eq!(modes, &["read-only", "prompt", "auto"]);
             assert_eq!(current.as_deref(), Some("prompt"));

@@ -360,13 +360,15 @@ fn is_local_provider(provider: &str, config: &Config) -> bool {
     })
 }
 
-/// Update `provider`, `model`, and optional `base_url` in a user `config.toml`
-/// while preserving all unrelated existing keys.
+/// Update `provider`, `model`, optional `base_url`, and optional per-model
+/// `context_window` override in a user `config.toml` while preserving all
+/// unrelated existing keys.
 pub fn apply_provider_selection_to_config(
     config_path: &Path,
     preset: OnboardingProviderPreset,
     model: &str,
     base_url: Option<&str>,
+    context_window: Option<usize>,
 ) -> Result<(), LoomError> {
     let mut table = match std::fs::read_to_string(config_path) {
         Ok(raw) if !raw.trim().is_empty() => toml::from_str::<toml::Value>(&raw)
@@ -403,6 +405,23 @@ pub fn apply_provider_selection_to_config(
         }
         None => {
             table.remove("base_url");
+        }
+    }
+    if let Some(ctx) = context_window.filter(|&value| value > 0) {
+        let model_key = model.trim().to_string();
+        let models_entry = table
+            .entry("models".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+        if let Some(models_table) = models_entry.as_table_mut() {
+            let model_entry = models_table
+                .entry(model_key)
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            if let Some(model_table) = model_entry.as_table_mut() {
+                model_table.insert(
+                    "context_window".to_string(),
+                    toml::Value::Integer(ctx as i64),
+                );
+            }
         }
     }
 
@@ -519,6 +538,7 @@ mod tests {
             OnboardingProviderPreset::Ollama,
             "llama3.2",
             Some("http://localhost:11434/v1"),
+            Some(64_000),
         )
         .unwrap();
 
@@ -529,6 +549,10 @@ mod tests {
         assert_eq!(
             parsed["base_url"].as_str(),
             Some("http://localhost:11434/v1")
+        );
+        assert_eq!(
+            parsed["models"]["llama3.2"]["context_window"].as_integer(),
+            Some(64_000)
         );
         assert_eq!(parsed["max_turns"].as_integer(), Some(12));
         assert_eq!(parsed["ui"]["theme"].as_str(), Some("dark"));

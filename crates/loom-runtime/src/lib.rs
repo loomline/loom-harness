@@ -44,7 +44,7 @@ pub mod tools;
 #[cfg(feature = "app-server")]
 pub use app_server::{
     RuntimeSessionBackend, app_server_factory, app_server_factory_with_default_model,
-    model_list_summaries,
+    model_list_summaries, model_list_summaries_with_config,
 };
 pub use catalog::{
     EnvKeys, ResolvedModel, apply_persisted_model, build_catalog, build_catalog_with_base,

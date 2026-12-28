@@ -128,6 +128,7 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
             ui_rich_documents: capabilities.ui_descriptors && capabilities.ui_rich_documents,
             ui_resources: capabilities.ui_descriptors && capabilities.ui_resources,
             permission_modes: capabilities.permission_modes.clone(),
+            permission_mode_descriptors: capabilities.permission_mode_descriptors.clone(),
             approval_recorder: capabilities.approval_recorder,
         },
         workspace: state.config.workspace.clone(),

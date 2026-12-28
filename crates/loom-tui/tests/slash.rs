@@ -14,7 +14,9 @@ fn builtin_commands_are_unique_ordered_and_described() {
     let commands = builtin_commands();
     assert_eq!(
         names(&commands),
-        ["display", "keymap", "vim", "help", "quit"]
+        [
+            "display", "keymap", "vim", "verbose", "reveal", "help", "quit"
+        ]
     );
     let mut sorted = names(&commands);
     sorted.sort_unstable();
@@ -370,10 +372,10 @@ fn palette_discovers_commands_by_canonical_name_and_surviving_aliases() {
     let mut palette = SlashPalette::new();
     palette.set_commands(merged);
 
-    // Prefix match on surviving alias finds canonical command.
+    // Prefix match on canonical name ranks ahead of alias match.
     palette.update_from_input("/rev");
-    assert_eq!(names(palette.matches()), ["ns:review"]);
-    assert_eq!(palette.complete().as_deref(), Some("/ns:review "));
+    assert_eq!(names(palette.matches()), ["reveal", "ns:review"]);
+    assert_eq!(palette.complete().as_deref(), Some("/reveal "));
 
     // Prefix match on canonical name also finds it once (no duplicates).
     palette.update_from_input("/ns:rev");

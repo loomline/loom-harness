@@ -102,7 +102,19 @@ pub async fn run_setup(args: &[String]) -> Result<(), SetupCliError> {
                 Some(trimmed.to_string())
             }
         }
-        _ => None,
+        _ => {
+            let input = prompt_line("Base URL override (optional, Enter for default): ")?;
+            let trimmed = input.trim();
+            if trimmed.is_empty() {
+                None
+            } else if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+                return Err(SetupCliError::Failed(
+                    "base URL must start with http:// or https://".to_string(),
+                ));
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
     };
 
     let mut creds = CredentialsFile::load_from(&creds_path)
@@ -148,6 +160,21 @@ pub async fn run_setup(args: &[String]) -> Result<(), SetupCliError> {
     } else {
         model_input.trim()
     };
+    let ctx_input =
+        prompt_line("Context window override (tokens, optional; affects compaction): ")?;
+    let context_window = if ctx_input.trim().is_empty() {
+        None
+    } else {
+        let parsed = ctx_input.trim().parse::<usize>().map_err(|_| {
+            SetupCliError::Failed("context window must be a positive integer".to_string())
+        })?;
+        if parsed == 0 {
+            return Err(SetupCliError::Failed(
+                "context window must be greater than zero".to_string(),
+            ));
+        }
+        Some(parsed)
+    };
 
     println!("\nChecking connection...");
     let probe =
@@ -170,8 +197,14 @@ pub async fn run_setup(args: &[String]) -> Result<(), SetupCliError> {
             .map_err(|error| SetupCliError::Failed(error.to_string()))?;
     }
 
-    apply_provider_selection_to_config(&config_path, preset, model, base_url.as_deref())
-        .map_err(|error| SetupCliError::Failed(error.to_string()))?;
+    apply_provider_selection_to_config(
+        &config_path,
+        preset,
+        model,
+        base_url.as_deref(),
+        context_window,
+    )
+    .map_err(|error| SetupCliError::Failed(error.to_string()))?;
 
     let mut state = OnboardingState::load_from(&state_path)
         .map_err(|error| SetupCliError::Failed(error.to_string()))?;

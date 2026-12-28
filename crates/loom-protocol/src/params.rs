@@ -51,6 +51,33 @@ pub struct WorkspaceInfo {
     pub name: Option<String>,
 }
 
+/// Risk tier attached to a permission mode descriptor for UI styling and
+/// confirmation prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionModeRisk {
+    Low,
+    Medium,
+    High,
+}
+
+/// Optional UI metadata describing a permission mode advertised by the server.
+/// Clients fall back to raw mode ids when descriptors are absent.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PermissionModeDescriptor {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<PermissionModeRisk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+}
+
 /// Streaming capabilities advertised by the server; absent flags mean false.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -93,6 +120,9 @@ pub struct ServerCapabilities {
     /// Unknown modes fail closed with invalid params.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permission_modes: Vec<String>,
+    /// Optional UI descriptors for advertised permission modes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_mode_descriptors: Vec<PermissionModeDescriptor>,
     /// True when the server's session backends persist `approved_always`
     /// tool approvals through an approval recorder.
     #[serde(default, skip_serializing_if = "is_false")]

@@ -130,6 +130,23 @@ fn protocol_ui_state(
 /// Maps a model catalog to the protocol `model/list` summary shape, including
 /// wire `api`, `capabilities`, and optional `pricing`.
 pub fn model_list_summaries(catalog: &ModelCatalog) -> Vec<ModelSummary> {
+    model_list_summaries_impl(catalog, None)
+}
+
+/// Maps a model catalog to protocol `model/list` summaries, attaching optional
+/// override hints derived from `config` (custom `base_url` and explicit
+/// `context_window` overrides).
+pub fn model_list_summaries_with_config(
+    catalog: &ModelCatalog,
+    config: &crate::RuntimeConfig,
+) -> Vec<ModelSummary> {
+    model_list_summaries_impl(catalog, Some(config))
+}
+
+fn model_list_summaries_impl(
+    catalog: &ModelCatalog,
+    config: Option<&crate::RuntimeConfig>,
+) -> Vec<ModelSummary> {
     use loom_protocol::results::{ModelCapabilitiesSummary, ModelPricingSummary};
     catalog
         .iter()
@@ -148,6 +165,33 @@ pub fn model_list_summaries(catalog: &ModelCatalog) -> Vec<ModelSummary> {
                 loom_providers::StructuredOutputSupport::Tool => Some("tool".to_string()),
                 loom_providers::StructuredOutputSupport::None => Some("none".to_string()),
             };
+            let base_url_override = config.and_then(|cfg| {
+                cfg.providers
+                    .get(&info.provider)
+                    .and_then(|p| p.base_url.as_deref())
+                    .or_else(|| {
+                        (cfg.provider.as_deref() == Some(info.provider.as_str()))
+                            .then_some(cfg.base_url.as_deref())
+                            .flatten()
+                    })
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .map(str::to_string)
+            });
+            let context_window_overridden = config.and_then(|cfg| {
+                let model_override = cfg
+                    .models
+                    .get(&info.id)
+                    .and_then(|m| m.context_window)
+                    .is_some();
+                let provider_override = cfg
+                    .providers
+                    .get(&info.provider)
+                    .and_then(|p| p.models.iter().find(|m| m.id == info.id))
+                    .and_then(|m| m.context_window)
+                    .is_some();
+                (model_override || provider_override).then_some(true)
+            });
             ModelSummary {
                 id: info.id.clone(),
                 provider: info.provider.clone(),
@@ -177,6 +221,8 @@ pub fn model_list_summaries(catalog: &ModelCatalog) -> Vec<ModelSummary> {
                     cache_read_per_million: p.cache_read_per_million,
                     cache_write_per_million: p.cache_write_per_million,
                 }),
+                base_url_override,
+                context_window_overridden,
             }
         })
         .collect()

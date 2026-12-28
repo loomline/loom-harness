@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use loom_app_client::InteractionKind;
 use loom_app_client::{
-    ModelSummary, PendingInteraction, SessionListEntry, SessionTreeResult, UiDocument,
+    ModelSummary, PendingInteraction, PermissionModeDescriptor, SessionListEntry,
+    SessionTreeResult, UiDocument,
 };
 
 use crate::editor::Composer;
@@ -189,10 +190,14 @@ pub enum Modal {
     PermissionModePicker {
         /// Selectable permission mode names.
         modes: Vec<String>,
+        /// Optional UI descriptors keyed by mode id.
+        descriptors: Vec<PermissionModeDescriptor>,
         /// Current mode, marked in the list.
         current: Option<String>,
         /// Index into `modes`.
         selected: usize,
+        /// Pending confirmation index for a high-risk mode switch.
+        confirming: Option<usize>,
     },
     /// Fork-point selector.
     ForkPicker {

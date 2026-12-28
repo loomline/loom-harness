@@ -192,7 +192,15 @@ fn slash_palette_snapshot() {
 
     let text = render_snapshot(&mut state, 80, 20);
     assert!(text.contains("Commands"));
-    assert!(text.contains("/model  Show or switch the model"));
+    assert!(
+        state
+            .palette
+            .commands()
+            .iter()
+            .any(|command| command.name == "model"
+                && command.description.contains("Show or switch the model")),
+        "model command stays registered in the palette"
+    );
     assert!(
         state.palette.commands().iter().any(|command| command
             .description
@@ -428,14 +436,16 @@ fn picker_modals_snapshot() {
             .iter()
             .map(|mode| mode.to_string())
             .collect(),
+        descriptors: Vec::new(),
         current: Some("default".to_string()),
         selected: 1,
+        confirming: None,
     });
     let text = render_snapshot(&mut permission, 80, 12);
     assert!(text.contains("Permission mode"));
     assert!(text.contains("* default"));
     assert!(text.contains("bypass"));
-    assert!(text.contains("↑/↓ select · Enter confirm · Esc close"));
+    assert!(text.contains("↑/↓ select · 1-9 jump · Enter confirm · Esc close"));
     insta::assert_snapshot!("permission_mode_picker", text);
 
     let mut fork = with_modal(Modal::ForkPicker {
@@ -724,8 +734,10 @@ fn tiny_terminals_never_panic_for_any_modal() {
         },
         Modal::PermissionModePicker {
             modes: vec!["default".to_string(), "bypass".to_string()],
+            descriptors: Vec::new(),
             current: Some("default".to_string()),
             selected: 1,
+            confirming: None,
         },
         Modal::ForkPicker {
             choices: vec![ForkChoice {

@@ -270,6 +270,7 @@ impl Cell {
         }
         let lines = super::render::render_cell(
             &mut self.kind,
+            self.finalized,
             width,
             theme,
             options,

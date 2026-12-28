@@ -13,10 +13,12 @@ mod inline;
 mod items;
 mod render;
 mod render_items;
+mod reveal;
 mod view;
 
 pub use cell::{AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions};
 pub use items::{TranscriptItem, TranscriptItemRenderer, TranscriptItemRendererRegistry};
+pub use reveal::StreamingRevealMode;
 pub use view::TranscriptRow;
 
 use std::collections::{BTreeMap, HashMap};
@@ -142,6 +144,8 @@ pub struct Transcript {
     tool_renderers: ToolRendererRegistry,
     pub(super) item_renderers: TranscriptItemRendererRegistry,
     pub(super) markdown_transforms: MarkdownTransformPipeline,
+    pub(super) reveal: reveal::RevealBuffer,
+    pub(super) reveal_mode: StreamingRevealMode,
 }
 
 impl Transcript {
@@ -163,6 +167,8 @@ impl Transcript {
             tool_renderers: ToolRendererRegistry::new(),
             item_renderers: TranscriptItemRendererRegistry::new(),
             markdown_transforms: MarkdownTransformPipeline::new(),
+            reveal: reveal::RevealBuffer::default(),
+            reveal_mode: StreamingRevealMode::default(),
         }
     }
 
@@ -289,6 +295,7 @@ impl Transcript {
         self.cells.clear();
         self.tool_cells.clear();
         self.active = None;
+        self.reveal.clear();
         self.next_cell_id = 0;
         self.follow = true;
         self.top = 0;

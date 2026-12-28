@@ -186,7 +186,7 @@ impl AppState {
         let name = original_name.to_ascii_lowercase();
         let is_local_name = matches!(
             name.as_str(),
-            "display" | "keymap" | "vim" | "help" | "quit"
+            "display" | "keymap" | "vim" | "verbose" | "reveal" | "help" | "quit"
         );
         // Check merged visible commands first so local commands stay protected
         // unless a server descriptor explicitly set `overrides_local: true`.
@@ -321,6 +321,51 @@ impl AppState {
                 self.vim.set_enabled(enabled);
                 self.vim.reconcile(self.composer.editor_mut());
                 self.status_hint = Some(format!("vim: {}", if enabled { "on" } else { "off" }));
+                Vec::new()
+            }
+            "verbose" => {
+                let trimmed = arguments.trim();
+                let enable_verbose = match trimmed.to_ascii_lowercase().as_str() {
+                    "" | "toggle" => {
+                        !(self.options.thinking_visible && self.options.tools_expanded)
+                    }
+                    "on" | "verbose" => true,
+                    "off" | "compact" => false,
+                    _ => {
+                        self.transcript
+                            .push_error("usage: /verbose [on|off|compact]".to_string());
+                        return Vec::new();
+                    }
+                };
+                self.options.thinking_visible = enable_verbose;
+                self.options.tools_expanded = enable_verbose;
+                self.status_hint = Some(if enable_verbose {
+                    "view: verbose (thinking & tools expanded)".to_string()
+                } else {
+                    "view: compact (Ctrl+T thinking · Ctrl+O tools)".to_string()
+                });
+                Vec::new()
+            }
+            "reveal" => {
+                let trimmed = arguments.trim();
+                let mode = if trimmed.is_empty() {
+                    match self.transcript.reveal_mode() {
+                        crate::transcript::StreamingRevealMode::Smooth => {
+                            crate::transcript::StreamingRevealMode::Instant
+                        }
+                        crate::transcript::StreamingRevealMode::Instant => {
+                            crate::transcript::StreamingRevealMode::Smooth
+                        }
+                    }
+                } else if let Some(mode) = crate::transcript::StreamingRevealMode::parse(trimmed) {
+                    mode
+                } else {
+                    self.transcript
+                        .push_error("usage: /reveal [smooth|instant]".to_string());
+                    return Vec::new();
+                };
+                self.transcript.set_reveal_mode(mode);
+                self.status_hint = Some(format!("streaming reveal: {}", mode.as_str()));
                 Vec::new()
             }
             "help" => {
@@ -502,6 +547,7 @@ impl AppState {
                     return Vec::new();
                 }
                 let modes = self.capabilities.permission_modes.clone();
+                let descriptors = self.capabilities.permission_mode_descriptors.clone();
                 let current = self.info.permission_mode.clone();
                 let selected = current
                     .as_deref()
@@ -509,8 +555,10 @@ impl AppState {
                     .unwrap_or(0);
                 self.modals.push(Modal::PermissionModePicker {
                     modes,
+                    descriptors,
                     current,
                     selected,
+                    confirming: None,
                 });
                 Vec::new()
             }

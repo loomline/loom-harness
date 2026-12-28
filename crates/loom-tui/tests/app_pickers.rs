@@ -464,8 +464,10 @@ fn permission_state(selected: usize) -> loom_tui::AppState {
             .iter()
             .map(|mode| mode.to_string())
             .collect(),
+        descriptors: Vec::new(),
         current: Some("default".to_string()),
         selected,
+        confirming: None,
     });
     state
 }
@@ -494,6 +496,68 @@ fn permission_mode_picker_navigation_and_selection() {
         other => panic!("expected permission picker, got {other:?}"),
     }
     assert!(press(&mut state, key(KeyCode::Esc)).is_empty());
+    assert!(state.modals.is_empty());
+}
+
+#[test]
+fn permission_mode_picker_descriptors_digit_jump_and_high_risk_confirm() {
+    use loom_app_client::{PermissionModeDescriptor, PermissionModeRisk};
+    let descriptors = vec![
+        PermissionModeDescriptor {
+            id: "default".to_string(),
+            label: Some("Request Review".to_string()),
+            description: Some("Ask before editing files or running commands.".to_string()),
+            risk: Some(PermissionModeRisk::Low),
+            badge: Some("From settings".to_string()),
+            disabled_reason: None,
+        },
+        PermissionModeDescriptor {
+            id: "bypass".to_string(),
+            label: Some("Turbo (Bypass)".to_string()),
+            description: Some("Run all tool calls without approval restrictions.".to_string()),
+            risk: Some(PermissionModeRisk::High),
+            badge: None,
+            disabled_reason: None,
+        },
+    ];
+    let mut state = new_state();
+    state.modals.push(Modal::PermissionModePicker {
+        modes: vec!["default".to_string(), "bypass".to_string()],
+        descriptors,
+        current: Some("default".to_string()),
+        selected: 0,
+        confirming: None,
+    });
+
+    // Digit `2` selects the high-risk mode and enters confirmation instead of applying immediately.
+    let effects = press(&mut state, key(KeyCode::Char('2')));
+    assert!(effects.is_empty());
+    match state.modals.top() {
+        Some(Modal::PermissionModePicker {
+            selected,
+            confirming,
+            ..
+        }) => {
+            assert_eq!(*selected, 1);
+            assert_eq!(*confirming, Some(1));
+        }
+        other => panic!("expected confirming permission picker, got {other:?}"),
+    }
+
+    // Cancelling confirmation returns to the picker.
+    assert!(press(&mut state, key(KeyCode::Char('n'))).is_empty());
+    match state.modals.top() {
+        Some(Modal::PermissionModePicker { confirming, .. }) => assert_eq!(*confirming, None),
+        other => panic!("expected permission picker after cancel, got {other:?}"),
+    }
+
+    // Pressing Enter on high-risk enters confirmation, then 'y' applies it.
+    assert!(press(&mut state, key(KeyCode::Enter)).is_empty());
+    let effects = press(&mut state, key(KeyCode::Char('y')));
+    assert_eq!(
+        effects,
+        vec![Effect::SetPermissionMode("bypass".to_string())]
+    );
     assert!(state.modals.is_empty());
 }
 

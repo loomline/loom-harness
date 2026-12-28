@@ -80,6 +80,7 @@ fn initialize_roundtrip_and_capabilities_defaults() {
             ui_rich_documents: true,
             ui_resources: true,
             permission_modes: Vec::new(),
+            permission_mode_descriptors: Vec::new(),
             approval_recorder: true,
         },
         workspace: None,
@@ -562,6 +563,8 @@ fn results_roundtrip_and_wire_names() {
                 max_output_tokens: 8192,
                 capabilities: None,
                 pricing: None,
+                base_url_override: None,
+                context_window_overridden: None,
             }],
         })
         .unwrap(),

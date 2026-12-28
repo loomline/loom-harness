@@ -470,6 +470,9 @@ mod tests {
         });
         state
             .transcript
+            .set_reveal_mode(crate::transcript::StreamingRevealMode::Instant);
+        state
+            .transcript
             .apply_event(&streaming_delta(0, "STREAM_OLD"));
 
         let mut parser = Parser::new(24, 80, 100);
@@ -708,6 +711,9 @@ mod tests {
             role: Role::Assistant,
             turn_id: "turn-1".to_string(),
         });
+        state
+            .transcript
+            .set_reveal_mode(crate::transcript::StreamingRevealMode::Instant);
         state
             .transcript
             .apply_event(&streaming_delta(0, &"LIVEWORD ".repeat(10)));

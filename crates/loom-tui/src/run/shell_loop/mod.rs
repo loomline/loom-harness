@@ -335,8 +335,14 @@ impl Runner<'_> {
                 let session = &mut *self.session;
                 let base_theme = *self.theme;
                 if let Some(tab) = self.shell.active_tab_mut() {
+                    tab.state
+                        .transcript
+                        .advance_reveal(std::time::Instant::now());
                     let effective = tab.state.resolved_theme(base_theme);
                     session.draw_state(&mut tab.state, &effective)?;
+                    if tab.state.transcript.has_pending_reveal() {
+                        self.coalescer.request(self.start.elapsed());
+                    }
                 } else if session.mode() == TerminalMode::Fullscreen {
                     session.draw(|frame| {
                         let text = Paragraph::new(CLOSING_SESSION_TEXT).style(base_theme.dim);
@@ -479,10 +485,9 @@ impl Runner<'_> {
         for task in tasks {
             self.spawn_unsubscribe(task);
         }
-        let active_busy = self
-            .shell
-            .active_tab()
-            .is_some_and(|tab| tab.state.activity.is_busy());
+        let active_busy = self.shell.active_tab().is_some_and(|tab| {
+            tab.state.activity.is_busy() || tab.state.transcript.has_pending_reveal()
+        });
         if active_busy || search_due {
             self.coalescer.request(self.start.elapsed());
         }

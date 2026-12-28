@@ -219,6 +219,8 @@ impl SessionBackend for MiniBackend {
             max_output_tokens: 1024,
             capabilities: None,
             pricing: None,
+            base_url_override: None,
+            context_window_overridden: None,
         }]
     }
 

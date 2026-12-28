@@ -1,6 +1,8 @@
 //! Modal views for the session, model, thinking, permission, and fork pickers.
 
-use loom_app_client::{ModelSummary, SessionListEntry};
+use loom_app_client::{
+    ModelSummary, PermissionModeDescriptor, PermissionModeRisk, SessionListEntry,
+};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -18,7 +20,8 @@ use super::modal::{CursorSpec, ModalView};
 const HINTS_SESSION_PICKER: &str = "Enter resume · n new · r rename · d delete · Esc close";
 const HINTS_MODEL_PICKER: &str = "Enter select · Esc close";
 const HINTS_THINKING_PICKER: &str = "↑/↓ select · Enter confirm · Esc close";
-const HINTS_PERMISSION_PICKER: &str = "↑/↓ select · Enter confirm · Esc close";
+const HINTS_PERMISSION_PICKER: &str = "↑/↓ select · 1-9 jump · Enter confirm · Esc close";
+const HINTS_PERMISSION_CONFIRM: &str = "Enter / y confirm · Esc / n cancel";
 const HINTS_FORK_PICKER: &str = "Enter fork · Esc close";
 
 /// Shared layout parameters for picker views.
@@ -240,31 +243,45 @@ pub(crate) fn model_picker_view(
     } = area;
     let (header, col) = single_line_input("filter: ", filter, width, theme);
     let mut lines = vec![header];
-    let list_capacity = body_cap.saturating_sub(1);
+    let filtered = filter_models(models, &filter.expanded_text());
+    let selected_override_url = filtered
+        .get(selected.min(filtered.len().saturating_sub(1)))
+        .and_then(|model| model.base_url_override.as_deref())
+        .filter(|url| !url.trim().is_empty());
+    if let Some(url) = selected_override_url
+        && body_cap > 2
+    {
+        let hint =
+            truncate_with_ellipsis(&format!("custom base_url: {}", sanitize_inline(url)), width);
+        lines.push(Line::from(Span::styled(hint, theme.warning)));
+    }
+    let list_capacity = body_cap.saturating_sub(lines.len());
     if list_capacity > 0 {
         if models.is_empty() {
             lines.push(placeholder_line("no models", width, theme));
+        } else if filtered.is_empty() {
+            lines.push(placeholder_line("no matches", width, theme));
         } else {
-            let filtered = filter_models(models, &filter.expanded_text());
-            if filtered.is_empty() {
-                lines.push(placeholder_line("no matches", width, theme));
-            } else {
-                let selected = selected.min(filtered.len() - 1);
-                let (offset, rows) = composer_window(filtered.len(), selected, list_capacity);
-                for (index, model) in filtered.iter().enumerate().skip(offset).take(rows) {
-                    let star = if model_matches_current(model, current, current_provider) {
-                        "*"
-                    } else {
-                        " "
-                    };
-                    let text = format!(
-                        "{star} {} ({}) · ctx {}",
-                        sanitize_inline(&model.id),
-                        sanitize_inline(&model.provider),
-                        compact_tokens(model.context_window as u64)
-                    );
-                    lines.push(styled_row(&text, index == selected, width, theme));
-                }
+            let selected = selected.min(filtered.len() - 1);
+            let (offset, rows) = composer_window(filtered.len(), selected, list_capacity);
+            for (index, model) in filtered.iter().enumerate().skip(offset).take(rows) {
+                let star = if model_matches_current(model, current, current_provider) {
+                    "*"
+                } else {
+                    " "
+                };
+                let ctx_mark = if model.context_window_overridden == Some(true) {
+                    "*"
+                } else {
+                    ""
+                };
+                let text = format!(
+                    "{star} {} ({}) · ctx {}{ctx_mark}",
+                    sanitize_inline(&model.id),
+                    sanitize_inline(&model.provider),
+                    compact_tokens(model.context_window as u64)
+                );
+                lines.push(styled_row(&text, index == selected, width, theme));
             }
         }
     }
@@ -320,8 +337,10 @@ pub(crate) fn thinking_picker_view(
 
 pub(crate) fn permission_mode_picker_view(
     modes: &[String],
+    descriptors: &[PermissionModeDescriptor],
     current: Option<&str>,
     selected: usize,
+    confirming: Option<usize>,
     area: PickerArea<'_>,
 ) -> ModalView {
     let PickerArea {
@@ -329,11 +348,50 @@ pub(crate) fn permission_mode_picker_view(
         body_cap,
         theme,
     } = area;
+    if let Some(target_idx) = confirming
+        && let Some(mode) = modes.get(target_idx)
+    {
+        let descriptor = descriptors.iter().find(|d| d.id == *mode);
+        let label = descriptor
+            .and_then(|d| d.label.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(mode.as_str());
+        let mut lines = Vec::new();
+        let warning = format!(
+            "Enable {label} mode? This significantly increases risk of unintended file or command execution."
+        );
+        for wrapped in wrap_text(&warning, width.max(1)) {
+            lines.push(Line::from(Span::styled(wrapped, theme.error)));
+        }
+        if let Some(desc) = descriptor
+            .and_then(|d| d.description.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            lines.push(Line::default());
+            for wrapped in wrap_text(desc, width.max(1)) {
+                lines.push(Line::from(Span::styled(wrapped, theme.dim)));
+            }
+        }
+        lines.truncate(body_cap);
+        return ModalView {
+            title: format!("Enable {label}?"),
+            lines,
+            hints: HINTS_PERMISSION_CONFIRM,
+            cursor: None,
+        };
+    }
+
+    let has_descriptors = !descriptors.is_empty();
+    let title = if has_descriptors {
+        "This Conversation".to_string()
+    } else {
+        "Permission mode".to_string()
+    };
     let mut lines = Vec::new();
     if body_cap > 0 {
         if modes.is_empty() {
             lines.push(placeholder_line("no modes", width, theme));
-        } else {
+        } else if !has_descriptors {
             let selected = selected.min(modes.len() - 1);
             let (offset, rows) = composer_window(modes.len(), selected, body_cap);
             for (index, mode) in modes.iter().enumerate().skip(offset).take(rows) {
@@ -349,14 +407,162 @@ pub(crate) fn permission_mode_picker_view(
                     theme,
                 ));
             }
+        } else {
+            let selected = selected.min(modes.len() - 1);
+            let show_desc = width >= 28;
+            let row_height = if show_desc { 2 } else { 1 };
+            let visible_items = (body_cap / row_height).max(1);
+            let (offset, count) = composer_window(modes.len(), selected, visible_items);
+            for (index, mode) in modes.iter().enumerate().skip(offset).take(count) {
+                let descriptor = descriptors.iter().find(|d| d.id == *mode);
+                let is_selected = index == selected;
+                let is_current = current == Some(mode.as_str());
+                let disabled_reason = descriptor
+                    .and_then(|d| d.disabled_reason.as_deref())
+                    .filter(|s| !s.trim().is_empty());
+                let label = descriptor
+                    .and_then(|d| d.label.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(mode.as_str());
+                let badge = descriptor
+                    .and_then(|d| d.badge.as_deref())
+                    .filter(|s| !s.trim().is_empty());
+                let risk = descriptor.and_then(|d| d.risk);
+                let (icon, icon_style) = if disabled_reason.is_some() {
+                    ("×", theme.dim)
+                } else {
+                    match risk {
+                        Some(PermissionModeRisk::High) => ("!", theme.error),
+                        Some(PermissionModeRisk::Medium) => ("◇", theme.warning),
+                        Some(PermissionModeRisk::Low) => ("⊘", theme.dim),
+                        None => ("·", theme.dim),
+                    }
+                };
+                let base_style = if is_selected {
+                    theme.selection
+                } else if disabled_reason.is_some() {
+                    theme.dim
+                } else {
+                    Style::default()
+                };
+                let mut left_spans = vec![
+                    Span::styled(
+                        format!("{icon} "),
+                        if is_selected {
+                            icon_style.patch(theme.selection)
+                        } else {
+                            icon_style
+                        },
+                    ),
+                    Span::styled(sanitize_inline(label), base_style),
+                ];
+                if let Some(badge) = badge {
+                    left_spans.push(Span::styled("  ", base_style));
+                    let badge_style = if is_selected {
+                        theme.dim.patch(theme.selection)
+                    } else {
+                        theme.dim
+                    };
+                    left_spans.push(Span::styled(
+                        format!("[{}]", sanitize_inline(badge)),
+                        badge_style,
+                    ));
+                }
+                if let Some(reason) = disabled_reason {
+                    left_spans.push(Span::styled(
+                        format!(" ({})", sanitize_inline(reason)),
+                        base_style,
+                    ));
+                }
+                let check = if is_current { "✓" } else { "" };
+                let left_width: usize = left_spans
+                    .iter()
+                    .map(|span| display_width(span.content.as_ref()))
+                    .sum();
+                let check_width = display_width(check);
+                let gap = width.saturating_sub(left_width + check_width);
+                if gap > 0 {
+                    left_spans.push(Span::styled(" ".repeat(gap), base_style));
+                }
+                if !check.is_empty() {
+                    let check_style = if is_selected {
+                        theme.accent.patch(theme.selection)
+                    } else {
+                        theme.accent
+                    };
+                    left_spans.push(Span::styled(check, check_style));
+                }
+                lines.push(Line::from(truncate_spans(&left_spans, width)));
+
+                if show_desc {
+                    let desc = descriptor
+                        .and_then(|d| d.description.as_deref())
+                        .unwrap_or("");
+                    let desc_text = format!("  {}", sanitize_inline(desc));
+                    let truncated = truncate_with_ellipsis(&desc_text, width);
+                    let pad = width.saturating_sub(display_width(&truncated));
+                    let desc_style = if is_selected {
+                        theme.dim.patch(theme.selection)
+                    } else {
+                        theme.dim
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(truncated, desc_style),
+                        Span::styled(" ".repeat(pad), desc_style),
+                    ]));
+                }
+            }
         }
     }
+    lines.truncate(body_cap);
     ModalView {
-        title: "Permission mode".to_string(),
+        title,
         lines,
         hints: HINTS_PERMISSION_PICKER,
         cursor: None,
     }
+}
+
+/// Desired outer modal width for the permission mode picker so short rows do
+/// not leave a large blank margin on wide terminals.
+pub(crate) fn permission_mode_desired_width(
+    modes: &[String],
+    descriptors: &[PermissionModeDescriptor],
+    confirming: Option<usize>,
+    max_width: usize,
+) -> usize {
+    if confirming.is_some() {
+        return max_width.min(60);
+    }
+    let min_width = max_width.min(44);
+    let mut content = display_width(HINTS_PERMISSION_PICKER);
+    if descriptors.is_empty() {
+        content = content.max(display_width("Permission mode") + 4);
+        for mode in modes {
+            content = content.max(display_width(mode) + 4);
+        }
+    } else {
+        content = content.max(display_width("This Conversation") + 4);
+        for mode in modes {
+            let descriptor = descriptors.iter().find(|d| d.id == *mode);
+            let label = descriptor
+                .and_then(|d| d.label.as_deref())
+                .unwrap_or(mode.as_str());
+            let mut row1 = 2 + display_width(label) + 3;
+            if let Some(badge) = descriptor.and_then(|d| d.badge.as_deref()) {
+                row1 += 4 + display_width(badge);
+            }
+            if let Some(reason) = descriptor.and_then(|d| d.disabled_reason.as_deref()) {
+                row1 += 3 + display_width(reason);
+            }
+            let row2 = descriptor
+                .and_then(|d| d.description.as_deref())
+                .map_or(0, |d| 2 + display_width(d));
+            content = content.max(row1.max(row2));
+        }
+    }
+    // Add 4 columns for borders and padding.
+    (content + 4).clamp(min_width, max_width.max(min_width))
 }
 
 pub(crate) fn fork_picker_view(

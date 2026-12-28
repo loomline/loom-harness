@@ -82,6 +82,7 @@ pub struct Translator {
     turn_open: bool,
     current_message_id: Option<String>,
     last_usage: Option<Usage>,
+    context_reset_by_compaction: bool,
     last_stop_reason: Option<StopReason>,
     pending_turn_end: Option<PendingTurnEnd>,
     tool_starts: HashMap<String, Instant>,
@@ -109,6 +110,7 @@ impl Translator {
             turn_open: false,
             current_message_id: None,
             last_usage: None,
+            context_reset_by_compaction: false,
             last_stop_reason: None,
             pending_turn_end: None,
             tool_starts: HashMap::new(),
@@ -133,6 +135,9 @@ impl Translator {
     }
 
     fn context_for(&self, usage: Option<&Usage>) -> Option<ContextUsage> {
+        if self.context_reset_by_compaction {
+            return None;
+        }
         let context_window = self.context_window?;
         let usage = usage?;
         Some(ContextUsage {
@@ -178,6 +183,7 @@ impl Translator {
                 // Usage and stop reason belong to the turn that produced the
                 // last assistant message; a new turn must not inherit them.
                 self.last_usage = None;
+                self.context_reset_by_compaction = false;
                 self.last_stop_reason = None;
                 vec![SessionEvent::TurnStart {
                     turn_id: self.turn_id.clone(),
@@ -228,6 +234,7 @@ impl Translator {
                 // assistant message should feed the turn's summary fields.
                 let context = if message.role == Role::Assistant {
                     self.last_usage = message.usage;
+                    self.context_reset_by_compaction = false;
                     self.last_stop_reason = message.stop_reason.clone();
                     self.context_for(self.last_usage.as_ref())
                 } else {
@@ -322,10 +329,10 @@ impl Translator {
                 error,
             } => {
                 // On successful compaction the pre-compaction usage no longer
-                // reflects the active context window; reset it so the UI does
-                // not keep displaying stale pre-compaction numbers.
+                // reflects the active context window; suppress stale context
+                // projections while preserving `last_usage` for `turn_end.usage`.
                 let context = if *outcome == loom_core::CompactionOutcome::Compacted {
-                    self.last_usage = None;
+                    self.context_reset_by_compaction = true;
                     self.context_window.map(|context_window| ContextUsage {
                         prompt_tokens: 0,
                         context_window,

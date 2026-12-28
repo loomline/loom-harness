@@ -300,6 +300,7 @@ fn initialize_and_envelope_samples_match_definitions() {
             ui_rich_documents: true,
             ui_resources: true,
             permission_modes: Vec::new(),
+            permission_mode_descriptors: Vec::new(),
             approval_recorder: true,
         },
         workspace: Some(WorkspaceInfo {

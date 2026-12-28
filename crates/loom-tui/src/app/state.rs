@@ -262,12 +262,13 @@ impl AppState {
         let ui_descriptors = normalize_ui_descriptors(&snapshot.ui_descriptors);
         let ui_render_descriptors =
             normalize_ui_render_descriptors(&snapshot.ui_render_descriptors);
-        let transcript = Transcript::from_snapshot_with_renderers(
+        let mut transcript = Transcript::from_snapshot_with_renderers(
             snapshot,
             item_renderers,
             ui_render_descriptors.clone(),
         )
         .with_tool_renderers(tool_renderers);
+        transcript.set_reveal_mode(crate::transcript::StreamingRevealMode::Smooth);
         let fork_choices = fork_choices_from_snapshot(snapshot, transcript.item_renderers());
         let read_only = super::subsessions::compute_read_only(
             snapshot.status,
@@ -725,9 +726,11 @@ impl AppState {
         self.file_search.sync(token, self.spinner_tick)
     }
 
-    /// Advance the spinner animation tick and emit any due file-search effect.
+    /// Advance the spinner animation tick, smooth streaming reveal, and emit
+    /// any due file-search effect.
     pub fn handle_tick(&mut self) -> Vec<Effect> {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        self.transcript.advance_reveal(std::time::Instant::now());
         self.file_search.on_tick(self.spinner_tick)
     }
 

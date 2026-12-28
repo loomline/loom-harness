@@ -293,6 +293,8 @@ pub struct BackendCapabilities {
     pub media: Vec<MediaKind>,
     /// Permission mode names accepted by `session/set_permission_mode`.
     pub permission_modes: Vec<String>,
+    /// Optional UI descriptors for advertised permission modes.
+    pub permission_mode_descriptors: Vec<loom_protocol::PermissionModeDescriptor>,
     /// True when session backends persist remembered approvals.
     pub approval_recorder: bool,
     /// Extension host API version reported by `initialize` when extensions are
@@ -332,6 +334,7 @@ impl Default for BackendCapabilities {
                 .iter()
                 .map(|mode| (*mode).to_string())
                 .collect(),
+            permission_mode_descriptors: Vec::new(),
             approval_recorder: true,
             api_version: loom_protocol::EXTENSION_API_VERSION,
             host_capabilities: BTreeSet::new(),
@@ -357,6 +360,15 @@ impl BackendCapabilities {
         if !self.permission_modes.contains(&mode) {
             self.permission_modes.push(mode);
         }
+        self
+    }
+
+    /// Sets the advertised UI descriptors for permission modes.
+    pub fn with_permission_mode_descriptors(
+        mut self,
+        descriptors: Vec<loom_protocol::PermissionModeDescriptor>,
+    ) -> Self {
+        self.permission_mode_descriptors = descriptors;
         self
     }
 

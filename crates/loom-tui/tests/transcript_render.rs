@@ -80,7 +80,10 @@ fn assistant_cell_renders_text_and_thinking_parts() {
     let message = Message::assistant(vec![thinking_block("hmm"), text_block("hello **bold**")]);
     let mut hidden = Transcript::from_snapshot(&snapshot(vec![message.clone()]));
     let lines = render_all_with(&mut hidden, 40, &theme, RenderOptions::default());
-    assert_eq!(lines_to_text(&lines), "hello bold");
+    assert_eq!(
+        lines_to_text(&lines),
+        "▸ Thought (3 chars) · Ctrl+T\n\nhello bold"
+    );
 
     let mut visible = Transcript::from_snapshot(&snapshot(vec![message]));
     let lines = render_all_with(
@@ -103,7 +106,10 @@ fn assistant_cell_renders_text_and_thinking_parts() {
         Message::user("after"),
     ]));
     let lines = render_all_with(&mut thinking_only, 40, &theme, RenderOptions::default());
-    assert_eq!(lines_to_text(&lines), "› after");
+    assert_eq!(
+        lines_to_text(&lines),
+        "▸ Thought (6 chars) · Ctrl+T\n\n› after"
+    );
     let lines = render_all_with(
         &mut thinking_only,
         40,
@@ -403,8 +409,11 @@ fn separators_skip_empty_cells_without_leading_or_trailing_blanks() {
         Message::user("second"),
     ]));
     let lines = render_all_with(&mut transcript, 40, &theme, RenderOptions::default());
-    assert_eq!(lines_to_text(&lines), "› first\n\n› second");
-    assert_eq!(lines.len(), 3);
+    assert_eq!(
+        lines_to_text(&lines),
+        "› first\n\n▸ Thought (6 chars) · Ctrl+T\n\n› second"
+    );
+    assert_eq!(lines.len(), 5);
 
     let lines = render_all_with(
         &mut transcript,

@@ -13,10 +13,10 @@ expression: text
     │   /display  Show or switch the terminal display mode                 │
     │   /keymap  Show effective keybindings                                │
     │ › /vim  Toggle Vim modal editing or set on/off                       │
+    │   /verbose  Toggle compact/verbose view (thinking & tools)           │
+    │   /reveal  Set streaming reveal mode (smooth|instant)                │
     │   /help  Show keybindings and help                                   │
     │   /quit  Exit the application                                        │
-    │   /model  Show or switch the model                                   │
-    │   /new  Start a new session                                          │
     └──────────────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ /                                                                            │

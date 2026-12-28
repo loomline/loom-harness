@@ -2,7 +2,8 @@
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::{
-    InteractionKind, InteractionResolution, ModelSummary, PendingInteraction, SessionListEntry,
+    InteractionKind, InteractionResolution, ModelSummary, PendingInteraction,
+    PermissionModeDescriptor, PermissionModeRisk, SessionListEntry,
 };
 
 use crate::action::Action;
@@ -151,8 +152,20 @@ impl Modal {
                 selected, options, ..
             } => thinking_picker_key(options, selected, action),
             Self::PermissionModePicker {
-                modes, selected, ..
-            } => permission_mode_key(modes, selected, action),
+                modes,
+                descriptors,
+                current,
+                selected,
+                confirming,
+            } => permission_mode_key(
+                modes,
+                descriptors,
+                current.as_deref(),
+                selected,
+                confirming,
+                key,
+                action,
+            ),
             Self::ForkPicker { choices, selected } => fork_picker_key(choices, selected, action),
             Self::TreePicker {
                 tree,
@@ -724,9 +737,82 @@ fn thinking_picker_key(
 
 fn permission_mode_key(
     modes: &[String],
+    descriptors: &[PermissionModeDescriptor],
+    current: Option<&str>,
     selected: &mut usize,
+    confirming: &mut Option<usize>,
+    key: KeyStroke,
     action: Option<Action>,
 ) -> ModalKeyOutcome {
+    if let Some(target_idx) = *confirming {
+        match action {
+            Some(Action::ModalCancel) => {
+                *confirming = None;
+                return ModalKeyOutcome::None;
+            }
+            Some(Action::ModalConfirm) => {
+                return match modes.get(target_idx) {
+                    Some(mode) => {
+                        ModalKeyOutcome::CloseWith(Effect::SetPermissionMode(mode.clone()))
+                    }
+                    None => {
+                        *confirming = None;
+                        ModalKeyOutcome::None
+                    }
+                };
+            }
+            _ => {}
+        }
+        if let Some(ch) = plain_char(key) {
+            match ch.to_ascii_lowercase() {
+                'y' => {
+                    return match modes.get(target_idx) {
+                        Some(mode) => {
+                            ModalKeyOutcome::CloseWith(Effect::SetPermissionMode(mode.clone()))
+                        }
+                        None => {
+                            *confirming = None;
+                            ModalKeyOutcome::None
+                        }
+                    };
+                }
+                'n' => {
+                    *confirming = None;
+                    return ModalKeyOutcome::None;
+                }
+                _ => {}
+            }
+        }
+        return ModalKeyOutcome::None;
+    }
+
+    let activate = |idx: usize, confirming: &mut Option<usize>| -> ModalKeyOutcome {
+        let Some(mode) = modes.get(idx) else {
+            return ModalKeyOutcome::None;
+        };
+        let descriptor = descriptors.iter().find(|d| d.id == *mode);
+        if descriptor.is_some_and(|d| d.disabled_reason.is_some()) {
+            return ModalKeyOutcome::None;
+        }
+        let is_high_risk = descriptor.is_some_and(|d| d.risk == Some(PermissionModeRisk::High));
+        if is_high_risk && current != Some(mode.as_str()) {
+            *confirming = Some(idx);
+            return ModalKeyOutcome::None;
+        }
+        ModalKeyOutcome::CloseWith(Effect::SetPermissionMode(mode.clone()))
+    };
+
+    if let Some(ch) = plain_char(key)
+        && let Some(digit) = ch.to_digit(10)
+        && (1..=9).contains(&digit)
+    {
+        let idx = (digit - 1) as usize;
+        if idx < modes.len() {
+            *selected = idx;
+            return activate(idx, confirming);
+        }
+    }
+
     match action {
         Some(Action::ModalCancel) => ModalKeyOutcome::Close,
         Some(Action::ModalUp) => {
@@ -737,10 +823,7 @@ fn permission_mode_key(
             *selected = move_selection(*selected, 1, modes.len());
             ModalKeyOutcome::None
         }
-        Some(Action::ModalConfirm) => match modes.get(*selected) {
-            Some(mode) => ModalKeyOutcome::CloseWith(Effect::SetPermissionMode(mode.clone())),
-            None => ModalKeyOutcome::None,
-        },
+        Some(Action::ModalConfirm) => activate(*selected, confirming),
         _ => ModalKeyOutcome::None,
     }
 }

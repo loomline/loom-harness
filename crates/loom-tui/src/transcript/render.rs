@@ -34,8 +34,10 @@ struct ToolFields<'a> {
 }
 
 /// Render one cell's kind into styled lines fitting `width`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_cell(
     kind: &mut CellKind,
+    finalized: bool,
     width: usize,
     theme: &Theme,
     options: RenderOptions,
@@ -45,9 +47,15 @@ pub(crate) fn render_cell(
 ) -> Vec<Line<'static>> {
     match kind {
         CellKind::User { text, attachments } => render_user(text, attachments, width, theme),
-        CellKind::Assistant { parts, markdown } => {
-            render_assistant(parts, markdown, width, theme, options, markdown_transforms)
-        }
+        CellKind::Assistant { parts, markdown } => render_assistant(
+            parts,
+            finalized,
+            markdown,
+            width,
+            theme,
+            options,
+            markdown_transforms,
+        ),
         CellKind::Tool {
             name,
             arguments,
@@ -589,6 +597,7 @@ fn render_user(
 
 fn render_assistant(
     parts: &[AssistantPart],
+    finalized: bool,
     markdown: &mut MarkdownCache,
     width: usize,
     theme: &Theme,
@@ -607,21 +616,31 @@ fn render_assistant(
                 }
             }
             AssistantPart::Thinking(thinking) => {
-                if !options.thinking_visible {
+                let cleaned = sanitize_text(thinking);
+                if cleaned.trim().is_empty() {
                     Vec::new()
-                } else {
-                    let cleaned = sanitize_text(thinking);
-                    if cleaned.trim().is_empty() {
-                        Vec::new()
+                } else if !options.thinking_visible {
+                    let chars = cleaned.chars().count();
+                    let label = if finalized {
+                        format!("Thought ({chars} chars) · Ctrl+T")
                     } else {
-                        emit_prefixed(
-                            vec![Span::styled(cleaned, theme.thinking)],
-                            "▸ ",
-                            "  ",
-                            theme.thinking,
-                            width,
-                        )
-                    }
+                        format!("Thinking… ({chars} chars) · Ctrl+T")
+                    };
+                    emit_prefixed(
+                        vec![Span::styled(label, theme.dim)],
+                        "▸ ",
+                        "  ",
+                        theme.dim,
+                        width,
+                    )
+                } else {
+                    emit_prefixed(
+                        vec![Span::styled(cleaned, theme.thinking)],
+                        "▸ ",
+                        "  ",
+                        theme.thinking,
+                        width,
+                    )
                 }
             }
         };

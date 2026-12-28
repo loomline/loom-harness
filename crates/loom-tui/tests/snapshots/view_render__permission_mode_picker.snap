@@ -1,16 +1,17 @@
 ---
 source: crates/loom-tui/tests/view_render.rs
+assertion_line: 441
 expression: text
 ---
 
 
 
 
-  ┌Permission mode───────────────────────────────────────────────────────────┐
-  │ * default                                                                │
-  │   accept-edits                                                           │
-  │   bypass                                                                 │
-  │   dont-ask                                                               │
-  │ ↑/↓ select · Enter confirm · Esc close                                   │
-  └──────────────────────────────────────────────────────────────────────────┘
+             ┌Permission mode────────────────────────────────────┐
+             │ * default                                         │
+             │   accept-edits                                    │
+             │   bypass                                          │
+             │   dont-ask                                        │
+             │ ↑/↓ select · 1-9 jump · Enter confirm · Esc close │
+             └───────────────────────────────────────────────────┘
 demo · claude-sonnet · default · thinking: off          ctx 100/1k 10% · $0.0123

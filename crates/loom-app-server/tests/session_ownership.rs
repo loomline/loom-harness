@@ -189,6 +189,8 @@ impl TestHarness {
                 cache_read_per_million: Some(0.3),
                 cache_write_per_million: Some(3.75),
             }),
+            base_url_override: None,
+            context_window_overridden: None,
         }];
         Arc::new(move |request: BackendRequest| {
             factory_calls.fetch_add(1, Ordering::SeqCst);

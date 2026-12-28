@@ -105,6 +105,8 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
         SlashCommand::builtin("display", "Show or switch the terminal display mode"),
         SlashCommand::builtin("keymap", "Show effective keybindings"),
         SlashCommand::builtin("vim", "Toggle Vim modal editing or set on/off"),
+        SlashCommand::builtin("verbose", "Toggle compact/verbose view (thinking & tools)"),
+        SlashCommand::builtin("reveal", "Set streaming reveal mode (smooth|instant)"),
         SlashCommand::builtin("help", "Show keybindings and help"),
         SlashCommand::builtin("quit", "Exit the application"),
     ]

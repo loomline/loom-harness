@@ -350,6 +350,8 @@ pub fn model(id: &str, provider: &str) -> ModelSummary {
         max_output_tokens: 8_192,
         capabilities: None,
         pricing: None,
+        base_url_override: None,
+        context_window_overridden: None,
     }
 }
 
