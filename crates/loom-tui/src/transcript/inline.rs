@@ -32,6 +32,11 @@ impl Transcript {
         )
     }
 
+    /// Record how many leading cells have been committed to inline scrollback.
+    pub(crate) fn set_committed_cell_count(&mut self, count: usize) {
+        self.committed_cell_count = count.min(self.cells.len());
+    }
+
     /// Consume the finalized prefix starting at `from_cell`, tagging each row
     /// with whether it belongs to a user prompt cell (for OSC 133 markers).
     pub fn commit_finalized_lines_marked(
@@ -42,6 +47,7 @@ impl Transcript {
         theme: &Theme,
         options: RenderOptions,
     ) -> (Vec<(Line<'static>, bool)>, usize, bool) {
+        self.last_render_theme = *theme;
         let width = width.max(1);
         let len = self.cells.len();
         let mut next = from_cell.min(len);
@@ -78,6 +84,7 @@ impl Transcript {
             }
             next += 1;
         }
+        self.committed_cell_count = self.committed_cell_count.max(next);
         (rows, next, content)
     }
 
@@ -96,6 +103,7 @@ impl Transcript {
         let width = width.max(1);
         let len = self.cells.len();
         let start = from_cell.min(len);
+        self.last_render_theme = *theme;
         let mut total = 0usize;
         let mut any = has_previous_content;
         let spinner_tick = self.spinner_tick;
@@ -147,6 +155,7 @@ impl Transcript {
         let width = width.max(1);
         let len = self.cells.len();
         let start = from_cell.min(len);
+        self.last_render_theme = *theme;
         let spinner_tick = self.spinner_tick;
         let cell_options: Vec<RenderOptions> = self.cells[start..]
             .iter()

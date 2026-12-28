@@ -119,6 +119,29 @@ fn narrow_markdown_table_transposes_into_key_value_blocks() {
 }
 
 #[test]
+fn narrow_header_only_markdown_table_does_not_duplicate_headers() {
+    let theme = Theme::dark();
+    let md = "| ColA | ColB | ColC |\n| --- | --- | --- |";
+    let lines = render_markdown(md, 16, &theme);
+    let rendered = lines
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("ColA"), "{rendered}");
+    assert!(rendered.contains("ColB"), "{rendered}");
+    assert!(rendered.contains("ColC"), "{rendered}");
+    assert!(!rendered.contains("ColA: ColA"), "{rendered}");
+    assert!(!rendered.contains("ColB: ColB"), "{rendered}");
+    assert!(!rendered.contains("ColC: ColC"), "{rendered}");
+}
+
+#[test]
 fn expanded_thinking_renders_markdown_styled_as_thinking() {
     let theme = Theme::dark();
     let snapshot = snapshot_with(vec![entry(

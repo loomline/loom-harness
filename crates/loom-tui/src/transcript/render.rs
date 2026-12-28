@@ -528,6 +528,7 @@ impl Transcript {
         options: RenderOptions,
     ) -> Vec<TranscriptRow> {
         let width = width.max(1);
+        self.last_render_theme = *theme;
         let use_lazy = self.cells.len() > LAZY_RENDER_THRESHOLD;
         let (total, start, end, win_start, win_end) = if use_lazy {
             self.prepare_lazy_viewport(width, height, theme, options)
@@ -720,6 +721,77 @@ impl Transcript {
         (total, spans)
     }
 
+    /// Ensure every cell in the half-open index range `start_idx..end_idx` has
+    /// cached rendered lines for `(width, theme, options)`.
+    ///
+    /// Indices are clamped to the current cell list length. Unlike
+    /// [`Self::render_rows`], this does not evict other cached cells, so
+    /// callers copying across evicted/offscreen cells can hydrate the entire
+    /// selection range before extracting text.
+    pub fn ensure_cell_range(
+        &mut self,
+        start_idx: usize,
+        end_idx: usize,
+        width: u16,
+        theme: &Theme,
+        options: RenderOptions,
+    ) {
+        let len = self.cells.len();
+        let end = end_idx.min(len);
+        let start = start_idx.min(end);
+        let width = usize::from(width.max(1));
+        for idx in start..end {
+            self.ensure_cell_at(idx, width, theme, options);
+        }
+    }
+
+    /// Ensure all cells spanned by `selection` are cached at the last rendered
+    /// width and theme so text extraction never drops evicted/uncached cells.
+    pub(crate) fn ensure_selection_cells(
+        &mut self,
+        selection: &crate::selection::TranscriptSelection,
+        fallback_width: usize,
+        options: RenderOptions,
+    ) {
+        let Some((start, end)) = selection.ordered(self) else {
+            return;
+        };
+        let Some(start_idx) = self.cells.iter().position(|c| c.id() == start.cell_id) else {
+            return;
+        };
+        let Some(end_idx) = self.cells.iter().position(|c| c.id() == end.cell_id) else {
+            return;
+        };
+        let width = if self.viewport.width > 0 {
+            self.viewport.width
+        } else {
+            fallback_width.max(1)
+        }
+        .min(usize::from(u16::MAX)) as u16;
+        let theme = self.last_render_theme;
+        self.ensure_cell_range(start_idx, end_idx + 1, width, &theme, options);
+    }
+
+    /// Ensure a single cell at `index` is cached at the last rendered width and
+    /// theme (used when keyboard select mode steps onto an evicted cell).
+    pub(crate) fn ensure_cell_for_select(
+        &mut self,
+        index: usize,
+        fallback_width: usize,
+        options: RenderOptions,
+    ) {
+        if index >= self.cells.len() {
+            return;
+        }
+        let width = if self.viewport.width > 0 {
+            self.viewport.width
+        } else {
+            fallback_width.max(1)
+        };
+        let theme = self.last_render_theme;
+        self.ensure_cell_at(index, width, &theme, options);
+    }
+
     fn ensure_cell_at(
         &mut self,
         index: usize,
@@ -756,35 +828,38 @@ impl Transcript {
     ) -> (usize, usize, usize, usize, usize) {
         let buffer = height.max(1).saturating_mul(VIEWPORT_BUFFER_SCREENS);
 
-        if let Some(target_id) = self.pending_scroll.as_ref().map(|t| t.cell_id)
+        let pending_target = if let Some(target_id) =
+            self.pending_scroll.as_ref().map(|t| t.cell_id)
             && let Some(target_idx) = self.cells.iter().position(|c| c.id() == target_id)
         {
             self.ensure_cell_at(target_idx, width, theme, options);
+            let target = self.pending_scroll.take().expect("checked above");
             let (total, spans) = self.compute_cell_spans();
-            if let Some(target) = self.pending_scroll.take() {
-                let (cell_start, cell_end) = spans[target_idx];
-                if cell_end > cell_start {
-                    let row =
-                        cell_start + target.resolve_line(self.cells[target_idx].cached_lines());
-                    let resolved = if target.before {
-                        row.saturating_sub(1)
-                    } else {
-                        row
-                    };
-                    self.follow = false;
-                    let clamped_h = height.max(1);
-                    let max_top = total.saturating_sub(clamped_h);
-                    let desired = if target.center {
-                        resolved.saturating_sub(clamped_h.saturating_sub(1) / 2)
-                    } else {
-                        resolved
-                    };
-                    self.top = desired.min(max_top);
-                }
+            let (cell_start, cell_end) = spans[target_idx];
+            if cell_end > cell_start {
+                let row = cell_start + target.resolve_line(self.cells[target_idx].cached_lines());
+                let resolved = if target.before {
+                    row.saturating_sub(1)
+                } else {
+                    row
+                };
+                self.follow = false;
+                let clamped_h = height.max(1);
+                let max_top = total.saturating_sub(clamped_h);
+                let desired = if target.center {
+                    resolved.saturating_sub(clamped_h.saturating_sub(1) / 2)
+                } else {
+                    resolved
+                };
+                self.top = desired.min(max_top);
+                Some((target_idx, target))
+            } else {
+                None
             }
         } else {
             self.pending_scroll = None;
-        }
+            None
+        };
 
         if self.follow {
             let need = height.saturating_add(buffer);
@@ -820,6 +895,8 @@ impl Transcript {
 
         // Non-follow mode: render the active window + buffer and converge if
         // height updates shifted the visible range onto an uncached cell.
+        // Whenever a cell strictly above `start` changes height, adjust
+        // `self.top` by the delta so the visible anchor does not jump.
         let mut final_win_start = 0usize;
         let mut final_win_end = 0usize;
         for _ in 0..3 {
@@ -830,15 +907,43 @@ impl Transcript {
             let win_start = start.saturating_sub(buffer);
             let win_end = end.saturating_add(buffer);
             let mut updated_any = false;
+            let mut top_delta = 0isize;
             for (idx, &(cs, ce)) in spans.iter().enumerate() {
                 if ce > cs && cs < win_end && ce > win_start {
                     let prev_h = ce - cs;
-                    if self.ensure_cell_at(idx, width, theme, options)
-                        && self.cells[idx].cached_lines().len() != prev_h
-                    {
-                        updated_any = true;
+                    if self.ensure_cell_at(idx, width, theme, options) {
+                        let new_h = self.cells[idx].cached_lines().len();
+                        if new_h != prev_h {
+                            updated_any = true;
+                            if ce <= start {
+                                top_delta += new_h as isize - prev_h as isize;
+                            }
+                        }
                     }
                 }
+            }
+            if let Some((target_idx, ref target)) = pending_target {
+                let (total, spans) = self.compute_cell_spans();
+                let (cell_start, cell_end) = spans[target_idx];
+                if cell_end > cell_start {
+                    let row =
+                        cell_start + target.resolve_line(self.cells[target_idx].cached_lines());
+                    let resolved = if target.before {
+                        row.saturating_sub(1)
+                    } else {
+                        row
+                    };
+                    let clamped_h = height.max(1);
+                    let max_top = total.saturating_sub(clamped_h);
+                    let desired = if target.center {
+                        resolved.saturating_sub(clamped_h.saturating_sub(1) / 2)
+                    } else {
+                        resolved
+                    };
+                    self.top = desired.min(max_top);
+                }
+            } else if top_delta != 0 {
+                self.top = (start as isize + top_delta).max(0) as usize;
             }
             final_win_start = win_start;
             final_win_end = win_end;
@@ -846,25 +951,31 @@ impl Transcript {
                 break;
             }
         }
-        let (total, spans) = self.compute_cell_spans();
-        let max_top = total.saturating_sub(height);
-        let start = self.top.min(max_top);
-        let end = start.saturating_add(height).min(total);
-        // Ensure every cell intersecting the final visible viewport is fresh.
-        let mut ensured_final = false;
-        for (idx, &(cs, ce)) in spans.iter().enumerate() {
-            if ce > cs && cs < end && ce > start {
-                ensured_final |= self.ensure_cell_at(idx, width, theme, options);
-            }
-        }
-        let (final_total, final_start, final_end) = if ensured_final {
-            let (total, _) = self.compute_cell_spans();
+        // Loop until every cell intersecting `[final_start, final_end)` is
+        // cached so `render_rows` never observes empty `cached_lines()`.
+        let (final_total, final_start, final_end) = loop {
+            let (total, spans) = self.compute_cell_spans();
             let max_top = total.saturating_sub(height);
             let start = self.top.min(max_top);
             let end = start.saturating_add(height).min(total);
-            (total, start, end)
-        } else {
-            (total, start, end)
+            let mut ensured_any = false;
+            let mut top_delta = 0isize;
+            for (idx, &(cs, ce)) in spans.iter().enumerate() {
+                if ce > cs && cs < end && ce > start {
+                    let prev_h = ce - cs;
+                    if self.ensure_cell_at(idx, width, theme, options) {
+                        ensured_any = true;
+                        let new_h = self.cells[idx].cached_lines().len();
+                        if ce <= start && new_h != prev_h {
+                            top_delta += new_h as isize - prev_h as isize;
+                        }
+                    }
+                }
+            }
+            if !ensured_any {
+                break (total, start, end);
+            }
+            self.top = (start as isize + top_delta).max(0) as usize;
         };
         self.top = final_start;
         self.viewport = super::Viewport {

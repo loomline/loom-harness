@@ -3,7 +3,15 @@
 //! Uses lightweight platform commands rather than native clipboard crates, and
 //! stays replaceable or disableable through [`crate::RunOptions`].
 
+use std::io::Read;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::path::Path;
+
 use loom_app_client::MAX_ATTACHMENT_BYTES;
+
+/// Upper bound on clipboard metadata command output (e.g. MIME target lists).
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const MAX_METADATA_BYTES: usize = 64 * 1024;
 
 /// Image payload read from the host clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,93 +59,207 @@ fn validate_image_bytes(bytes: Vec<u8>) -> Result<Option<ClipboardImage>, String
     }))
 }
 
+fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn read_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    read_bounded(file, max_bytes)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn run_command_bounded(
+    cmd: &mut std::process::Command,
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let bytes = read_bounded(stdout, max_bytes)?;
+    if bytes.len() > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Some(bytes));
+    }
+    let status = child.wait()?;
+    if status.success() {
+        Ok(Some(bytes))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+struct PrivateTempFile {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+impl PrivateTempFile {
+    fn create(filename: &str) -> std::io::Result<Self> {
+        use std::fs::{DirBuilder, OpenOptions};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+
+        let mut last_err = None;
+        for _ in 0..32 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = base.join(format!("loom-tui-clipboard-{pid}-{nanos:x}-{seq}"));
+            let mut dir_builder = DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                dir_builder.mode(0o700);
+            }
+            match dir_builder.create(&dir) {
+                Ok(()) => {
+                    let path = dir.join(filename);
+                    let mut opts = OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    match opts.open(&path) {
+                        Ok(_file) => return Ok(Self { dir, path }),
+                        Err(err) => {
+                            let _ = std::fs::remove_dir(&dir);
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to create private temporary directory",
+            )
+        }))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+impl Drop for PrivateTempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn read_system_clipboard_image() -> Result<Option<ClipboardImage>, String> {
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    if let Ok(output) = Command::new("pngpaste").arg("-").output()
-        && output.status.success()
-        && !output.stdout.is_empty()
+    if let Ok(Some(bytes)) =
+        run_command_bounded(Command::new("pngpaste").arg("-"), MAX_ATTACHMENT_BYTES)
+        && !bytes.is_empty()
     {
-        return validate_image_bytes(output.stdout);
+        return validate_image_bytes(bytes);
     }
 
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!(
-        "loom-tui-clipboard-{}-{id}.png",
-        std::process::id()
-    ));
-    let path_str = tmp
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    let script = format!(
-        "try\n\
-         set pngData to the clipboard as «class PNGf»\n\
-         set targetFile to open for access (POSIX file \"{path_str}\") with write permission\n\
-         set eof targetFile to 0\n\
-         write pngData to targetFile\n\
-         close access targetFile\n\
-         return \"ok\"\n\
-         on error\n\
-         try\n\
-         close access (POSIX file \"{path_str}\")\n\
-         end try\n\
-         return \"empty\"\n\
-         end try"
-    );
-    let output = Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .output()
-        .map_err(|error| format!("failed to run osascript: {error}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() || stdout.trim() != "ok" {
-        let _ = std::fs::remove_file(&tmp);
+    let tmp = PrivateTempFile::create("clipboard.png")
+        .map_err(|error| format!("failed to create temporary clipboard file: {error}"))?;
+    let script = "on run argv\n\
+                  set outPath to item 1 of argv\n\
+                  try\n\
+                  set pngData to the clipboard as «class PNGf»\n\
+                  set targetFile to open for access (POSIX file outPath) with write permission\n\
+                  set eof targetFile to 0\n\
+                  write pngData to targetFile\n\
+                  close access targetFile\n\
+                  return \"ok\"\n\
+                  on error\n\
+                  try\n\
+                  close access (POSIX file outPath)\n\
+                  end try\n\
+                  return \"empty\"\n\
+                  end try\n\
+                  end run";
+    let Some(stdout) = run_command_bounded(
+        Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .arg("--")
+            .arg(tmp.path()),
+        MAX_METADATA_BYTES,
+    )
+    .map_err(|error| format!("failed to run osascript: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let status_text = String::from_utf8_lossy(&stdout);
+    if status_text.trim() != "ok" {
         return Ok(None);
     }
-    let bytes = std::fs::read(&tmp)
-        .map_err(|error| format!("failed to read temporary clipboard image: {error}"));
-    let _ = std::fs::remove_file(&tmp);
-    validate_image_bytes(bytes?)
+    let bytes = read_file_bounded(tmp.path(), MAX_ATTACHMENT_BYTES)
+        .map_err(|error| format!("failed to read temporary clipboard image: {error}"))?;
+    validate_image_bytes(bytes)
 }
 
 #[cfg(target_os = "linux")]
 fn read_system_clipboard_image() -> Result<Option<ClipboardImage>, String> {
     use std::process::Command;
 
-    if let Ok(types) = Command::new("wl-paste").arg("--list-types").output()
-        && types.status.success()
-    {
-        let list = String::from_utf8_lossy(&types.stdout);
+    if let Ok(Some(types)) = run_command_bounded(
+        Command::new("wl-paste").arg("--list-types"),
+        MAX_METADATA_BYTES,
+    ) {
+        let list = String::from_utf8_lossy(&types);
         if list.lines().any(|line| line.trim() == "image/png") {
-            let data = Command::new("wl-paste")
-                .args(["--no-newline", "--type", "image/png"])
-                .output()
-                .map_err(|error| format!("failed to run wl-paste: {error}"))?;
-            if data.status.success() {
-                return validate_image_bytes(data.stdout);
+            let data = run_command_bounded(
+                Command::new("wl-paste").args(["--no-newline", "--type", "image/png"]),
+                MAX_ATTACHMENT_BYTES,
+            )
+            .map_err(|error| format!("failed to run wl-paste: {error}"))?;
+            if let Some(bytes) = data {
+                return validate_image_bytes(bytes);
             }
         }
         return Ok(None);
     }
 
-    if let Ok(targets) = Command::new("xclip")
-        .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
-        .output()
-        && targets.status.success()
-    {
-        let list = String::from_utf8_lossy(&targets.stdout);
+    if let Ok(Some(targets)) = run_command_bounded(
+        Command::new("xclip").args(["-selection", "clipboard", "-t", "TARGETS", "-o"]),
+        MAX_METADATA_BYTES,
+    ) {
+        let list = String::from_utf8_lossy(&targets);
         if list.lines().any(|line| line.trim() == "image/png") {
-            let data = Command::new("xclip")
-                .args(["-selection", "clipboard", "-t", "image/png", "-o"])
-                .output()
-                .map_err(|error| format!("failed to run xclip: {error}"))?;
-            if data.status.success() {
-                return validate_image_bytes(data.stdout);
+            let data = run_command_bounded(
+                Command::new("xclip").args(["-selection", "clipboard", "-t", "image/png", "-o"]),
+                MAX_ATTACHMENT_BYTES,
+            )
+            .map_err(|error| format!("failed to run xclip: {error}"))?;
+            if let Some(bytes) = data {
+                return validate_image_bytes(bytes);
             }
         }
     }
@@ -148,36 +270,32 @@ fn read_system_clipboard_image() -> Result<Option<ClipboardImage>, String> {
 #[cfg(target_os = "windows")]
 fn read_system_clipboard_image() -> Result<Option<ClipboardImage>, String> {
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!(
-        "loom-tui-clipboard-{}-{id}.png",
-        std::process::id()
-    ));
-    let escaped = tmp.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; \
-         if ([System.Windows.Forms.Clipboard]::ContainsImage()) {{ \
-           $img = [System.Windows.Forms.Clipboard]::GetImage(); \
-           $img.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png); \
-           Write-Output 'ok' \
-         }} else {{ Write-Output 'empty' }}"
-    );
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .output()
-        .map_err(|error| format!("failed to run powershell: {error}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() || stdout.trim() != "ok" {
-        let _ = std::fs::remove_file(&tmp);
+    let tmp = PrivateTempFile::create("clipboard.png")
+        .map_err(|error| format!("failed to create temporary clipboard file: {error}"))?;
+    let script = "Add-Type -AssemblyName System.Windows.Forms; \
+                  if ([System.Windows.Forms.Clipboard]::ContainsImage()) { \
+                    $img = [System.Windows.Forms.Clipboard]::GetImage(); \
+                    $img.Save($env:LOOM_CLIPBOARD_PATH, [System.Drawing.Imaging.ImageFormat]::Png); \
+                    Write-Output 'ok' \
+                  } else { Write-Output 'empty' }";
+    let Some(stdout) = run_command_bounded(
+        Command::new("powershell")
+            .env("LOOM_CLIPBOARD_PATH", tmp.path())
+            .args(["-NoProfile", "-Command", script]),
+        MAX_METADATA_BYTES,
+    )
+    .map_err(|error| format!("failed to run powershell: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let status_text = String::from_utf8_lossy(&stdout);
+    if status_text.trim() != "ok" {
         return Ok(None);
     }
-    let bytes = std::fs::read(&tmp)
-        .map_err(|error| format!("failed to read temporary clipboard image: {error}"));
-    let _ = std::fs::remove_file(&tmp);
-    validate_image_bytes(bytes?)
+    let bytes = read_file_bounded(tmp.path(), MAX_ATTACHMENT_BYTES)
+        .map_err(|error| format!("failed to read temporary clipboard image: {error}"))?;
+    validate_image_bytes(bytes)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -201,5 +319,41 @@ mod tests {
 
         let err = validate_image_bytes(vec![0u8; MAX_ATTACHMENT_BYTES + 1]).unwrap_err();
         assert!(err.contains("exceeds maximum size"));
+    }
+
+    #[test]
+    fn read_bounded_caps_input_at_limit_plus_one() {
+        let oversized = vec![0x42u8; 256];
+        let bounded = read_bounded(oversized.as_slice(), 64).unwrap();
+        assert_eq!(bounded.len(), 65);
+
+        let exact = vec![0x42u8; 64];
+        let read_exact = read_bounded(exact.as_slice(), 64).unwrap();
+        assert_eq!(read_exact.len(), 64);
+
+        let small = vec![1u8, 2, 3];
+        assert_eq!(read_bounded(small.as_slice(), 64).unwrap(), small);
+    }
+
+    #[test]
+    fn private_temp_file_uses_private_permissions_and_cleans_up_on_drop() {
+        let dir_path;
+        let file_path;
+        {
+            let tmp = PrivateTempFile::create("clipboard.png").expect("create private temp");
+            dir_path = tmp.dir.clone();
+            file_path = tmp.path().to_path_buf();
+            assert!(file_path.exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let dir_mode = std::fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777;
+                let file_mode = std::fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(dir_mode, 0o700, "temp dir mode was {dir_mode:#o}");
+                assert_eq!(file_mode, 0o600, "temp file mode was {file_mode:#o}");
+            }
+        }
+        assert!(!file_path.exists());
+        assert!(!dir_path.exists());
     }
 }

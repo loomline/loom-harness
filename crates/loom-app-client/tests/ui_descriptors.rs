@@ -122,7 +122,16 @@ async fn initialize_advertises_object_capabilities_for_slots_and_rich_resources(
         capabilities,
         json!({
             "extension_ui": {
-                "slots": ["status", "widget", "header", "footer", "toast", "render"],
+                "slots": [
+                    "status",
+                    "widget",
+                    "header",
+                    "footer",
+                    "toast",
+                    "above_editor",
+                    "below_editor",
+                    "render"
+                ],
                 "rich_ui": true,
                 "ui_resources": true
             }

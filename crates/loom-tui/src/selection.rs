@@ -386,35 +386,6 @@ fn classify_char(ch: char) -> u8 {
     }
 }
 
-/// One navigable transcript row for keyboard select mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DocumentRow {
-    pub(crate) cell_id: CellId,
-    pub(crate) line_index: usize,
-    pub(crate) char_len: usize,
-}
-
-/// Visible rendered rows in transcript order for keyboard navigation.
-pub(crate) fn document_rows(transcript: &Transcript) -> Vec<DocumentRow> {
-    let mut rows = Vec::new();
-    for cell in transcript.cells() {
-        for (line_index, line) in cell.cached_lines().iter().enumerate() {
-            rows.push(DocumentRow {
-                cell_id: cell.id(),
-                line_index,
-                char_len: line_char_len(line),
-            });
-        }
-    }
-    rows
-}
-
-/// Position of `point` within [`document_rows`] output.
-pub(crate) fn find_point_index(rows: &[DocumentRow], point: SelectionPoint) -> Option<usize> {
-    rows.iter()
-        .position(|row| row.cell_id == point.cell_id && row.line_index == point.line_index)
-}
-
 /// Selection char range `(from, to)` for a rendered row, if selected.
 pub(crate) fn row_selection_range(
     transcript: &Transcript,

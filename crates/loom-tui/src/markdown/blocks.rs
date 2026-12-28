@@ -154,34 +154,45 @@ pub(super) fn emit_table(
         // separated by dim rules instead of crushing columns vertically.
         let header_row = table.rows.iter().find(|row| row.header);
         let body_rows: Vec<&TableRow> = table.rows.iter().filter(|row| !row.header).collect();
-        let rows_to_emit: Vec<&TableRow> = if body_rows.is_empty() {
-            table.rows.iter().collect()
-        } else {
-            body_rows
-        };
-        let rule_len = width.clamp(1, 24);
-        for (record_idx, row) in rows_to_emit.iter().enumerate() {
-            if record_idx > 0 {
-                out.push(
-                    Line::from(Span::styled(RULE_CHAR.repeat(rule_len), theme.dim))
-                        .style(theme.dim),
-                );
+        if body_rows.is_empty() {
+            for row in &table.rows {
+                for col in 0..cols {
+                    let mut spans = Vec::new();
+                    if let Some(cell) = row.cells.get(col)
+                        && !cell.is_empty()
+                    {
+                        spans.extend(cell.iter().cloned());
+                    } else {
+                        spans.push(Span::styled(format!("Column {}", col + 1), theme.accent));
+                    }
+                    out.extend(wrap_line(Line::from(spans), width));
+                }
             }
-            for col in 0..cols {
-                let mut spans = Vec::new();
-                if let Some(header) = header_row
-                    && let Some(hcell) = header.cells.get(col)
-                    && !hcell.is_empty()
-                {
-                    spans.extend(hcell.iter().cloned());
-                } else {
-                    spans.push(Span::styled(format!("Column {}", col + 1), theme.accent));
+        } else {
+            let rule_len = width.clamp(1, 24);
+            for (record_idx, row) in body_rows.iter().enumerate() {
+                if record_idx > 0 {
+                    out.push(
+                        Line::from(Span::styled(RULE_CHAR.repeat(rule_len), theme.dim))
+                            .style(theme.dim),
+                    );
                 }
-                spans.push(Span::styled(": ".to_string(), theme.dim));
-                if let Some(cell) = row.cells.get(col) {
-                    spans.extend(cell.iter().cloned());
+                for col in 0..cols {
+                    let mut spans = Vec::new();
+                    if let Some(header) = header_row
+                        && let Some(hcell) = header.cells.get(col)
+                        && !hcell.is_empty()
+                    {
+                        spans.extend(hcell.iter().cloned());
+                    } else {
+                        spans.push(Span::styled(format!("Column {}", col + 1), theme.accent));
+                    }
+                    spans.push(Span::styled(": ".to_string(), theme.dim));
+                    if let Some(cell) = row.cells.get(col) {
+                        spans.extend(cell.iter().cloned());
+                    }
+                    out.extend(wrap_line(Line::from(spans), width));
                 }
-                out.extend(wrap_line(Line::from(spans), width));
             }
         }
     } else {

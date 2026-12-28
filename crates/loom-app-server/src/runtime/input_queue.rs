@@ -138,6 +138,9 @@ impl RuntimeState {
     /// backend steer queue (consumed, claimed, or discarded). Returns `true`
     /// if any entry was removed.
     pub(crate) fn reconcile_queued_steers(&mut self) -> bool {
+        if self.active.is_none() {
+            return self.clear_tracked_steers();
+        }
         let Some(live_ids) = self
             .active
             .as_ref()

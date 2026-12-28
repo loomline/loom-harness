@@ -291,6 +291,7 @@ fn redact_pending_interaction(mut interaction: PendingInteraction) -> PendingInt
     interaction.source_label = None;
     interaction.reason = None;
     interaction.suggestions.clear();
+    interaction.scope_options.clear();
     interaction.argument_digest = None;
     interaction
 }
@@ -318,7 +319,6 @@ fn redact_suspension_request(request: SuspensionRequest) -> SuspensionRequest {
             operation_id,
             attempt,
             tool_name,
-            scope_options,
             remaining_timeout_ms,
             extension_id,
             extension_generation,
@@ -332,7 +332,7 @@ fn redact_suspension_request(request: SuspensionRequest) -> SuspensionRequest {
             argument_digest: String::new(),
             reason: REDACTED_CONTENT_PLACEHOLDER.to_string(),
             suggestions: Vec::new(),
-            scope_options,
+            scope_options: Vec::new(),
             remaining_timeout_ms,
             extension_id,
             extension_generation,

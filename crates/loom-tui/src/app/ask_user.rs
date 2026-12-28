@@ -357,16 +357,27 @@ fn wizard_key(
     width: usize,
 ) -> ModalKeyOutcome {
     let total = questions.len();
-    match action {
-        Some(Action::ModalPrev) => {
-            wiz.step = wiz.step.saturating_sub(1);
-            return ModalKeyOutcome::None;
+    let is_tab_key = matches!(
+        key.code,
+        crossterm::event::KeyCode::Tab | crossterm::event::KeyCode::BackTab
+    );
+    let browsing_options = wiz.is_review()
+        || wiz
+            .steps
+            .get(wiz.step)
+            .is_some_and(|step| step.selected_option.is_some());
+    if is_tab_key || browsing_options {
+        match action {
+            Some(Action::ModalPrev) => {
+                wiz.step = wiz.step.saturating_sub(1);
+                return ModalKeyOutcome::None;
+            }
+            Some(Action::ModalNext) => {
+                wiz.step = (wiz.step + 1).min(total);
+                return ModalKeyOutcome::None;
+            }
+            _ => {}
         }
-        Some(Action::ModalNext) => {
-            wiz.step = (wiz.step + 1).min(total);
-            return ModalKeyOutcome::None;
-        }
-        _ => {}
     }
 
     if wiz.is_review() {
@@ -465,6 +476,7 @@ fn wizard_key(
             return ModalKeyOutcome::None;
         }
         Some(Action::ModalUp | Action::ModalDown)
+        | Some(Action::ModalPrev | Action::ModalNext)
         | Some(Action::ModalTop | Action::ModalBottom)
         | Some(Action::ModalPageUp | Action::ModalPageDown) => {
             if step.composer.handle_edit_key(key, width) {

@@ -7,10 +7,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use crate::action::Action;
 use crate::input::{KeyStroke, MouseAction, MouseButton, MouseInput};
 use crate::keymap::Context;
-use crate::selection::{
-    DocumentRow, SelectionPoint, document_rows, extract_text, find_point_index, line_text,
-    step_grapheme, word_range,
-};
+use crate::selection::{SelectionPoint, extract_text, line_text, step_grapheme, word_range};
 use crate::transcript::Transcript;
 
 use super::dispatch::DispatchOutcome;
@@ -240,7 +237,7 @@ impl AppState {
         if self.select_mode.is_active() || !self.mouse_settings.copy_on_select {
             return Vec::new();
         }
-        let text = self.selection.text(&self.transcript);
+        let text = self.extract_selection_text();
         if text.is_empty() {
             Vec::new()
         } else {
@@ -326,11 +323,10 @@ impl AppState {
         if self.search.is_active() {
             return Vec::new();
         }
-        let cursor = self.transcript_view.first_point().or_else(|| {
-            document_rows(&self.transcript)
-                .first()
-                .map(|row| point_from_row(*row, 0))
-        });
+        let cursor = self
+            .transcript_view
+            .first_point()
+            .or_else(|| self.first_select_point());
         let Some(cursor) = cursor else {
             return Vec::new();
         };
@@ -346,6 +342,12 @@ impl AppState {
         effects
     }
 
+    pub(crate) fn extract_selection_text(&mut self) -> String {
+        self.transcript
+            .ensure_selection_cells(&self.selection, self.viewport_width, self.options);
+        extract_text(&self.transcript, &self.selection)
+    }
+
     pub(crate) fn copy_selection(&mut self) -> Vec<Effect> {
         if !self.has_fullscreen_transcript() {
             self.status_hint = Some(
@@ -354,7 +356,7 @@ impl AppState {
             );
             return Vec::new();
         }
-        let text = extract_text(&self.transcript, &self.selection);
+        let text = self.extract_selection_text();
         if text.is_empty() {
             return Vec::new();
         }
@@ -371,7 +373,7 @@ impl AppState {
             );
             return Vec::new();
         }
-        let text = extract_text(&self.transcript, &self.selection);
+        let text = self.extract_selection_text();
         if text.is_empty() {
             return Vec::new();
         }
@@ -396,7 +398,7 @@ impl AppState {
             .keymap
             .resolve(&[Context::Transcript, Context::Global], key);
         if matches!(action, Some(Action::ClearOrQuit)) && !self.selection.is_empty() {
-            let text = self.selection.text(&self.transcript);
+            let text = self.extract_selection_text();
             self.exit_select_mode();
             if !text.is_empty() {
                 self.disarm_quit();
@@ -530,52 +532,184 @@ impl AppState {
         }
     }
 
+    fn first_select_point(&mut self) -> Option<SelectionPoint> {
+        let len = self.transcript.cells().len();
+        for idx in 0..len {
+            self.transcript
+                .ensure_cell_for_select(idx, self.viewport_width, self.options);
+            let cell = &self.transcript.cells()[idx];
+            if !cell.cached_lines().is_empty() {
+                return Some(SelectionPoint {
+                    cell_id: cell.id(),
+                    line_index: 0,
+                    char_offset: 0,
+                });
+            }
+        }
+        None
+    }
+
+    fn last_select_point(&mut self) -> Option<SelectionPoint> {
+        let len = self.transcript.cells().len();
+        for idx in (0..len).rev() {
+            self.transcript
+                .ensure_cell_for_select(idx, self.viewport_width, self.options);
+            let cell = &self.transcript.cells()[idx];
+            let lines = cell.cached_lines();
+            if !lines.is_empty() {
+                let last = lines.len() - 1;
+                return Some(SelectionPoint {
+                    cell_id: cell.id(),
+                    line_index: last,
+                    char_offset: crate::selection::line_char_len(&lines[last]),
+                });
+            }
+        }
+        None
+    }
+
+    fn step_select_row(
+        &mut self,
+        from: SelectionPoint,
+        forward: bool,
+        steps: usize,
+    ) -> Option<(SelectionPoint, usize)> {
+        let len = self.transcript.cells().len();
+        let mut cell_idx = self
+            .transcript
+            .cells()
+            .iter()
+            .position(|c| c.id() == from.cell_id)?;
+        self.transcript
+            .ensure_cell_for_select(cell_idx, self.viewport_width, self.options);
+        let mut line_idx = from.line_index.min(
+            self.transcript.cells()[cell_idx]
+                .cached_lines()
+                .len()
+                .saturating_sub(1),
+        );
+        for _ in 0..steps {
+            if forward {
+                let lines_len = self.transcript.cells()[cell_idx].cached_lines().len();
+                if line_idx + 1 < lines_len {
+                    line_idx += 1;
+                } else {
+                    let mut found = None;
+                    for next in (cell_idx + 1)..len {
+                        self.transcript.ensure_cell_for_select(
+                            next,
+                            self.viewport_width,
+                            self.options,
+                        );
+                        if !self.transcript.cells()[next].cached_lines().is_empty() {
+                            found = Some(next);
+                            break;
+                        }
+                    }
+                    let Some(next_idx) = found else { break };
+                    cell_idx = next_idx;
+                    line_idx = 0;
+                }
+            } else if line_idx > 0 {
+                line_idx -= 1;
+            } else {
+                let mut found = None;
+                for prev in (0..cell_idx).rev() {
+                    self.transcript
+                        .ensure_cell_for_select(prev, self.viewport_width, self.options);
+                    let plen = self.transcript.cells()[prev].cached_lines().len();
+                    if plen > 0 {
+                        found = Some((prev, plen - 1));
+                        break;
+                    }
+                }
+                let Some((prev_idx, prev_line)) = found else {
+                    break;
+                };
+                cell_idx = prev_idx;
+                line_idx = prev_line;
+            }
+        }
+        let cell = &self.transcript.cells()[cell_idx];
+        let char_len = cell
+            .cached_lines()
+            .get(line_idx)
+            .map(crate::selection::line_char_len)
+            .unwrap_or(0);
+        Some((
+            SelectionPoint {
+                cell_id: cell.id(),
+                line_index: line_idx,
+                char_offset: 0,
+            },
+            char_len,
+        ))
+    }
+
     fn move_select_cursor(&mut self, motion: SelectMotion) {
-        let rows = document_rows(&self.transcript);
-        if rows.is_empty() {
+        let Some(cursor) = self
+            .select_mode
+            .cursor()
+            .or_else(|| self.first_select_point())
+        else {
             self.exit_select_mode();
             return;
-        }
-        let cursor = self.select_mode.cursor();
-        let current_index = cursor
-            .and_then(|point| find_point_index(&rows, point))
-            .unwrap_or(0);
-        let current_col = cursor.map(|point| point.char_offset).unwrap_or(0);
+        };
+        let current_col = cursor.char_offset;
         let page = self.page_rows().max(1);
-        let (index, col) = match motion {
-            SelectMotion::Up => (
-                current_index.saturating_sub(1),
-                current_col.min(rows[current_index.saturating_sub(1)].char_len),
-            ),
-            SelectMotion::Down => {
-                let next = (current_index + 1).min(rows.len() - 1);
-                (next, current_col.min(rows[next].char_len))
+        let point = match motion {
+            SelectMotion::Up
+            | SelectMotion::PageUp
+            | SelectMotion::Down
+            | SelectMotion::PageDown => {
+                let forward = matches!(motion, SelectMotion::Down | SelectMotion::PageDown);
+                let steps = if matches!(motion, SelectMotion::PageUp | SelectMotion::PageDown) {
+                    page
+                } else {
+                    1
+                };
+                let Some((dest, char_len)) = self.step_select_row(cursor, forward, steps) else {
+                    self.exit_select_mode();
+                    return;
+                };
+                SelectionPoint {
+                    char_offset: current_col.min(char_len),
+                    ..dest
+                }
             }
-            SelectMotion::PageUp => {
-                let next = current_index.saturating_sub(page);
-                (next, current_col.min(rows[next].char_len))
-            }
-            SelectMotion::PageDown => {
-                let next = (current_index + page).min(rows.len() - 1);
-                (next, current_col.min(rows[next].char_len))
-            }
-            SelectMotion::Top => (0, 0),
-            SelectMotion::Bottom => {
-                let last = rows.len() - 1;
-                (last, rows[last].char_len)
-            }
-            SelectMotion::Left => {
-                let text = row_text(&self.transcript, &rows[current_index]);
-                let offset = step_grapheme(&text, current_col, false);
-                (current_index, offset)
-            }
-            SelectMotion::Right => {
-                let text = row_text(&self.transcript, &rows[current_index]);
-                let offset = step_grapheme(&text, current_col, true);
-                (current_index, offset)
+            SelectMotion::Top => match self.first_select_point() {
+                Some(p) => p,
+                None => {
+                    self.exit_select_mode();
+                    return;
+                }
+            },
+            SelectMotion::Bottom => match self.last_select_point() {
+                Some(p) => p,
+                None => {
+                    self.exit_select_mode();
+                    return;
+                }
+            },
+            SelectMotion::Left | SelectMotion::Right => {
+                if let Some(idx) = self
+                    .transcript
+                    .cells()
+                    .iter()
+                    .position(|c| c.id() == cursor.cell_id)
+                {
+                    self.transcript
+                        .ensure_cell_for_select(idx, self.viewport_width, self.options);
+                }
+                let text = point_line_text(&self.transcript, cursor).unwrap_or_default();
+                let offset =
+                    step_grapheme(&text, current_col, matches!(motion, SelectMotion::Right));
+                SelectionPoint {
+                    char_offset: offset,
+                    ..cursor
+                }
             }
         };
-        let point = point_from_row(rows[index], col);
         self.select_mode.move_cursor(Some(point));
         self.sync_select_selection();
         if !self.transcript_view.contains_point(point) {
@@ -700,28 +834,12 @@ fn plain_escape(key: KeyStroke) -> bool {
     key.code == KeyCode::Esc && key.modifiers == KeyModifiers::NONE
 }
 
-fn point_from_row(row: DocumentRow, char_offset: usize) -> SelectionPoint {
-    SelectionPoint {
-        cell_id: row.cell_id,
-        line_index: row.line_index,
-        char_offset,
-    }
-}
-
 fn point_line_text(transcript: &Transcript, point: SelectionPoint) -> Option<String> {
     transcript
         .cell(point.cell_id)?
         .cached_lines()
         .get(point.line_index)
         .map(line_text)
-}
-
-fn row_text(transcript: &Transcript, row: &DocumentRow) -> String {
-    transcript
-        .cell(row.cell_id)
-        .and_then(|cell| cell.cached_lines().get(row.line_index))
-        .map(line_text)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

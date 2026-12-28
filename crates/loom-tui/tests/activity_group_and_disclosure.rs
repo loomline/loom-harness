@@ -543,3 +543,120 @@ fn per_block_disclosure_via_click_select_keys_alt_e_and_global_clear() {
         Some(false)
     );
 }
+
+#[test]
+fn inline_commit_boundary_prevents_coalescing_or_popping_committed_cells() {
+    let theme = Theme::dark();
+    let options = RenderOptions::default();
+    let mut transcript = Transcript::new().with_tool_renderers(lookup_registry());
+
+    // Finalized tool cell committed to inline scrollback.
+    transcript.apply_event(&SessionEvent::ToolStart {
+        tool_call_id: "c1".into(),
+        tool_name: "query_db".into(),
+        arguments: json!({"table": "users"}),
+    });
+    transcript.apply_event(&SessionEvent::ToolEnd {
+        tool_call_id: "c1".into(),
+        tool_name: "query_db".into(),
+        result: ToolResult::text("rows-1"),
+        is_error: false,
+        error: None,
+        duration_ms: Some(10),
+        truncated: None,
+    });
+    let (_, next, content) = transcript.commit_finalized_lines(0, false, 80, &theme, options);
+    assert_eq!(next, 1);
+    assert!(content);
+    let committed_id = transcript.cells()[0].id();
+
+    // A subsequent matching tool call must NOT coalesce into the committed cell.
+    transcript.apply_event(&SessionEvent::ToolStart {
+        tool_call_id: "c2".into(),
+        tool_name: "fetch_record".into(),
+        arguments: json!({"id": "ord-1"}),
+    });
+    assert_eq!(transcript.cells().len(), 2);
+    assert_eq!(transcript.cells()[0].id(), committed_id);
+    assert!(matches!(
+        transcript.cells()[0].kind(),
+        CellKind::Tool { .. }
+    ));
+    assert!(matches!(
+        transcript.cells()[1].kind(),
+        CellKind::Tool { .. }
+    ));
+
+    // Commit the second tool cell and an intervening finalized thinking-only assistant cell.
+    transcript.apply_event(&SessionEvent::ToolEnd {
+        tool_call_id: "c2".into(),
+        tool_name: "fetch_record".into(),
+        result: ToolResult::text("rows-2"),
+        is_error: false,
+        error: None,
+        duration_ms: Some(10),
+        truncated: None,
+    });
+    transcript.apply_event(&SessionEvent::MessageEnd {
+        message_id: "m-think".into(),
+        message: Message::new(
+            loom_app_client::Role::Assistant,
+            vec![ContentBlock::Thinking {
+                thinking: "already committed thought".into(),
+                signature: None,
+            }],
+        ),
+        context: None,
+    });
+    let (_, next2, _) = transcript.commit_finalized_lines(next, content, 80, &theme, options);
+    assert_eq!(next2, 3);
+    let committed_think_id = transcript.cells()[2].id();
+
+    // A third matching tool call must NOT pop the committed thinking cell or
+    // mutate the committed tool cell behind it.
+    transcript.apply_event(&SessionEvent::ToolStart {
+        tool_call_id: "c3".into(),
+        tool_name: "query_db".into(),
+        arguments: json!({"table": "audit"}),
+    });
+    assert_eq!(transcript.cells().len(), 4);
+    assert_eq!(transcript.cells()[2].id(), committed_think_id);
+    assert!(matches!(
+        transcript.cells()[1].kind(),
+        CellKind::Tool { .. }
+    ));
+    assert!(matches!(
+        transcript.cells()[3].kind(),
+        CellKind::Tool { .. }
+    ));
+
+    // Uncommitted matching calls after the boundary still coalesce normally.
+    transcript.apply_event(&SessionEvent::ToolStart {
+        tool_call_id: "c4".into(),
+        tool_name: "fetch_record".into(),
+        arguments: json!({"id": "ord-2"}),
+    });
+    assert_eq!(transcript.cells().len(), 4);
+    assert!(matches!(
+        transcript.cells()[3].kind(),
+        CellKind::ActivityGroup { .. }
+    ));
+
+    // Replacing the snapshot resets the commit boundary back to 0.
+    transcript.replace_snapshot(&empty_snapshot(Vec::new()));
+    transcript.apply_event(&SessionEvent::ToolStart {
+        tool_call_id: "n1".into(),
+        tool_name: "query_db".into(),
+        arguments: json!({"table": "fresh"}),
+    });
+    transcript.apply_event(&SessionEvent::ToolStart {
+        tool_call_id: "n2".into(),
+        tool_name: "fetch_record".into(),
+        arguments: json!({"id": "new-1"}),
+    });
+    assert_eq!(transcript.cells().len(), 1);
+    assert!(matches!(
+        transcript.cells()[0].kind(),
+        CellKind::ActivityGroup { .. }
+    ));
+}

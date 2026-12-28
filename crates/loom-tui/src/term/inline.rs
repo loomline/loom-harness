@@ -82,6 +82,7 @@ impl InlineRenderer {
         }
         out.extend_from_slice(b"\r\x1b[0m\x1b[H\x1b[2J\x1b[3J");
         self.reset_anchor();
+        state.transcript.set_committed_cell_count(0);
         out.extend_from_slice(&self.build_frame_with_osc(
             state,
             width,
@@ -144,6 +145,7 @@ impl InlineRenderer {
         );
         self.committed_cells = next_cell;
         self.committed_content = content;
+        state.transcript.set_committed_cell_count(next_cell);
         self.watermarks.insert(generation, (next_cell, content));
 
         let live = compose_inline_live(

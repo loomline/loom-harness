@@ -3,14 +3,68 @@
 //! Stores JSONL strings under `<state_dir>/tui_history.jsonl`, bounded to the
 //! most recent entries and ignoring empty or whitespace-only prompts.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use loom_tui::PromptHistoryStore;
 
 /// Maximum number of prompt history entries persisted in `tui_history.jsonl`.
 pub const DEFAULT_TUI_HISTORY_LIMIT: usize = 200;
+
+/// Maximum number of bytes read from `tui_history.jsonl` per load/append check.
+const MAX_HISTORY_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
+
+fn tighten_permissions(file: &File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+}
+
+fn open_read_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn open_append_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn is_symlink_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn path_is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
 
 /// Append-only JSONL history store with bounded atomic compaction.
 #[derive(Debug, Clone)]
@@ -39,9 +93,18 @@ impl FilePromptHistoryStore {
     }
 
     fn read_entries(&self) -> Vec<String> {
-        let Ok(raw) = fs::read_to_string(&self.path) else {
+        let Ok(file) = open_read_nofollow(&self.path) else {
             return Vec::new();
         };
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_HISTORY_FILE_BYTES)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let raw = String::from_utf8_lossy(&buf);
         let mut entries = Vec::new();
         for line in raw.lines() {
             let trimmed = line.trim();
@@ -58,38 +121,74 @@ impl FilePromptHistoryStore {
     }
 
     fn write_entries_atomic(&self, entries: &[String]) -> std::io::Result<()> {
+        if path_is_symlink(&self.path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write prompt history through symlink",
+            ));
+        }
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
-        let tmp_name = format!(
-            ".{}.tmp-{}",
-            self.path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("tui_history.jsonl"),
-            std::process::id()
-        );
-        let tmp_path = self
+        let base_name = self
             .path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(tmp_name);
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)?;
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("tui_history.jsonl");
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let mut last_err = None;
+        let mut created = None;
+        for _ in 0..16 {
+            let nonce = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = dir.join(format!(".{base_name}.tmp-{}-{nonce}", std::process::id()));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&tmp_path) {
+                Ok(file) => {
+                    created = Some((tmp_path, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let (tmp_path, mut file) = created.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "failed to allocate unique temp file for prompt history",
+                )
+            })
+        })?;
+        let write_result = (|| -> std::io::Result<()> {
             for entry in entries {
                 let encoded = serde_json::to_string(entry)
                     .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
                 writeln!(file, "{encoded}")?;
             }
             file.flush()?;
+            tighten_permissions(&file);
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
-        fs::rename(&tmp_path, &self.path)
+        if let Err(err) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -107,6 +206,9 @@ impl PromptHistoryStore for FilePromptHistoryStore {
         if entry.trim().is_empty() {
             return;
         }
+        if path_is_symlink(&self.path) {
+            return;
+        }
         let mut entries = self.read_entries();
         if entries.last().map(String::as_str) == Some(entry) {
             return;
@@ -121,13 +223,14 @@ impl PromptHistoryStore for FilePromptHistoryStore {
             let Ok(encoded) = serde_json::to_string(entry) else {
                 return;
             };
-            if let Ok(mut file) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)
-            {
-                let _ = writeln!(file, "{encoded}");
-                return;
+            match open_append_nofollow(&self.path) {
+                Ok(mut file) => {
+                    tighten_permissions(&file);
+                    let _ = writeln!(file, "{encoded}");
+                    return;
+                }
+                Err(err) if is_symlink_error(&err) => return,
+                Err(_) => {}
             }
         }
         entries.push(entry.to_string());
@@ -182,5 +285,57 @@ mod tests {
         fs::write(&path, "\"valid\"\nnot-json\n\"  \"\n123\n\"last\"\n").expect("write");
         let store = FilePromptHistoryStore::new(&path);
         assert_eq!(store.load(), vec!["valid", "last"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_store_enforces_0600_permissions_on_create_and_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let created_path = dir.path().join("created.jsonl");
+        let created_store = FilePromptHistoryStore::with_limit(&created_path, 2);
+        created_store.append("first");
+        let mode = fs::metadata(&created_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Trigger atomic compaction and verify permissions stay 0600.
+        created_store.append("second");
+        created_store.append("third");
+        let mode = fs::metadata(&created_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Existing loose-permission file is tightened to 0600 on append.
+        let existing_path = dir.path().join("existing.jsonl");
+        fs::write(&existing_path, "\"old\"\n").unwrap();
+        fs::set_permissions(&existing_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let existing_store = FilePromptHistoryStore::new(&existing_path);
+        existing_store.append("new");
+        let mode = fs::metadata(&existing_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_store_rejects_symlinks_on_load_and_append() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target.jsonl");
+        fs::write(&target, "\"secret\"\n").unwrap();
+        let link = dir.path().join("tui_history.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let store = FilePromptHistoryStore::with_limit(&link, 2);
+        assert!(
+            store.load().is_empty(),
+            "symlink must not be followed on load"
+        );
+        store.append("should-not-write");
+        store.append("should-not-compact-1");
+        store.append("should-not-compact-2");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "\"secret\"\n",
+            "symlink target must remain untouched"
+        );
     }
 }

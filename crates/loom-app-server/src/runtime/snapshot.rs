@@ -176,21 +176,32 @@ impl SessionRuntime {
         );
         let ui_resources =
             merged_ui_resources(state, self.extension_ui.as_ref(), &self.shared.session_id);
-        let (background_tasks, subagents) = match self.backend.try_lock() {
-            Ok(backend) => {
-                self.shared.sync_from_backend(backend.as_ref());
-                backend.active_work()
-            }
-            Err(_) => state.active_work,
-        };
-        state.active_work = (background_tasks, subagents);
-        self.shared
-            .set_cached_active_work(background_tasks, subagents);
         let tasks = self
             .shared
             .task_control()
             .map(|control| control.list_tasks())
             .unwrap_or_default();
+        let (background_tasks, subagents) = match self.backend.try_lock() {
+            Ok(backend) => {
+                self.shared.sync_from_backend(backend.as_ref());
+                let work = backend.active_work();
+                self.shared.set_cached_active_work(work.0, work.1);
+                work
+            }
+            Err(_) => {
+                let (cached_tasks, cached_subagents) = self.shared.cached_active_work();
+                let live_tasks = if self.shared.task_control().is_some() {
+                    tasks
+                        .iter()
+                        .filter(|task| crate::is_active_task_state(&task.state))
+                        .count()
+                } else {
+                    cached_tasks
+                };
+                (live_tasks, cached_subagents)
+            }
+        };
+        state.active_work = (background_tasks, subagents);
         let is_killed = self.shared.is_killed();
         let pause_reason = self.shared.pause_reason();
         let subsession = self.shared.subsession_descriptor();

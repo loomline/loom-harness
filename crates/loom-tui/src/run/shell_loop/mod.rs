@@ -71,6 +71,16 @@ fn should_debounce_resize(mode: TerminalMode, input: &TermInput) -> bool {
     mode == TerminalMode::Inline && matches!(input, TermInput::Resize { .. })
 }
 
+pub(super) fn should_use_paste_burst(state: &crate::app::AppState) -> bool {
+    state.modals.is_empty()
+        && !state.search.is_active()
+        && !state.history_search.is_active()
+        && !state.agent_strip.focused
+        && !state.transcript_pager_active
+        && !state.select_mode.is_active()
+        && !(state.vim.enabled() && state.vim.mode() != crate::vim::VimMode::Insert)
+}
+
 pub(in crate::run) fn should_exit_after_close_state(
     shell: &Shell,
     pending_opens: usize,
@@ -248,21 +258,23 @@ impl InlineReflowState {
     }
 
     pub(super) fn take_ready(&mut self, now: Duration, streaming: bool) -> bool {
-        if !self.pending || streaming {
+        if !self.pending {
             return false;
         }
-        match self.due {
-            Some(deadline) if deadline <= now => {
-                self.due = None;
-                self.pending = false;
-                true
+        if let Some(deadline) = self.due {
+            if deadline > now {
+                return false;
             }
-            None => {
-                self.pending = false;
-                true
-            }
-            Some(_) => false,
+            // Clear the elapsed deadline even while streaming so `tokio::select!`
+            // does not wake immediately in a busy loop; `pending` keeps the
+            // reflow deferred until streaming finishes.
+            self.due = None;
         }
+        if streaming {
+            return false;
+        }
+        self.pending = false;
+        true
     }
 }
 
@@ -727,14 +739,10 @@ impl Runner<'_> {
                 self.shell.set_active(index);
             }
             _ => {
-                let use_paste_burst = self.shell.active_tab().is_some_and(|tab| {
-                    tab.state.modals.is_empty()
-                        && !tab.state.search.is_active()
-                        && !tab.state.history_search.is_active()
-                        && !tab.state.agent_strip.focused
-                        && !(tab.state.vim.enabled()
-                            && tab.state.vim.mode() != crate::vim::VimMode::Insert)
-                });
+                let use_paste_burst = self
+                    .shell
+                    .active_tab()
+                    .is_some_and(|tab| should_use_paste_burst(&tab.state));
                 if !use_paste_burst {
                     self.flush_pending_paste_burst()?;
                     return self.dispatch_active_key(key);
@@ -920,143 +928,4 @@ impl Runner<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inline_resize_debounce_pushes_deadline_until_quiet() {
-        let mut debounce = InlineResizeDebounce::default();
-        assert_eq!(debounce.next_deadline(), None);
-        assert_eq!(
-            debounce.schedule(Duration::from_millis(10)),
-            Duration::from_millis(70)
-        );
-        assert!(!debounce.take_due(Duration::from_millis(50)));
-        assert_eq!(
-            debounce.schedule(Duration::from_millis(50)),
-            Duration::from_millis(110)
-        );
-        assert!(!debounce.take_due(Duration::from_millis(109)));
-        assert!(debounce.take_due(Duration::from_millis(110)));
-        assert!(!debounce.take_due(Duration::from_millis(200)));
-
-        let resize = TermInput::Resize {
-            width: 80,
-            height: 24,
-        };
-        assert!(should_debounce_resize(TerminalMode::Inline, &resize));
-        assert!(!should_debounce_resize(TerminalMode::Fullscreen, &resize));
-        assert!(!should_debounce_resize(
-            TerminalMode::Inline,
-            &TermInput::FocusGained
-        ));
-    }
-
-    #[tokio::test]
-    async fn shutdown_signals_register_without_error() {
-        let _signals = ShutdownSignals::register();
-        #[cfg(unix)]
-        {
-            assert!(_signals.sigterm.is_some());
-            assert!(_signals.sighup.is_some());
-        }
-    }
-
-    #[test]
-    fn initial_commands_dispatch_in_order_without_touching_composer() {
-        use crate::app::{AppState, Effect};
-        use loom_app_client::{
-            CommandInfo, CommandKind, CommandOutputAction, SessionInfo, SessionStatus, Snapshot,
-        };
-
-        let snapshot = Snapshot {
-            session_id: "s1".to_string(),
-            log_epoch: 1,
-            seq: 0,
-            commit_seq: Default::default(),
-            writer_epoch: 0,
-            branch_id: None,
-            head: None,
-            status: SessionStatus::Idle,
-            pause_reason: None,
-            resumable: false,
-            subsession: None,
-            subsessions: Vec::new(),
-            active_turn: None,
-            active_work: None,
-            tasks: Vec::new(),
-            info: SessionInfo::default(),
-            messages: Vec::new(),
-            history_cursor: None,
-            pending_interactions: Vec::new(),
-            pending_ui_prompt_count: 0,
-            pending_extension_ui: Vec::new(),
-            usage: None,
-            extension_states: Vec::new(),
-            ui_descriptors: Vec::new(),
-            ui_render_descriptors: Vec::new(),
-            ui_resources: Vec::new(),
-            themes: Vec::new(),
-            queued_inputs: Vec::new(),
-            diagnostics: Vec::new(),
-        };
-        let mut state = AppState::from_snapshot(&snapshot);
-        state.set_commands(vec![
-            CommandInfo {
-                name: "alpha".to_string(),
-                description: "first".to_string(),
-                kind: CommandKind::Extension,
-                source: None,
-                argument_hint: None,
-                output_action: CommandOutputAction::Display,
-                action: None,
-                hidden: false,
-                overrides_local: false,
-                aliases: Vec::new(),
-                has_completions: false,
-                keybinding_hint: None,
-            },
-            CommandInfo {
-                name: "beta".to_string(),
-                description: "second".to_string(),
-                kind: CommandKind::Extension,
-                source: None,
-                argument_hint: None,
-                output_action: CommandOutputAction::Display,
-                action: None,
-                hidden: false,
-                overrides_local: false,
-                aliases: Vec::new(),
-                has_completions: false,
-                keybinding_hint: None,
-            },
-        ]);
-
-        let mut options = RunOptions::new(SessionTarget::New { model: None })
-            .with_initial_commands(["/alpha", "beta arg1"]);
-        assert_eq!(options.initial_commands, vec!["/alpha", "beta arg1"]);
-        let taken = std::mem::take(&mut options.initial_commands);
-        assert!(options.initial_commands.is_empty());
-
-        let mut effects = Vec::new();
-        for cmd in taken {
-            effects.extend(state.submit_command(&cmd));
-        }
-        assert!(state.composer.expanded_text().is_empty());
-        assert_eq!(effects.len(), 2);
-        match &effects[0] {
-            Effect::RunCommand { name, arguments } => {
-                assert_eq!(name, "alpha");
-                assert_eq!(arguments, "");
-            }
-            other => panic!("expected RunCommand for alpha, got {other:?}"),
-        }
-        match &effects[1] {
-            Effect::RunCommand { name, arguments } => {
-                assert_eq!(name, "beta");
-                assert_eq!(arguments, "arg1");
-            }
-            other => panic!("expected RunCommand for beta, got {other:?}"),
-        }
-    }
-}
+mod tests;

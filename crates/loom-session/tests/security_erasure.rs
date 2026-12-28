@@ -322,6 +322,9 @@ fn erasing_assistant_tool_call_scrubs_companion_pending_interaction_and_suspensi
         },
     );
     pending.suggestions = vec!["SECRET_SUGGESTION_333".to_string()];
+    pending.scope_options = vec![loom_core::GrantScope::RuleAmendment {
+        rule: "Bash(deploy *SECRET_SCOPE_RULE_888*)".to_string(),
+    }];
     store
         .append(
             id,
@@ -363,7 +366,7 @@ fn erasing_assistant_tool_call_scrubs_companion_pending_interaction_and_suspensi
                     argument_digest: "sha256:abc".to_string(),
                     reason: "SECRET_SUSP_REASON_444".to_string(),
                     suggestions: vec!["SECRET_SUSP_SUGG_555".to_string()],
-                    scope_options: vec!["once".to_string()],
+                    scope_options: vec!["Bash(deploy *SECRET_SUSP_SCOPE_999*)".to_string()],
                     remaining_timeout_ms: None,
                     extension_id: None,
                     extension_generation: None,
@@ -391,6 +394,8 @@ fn erasing_assistant_tool_call_scrubs_companion_pending_interaction_and_suspensi
         "SECRET_SUSP_SUGG_555",
         "SECRET_CHECKPOINT_666",
         "SECRET_INTENT_ARG_777",
+        "SECRET_SCOPE_RULE_888",
+        "SECRET_SUSP_SCOPE_999",
     ] {
         assert!(
             !raw_jsonl.contains(secret),
@@ -399,6 +404,11 @@ fn erasing_assistant_tool_call_scrubs_companion_pending_interaction_and_suspensi
     }
     let reopened = FileSessionStore::new(dir.path()).load(id).unwrap();
     assert!(reopened.get(&assistant_entry.id).is_some());
+    let pending_scopes = reopened.entries.iter().filter_map(|e| match &e.kind {
+        EntryKind::PendingInteraction { interaction } => Some(interaction.scope_options.len()),
+        _ => None,
+    });
+    assert_eq!(pending_scopes.sum::<usize>(), 0);
 }
 
 #[test]

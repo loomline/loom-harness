@@ -46,6 +46,10 @@ pub struct PasteBurst {
     buffered_text: String,
     printable_count: usize,
     burst_active: bool,
+    /// Trailing Enter on a single-line burst; held briefly so a multi-line
+    /// paste converts it to `\n`, while single-line rapid typing (`hello<CR>`)
+    /// still submits on flush.
+    trailing_enter: Option<KeyStroke>,
     last_key_at: Option<Instant>,
 }
 
@@ -110,6 +114,18 @@ impl PasteBurst {
             return self.break_with_key(key);
         }
 
+        if let Some(pending_enter) = self.trailing_enter.take() {
+            // More burst input arrived after Enter: treat it as a multi-line paste.
+            self.pending_keys.push(pending_enter);
+            self.buffered_text.push('\n');
+        }
+
+        if ch == '\n' && !self.buffered_text.contains('\n') {
+            self.trailing_enter = Some(key);
+            self.last_key_at = Some(now);
+            return PasteBurstAction::Buffered;
+        }
+
         self.pending_keys.push(key);
         self.buffered_text.push(ch);
         if !is_whitespace_terminator {
@@ -143,13 +159,18 @@ impl PasteBurst {
             return None;
         }
         let was_burst = self.burst_active;
+        let trailing_enter = self.trailing_enter.take();
         let text = std::mem::take(&mut self.buffered_text);
         let keys = std::mem::take(&mut self.pending_keys);
         self.printable_count = 0;
         self.burst_active = false;
         self.last_key_at = None;
         if was_burst {
-            Some(PasteBurstAction::FlushPaste(text))
+            if let Some(enter_key) = trailing_enter {
+                Some(PasteBurstAction::FlushPasteThenKey(text, enter_key))
+            } else {
+                Some(PasteBurstAction::FlushPaste(text))
+            }
         } else {
             Some(PasteBurstAction::FlushKeys(keys))
         }
@@ -158,6 +179,10 @@ impl PasteBurst {
     fn break_with_key(&mut self, key: KeyStroke) -> PasteBurstAction {
         if self.pending_keys.is_empty() {
             return PasteBurstAction::PassThrough(key);
+        }
+        if let Some(pending_enter) = self.trailing_enter.take() {
+            self.pending_keys.push(pending_enter);
+            self.buffered_text.push('\n');
         }
         let was_burst = self.burst_active;
         let text = std::mem::take(&mut self.buffered_text);
@@ -291,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_characters_count_toward_burst_threshold() {
+    fn single_line_rapid_unicode_with_trailing_enter_submits_instead_of_newline() {
         let mut burst = PasteBurst::new();
         let t0 = Instant::now();
         assert_eq!(burst.on_key(ch('你'), t0), PasteBurstAction::Buffered);
@@ -309,7 +334,10 @@ mod tests {
         );
         assert_eq!(
             burst.on_tick(t0 + Duration::from_millis(40)),
-            Some(PasteBurstAction::FlushPaste("你好!\n".to_string()))
+            Some(PasteBurstAction::FlushPasteThenKey(
+                "你好!".to_string(),
+                enter()
+            ))
         );
     }
 }

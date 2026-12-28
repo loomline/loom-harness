@@ -552,6 +552,7 @@ impl TerminalSession {
                 }
                 self.terminal = fresh;
                 self.mode = TerminalMode::Fullscreen;
+                self.transcript_pager_active = false;
                 TERMINAL_ACTIVE.store(active_code(TerminalMode::Fullscreen), Ordering::SeqCst);
                 Ok(())
             }

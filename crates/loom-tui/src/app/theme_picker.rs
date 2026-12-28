@@ -52,7 +52,10 @@ pub(crate) fn theme_picker_key(
     action: Option<Action>,
 ) -> ModalKeyOutcome {
     match action {
-        Some(Action::ModalCancel) => ModalKeyOutcome::CloseWithTheme(original_theme.clone()),
+        Some(Action::ModalCancel) => ModalKeyOutcome::CloseWithTheme {
+            name: original_theme.clone(),
+            confirmed: false,
+        },
         Some(Action::ModalUp) => {
             let next = move_selection(*selected, -1, themes.len());
             *selected = next;
@@ -64,9 +67,92 @@ pub(crate) fn theme_picker_key(
             ModalKeyOutcome::PreviewTheme(themes.get(next).map(|t| t.name.clone()))
         }
         Some(Action::ModalConfirm) => match themes.get(*selected) {
-            Some(theme) => ModalKeyOutcome::CloseWithTheme(Some(theme.name.clone())),
-            None => ModalKeyOutcome::CloseWithTheme(original_theme.clone()),
+            Some(theme) => ModalKeyOutcome::CloseWithTheme {
+                name: Some(theme.name.clone()),
+                confirmed: true,
+            },
+            None => ModalKeyOutcome::CloseWithTheme {
+                name: original_theme.clone(),
+                confirmed: false,
+            },
         },
         _ => ModalKeyOutcome::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::AppState;
+    use crate::input::{KeyStroke, TermInput};
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use loom_app_client::{SessionInfo, SessionStatus, Snapshot};
+
+    fn test_state() -> AppState {
+        AppState::from_snapshot(&Snapshot {
+            session_id: "s-theme".to_string(),
+            log_epoch: 1,
+            seq: 0,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            tasks: Vec::new(),
+            info: SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            pending_extension_ui: Vec::new(),
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+            queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn theme_picker_cancel_does_not_mark_preferences_dirty_or_set_hint() {
+        let mut state = test_state();
+        state.set_theme_name(Some("dark".to_string()));
+        state.submit_command("/theme");
+        state.handle_term(TermInput::Key(KeyStroke::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(state.theme_name.as_deref(), Some("light"));
+
+        // Cancel reverts theme without dirtying prefs or flashing a hint.
+        state.handle_term(TermInput::Key(KeyStroke::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(state.theme_name.as_deref(), Some("dark"));
+        assert!(!state.take_preferences_dirty());
+        assert_eq!(state.status_hint, None);
+
+        // Confirm marks prefs dirty and sets status hint.
+        state.submit_command("/theme");
+        state.handle_term(TermInput::Key(KeyStroke::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        )));
+        state.handle_term(TermInput::Key(KeyStroke::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(state.theme_name.as_deref(), Some("light"));
+        assert!(state.take_preferences_dirty());
+        assert_eq!(state.status_hint.as_deref(), Some("theme: light"));
     }
 }

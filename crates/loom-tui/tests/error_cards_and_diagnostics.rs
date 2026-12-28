@@ -323,6 +323,7 @@ fn diagnostics_modal_groups_deduplicates_and_aliases_warnings_command() {
             detail: None,
             remediation: None,
             count: 1,
+            from_protocol: false,
         },
     );
     assert_eq!(state.warning_or_error_diagnostic_count(), 2);
@@ -415,4 +416,115 @@ fn reconnect_detail_and_attempt_persist_across_keypress_and_clear_on_reconnect()
     assert!(!after.contains("connection lost; reconnecting"), "{after}");
     assert!(!after.contains("⚠ 1"), "{after}");
     assert!(after.contains("reconnected"), "{after}");
+}
+
+#[test]
+fn protocol_diagnostics_prune_by_origin_regardless_of_source() {
+    let mut snap = base_snapshot();
+    snap.diagnostics = vec![
+        DiagnosticEntry {
+            key: "ext:broken".to_string(),
+            source: "extension".to_string(),
+            level: DiagnosticLevel::Error,
+            summary: "ext failed".to_string(),
+            detail: None,
+            remediation: None,
+        },
+        DiagnosticEntry {
+            key: "runtime:warn".to_string(),
+            source: "runtime".to_string(),
+            level: DiagnosticLevel::Warning,
+            summary: "runtime warning".to_string(),
+            detail: None,
+            remediation: None,
+        },
+    ];
+    let mut state = AppState::from_snapshot(&snap);
+    assert!(state.diagnostics["ext:broken"].from_protocol);
+    assert!(state.diagnostics["runtime:warn"].from_protocol);
+
+    // Add a client-originated diagnostic under the same source group.
+    state.handle_session_event(&event_params(
+        2,
+        SessionEvent::Error {
+            error: LoomError::new(ErrorKind::RateLimit, "rate limited"),
+            turn_id: None,
+        },
+    ));
+    let client_key = state
+        .diagnostics
+        .keys()
+        .find(|k| k.starts_with("model:"))
+        .unwrap()
+        .clone();
+    assert!(!state.diagnostics[&client_key].from_protocol);
+
+    // Refreshing with only runtime:warn prunes ext:broken regardless of source,
+    // while keeping the client-originated diagnostic.
+    let mut next_snap = base_snapshot();
+    next_snap.diagnostics = vec![snap.diagnostics[1].clone()];
+    state.apply_rpc(loom_tui::app::RpcOutcome::Refreshed(Ok(
+        loom_app_client::SessionLoadResult {
+            snapshot: next_snap,
+        },
+    )));
+    assert!(!state.diagnostics.contains_key("ext:broken"));
+    assert!(state.diagnostics.contains_key("runtime:warn"));
+    assert!(state.diagnostics.contains_key(&client_key));
+}
+
+#[test]
+fn session_switch_and_reload_reset_stale_metrics_and_preserve_reveal_mode() {
+    use loom_tui::app::{OpenedSession, RpcOutcome};
+    use loom_tui::transcript::StreamingRevealMode;
+
+    let mut state = AppState::from_snapshot(&base_snapshot());
+    state
+        .transcript
+        .set_reveal_mode(StreamingRevealMode::Instant);
+    state.output_tokens_per_sec = Some(42.0);
+    state.running = true;
+    state.handle_session_event(&event_params(
+        2,
+        SessionEvent::Error {
+            error: LoomError::new(ErrorKind::Network, "old session error"),
+            turn_id: None,
+        },
+    ));
+    assert!(!state.diagnostics.is_empty());
+
+    // Open a different session: clears old diagnostics & throughput, preserves reveal_mode.
+    let mut opened_snap = base_snapshot();
+    opened_snap.session_id = "sess-new".to_string();
+    opened_snap.seq = 1;
+    state.apply_rpc(RpcOutcome::Opened(Ok(OpenedSession {
+        session_id: "sess-new".to_string(),
+        snapshot: Box::new(opened_snap),
+        capabilities: Default::default(),
+        commands: Vec::new(),
+        command_diagnostics: Vec::new(),
+        models: Vec::new(),
+    })));
+    assert!(state.diagnostics.is_empty());
+    assert_eq!(state.output_tokens_per_sec, None);
+    assert_eq!(state.transcript.reveal_mode(), StreamingRevealMode::Instant);
+
+    // Same-session resync/reload keeps reveal_mode intact.
+    let mut same_snap = base_snapshot();
+    same_snap.session_id = "sess-new".to_string();
+    same_snap.seq = 5;
+    state.apply_rpc(RpcOutcome::Resynced {
+        session_id: "sess-new".to_string(),
+        result: Ok(loom_app_client::SessionLoadResult {
+            snapshot: same_snap.clone(),
+        }),
+    });
+    assert_eq!(state.transcript.reveal_mode(), StreamingRevealMode::Instant);
+
+    state.apply_rpc(RpcOutcome::Reloaded(Ok(
+        loom_app_client::SessionLoadResult {
+            snapshot: same_snap,
+        },
+    )));
+    assert_eq!(state.transcript.reveal_mode(), StreamingRevealMode::Instant);
 }

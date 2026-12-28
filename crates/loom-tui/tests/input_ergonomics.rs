@@ -345,3 +345,29 @@ fn input_prefix_renders_accent_label_and_dispatches_longest_matching_command() {
     assert!(top_border.contains("meta"), "top border was: {top_border}");
     assert_eq!(composer_region.lines[0].spans[0].style, theme.border);
 }
+
+#[test]
+fn read_only_tab_blocks_input_prefix_dispatch() {
+    let mut state = empty_state();
+    state.read_only = true;
+    state.input_prefixes = vec![
+        InputPrefixSpec::new("!", "ctx-cmd", "context"),
+        InputPrefixSpec::new("!!", "local-cmd", "local"),
+    ];
+
+    state.composer.set_text("!echo hi");
+    let effects = state.handle_term(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(effects.is_empty(), "read-only tab dispatched: {effects:?}");
+    assert!(
+        state
+            .status_hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("prompt submission disabled")),
+        "status hint was: {:?}",
+        state.status_hint
+    );
+
+    state.composer.set_text("!!status");
+    let effects = state.handle_term(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(effects.is_empty(), "read-only tab dispatched: {effects:?}");
+}

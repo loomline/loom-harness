@@ -685,16 +685,11 @@ impl AppState {
         self.info.context = context;
     }
 
-    fn apply_opened(&mut self, opened: OpenedSession) -> Vec<Effect> {
-        let snapshot = &opened.snapshot;
-        let outgoing_session = self.session_id.clone();
-        let mut effects = self.cancel_pending_extension_ui(&outgoing_session);
-        self.session_id = opened.session_id;
-        self.hydrate_ui_descriptor_maps(snapshot);
-        self.set_themes(snapshot.themes.clone());
+    fn rebuild_transcript_from_snapshot(&mut self, snapshot: &Snapshot) {
         let renderers = self.transcript.tool_renderers().clone();
         let item_renderers = self.transcript.item_renderers().clone();
         let markdown_transforms = self.transcript.markdown_transforms().clone();
+        let reveal_mode = self.transcript.reveal_mode();
         self.transcript = crate::transcript::Transcript::from_snapshot_with_renderers(
             snapshot,
             item_renderers,
@@ -702,6 +697,17 @@ impl AppState {
         )
         .with_tool_renderers(renderers)
         .with_markdown_transforms(markdown_transforms);
+        self.transcript.set_reveal_mode(reveal_mode);
+    }
+
+    fn apply_opened(&mut self, opened: OpenedSession) -> Vec<Effect> {
+        let snapshot = &opened.snapshot;
+        let outgoing_session = self.session_id.clone();
+        let mut effects = self.cancel_pending_extension_ui(&outgoing_session);
+        self.session_id = opened.session_id;
+        self.hydrate_ui_descriptor_maps(snapshot);
+        self.set_themes(snapshot.themes.clone());
+        self.rebuild_transcript_from_snapshot(snapshot);
         self.side_panel = None;
         self.connection_lost = false;
         self.reconnect_attempt = 0;
@@ -742,11 +748,15 @@ impl AppState {
         self.active_work = snapshot.active_work;
         self.pending_ui_prompt_count = snapshot.pending_ui_prompt_count;
         self.queued_inputs = snapshot.queued_inputs.clone();
-        self.activity = if self.running {
+        self.output_tokens_per_sec = None;
+        self.turn_output_tokens_baseline = 0;
+        self.finish_turn_generation();
+        self.activity_started_at = None;
+        self.set_activity(if self.running {
             Activity::Working
         } else {
             Activity::Idle
-        };
+        });
         self.modals.clear();
         self.interaction_queue.clear();
         self.pending_resync = false;
@@ -807,16 +817,7 @@ impl AppState {
         self.session_id = snapshot.session_id.clone();
         self.hydrate_ui_descriptor_maps(snapshot);
         self.set_themes(snapshot.themes.clone());
-        let renderers = self.transcript.tool_renderers().clone();
-        let item_renderers = self.transcript.item_renderers().clone();
-        let markdown_transforms = self.transcript.markdown_transforms().clone();
-        self.transcript = crate::transcript::Transcript::from_snapshot_with_renderers(
-            snapshot,
-            item_renderers,
-            self.ui_render_descriptors.clone(),
-        )
-        .with_tool_renderers(renderers)
-        .with_markdown_transforms(markdown_transforms);
+        self.rebuild_transcript_from_snapshot(snapshot);
         if let Some((top, width, height, unseen)) = saved_scroll {
             self.transcript
                 .restore_scroll_offset(top, width, height, unseen);
@@ -832,6 +833,12 @@ impl AppState {
             self.palette.reset();
             self.triggers.reset();
             self.command_completion.reset();
+            self.seen_diagnostics.clear();
+            self.diagnostics.clear();
+            self.output_tokens_per_sec = None;
+            self.turn_output_tokens_baseline = 0;
+            self.finish_turn_generation();
+            self.activity_started_at = None;
             effects.extend(self.file_search.reset());
         } else {
             if had_active_search {
@@ -874,11 +881,11 @@ impl AppState {
         self.active_work = snapshot.active_work;
         self.pending_ui_prompt_count = snapshot.pending_ui_prompt_count;
         self.queued_inputs = snapshot.queued_inputs.clone();
-        self.activity = if self.running {
+        self.set_activity(if self.running {
             Activity::Working
         } else {
             Activity::Idle
-        };
+        });
         self.connection_lost = false;
         self.reconnect_attempt = 0;
         self.reconnect_detail = None;
@@ -908,16 +915,7 @@ impl AppState {
         self.session_id = snapshot.session_id.clone();
         self.hydrate_ui_descriptor_maps(snapshot);
         self.set_themes(snapshot.themes.clone());
-        let renderers = self.transcript.tool_renderers().clone();
-        let item_renderers = self.transcript.item_renderers().clone();
-        let markdown_transforms = self.transcript.markdown_transforms().clone();
-        self.transcript = crate::transcript::Transcript::from_snapshot_with_renderers(
-            snapshot,
-            item_renderers,
-            self.ui_render_descriptors.clone(),
-        )
-        .with_tool_renderers(renderers)
-        .with_markdown_transforms(markdown_transforms);
+        self.rebuild_transcript_from_snapshot(snapshot);
         self.side_panel = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
@@ -955,11 +953,11 @@ impl AppState {
         self.active_work = snapshot.active_work;
         self.pending_ui_prompt_count = snapshot.pending_ui_prompt_count;
         self.queued_inputs = snapshot.queued_inputs.clone();
-        self.activity = if self.running {
+        self.set_activity(if self.running {
             Activity::Working
         } else {
             Activity::Idle
-        };
+        });
         self.modals.clear();
         self.interaction_queue.clear();
         self.connection_lost = false;

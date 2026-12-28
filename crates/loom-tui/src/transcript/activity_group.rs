@@ -234,6 +234,12 @@ pub(super) fn try_coalesce_tool(
         return None;
     };
 
+    if target_idx < transcript.committed_cell_count
+        || (absorb_last && last_idx < transcript.committed_cell_count)
+    {
+        return None;
+    }
+
     // Promote standalone Tool cell in place to preserve its CellId and index.
     if matches!(transcript.cells[target_idx].kind(), CellKind::Tool { .. }) {
         let placeholder = CellKind::Notice {

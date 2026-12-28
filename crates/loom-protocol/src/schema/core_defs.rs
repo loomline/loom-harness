@@ -436,6 +436,8 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("accent", string()),
                 ("structured_content", any()),
                 ("slots", reference("UiRenderSlots")),
+                ("group_key", string()),
+                ("group_label", string()),
             ],
         ),
     );

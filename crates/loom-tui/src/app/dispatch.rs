@@ -136,14 +136,16 @@ impl AppState {
                 self.set_theme_name(name);
                 DispatchOutcome::Handled(Vec::new())
             }
-            ModalKeyOutcome::CloseWithTheme(name) => {
+            ModalKeyOutcome::CloseWithTheme { name, confirmed } => {
                 if let Some(modal) = self.modals.pop() {
                     self.cleanup_closed_modal(&modal);
                 }
                 self.set_theme_name(name.clone());
-                self.mark_preferences_dirty();
-                if let Some(label) = name {
-                    self.status_hint = Some(format!("theme: {label}"));
+                if confirmed {
+                    self.mark_preferences_dirty();
+                    if let Some(label) = name {
+                        self.status_hint = Some(format!("theme: {label}"));
+                    }
                 }
                 DispatchOutcome::Handled(Vec::new())
             }
@@ -709,7 +711,7 @@ impl AppState {
     pub(crate) fn handle_ctrl_c_at(&mut self, now: Instant) -> Vec<Effect> {
         // Tier 1: copy and clear an active transcript selection.
         if !self.selection.is_empty() {
-            let text = self.selection.text(&self.transcript);
+            let text = self.extract_selection_text();
             self.clear_selection();
             if !text.is_empty() {
                 self.disarm_quit();

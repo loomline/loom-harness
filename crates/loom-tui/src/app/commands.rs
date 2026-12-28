@@ -127,6 +127,12 @@ impl AppState {
             return effects;
         }
 
+        if self.read_only {
+            let label = self.read_only_label().unwrap_or("read-only");
+            self.status_hint = Some(format!("session is {label}; prompt submission disabled"));
+            return search_effects;
+        }
+
         if self.attachments.is_empty()
             && let Some((spec, rest)) =
                 crate::input_prefix::match_input_prefix(&self.input_prefixes, &text)
@@ -141,12 +147,6 @@ impl AppState {
             let mut effects = search_effects;
             effects.push(Effect::RunCommand { name, arguments });
             return effects;
-        }
-
-        if self.read_only {
-            let label = self.read_only_label().unwrap_or("read-only");
-            self.status_hint = Some(format!("session is {label}; prompt submission disabled"));
-            return search_effects;
         }
 
         if let Some(mut dm_effects) = self.try_route_dm_submit(follow_up) {

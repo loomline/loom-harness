@@ -336,3 +336,66 @@ fn ask_user_wizard_steps_review_and_draft_preservation() {
     );
     assert_eq!(cancel_state.composer.expanded_text(), "unsent notes");
 }
+
+#[test]
+fn ask_user_wizard_left_right_edit_free_text_while_tab_steps_questions() {
+    let interaction = PendingInteraction::new(
+        "q-wiz-edit",
+        InteractionKind::UserInput {
+            prompt: String::new(),
+            options: Vec::new(),
+            option_descriptions: Vec::new(),
+            multi_select: false,
+            questions: vec![
+                UserInputQuestion {
+                    header: "First".to_string(),
+                    prompt: "First free-text".to_string(),
+                    options: Vec::new(),
+                    option_descriptions: Vec::new(),
+                    multi_select: false,
+                },
+                UserInputQuestion {
+                    header: "Second".to_string(),
+                    prompt: "Second free-text".to_string(),
+                    options: Vec::new(),
+                    option_descriptions: Vec::new(),
+                    multi_select: false,
+                },
+            ],
+        },
+    );
+    let mut state = new_state();
+    state.modals.push(modal_for_interaction(&interaction));
+
+    // Type "ac", press Left, insert 'b' -> "abc" on step 0 without switching step.
+    type_text(&mut state, "ac");
+    press(&mut state, key(KeyCode::Left));
+    type_text(&mut state, "b");
+    press(&mut state, key(KeyCode::Right));
+    type_text(&mut state, "d");
+    match state.modals.top() {
+        Some(Modal::AskUser {
+            wizard: Some(wiz), ..
+        }) => {
+            assert_eq!(wiz.step, 0);
+            assert_eq!(wiz.steps[0].composer.expanded_text(), "abcd");
+        }
+        other => panic!("expected wizard modal, got {other:?}"),
+    }
+
+    // Tab advances to step 1 and BackTab returns to step 0.
+    press(&mut state, key(KeyCode::Tab));
+    match state.modals.top() {
+        Some(Modal::AskUser {
+            wizard: Some(wiz), ..
+        }) => assert_eq!(wiz.step, 1),
+        other => panic!("expected wizard modal, got {other:?}"),
+    }
+    press(&mut state, key(KeyCode::BackTab));
+    match state.modals.top() {
+        Some(Modal::AskUser {
+            wizard: Some(wiz), ..
+        }) => assert_eq!(wiz.step, 0),
+        other => panic!("expected wizard modal, got {other:?}"),
+    }
+}

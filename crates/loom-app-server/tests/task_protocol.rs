@@ -323,3 +323,140 @@ async fn task_rpcs_are_rejected_and_omitted_when_capability_disabled() {
         .expect_err("expected method not found");
     assert_eq!(err["code"], json!(-32601));
 }
+
+struct BlockingTaskBackend {
+    session_id: String,
+    store: Arc<dyn SessionStore>,
+    control: FakeTaskControl,
+    subagents: Arc<std::sync::atomic::AtomicUsize>,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl SessionBackend for BlockingTaskBackend {
+    fn session_id(&self) -> String {
+        self.session_id.clone()
+    }
+
+    fn model(&self) -> Option<String> {
+        Some("test-model".to_string())
+    }
+
+    fn store(&self) -> Arc<dyn SessionStore> {
+        self.store.clone()
+    }
+
+    fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+
+    fn steering_handle(&self) -> Box<dyn SteerSink> {
+        Box::new(FakeSteerSink)
+    }
+
+    async fn run_turn(
+        &mut self,
+        _input: AgentInput,
+        _cancel: CancellationToken,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        on_event(&AgentEvent::AgentStart);
+        on_event(&AgentEvent::TurnStart { turn: 0 });
+        self.started.notify_one();
+        self.release.notified().await;
+        on_event(&AgentEvent::TurnEnd { turn: 0 });
+        on_event(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        });
+        Ok(AgentEndReason::Completed)
+    }
+
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+        Ok(false)
+    }
+
+    fn active_work(&self) -> (usize, usize) {
+        let active = self
+            .control
+            .list_tasks()
+            .into_iter()
+            .filter(|t| matches!(t.state.as_str(), "queued" | "running"))
+            .count();
+        (
+            active,
+            self.subagents.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    fn task_control(&self) -> Option<Arc<dyn TaskControl>> {
+        Some(Arc::new(self.control.clone()))
+    }
+
+    fn set_task_event_sink(&mut self, sink: TaskEventSink) {
+        *self.control.sink.lock().unwrap() = Some(sink);
+    }
+}
+
+#[tokio::test]
+async fn snapshot_while_backend_lock_is_held_preserves_live_active_work() {
+    let env = TestEnv::new(vec![]);
+    let store: Arc<dyn SessionStore> = Arc::new(env.store());
+    let session = store.create().unwrap();
+    let control = FakeTaskControl::default();
+    let subagents = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let config = env.server_config().with_capabilities(BackendCapabilities {
+        tasks: true,
+        ..BackendCapabilities::default()
+    });
+    let factory: BackendFactory = {
+        let store = store.clone();
+        let control = control.clone();
+        let subagents = subagents.clone();
+        let started = started.clone();
+        let release = release.clone();
+        let sid = session.id.clone();
+        Arc::new(move |_req: BackendRequest| {
+            Ok(Box::new(BlockingTaskBackend {
+                session_id: sid.clone(),
+                store: store.clone(),
+                control: control.clone(),
+                subagents: subagents.clone(),
+                started: started.clone(),
+                release: release.clone(),
+            }))
+        })
+    };
+
+    let (mut client, _server) = spawn_task_server(config, factory);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    // Prompt holds the backend lock inside run_turn while state.active_work is still (0, 0).
+    let _ = client
+        .call(
+            methods::SESSION_PROMPT,
+            common::prompt_params(&session_id, "hold lock", "follow_up"),
+        )
+        .await;
+    started.notified().await;
+
+    // While the backend lock is held, start two live background tasks.
+    control.set_tasks(vec![running_task("t-live-1"), running_task("t-live-2")]);
+    control.emit(running_task("t-live-1"));
+
+    let loaded = client
+        .call(methods::SESSION_LOAD, json!({ "session_id": session_id }))
+        .await;
+    assert_eq!(
+        loaded["snapshot"]["active_work"]["background_tasks"],
+        json!(2)
+    );
+    assert_eq!(loaded["snapshot"]["active_work"]["subagents"], json!(2));
+
+    release.notify_one();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), client.until_agent_end())
+        .await
+        .expect("turn ends");
+}

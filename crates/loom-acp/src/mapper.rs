@@ -477,6 +477,11 @@ fn render_ui_node(node: &UiNode, out: &mut Vec<String>) {
                 out.push(line);
             }
         }
+        UiNode::Markdown { text } => {
+            if !text.is_empty() {
+                out.push(text.clone());
+            }
+        }
         UiNode::Row { children }
         | UiNode::Form {
             fields: children, ..
@@ -870,6 +875,7 @@ mod tests {
             "title": "Confirm",
             "body": [
                 {"type": "text", "text": "proceed?"},
+                {"type": "markdown", "text": "**Note**: check diff"},
                 {"type": "confirm", "id": "ok", "label": "Yes"}
             ]
         }))
@@ -879,7 +885,7 @@ mod tests {
         assert_eq!(
             updates(&recorded),
             vec![SessionUpdate::message_chunk(
-                "extension ui (demo): Confirm\nproceed?\nYes"
+                "extension ui (demo): Confirm\nproceed?\n**Note**: check diff\nYes"
             )]
         );
     }

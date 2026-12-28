@@ -527,10 +527,11 @@ fn theme_picker_live_previews_reverts_on_esc_and_applies_on_enter() {
     assert_eq!(state.theme_name.as_deref(), Some("light"));
     assert!(state.resolved_theme(Theme::dark()).is_light());
 
-    // Esc reverts back to None.
+    // Esc reverts back to None without flashing a theme status hint.
     press(&mut state, key(KeyCode::Esc));
     assert!(state.modals.is_empty());
     assert_eq!(state.theme_name, None);
+    assert_eq!(state.status_hint, None);
 
     // Custom server themes are listed and confirmed with Enter.
     state.set_themes(vec![
@@ -554,6 +555,7 @@ fn theme_picker_live_previews_reverts_on_esc_and_applies_on_enter() {
     press(&mut state, key(KeyCode::Enter));
     assert!(state.modals.is_empty());
     assert_eq!(state.theme_name.as_deref(), Some("solar"));
+    assert_eq!(state.status_hint.as_deref(), Some("theme: solar"));
 }
 
 #[test]

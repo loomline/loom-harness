@@ -33,7 +33,10 @@ pub(crate) enum ModalKeyOutcome {
     /// Live-preview a theme name while keeping the theme picker open.
     PreviewTheme(Option<String>),
     /// Pop the theme picker and apply or revert the selected theme name.
-    CloseWithTheme(Option<String>),
+    CloseWithTheme {
+        name: Option<String>,
+        confirmed: bool,
+    },
 }
 
 enum PickerAction {

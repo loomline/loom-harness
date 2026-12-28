@@ -638,6 +638,7 @@ async fn secondary_host_observes_enriched_context_report_and_controls_hard_input
         output_tokens: 10,
         cache_read_input_tokens: Some(600),
         cache_creation_input_tokens: Some(200),
+        reasoning_tokens: None,
         budget_units: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(

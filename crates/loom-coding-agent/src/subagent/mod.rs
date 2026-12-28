@@ -381,6 +381,10 @@ impl SubagentHost {
         self.inner.runtime.clone()
     }
 
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Attach the session's extension controller so derived children register
     /// their own agent in the scoped nested-tool service and clean up on exit.
     pub(crate) fn set_extension_controller(

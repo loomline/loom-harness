@@ -31,6 +31,9 @@ pub struct ClientDiagnostic {
     pub detail: Option<String>,
     pub remediation: Option<String>,
     pub count: u32,
+    /// True when this diagnostic originated from an authoritative protocol
+    /// snapshot list and should be pruned once absent from future snapshots.
+    pub from_protocol: bool,
 }
 
 impl ClientDiagnostic {
@@ -43,6 +46,7 @@ impl ClientDiagnostic {
             detail: entry.detail,
             remediation: entry.remediation,
             count: 1,
+            from_protocol: false,
         }
     }
 }
@@ -236,14 +240,17 @@ impl AppState {
         self.refresh_open_diagnostics_modal();
     }
 
-    /// Synchronize authoritative protocol diagnostics (e.g. MCP statuses from snapshots).
+    /// Synchronize authoritative protocol diagnostics (e.g. MCP/extension/runtime
+    /// entries from snapshots), pruning any resolved protocol diagnostic
+    /// regardless of its `source`.
     pub(crate) fn sync_protocol_diagnostics(&mut self, entries: &[DiagnosticEntry]) {
         let incoming_keys: std::collections::HashSet<&str> =
             entries.iter().map(|entry| entry.key.as_str()).collect();
         self.diagnostics
-            .retain(|key, item| item.source != "MCP" || incoming_keys.contains(key.as_str()));
+            .retain(|key, item| !item.from_protocol || incoming_keys.contains(key.as_str()));
         for entry in entries {
             let mut next = ClientDiagnostic::from_entry(entry.clone());
+            next.from_protocol = true;
             if let Some(existing) = self.diagnostics.get(&next.key) {
                 next.count = existing.count;
             }

@@ -156,6 +156,11 @@ pub struct Transcript {
     pub(super) reveal_mode: StreamingRevealMode,
     pub(super) spinner_tick: u64,
     pub(super) expanded_overrides: HashMap<CellId, bool>,
+    /// Number of leading cells already committed to inline scrollback.
+    pub(super) committed_cell_count: usize,
+    /// Theme used by the most recent render pass, reused when ensuring
+    /// evicted/uncached cells for copy extraction or keyboard select mode.
+    pub(super) last_render_theme: crate::theme::Theme,
 }
 
 impl Transcript {
@@ -182,6 +187,8 @@ impl Transcript {
             reveal_mode: StreamingRevealMode::default(),
             spinner_tick: 0,
             expanded_overrides: HashMap::new(),
+            committed_cell_count: 0,
+            last_render_theme: crate::theme::Theme::dark(),
         }
     }
 
@@ -318,6 +325,7 @@ impl Transcript {
         self.viewport.total = 0;
         self.pending_scroll = None;
         self.top_anchor = None;
+        self.committed_cell_count = 0;
         self.generation = next_generation();
         for entry in &snapshot.messages {
             self.push_snapshot_message(&entry.message);

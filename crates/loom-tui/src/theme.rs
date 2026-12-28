@@ -645,8 +645,10 @@ pub fn query_background_from_terminal(timeout: Duration) -> Option<Background> {
                 return None;
             }
             buffer.extend_from_slice(&chunk[..count as usize]);
-            match crate::term::parse_osc11_probe_buffer(&buffer) {
-                crate::term::Osc11ProbeOutcome::Background(background) => {
+            let outcome = crate::term::parse_osc11_probe_buffer(&buffer);
+            match outcome {
+                crate::term::Osc11ProbeOutcome::Background(_)
+                | crate::term::Osc11ProbeOutcome::Done => {
                     // Drain any trailing DA1 sentinel reply briefly so it does
                     // not leak into the event loop.
                     if !crate::term::contains_da1_response(&buffer) {
@@ -679,9 +681,11 @@ pub fn query_background_from_terminal(timeout: Duration) -> Option<Background> {
                             }
                         }
                     }
-                    return Some(background);
+                    return match outcome {
+                        crate::term::Osc11ProbeOutcome::Background(background) => Some(background),
+                        _ => None,
+                    };
                 }
-                crate::term::Osc11ProbeOutcome::Done => return None,
                 crate::term::Osc11ProbeOutcome::Pending => {}
             }
             if buffer.len() > 4096 {

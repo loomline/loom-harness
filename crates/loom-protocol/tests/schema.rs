@@ -935,3 +935,30 @@ fn error_and_failure_definitions_match_core_contracts() {
         );
     }
 }
+
+#[test]
+fn ui_render_descriptor_accepts_group_fields() {
+    let schema = protocol_schema();
+    let mut descriptor = sample_render_descriptor();
+    descriptor.group_key = Some("file_edits".to_string());
+    descriptor.group_label = Some("File Edits".to_string());
+    let value = serde_json::to_value(&descriptor).unwrap();
+    assert_eq!(value["group_key"], json!("file_edits"));
+    assert_eq!(value["group_label"], json!("File Edits"));
+    validate_definition(&schema, "UiRenderDescriptor", &value);
+
+    // Ensure group_key and group_label are explicitly declared with string schema.
+    let props = schema["definitions"]["UiRenderDescriptor"]["properties"]
+        .as_object()
+        .unwrap();
+    assert_eq!(props["group_key"]["type"], json!("string"));
+    assert_eq!(props["group_label"]["type"], json!("string"));
+
+    let mut invalid = value.clone();
+    invalid["group_key"] = json!(123);
+    assert!(!matches(
+        &schema,
+        &schema["definitions"]["UiRenderDescriptor"],
+        &invalid
+    ));
+}

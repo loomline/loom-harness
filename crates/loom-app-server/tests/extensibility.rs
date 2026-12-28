@@ -142,7 +142,16 @@ async fn default_capabilities_match_previous_advertisement() {
     assert_eq!(served["retry_events"], true);
     assert_eq!(
         served["ui_descriptors"],
-        json!(["status", "widget", "header", "footer", "toast", "render"])
+        json!([
+            "status",
+            "widget",
+            "header",
+            "footer",
+            "toast",
+            "above_editor",
+            "below_editor",
+            "render"
+        ])
     );
     assert_eq!(served["ui_rich_documents"], true);
     assert_eq!(served["ui_resources"], true);

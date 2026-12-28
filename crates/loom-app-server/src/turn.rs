@@ -597,21 +597,22 @@ async fn run_turn_task(
             residual_steers.append(&mut active.pending_steers);
         }
         residual_steers.extend(backend.drain_undelivered_steers());
-        if !residual_steers.is_empty() {
-            let should_promote = matches!(
+        let should_promote = !residual_steers.is_empty()
+            && matches!(
                 &result,
                 Ok(AgentEndReason::Completed | AgentEndReason::MaxTurns)
-            );
-            for input in &residual_steers {
-                remove_matching_pending_user_message(&mut state.pending_user_messages, input);
-            }
-            if should_promote && !shared.is_deleted() && !shared.is_deleting() {
-                if state.promote_residual_steers(residual_steers) {
-                    shared.emit_queued_inputs_locked(&mut state).await;
-                }
-            } else if state.clear_tracked_steers() {
+            )
+            && !shared.is_deleted()
+            && !shared.is_deleting();
+        for input in &residual_steers {
+            remove_matching_pending_user_message(&mut state.pending_user_messages, input);
+        }
+        if should_promote {
+            if state.promote_residual_steers(residual_steers) {
                 shared.emit_queued_inputs_locked(&mut state).await;
             }
+        } else if state.clear_tracked_steers() {
+            shared.emit_queued_inputs_locked(&mut state).await;
         }
         shared.sync_user_input_pending(&state);
     }

@@ -416,3 +416,95 @@ async fn capability_disabled_hides_and_rejects_dequeue_input() {
         json!(loom_protocol::error_codes::METHOD_NOT_FOUND)
     );
 }
+
+#[tokio::test]
+async fn steer_discarded_before_completed_without_user_message_end_is_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn loom_session::SessionStore> =
+        Arc::new(loom_session::FileSessionStore::new(dir.path()));
+    let env = TestEnv::new(vec![]);
+    let sink = Arc::new(AtomicSteerSink::new());
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let factory: loom_app_server::BackendFactory = {
+        let store = store.clone();
+        let sink = sink.clone();
+        let started = started.clone();
+        let release = release.clone();
+        Arc::new(move |_req| {
+            let id = store.create()?.id;
+            Ok(Box::new(AtomicSteerBackend {
+                session_id: id,
+                store: store.clone(),
+                sink: sink.clone(),
+                started: started.clone(),
+                release: release.clone(),
+            }))
+        })
+    };
+    let config = loom_app_server::ServerConfig::new(env.server_config().blob_store);
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let _handle = tokio::spawn(async move {
+        loom_app_server::serve(server_read, server_write, config, factory).await
+    });
+    let mut client = common::TestClient::new(client_io);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let _ = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "first", "follow_up"),
+        )
+        .await;
+    started.notified().await;
+
+    let _ = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "ephemeral steer", "steer"),
+        )
+        .await;
+    let queued = next_queued_event(&mut client).await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].behavior, StreamingBehavior::Steer);
+
+    // Backend silently consumes/discards the steer without emitting a user MessageEnd
+    // and without leaving it in drain_undelivered().
+    sink.items.lock().unwrap().clear();
+    release.notify_one();
+
+    let mut saw_cleared = false;
+    let mut saw_agent_end = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !(saw_cleared && saw_agent_end) {
+            let params = client.next_event().await;
+            match params.event {
+                SessionEvent::QueuedInputsUpdated { items } => {
+                    assert!(
+                        items.is_empty(),
+                        "expected empty queued inputs, got {items:?}"
+                    );
+                    saw_cleared = true;
+                }
+                SessionEvent::AgentEnd { .. } => {
+                    saw_agent_end = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("expected steer clear and AgentEnd");
+
+    let load = client
+        .call("session/load", json!({ "session_id": session_id }))
+        .await;
+    assert!(
+        load["snapshot"]
+            .get("queued_inputs")
+            .and_then(|v| v.as_array())
+            .is_none_or(Vec::is_empty)
+    );
+}

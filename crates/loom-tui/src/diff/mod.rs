@@ -684,15 +684,13 @@ fn detect_split_chrome(
     for idx in (start_idx + 1)..line.spans.len() {
         let span = &line.spans[idx];
         let text = span.content.as_ref();
-        if text == " │ " && is_divider_style(span.style, theme) {
-            let right_gutter = line.spans.get(idx + 1)?;
-            if !is_gutter_style(right_gutter.style, theme) {
-                return None;
-            }
-            let right_has_digit = parse_gutter_span(right_gutter.content.as_ref())?;
-            if !left_has_digit && !right_has_digit && !allow_blank_continuation {
-                return None;
-            }
+        if text == " │ "
+            && is_divider_style(span.style, theme)
+            && let Some(right_gutter) = line.spans.get(idx + 1)
+            && is_gutter_style(right_gutter.style, theme)
+            && let Some(right_has_digit) = parse_gutter_span(right_gutter.content.as_ref())
+            && (left_has_digit || right_has_digit || allow_blank_continuation)
+        {
             let right_start = cursor + text.chars().count() + right_gutter.content.chars().count();
             let right_blank = line.spans[idx + 2..]
                 .iter()

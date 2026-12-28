@@ -4047,6 +4047,12 @@
         "fallback_text": {
           "type": "string"
         },
+        "group_key": {
+          "type": "string"
+        },
+        "group_label": {
+          "type": "string"
+        },
         "kind": {
           "enum": [
             "message",

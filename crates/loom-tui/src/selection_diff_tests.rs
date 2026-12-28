@@ -427,3 +427,39 @@ fn diff_slash_command_cycles_sets_validates_and_invalidates_cells() {
         "{rendered}"
     );
 }
+
+#[test]
+fn split_diff_detection_skips_dim_pipe_token_in_left_column() {
+    use crate::diff::{LineChrome, detect_diff_chrome};
+    use ratatui::text::{Line, Span};
+
+    let theme = Theme::dark();
+    let lines = vec![Line::from(vec![
+        Span::styled("1 │ ", theme.dim),
+        Span::styled("left", theme.base),
+        Span::styled(" │ ", theme.dim),
+        Span::styled("note", theme.base),
+        Span::styled(" │ ", theme.border),
+        Span::styled("1 │ ", theme.dim),
+        Span::styled("right", theme.base),
+    ])];
+    let chrome = detect_diff_chrome(&lines, &theme).expect("split chrome detected");
+    match chrome[0] {
+        Some(LineChrome::Split {
+            left_start,
+            left_end,
+            right_start,
+            left_empty,
+            right_empty,
+        }) => {
+            assert!(!left_empty);
+            assert!(!right_empty);
+            let full: Vec<char> = line_text(&lines[0]).chars().collect();
+            let left: String = full[left_start..left_end].iter().collect();
+            let right: String = full[right_start..].iter().collect();
+            assert_eq!(left, "left │ note");
+            assert_eq!(right, "right");
+        }
+        other => panic!("expected LineChrome::Split, got {other:?}"),
+    }
+}

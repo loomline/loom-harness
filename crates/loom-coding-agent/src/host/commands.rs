@@ -533,12 +533,14 @@ pub(crate) fn coding_command_specs(
             "shell" => CommandSpec::handler(
                 descriptor,
                 Arc::new(super::shell_command::ShellCommandHandler {
+                    state: state.clone(),
                     record_in_context: true,
                 }),
             ),
             "shell-local" => CommandSpec::handler(
                 descriptor,
                 Arc::new(super::shell_command::ShellCommandHandler {
+                    state: state.clone(),
                     record_in_context: false,
                 }),
             ),

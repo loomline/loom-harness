@@ -33,8 +33,8 @@ pub fn osc133_marker(marker: Osc133Marker, enabled: bool) -> &'static [u8] {
 
 /// Wrap `label` in an OSC 8 hyperlink sequence pointing to `url` when enabled.
 ///
-/// Control characters (including ESC and BEL) are stripped from `url` so an
-/// untrusted link target cannot inject terminal escape sequences. When
+/// Control characters (including ESC and BEL) are stripped from both `url` and
+/// `label` so an untrusted link cannot inject terminal escape sequences. When
 /// `enabled` is false or the sanitized URL is empty, `label` is returned
 /// unchanged.
 pub fn format_osc8_hyperlink(url: &str, label: &str, enabled: bool) -> String {
@@ -45,7 +45,8 @@ pub fn format_osc8_hyperlink(url: &str, label: &str, enabled: bool) -> String {
     if safe_url.is_empty() {
         return label.to_string();
     }
-    format!("\x1b]8;;{safe_url}\x07{label}\x1b]8;;\x07")
+    let safe_label: String = label.chars().filter(|ch| !ch.is_control()).collect();
+    format!("\x1b]8;;{safe_url}\x07{safe_label}\x1b]8;;\x07")
 }
 
 /// Semantic program status emitted via OSC 7501.
@@ -180,6 +181,14 @@ mod tests {
         assert_eq!(
             format_osc8_hyperlink("https://example.com/\x1b[31m\x07ok", "docs", true),
             "\x1b]8;;https://example.com/[31mok\x07docs\x1b]8;;\x07"
+        );
+        assert_eq!(
+            format_osc8_hyperlink(
+                "https://example.com",
+                "bad\x1b]8;;https://evil.example\x07label\x1b[2J",
+                true
+            ),
+            "\x1b]8;;https://example.com\x07bad]8;;https://evil.examplelabel[2J\x1b]8;;\x07"
         );
         assert_eq!(format_osc8_hyperlink("\x07\x1b", "docs", true), "docs");
     }

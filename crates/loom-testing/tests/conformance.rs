@@ -226,6 +226,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
             output_tokens: 2,
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
+            reasoning_tokens: None,
             cost_usd: Some(0.01),
         }),
         extension_states: vec![ExtensionStateSnapshot {
@@ -243,6 +244,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
         ui_resources: vec![resource],
         themes: Vec::new(),
         queued_inputs: Vec::new(),
+        tasks: Vec::new(),
         diagnostics: Vec::new(),
     };
     let snapshot_value = serde_json::to_value(&snapshot).unwrap();

@@ -153,29 +153,28 @@ async fn delegate_records_parent_child_link_and_status_entries() {
     assert_eq!(metadata["record"], json!("child_metadata"));
     let parent = session.store().load(&parent_id).unwrap();
     let records = subagent_records(&parent);
+    assert_eq!(records.len(), 3, "{records:?}");
     assert_eq!(
-        records,
-        vec![
-            json!({
-                "parent_session_id": parent_id,
-                "child_session_id": child_id,
-                "mode": "fresh",
-                "name": "do X",
-                "definition": "general-purpose"
-            }),
-            json!({
-                "record": "status",
-                "child_session_id": child_id,
-                "status": "running"
-            }),
-            json!({
-                "record": "status",
-                "child_session_id": child_id,
-                "status": "completed",
-                "text": "child done"
-            }),
-        ]
+        records[0],
+        json!({
+            "parent_session_id": parent_id,
+            "child_session_id": child_id,
+            "mode": "fresh",
+            "name": "do X",
+            "definition": "general-purpose"
+        })
     );
+    assert_eq!(records[1]["record"], "status");
+    assert_eq!(records[1]["child_session_id"], child_id);
+    assert_eq!(records[1]["status"], "running");
+    assert!(records[1]["started_at_ms"].is_u64());
+    assert_eq!(records[2]["record"], "status");
+    assert_eq!(records[2]["child_session_id"], child_id);
+    assert_eq!(records[2]["status"], "completed");
+    assert_eq!(records[2]["text"], "child done");
+    assert!(records[2]["started_at_ms"].is_u64());
+    assert!(records[2]["ended_at_ms"].is_u64());
+    assert!(records[2]["duration_ms"].is_u64());
 }
 
 #[tokio::test]
@@ -207,14 +206,10 @@ async fn delegate_records_failed_status_when_child_errors() {
     assert_eq!(records[0]["name"], "fail");
     assert_eq!(records[0]["definition"], "general-purpose");
     let child_id = records[0]["child_session_id"].as_str().unwrap().to_string();
-    assert_eq!(
-        records[1],
-        json!({
-            "record": "status",
-            "child_session_id": child_id,
-            "status": "running"
-        })
-    );
+    assert_eq!(records[1]["record"], "status");
+    assert_eq!(records[1]["child_session_id"], child_id);
+    assert_eq!(records[1]["status"], "running");
+    assert!(records[1]["started_at_ms"].is_u64());
     assert_eq!(records[2]["record"], "status");
     assert_eq!(records[2]["child_session_id"], child_id);
     assert_eq!(records[2]["status"], "failed");

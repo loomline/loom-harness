@@ -141,3 +141,80 @@ fn resolved_theme_preserves_fallback_color_depth_for_server_descriptors() {
         Some(ratatui::style::Color::Rgb(_, _, _) | ratatui::style::Color::Indexed(_))
     ));
 }
+
+#[test]
+fn cross_session_resync_clears_diagnostics_and_metrics_and_preserves_reveal_mode() {
+    use crate::transcript::StreamingRevealMode;
+    use loom_app_client::DiagnosticLevel;
+
+    let mut state = state();
+    state
+        .transcript
+        .set_reveal_mode(StreamingRevealMode::Instant);
+    state.output_tokens_per_sec = Some(75.0);
+    state.turn_output_tokens_baseline = 123;
+    state.activity_started_at = Some(std::time::Instant::now());
+    state
+        .seen_diagnostics
+        .push(loom_app_client::ResourceDiagnosticInfo {
+            code: "c".to_string(),
+            severity: loom_app_client::DiagnosticSeverity::Warning,
+            kind: None,
+            name: None,
+            path: String::new(),
+            replaced_path: None,
+            message: "old".to_string(),
+        });
+    state.diagnostics.insert(
+        "local:err".to_string(),
+        crate::app::ClientDiagnostic {
+            key: "local:err".to_string(),
+            source: "Runtime".to_string(),
+            level: DiagnosticLevel::Error,
+            summary: "stale".to_string(),
+            detail: None,
+            remediation: None,
+            count: 1,
+            from_protocol: false,
+        },
+    );
+
+    let other_snap = Snapshot {
+        session_id: "sess-other".to_string(),
+        log_epoch: 1,
+        seq: 1,
+        commit_seq: Default::default(),
+        writer_epoch: 0,
+        branch_id: None,
+        head: None,
+        status: SessionStatus::Idle,
+        pause_reason: None,
+        resumable: false,
+        subsession: None,
+        subsessions: Vec::new(),
+        active_turn: None,
+        active_work: None,
+        tasks: Vec::new(),
+        info: SessionInfo::default(),
+        messages: Vec::new(),
+        history_cursor: None,
+        pending_interactions: Vec::new(),
+        pending_ui_prompt_count: 0,
+        pending_extension_ui: Vec::new(),
+        usage: None,
+        extension_states: Vec::new(),
+        ui_descriptors: Vec::new(),
+        ui_render_descriptors: Vec::new(),
+        ui_resources: Vec::new(),
+        themes: Vec::new(),
+        queued_inputs: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    let _ = state.apply_resync(&other_snap);
+    assert!(state.diagnostics.is_empty());
+    assert!(state.seen_diagnostics.is_empty());
+    assert_eq!(state.output_tokens_per_sec, None);
+    assert_eq!(state.turn_output_tokens_baseline, 0);
+    assert_eq!(state.activity_started_at, None);
+    assert_eq!(state.transcript.reveal_mode(), StreamingRevealMode::Instant);
+}

@@ -102,7 +102,8 @@ impl SubagentHostRegistry {
         let parent_id = parent_session_id.into();
         let (ownership, should_install_broker, should_install_observer) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.parents.insert(parent_id.clone(), host.clone());
+            let prev = guard.parents.insert(parent_id.clone(), host.clone());
+            let host_changed = prev.as_ref().is_none_or(|prev| !prev.ptr_eq(&host));
             if guard.store.is_none() {
                 guard.store = Some(store.clone());
             }
@@ -112,10 +113,16 @@ impl SubagentHostRegistry {
                     .insert(child.child_session_id, parent_id.clone());
             }
             let has_ownership = guard.ownership.is_some();
-            let install_broker =
-                has_ownership && guard.child_brokers_installed.insert(parent_id.clone());
-            let install_observer =
-                has_ownership && guard.child_observers_installed.insert(parent_id.clone());
+            let install_broker = if has_ownership {
+                guard.child_brokers_installed.insert(parent_id.clone()) || host_changed
+            } else {
+                false
+            };
+            let install_observer = if has_ownership {
+                guard.child_observers_installed.insert(parent_id.clone()) || host_changed
+            } else {
+                false
+            };
             (guard.ownership.clone(), install_broker, install_observer)
         };
         if let Some(ownership) = ownership {
@@ -787,5 +794,89 @@ mod tests {
         assert_eq!(usage.output_tokens, 45);
         assert_eq!(usage.cache_read_input_tokens, 10);
         assert_eq!(usage.cache_creation_input_tokens, 5);
+    }
+
+    fn test_subagent_host(
+        workspace: &std::path::Path,
+        store: Arc<dyn SessionStore>,
+        session_id: &str,
+    ) -> SubagentHost {
+        struct DummyProvider;
+        impl loom_core::ModelProvider for DummyProvider {
+            fn name(&self) -> &str {
+                "dummy"
+            }
+            fn stream(&self, _request: loom_core::ModelRequest) -> loom_core::ModelStream {
+                Box::pin(futures::stream::empty())
+            }
+        }
+        let context = crate::subagent::SubagentContext {
+            workspace: workspace.to_path_buf(),
+            services: None,
+            store,
+            provider: Arc::new(DummyProvider),
+            provider_name: "test".to_string(),
+            model: "test-model".to_string(),
+            params: loom_core::ModelParams::default(),
+            model_info: None,
+            config: crate::config::Config::default(),
+            session_id: session_id.to_string(),
+            permission_snapshot: crate::permission::CodingPermissionSnapshot::new(
+                loom_core::PermissionMode::new("default"),
+                Vec::new(),
+                crate::permission::PlanModeState::new(workspace, session_id),
+            ),
+            resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(
+                Arc::new(loom_resources::ResourceSet::default()),
+            ),
+            skills_config: loom_runtime::SkillsRuntimeConfig::enabled(),
+            skill_allowlist: None,
+            skill_tool_excluded: false,
+            toolkit: loom_core::Toolkit::new(Vec::new(), Vec::new()),
+            hooks: loom_core::HookRegistry::new(),
+            middlewares: Vec::new(),
+            context_hook: None,
+            provider_resolver: None,
+            notifications: None,
+            budget: None,
+            extension_definitions: Vec::new(),
+            builtin_tool_names: Default::default(),
+            extension_hooks: loom_core::HookRegistry::new(),
+            extension_set: None,
+            mcp_servers_snapshot: None,
+            user_mcp_servers: None,
+            parent_prompt_sections: None,
+            resolved_rules: Vec::new(),
+        };
+        SubagentHost::new(context).unwrap()
+    }
+
+    #[tokio::test]
+    async fn register_parent_reinstalls_broker_and_observer_for_distinct_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let parent = store.create().unwrap();
+        let child = store.create().unwrap();
+        let ownership = Arc::new(SessionOwnershipRegistry::new());
+        let registry = SubagentHostRegistry::new()
+            .with_ownership(ownership.clone())
+            .with_store(store.clone());
+
+        let host1 = test_subagent_host(dir.path(), store.clone(), &parent.id);
+        let host2 = test_subagent_host(dir.path(), store.clone(), &parent.id);
+
+        registry.register_parent(parent.id.clone(), host1, store.clone());
+        registry.register_parent(parent.id.clone(), host2.clone(), store);
+
+        // Second host must have approval bubbling installed.
+        let (bubbled, broker) = host2.approval_broker_for_child(&child.id);
+        assert!(bubbled, "expected approval bubbling on replacement host");
+        assert!(broker.is_some());
+        assert!(ownership.get_child_shared(&child.id).await.is_some());
+
+        // Second host must have lifecycle observer installed.
+        host2.notify_child_lifecycle(&parent.id, &child.id);
+        let resolved = registry.resolve_child(&child.id, None);
+        assert_eq!(resolved.map(|(pid, _)| pid), Some(parent.id));
     }
 }
