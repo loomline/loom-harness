@@ -158,6 +158,71 @@ async fn wait_for_frame(target: Option<tokio::time::Instant>) {
     }
 }
 
+#[cfg(unix)]
+struct ShutdownSignals {
+    sigterm: Option<tokio::signal::unix::Signal>,
+    sighup: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl ShutdownSignals {
+    fn register() -> Self {
+        use tokio::signal::unix::{SignalKind, signal};
+        Self {
+            sigterm: signal(SignalKind::terminate()).ok(),
+            sighup: signal(SignalKind::hangup()).ok(),
+        }
+    }
+
+    async fn wait(&mut self) -> &'static str {
+        loop {
+            match (&mut self.sigterm, &mut self.sighup) {
+                (Some(term), Some(hup)) => tokio::select! {
+                    sig = term.recv() => {
+                        if sig.is_some() {
+                            return "SIGTERM";
+                        }
+                        self.sigterm = None;
+                    }
+                    sig = hup.recv() => {
+                        if sig.is_some() {
+                            return "SIGHUP";
+                        }
+                        self.sighup = None;
+                    }
+                },
+                (Some(term), None) => {
+                    if term.recv().await.is_some() {
+                        return "SIGTERM";
+                    }
+                    self.sigterm = None;
+                }
+                (None, Some(hup)) => {
+                    if hup.recv().await.is_some() {
+                        return "SIGHUP";
+                    }
+                    self.sighup = None;
+                }
+                (None, None) => std::future::pending().await,
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ShutdownSignals;
+
+#[cfg(not(unix))]
+impl ShutdownSignals {
+    fn register() -> Self {
+        Self
+    }
+
+    async fn wait(&mut self) -> &'static str {
+        std::future::pending().await
+    }
+}
+
 /// Run the shell event loop and shut down workers and forwarders on exit.
 pub(crate) async fn run_shell_loop(
     session: &mut TerminalSession,
@@ -321,6 +386,7 @@ impl Runner<'_> {
 
     async fn run(&mut self) -> Result<(), TuiError> {
         self.dispatch_initial_commands()?;
+        let mut shutdown_signals = ShutdownSignals::register();
         let mut ticker = interval_at(tokio::time::Instant::now() + TICK_INTERVAL, TICK_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -335,6 +401,10 @@ impl Runner<'_> {
             });
 
             tokio::select! {
+                sig = shutdown_signals.wait() => {
+                    tracing::info!(signal = sig, "received termination signal; restoring terminal");
+                    break Ok(());
+                }
                 term = self.term_events.next() => {
                     match term {
                         Some(Ok(event)) => {
@@ -676,6 +746,16 @@ mod tests {
             TerminalMode::Inline,
             &TermInput::FocusGained
         ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_signals_register_without_error() {
+        let _signals = ShutdownSignals::register();
+        #[cfg(unix)]
+        {
+            assert!(_signals.sigterm.is_some());
+            assert!(_signals.sighup.is_some());
+        }
     }
 
     #[test]

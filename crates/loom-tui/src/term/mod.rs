@@ -6,8 +6,8 @@ mod inline;
 mod output;
 
 pub use capability::{
-    CapabilityProfile, InlineImageProtocol, Multiplexer, NotificationMethod, TerminalMode,
-    preferred_mode,
+    CapabilityProfile, ColorDepth, InlineImageProtocol, Multiplexer, NotificationMethod,
+    TerminalMode, preferred_mode,
 };
 pub use image::{encode_delete_image, encode_inline_image, format_image_placement};
 pub use output::{
@@ -23,7 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use crossterm::cursor;
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture,
+    EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::style::ResetColor;
@@ -52,9 +53,14 @@ static PANIC_HOOK: Once = Once::new();
 static TERMINAL_ACTIVE: AtomicU8 = AtomicU8::new(ACTIVE_INACTIVE);
 static FOCUS_REPORTING_ENABLED: AtomicBool = AtomicBool::new(false);
 static MOUSE_REPORTING_ENABLED: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_ENHANCEMENT_ENABLED: AtomicBool = AtomicBool::new(false);
 
 fn should_enable_mouse(mode: TerminalMode, profile: &CapabilityProfile) -> bool {
     mode == TerminalMode::Fullscreen && profile.mouse_reporting
+}
+
+fn should_enable_kitty_keyboard(profile: &CapabilityProfile) -> bool {
+    profile.is_tty && !profile.ssh && profile.multiplexer.is_none() && profile.kitty_keyboard
 }
 
 fn mouse_capture_bytes(enable: bool) -> Vec<u8> {
@@ -65,6 +71,43 @@ fn mouse_capture_bytes(enable: bool) -> Vec<u8> {
         let _ = crossterm::queue!(&mut bytes, DisableMouseCapture);
     }
     bytes
+}
+
+#[cfg(test)]
+fn keyboard_enhancement_bytes(enable: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if enable {
+        let _ = crossterm::queue!(
+            &mut bytes,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+    } else {
+        let _ = crossterm::queue!(&mut bytes, PopKeyboardEnhancementFlags);
+    }
+    bytes
+}
+
+fn enable_input_modes(
+    stdout: &mut std::io::Stdout,
+    mode: TerminalMode,
+    profile: &CapabilityProfile,
+) -> std::io::Result<()> {
+    if profile.focus_reporting {
+        execute!(stdout, EnableFocusChange)?;
+        FOCUS_REPORTING_ENABLED.store(true, Ordering::SeqCst);
+    }
+    if should_enable_mouse(mode, profile) {
+        execute!(stdout, EnableMouseCapture)?;
+        MOUSE_REPORTING_ENABLED.store(true, Ordering::SeqCst);
+    }
+    if should_enable_kitty_keyboard(profile) {
+        execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+        KEYBOARD_ENHANCEMENT_ENABLED.store(true, Ordering::SeqCst);
+    }
+    Ok(())
 }
 
 fn active_code(mode: TerminalMode) -> u8 {
@@ -137,6 +180,9 @@ fn restore_terminal_io(leave_alternate_screen: bool) -> std::io::Result<()> {
             first_error = Some(error);
         }
     };
+    if KEYBOARD_ENHANCEMENT_ENABLED.swap(false, Ordering::SeqCst) {
+        record(execute!(stdout, PopKeyboardEnhancementFlags));
+    }
     if FOCUS_REPORTING_ENABLED.swap(false, Ordering::SeqCst) {
         record(execute!(stdout, DisableFocusChange));
     }
@@ -259,19 +305,9 @@ impl TerminalSession {
             let _ = restore_terminal_io(mode == TerminalMode::Fullscreen);
             return Err(error.into());
         }
-        if profile.focus_reporting {
-            if let Err(error) = execute!(stdout, EnableFocusChange) {
-                let _ = restore_terminal_io(mode == TerminalMode::Fullscreen);
-                return Err(error.into());
-            }
-            FOCUS_REPORTING_ENABLED.store(true, Ordering::SeqCst);
-        }
-        if should_enable_mouse(mode, &profile) {
-            if let Err(error) = execute!(stdout, EnableMouseCapture) {
-                let _ = restore_terminal_io(mode == TerminalMode::Fullscreen);
-                return Err(error.into());
-            }
-            MOUSE_REPORTING_ENABLED.store(true, Ordering::SeqCst);
+        if let Err(error) = enable_input_modes(&mut stdout, mode, &profile) {
+            let _ = restore_terminal_io(mode == TerminalMode::Fullscreen);
+            return Err(error.into());
         }
         let capture = CaptureWriter::default();
         let terminal = match new_terminal(&capture) {
@@ -530,19 +566,9 @@ impl TerminalSession {
             let _ = restore_terminal_io(self.mode == TerminalMode::Fullscreen);
             return Err(error.into());
         }
-        if self.output.profile().focus_reporting {
-            if let Err(error) = execute!(stdout, EnableFocusChange) {
-                let _ = restore_terminal_io(self.mode == TerminalMode::Fullscreen);
-                return Err(error.into());
-            }
-            FOCUS_REPORTING_ENABLED.store(true, Ordering::SeqCst);
-        }
-        if should_enable_mouse(self.mode, self.output.profile()) {
-            if let Err(error) = execute!(stdout, EnableMouseCapture) {
-                let _ = restore_terminal_io(self.mode == TerminalMode::Fullscreen);
-                return Err(error.into());
-            }
-            MOUSE_REPORTING_ENABLED.store(true, Ordering::SeqCst);
+        if let Err(error) = enable_input_modes(&mut stdout, self.mode, self.output.profile()) {
+            let _ = restore_terminal_io(self.mode == TerminalMode::Fullscreen);
+            return Err(error.into());
         }
         match self.mode {
             TerminalMode::Fullscreen => {
@@ -659,6 +685,45 @@ mod tests {
         {
             assert!(mouse_capture_bytes(true).is_empty());
             assert!(mouse_capture_bytes(false).is_empty());
+        }
+    }
+
+    #[test]
+    fn kitty_keyboard_requires_local_tty_without_mux_or_ssh() {
+        let mut profile = CapabilityProfile {
+            is_tty: true,
+            kitty_keyboard: true,
+            ..CapabilityProfile::default()
+        };
+        assert!(should_enable_kitty_keyboard(&profile));
+
+        profile.ssh = true;
+        assert!(!should_enable_kitty_keyboard(&profile));
+        profile.ssh = false;
+
+        profile.multiplexer = Some(Multiplexer::Tmux);
+        assert!(!should_enable_kitty_keyboard(&profile));
+        profile.multiplexer = None;
+
+        profile.is_tty = false;
+        assert!(!should_enable_kitty_keyboard(&profile));
+        profile.is_tty = true;
+
+        profile.kitty_keyboard = false;
+        assert!(!should_enable_kitty_keyboard(&profile));
+
+        #[cfg(not(windows))]
+        {
+            let push = keyboard_enhancement_bytes(true);
+            let pop = keyboard_enhancement_bytes(false);
+            assert!(!push.is_empty());
+            assert!(!pop.is_empty());
+            assert_ne!(push, pop);
+        }
+        #[cfg(windows)]
+        {
+            assert!(keyboard_enhancement_bytes(true).is_empty());
+            assert!(keyboard_enhancement_bytes(false).is_empty());
         }
     }
 

@@ -37,7 +37,7 @@ impl AppState {
         self.search.open();
         self.search_resume = None;
         self.clear_selection();
-        self.quit_armed = false;
+        self.disarm_quit();
         self.status_hint = None;
         effects
     }

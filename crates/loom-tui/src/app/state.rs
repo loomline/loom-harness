@@ -43,6 +43,11 @@ use super::ui_descriptors::{normalize_ui_descriptors, normalize_ui_render_descri
 pub const DEFAULT_VIEWPORT_WIDTH: usize = 80;
 /// Default terminal height before the first resize event.
 pub const DEFAULT_VIEWPORT_HEIGHT: usize = 24;
+/// Maximum interval between consecutive `Ctrl+C` presses on an idle, empty
+/// composer that still confirms quitting.
+pub const QUIT_ARM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Transient status hint displayed while `Ctrl+C` quit confirmation is armed.
+pub(crate) const QUIT_ARM_HINT: &str = "press Ctrl+C again within 2s to quit";
 /// Horizontal columns reserved by the composer frame (borders and padding).
 pub const COMPOSER_CHROME_WIDTH: usize = 4;
 /// Maximum display width of a fork-choice label.
@@ -187,6 +192,9 @@ pub struct AppState {
     pub quit: bool,
     /// First Ctrl+C observed on an empty composer.
     pub quit_armed: bool,
+    /// Timestamp when [`Self::quit_armed`] was set, used to enforce
+    /// [`QUIT_ARM_TIMEOUT`].
+    pub quit_armed_at: Option<std::time::Instant>,
     /// Persistent flag set while the tab's connection is lost and reconnecting.
     pub connection_lost: bool,
     /// Transient status-line hint (quit prompt or last error toast).
@@ -345,6 +353,7 @@ impl AppState {
             spinner_tick: 0,
             quit: false,
             quit_armed: false,
+            quit_armed_at: None,
             connection_lost: false,
             status_hint: None,
             fork_choices,
@@ -557,10 +566,35 @@ impl AppState {
         self.theme_name = name;
     }
 
+    /// Arm double-tap quit confirmation at `now`.
+    pub(crate) fn arm_quit_at(&mut self, now: std::time::Instant) {
+        self.quit_armed = true;
+        self.quit_armed_at = Some(now);
+    }
+
+    /// Clear double-tap quit confirmation and its timestamp.
+    pub(crate) fn disarm_quit(&mut self) {
+        self.quit_armed = false;
+        self.quit_armed_at = None;
+    }
+
+    /// Whether double-tap quit confirmation is still within [`QUIT_ARM_TIMEOUT`]
+    /// at `now`.
+    pub(crate) fn quit_arm_active_at(&self, now: std::time::Instant) -> bool {
+        self.quit_armed
+            && self
+                .quit_armed_at
+                .is_some_and(|armed_at| now.saturating_duration_since(armed_at) < QUIT_ARM_TIMEOUT)
+    }
+
     /// Resolve the effective palette using [`Self::theme_name`] and
     /// [`Self::themes`], falling back to `fallback` when unmatched or empty.
+    ///
+    /// Re-applies `fallback.color_depth` so server-advertised theme descriptors
+    /// cannot bypass `NO_COLOR` or lower color depths.
     pub fn resolved_theme(&self, fallback: crate::theme::Theme) -> crate::theme::Theme {
         crate::theme::resolve_theme_descriptor(self.theme_name.as_deref(), &self.themes, fallback)
+            .adapt_for_color_depth(fallback.color_depth)
     }
 
     /// Replace extension states from a snapshot, sorted by `(extension, key)`
@@ -767,6 +801,12 @@ impl AppState {
             self.transcript.advance_reveal(now)
         };
         let mut effects = self.file_search.on_tick(self.spinner_tick);
+        if self.quit_armed && !self.quit_arm_active_at(now) {
+            self.disarm_quit();
+            if self.status_hint.as_deref() == Some(QUIT_ARM_HINT) {
+                self.status_hint = None;
+            }
+        }
         if self
             .vim
             .flush_expired_escape(self.composer.editor_mut(), now)
@@ -1186,5 +1226,34 @@ mod tests {
         assert!(state.command_completion.items().is_empty());
         assert!(!state.file_search.is_open());
         assert!(state.triggers.groups().is_empty());
+    }
+
+    #[test]
+    fn resolved_theme_preserves_fallback_color_depth_for_server_descriptors() {
+        let mut state = state();
+        state.set_themes(vec![ThemeDescriptor {
+            name: "neon".to_string(),
+            description: None,
+            data: serde_json::json!({
+                "base": "dark",
+                "accent": "#ff00ff",
+                "fg": "#112233",
+            }),
+        }]);
+        state.set_theme_name(Some("neon".to_string()));
+
+        let plain = state.resolved_theme(crate::theme::Theme::plain());
+        assert_eq!(plain.color_depth, crate::term::ColorDepth::None);
+        assert_eq!(plain.accent.fg, None);
+        assert_eq!(plain.base.fg, None);
+
+        let ansi16 = state.resolved_theme(
+            crate::theme::Theme::dark().adapt_for_color_depth(crate::term::ColorDepth::Ansi16),
+        );
+        assert_eq!(ansi16.color_depth, crate::term::ColorDepth::Ansi16);
+        assert!(!matches!(
+            ansi16.accent.fg,
+            Some(ratatui::style::Color::Rgb(_, _, _) | ratatui::style::Color::Indexed(_))
+        ));
     }
 }

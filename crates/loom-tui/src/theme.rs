@@ -48,9 +48,14 @@ pub enum Background {
     Light,
 }
 
+use crate::term::ColorDepth;
+
 /// Semantic styles used by the TUI widgets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
+    /// Active color depth for this palette; controls degradation in syntax
+    /// highlighting, welcome logos, and custom server theme overlays.
+    pub color_depth: ColorDepth,
     /// Default text and surface style.
     pub base: Style,
     /// Secondary or de-emphasized text.
@@ -97,6 +102,7 @@ impl Theme {
         let fg = Color::Rgb(226, 230, 236);
         let bg = Color::Rgb(18, 20, 26);
         Self {
+            color_depth: ColorDepth::TrueColor,
             base: Style::default().fg(fg).bg(bg),
             dim: Style::default().fg(Color::Rgb(132, 140, 158)),
             accent: Style::default()
@@ -144,6 +150,7 @@ impl Theme {
         let fg = Color::Rgb(34, 39, 46);
         let bg = Color::Rgb(250, 250, 248);
         Self {
+            color_depth: ColorDepth::TrueColor,
             base: Style::default().fg(fg).bg(bg),
             dim: Style::default().fg(Color::Rgb(104, 112, 126)),
             accent: Style::default()
@@ -186,13 +193,54 @@ impl Theme {
         }
     }
 
+    /// Monochrome palette with all foreground and background colors stripped
+    /// for `NO_COLOR` terminals, retaining non-color modifiers for hierarchy.
+    pub fn plain() -> Self {
+        Self::dark().adapt_for_color_depth(ColorDepth::None)
+    }
+
+    /// Adapt every semantic style in this theme down to `depth`.
+    ///
+    /// For [`ColorDepth::None`], all foreground, background, and underline
+    /// colors are removed while non-color modifiers are retained (and
+    /// `selection` gains `REVERSED` so selected rows remain distinguishable).
+    pub fn adapt_for_color_depth(self, depth: ColorDepth) -> Self {
+        let adapt = |style: Style| adapt_style(style, depth);
+        let mut selection = adapt(self.selection);
+        if depth == ColorDepth::None {
+            selection = selection.add_modifier(Modifier::REVERSED);
+        }
+        Self {
+            color_depth: depth,
+            base: adapt(self.base),
+            dim: adapt(self.dim),
+            accent: adapt(self.accent),
+            user: adapt(self.user),
+            assistant: adapt(self.assistant),
+            thinking: adapt(self.thinking),
+            tool: adapt(self.tool),
+            success: adapt(self.success),
+            warning: adapt(self.warning),
+            error: adapt(self.error),
+            border: adapt(self.border),
+            selection,
+            footer: adapt(self.footer),
+            status: adapt(self.status),
+            code_block: adapt(self.code_block),
+            code_inline: adapt(self.code_inline),
+            link: adapt(self.link),
+            tool_diff_add: adapt(self.tool_diff_add),
+            tool_diff_del: adapt(self.tool_diff_del),
+        }
+    }
+
     /// Whether the palette background is light.
     ///
     /// Uses the same channel-weighted luminance threshold as OSC 11 parsing
-    /// (0.299 R + 0.587 G + 0.114 B >= 0.5). Non-RGB backgrounds fall back to
+    /// (0.299 R + 0.587 G + 0.114 B >= 0.5). Missing backgrounds fall back to
     /// dark, which matches the default theme mode.
     pub fn is_light(&self) -> bool {
-        let Some(Color::Rgb(red, green, blue)) = self.base.bg else {
+        let Some((red, green, blue)) = self.base.bg.and_then(color_to_rgb) else {
             return false;
         };
         let luminance =
@@ -615,16 +663,147 @@ pub fn query_background_from_terminal(_timeout: Duration) -> Option<Background> 
     None
 }
 
+/// Standard 16 ANSI palette approximation used for downsampling RGB colors and
+/// evaluating luminance of named colors.
+const ANSI16_PALETTE: [(Color, (u8, u8, u8)); 16] = [
+    (Color::Black, (0, 0, 0)),
+    (Color::Red, (128, 0, 0)),
+    (Color::Green, (0, 128, 0)),
+    (Color::Yellow, (128, 128, 0)),
+    (Color::Blue, (0, 0, 128)),
+    (Color::Magenta, (128, 0, 128)),
+    (Color::Cyan, (0, 128, 128)),
+    (Color::Gray, (192, 192, 192)),
+    (Color::DarkGray, (128, 128, 128)),
+    (Color::LightRed, (255, 0, 0)),
+    (Color::LightGreen, (0, 255, 0)),
+    (Color::LightYellow, (255, 255, 0)),
+    (Color::LightBlue, (0, 0, 255)),
+    (Color::LightMagenta, (255, 0, 255)),
+    (Color::LightCyan, (0, 255, 255)),
+    (Color::White, (255, 255, 255)),
+];
+
+/// Adapt a color down to `depth`.
+pub fn adapt_color(color: Color, depth: ColorDepth) -> Color {
+    match depth {
+        ColorDepth::None => Color::Reset,
+        ColorDepth::TrueColor => color,
+        ColorDepth::Ansi256 => match color {
+            Color::Rgb(r, g, b) => Color::Indexed(rgb_to_ansi256(r, g, b)),
+            other => other,
+        },
+        ColorDepth::Ansi16 => match color {
+            Color::Rgb(r, g, b) => rgb_to_ansi16(r, g, b),
+            Color::Indexed(index) => {
+                let (r, g, b) = ansi256_to_rgb(index);
+                rgb_to_ansi16(r, g, b)
+            }
+            other => other,
+        },
+    }
+}
+
+fn adapt_style(mut style: Style, depth: ColorDepth) -> Style {
+    match depth {
+        ColorDepth::None => {
+            style.fg = None;
+            style.bg = None;
+            style.underline_color = None;
+        }
+        ColorDepth::TrueColor => {}
+        ColorDepth::Ansi256 | ColorDepth::Ansi16 => {
+            style.fg = style.fg.map(|color| adapt_color(color, depth));
+            style.bg = style.bg.map(|color| adapt_color(color, depth));
+            style.underline_color = style.underline_color.map(|color| adapt_color(color, depth));
+        }
+    }
+    style
+}
+
+fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
+    if r == g && g == b {
+        if r < 8 {
+            return 16;
+        }
+        if r > 248 {
+            return 231;
+        }
+        let step = ((u16::from(r) - 8) * 24) / 247;
+        return 232 + step.min(23) as u8;
+    }
+    let cube = |value: u8| -> u8 {
+        if value < 48 {
+            0
+        } else if value < 115 {
+            1
+        } else {
+            (value - 35) / 40
+        }
+    };
+    16 + 36 * cube(r) + 6 * cube(g) + cube(b)
+}
+
+fn rgb_to_ansi16(r: u8, g: u8, b: u8) -> Color {
+    let mut best = Color::White;
+    let mut best_dist = u32::MAX;
+    for (color, (pr, pg, pb)) in ANSI16_PALETTE {
+        let dr = i32::from(r) - i32::from(pr);
+        let dg = i32::from(g) - i32::from(pg);
+        let db = i32::from(b) - i32::from(pb);
+        let dist = (dr * dr + dg * dg + db * db) as u32;
+        if dist < best_dist {
+            best_dist = dist;
+            best = color;
+        }
+    }
+    best
+}
+
+fn ansi256_to_rgb(index: u8) -> (u8, u8, u8) {
+    match index {
+        0..=15 => ANSI16_PALETTE[index as usize].1,
+        16..=231 => {
+            const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+            let idx = index - 16;
+            let r = idx / 36;
+            let g = (idx % 36) / 6;
+            let b = idx % 6;
+            (LEVELS[r as usize], LEVELS[g as usize], LEVELS[b as usize])
+        }
+        232..=255 => {
+            let level = 8 + (index - 232) * 10;
+            (level, level, level)
+        }
+    }
+}
+
+fn color_to_rgb(color: Color) -> Option<(u8, u8, u8)> {
+    match color {
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        Color::Indexed(index) => Some(ansi256_to_rgb(index)),
+        Color::Reset => None,
+        other => ANSI16_PALETTE
+            .iter()
+            .find(|(candidate, _)| *candidate == other)
+            .map(|(_, rgb)| *rgb),
+    }
+}
+
 /// Resolve a theme mode, probing the terminal and environment in `Auto`.
 ///
 /// In `Auto` mode, `probe_enabled` gates the OSC 11 terminal probe (callers
 /// pass `std::io::stdin().is_terminal()`). When the probe yields nothing, the
-/// environment is consulted and dark is the final fallback.
+/// environment is consulted and dark is the final fallback. When `NO_COLOR` is
+/// set and non-empty, returns [`Theme::plain`] without probing the terminal.
 pub fn resolve_theme(
     mode: ThemeMode,
     env: &dyn Fn(&str) -> Option<String>,
     probe_enabled: bool,
 ) -> Theme {
+    if ColorDepth::detect_from_env(env) == ColorDepth::None {
+        return Theme::plain();
+    }
     match mode {
         ThemeMode::Dark => Theme::dark(),
         ThemeMode::Light => Theme::light(),
@@ -843,5 +1022,80 @@ mod tests {
         assert!(theme.is_light());
         theme.base.bg = None;
         assert!(!theme.is_light());
+        assert!(
+            Theme::light()
+                .adapt_for_color_depth(ColorDepth::Ansi256)
+                .is_light()
+        );
+        assert!(
+            !Theme::dark()
+                .adapt_for_color_depth(ColorDepth::Ansi256)
+                .is_light()
+        );
+        assert!(
+            Theme::light()
+                .adapt_for_color_depth(ColorDepth::Ansi16)
+                .is_light()
+        );
+        assert!(
+            !Theme::dark()
+                .adapt_for_color_depth(ColorDepth::Ansi16)
+                .is_light()
+        );
+    }
+
+    #[test]
+    fn adapt_for_color_depth_strips_or_downsamples_every_style() {
+        let plain = Theme::dark().adapt_for_color_depth(ColorDepth::None);
+        assert_eq!(plain, Theme::plain());
+        assert_eq!(plain.color_depth, ColorDepth::None);
+        for style in [
+            plain.base,
+            plain.dim,
+            plain.accent,
+            plain.user,
+            plain.assistant,
+            plain.thinking,
+            plain.tool,
+            plain.success,
+            plain.warning,
+            plain.error,
+            plain.border,
+            plain.selection,
+            plain.footer,
+            plain.status,
+            plain.code_block,
+            plain.code_inline,
+            plain.link,
+            plain.tool_diff_add,
+            plain.tool_diff_del,
+        ] {
+            assert_eq!(style.fg, None);
+            assert_eq!(style.bg, None);
+            assert_eq!(style.underline_color, None);
+        }
+        assert!(plain.accent.add_modifier.contains(Modifier::BOLD));
+        assert!(plain.selection.add_modifier.contains(Modifier::REVERSED));
+
+        let c256 = Theme::dark().adapt_for_color_depth(ColorDepth::Ansi256);
+        assert_eq!(c256.color_depth, ColorDepth::Ansi256);
+        assert!(matches!(c256.base.fg, Some(Color::Indexed(_))));
+        assert!(matches!(c256.accent.fg, Some(Color::Indexed(_))));
+
+        let c16 = Theme::dark().adapt_for_color_depth(ColorDepth::Ansi16);
+        assert_eq!(c16.color_depth, ColorDepth::Ansi16);
+        assert!(!matches!(
+            c16.base.fg,
+            Some(Color::Rgb(_, _, _) | Color::Indexed(_))
+        ));
+        assert!(!matches!(
+            c16.tool_diff_add.fg,
+            Some(Color::Rgb(_, _, _) | Color::Indexed(_))
+        ));
+
+        let env = env_with(&[("NO_COLOR", "1")]);
+        assert_eq!(resolve_theme(ThemeMode::Dark, &env, false), Theme::plain());
+        assert_eq!(resolve_theme(ThemeMode::Light, &env, false), Theme::plain());
+        assert_eq!(resolve_theme(ThemeMode::Auto, &env, false), Theme::plain());
     }
 }

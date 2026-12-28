@@ -45,8 +45,8 @@ pub use app::{
     ARTIFACT_PREVIEW_BYTES, Activity, AppState, ApprovalChoice, ArtifactModalState, AttachmentChip,
     BoardModalMode, BoardModalState, CloseTabChoice, DEFAULT_BOARD_MEMBER_ID,
     DEFAULT_BOARD_READ_LIMIT, Effect, ExtensionUiControlState, ForkChoice, Modal, ModalStack,
-    OpenedSession, PickerMode, ProfileAction, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget,
-    SidePanelStatus, SubagentSidePanel, SubsessionListItem, SubsessionsModalMode,
+    OpenedSession, PickerMode, ProfileAction, QUIT_ARM_TIMEOUT, RpcOutcome, SUBAGENT_HISTORY_LIMIT,
+    SessionTarget, SidePanelStatus, SubagentSidePanel, SubsessionListItem, SubsessionsModalMode,
     SubsessionsModalState, TabBarState, TabSummary, controls_from_document, extension_ui_prompt,
     extension_ui_values, filter_models, filter_sessions, is_child_approval,
 };
@@ -98,7 +98,7 @@ pub use slash::{
     SlashCommand, SlashInvocation, SlashPalette, builtin_commands, merge_commands, parse_slash,
 };
 pub use term::{
-    Capability, CapabilityProfile, ControlOutcome, CursorVisibility, EmittedControl,
+    Capability, CapabilityProfile, ColorDepth, ControlOutcome, CursorVisibility, EmittedControl,
     InlineImageProtocol, MAX_CLIPBOARD_BYTES, MAX_NOTIFICATION_BODY_CHARS,
     MAX_NOTIFICATION_TITLE_CHARS, MAX_RAW_CONTROL_BYTES, Multiplexer, NotificationMethod,
     RejectReason, SYNC_BEGIN, SYNC_END, TerminalMode, TerminalOutput, TerminalSession,
@@ -106,7 +106,7 @@ pub use term::{
     preferred_mode, sanitize_notification_text, synchronized_frame,
 };
 pub use theme::{
-    Background, OSC11_PROBE_TIMEOUT, Theme, ThemeMode, detect_background_from_env,
+    Background, OSC11_PROBE_TIMEOUT, Theme, ThemeMode, adapt_color, detect_background_from_env,
     parse_osc11_background, query_background_from_terminal, resolve_theme,
 };
 pub use tool::{

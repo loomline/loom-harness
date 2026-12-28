@@ -446,12 +446,13 @@ pub async fn run_tui_shell(
             )));
         }
     }
+    let profile = CapabilityProfile::detect();
     let theme = resolve_theme(
         options.theme_mode,
         &|key| std::env::var(key).ok(),
         std::io::stdin().is_terminal(),
-    );
-    let profile = CapabilityProfile::detect();
+    )
+    .adapt_for_color_depth(profile.color_depth);
     let resolved = resolve_notifications(&options.notifications, &profile);
     let resolved_mouse = resolve_mouse(&options.mouse, &resolved.profile);
     let mode = resolved_mouse.profile.preferred_mode(options.terminal_mode);

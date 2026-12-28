@@ -9,7 +9,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::theme::Theme;
+use crate::term::ColorDepth;
+use crate::theme::{Theme, adapt_color};
 use crate::welcome::{WelcomeCardLine, WelcomeSpec, WelcomeTone};
 use crate::width::{display_width, truncate_with_ellipsis};
 
@@ -187,7 +188,12 @@ fn build_wide_lines_with_image(
     let logo_lines = if let Some(img) = image_spec {
         vec![Line::from(Span::raw(" ".repeat(img.cols as usize))); img.rows as usize]
     } else {
-        render_logo_lines(spec, use_color)
+        let depth = if use_color {
+            theme.color_depth
+        } else {
+            ColorDepth::None
+        };
+        render_logo_lines(spec, depth)
     };
     let mut placement: Option<(usize, usize, u16, u16)> =
         image_spec.map(|img| (left_pad, 0, img.cols, img.rows));
@@ -333,8 +339,8 @@ fn logo_lines_empty_check(lines: &[Line<'static>]) -> bool {
     lines.is_empty()
 }
 
-fn render_logo_lines(spec: &WelcomeSpec, use_color: bool) -> Vec<Line<'static>> {
-    if use_color && !spec.logo_color.is_empty() {
+fn render_logo_lines(spec: &WelcomeSpec, color_depth: ColorDepth) -> Vec<Line<'static>> {
+    if color_depth != ColorDepth::None && !spec.logo_color.is_empty() {
         spec.logo_color
             .iter()
             .map(|row| {
@@ -343,10 +349,10 @@ fn render_logo_lines(spec: &WelcomeSpec, use_color: bool) -> Vec<Line<'static>> 
                     .map(|span| {
                         let mut style = Style::default();
                         if let Some((r, g, b)) = span.fg {
-                            style = style.fg(Color::Rgb(r, g, b));
+                            style = style.fg(adapt_color(Color::Rgb(r, g, b), color_depth));
                         }
                         if let Some((r, g, b)) = span.bg {
-                            style = style.bg(Color::Rgb(r, g, b));
+                            style = style.bg(adapt_color(Color::Rgb(r, g, b), color_depth));
                         }
                         if span.bold {
                             style = style.add_modifier(Modifier::BOLD);
@@ -483,6 +489,25 @@ mod tests {
         let text = text_of(&lines);
         assert!(text.contains("[S]"));
         assert!(!text.contains("▀▀"));
+    }
+
+    #[test]
+    fn plain_theme_strips_welcome_colors_and_logo_even_when_use_color_is_true() {
+        let lines = compose_welcome(
+            &sample_spec(),
+            Rect::new(0, 0, 80, 24),
+            &Theme::plain(),
+            true,
+        );
+        let text = text_of(&lines);
+        assert!(text.contains("[S]"));
+        assert!(!text.contains("▀▀"));
+        for line in &lines {
+            for span in &line.spans {
+                assert_eq!(span.style.fg, None);
+                assert_eq!(span.style.bg, None);
+            }
+        }
     }
 
     #[test]

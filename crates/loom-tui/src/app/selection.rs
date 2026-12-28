@@ -356,6 +356,16 @@ impl AppState {
         let action = self
             .keymap
             .resolve(&[Context::Transcript, Context::Global], key);
+        if matches!(action, Some(Action::ClearOrQuit)) && !self.selection.is_empty() {
+            let text = self.selection.text(&self.transcript);
+            self.exit_select_mode();
+            if !text.is_empty() {
+                self.disarm_quit();
+                self.status_hint = Some("copied selection".to_string());
+                return DispatchOutcome::Handled(vec![Effect::CopySelection(text)]);
+            }
+            return DispatchOutcome::Handled(Vec::new());
+        }
         if plain_escape(key)
             || matches!(
                 action,

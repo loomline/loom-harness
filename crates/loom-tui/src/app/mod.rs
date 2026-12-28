@@ -95,7 +95,10 @@ pub use modals::{
 pub(crate) use modals::{allow_always_enabled, format_approval_arg_lines, modal_outer_width};
 pub use shell::{TabBarState, TabSummary};
 pub use side_panel::{SUBAGENT_HISTORY_LIMIT, SidePanelStatus, SubagentSidePanel};
-pub use state::{AppState, COMPOSER_CHROME_WIDTH, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
+pub use state::{
+    AppState, COMPOSER_CHROME_WIDTH, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH,
+    QUIT_ARM_TIMEOUT,
+};
 pub use subsession_modal::{
     ProfileAction, SubsessionListItem, SubsessionsModalMode, SubsessionsModalState,
 };

@@ -612,7 +612,7 @@ impl AppState {
     }
 
     fn handle_paste(&mut self, text: &str) -> Vec<Effect> {
-        self.quit_armed = false;
+        self.disarm_quit();
         self.status_hint = None;
         if let Some(modal) = self.modals.top_mut() {
             modal.handle_paste(text);

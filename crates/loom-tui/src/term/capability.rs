@@ -78,6 +78,48 @@ pub enum InlineImageProtocol {
     Kitty,
 }
 
+/// Terminal color depth capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum ColorDepth {
+    /// No color output (`NO_COLOR` set and non-empty).
+    None,
+    /// Basic 16-color ANSI palette.
+    #[default]
+    Ansi16,
+    /// 256-color indexed ANSI palette.
+    Ansi256,
+    /// 24-bit RGB truecolor.
+    TrueColor,
+}
+
+impl ColorDepth {
+    /// Detect color depth from an environment lookup without reading the
+    /// process environment directly.
+    ///
+    /// Precedence:
+    /// 1. Non-empty `NO_COLOR` -> [`ColorDepth::None`]
+    /// 2. `COLORTERM` equal to `truecolor` or `24bit` -> [`ColorDepth::TrueColor`]
+    /// 3. `TERM` containing `256color` -> [`ColorDepth::Ansi256`]
+    /// 4. Otherwise -> [`ColorDepth::Ansi16`]
+    pub fn detect_from_env(env: &dyn Fn(&str) -> Option<String>) -> Self {
+        if env("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+            return Self::None;
+        }
+        if let Some(colorterm) = env("COLORTERM") {
+            let lower = colorterm.trim().to_ascii_lowercase();
+            if lower == "truecolor" || lower == "24bit" {
+                return Self::TrueColor;
+            }
+        }
+        if let Some(term) = env("TERM")
+            && term.to_ascii_lowercase().contains("256color")
+        {
+            return Self::Ansi256;
+        }
+        Self::Ansi16
+    }
+}
+
 /// Snapshot of terminal capabilities and environment facts.
 ///
 /// The struct is plain data so it is cheap to copy into the output arbiter
@@ -87,6 +129,8 @@ pub struct CapabilityProfile {
     /// Whether the output stream is a terminal. A false value disables every
     /// advanced capability.
     pub is_tty: bool,
+    /// Detected color depth (`NO_COLOR`, `COLORTERM`, `TERM`).
+    pub color_depth: ColorDepth,
     /// DEC mode 2026 synchronized output.
     pub synchronized_output: bool,
     /// Alternate screen buffer.
@@ -103,6 +147,8 @@ pub struct CapabilityProfile {
     pub mouse_reporting: bool,
     /// Focus event reporting mode.
     pub focus_reporting: bool,
+    /// Kitty keyboard protocol (CSI u) disambiguation support.
+    pub kitty_keyboard: bool,
     /// Inline raster image protocol supported locally (never claimed over SSH
     /// or unconfirmed multiplexers).
     pub inline_images: InlineImageProtocol,
@@ -133,8 +179,10 @@ impl CapabilityProfile {
             .iter()
             .any(|key| non_empty(env, key).is_some());
         let multiplexer = detect_multiplexer(env, term.as_deref());
+        let color_depth = ColorDepth::detect_from_env(env);
         let mut profile = Self {
             is_tty,
+            color_depth,
             ssh,
             multiplexer,
             term_program,
@@ -195,6 +243,7 @@ impl CapabilityProfile {
         self.notify_bel = caps.notify_bel;
         self.mouse_reporting = caps.mouse_reporting;
         self.focus_reporting = caps.focus_reporting;
+        self.kitty_keyboard = caps.kitty_keyboard;
         self.inline_images = caps.inline_images;
     }
 
@@ -279,6 +328,7 @@ enum TerminalFamily {
     Kitty,
     WezTerm,
     Alacritty,
+    Foot,
     WindowsTerminal,
     VSCode,
     Xterm,
@@ -295,6 +345,7 @@ struct FamilyCapabilities {
     notify_bel: bool,
     mouse_reporting: bool,
     focus_reporting: bool,
+    kitty_keyboard: bool,
     inline_images: InlineImageProtocol,
 }
 
@@ -310,6 +361,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                kitty_keyboard: true,
                 inline_images: InlineImageProtocol::Iterm2,
             },
             Self::Ghostty => FamilyCapabilities {
@@ -321,6 +373,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                kitty_keyboard: true,
                 inline_images: InlineImageProtocol::Kitty,
             },
             Self::Kitty => FamilyCapabilities {
@@ -333,6 +386,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                kitty_keyboard: true,
                 inline_images: InlineImageProtocol::Kitty,
             },
             Self::WezTerm => FamilyCapabilities {
@@ -344,6 +398,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                kitty_keyboard: true,
                 inline_images: InlineImageProtocol::Kitty,
             },
             Self::Alacritty => FamilyCapabilities {
@@ -355,6 +410,19 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                kitty_keyboard: true,
+                inline_images: InlineImageProtocol::None,
+            },
+            Self::Foot => FamilyCapabilities {
+                synchronized_output: true,
+                alternate_screen: true,
+                clipboard_osc52: true,
+                notify_osc9: false,
+                notify_osc777: false,
+                notify_bel: true,
+                mouse_reporting: true,
+                focus_reporting: true,
+                kitty_keyboard: true,
                 inline_images: InlineImageProtocol::None,
             },
             Self::WindowsTerminal => FamilyCapabilities {
@@ -366,6 +434,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                kitty_keyboard: false,
                 inline_images: InlineImageProtocol::None,
             },
             Self::VSCode => FamilyCapabilities {
@@ -377,6 +446,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                kitty_keyboard: false,
                 inline_images: InlineImageProtocol::None,
             },
             Self::Xterm => FamilyCapabilities {
@@ -388,6 +458,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                kitty_keyboard: false,
                 inline_images: InlineImageProtocol::None,
             },
             Self::AppleTerminal => FamilyCapabilities {
@@ -399,6 +470,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: false,
+                kitty_keyboard: false,
                 inline_images: InlineImageProtocol::None,
             },
         }
@@ -434,6 +506,8 @@ fn detect_family(
         Some(TerminalFamily::WezTerm)
     } else if term.starts_with("alacritty") {
         Some(TerminalFamily::Alacritty)
+    } else if term.starts_with("foot") {
+        Some(TerminalFamily::Foot)
     } else if term.starts_with("xterm") {
         Some(TerminalFamily::Xterm)
     } else {
@@ -471,6 +545,88 @@ mod tests {
         assert!(!profile.notify_bel);
         assert!(!profile.mouse_reporting);
         assert!(!profile.focus_reporting);
+        assert!(!profile.kitty_keyboard);
+    }
+
+    #[test]
+    fn color_depth_detection_precedence() {
+        assert_eq!(
+            ColorDepth::detect_from_env(&env_with(&[
+                ("NO_COLOR", "1"),
+                ("COLORTERM", "truecolor"),
+                ("TERM", "xterm-256color"),
+            ])),
+            ColorDepth::None
+        );
+        // Empty NO_COLOR does not disable color per no-color.org.
+        assert_eq!(
+            ColorDepth::detect_from_env(&env_with(
+                &[("NO_COLOR", ""), ("COLORTERM", "truecolor"),]
+            )),
+            ColorDepth::TrueColor
+        );
+        assert_eq!(
+            ColorDepth::detect_from_env(&env_with(&[("COLORTERM", "24bit")])),
+            ColorDepth::TrueColor
+        );
+        assert_eq!(
+            ColorDepth::detect_from_env(&env_with(&[("COLORTERM", " TRUECOLOR ")])),
+            ColorDepth::TrueColor
+        );
+        assert_eq!(
+            ColorDepth::detect_from_env(&env_with(&[("TERM", "xterm-256color")])),
+            ColorDepth::Ansi256
+        );
+        assert_eq!(
+            ColorDepth::detect_from_env(&env_with(&[("TERM", "tmux-256color")])),
+            ColorDepth::Ansi256
+        );
+        assert_eq!(
+            ColorDepth::detect_from_env(&env_with(&[("TERM", "xterm")])),
+            ColorDepth::Ansi16
+        );
+        assert_eq!(
+            ColorDepth::detect_from_env(&env_with(&[])),
+            ColorDepth::Ansi16
+        );
+        // NO_COLOR still yields None on non-TTY / SSH / multiplexer profiles.
+        let ssh_no_color = detect(&[("SSH_TTY", "/dev/pts/1"), ("NO_COLOR", "1")]);
+        assert_eq!(ssh_no_color.color_depth, ColorDepth::None);
+    }
+
+    #[test]
+    fn kitty_keyboard_enabled_only_for_local_modern_terminals() {
+        assert!(detect(&[("TERM", "xterm-kitty")]).kitty_keyboard);
+        assert!(detect(&[("TERM_PROGRAM", "ghostty"), ("TERM", "xterm-ghostty")]).kitty_keyboard);
+        assert!(detect(&[("TERM_PROGRAM", "wezterm"), ("TERM", "wezterm")]).kitty_keyboard);
+        assert!(detect(&[("TERM", "foot")]).kitty_keyboard);
+        assert!(detect(&[("TERM", "foot-extra")]).kitty_keyboard);
+        assert!(
+            detect(&[("TERM_PROGRAM", "iTerm.app"), ("TERM", "xterm-256color")]).kitty_keyboard
+        );
+        assert!(detect(&[("TERM_PROGRAM", "alacritty"), ("TERM", "alacritty")]).kitty_keyboard);
+        assert!(!detect(&[("TERM", "xterm-256color")]).kitty_keyboard);
+        assert!(
+            !detect(&[
+                ("TERM_PROGRAM", "Apple_Terminal"),
+                ("TERM", "xterm-256color")
+            ])
+            .kitty_keyboard
+        );
+        assert!(!detect(&[("TERM", "dumb")]).kitty_keyboard);
+        assert!(
+            !detect(&[
+                ("TMUX", "/tmp/tmux-501/default,1,0"),
+                ("TERM", "tmux-256color"),
+                ("TERM_PROGRAM", "kitty"),
+            ])
+            .kitty_keyboard
+        );
+        assert!(!detect(&[("SSH_TTY", "/dev/pts/0"), ("TERM", "xterm-kitty")]).kitty_keyboard);
+        assert!(
+            !CapabilityProfile::detect_from(&env_with(&[("TERM", "xterm-kitty")]), false)
+                .kitty_keyboard
+        );
     }
 
     #[test]

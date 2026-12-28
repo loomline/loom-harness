@@ -12,7 +12,8 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, ThemeSet};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 
-use crate::theme::Theme;
+use crate::term::ColorDepth;
+use crate::theme::{Theme, adapt_color};
 use crate::width::sanitize_text;
 
 /// Maximum input bytes accepted for syntax highlighting before falling back to
@@ -82,7 +83,12 @@ fn find_syntax<'a>(syntaxes: &'a SyntaxSet, language: Option<&str>) -> &'a Synta
 fn merge_style(source: syntect::highlighting::Style, theme: &Theme) -> Style {
     let color = source.foreground;
     let mut style = theme.code_block;
-    style.fg = Some(Color::Rgb(color.r, color.g, color.b));
+    if theme.color_depth != ColorDepth::None {
+        style.fg = Some(adapt_color(
+            Color::Rgb(color.r, color.g, color.b),
+            theme.color_depth,
+        ));
+    }
     if source.font_style.contains(FontStyle::BOLD) {
         style = style.add_modifier(Modifier::BOLD);
     }
@@ -215,5 +221,38 @@ mod tests {
         let lines = highlight_code("", Some("rust"), &theme);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].spans.iter().all(|span| span.content.is_empty()));
+    }
+
+    #[test]
+    fn highlight_respects_color_depth_and_no_color() {
+        let plain = Theme::plain();
+        let lines = highlight_code("fn main() { return 1; }", Some("rust"), &plain);
+        assert!(!lines.is_empty());
+        for line in &lines {
+            assert_eq!(line.style.fg, None);
+            assert_eq!(line.style.bg, None);
+            for span in &line.spans {
+                assert_eq!(span.style.fg, None);
+                assert_eq!(span.style.bg, None);
+            }
+        }
+
+        let c256 = Theme::dark().adapt_for_color_depth(ColorDepth::Ansi256);
+        let lines256 = highlight_code("fn main() { return 1; }", Some("rust"), &c256);
+        assert!(
+            lines256[0]
+                .spans
+                .iter()
+                .all(|span| !matches!(span.style.fg, Some(Color::Rgb(_, _, _))))
+        );
+
+        let c16 = Theme::dark().adapt_for_color_depth(ColorDepth::Ansi16);
+        let lines16 = highlight_code("fn main() { return 1; }", Some("rust"), &c16);
+        assert!(
+            lines16[0].spans.iter().all(|span| !matches!(
+                span.style.fg,
+                Some(Color::Rgb(_, _, _) | Color::Indexed(_))
+            ))
+        );
     }
 }

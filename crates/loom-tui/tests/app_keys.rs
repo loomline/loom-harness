@@ -231,11 +231,35 @@ fn other_key_disarms_quit_and_clears_hint() {
     let mut state = new_state();
     press(&mut state, ctrl('c'));
     assert!(state.quit_armed);
+    assert!(state.quit_armed_at.is_some());
 
     // F1 opens help and clears the transient quit hint.
     press(&mut state, key(KeyCode::F(1)));
     assert!(!state.quit_armed);
+    assert!(state.quit_armed_at.is_none());
     assert!(state.status_hint.is_none());
+}
+
+#[test]
+fn ctrl_c_cancels_running_turn_before_arming_quit() {
+    let mut state = new_state();
+    state.running = true;
+    let effects = press(&mut state, ctrl('c'));
+    assert_eq!(effects, vec![Effect::Cancel]);
+    assert!(!state.quit_armed);
+    assert!(state.quit_armed_at.is_none());
+    assert!(!state.quit);
+    assert_eq!(state.status_hint.as_deref(), Some("cancelling turn..."));
+
+    // Once the turn stops, Ctrl+C falls through to arm/quit.
+    state.running = false;
+    assert!(press(&mut state, ctrl('c')).is_empty());
+    assert!(state.quit_armed);
+    assert!(state.quit_armed_at.is_some());
+    assert_eq!(
+        state.status_hint.as_deref(),
+        Some("press Ctrl+C again within 2s to quit")
+    );
 }
 
 #[test]
