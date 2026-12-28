@@ -168,11 +168,13 @@ pub enum Modal {
     /// Session list with filter, resume, rename, delete, and new-session
     /// actions.
     SessionPicker {
-        /// Entries loaded from `session/list`; empty while loading.
+        /// Entries loaded from `session/list`.
         entries: Vec<SessionListEntry>,
-        /// Filter editor text; matches name and id substrings.
+        /// True while the initial `session/list` request is in flight.
+        loading: bool,
+        /// Filter editor text; matches name, id, last user message, and model.
         filter: Composer,
-        /// Index into the filtered entry list.
+        /// Index into the filtered, threaded entry list.
         selected: usize,
         /// Active sub-dialog.
         mode: PickerMode,
@@ -225,10 +227,16 @@ pub enum Modal {
     TreePicker {
         /// Tree loaded from `session/tree`; `None` while loading.
         tree: Option<SessionTreeResult>,
-        /// Index into the visible rows produced by `flatten_tree`.
+        /// Index into the visible rows produced by `flatten_tree_filtered`.
         selected: usize,
         /// Ids of nodes whose children are hidden.
         collapsed: BTreeSet<String>,
+        /// Active entry visibility filter mode.
+        filter_mode: super::tree::TreeFilterMode,
+        /// Incremental text filter applied to visible tree nodes.
+        filter: Composer,
+        /// Whether keystrokes are currently captured by the text filter.
+        searching: bool,
         /// Load error shown in the dialog while leaving it open.
         error: Option<String>,
     },
@@ -651,7 +659,8 @@ impl ModalStack {
     }
 }
 
-/// Filter session entries by case-insensitive name or id substring.
+/// Filter session entries by case-insensitive name, id, last user message,
+/// or model substring.
 pub fn filter_sessions(entries: &[SessionListEntry], query: &str) -> Vec<SessionListEntry> {
     let needle = query.to_lowercase();
     if needle.is_empty() {
@@ -665,9 +674,72 @@ pub fn filter_sessions(entries: &[SessionListEntry], query: &str) -> Vec<Session
                     .name
                     .as_deref()
                     .is_some_and(|name| name.to_lowercase().contains(&needle))
+                || entry
+                    .last_user_message
+                    .as_deref()
+                    .is_some_and(|msg| msg.to_lowercase().contains(&needle))
+                || entry
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| model.to_lowercase().contains(&needle))
         })
         .cloned()
         .collect()
+}
+
+/// Order session entries into parent/child threads using `relationship.parent_session_id`.
+///
+/// Returns `(entry, depth)` pairs in deterministic DFS pre-order preserving
+/// input order among siblings. Entries whose parent is absent from `entries`
+/// become roots, and cycles are broken by visiting each entry once.
+pub(crate) fn threaded_sessions(entries: &[SessionListEntry]) -> Vec<(SessionListEntry, usize)> {
+    use std::collections::HashMap;
+
+    let mut index_by_id: HashMap<&str, usize> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        index_by_id
+            .entry(entry.session_id.as_str())
+            .or_insert(index);
+    }
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
+    let mut roots = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let parent = entry
+            .relationship
+            .as_ref()
+            .and_then(|rel| rel.parent_session_id.as_deref())
+            .and_then(|parent_id| index_by_id.get(parent_id).copied());
+        match parent {
+            Some(parent_index) if parent_index != index => children[parent_index].push(index),
+            _ => roots.push(index),
+        }
+    }
+    let mut ordered = Vec::with_capacity(entries.len());
+    let mut visited = vec![false; entries.len()];
+    let mut stack: Vec<(usize, usize)> = roots.into_iter().rev().map(|idx| (idx, 0)).collect();
+    let mut next_unvisited = 0;
+    if stack.is_empty() && !entries.is_empty() {
+        stack.push((0, 0));
+    }
+    while let Some((index, depth)) = stack.pop() {
+        if visited[index] {
+            continue;
+        }
+        visited[index] = true;
+        ordered.push((entries[index].clone(), depth));
+        for child in children[index].iter().copied().rev() {
+            if !visited[child] {
+                stack.push((child, depth + 1));
+            }
+        }
+        while next_unvisited < entries.len() && visited[next_unvisited] {
+            next_unvisited += 1;
+        }
+        if stack.is_empty() && next_unvisited < entries.len() {
+            stack.push((next_unvisited, 0));
+        }
+    }
+    ordered
 }
 
 /// Filter models by case-insensitive id or provider substring.

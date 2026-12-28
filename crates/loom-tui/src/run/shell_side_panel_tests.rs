@@ -80,6 +80,7 @@ fn tab(id: u64, connection_id: &str, session_id: &str) -> Tab {
         state: AppState::from_snapshot(&snapshot(session_id))
             .with_workspace(format!("/work/{connection_id}")),
         unread: false,
+        errored: false,
         disconnected: false,
         resubscribing: false,
         pending_switches: 0,

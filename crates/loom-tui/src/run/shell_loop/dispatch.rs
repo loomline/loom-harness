@@ -23,7 +23,7 @@ impl Runner<'_> {
         if matches!(tab.state.modals.top(), Some(Modal::CloseTabConfirm { .. })) {
             return Ok(());
         }
-        if tab.state.session_busy() {
+        if tab.state.needs_close_confirm() {
             tab.state.modals.push(Modal::CloseTabConfirm {
                 selected: CloseTabChoice::CancelRunAndClose,
             });
@@ -221,6 +221,7 @@ impl Runner<'_> {
             connection_id: connection_id.to_string(),
             state,
             unread: false,
+            errored: false,
             disconnected,
             resubscribing: false,
             pending_switches: 0,
@@ -246,6 +247,7 @@ impl Runner<'_> {
             .apply_rpc(RpcOutcome::Opened(Err(error)));
         if index != active {
             self.shell.tabs[index].unread = true;
+            self.shell.tabs[index].errored = true;
         }
         self.shell.refresh_tab_bar();
         self.dispatch_effects(origin_tab_id, effects)?;

@@ -28,7 +28,7 @@ use super::modal::compose_modal;
 use super::palette::compose_palette;
 use super::queued_inputs::{queued_inputs_lines, queued_inputs_row_count};
 use super::side_panel::{compose_side_panel, split_transcript};
-use super::tab_bar::{tab_bar_line, tab_bar_visible};
+use super::tab_bar::{tab_bar_compose_with_hits, tab_bar_visible};
 
 /// One full-screen scene ready for a backend to draw.
 ///
@@ -169,6 +169,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     if area.width == 0 || area.height == 0 {
         state.record_transcript_view(area.x, area.y, 0, 0, Vec::new());
         state.record_side_panel_view(None);
+        state.record_tab_bar_view(None);
         return Scene {
             area,
             base_style: theme.base,
@@ -323,12 +324,22 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             modal_dock_y = Some(dock_y);
         }
     }
+    let mut tab_bar_view = None;
     let tab_bar = layout.tab_bar.and_then(|rect| {
-        tab_bar_line(state, rect.width as usize, theme).map(|line| SceneRegion {
-            area: rect,
-            lines: vec![line],
+        tab_bar_compose_with_hits(state, rect.x, rect.width as usize, theme).map(|(line, spans)| {
+            tab_bar_view = Some(crate::app::TabBarHitMap {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                spans,
+            });
+            SceneRegion {
+                area: rect,
+                lines: vec![line],
+            }
         })
     });
+    state.record_tab_bar_view(tab_bar_view);
 
     let (transcript_area, side_panel_area) =
         split_transcript(layout.transcript, state.side_panel.is_some());
@@ -339,6 +350,24 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         let mut rows = state.transcript.render_rows(width, height, theme, options);
         super::search::highlight_rows(&mut rows, state, theme);
         super::selection::highlight_rows(&mut rows, state, theme);
+        if state.history_loading && height > 0 {
+            let spinner = super::format::spinner_frame(state.spinner_tick);
+            let loading_line = Line::from(ratatui::text::Span::styled(
+                format!("{spinner} loading older history…"),
+                theme.dim,
+            ));
+            rows.insert(
+                0,
+                TranscriptRow {
+                    line: loading_line,
+                    cell_id: None,
+                    line_index: None,
+                    document_row: 0,
+                    finalized: true,
+                },
+            );
+            rows.truncate(height);
+        }
         state.record_transcript_view(
             transcript_area.x,
             transcript_area.y,

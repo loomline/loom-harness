@@ -108,18 +108,16 @@ pub(crate) fn render_cell(
             renderers,
             descriptors,
         ),
-        CellKind::CompactionSummary { text, markdown } => {
+        CellKind::CompactionSummary {
+            header,
+            text,
+            markdown,
+        } => {
+            let header = header.as_deref().unwrap_or(COMPACTION_HEADER);
             if !options.tools_expanded && !text.trim().is_empty() {
-                render_collapsed_summary(COMPACTION_HEADER, width, theme)
+                render_collapsed_summary(header, width, theme)
             } else {
-                render_summary(
-                    COMPACTION_HEADER,
-                    text,
-                    markdown,
-                    width,
-                    theme,
-                    markdown_transforms,
-                )
+                render_summary(header, text, markdown, width, theme, markdown_transforms)
             }
         }
         CellKind::BranchSummary { text, markdown } => {

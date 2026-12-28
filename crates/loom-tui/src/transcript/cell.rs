@@ -163,6 +163,8 @@ pub enum CellKind {
     },
     /// Compaction summary message rendered under a dim header.
     CompactionSummary {
+        /// Optional timeline header override (for example with token counts).
+        header: Option<String>,
         /// Summary Markdown extracted after the protocol prefix.
         text: String,
         /// Markdown cache for the summary body.

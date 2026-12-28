@@ -153,7 +153,8 @@ async fn extension_ui_resolve_is_sent_while_command_run_awaits_it() {
 #[tokio::test]
 async fn other_tab_effects_are_not_blocked_by_slow_request() {
     let mut fx = fixture().await;
-    fx.scheduler.submit(request(1, "s1", Effect::Compact));
+    fx.scheduler
+        .submit(request(1, "s1", Effect::Compact { instructions: None }));
     let compact = next_request(&mut fx.peer).await;
     assert_eq!(compact["method"], "session/compact");
 

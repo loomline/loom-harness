@@ -263,6 +263,8 @@ pub struct AppState {
     /// Tab bar summary attached by the shell runner when more than one tab
     /// exists; `None` keeps the single-tab layout unchanged.
     pub(crate) tab_bar: Option<TabBarState>,
+    /// Last rendered tab-bar hit rect and clickable tab column spans.
+    pub(crate) tab_bar_view: Option<super::shell::TabBarHitMap>,
 }
 
 impl AppState {
@@ -409,6 +411,7 @@ impl AppState {
             last_click: None,
             background: false,
             tab_bar: None,
+            tab_bar_view: None,
         };
         state.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
         state.sync_protocol_diagnostics(&snapshot.diagnostics);

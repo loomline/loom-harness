@@ -266,12 +266,14 @@ fn sessions_opens_picker_and_loads() {
     match state.modals.top() {
         Some(Modal::SessionPicker {
             entries,
+            loading,
             filter,
             selected,
             mode,
             current_session,
         }) => {
             assert!(entries.is_empty());
+            assert!(*loading);
             assert!(filter.is_empty());
             assert_eq!(*selected, 0);
             assert!(matches!(mode, PickerMode::Browse));
@@ -344,7 +346,10 @@ fn fork_with_argument_and_picker() {
 #[test]
 fn compact_and_quit() {
     let mut state = new_state();
-    assert_eq!(run_slash(&mut state, "/compact"), vec![Effect::Compact]);
+    assert_eq!(
+        run_slash(&mut state, "/compact"),
+        vec![Effect::Compact { instructions: None }]
+    );
 
     let mut state = new_state();
     assert_eq!(run_slash(&mut state, "/quit"), vec![Effect::Quit]);
@@ -707,7 +712,10 @@ fn slash_text_with_attachments_is_sent_as_prompt() {
 #[test]
 fn slash_command_name_is_case_insensitive() {
     let mut state = new_state();
-    assert_eq!(run_slash(&mut state, "/COMPACT"), vec![Effect::Compact]);
+    assert_eq!(
+        run_slash(&mut state, "/COMPACT"),
+        vec![Effect::Compact { instructions: None }]
+    );
     let mut state = new_state();
     assert_eq!(
         run_slash(&mut state, "/Thinking low"),
@@ -794,7 +802,10 @@ fn composer_is_cleared_after_each_command() {
     assert!(!state.palette.is_active());
     assert_eq!(state.modals.len(), 1);
     press(&mut state, key(KeyCode::Esc));
-    assert_eq!(run_slash(&mut state, "/compact"), vec![Effect::Compact]);
+    assert_eq!(
+        run_slash(&mut state, "/compact"),
+        vec![Effect::Compact { instructions: None }]
+    );
     assert!(state.composer.is_empty());
     assert!(!state.palette.is_active());
 }

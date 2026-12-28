@@ -109,17 +109,59 @@ impl Transcript {
                 trigger,
                 outcome,
                 error,
-                ..
+                context,
+                tokens_before,
+                summary,
             } => {
-                let (text, level) =
-                    super::error_card::format_compaction_end(trigger, outcome, error.as_ref());
+                let tokens_after = context.as_ref().map(|c| c.prompt_tokens);
+                let (text, level) = super::error_card::format_compaction_end(
+                    trigger,
+                    outcome,
+                    error.as_ref(),
+                    *tokens_before,
+                    tokens_after,
+                );
+                let summary_text = summary
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let use_expandable =
+                    matches!(outcome, loom_app_client::CompactionOutcome::Compacted)
+                        && summary_text.is_some();
                 if let Some(idx) = self.active_compaction_cell.take()
                     && let Some(cell) = self.cells.get_mut(idx)
                     && matches!(cell.kind, CellKind::Notice { .. })
                 {
-                    cell.kind = CellKind::Notice { text, level };
-                    cell.set_finalized(true);
-                    cell.invalidate();
+                    if let Some(summary_body) = summary_text
+                        && use_expandable
+                    {
+                        cell.kind = CellKind::CompactionSummary {
+                            header: Some(text),
+                            text: summary_body,
+                            markdown: MarkdownCache::new(),
+                        };
+                        let id = cell.id();
+                        cell.set_finalized(true);
+                        cell.invalidate();
+                        self.expanded_overrides.insert(id, false);
+                    } else {
+                        cell.kind = CellKind::Notice { text, level };
+                        cell.set_finalized(true);
+                        cell.invalidate();
+                    }
+                } else if let Some(summary_body) = summary_text
+                    && use_expandable
+                {
+                    let idx = self.push_cell(
+                        CellKind::CompactionSummary {
+                            header: Some(text),
+                            text: summary_body,
+                            markdown: MarkdownCache::new(),
+                        },
+                        true,
+                    );
+                    let id = self.cells[idx].id();
+                    self.expanded_overrides.insert(id, false);
                 } else {
                     self.push_notice(text, level);
                 }

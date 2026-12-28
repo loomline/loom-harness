@@ -793,12 +793,14 @@ pub(super) fn user_cell_kind(
     }
     if let Some(summary) = joined.strip_prefix("[compaction summary]\n") {
         return CellKind::CompactionSummary {
+            header: None,
             text: summary.to_string(),
             markdown: MarkdownCache::new(),
         };
     }
     if joined == "[compaction summary]" {
         return CellKind::CompactionSummary {
+            header: None,
             text: String::new(),
             markdown: MarkdownCache::new(),
         };

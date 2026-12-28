@@ -423,10 +423,11 @@ impl AppState {
                 result,
             } => self.apply_input_dequeued(&session_id, &input_id, result),
             RpcOutcome::Sessions(Ok(result)) => {
-                self.apply_sessions(result.sessions);
+                self.finish_sessions_load(Some(result.sessions));
                 Vec::new()
             }
             RpcOutcome::Sessions(Err(error)) => {
+                self.finish_sessions_load(None);
                 self.report_error("list sessions", &error);
                 Vec::new()
             }
@@ -983,14 +984,20 @@ impl AppState {
         effects
     }
 
-    fn apply_sessions(&mut self, sessions: Vec<SessionListEntry>) {
+    fn finish_sessions_load(&mut self, sessions: Option<Vec<SessionListEntry>>) {
         for modal in self.modals.iter_mut() {
             if let Modal::SessionPicker {
-                entries, selected, ..
+                entries,
+                loading,
+                selected,
+                ..
             } = modal
             {
-                *entries = sessions.clone();
-                *selected = 0;
+                *loading = false;
+                if let Some(list) = &sessions {
+                    *entries = list.clone();
+                    *selected = 0;
+                }
             }
         }
     }

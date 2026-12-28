@@ -39,6 +39,7 @@ pub(crate) struct Tab {
     pub connection_id: String,
     pub state: AppState,
     pub unread: bool,
+    pub errored: bool,
     pub disconnected: bool,
     pub resubscribing: bool,
     /// Switch effects (`OpenSession`, `ReloadTranscript`,
@@ -421,15 +422,21 @@ impl Shell {
             tab.state.set_background(!is_active);
             if is_active {
                 tab.unread = false;
+                tab.errored = false;
             }
         }
         self.refresh_tab_bar();
     }
 
     /// Rebuild the tab bar snapshot on every tab and attach it when at least
-    /// two tabs exist; a single tab clears it so its layout stays unchanged.
+    /// two tabs exist, or when a single tab uses a reconnectable remote
+    /// connection so its host label stays visible.
     pub(crate) fn refresh_tab_bar(&mut self) {
-        if self.tabs.len() <= 1 {
+        let single_remote = self.tabs.len() == 1
+            && self
+                .connection(&self.tabs[0].connection_id)
+                .is_some_and(|c| c.reconnect.is_some() && !c.label.trim().is_empty());
+        if self.tabs.len() <= 1 && !single_remote {
             for tab in &mut self.tabs {
                 if tab.state.tab_bar().is_some() {
                     tab.state.set_tab_bar(None);
@@ -443,10 +450,14 @@ impl Shell {
             .iter()
             .enumerate()
             .map(|(index, tab)| {
-                let connection_label = self
-                    .connection(&tab.connection_id)
+                let conn = self.connection(&tab.connection_id);
+                let connection_label = conn
                     .map(|connection| connection.label.clone())
                     .unwrap_or_else(|| tab.connection_id.clone());
+                let reconnecting = conn.is_some_and(|connection| connection.reconnecting);
+                let approval_needed = !tab.state.pending.is_empty()
+                    || tab.state.child_pending_approval_count() > 0
+                    || !tab.state.pending_extension_ui.is_empty();
                 TabSummary {
                     id: format!("tab-{}", tab.id),
                     label: tab.state.tab_label(),
@@ -454,10 +465,14 @@ impl Shell {
                     active: index == active,
                     unread: tab.unread,
                     disconnected: tab.disconnected,
+                    running: tab.state.session_busy(),
+                    approval_needed,
+                    errored: tab.errored,
+                    reconnecting,
                 }
             })
             .collect();
-        let bar = TabBarState::new(summaries);
+        let bar = TabBarState::with_single_visible(summaries, single_remote);
         for tab in &mut self.tabs {
             if tab.state.tab_bar() != Some(&bar) {
                 tab.state.set_tab_bar(Some(bar.clone()));
@@ -517,9 +532,35 @@ impl Shell {
             if tab.buffers_events() {
                 tab.buffered_events.push_session(params.clone());
             } else {
+                let is_errored = matches!(
+                    &params.event,
+                    SessionEvent::Error { .. }
+                        | SessionEvent::AgentEnd {
+                            reason: loom_app_client::AgentEndReason::Error,
+                            ..
+                        }
+                );
+                let is_unread = is_errored
+                    || matches!(
+                        &params.event,
+                        SessionEvent::InteractionPending { .. } | SessionEvent::AgentEnd { .. }
+                    )
+                    || matches!(
+                        &params.event,
+                        SessionEvent::MessageEnd { message, .. }
+                            if message.role == loom_app_client::Role::Assistant
+                    );
+                if matches!(params.event, SessionEvent::AgentStart) {
+                    tab.errored = false;
+                }
                 let effects = tab.state.handle_session_event(&params);
                 if index != self.active {
-                    tab.unread = true;
+                    if is_unread {
+                        tab.unread = true;
+                    }
+                    if is_errored {
+                        tab.errored = true;
+                    }
                 }
                 self.detach_watchers
                     .remove(&(connection_id.to_string(), params.session_id.clone()));
@@ -672,9 +713,7 @@ impl Shell {
             let effects = tab
                 .state
                 .handle_client_event(ClientEvent::ExtensionUiUpdate(params.clone()));
-            if index != active {
-                tab.unread = true;
-            }
+            let _ = active;
             push_tab_effects(result, tab.id, effects);
             result.changed = true;
         }
@@ -703,9 +742,7 @@ impl Shell {
             let effects = tab
                 .state
                 .handle_client_event(ClientEvent::ExtensionUiClose(params.clone()));
-            if index != active {
-                tab.unread = true;
-            }
+            let _ = active;
             push_tab_effects(result, tab.id, effects);
             result.changed = true;
         }
@@ -816,6 +853,7 @@ impl Shell {
             tab.buffered_events.clear();
             if index != self.active {
                 tab.unread = true;
+                tab.errored = true;
             }
             if reconnectable {
                 tab.state.mark_connection_lost(detail.clone());

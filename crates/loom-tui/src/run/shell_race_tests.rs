@@ -61,6 +61,7 @@ fn tab(id: u64, connection_id: &str, session_id: &str) -> Tab {
         connection_id: connection_id.to_string(),
         state: AppState::from_snapshot(&snapshot(session_id, 1, 0)),
         unread: false,
+        errored: false,
         disconnected: false,
         resubscribing: false,
         pending_switches: 0,

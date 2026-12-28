@@ -170,6 +170,7 @@ fn tab_with_snapshot(id: u64, connection_id: &str, snapshot: Snapshot) -> Tab {
         connection_id: connection_id.to_string(),
         state,
         unread: false,
+        errored: false,
         disconnected: false,
         resubscribing: false,
         pending_switches: 0,

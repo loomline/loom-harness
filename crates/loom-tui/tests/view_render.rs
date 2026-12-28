@@ -355,6 +355,7 @@ fn session_picker_modal(filter: &str, selected: usize, mode: PickerMode) -> Moda
     filter_composer.set_text(filter);
     Modal::SessionPicker {
         entries: session_entries(),
+        loading: false,
         filter: filter_composer,
         selected,
         mode,
@@ -372,7 +373,7 @@ fn session_picker_modes_snapshot() {
     assert!(text.contains("* Current · session-1 · msgs 4 · claude-sonnet · 2023-11-14 22:13"));
     assert!(text.contains("(unnamed) · session-3 · msgs 9"));
     assert!(text.contains("2024-02-29 00:00"));
-    assert!(text.contains("Enter resume · n new · r rename · d delete · Esc close"));
+    assert!(text.contains("Enter open · Alt+Enter tab · n/^N new · r/^R ren · d/^D del · Esc"));
     insta::assert_snapshot!("session_picker_browse", text);
     let terminal = draw(&mut browse, 80, 14, &theme);
     assert!(terminal.backend().cursor_visible());
@@ -543,16 +544,19 @@ fn tree_picker_renders_indented_active_tree() {
         tree: Some(session_tree_result()),
         selected: 4,
         collapsed: Default::default(),
+        filter_mode: Default::default(),
+        filter: Composer::new(),
+        searching: false,
         error: None,
     });
     let text = render_snapshot(&mut state, 80, 18);
     assert!(text.contains("Session tree"));
     assert!(text.contains("▾ [user] first prompt *"));
     assert!(text.contains("├─▾ [assistant] first answer"));
-    assert!(text.contains("│ └─  [branch_summary] abandoned branch"));
+    assert!(text.contains("│   [branch_summary] abandoned branch"));
     assert!(text.contains("└─▾ [user] second prompt *"));
-    assert!(text.contains("  └─  [assistant] second answer * (leaf)"));
-    assert!(text.contains("Enter switch · s switch+summary · f fork · ←/→ fold · Esc close"));
+    assert!(text.contains("    [assistant] second answer * (leaf)"));
+    assert!(text.contains("Enter switch · s sum · f fork · ←/→ fold · Tab mode · / find · Esc"));
     let first = text.find("first prompt").unwrap();
     let abandoned = text.find("abandoned branch").unwrap();
     let second = text.find("second prompt").unwrap();
@@ -563,6 +567,9 @@ fn tree_picker_renders_indented_active_tree() {
         tree: None,
         selected: 0,
         collapsed: Default::default(),
+        filter_mode: Default::default(),
+        filter: Composer::new(),
+        searching: false,
         error: None,
     });
     assert!(render_snapshot(&mut loading, 80, 10).contains("loading..."));
@@ -571,6 +578,9 @@ fn tree_picker_renders_indented_active_tree() {
         tree: None,
         selected: 0,
         collapsed: Default::default(),
+        filter_mode: Default::default(),
+        filter: Composer::new(),
+        searching: false,
         error: Some("load tree: rpc error (-32000): boom".to_string()),
     });
     let error_text = render_snapshot(&mut failed, 80, 10);
@@ -584,6 +594,9 @@ fn tree_picker_collapse_and_expand_update_rendered_rows() {
         tree: Some(session_tree_result()),
         selected: 4,
         collapsed: Default::default(),
+        filter_mode: Default::default(),
+        filter: Composer::new(),
+        searching: false,
         error: None,
     });
     press(&mut state, key(KeyCode::Home));
@@ -755,18 +768,27 @@ fn tiny_terminals_never_panic_for_any_modal() {
             tree: None,
             selected: 0,
             collapsed: Default::default(),
+            filter_mode: Default::default(),
+            filter: Composer::new(),
+            searching: false,
             error: None,
         },
         Modal::TreePicker {
             tree: Some(session_tree_result()),
             selected: 4,
             collapsed: Default::default(),
+            filter_mode: Default::default(),
+            filter: Composer::new(),
+            searching: false,
             error: None,
         },
         Modal::TreePicker {
             tree: Some(session_tree_result()),
             selected: 0,
             collapsed: Default::default(),
+            filter_mode: Default::default(),
+            filter: Composer::new(),
+            searching: false,
             error: Some("load tree: rpc error (-32000): boom".to_string()),
         },
         Modal::Info {

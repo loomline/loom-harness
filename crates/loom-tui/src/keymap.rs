@@ -645,6 +645,51 @@ pub fn default_bindings() -> Vec<KeyBinding> {
             KeyStroke::new(KeyCode::Left, alt),
             Action::PreviousTab,
         ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('1'), alt),
+            Action::SelectTab(0),
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('2'), alt),
+            Action::SelectTab(1),
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('3'), alt),
+            Action::SelectTab(2),
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('4'), alt),
+            Action::SelectTab(3),
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('5'), alt),
+            Action::SelectTab(4),
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('6'), alt),
+            Action::SelectTab(5),
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('7'), alt),
+            Action::SelectTab(6),
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('8'), alt),
+            Action::SelectTab(7),
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('9'), alt),
+            Action::SelectTab(8),
+        ),
         // Search capture bindings.
         KeyBinding::action(
             Context::Search,

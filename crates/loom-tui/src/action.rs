@@ -112,6 +112,12 @@ pub enum Action {
     NextTab,
     /// Focus the previous tab in tab order.
     PreviousTab,
+    /// Focus the tab at the given zero-based index (`Alt+1`..`Alt+9`).
+    SelectTab(usize),
+    /// Jump to the previous user prompt in the transcript.
+    JumpPrevPrompt,
+    /// Jump to the next user prompt in the transcript.
+    JumpNextPrompt,
     /// Dispatch a named slash command triggered by an advisory extension
     /// keybinding hint.
     RunCommand(String),
@@ -172,6 +178,8 @@ impl Action {
         Self::CloseTab,
         Self::NextTab,
         Self::PreviousTab,
+        Self::JumpPrevPrompt,
+        Self::JumpNextPrompt,
     ];
 
     /// Stable string id used by future keybinding configuration.
@@ -229,6 +237,9 @@ impl Action {
             Self::CloseTab => "close_tab",
             Self::NextTab => "next_tab",
             Self::PreviousTab => "previous_tab",
+            Self::SelectTab(_) => "select_tab",
+            Self::JumpPrevPrompt => "jump_prev_prompt",
+            Self::JumpNextPrompt => "jump_next_prompt",
             Self::RunCommand(_) => "run_command",
         }
     }

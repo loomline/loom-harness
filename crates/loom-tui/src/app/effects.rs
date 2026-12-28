@@ -190,7 +190,10 @@ pub enum Effect {
     CancelSession(String),
     /// Compact the session context. Report as a [`RpcOutcome::Mutation`]
     /// labeled `"compact"`.
-    Compact,
+    Compact {
+        /// Optional focus instructions passed to `session/compact`.
+        instructions: Option<String>,
+    },
     /// Switch the session model. Report as a [`RpcOutcome::Mutation`] labeled
     /// `"set model"`.
     SetModel {

@@ -9,8 +9,8 @@ use crate::theme::Theme;
 use crate::width::truncate_with_ellipsis;
 
 use super::format::{
-    activity_label, format_cache_hit, format_context_usage, format_cost, sanitize_inline,
-    spans_width, spinner_frame, truncate_spans,
+    activity_label, context_usage_percent, format_cache_hit, format_context_usage, format_cost,
+    sanitize_inline, spans_width, spinner_frame, truncate_spans,
 };
 
 /// Build the footer line for the current state, fitting exactly `width` cells.
@@ -95,6 +95,27 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
             push_segment(&mut spans, hint, theme.warning, theme);
         }
     }
+    if state.terminal_mode == crate::term::TerminalMode::Fullscreen
+        && !state.transcript.is_following()
+    {
+        let total = state.transcript.viewport_total();
+        let height = state.transcript.viewport_height();
+        let max_top = total.saturating_sub(height);
+        let indicator = if max_top > 0 {
+            let pct = (state.transcript.viewport_offset().min(max_top) as u64)
+                .saturating_mul(100)
+                .checked_div(max_top as u64)
+                .unwrap_or(0);
+            Some(format!("↑ {pct}%"))
+        } else if state.history_cursor.is_some() {
+            Some("↑ older history".to_string())
+        } else {
+            None
+        };
+        if let Some(label) = indicator {
+            push_segment(&mut spans, &label, theme.dim, theme);
+        }
+    }
     if let Some(badge) = state.diagnostics_badge_label() {
         push_segment(&mut spans, &badge, theme.warning, theme);
     }
@@ -140,12 +161,15 @@ pub(crate) fn footer_right_spans(state: &AppState, theme: &Theme) -> Vec<Span<'s
     let mut spans = Vec::new();
     let dim_activity = state.status_hint.is_some() || state.persistent_alert.is_some();
     if let Some(context) = &state.context {
-        push_segment(
-            &mut spans,
-            &format_context_usage(context),
-            theme.footer,
-            theme,
-        );
+        let percent = context_usage_percent(context);
+        let ctx_style = if percent >= 90 {
+            theme.error
+        } else if percent >= 70 {
+            theme.warning
+        } else {
+            theme.footer
+        };
+        push_segment(&mut spans, &format_context_usage(context), ctx_style, theme);
         if let Some(cache) = format_cache_hit(context) {
             push_segment(&mut spans, &cache, theme.footer, theme);
         }

@@ -267,6 +267,10 @@ fn background_flag_cleared_on_activation_is_reversible() {
         active: true,
         unread: true,
         disconnected: false,
+        running: false,
+        approval_needed: false,
+        errored: false,
+        reconnecting: false,
     }]);
     state.set_tab_bar(Some(bar.clone()));
     assert_eq!(state.tab_bar(), Some(&bar));

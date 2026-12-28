@@ -531,7 +531,20 @@ impl Runner<'_> {
             TermInput::FocusGained => self.apply_term_all(TermInput::FocusGained),
             TermInput::FocusLost => self.apply_term_all(TermInput::FocusLost),
             TermInput::Paste(text) => self.apply_term_active(TermInput::Paste(text)),
-            TermInput::Mouse(mouse) => self.apply_term_active(TermInput::Mouse(mouse)),
+            TermInput::Mouse(mouse) => {
+                if mouse.action == crate::input::MouseAction::Down(crate::input::MouseButton::Left)
+                    && let Some(tab) = self.shell.active_tab()
+                    && tab.state.modals.is_empty()
+                    && tab.state.terminal_mode == TerminalMode::Fullscreen
+                    && let Some(target_index) =
+                        tab.state.tab_bar_mouse_click(mouse.column, mouse.row)
+                {
+                    self.shell.set_active(target_index);
+                    self.coalescer.request_immediate(self.start.elapsed());
+                    return Ok(());
+                }
+                self.apply_term_active(TermInput::Mouse(mouse))
+            }
         }
     }
 
@@ -591,6 +604,9 @@ impl Runner<'_> {
             }
             Some(Action::PreviousTab) => {
                 self.shell.previous_tab();
+            }
+            Some(Action::SelectTab(index)) => {
+                self.shell.set_active(index);
             }
             _ => {
                 let Some(tab) = self.shell.active_tab_mut() else {

@@ -253,6 +253,8 @@ pub(crate) fn format_compaction_end(
     trigger: &CompactionTrigger,
     outcome: &CompactionOutcome,
     error: Option<&LoomError>,
+    tokens_before: Option<u64>,
+    tokens_after: Option<u64>,
 ) -> (String, NoticeLevel) {
     let suffix = match trigger {
         CompactionTrigger::Manual => String::new(),
@@ -260,7 +262,20 @@ pub(crate) fn format_compaction_end(
         CompactionTrigger::Overflow { attempt } => format!(" (overflow #{attempt})"),
     };
     match outcome {
-        CompactionOutcome::Compacted => (format!("── compacted{suffix} ──"), NoticeLevel::Dim),
+        CompactionOutcome::Compacted => {
+            let counts = match (tokens_before, tokens_after) {
+                (Some(before), Some(after)) => format!(
+                    " ({} → {})",
+                    crate::view::format::compact_tokens(before),
+                    crate::view::format::compact_tokens(after)
+                ),
+                (Some(before), None) => {
+                    format!(" (from {})", crate::view::format::compact_tokens(before))
+                }
+                _ => String::new(),
+            };
+            (format!("── compacted{suffix}{counts} ──"), NoticeLevel::Dim)
+        }
         CompactionOutcome::Skipped => (
             format!("── compaction skipped{suffix} ──"),
             NoticeLevel::Dim,

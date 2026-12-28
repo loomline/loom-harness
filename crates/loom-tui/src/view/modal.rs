@@ -235,12 +235,14 @@ fn build_modal(
         ),
         Modal::SessionPicker {
             entries,
+            loading,
             filter,
             selected,
             mode,
             current_session,
         } => pickers::session_picker_view(
             entries,
+            *loading,
             filter,
             *selected,
             mode,
@@ -287,12 +289,20 @@ fn build_modal(
             tree,
             selected,
             collapsed,
+            filter_mode,
+            filter,
+            searching,
             error,
         } => tree::tree_picker_view(
-            tree.as_ref(),
-            *selected,
-            collapsed,
-            error.as_deref(),
+            tree::TreePickerView {
+                tree: tree.as_ref(),
+                selected: *selected,
+                collapsed,
+                filter_mode: *filter_mode,
+                filter,
+                searching: *searching,
+                error: error.as_deref(),
+            },
             picker_area,
         ),
         Modal::Info {
@@ -370,7 +380,7 @@ const HINTS_APPROVAL_CHILD: &str =
 const HINTS_APPROVAL_GUARD: &str = "wait 1s before confirming · n/Esc deny · ↑/↓ scroll";
 const HINTS_APPROVAL_FEEDBACK: &str = "Enter deny with feedback · Esc back";
 const HINTS_INFO: &str = "↑/↓ PgUp/PgDn scroll · Esc/Enter close";
-const HINTS_CLOSE_TAB: &str = "↑/↓ ←/→ choose · Enter confirm · Esc keep tab open";
+const HINTS_CLOSE_TAB: &str = "c close · l leave running · ↑/↓ Enter · Esc keep tab";
 
 pub(super) fn title_with_queue(base: &str, queue_position: Option<(usize, usize)>) -> String {
     match queue_position {

@@ -48,8 +48,8 @@ pub use app::{
     ModalStack, OpenedSession, PickerMode, ProfileAction, QUIT_ARM_TIMEOUT, RpcOutcome,
     SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus, SubagentSidePanel, SubsessionListItem,
     SubsessionsModalMode, SubsessionsModalState, TabBarState, TabSummary, TasksTabState,
-    controls_from_document, extension_ui_prompt, extension_ui_values, filter_models,
-    filter_sessions, is_child_approval,
+    TreeFilterMode, controls_from_document, extension_ui_prompt, extension_ui_values,
+    filter_models, filter_sessions, is_child_approval,
 };
 pub use diff::{
     DiffLayout, DiffRenderOptions, SPLIT_AUTO_MIN_WIDTH, SPLIT_FORCE_MIN_WIDTH, render_file_diff,

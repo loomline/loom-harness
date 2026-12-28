@@ -6,7 +6,7 @@ use crate::app::{AppState, TabSummary};
 use crate::theme::Theme;
 use crate::width::truncate_with_ellipsis;
 
-use super::format::{sanitize_inline, spans_width, truncate_spans};
+use super::format::{sanitize_inline, spans_width, spinner_frame, truncate_spans};
 
 const TAB_SEPARATOR: &str = " │ ";
 const TAB_SEPARATOR_WIDTH: usize = 3;
@@ -17,7 +17,9 @@ const MAX_CONNECTION_LABEL_WIDTH: usize = 20;
 
 /// Whether the state carries a tab bar worth rendering.
 pub(crate) fn tab_bar_visible(state: &AppState) -> bool {
-    state.tab_bar().is_some_and(|bar| bar.tabs.len() > 1)
+    state
+        .tab_bar()
+        .is_some_and(|bar| bar.tabs.len() > 1 || (bar.show_single && !bar.tabs.is_empty()))
 }
 
 fn compact_connection_label(raw: &str) -> String {
@@ -37,9 +39,20 @@ fn compact_connection_label(raw: &str) -> String {
     truncate_with_ellipsis(compact, MAX_CONNECTION_LABEL_WIDTH)
 }
 
-fn tab_item_spans(tab: &TabSummary, theme: &Theme) -> Vec<Span<'static>> {
+fn tab_item_spans(tab: &TabSummary, spinner_tick: u64, theme: &Theme) -> Vec<Span<'static>> {
     let mut spans = Vec::with_capacity(2);
-    if tab.unread {
+    if tab.approval_needed {
+        spans.push(Span::styled("!", theme.warning));
+    } else if tab.errored {
+        spans.push(Span::styled("✗", theme.error));
+    } else if tab.reconnecting {
+        spans.push(Span::styled("⟳", theme.warning));
+    } else if tab.running {
+        spans.push(Span::styled(
+            spinner_frame(spinner_tick).to_string(),
+            theme.status,
+        ));
+    } else if tab.unread {
         spans.push(Span::styled("*", theme.warning));
     }
     let label = sanitize_inline(&tab.label);
@@ -94,41 +107,70 @@ fn visible_tab_window(widths: &[usize], active: usize, max_width: usize) -> (usi
     (start, end)
 }
 
-/// Compose the tab bar row for `state`, anchored around the active tab and
-/// truncated to `width` cells.
-///
-/// Hidden when fewer than two tabs are present so the single-tab layout stays
-/// unchanged. Active tabs use selection styling, unread tabs carry a leading
-/// `*`, disconnected tabs carry a trailing marker, and overflow shows `‹`/`›`.
-pub(crate) fn tab_bar_line(state: &AppState, width: usize, theme: &Theme) -> Option<Line<'static>> {
+pub(crate) type TabBarHits = Vec<(u16, u16, usize)>;
+
+/// Compose the tab bar row along with clickable column spans
+/// `(start_col, end_col, tab_index)` relative to `x`.
+pub(crate) fn tab_bar_compose_with_hits(
+    state: &AppState,
+    x: u16,
+    width: usize,
+    theme: &Theme,
+) -> Option<(Line<'static>, TabBarHits)> {
     if width == 0 {
         return None;
     }
     let bar = state.tab_bar()?;
-    if bar.tabs.len() <= 1 {
+    if bar.tabs.is_empty() || (bar.tabs.len() == 1 && !bar.show_single) {
         return None;
     }
     let items: Vec<Vec<Span<'static>>> = bar
         .tabs
         .iter()
-        .map(|tab| tab_item_spans(tab, theme))
+        .map(|tab| tab_item_spans(tab, state.spinner_tick, theme))
         .collect();
     let widths: Vec<usize> = items.iter().map(|spans| spans_width(spans)).collect();
     let active = bar.tabs.iter().position(|tab| tab.active).unwrap_or(0);
     let (start, end) = visible_tab_window(&widths, active, width);
     let show_indicators = width >= OVERFLOW_WIDTH * 3;
     let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut hits: Vec<(u16, u16, usize)> = Vec::new();
+    let mut col = 0usize;
     if show_indicators && start > 0 {
         spans.push(Span::styled(LEFT_OVERFLOW, theme.dim));
+        col += OVERFLOW_WIDTH;
     }
     for (offset, item) in items[start..=end].iter().enumerate() {
         if offset > 0 {
             spans.push(Span::styled(TAB_SEPARATOR, theme.dim));
+            col += TAB_SEPARATOR_WIDTH;
         }
+        let item_w = widths[start + offset];
+        let clamped_end = (col + item_w).min(width);
+        if col < clamped_end {
+            hits.push((
+                x.saturating_add(col as u16),
+                x.saturating_add(clamped_end as u16),
+                start + offset,
+            ));
+        }
+        col += item_w;
         spans.extend(item.iter().cloned());
     }
     if show_indicators && end + 1 < items.len() {
         spans.push(Span::styled(RIGHT_OVERFLOW, theme.dim));
     }
-    Some(Line::from(truncate_spans(&spans, width)))
+    Some((Line::from(truncate_spans(&spans, width)), hits))
+}
+
+/// Compose the tab bar row for `state`, anchored around the active tab and
+/// truncated to `width` cells.
+///
+/// Hidden when fewer than two tabs are present unless `show_single` is set for
+/// a single remote connection. Active tabs use selection styling, status badges
+/// show approval (`!`), error (`✗`), reconnect (`⟳`), running spinner, or
+/// unread (`*`), disconnected tabs carry a trailing marker, and overflow shows
+/// `‹`/`›`.
+pub(crate) fn tab_bar_line(state: &AppState, width: usize, theme: &Theme) -> Option<Line<'static>> {
+    tab_bar_compose_with_hits(state, 0, width, theme).map(|(line, _)| line)
 }

@@ -39,9 +39,9 @@ pub(crate) fn compact_tokens(count: u64) -> String {
     }
 }
 
-/// Render context-window usage as `ctx <used>/<window> <percent>%`.
-pub(crate) fn format_context_usage(context: &ContextUsage) -> String {
-    let percent = if context.context_window == 0 {
+/// Context-window usage percentage (floored integer, 0 when window is 0).
+pub(crate) fn context_usage_percent(context: &ContextUsage) -> u64 {
+    if context.context_window == 0 {
         0
     } else {
         context
@@ -49,7 +49,12 @@ pub(crate) fn format_context_usage(context: &ContextUsage) -> String {
             .saturating_mul(100)
             .checked_div(context.context_window)
             .unwrap_or(0)
-    };
+    }
+}
+
+/// Render context-window usage as `ctx <used>/<window> <percent>%`.
+pub(crate) fn format_context_usage(context: &ContextUsage) -> String {
+    let percent = context_usage_percent(context);
     format!(
         "ctx {}/{} {}%",
         compact_tokens(context.prompt_tokens),

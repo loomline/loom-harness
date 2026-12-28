@@ -615,6 +615,10 @@ fn tab_summary(
         active,
         unread,
         disconnected,
+        running: false,
+        approval_needed: false,
+        errored: false,
+        reconnecting: false,
     }
 }
 

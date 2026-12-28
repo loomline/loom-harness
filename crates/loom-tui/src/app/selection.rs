@@ -113,11 +113,7 @@ impl AppState {
             Vec::new()
         } else if self.transcript_view.contains_cell(column, row) {
             self.transcript.scroll_up(WHEEL_SCROLL_ROWS);
-            if self.transcript.viewport_offset() == 0 {
-                self.request_history()
-            } else {
-                Vec::new()
-            }
+            self.maybe_prefetch_history()
         } else {
             Vec::new()
         }
@@ -445,6 +441,22 @@ impl AppState {
                 self.move_select_cursor(SelectMotion::Bottom);
                 Vec::new()
             }
+            KeyCode::Char('[') if !blocked => {
+                self.jump_select_cell(false, is_user_prompt_cell);
+                Vec::new()
+            }
+            KeyCode::Char(']') if !blocked => {
+                self.jump_select_cell(true, is_user_prompt_cell);
+                Vec::new()
+            }
+            KeyCode::Char('{') if !blocked => {
+                self.jump_select_cell(false, is_error_cell);
+                Vec::new()
+            }
+            KeyCode::Char('}') if !blocked => {
+                self.jump_select_cell(true, is_error_cell);
+                Vec::new()
+            }
             KeyCode::Up if !blocked => {
                 self.move_select_cursor(SelectMotion::Up);
                 Vec::new()
@@ -552,6 +564,103 @@ impl AppState {
             self.transcript
                 .scroll_to_cell_line(point.cell_id, point.line_index);
         }
+    }
+
+    pub(crate) fn jump_transcript_cell(
+        &mut self,
+        forward: bool,
+        predicate: fn(&crate::transcript::CellKind) -> bool,
+    ) {
+        let cells = self.transcript.cells();
+        if cells.is_empty() {
+            return;
+        }
+        let anchor_id = self.transcript_view.rows.iter().find_map(|row| row.cell_id);
+        let start = anchor_id
+            .and_then(|id| cells.iter().position(|cell| cell.id() == id))
+            .unwrap_or_else(|| {
+                if forward {
+                    0
+                } else {
+                    cells.len().saturating_sub(1)
+                }
+            });
+        if let Some(target_id) = find_neighbor_cell(cells, start, forward, predicate) {
+            self.transcript.scroll_to_cell(target_id);
+        }
+    }
+
+    fn jump_select_cell(
+        &mut self,
+        forward: bool,
+        predicate: fn(&crate::transcript::CellKind) -> bool,
+    ) {
+        let cells = self.transcript.cells();
+        if cells.is_empty() {
+            return;
+        }
+        let start = self
+            .select_mode
+            .cursor()
+            .and_then(|point| cells.iter().position(|cell| cell.id() == point.cell_id))
+            .unwrap_or_else(|| {
+                if forward {
+                    0
+                } else {
+                    cells.len().saturating_sub(1)
+                }
+            });
+        if let Some(target_id) = find_neighbor_cell(cells, start, forward, predicate) {
+            let point = SelectionPoint {
+                cell_id: target_id,
+                line_index: 0,
+                char_offset: 0,
+            };
+            self.select_mode.move_cursor(Some(point));
+            self.sync_select_selection();
+            self.transcript.scroll_to_cell(target_id);
+        }
+    }
+}
+
+pub(crate) fn is_user_prompt_cell(kind: &crate::transcript::CellKind) -> bool {
+    matches!(kind, crate::transcript::CellKind::User { .. })
+}
+
+fn is_error_cell(kind: &crate::transcript::CellKind) -> bool {
+    matches!(
+        kind,
+        crate::transcript::CellKind::Error { .. }
+            | crate::transcript::CellKind::Tool { is_error: true, .. }
+    ) || matches!(
+        kind,
+        crate::transcript::CellKind::ActivityGroup { entries, .. }
+            if entries.iter().any(|entry| matches!(
+                entry,
+                crate::transcript::ActivityEntry::Tool { tool, .. } if tool.is_error
+            ))
+    )
+}
+
+fn find_neighbor_cell(
+    cells: &[crate::transcript::Cell],
+    start: usize,
+    forward: bool,
+    predicate: fn(&crate::transcript::CellKind) -> bool,
+) -> Option<crate::transcript::CellId> {
+    if forward {
+        cells
+            .iter()
+            .skip(start.saturating_add(1))
+            .find(|cell| predicate(cell.kind()))
+            .map(|cell| cell.id())
+    } else {
+        cells
+            .iter()
+            .take(start)
+            .rev()
+            .find(|cell| predicate(cell.kind()))
+            .map(|cell| cell.id())
     }
 }
 

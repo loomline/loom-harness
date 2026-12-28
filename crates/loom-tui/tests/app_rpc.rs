@@ -430,6 +430,9 @@ fn fork_ok_removes_fork_picker_and_reloads() {
         tree: None,
         selected: 0,
         collapsed: Default::default(),
+        filter_mode: Default::default(),
+        filter: Composer::new(),
+        searching: false,
         error: None,
     });
     let effects = state.apply_rpc(RpcOutcome::Fork(Ok(SessionForkResult {
@@ -482,6 +485,7 @@ fn deleting_other_session_refreshes_open_picker_or_does_nothing() {
     let mut state = new_state();
     state.modals.push(Modal::SessionPicker {
         entries: vec![session_entry("other", Some("Other"))],
+        loading: false,
         filter: Composer::new(),
         selected: 0,
         mode: PickerMode::Browse,
@@ -885,31 +889,6 @@ fn extensions_outcomes_open_info_or_notice() {
     let mut state = new_state();
     state.apply_rpc(RpcOutcome::Extensions(Err(rpc_error())));
     assert!(render(&mut state).contains("list extensions: rpc error (-32000): boom"));
-}
-
-#[test]
-fn rename_success_refreshes_open_session_picker() {
-    let mut state = new_state();
-    state.modals.push(Modal::SessionPicker {
-        entries: Vec::new(),
-        filter: Composer::new(),
-        selected: 0,
-        mode: PickerMode::Browse,
-        current_session: Some(state.session_id.clone()),
-    });
-    let effects = state.apply_rpc(RpcOutcome::Mutation {
-        label: "rename",
-        result: Ok(()),
-    });
-    assert_eq!(effects, vec![Effect::LoadSessions]);
-
-    // Without an open picker, a rename mutation stays quiet.
-    let mut state = new_state();
-    let effects = state.apply_rpc(RpcOutcome::Mutation {
-        label: "rename",
-        result: Ok(()),
-    });
-    assert!(effects.is_empty());
 }
 
 #[test]

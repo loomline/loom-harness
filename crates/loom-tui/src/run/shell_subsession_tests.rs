@@ -79,6 +79,7 @@ fn tab(id: u64, connection_id: &str, session_id: &str, log_epoch: u64, seq: u64)
         state: AppState::from_snapshot(&snapshot(session_id, log_epoch, seq))
             .with_workspace(format!("/work/{connection_id}")),
         unread: false,
+        errored: false,
         disconnected: false,
         resubscribing: false,
         pending_switches: 0,

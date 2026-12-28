@@ -508,6 +508,7 @@ pub async fn run_tui_shell(
             connection_id: id,
             state,
             unread: false,
+            errored: false,
             disconnected: false,
             resubscribing: false,
             pending_switches: 0,

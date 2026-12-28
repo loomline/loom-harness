@@ -178,9 +178,12 @@ pub(crate) async fn execute_effect_with_workspace(
                     .map(|_| ()),
             }
         }
-        Effect::Compact => RpcOutcome::Mutation {
+        Effect::Compact { instructions } => RpcOutcome::Mutation {
             label: "compact",
-            result: client.session_compact(session_id).await.map(|_| ()),
+            result: client
+                .session_compact_with_instructions(session_id, instructions)
+                .await
+                .map(|_| ()),
         },
         Effect::SetModel { model, provider } => RpcOutcome::Mutation {
             label: "set model",
@@ -540,7 +543,7 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
             label: "cancel subsession",
             result: Err(error),
         },
-        Effect::Compact => RpcOutcome::Mutation {
+        Effect::Compact { .. } => RpcOutcome::Mutation {
             label: "compact",
             result: Err(error),
         },

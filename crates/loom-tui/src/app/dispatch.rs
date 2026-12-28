@@ -524,11 +524,7 @@ impl AppState {
                     }
                 } else {
                     self.transcript.scroll_up(rows);
-                    if self.transcript.viewport_offset() == 0 {
-                        self.request_history()
-                    } else {
-                        Vec::new()
-                    }
+                    self.maybe_prefetch_history()
                 }
             }
             Action::ScrollDown => {
@@ -621,6 +617,14 @@ impl AppState {
             Action::EnterSelectMode => self.enter_select_mode(),
             Action::CopySelection => self.copy_selection(),
             Action::QuoteSelection => self.quote_selection(),
+            Action::JumpPrevPrompt => {
+                self.jump_transcript_cell(false, super::selection::is_user_prompt_cell);
+                Vec::new()
+            }
+            Action::JumpNextPrompt => {
+                self.jump_transcript_cell(true, super::selection::is_user_prompt_cell);
+                Vec::new()
+            }
             Action::Suspend => {
                 if self.composer.is_empty() {
                     vec![Effect::Suspend]

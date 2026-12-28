@@ -164,6 +164,17 @@ impl AppState {
         }]
     }
 
+    /// Emit `Effect::LoadHistory` when scrolling within one viewport height of
+    /// the top of the loaded transcript.
+    pub(crate) fn maybe_prefetch_history(&mut self) -> Vec<Effect> {
+        let threshold = self.transcript.viewport_height();
+        if self.transcript.viewport_offset() <= threshold {
+            self.request_history()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Request older history and set a transient status hint when issued.
     pub(crate) fn request_history_with_hint(&mut self) -> Vec<Effect> {
         let effects = self.request_history();
@@ -237,6 +248,7 @@ impl AppState {
                     page.next_cursor
                 };
                 self.transcript.prepend_snapshot_messages(&page.messages);
+                self.prepend_fork_choices(&page.messages);
                 self.history_cursor = next_cursor;
                 if self.status_hint.as_deref() == Some("loading older history…") {
                     self.status_hint = None;
@@ -282,4 +294,96 @@ impl AppState {
             }
         }
     }
+
+    /// Prepend fork choices derived from a newly loaded older history page,
+    /// deduplicating by `entry_id` and shifting any open `ForkPicker` selection
+    /// so the highlighted entry stays pinned.
+    pub(crate) fn prepend_fork_choices(&mut self, messages: &[loom_protocol::SnapshotMessage]) {
+        if messages.is_empty() {
+            return;
+        }
+        let item_renderers = self.transcript.item_renderers();
+        let existing_ids: std::collections::HashSet<&str> = self
+            .fork_choices
+            .iter()
+            .filter_map(|choice| choice.entry_id.as_deref())
+            .collect();
+        let mut older = Vec::new();
+        for entry in messages {
+            if entry.message.role != loom_app_client::Role::User {
+                continue;
+            }
+            if item_renderers.classify(&entry.message).is_some() {
+                continue;
+            }
+            let Some(entry_id) = entry.entry_id.as_ref() else {
+                continue;
+            };
+            if existing_ids.contains(entry_id.as_str()) {
+                continue;
+            }
+            older.push(super::effects::ForkChoice {
+                entry_id: Some(entry_id.clone()),
+                label: fork_message_preview(&entry.message),
+            });
+        }
+        if older.is_empty() {
+            return;
+        }
+        let added = older.len();
+        let mut combined = older.clone();
+        combined.append(&mut self.fork_choices);
+        self.fork_choices = combined;
+
+        for modal in self.modals.iter_mut() {
+            if let super::modals::Modal::ForkPicker { choices, selected } = modal {
+                let modal_ids: std::collections::HashSet<String> = choices
+                    .iter()
+                    .filter_map(|choice| choice.entry_id.clone())
+                    .collect();
+                let mut prepend: Vec<super::effects::ForkChoice> = older
+                    .iter()
+                    .filter(|choice| {
+                        choice
+                            .entry_id
+                            .as_deref()
+                            .is_some_and(|id| !modal_ids.contains(id))
+                    })
+                    .cloned()
+                    .collect();
+                if !prepend.is_empty() {
+                    let shift = prepend.len();
+                    prepend.append(choices);
+                    *choices = prepend;
+                    *selected = selected
+                        .saturating_add(shift)
+                        .min(choices.len().saturating_sub(1));
+                }
+            }
+        }
+        let _ = added;
+    }
+}
+
+fn fork_message_preview(message: &loom_app_client::Message) -> String {
+    let mut text = String::new();
+    for block in &message.content {
+        if let loom_app_client::ContentBlock::Text { text: part } = block {
+            if part.is_empty() {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(part);
+        }
+    }
+    let cleaned = crate::width::sanitize_text(&text).replace('\n', " ");
+    let trimmed = cleaned.trim();
+    let label = if trimmed.is_empty() {
+        "(no text)"
+    } else {
+        trimmed
+    };
+    crate::width::truncate_with_ellipsis(label, 60)
 }

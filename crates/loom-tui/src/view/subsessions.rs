@@ -165,9 +165,9 @@ pub(crate) fn pending_approval_badge(count: usize) -> Option<String> {
 
 /// True when the status capsule strip should be rendered above the transcript.
 /// Subagent lists and approval counts live in the unified bottom vertical agent
-/// strip; this row stays reserved for read-only session notices.
+/// strip; this row stays reserved for read-only and interrupted-session notices.
 pub(crate) fn status_capsule_visible(state: &AppState) -> bool {
-    state.read_only
+    state.read_only || (state.resumable && !state.running)
 }
 
 /// Build the compact one-line status capsule bar for non-subagent notices.
@@ -179,7 +179,20 @@ pub(crate) fn status_capsule_line(
     if width == 0 || !status_capsule_visible(state) {
         return None;
     }
-    let label = state.read_only_label()?;
-    let spans = vec![Span::styled(format!("[{label}]"), theme.warning)];
-    Some(Line::from(truncate_spans(&spans, width)))
+    let mut spans = Vec::new();
+    if state.read_only
+        && let Some(label) = state.read_only_label()
+    {
+        spans.push(Span::styled(format!("[{label}]"), theme.warning));
+    }
+    if state.resumable && !state.running {
+        if !spans.is_empty() {
+            spans.push(Span::styled(" · ", theme.dim));
+        }
+        spans.push(Span::styled(
+            "Session interrupted — run /continue [note] to resume",
+            theme.warning,
+        ));
+    }
+    (!spans.is_empty()).then(|| Line::from(truncate_spans(&spans, width)))
 }

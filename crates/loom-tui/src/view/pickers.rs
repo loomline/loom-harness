@@ -7,7 +7,10 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::app::{ForkChoice, PickerMode, filter_models, filter_sessions, model_matches_current};
+use crate::app::{
+    ForkChoice, PickerMode, filter_models, filter_sessions, model_matches_current,
+    threaded_sessions,
+};
 use crate::editor::Composer;
 use crate::theme::Theme;
 use crate::width::{display_width, truncate_with_ellipsis, wrap_text};
@@ -18,7 +21,8 @@ use super::format::{
 };
 use super::modal::{CursorSpec, ModalView};
 
-const HINTS_SESSION_PICKER: &str = "Enter resume · n new · r rename · d delete · Esc close";
+const HINTS_SESSION_PICKER: &str =
+    "Enter open · Alt+Enter tab · n/^N new · r/^R ren · d/^D del · Esc";
 const HINTS_MODEL_PICKER: &str = "Enter select · Esc close";
 const HINTS_THINKING_PICKER: &str = "↑/↓ select · Enter confirm · Esc close";
 const HINTS_PERMISSION_PICKER: &str = "↑/↓ select · 1-9 jump · Enter confirm · Esc close";
@@ -153,7 +157,12 @@ fn wrap_text_line(text: &str, width: usize, style: Style) -> Vec<Line<'static>> 
         .collect()
 }
 
-fn session_row_text(entry: &SessionListEntry, is_current: bool) -> String {
+fn session_row_text(entry: &SessionListEntry, depth: usize, is_current: bool) -> String {
+    let indent = if depth > 0 {
+        format!("{}↳ ", "  ".repeat(depth.saturating_sub(1).min(3)))
+    } else {
+        String::new()
+    };
     let star = if is_current { "*" } else { " " };
     let name = entry
         .name
@@ -163,10 +172,31 @@ fn session_row_text(entry: &SessionListEntry, is_current: bool) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "(unnamed)".to_string());
     let mut parts = vec![
-        format!("{star} {name}"),
+        format!("{indent}{star} {name}"),
         sanitize_inline(&entry.session_id),
         format!("msgs {}", entry.message_count),
     ];
+    if let Some(status) = entry
+        .status
+        .as_deref()
+        .map(sanitize_inline)
+        .map(|status| status.trim().to_string())
+        .filter(|status| !status.is_empty())
+    {
+        parts.push(status);
+    }
+    if entry.resumable {
+        parts.push("resumable".to_string());
+    }
+    if let Some(preview) = entry
+        .last_user_message
+        .as_deref()
+        .map(sanitize_inline)
+        .map(|msg| msg.trim().to_string())
+        .filter(|msg| !msg.is_empty())
+    {
+        parts.push(truncate_with_ellipsis(&preview, 32));
+    }
     if let Some(model) = entry
         .model
         .as_deref()
@@ -184,6 +214,7 @@ fn session_row_text(entry: &SessionListEntry, is_current: bool) -> String {
 
 pub(crate) fn session_picker_view(
     entries: &[SessionListEntry],
+    loading: bool,
     filter: &Composer,
     selected: usize,
     mode: &PickerMode,
@@ -220,18 +251,20 @@ pub(crate) fn session_picker_view(
     let list_capacity = body_cap.saturating_sub(header_lines.len());
     let mut list_lines = Vec::new();
     if list_capacity > 0 {
-        if entries.is_empty() {
+        if loading {
             list_lines.push(placeholder_line("loading...", width, theme));
+        } else if entries.is_empty() {
+            list_lines.push(placeholder_line("no sessions", width, theme));
         } else {
-            let filtered = filter_sessions(entries, &filter.expanded_text());
+            let filtered = threaded_sessions(&filter_sessions(entries, &filter.expanded_text()));
             if filtered.is_empty() {
                 list_lines.push(placeholder_line("no matches", width, theme));
             } else {
                 let selected = selected.min(filtered.len() - 1);
                 let (offset, rows) = composer_window(filtered.len(), selected, list_capacity);
-                for (index, entry) in filtered.iter().enumerate().skip(offset).take(rows) {
+                for (index, (entry, depth)) in filtered.iter().enumerate().skip(offset).take(rows) {
                     let is_current = current_session == Some(entry.session_id.as_str());
-                    let text = session_row_text(entry, is_current);
+                    let text = session_row_text(entry, *depth, is_current);
                     list_lines.push(styled_row(&text, index == selected, width, theme));
                 }
             }

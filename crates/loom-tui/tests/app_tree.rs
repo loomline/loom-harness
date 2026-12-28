@@ -102,6 +102,7 @@ fn tree_command_opens_picker_and_requests_tree() {
             selected,
             collapsed,
             error,
+            ..
         }) => {
             assert!(tree.is_none());
             assert_eq!(*selected, 0);
@@ -245,9 +246,9 @@ fn tree_collapse_expand_and_esc_close() {
     assert!(press(&mut state, key(KeyCode::Right)).is_empty());
     assert!(press(&mut state, key(KeyCode::End)).is_empty());
     assert_eq!(selected(&state), 4);
-    // Left on a leaf does nothing.
+    // Left on a leaf jumps to its visible parent row.
     assert!(press(&mut state, key(KeyCode::Left)).is_empty());
-    assert_eq!(selected(&state), 4);
+    assert_eq!(selected(&state), 3);
 
     assert!(press(&mut state, key(KeyCode::Esc)).is_empty());
     assert!(state.modals.is_empty());

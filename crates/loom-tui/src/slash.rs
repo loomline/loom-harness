@@ -169,6 +169,24 @@ pub fn merge_commands(
             None => merged.push(command),
         }
     }
+    let resume_taken = merged.iter().any(|cmd| {
+        cmd.name.eq_ignore_ascii_case("resume")
+            || cmd
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case("resume"))
+    });
+    if !resume_taken
+        && let Some(pick_session) = merged.iter_mut().find(|cmd| {
+            !cmd.hidden
+                && cmd
+                    .action
+                    .as_ref()
+                    .is_some_and(|a| a.kind == loom_app_client::CommandActionKind::PickSession)
+        })
+    {
+        pick_session.aliases.push("resume".to_string());
+    }
     merged
 }
 

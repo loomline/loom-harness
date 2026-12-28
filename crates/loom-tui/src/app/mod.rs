@@ -101,8 +101,9 @@ pub use modals::{
 };
 pub(crate) use modals::{
     allow_always_enabled, effective_scope_options, format_approval_arg_lines,
-    format_grant_scope_label, modal_outer_width,
+    format_grant_scope_label, modal_outer_width, threaded_sessions,
 };
+pub(crate) use shell::TabBarHitMap;
 pub use shell::{TabBarState, TabSummary};
 pub use side_panel::{SUBAGENT_HISTORY_LIMIT, SidePanelStatus, SubagentSidePanel};
 pub use state::{
@@ -117,4 +118,5 @@ pub use task_modal::{
     InspectorTab, TasksTabState, sort_tasks, task_can_send_input, task_can_stop, task_is_running,
     upsert_task,
 };
-pub(crate) use tree::{TreeRow, flatten_tree};
+pub use tree::TreeFilterMode;
+pub(crate) use tree::{TreeRow, flatten_tree_filtered};

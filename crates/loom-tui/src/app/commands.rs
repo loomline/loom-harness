@@ -492,14 +492,20 @@ impl AppState {
                 effects
             }
             CommandActionKind::PickSession => {
+                let mut filter = Composer::new();
+                if !trimmed.is_empty() {
+                    filter.set_text(trimmed);
+                }
+                let loading = self.method_supported(methods::SESSION_LIST);
                 self.modals.push(Modal::SessionPicker {
                     entries: Vec::new(),
-                    filter: Composer::new(),
+                    loading,
+                    filter,
                     selected: 0,
                     mode: PickerMode::Browse,
                     current_session: Some(self.session_id.clone()),
                 });
-                if self.method_supported(methods::SESSION_LIST) {
+                if loading {
                     vec![Effect::LoadSessions]
                 } else {
                     Vec::new()
@@ -540,6 +546,9 @@ impl AppState {
                         tree: None,
                         selected: 0,
                         collapsed: BTreeSet::new(),
+                        filter_mode: super::tree::TreeFilterMode::default(),
+                        filter: Composer::new(),
+                        searching: false,
                         error: None,
                     });
                     if self.method_supported(methods::SESSION_TREE) {
@@ -580,7 +589,9 @@ impl AppState {
                     }]
                 }
             }
-            CommandActionKind::Compact => vec![Effect::Compact],
+            CommandActionKind::Compact => vec![Effect::Compact {
+                instructions: (!trimmed.is_empty()).then(|| trimmed.to_string()),
+            }],
             CommandActionKind::InspectSubsessions => self.open_subsessions_modal(),
             CommandActionKind::JumpPendingApproval => self.jump_pending_approval(None),
             CommandActionKind::InspectBoard => {

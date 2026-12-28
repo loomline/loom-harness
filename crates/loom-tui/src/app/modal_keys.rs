@@ -15,7 +15,7 @@ use crate::input::KeyStroke;
 use super::effects::{Effect, SessionTarget};
 use super::modals::{
     ApprovalChoice, CloseTabChoice, MODAL_SCROLL_PAGE, Modal, PickerMode, filter_models,
-    filter_sessions, new_session_target,
+    filter_sessions, new_session_target, threaded_sessions,
 };
 
 /// Result of offering one key press to the topmost modal.
@@ -166,6 +166,7 @@ impl Modal {
                 selected,
                 mode,
                 current_session,
+                ..
             } => session_picker_key(
                 entries,
                 filter,
@@ -203,13 +204,28 @@ impl Modal {
                 tree,
                 selected,
                 collapsed,
+                filter_mode,
+                filter,
+                searching,
                 ..
-            } => super::tree::tree_picker_key(tree.as_ref(), selected, collapsed, key, action),
+            } => super::tree::tree_picker_key(
+                super::tree::TreePickerState {
+                    tree: tree.as_ref(),
+                    selected,
+                    collapsed,
+                    filter_mode,
+                    filter,
+                    searching,
+                },
+                key,
+                action,
+                width,
+            ),
             Self::Info { body, scroll, .. } => {
                 let lines = filter_line_count(Some(body.as_str()));
                 scroll_view_key(lines, scroll, action)
             }
-            Self::CloseTabConfirm { selected } => close_tab_key(selected, action),
+            Self::CloseTabConfirm { selected } => close_tab_key(selected, key, action),
             Self::Subsessions(state) => {
                 super::subsession_modal::subsessions_modal_key(state, key, action, width)
             }
@@ -280,6 +296,15 @@ impl Modal {
             },
             Self::ModelPicker {
                 filter, selected, ..
+            } => {
+                filter.insert_str(&single_line_paste(text));
+                *selected = 0;
+            }
+            Self::TreePicker {
+                filter,
+                selected,
+                searching: true,
+                ..
             } => {
                 filter.insert_str(&single_line_paste(text));
                 *selected = 0;
@@ -539,13 +564,19 @@ fn approval_key(
     ModalKeyOutcome::None
 }
 
+fn visible_sessions(entries: &[SessionListEntry], filter: &Composer) -> Vec<SessionListEntry> {
+    threaded_sessions(&filter_sessions(entries, &filter.expanded_text()))
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect()
+}
+
 fn selected_session(
     entries: &[SessionListEntry],
     filter: &Composer,
     selected: usize,
 ) -> Option<SessionListEntry> {
-    let filtered = filter_sessions(entries, &filter.expanded_text());
-    filtered.get(selected).cloned()
+    visible_sessions(entries, filter).get(selected).cloned()
 }
 
 struct SessionPickerKey {
@@ -567,7 +598,7 @@ fn session_picker_key(
         PickerMode::Browse => match action {
             Some(Action::ModalCancel) => PickerAction::Close,
             Some(Action::ModalConfirm) => {
-                let filtered = filter_sessions(entries, &filter.expanded_text());
+                let filtered = visible_sessions(entries, filter);
                 match filtered.get(*selected) {
                     None => PickerAction::Stay,
                     Some(entry) if current_session == Some(entry.session_id.as_str()) => {
@@ -585,13 +616,32 @@ fn session_picker_key(
                 }),
             },
             Some(Action::ModalUp) => {
-                let len = filter_sessions(entries, &filter.expanded_text()).len();
+                let len = visible_sessions(entries, filter).len();
                 *selected = move_selection(*selected, -1, len);
                 PickerAction::Stay
             }
             Some(Action::ModalDown) => {
-                let len = filter_sessions(entries, &filter.expanded_text()).len();
+                let len = visible_sessions(entries, filter).len();
                 *selected = move_selection(*selected, 1, len);
+                PickerAction::Stay
+            }
+            Some(Action::ModalPageUp) => {
+                let len = visible_sessions(entries, filter).len();
+                *selected = move_selection(*selected, -(MODAL_SCROLL_PAGE as isize), len);
+                PickerAction::Stay
+            }
+            Some(Action::ModalPageDown) => {
+                let len = visible_sessions(entries, filter).len();
+                *selected = move_selection(*selected, MODAL_SCROLL_PAGE as isize, len);
+                PickerAction::Stay
+            }
+            Some(Action::ModalTop) => {
+                *selected = 0;
+                PickerAction::Stay
+            }
+            Some(Action::ModalBottom) => {
+                let len = visible_sessions(entries, filter).len();
+                *selected = len.saturating_sub(1);
                 PickerAction::Stay
             }
             _ => {
@@ -880,6 +930,22 @@ fn fork_picker_key(
             *selected = move_selection(*selected, 1, choices.len());
             ModalKeyOutcome::None
         }
+        Some(Action::ModalPageUp) => {
+            *selected = move_selection(*selected, -(MODAL_SCROLL_PAGE as isize), choices.len());
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalPageDown) => {
+            *selected = move_selection(*selected, MODAL_SCROLL_PAGE as isize, choices.len());
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalTop) => {
+            *selected = 0;
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalBottom) => {
+            *selected = choices.len().saturating_sub(1);
+            ModalKeyOutcome::None
+        }
         Some(Action::ModalConfirm) => match choices.get(*selected) {
             Some(choice) => ModalKeyOutcome::CloseWith(Effect::Fork(choice.entry_id.clone())),
             None => ModalKeyOutcome::Close,
@@ -920,7 +986,11 @@ fn scroll_view_key(lines: usize, scroll: &mut usize, action: Option<Action>) -> 
     }
 }
 
-fn close_tab_key(selected: &mut CloseTabChoice, action: Option<Action>) -> ModalKeyOutcome {
+fn close_tab_key(
+    selected: &mut CloseTabChoice,
+    key: KeyStroke,
+    action: Option<Action>,
+) -> ModalKeyOutcome {
     match action {
         Some(Action::ModalCancel) => ModalKeyOutcome::Close,
         Some(Action::ModalPrev | Action::ModalUp) => {
@@ -934,6 +1004,23 @@ fn close_tab_key(selected: &mut CloseTabChoice, action: Option<Action>) -> Modal
         Some(Action::ModalConfirm) => {
             ModalKeyOutcome::CloseWith(Effect::CloseTab { choice: *selected })
         }
-        _ => ModalKeyOutcome::None,
+        _ => {
+            if let Some(ch) = plain_char(key) {
+                match ch.to_ascii_lowercase() {
+                    'c' => {
+                        return ModalKeyOutcome::CloseWith(Effect::CloseTab {
+                            choice: CloseTabChoice::CancelRunAndClose,
+                        });
+                    }
+                    'l' => {
+                        return ModalKeyOutcome::CloseWith(Effect::CloseTab {
+                            choice: CloseTabChoice::LeaveRunning,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            ModalKeyOutcome::None
+        }
     }
 }
