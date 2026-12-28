@@ -8,6 +8,7 @@ use loom_protocol::ui_descriptors::{UiRenderKind, UiRenderSlots};
 use ratatui::text::Line;
 use serde_json::Value;
 
+use crate::diff::{DiffLayout, LineChrome, detect_diff_chrome};
 use crate::markdown::{MarkdownCache, MarkdownTransformPipeline};
 use crate::theme::Theme;
 use crate::tool::{ToolRendererRegistry, ToolStatus};
@@ -211,6 +212,8 @@ pub struct RenderOptions {
     pub tools_expanded: bool,
     /// Whether assistant thinking parts are visible.
     pub thinking_visible: bool,
+    /// Preferred layout for diff-rendering tool outputs.
+    pub diff_layout: DiffLayout,
 }
 
 /// Stable identity of one transcript cell.
@@ -240,6 +243,64 @@ struct CachedLines {
     theme: Theme,
     options: RenderOptions,
     lines: Vec<Line<'static>>,
+    chrome: Option<Vec<Option<LineChrome>>>,
+}
+
+/// Fast heuristic row-count estimate used for uncached offscreen cells.
+fn estimate_cell_height(kind: &CellKind) -> usize {
+    match kind {
+        CellKind::User { text, attachments } => {
+            let text_rows = if text.trim().is_empty() {
+                0
+            } else {
+                text.lines().count().max(1)
+            };
+            text_rows + attachments.len()
+        }
+        CellKind::Assistant { parts, .. } => {
+            let mut total = 0usize;
+            let mut chunks = 0usize;
+            for part in parts {
+                match part {
+                    AssistantPart::Text(text) if !text.trim().is_empty() => {
+                        total += text.lines().count().max(1);
+                        chunks += 1;
+                    }
+                    AssistantPart::Thinking(text) if !text.trim().is_empty() => {
+                        total += 1;
+                        chunks += 1;
+                    }
+                    _ => {}
+                }
+            }
+            total + chunks.saturating_sub(1)
+        }
+        CellKind::Tool { output, .. } => {
+            let body_rows = if output.is_empty() {
+                0
+            } else {
+                output.lines().count().clamp(1, 6)
+            };
+            1 + body_rows
+        }
+        CellKind::ActivityGroup { entries, .. } => 1 + entries.len().min(4),
+        CellKind::CompactionSummary { text, .. } | CellKind::BranchSummary { text, .. } => {
+            usize::from(!text.trim().is_empty())
+        }
+        CellKind::CustomItem { meta, text, .. } => 1 + meta.len() + text.lines().count().min(6),
+        CellKind::SubsessionCard { descriptor } => {
+            1 + usize::from(!descriptor.description.trim().is_empty())
+        }
+        CellKind::Rendered { text, .. } => text.lines().count().clamp(1, 6),
+        CellKind::Notice { text, .. } => {
+            if text.trim().is_empty() {
+                0
+            } else {
+                text.lines().count().max(1)
+            }
+        }
+        CellKind::Error { message } => message.lines().count().max(1),
+    }
 }
 
 /// One transcript entry with a cached rendering of its content.
@@ -255,17 +316,20 @@ pub struct Cell {
     id: CellId,
     finalized: bool,
     cache: Option<CachedLines>,
+    last_known_height: usize,
     revision: u64,
     render_count: u64,
 }
 
 impl Cell {
     pub(crate) fn new(id: CellId, kind: CellKind, finalized: bool) -> Self {
+        let last_known_height = estimate_cell_height(&kind);
         Self {
             kind,
             id,
             finalized,
             cache: None,
+            last_known_height,
             revision: 0,
             render_count: 0,
         }
@@ -300,6 +364,16 @@ impl Cell {
         self.render_count
     }
 
+    /// Whether this cell currently retains cached rendered lines.
+    pub fn is_cached(&self) -> bool {
+        self.cache.is_some()
+    }
+
+    /// Last rendered (or estimated) row height for this cell.
+    pub fn last_known_height(&self) -> usize {
+        self.last_known_height
+    }
+
     pub(crate) fn set_finalized(&mut self, finalized: bool) {
         self.finalized = finalized;
     }
@@ -311,6 +385,35 @@ impl Cell {
     pub(crate) fn invalidate(&mut self) {
         self.cache = None;
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn evict_cache(&mut self) {
+        self.cache = None;
+    }
+
+    pub(crate) fn has_cache(&self) -> bool {
+        self.cache.is_some()
+    }
+
+    pub(crate) fn is_cached_for(
+        &self,
+        width: usize,
+        theme: &Theme,
+        options: RenderOptions,
+    ) -> bool {
+        self.cache.as_ref().is_some_and(|cached| {
+            cached.width == width && cached.theme == *theme && cached.options == options
+        })
+    }
+
+    pub(crate) fn display_height(&self) -> usize {
+        self.cache
+            .as_ref()
+            .map_or(self.last_known_height, |cached| cached.lines.len())
+    }
+
+    pub(crate) fn cached_chrome(&self) -> Option<&[Option<LineChrome>]> {
+        self.cache.as_ref()?.chrome.as_deref()
     }
 
     pub(crate) fn is_running_tool(&self) -> bool {
@@ -354,11 +457,21 @@ impl Cell {
             descriptors,
             markdown_transforms,
         );
+        let chrome = if matches!(
+            &self.kind,
+            CellKind::Tool { .. } | CellKind::ActivityGroup { .. }
+        ) {
+            detect_diff_chrome(&lines, theme)
+        } else {
+            None
+        };
+        self.last_known_height = lines.len();
         self.cache = Some(CachedLines {
             width,
             theme: *theme,
             options,
             lines,
+            chrome,
         });
         self.render_count += 1;
     }

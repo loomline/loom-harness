@@ -50,7 +50,10 @@ pub use app::{
     SubsessionsModalState, TabBarState, TabSummary, controls_from_document, extension_ui_prompt,
     extension_ui_values, filter_models, filter_sessions, is_child_approval,
 };
-pub use diff::{render_file_diff, render_unified_diff};
+pub use diff::{
+    DiffLayout, DiffRenderOptions, SPLIT_AUTO_MIN_WIDTH, SPLIT_FORCE_MIN_WIDTH, render_file_diff,
+    render_file_diff_with_options, render_unified_diff, render_unified_diff_with_options,
+};
 pub use editor::{
     Atom, Composer, ComposerRender, Editor, EditorLayout, LayoutCell, LayoutCellKind, LayoutRow,
     MAX_HISTORY, MAX_UNDO, MentionAtom, PASTE_MAX_CHARS, PASTE_MAX_NEWLINES, PasteBlock,

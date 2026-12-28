@@ -340,6 +340,13 @@ impl Transcript {
         self.cells.iter().find(|cell| cell.id() == id)
     }
 
+    /// Invalidate cached rendered lines across all cells.
+    pub fn invalidate_all(&mut self) {
+        for cell in &mut self.cells {
+            cell.invalidate();
+        }
+    }
+
     pub(super) fn push_cell(&mut self, kind: CellKind, finalized: bool) -> usize {
         let id = CellId::new(self.next_cell_id);
         self.next_cell_id += 1;

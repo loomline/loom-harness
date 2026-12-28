@@ -14,6 +14,7 @@ pub use ratatui::style::Style;
 pub use ratatui::text::{Line, Span};
 use serde_json::Value;
 
+use crate::diff::DiffLayout;
 use crate::theme::Theme;
 use crate::width::{sanitize_text, wrap_line};
 
@@ -78,6 +79,8 @@ pub struct ToolView<'a> {
     pub truncated: bool,
     /// Optional machine-readable output payload attached by the tool.
     pub structured_output: Option<&'a Value>,
+    /// Preferred diff layout mode for renderers that display diffs.
+    pub diff_layout: DiffLayout,
 }
 
 /// Host-supplied rendering for one tool name or namespace.
@@ -608,6 +611,7 @@ pub fn render_tool_output(
         duration_ms,
         truncated: false,
         structured_output: None,
+        diff_layout: DiffLayout::default(),
     };
     GenericToolRenderer.render_output(&view, expanded, theme, width)
 }

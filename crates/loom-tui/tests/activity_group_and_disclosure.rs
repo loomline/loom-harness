@@ -145,6 +145,7 @@ fn output_truncates_by_visual_lines_for_head_and_tail_modes() {
         duration_ms: None,
         truncated: false,
         structured_output: None,
+        diff_layout: Default::default(),
     };
 
     let head = render_output_text(&view, false, 2, &theme, 10);

@@ -7,6 +7,7 @@ use loom_protocol::ui_descriptors::UiRenderSlots;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::diff::DiffLayout;
 use crate::theme::{Theme, parse_color};
 use crate::tool::{
     ToolRenderer, ToolRendererRegistry, ToolStatus, ToolView, metadata_lines, push_styled_wrapped,
@@ -32,13 +33,16 @@ pub(super) struct ToolFields<'a> {
     pub(super) started_at: Option<Instant>,
     pub(super) truncated: Option<&'a TruncatedOutput>,
     pub(super) structured_output: Option<&'a serde_json::Value>,
+    pub(super) diff_layout: DiffLayout,
 }
 
 /// Shared tool rendering helper used by both standalone tool cells and
 /// expanded activity-group entries.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_tool_cell_lines(
     tool: &ToolCellData,
     expanded: bool,
+    diff_layout: DiffLayout,
     spinner_tick: u64,
     theme: &Theme,
     width: usize,
@@ -56,6 +60,7 @@ pub(super) fn render_tool_cell_lines(
         started_at: tool.started_at,
         truncated: tool.truncated.as_ref(),
         structured_output: tool.structured_output.as_ref(),
+        diff_layout,
     };
     render_tool_fields(
         &fields,
@@ -213,6 +218,7 @@ fn render_tool_lines_with_slots(
         duration_ms: fields.duration_ms,
         truncated: fields.truncated.is_some(),
         structured_output: fields.structured_output,
+        diff_layout: fields.diff_layout,
     };
     let inner = width.saturating_sub(2).max(1);
     let accent_style = resolve_accent_style(accent, theme);
@@ -424,6 +430,7 @@ fn render_tool_lines(
         duration_ms: fields.duration_ms,
         truncated: fields.truncated.is_some(),
         structured_output: fields.structured_output,
+        diff_layout: fields.diff_layout,
     };
     let inner = width.saturating_sub(2);
     // With fewer than two content columns a prefix plus wrapped content cannot

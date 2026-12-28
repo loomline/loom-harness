@@ -39,6 +39,7 @@ fn done_view<'a>(name: &'a str, arguments: &'a serde_json::Value, output: &'a st
         duration_ms: None,
         truncated: false,
         structured_output: None,
+        diff_layout: Default::default(),
     }
 }
 
@@ -171,9 +172,16 @@ fn write_and_edit_render_diffs_and_fall_back_to_output_on_error() {
     assert!(text.ends_with("\n12 ms"), "{text}");
     let added = lines
         .iter()
-        .find(|line| line.spans.iter().any(|span| span.content == "+hello"))
+        .find(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+                .contains("+hello")
+        })
         .expect("added diff line");
     assert_eq!(added.style.fg, theme.tool_diff_add.fg);
+    assert_eq!(added.style.bg, theme.tool_diff_add.bg);
 
     let edit_args = json!({
         "path": "src/a.rs",
@@ -464,6 +472,7 @@ fn coding_renderer_prefers_structured_edit_diff_and_shows_bash_workdir() {
         duration_ms: None,
         truncated: false,
         structured_output: Some(&structured),
+        diff_layout: Default::default(),
     };
     let lines = render_tool_with(registry.resolve("edit"), &view, false, &theme, 80);
     let text = lines_to_text(&lines);

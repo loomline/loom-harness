@@ -309,6 +309,7 @@ fn render_tool_combines_generic_header_and_output() {
         duration_ms: Some(5),
         truncated: false,
         structured_output: None,
+        diff_layout: Default::default(),
     };
     let lines = render_tool(&view, false, &theme, 80);
     assert_eq!(
@@ -366,6 +367,7 @@ fn render_tool_collapses_by_default_and_expands_on_request() {
         duration_ms: None,
         truncated: false,
         structured_output: None,
+        diff_layout: Default::default(),
     };
     assert_eq!(
         lines_to_text(&render_tool(&view, false, &theme, 80)),
@@ -422,6 +424,7 @@ fn registry_uses_custom_renderers_for_header_output_and_collapse_limit() {
         duration_ms: None,
         truncated: true,
         structured_output: None,
+        diff_layout: Default::default(),
     };
     let renderer = registry.resolve("custom");
     assert_eq!(renderer.collapsed_lines("custom"), 2);

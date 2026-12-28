@@ -8,6 +8,7 @@
 use ratatui::text::Line;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::diff::{LineChrome, SplitSide};
 use crate::term::MAX_CLIPBOARD_BYTES;
 use crate::transcript::{CellId, Transcript, TranscriptRow};
 use crate::width::display_width;
@@ -473,6 +474,7 @@ pub(crate) fn extract_text(transcript: &Transcript, selection: &TranscriptSelect
         if cell_lines.is_empty() {
             continue;
         }
+        let chrome_map = cell.cached_chrome();
         let start_line = if rank == start_rank {
             start.line_index.min(cell_lines.len() - 1)
         } else {
@@ -483,6 +485,7 @@ pub(crate) fn extract_text(transcript: &Transcript, selection: &TranscriptSelect
         } else {
             cell_lines.len() - 1
         };
+        let mut active_split_side: Option<SplitSide> = None;
         for (line_index, line) in cell_lines
             .iter()
             .enumerate()
@@ -503,10 +506,70 @@ pub(crate) fn extract_text(transcript: &Transcript, selection: &TranscriptSelect
             } else {
                 chars.len()
             };
-            // Interior blank lines belong to the selection and must survive as
-            // empty entries; endpoint lines contribute only their sliced chars.
-            if from < to || (!start_endpoint && !end_endpoint) {
-                lines.push(chars[from..to].iter().collect());
+
+            let chrome = chrome_map.and_then(|map| map.get(line_index).copied().flatten());
+            match chrome {
+                Some(LineChrome::Unified { content_start }) => {
+                    active_split_side = None;
+                    let eff_from = from.max(content_start).min(chars.len());
+                    let eff_to = to.min(chars.len());
+                    if eff_from < eff_to || (!start_endpoint && !end_endpoint) {
+                        lines.push(chars[eff_from..eff_to].iter().collect());
+                    }
+                }
+                Some(LineChrome::Split {
+                    left_start,
+                    left_end,
+                    right_start,
+                    left_empty,
+                    right_empty,
+                }) => {
+                    let side = *active_split_side.get_or_insert(
+                        if start_endpoint && start.char_offset < left_end {
+                            SplitSide::Left
+                        } else {
+                            SplitSide::Right
+                        },
+                    );
+                    match side {
+                        SplitSide::Left => {
+                            if left_empty {
+                                continue;
+                            }
+                            let eff_from = from.max(left_start).min(left_end.min(chars.len()));
+                            let eff_to = to.min(left_end.min(chars.len()));
+                            if eff_from < eff_to {
+                                let mut slice: String = chars[eff_from..eff_to].iter().collect();
+                                if !end_endpoint || end.char_offset >= left_end {
+                                    slice = slice.trim_end().to_string();
+                                }
+                                lines.push(slice);
+                            } else if !start_endpoint && !end_endpoint {
+                                lines.push(String::new());
+                            }
+                        }
+                        SplitSide::Right => {
+                            if right_empty {
+                                continue;
+                            }
+                            let eff_from = from.max(right_start).min(chars.len());
+                            let eff_to = to.min(chars.len());
+                            if eff_from < eff_to {
+                                lines.push(chars[eff_from..eff_to].iter().collect());
+                            } else if !start_endpoint && !end_endpoint {
+                                lines.push(String::new());
+                            }
+                        }
+                    }
+                }
+                None => {
+                    active_split_side = None;
+                    // Interior blank lines belong to the selection and must survive as
+                    // empty entries; endpoint lines contribute only their sliced chars.
+                    if from < to || (!start_endpoint && !end_endpoint) {
+                        lines.push(chars[from..to].iter().collect());
+                    }
+                }
             }
         }
     }
@@ -524,6 +587,10 @@ fn bound_clipboard_text(text: &str) -> String {
     }
     text[..end].to_string()
 }
+
+#[cfg(test)]
+#[path = "selection_diff_tests.rs"]
+mod diff_chrome_tests;
 
 #[cfg(test)]
 mod tests {

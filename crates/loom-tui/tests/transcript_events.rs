@@ -908,6 +908,7 @@ fn snapshot_and_live_event_sequence_render_equivalently() {
         RenderOptions {
             tools_expanded: true,
             thinking_visible: true,
+            ..Default::default()
         },
     ] {
         let theme = Theme::dark();

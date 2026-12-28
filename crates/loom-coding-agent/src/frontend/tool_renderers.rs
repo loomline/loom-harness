@@ -14,7 +14,10 @@ use loom_tui::tool::{
     tool_span, u64_arg,
 };
 use loom_tui::width::sanitize_text;
-use loom_tui::{Theme, render_file_diff, render_unified_diff};
+use loom_tui::{
+    DiffLayout, DiffRenderOptions, Theme, render_file_diff_with_options,
+    render_unified_diff_with_options,
+};
 use loom_tui::{TranscriptItem, TranscriptItemRenderer, TranscriptItemRendererRegistry};
 use serde_json::Value;
 
@@ -29,6 +32,7 @@ impl CodingToolRenderer {
     fn structured_edit_diff(
         &self,
         structured: Option<&Value>,
+        diff_layout: DiffLayout,
         theme: &Theme,
         width: usize,
     ) -> Option<Vec<Line<'static>>> {
@@ -37,6 +41,11 @@ impl CodingToolRenderer {
             return None;
         }
         let path = obj.get("path").and_then(Value::as_str);
+        let diff_options = DiffRenderOptions {
+            layout: diff_layout,
+            file_path: path,
+            ..DiffRenderOptions::default()
+        };
         let mut lines = Vec::new();
         if let Some(path) = path {
             let line = Line::from(vec![dim_span(single_line(path), theme)]).style(theme.dim);
@@ -55,7 +64,12 @@ impl CodingToolRenderer {
                 0
             };
             let body = raw_lines[skip..].join("\n");
-            lines.extend(render_unified_diff(&body, theme, width));
+            lines.extend(render_unified_diff_with_options(
+                &body,
+                theme,
+                width,
+                &diff_options,
+            ));
             return (!lines.is_empty()).then_some(lines);
         }
         if let Some(hunks) = obj.get("hunks").and_then(Value::as_array) {
@@ -75,7 +89,12 @@ impl CodingToolRenderer {
                 }
             }
             if !body.is_empty() {
-                lines.extend(render_unified_diff(&body.join("\n"), theme, width));
+                lines.extend(render_unified_diff_with_options(
+                    &body.join("\n"),
+                    theme,
+                    width,
+                    &diff_options,
+                ));
                 return (!lines.is_empty()).then_some(lines);
             }
         }
@@ -87,22 +106,42 @@ impl CodingToolRenderer {
         name: &str,
         arguments: &Value,
         structured: Option<&Value>,
+        diff_layout: DiffLayout,
         theme: &Theme,
         width: usize,
     ) -> Option<Vec<Line<'static>>> {
         if name == "edit"
-            && let Some(lines) = self.structured_edit_diff(structured, theme, width)
+            && let Some(lines) = self.structured_edit_diff(structured, diff_layout, theme, width)
         {
             return Some(lines);
         }
         let path = string_arg(arguments, &["path"]);
+        let diff_options = DiffRenderOptions {
+            layout: diff_layout,
+            file_path: path,
+            ..DiffRenderOptions::default()
+        };
         let lines = if name == "write" {
             let content = string_arg(arguments, &["content"])?;
-            render_file_diff("", &sanitize_text(content), path, theme, width)
+            render_file_diff_with_options(
+                "",
+                &sanitize_text(content),
+                path,
+                theme,
+                width,
+                &diff_options,
+            )
         } else {
             let old = string_arg(arguments, &["old_string", "old_text"])?;
             let new = string_arg(arguments, &["new_string", "new_text"])?;
-            render_file_diff(&sanitize_text(old), &sanitize_text(new), path, theme, width)
+            render_file_diff_with_options(
+                &sanitize_text(old),
+                &sanitize_text(new),
+                path,
+                theme,
+                width,
+                &diff_options,
+            )
         };
         (!lines.is_empty()).then_some(lines)
     }
@@ -227,6 +266,7 @@ impl ToolRenderer for CodingToolRenderer {
                 view.name,
                 view.arguments,
                 view.structured_output,
+                view.diff_layout,
                 theme,
                 width,
             )

@@ -204,7 +204,7 @@ impl AppState {
         let name = original_name.to_ascii_lowercase();
         let is_local_name = matches!(
             name.as_str(),
-            "display" | "keymap" | "vim" | "verbose" | "reveal" | "help" | "quit"
+            "display" | "keymap" | "vim" | "verbose" | "reveal" | "diff" | "help" | "quit"
         );
         // Check merged visible commands first so local commands stay protected
         // unless a server descriptor explicitly set `overrides_local: true`.
@@ -384,6 +384,28 @@ impl AppState {
                 };
                 self.transcript.set_reveal_mode(mode);
                 self.status_hint = Some(format!("streaming reveal: {}", mode.as_str()));
+                Vec::new()
+            }
+            "diff" => {
+                let trimmed = arguments.trim();
+                let layout = if trimmed.is_empty() {
+                    match self.options.diff_layout {
+                        crate::diff::DiffLayout::Auto => crate::diff::DiffLayout::Unified,
+                        crate::diff::DiffLayout::Unified => crate::diff::DiffLayout::Split,
+                        crate::diff::DiffLayout::Split => crate::diff::DiffLayout::Auto,
+                    }
+                } else if let Some(layout) = crate::diff::DiffLayout::parse(trimmed) {
+                    layout
+                } else {
+                    self.transcript
+                        .push_error("usage: /diff [auto|unified|split]".to_string());
+                    return Vec::new();
+                };
+                if self.options.diff_layout != layout {
+                    self.options.diff_layout = layout;
+                    self.transcript.invalidate_all();
+                }
+                self.status_hint = Some(format!("diff layout: {}", layout.as_str()));
                 Vec::new()
             }
             "help" => {

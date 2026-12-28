@@ -21,6 +21,12 @@ use super::{AssistantPart, CellKind, NoticeLevel, RenderOptions, Transcript, Tra
 
 const COMPACTION_HEADER: &str = "── compaction summary ──";
 const BRANCH_HEADER: &str = "── branch summary ──";
+/// Transcripts with more than this many cells use lazy viewport rendering.
+const LAZY_RENDER_THRESHOLD: usize = 64;
+/// Maximum number of cells retaining cached lines when lazy rendering is active.
+const MAX_CACHED_CELLS: usize = 128;
+/// Number of extra viewport heights rendered above and below the visible window.
+const VIEWPORT_BUFFER_SCREENS: usize = 2;
 
 /// Render one cell's kind into styled lines fitting `width`.
 #[allow(clippy::too_many_arguments)]
@@ -71,6 +77,7 @@ pub(crate) fn render_cell(
                 started_at: *started_at,
                 truncated: truncated.as_ref(),
                 structured_output: structured_output.as_ref(),
+                diff_layout: options.diff_layout,
             },
             render_text.as_deref(),
             options.tools_expanded,
@@ -92,6 +99,7 @@ pub(crate) fn render_cell(
             entries,
             *started_at,
             options.tools_expanded,
+            options.diff_layout,
             spinner_tick,
             theme,
             width,
@@ -482,6 +490,98 @@ impl Transcript {
         options: RenderOptions,
     ) -> Vec<TranscriptRow> {
         let width = width.max(1);
+        let use_lazy = self.cells.len() > LAZY_RENDER_THRESHOLD;
+        let (total, start, end, win_start, win_end) = if use_lazy {
+            self.prepare_lazy_viewport(width, height, theme, options)
+        } else {
+            self.prepare_eager_viewport(width, height, theme, options)
+        };
+        let mut out = Vec::new();
+        self.top_anchor = None;
+        if end <= start {
+            return out;
+        }
+        let mut cursor = 0usize;
+        let mut first = true;
+        let mut previous_finalized = false;
+        let mut first_visible_idx: Option<usize> = None;
+        let mut last_visible_idx: Option<usize> = None;
+        for (cell_idx, cell) in self.cells.iter().enumerate() {
+            let cell_len = if use_lazy && !cell.has_cache() {
+                cell.display_height()
+            } else {
+                cell.cached_lines().len()
+            };
+            if cell_len == 0 {
+                continue;
+            }
+            let finalized = cell.is_finalized();
+            let cell_id = cell.id();
+            if !first {
+                if cursor >= start && cursor < end {
+                    out.push(TranscriptRow {
+                        line: Line::default(),
+                        cell_id: None,
+                        line_index: None,
+                        document_row: cursor,
+                        finalized: previous_finalized && finalized,
+                    });
+                }
+                cursor += 1;
+            }
+            first = false;
+            let cell_start = cursor;
+            let cell_end = cell_start + cell_len;
+            let from = start.max(cell_start);
+            let to = end.min(cell_end);
+            if from < to {
+                if first_visible_idx.is_none() {
+                    first_visible_idx = Some(cell_idx);
+                }
+                last_visible_idx = Some(cell_idx);
+                let lines = cell.cached_lines();
+                for (index, line) in lines
+                    .iter()
+                    .enumerate()
+                    .take(to - cell_start)
+                    .skip(from - cell_start)
+                {
+                    out.push(TranscriptRow {
+                        line: line.clone(),
+                        cell_id: Some(cell_id),
+                        line_index: Some(index),
+                        document_row: cell_start + index,
+                        finalized,
+                    });
+                }
+            }
+            cursor = cell_end;
+            previous_finalized = finalized;
+            if cursor >= end {
+                break;
+            }
+        }
+        let _ = total;
+        self.top_anchor = out.first().and_then(|first| match first.cell_id {
+            Some(id) => Some((id, first.line_index.unwrap_or(0), false)),
+            None => out.iter().find_map(|row| {
+                row.cell_id
+                    .map(|id| (id, row.line_index.unwrap_or(0), true))
+            }),
+        });
+        if use_lazy {
+            self.evict_offscreen_caches(win_start, win_end, first_visible_idx, last_visible_idx);
+        }
+        out
+    }
+
+    fn prepare_eager_viewport(
+        &mut self,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+        options: RenderOptions,
+    ) -> (usize, usize, usize, usize, usize) {
         let spinner_tick = self.spinner_tick;
         let cell_options: Vec<RenderOptions> = self
             .cells
@@ -558,66 +658,231 @@ impl Transcript {
             height,
             total,
         };
+        (total, start, end, 0, total)
+    }
 
-        let mut out = Vec::new();
-        self.top_anchor = None;
-        if end <= start {
-            return out;
-        }
-        let mut cursor = 0usize;
-        let mut first = true;
-        let mut previous_finalized = false;
+    fn compute_cell_spans(&self) -> (usize, Vec<(usize, usize)>) {
+        let mut total = 0usize;
+        let mut nonempty = 0usize;
+        let mut spans = Vec::with_capacity(self.cells.len());
         for cell in &self.cells {
-            let lines = cell.cached_lines();
-            if lines.is_empty() {
+            let len = cell.display_height();
+            if len == 0 {
+                spans.push((total, total));
                 continue;
             }
-            let finalized = cell.is_finalized();
-            let cell_id = cell.id();
-            if !first {
-                if cursor >= start && cursor < end {
-                    out.push(TranscriptRow {
-                        line: Line::default(),
-                        cell_id: None,
-                        line_index: None,
-                        document_row: cursor,
-                        finalized: previous_finalized && finalized,
-                    });
-                }
-                cursor += 1;
+            if nonempty > 0 {
+                total += 1;
             }
-            first = false;
-            let cell_start = cursor;
-            let cell_end = cell_start + lines.len();
-            let from = start.max(cell_start);
-            let to = end.min(cell_end);
-            if from < to {
-                for (index, line) in lines
-                    .iter()
-                    .enumerate()
-                    .take(to - cell_start)
-                    .skip(from - cell_start)
-                {
-                    out.push(TranscriptRow {
-                        line: line.clone(),
-                        cell_id: Some(cell_id),
-                        line_index: Some(index),
-                        document_row: cell_start + index,
-                        finalized,
-                    });
-                }
-            }
-            cursor = cell_end;
-            previous_finalized = finalized;
+            let start = total;
+            total += len;
+            spans.push((start, total));
+            nonempty += 1;
         }
-        self.top_anchor = out.first().and_then(|first| match first.cell_id {
-            Some(id) => Some((id, first.line_index.unwrap_or(0), false)),
-            None => out.iter().find_map(|row| {
-                row.cell_id
-                    .map(|id| (id, row.line_index.unwrap_or(0), true))
-            }),
-        });
-        out
+        (total, spans)
+    }
+
+    fn ensure_cell_at(
+        &mut self,
+        index: usize,
+        width: usize,
+        theme: &Theme,
+        options: RenderOptions,
+    ) -> bool {
+        let opts = self.effective_options_for_cell(&self.cells[index], options);
+        if self.cells[index].is_cached_for(width, theme, opts) {
+            return false;
+        }
+        let spinner_tick = self.spinner_tick;
+        let renderers = &self.tool_renderers;
+        let descriptors = &self.render_descriptors;
+        let markdown_transforms = &self.markdown_transforms;
+        self.cells[index].ensure_lines(
+            width,
+            theme,
+            opts,
+            spinner_tick,
+            renderers,
+            descriptors,
+            markdown_transforms,
+        );
+        true
+    }
+
+    fn prepare_lazy_viewport(
+        &mut self,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+        options: RenderOptions,
+    ) -> (usize, usize, usize, usize, usize) {
+        let buffer = height.max(1).saturating_mul(VIEWPORT_BUFFER_SCREENS);
+
+        if let Some(target_id) = self.pending_scroll.as_ref().map(|t| t.cell_id)
+            && let Some(target_idx) = self.cells.iter().position(|c| c.id() == target_id)
+        {
+            self.ensure_cell_at(target_idx, width, theme, options);
+            let (total, spans) = self.compute_cell_spans();
+            if let Some(target) = self.pending_scroll.take() {
+                let (cell_start, cell_end) = spans[target_idx];
+                if cell_end > cell_start {
+                    let row =
+                        cell_start + target.resolve_line(self.cells[target_idx].cached_lines());
+                    let resolved = if target.before {
+                        row.saturating_sub(1)
+                    } else {
+                        row
+                    };
+                    self.follow = false;
+                    let clamped_h = height.max(1);
+                    let max_top = total.saturating_sub(clamped_h);
+                    let desired = if target.center {
+                        resolved.saturating_sub(clamped_h.saturating_sub(1) / 2)
+                    } else {
+                        resolved
+                    };
+                    self.top = desired.min(max_top);
+                }
+            }
+        } else {
+            self.pending_scroll = None;
+        }
+
+        if self.follow {
+            let need = height.saturating_add(buffer);
+            let mut rendered = 0usize;
+            let mut nonempty = 0usize;
+            for idx in (0..self.cells.len()).rev() {
+                self.ensure_cell_at(idx, width, theme, options);
+                let len = self.cells[idx].cached_lines().len();
+                if len == 0 {
+                    continue;
+                }
+                if nonempty > 0 {
+                    rendered += 1;
+                }
+                rendered += len;
+                nonempty += 1;
+                if rendered >= need {
+                    break;
+                }
+            }
+            let (total, _) = self.compute_cell_spans();
+            let max_top = total.saturating_sub(height);
+            self.top = max_top;
+            self.unseen_output = false;
+            self.viewport = super::Viewport {
+                width,
+                height,
+                total,
+            };
+            let win_start = max_top.saturating_sub(buffer);
+            return (total, max_top, total, win_start, total);
+        }
+
+        // Non-follow mode: render the active window + buffer and converge if
+        // height updates shifted the visible range onto an uncached cell.
+        let mut final_win_start = 0usize;
+        let mut final_win_end = 0usize;
+        for _ in 0..3 {
+            let (total, spans) = self.compute_cell_spans();
+            let max_top = total.saturating_sub(height);
+            let start = self.top.min(max_top);
+            let end = start.saturating_add(height).min(total);
+            let win_start = start.saturating_sub(buffer);
+            let win_end = end.saturating_add(buffer);
+            let mut updated_any = false;
+            for (idx, &(cs, ce)) in spans.iter().enumerate() {
+                if ce > cs && cs < win_end && ce > win_start {
+                    let prev_h = ce - cs;
+                    if self.ensure_cell_at(idx, width, theme, options)
+                        && self.cells[idx].cached_lines().len() != prev_h
+                    {
+                        updated_any = true;
+                    }
+                }
+            }
+            final_win_start = win_start;
+            final_win_end = win_end;
+            if !updated_any {
+                break;
+            }
+        }
+        let (total, spans) = self.compute_cell_spans();
+        let max_top = total.saturating_sub(height);
+        let start = self.top.min(max_top);
+        let end = start.saturating_add(height).min(total);
+        // Ensure every cell intersecting the final visible viewport is fresh.
+        let mut ensured_final = false;
+        for (idx, &(cs, ce)) in spans.iter().enumerate() {
+            if ce > cs && cs < end && ce > start {
+                ensured_final |= self.ensure_cell_at(idx, width, theme, options);
+            }
+        }
+        let (final_total, final_start, final_end) = if ensured_final {
+            let (total, _) = self.compute_cell_spans();
+            let max_top = total.saturating_sub(height);
+            let start = self.top.min(max_top);
+            let end = start.saturating_add(height).min(total);
+            (total, start, end)
+        } else {
+            (total, start, end)
+        };
+        self.top = final_start;
+        self.viewport = super::Viewport {
+            width,
+            height,
+            total: final_total,
+        };
+        final_win_start = final_start.saturating_sub(buffer).min(final_win_start);
+        final_win_end = final_end.saturating_add(buffer).max(final_win_end);
+        (
+            final_total,
+            final_start,
+            final_end,
+            final_win_start,
+            final_win_end,
+        )
+    }
+
+    fn evict_offscreen_caches(
+        &mut self,
+        win_start: usize,
+        win_end: usize,
+        first_visible_idx: Option<usize>,
+        last_visible_idx: Option<usize>,
+    ) {
+        let mut cached_count = self.cells.iter().filter(|c| c.has_cache()).count();
+        if cached_count <= MAX_CACHED_CELLS {
+            return;
+        }
+        let (_, spans) = self.compute_cell_spans();
+        let center = match (first_visible_idx, last_visible_idx) {
+            (Some(a), Some(b)) => (a + b) / 2,
+            _ if self.follow => self.cells.len().saturating_sub(1),
+            _ => 0,
+        };
+        let mut candidates: Vec<(usize, usize)> = self
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(idx, cell)| {
+                if !cell.has_cache() || !cell.is_finalized() {
+                    return false;
+                }
+                let (cs, ce) = spans[*idx];
+                !(ce > cs && cs < win_end && ce > win_start)
+            })
+            .map(|(idx, _)| (idx.abs_diff(center), idx))
+            .collect();
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, idx) in candidates {
+            if cached_count <= MAX_CACHED_CELLS {
+                break;
+            }
+            self.cells[idx].evict_cache();
+            cached_count -= 1;
+        }
     }
 
     /// Render the visible viewport of the transcript.

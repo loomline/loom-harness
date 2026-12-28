@@ -342,6 +342,7 @@ pub(super) fn render_activity_group(
     entries: &[ActivityEntry],
     started_at: Option<Instant>,
     expanded: bool,
+    diff_layout: crate::diff::DiffLayout,
     spinner_tick: u64,
     theme: &Theme,
     width: usize,
@@ -441,6 +442,7 @@ pub(super) fn render_activity_group(
                 let lines = render_tool_cell_lines(
                     tool,
                     true,
+                    diff_layout,
                     spinner_tick,
                     theme,
                     inner,

@@ -93,6 +93,7 @@ fn assistant_cell_renders_text_and_thinking_parts() {
         RenderOptions {
             thinking_visible: true,
             tools_expanded: false,
+            ..Default::default()
         },
     );
     assert_eq!(lines_to_text(&lines), "▸ hmm\n\nhello bold");
@@ -117,6 +118,7 @@ fn assistant_cell_renders_text_and_thinking_parts() {
         RenderOptions {
             thinking_visible: true,
             tools_expanded: false,
+            ..Default::default()
         },
     );
     assert_eq!(lines_to_text(&lines), "▸ secret\n\n› after");
@@ -132,6 +134,7 @@ fn assistant_cell_renders_text_and_thinking_parts() {
         RenderOptions {
             thinking_visible: true,
             tools_expanded: false,
+            ..Default::default()
         },
     );
     assert_eq!(lines_to_text(&lines), "▸ one two\n  three\n  four");
@@ -262,6 +265,7 @@ fn tool_cell_collapsed_expanded_and_widths_fit() {
         RenderOptions {
             tools_expanded: true,
             thinking_visible: false,
+            ..Default::default()
         },
     );
     assert_eq!(lines.len(), 11);
@@ -427,6 +431,7 @@ fn separators_skip_empty_cells_without_leading_or_trailing_blanks() {
         RenderOptions {
             thinking_visible: true,
             tools_expanded: false,
+            ..Default::default()
         },
     );
     assert_eq!(lines_to_text(&lines), "› first\n\n▸ secret\n\n› second");
@@ -776,6 +781,7 @@ fn option_toggles_change_lines_and_rerender() {
         RenderOptions {
             thinking_visible: true,
             tools_expanded: false,
+            ..Default::default()
         },
     );
     assert!(lines_to_text(&thinking_lines).contains("▸ secret"));
@@ -789,6 +795,7 @@ fn option_toggles_change_lines_and_rerender() {
         RenderOptions {
             thinking_visible: false,
             tools_expanded: true,
+            ..Default::default()
         },
     );
     assert!(!lines_to_text(&expanded_lines).contains("secret"));

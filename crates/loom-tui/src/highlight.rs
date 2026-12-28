@@ -132,6 +132,98 @@ fn push_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
     spans.push(Span::styled(text.to_string(), style));
 }
 
+/// One syntax-highlighted text fragment within a single source line.
+#[derive(Debug, Clone)]
+pub(crate) struct HighlightToken {
+    pub(crate) text: String,
+    pub(crate) fg: Option<Color>,
+    pub(crate) modifiers: Modifier,
+}
+
+/// Stateful per-line syntax highlighter preserving multiline context across lines.
+pub(crate) struct LineHighlighter {
+    syntaxes: &'static SyntaxSet,
+    highlighter: HighlightLines<'static>,
+    color_depth: ColorDepth,
+}
+
+impl LineHighlighter {
+    /// Create a highlighter for `language`, returning `None` when the language
+    /// is missing/unknown (plain text) or color output is disabled.
+    pub(crate) fn new(language: Option<&str>, theme: &Theme) -> Option<Self> {
+        if theme.color_depth == ColorDepth::None {
+            return None;
+        }
+        let syntaxes = syntax_set();
+        let syntax = find_syntax(syntaxes, language);
+        if syntax.name == "Plain Text" {
+            return None;
+        }
+        let themes = theme_set();
+        let background = pick_syntect_theme(themes, theme)?;
+        Some(Self {
+            syntaxes,
+            highlighter: HighlightLines::new(syntax, background),
+            color_depth: theme.color_depth,
+        })
+    }
+
+    /// Highlight one line (without trailing newline), advancing multiline state.
+    pub(crate) fn highlight_line(&mut self, line: &str) -> Vec<HighlightToken> {
+        if line.is_empty() {
+            let _ = self.highlighter.highlight_line("\n", self.syntaxes);
+            return Vec::new();
+        }
+        if line.len() > MAX_LINE_BYTES {
+            return vec![HighlightToken {
+                text: line.to_string(),
+                fg: None,
+                modifiers: Modifier::empty(),
+            }];
+        }
+        let source = format!("{line}\n");
+        let Ok(ranges) = self.highlighter.highlight_line(&source, self.syntaxes) else {
+            return vec![HighlightToken {
+                text: line.to_string(),
+                fg: None,
+                modifiers: Modifier::empty(),
+            }];
+        };
+        let mut out: Vec<HighlightToken> = Vec::new();
+        for (style, text) in ranges {
+            let text = text.trim_end_matches('\n');
+            if text.is_empty() {
+                continue;
+            }
+            let c = style.foreground;
+            let fg = Some(adapt_color(Color::Rgb(c.r, c.g, c.b), self.color_depth));
+            let mut modifiers = Modifier::empty();
+            if style.font_style.contains(FontStyle::BOLD) {
+                modifiers |= Modifier::BOLD;
+            }
+            if style.font_style.contains(FontStyle::ITALIC) {
+                modifiers |= Modifier::ITALIC;
+            }
+            if style.font_style.contains(FontStyle::UNDERLINE) {
+                modifiers |= Modifier::UNDERLINED;
+            }
+            if let Some(last) = out.last_mut()
+                && last.fg == fg
+                && last.modifiers == modifiers
+            {
+                last.text.push_str(text);
+            } else {
+                out.push(HighlightToken {
+                    text: text.to_string(),
+                    fg,
+                    modifiers,
+                });
+            }
+        }
+        out
+    }
+}
+
 /// Highlight source code with one output line per source line.
 ///
 /// `language` accepts a syntax token or file extension case-insensitively;
