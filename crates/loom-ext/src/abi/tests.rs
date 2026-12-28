@@ -786,6 +786,8 @@ async fn ui_service_uses_typed_contract_payloads() {
                 accent: None,
                 structured_content: None,
                 slots: None,
+                group_key: None,
+                group_label: None,
             },
         )
         .await

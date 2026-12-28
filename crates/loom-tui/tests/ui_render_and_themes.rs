@@ -66,6 +66,8 @@ fn tool_render_descriptor_preserves_tool_chrome_and_shows_title_label_accent() {
         accent: Some("#ff8800".to_string()),
         structured_content: Some(json!({"temp": 72})),
         slots: None,
+        group_key: None,
+        group_label: None,
     }];
     let mut state = state_with(&snap);
     state.options.tools_expanded = true;
@@ -92,7 +94,7 @@ fn tool_render_descriptor_preserves_tool_chrome_and_shows_title_label_accent() {
     let running_buf = draw_buffer(&mut state, 100, 14, &theme);
     let running_text = buffer_text(&running_buf);
     assert!(
-        running_text.contains('…'),
+        running_text.contains('⠋'),
         "running marker lost: {running_text}"
     );
     assert!(
@@ -180,6 +182,8 @@ fn rendered_message_cell_honors_accent_title_and_label() {
         accent: Some("#00cc88".to_string()),
         structured_content: None,
         slots: None,
+        group_key: None,
+        group_label: None,
     }];
     snap.messages = vec![entry(
         "m1",
@@ -217,6 +221,8 @@ fn tool_descriptor_update_changing_only_title_or_accent_invalidates_cell() {
         accent: Some("#112233".to_string()),
         structured_content: None,
         slots: None,
+        group_key: None,
+        group_label: None,
     }];
     let mut state = state_with(&snap);
     state.handle_session_event(&event(
@@ -245,6 +251,8 @@ fn tool_descriptor_update_changing_only_title_or_accent_invalidates_cell() {
                 accent: Some("#44aaee".to_string()),
                 structured_content: None,
                 slots: None,
+                group_key: None,
+                group_label: None,
             }],
         },
     ));

@@ -36,6 +36,8 @@ pub enum Action {
     Complete,
     /// Toggle tool output visibility.
     ToggleTools,
+    /// Toggle expansion of the focused or most recent collapsible cell.
+    ToggleFocusedCell,
     /// Open the artifact preview modal for truncated tool output.
     InspectToolArtifact,
     /// Toggle thinking block visibility.
@@ -128,6 +130,7 @@ impl Action {
         Self::HistoryNext,
         Self::Complete,
         Self::ToggleTools,
+        Self::ToggleFocusedCell,
         Self::InspectToolArtifact,
         Self::ToggleThinking,
         Self::Help,
@@ -182,6 +185,7 @@ impl Action {
             Self::HistoryNext => "history_next",
             Self::Complete => "complete",
             Self::ToggleTools => "toggle_tools",
+            Self::ToggleFocusedCell => "toggle_focused_cell",
             Self::InspectToolArtifact => "inspect_tool_artifact",
             Self::ToggleThinking => "toggle_thinking",
             Self::Help => "help",

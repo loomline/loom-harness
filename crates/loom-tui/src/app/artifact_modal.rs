@@ -291,39 +291,75 @@ impl AppState {
             .then(|| self.select_mode.cursor().map(|point| point.cell_id))
             .flatten();
         for cell in self.transcript.cells() {
-            let crate::transcript::CellKind::Tool {
-                call_id: cid,
-                name,
-                truncated: Some(info),
-                ..
-            } = cell.kind()
-            else {
-                continue;
-            };
-            if info.artifact_ref.id.is_empty() {
-                continue;
+            match cell.kind() {
+                crate::transcript::CellKind::Tool {
+                    call_id: cid,
+                    name,
+                    truncated: Some(info),
+                    ..
+                } => {
+                    if info.artifact_ref.id.is_empty() {
+                        continue;
+                    }
+                    if let Some(target) = call_id
+                        && cid != target
+                    {
+                        continue;
+                    }
+                    if cursor_cell == Some(cell.id()) {
+                        selected_from_cursor = Some(artifacts.len());
+                    }
+                    artifact_refs.insert(info.artifact_ref.id.clone(), info.artifact_ref.clone());
+                    artifacts.push(NamedArtifactEntry {
+                        id: cid.clone(),
+                        scope_id: self.session_id.clone(),
+                        name: format!("{name} ({cid})"),
+                        kind: "tool_output".to_string(),
+                        artifact_id: info.artifact_ref.id.clone(),
+                        byte_len: info.total_bytes as u64,
+                        media_type: "text/plain".to_string(),
+                        version: 1,
+                        author: Some(name.clone()),
+                        created_at_ms: 0,
+                    });
+                }
+                crate::transcript::CellKind::ActivityGroup { entries, .. } => {
+                    for entry in entries {
+                        let crate::transcript::ActivityEntry::Tool { tool, .. } = entry else {
+                            continue;
+                        };
+                        let Some(info) = tool.truncated.as_ref() else {
+                            continue;
+                        };
+                        if info.artifact_ref.id.is_empty() {
+                            continue;
+                        }
+                        if let Some(target) = call_id
+                            && tool.call_id != target
+                        {
+                            continue;
+                        }
+                        if cursor_cell == Some(cell.id()) {
+                            selected_from_cursor = Some(artifacts.len());
+                        }
+                        artifact_refs
+                            .insert(info.artifact_ref.id.clone(), info.artifact_ref.clone());
+                        artifacts.push(NamedArtifactEntry {
+                            id: tool.call_id.clone(),
+                            scope_id: self.session_id.clone(),
+                            name: format!("{} ({})", tool.name, tool.call_id),
+                            kind: "tool_output".to_string(),
+                            artifact_id: info.artifact_ref.id.clone(),
+                            byte_len: info.total_bytes as u64,
+                            media_type: "text/plain".to_string(),
+                            version: 1,
+                            author: Some(tool.name.clone()),
+                            created_at_ms: 0,
+                        });
+                    }
+                }
+                _ => {}
             }
-            if let Some(target) = call_id
-                && cid != target
-            {
-                continue;
-            }
-            if cursor_cell == Some(cell.id()) {
-                selected_from_cursor = Some(artifacts.len());
-            }
-            artifact_refs.insert(info.artifact_ref.id.clone(), info.artifact_ref.clone());
-            artifacts.push(NamedArtifactEntry {
-                id: cid.clone(),
-                scope_id: self.session_id.clone(),
-                name: format!("{name} ({cid})"),
-                kind: "tool_output".to_string(),
-                artifact_id: info.artifact_ref.id.clone(),
-                byte_len: info.total_bytes as u64,
-                media_type: "text/plain".to_string(),
-                version: 1,
-                author: Some(name.clone()),
-                created_at_ms: 0,
-            });
         }
         if artifacts.is_empty() {
             if call_id.is_none() {

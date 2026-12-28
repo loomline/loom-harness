@@ -5,6 +5,7 @@
 //! scroll state. Cells cache their rendered lines per width, theme, and
 //! [`RenderOptions`]; the viewport renderer clones only the visible window.
 
+mod activity_group;
 mod cell;
 mod descriptors;
 mod events;
@@ -13,10 +14,13 @@ mod inline;
 mod items;
 mod render;
 mod render_items;
+mod render_tool;
 mod reveal;
 mod view;
 
-pub use cell::{AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions};
+pub use cell::{
+    ActivityEntry, AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions, ToolCellData,
+};
 pub use items::{TranscriptItem, TranscriptItemRenderer, TranscriptItemRendererRegistry};
 pub use reveal::StreamingRevealMode;
 pub use view::TranscriptRow;
@@ -141,11 +145,13 @@ pub struct Transcript {
     pub(super) pending_scroll: Option<ScrollTarget>,
     top_anchor: Option<(CellId, usize, bool)>,
     pub(super) render_descriptors: BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>,
-    tool_renderers: ToolRendererRegistry,
+    pub(super) tool_renderers: ToolRendererRegistry,
     pub(super) item_renderers: TranscriptItemRendererRegistry,
     pub(super) markdown_transforms: MarkdownTransformPipeline,
     pub(super) reveal: reveal::RevealBuffer,
     pub(super) reveal_mode: StreamingRevealMode,
+    pub(super) spinner_tick: u64,
+    pub(super) expanded_overrides: HashMap<CellId, bool>,
 }
 
 impl Transcript {
@@ -169,6 +175,8 @@ impl Transcript {
             markdown_transforms: MarkdownTransformPipeline::new(),
             reveal: reveal::RevealBuffer::default(),
             reveal_mode: StreamingRevealMode::default(),
+            spinner_tick: 0,
+            expanded_overrides: HashMap::new(),
         }
     }
 
@@ -294,6 +302,7 @@ impl Transcript {
     pub fn replace_snapshot(&mut self, snapshot: &Snapshot) {
         self.cells.clear();
         self.tool_cells.clear();
+        self.expanded_overrides.clear();
         self.active = None;
         self.reveal.clear();
         self.next_cell_id = 0;
@@ -373,25 +382,52 @@ impl Transcript {
                         ..
                     } = block
                     {
-                        let index = self.push_cell(
-                            CellKind::Tool {
-                                call_id: id.clone(),
-                                name: name.clone(),
-                                arguments: arguments.clone(),
-                                output: String::new(),
-                                progress: None,
-                                status: ToolStatus::Running,
-                                is_error: false,
-                                duration_ms: None,
-                                truncated: None,
-                                structured_output: None,
-                                render_text: descriptors::tool_render_text(
-                                    name,
-                                    &self.render_descriptors,
-                                ),
-                            },
-                            false,
+                        let render_text =
+                            descriptors::tool_render_text(name, &self.render_descriptors);
+                        let hint = activity_group::resolve_group_hint(
+                            name,
+                            arguments,
+                            &self.tool_renderers,
+                            &self.render_descriptors,
                         );
+                        let tool_data = ToolCellData {
+                            call_id: id.clone(),
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                            output: String::new(),
+                            progress: None,
+                            status: ToolStatus::Running,
+                            is_error: false,
+                            duration_ms: None,
+                            started_at: Some(std::time::Instant::now()),
+                            truncated: None,
+                            structured_output: None,
+                            render_text: render_text.clone(),
+                        };
+                        let index = if let Some(hint) = hint
+                            && let Some(group_idx) =
+                                activity_group::try_coalesce_tool(self, tool_data, hint)
+                        {
+                            group_idx
+                        } else {
+                            self.push_cell(
+                                CellKind::Tool {
+                                    call_id: id.clone(),
+                                    name: name.clone(),
+                                    arguments: arguments.clone(),
+                                    output: String::new(),
+                                    progress: None,
+                                    status: ToolStatus::Running,
+                                    is_error: false,
+                                    duration_ms: None,
+                                    started_at: Some(std::time::Instant::now()),
+                                    truncated: None,
+                                    structured_output: None,
+                                    render_text,
+                                },
+                                false,
+                            )
+                        };
                         self.tool_cells.insert(id.clone(), index);
                     }
                 }
@@ -409,38 +445,55 @@ impl Transcript {
                         let output = extract_content_output(content);
                         let parsed_truncated = parse_truncation_note(&output);
                         if let Some(&index) = self.tool_cells.get(tool_call_id) {
-                            if let CellKind::Tool {
-                                output: cell_output,
-                                status,
-                                is_error: cell_error,
-                                truncated: cell_truncated,
-                                ..
-                            } = &mut self.cells[index].kind
-                            {
-                                *cell_output = output;
-                                *status = ToolStatus::Done;
-                                *cell_error = *is_error;
-                                *cell_truncated = parsed_truncated;
+                            match &mut self.cells[index].kind {
+                                CellKind::Tool {
+                                    output: cell_output,
+                                    status,
+                                    is_error: cell_error,
+                                    started_at,
+                                    truncated: cell_truncated,
+                                    ..
+                                } => {
+                                    *cell_output = output;
+                                    *status = ToolStatus::Done;
+                                    *cell_error = *is_error;
+                                    *started_at = None;
+                                    *cell_truncated = parsed_truncated;
+                                    self.cells[index].invalidate();
+                                    self.cells[index].set_finalized(true);
+                                }
+                                CellKind::ActivityGroup { entries, .. } => {
+                                    if let Some((_, tool)) =
+                                        activity_group::group_tool_mut(entries, tool_call_id)
+                                    {
+                                        tool.output = output;
+                                        tool.status = ToolStatus::Done;
+                                        tool.is_error = *is_error;
+                                        tool.started_at = None;
+                                        tool.truncated = parsed_truncated;
+                                    }
+                                    activity_group::update_group_state(&mut self.cells[index]);
+                                }
+                                _ => {}
                             }
-                            self.cells[index].invalidate();
-                            self.cells[index].set_finalized(true);
                         } else {
+                            let name = tool_name.clone().unwrap_or_else(|| "tool".to_string());
+                            let render_text =
+                                descriptors::tool_render_text(&name, &self.render_descriptors);
                             let index = self.push_cell(
                                 CellKind::Tool {
                                     call_id: tool_call_id.clone(),
-                                    name: tool_name.clone().unwrap_or_else(|| "tool".to_string()),
+                                    name,
                                     arguments: Value::Null,
                                     output,
                                     progress: None,
                                     status: ToolStatus::Done,
                                     is_error: *is_error,
                                     duration_ms: None,
+                                    started_at: None,
                                     truncated: parsed_truncated,
                                     structured_output: None,
-                                    render_text: descriptors::tool_render_text(
-                                        tool_name.as_deref().unwrap_or("tool"),
-                                        &self.render_descriptors,
-                                    ),
+                                    render_text,
                                 },
                                 true,
                             );

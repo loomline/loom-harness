@@ -114,6 +114,8 @@ fn tool_render_slots_merge_over_default_chrome_and_preserve_status_output_durati
             body: None,
             detail: Some("Expanded detail payload".to_string()),
         }),
+        group_key: None,
+        group_label: None,
     }];
     let mut state = AppState::from_snapshot(&snap);
     state.handle_session_event(&event(
@@ -185,6 +187,8 @@ fn structured_content_renders_bounded_sanitized_fallback_when_fallback_text_is_e
             "z_blob": long_value,
         })),
         slots: None,
+        group_key: None,
+        group_label: None,
     }];
     snap.messages = vec![SnapshotMessage {
         entry_id: Some("m1".to_string()),
@@ -233,6 +237,8 @@ fn message_render_slots_merge_with_descriptor_title_and_fallback() {
             body: None,
             detail: Some("extra detail".to_string()),
         }),
+        group_key: None,
+        group_label: None,
     }];
     snap.messages = vec![SnapshotMessage {
         entry_id: Some("m1".to_string()),
@@ -696,6 +702,8 @@ fn empty_and_whitespace_only_render_slots_fall_back_to_descriptor_defaults() {
             accent: None,
             structured_content: Some(json!({"info": "structured value"})),
             slots: Some(slots),
+            group_key: None,
+            group_label: None,
         }];
         let mut state = AppState::from_snapshot(&snap);
         state.handle_session_event(&event(

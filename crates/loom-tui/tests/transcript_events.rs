@@ -76,6 +76,7 @@ fn snapshot_reconstructs_cells_in_order() {
             truncated,
             structured_output: _,
             render_text: _,
+            started_at: _,
         } => {
             assert_eq!(call_id, "c1");
             assert_eq!(name, "bash");
@@ -496,7 +497,7 @@ fn tool_progress_renders_latest_payload_and_replaces_repeated_updates() {
     assert!(transcript.apply_event(&progress_event("c1", json!("waiting for output"))));
 
     let rendered = lines_to_text(&render_all(&mut transcript, 200));
-    assert_eq!(rendered, "… run {\"a\":1}\n  progress: waiting for output");
+    assert_eq!(rendered, "⠋ run {\"a\":1}\n  progress: waiting for output");
 
     // Structured payloads render compactly and replace the previous line.
     let structured = json!({
@@ -508,7 +509,7 @@ fn tool_progress_renders_latest_payload_and_replaces_repeated_updates() {
     let rendered = lines_to_text(&render_all(&mut transcript, 200));
     assert_eq!(
         rendered,
-        "… run {\"a\":1}\n  progress: {\"kind\":\"subagent_tool_update\",\"tool\":\"run\",\"update\":{\"delta\":\"ls\",\"kind\":\"stdout_delta\"}}"
+        "⠋ run {\"a\":1}\n  progress: {\"kind\":\"subagent_tool_update\",\"tool\":\"run\",\"update\":{\"delta\":\"ls\",\"kind\":\"stdout_delta\"}}"
     );
     assert!(!rendered.contains("waiting for output"));
 
@@ -520,14 +521,14 @@ fn tool_progress_renders_latest_payload_and_replaces_repeated_updates() {
         transcript.apply_event(&event);
     }
     let repeated = lines_to_text(&render_all(&mut transcript, 200));
-    assert_eq!(repeated, "… run {\"a\":1}\n  progress: {\"step\":2}");
+    assert_eq!(repeated, "⠋ run {\"a\":1}\n  progress: {\"step\":2}");
     assert_eq!(once, repeated);
 
     // A newer update replaces the line rather than appending.
     assert!(transcript.apply_event(&progress_event("c1", json!({"step": 3}))));
     assert_eq!(
         lines_to_text(&render_all(&mut transcript, 200)),
-        "… run {\"a\":1}\n  progress: {\"step\":3}"
+        "⠋ run {\"a\":1}\n  progress: {\"step\":3}"
     );
 
     // Progress is transient and disappears when the final result lands.
@@ -564,7 +565,7 @@ fn tool_progress_handles_arbitrary_json_and_bounds_rendered_lines() {
         );
         let text = lines_to_text(&lines);
         assert!(
-            text.starts_with("… run {\"a\":1}\n  progress:"),
+            text.starts_with("⠋ run {\"a\":1}\n  progress:"),
             "got: {text}"
         );
     }
@@ -610,6 +611,7 @@ fn tool_end_without_start_and_error_fallbacks() {
             truncated,
             structured_output: _,
             render_text: _,
+            started_at: _,
         } => {
             assert_eq!(call_id, "c1");
             assert_eq!(name, "grep");

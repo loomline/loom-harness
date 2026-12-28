@@ -4,12 +4,14 @@
 //! coding-specific call headers, `write`/`edit` diffs, shell output collapse
 //! behavior, and subagent session extraction.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use loom_app_client::Message;
 use loom_tui::tool::{
-    Line, Span, ToolRenderer, ToolRendererRegistry, ToolView, base_span, dim_span, metadata_lines,
-    render_output_text, single_line, string_arg, tool_span, u64_arg,
+    Line, Span, ToolGroupHint, ToolRenderer, ToolRendererRegistry, ToolView, base_span, dim_span,
+    metadata_lines, render_output_text, render_output_text_tail, single_line, string_arg,
+    tool_span, u64_arg,
 };
 use loom_tui::width::sanitize_text;
 use loom_tui::{Theme, render_file_diff, render_unified_diff};
@@ -253,12 +255,16 @@ impl ToolRenderer for CodingToolRenderer {
             }
             return loom_tui::width::wrap_line(Line::from(spans), width);
         }
-        let collapsed = if view.name == "bash" {
-            BASH_COLLAPSED_LINES
-        } else {
-            loom_tui::tool::GENERIC_COLLAPSED_LINES
-        };
-        render_output_text(view, expanded, collapsed, theme, width)
+        if view.name == "bash" {
+            return render_output_text_tail(view, expanded, BASH_COLLAPSED_LINES, theme, width);
+        }
+        render_output_text(
+            view,
+            expanded,
+            loom_tui::tool::GENERIC_COLLAPSED_LINES,
+            theme,
+            width,
+        )
     }
 
     fn collapsed_lines(&self, name: &str) -> usize {
@@ -267,6 +273,50 @@ impl ToolRenderer for CodingToolRenderer {
         } else {
             loom_tui::tool::GENERIC_COLLAPSED_LINES
         }
+    }
+
+    fn activity_group(&self, name: &str, arguments: &Value) -> Option<ToolGroupHint> {
+        let item_summary = match name {
+            "read" => {
+                let path = string_arg(arguments, &["path"]).unwrap_or("");
+                if path.is_empty() {
+                    "Read".to_string()
+                } else {
+                    format!("Read {}", single_line(path))
+                }
+            }
+            "grep" => {
+                let pattern = string_arg(arguments, &["pattern"]).unwrap_or("");
+                if pattern.is_empty() {
+                    "Grep".to_string()
+                } else {
+                    format!("Grep {}", single_line(pattern))
+                }
+            }
+            "glob" => {
+                let pattern = string_arg(arguments, &["pattern"]).unwrap_or("");
+                if pattern.is_empty() {
+                    "Glob".to_string()
+                } else {
+                    format!("Glob {}", single_line(pattern))
+                }
+            }
+            "ls" => {
+                let path = string_arg(arguments, &["path"]).unwrap_or("");
+                if path.is_empty() {
+                    "Ls".to_string()
+                } else {
+                    format!("Ls {}", single_line(path))
+                }
+            }
+            _ => return None,
+        };
+        Some(ToolGroupHint {
+            key: Cow::Borrowed("explore"),
+            active_label: Cow::Borrowed("Exploring"),
+            done_label: Cow::Borrowed("Explored"),
+            item_summary,
+        })
     }
 }
 

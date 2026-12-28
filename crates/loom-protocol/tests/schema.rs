@@ -150,6 +150,8 @@ fn sample_render_descriptor() -> UiRenderDescriptor {
         accent: Some("blue".to_string()),
         structured_content: Some(json!({ "a": 1 })),
         slots: None,
+        group_key: None,
+        group_label: None,
     }
 }
 

@@ -95,8 +95,18 @@ impl Transcript {
     fn rebuild_tool_index(&mut self) {
         self.tool_cells.clear();
         for (index, cell) in self.cells.iter().enumerate() {
-            if let CellKind::Tool { call_id, .. } = &cell.kind {
-                self.tool_cells.insert(call_id.clone(), index);
+            match &cell.kind {
+                CellKind::Tool { call_id, .. } => {
+                    self.tool_cells.insert(call_id.clone(), index);
+                }
+                CellKind::ActivityGroup { entries, .. } => {
+                    for entry in entries {
+                        if let super::ActivityEntry::Tool { tool, .. } = entry {
+                            self.tool_cells.insert(tool.call_id.clone(), index);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }

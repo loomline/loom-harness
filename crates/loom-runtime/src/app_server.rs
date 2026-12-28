@@ -103,6 +103,8 @@ fn protocol_ui_render_descriptor(
         accent: descriptor.accent,
         structured_content: descriptor.structured_content,
         slots: descriptor.slots,
+        group_key: descriptor.group_key,
+        group_label: descriptor.group_label,
     }
 }
 

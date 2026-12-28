@@ -216,7 +216,7 @@ fn bash_output_collapses_to_six_lines_and_other_tools_to_four() {
     let collapsed = render_tool_with(registry.resolve("bash"), &view, false, &theme, 80);
     assert_eq!(
         lines_to_text(&collapsed),
-        "$ seq 10\nline 0\nline 1\nline 2\nline 3\nline 4\nline 5\n… 4 more lines (Ctrl+O to expand)"
+        "$ seq 10\n… 4 earlier lines (click or Ctrl+O to expand)\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9"
     );
     let expanded = render_tool_with(registry.resolve("bash"), &view, true, &theme, 80);
     assert_eq!(expanded.len(), 11);
@@ -237,7 +237,7 @@ fn bash_output_collapses_to_six_lines_and_other_tools_to_four() {
             &theme,
             80
         )),
-        "line 0\nline 1\nline 2\nline 3\n… 6 more lines (Ctrl+O to expand)"
+        "line 0\nline 1\nline 2\nline 3\n… 6 more lines (click or Ctrl+O to expand)"
     );
 }
 
@@ -290,7 +290,7 @@ fn unregistered_tools_fall_back_to_generic_renderer() {
     let lines = render_tool_with(registry.resolve("mystery"), &view, false, &theme, 80);
     assert_eq!(
         lines_to_text(&lines),
-        "mystery {\"query\":\"missing\"}\nrow 0\nrow 1\nrow 2\nrow 3\n… 4 more lines (Ctrl+O to expand)"
+        "mystery {\"query\":\"missing\"}\nrow 0\nrow 1\nrow 2\nrow 3\n… 4 more lines (click or Ctrl+O to expand)"
     );
     let expanded = render_tool_with(registry.resolve("mystery"), &view, true, &theme, 80);
     assert_eq!(expanded.len(), 9);
@@ -500,4 +500,33 @@ fn coding_renderer_prefers_structured_edit_diff_and_shows_bash_workdir() {
     ));
     assert!(fallback_text.contains("-old_val"), "{fallback_text}");
     assert!(fallback_text.contains("+new_val"), "{fallback_text}");
+}
+
+#[test]
+fn coding_explore_tools_expose_shared_activity_group_hint() {
+    let registry = coding_tool_renderers();
+    for (name, args, expected_summary) in [
+        ("read", json!({"path": "src/main.rs"}), "Read src/main.rs"),
+        ("grep", json!({"pattern": "needle"}), "Grep needle"),
+        ("glob", json!({"pattern": "**/*.rs"}), "Glob **/*.rs"),
+        ("ls", json!({"path": "crates"}), "Ls crates"),
+    ] {
+        let hint = registry
+            .resolve(name)
+            .activity_group(name, &args)
+            .unwrap_or_else(|| panic!("{name} must return activity_group hint"));
+        assert_eq!(hint.key.as_ref(), "explore", "{name}");
+        assert_eq!(hint.active_label.as_ref(), "Exploring", "{name}");
+        assert_eq!(hint.done_label.as_ref(), "Explored", "{name}");
+        assert_eq!(hint.item_summary, expected_summary, "{name}");
+    }
+    for name in ["bash", "write", "edit", "delegate", "unknown"] {
+        assert!(
+            registry
+                .resolve(name)
+                .activity_group(name, &json!({}))
+                .is_none(),
+            "{name} should stay standalone"
+        );
+    }
 }

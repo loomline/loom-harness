@@ -203,6 +203,12 @@ pub struct UiRenderDescriptor {
     pub structured_content: Option<JsonValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slots: Option<UiRenderSlots>,
+    /// Optional coalescing key grouping consecutive tool calls together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_key: Option<String>,
+    /// Optional header label displayed for a coalesced group of tool calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_label: Option<String>,
 }
 
 /// Validates a descriptor identifier for removal and lookup paths.
@@ -318,6 +324,12 @@ pub fn validate_ui_render_descriptor(
         if let Some(detail) = &slots.detail {
             check_text(detail, "slots.detail", MAX_UI_TEXT_BYTES, reason)?;
         }
+    }
+    if let Some(group_key) = &descriptor.group_key {
+        check_identifier(group_key, "group_key", reason)?;
+    }
+    if let Some(group_label) = &descriptor.group_label {
+        check_text(group_label, "group_label", MAX_UI_TEXT_BYTES, reason)?;
     }
     Ok(())
 }

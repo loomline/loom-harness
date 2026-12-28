@@ -168,7 +168,7 @@ fn generic_output_collapses_after_four_lines_and_expands() {
     );
     assert_eq!(
         lines_to_text(&collapsed),
-        "line 0\nline 1\nline 2\nline 3\n… 6 more lines (Ctrl+O to expand)"
+        "line 0\nline 1\nline 2\nline 3\n… 6 more lines (click or Ctrl+O to expand)"
     );
     let summary = collapsed.last().expect("summary");
     assert_eq!(summary.style.fg, theme.dim.fg);
@@ -369,7 +369,7 @@ fn render_tool_collapses_by_default_and_expands_on_request() {
     };
     assert_eq!(
         lines_to_text(&render_tool(&view, false, &theme, 80)),
-        "custom_tool {\"path\":\"a\"}\n0\n1\n2\n3\n… 4 more lines (Ctrl+O to expand)"
+        "custom_tool {\"path\":\"a\"}\n0\n1\n2\n3\n… 4 more lines (click or Ctrl+O to expand)"
     );
     assert_eq!(
         lines_to_text(&render_tool(&view, true, &theme, 80)),
@@ -428,7 +428,7 @@ fn registry_uses_custom_renderers_for_header_output_and_collapse_limit() {
     let lines = render_tool_with(renderer, &view, false, &theme, 80);
     assert_eq!(
         lines_to_text(&lines),
-        "custom:custom Paris\n[custom]\none\ntwo\n… 2 more lines (Ctrl+O to expand)\n… output truncated"
+        "custom:custom Paris\n[custom]\none\ntwo\n… 2 more lines (click or Ctrl+O to expand)\n… output truncated"
     );
     let expanded = render_tool_with(renderer, &view, true, &theme, 80);
     assert_eq!(

@@ -14,7 +14,7 @@ mod composer;
 mod extension_ui;
 mod file_palette;
 mod footer;
-mod format;
+pub(crate) mod format;
 pub(crate) mod inline;
 mod modal;
 mod palette;

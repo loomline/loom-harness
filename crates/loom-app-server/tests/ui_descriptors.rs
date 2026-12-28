@@ -40,6 +40,8 @@ fn render_descriptor(extension: &str, custom_type: &str) -> UiRenderDescriptor {
         accent: None,
         structured_content: None,
         slots: None,
+        group_key: None,
+        group_label: None,
     }
 }
 

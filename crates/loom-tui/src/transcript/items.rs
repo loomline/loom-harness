@@ -106,6 +106,17 @@ pub(super) fn latest_child_session_id(transcript: &Transcript) -> Option<String>
                     return Some(id);
                 }
             }
+            super::CellKind::ActivityGroup { entries, .. } => {
+                for entry in entries.iter().rev() {
+                    if let super::ActivityEntry::Tool { tool, .. } = entry
+                        && let Some(id) = transcript
+                            .tool_renderers()
+                            .child_session_id(&tool.name, &tool.output)
+                    {
+                        return Some(id);
+                    }
+                }
+            }
             _ => {}
         }
     }

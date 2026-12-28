@@ -46,6 +46,8 @@ fn render_descriptor(ext: &str, kind: UiRenderKind, custom_type: &str) -> UiRend
         accent: Some("accent".into()),
         structured_content: Some(json!({"rows": [1, 2, 3]})),
         slots: None,
+        group_key: None,
+        group_label: None,
     }
 }
 
@@ -467,6 +469,43 @@ fn descriptor_and_render_descriptor_validation() {
             .unwrap_err()
             .reason,
         REASON_INVALID_UI_DESCRIPTOR
+    );
+
+    // Optional group_key / group_label omit when None, round-trip when Some, and validate bounds.
+    let omitted = serde_json::to_value(render_descriptor("ext", UiRenderKind::Tool, "t")).unwrap();
+    assert!(omitted.get("group_key").is_none());
+    assert!(omitted.get("group_label").is_none());
+
+    let mut grouped = render_descriptor("ext", UiRenderKind::Tool, "lookup");
+    grouped.group_key = Some("lookup".into());
+    grouped.group_label = Some("Lookups".into());
+    validate_ui_render_descriptor(&grouped).unwrap();
+    let encoded_grouped = serde_json::to_value(&grouped).unwrap();
+    assert_eq!(encoded_grouped["group_key"], "lookup");
+    assert_eq!(encoded_grouped["group_label"], "Lookups");
+    assert_eq!(
+        serde_json::from_value::<UiRenderDescriptor>(encoded_grouped).unwrap(),
+        grouped
+    );
+
+    let mut bad_key = grouped.clone();
+    bad_key.group_key = Some("1bad key".into());
+    assert_eq!(
+        validate_ui_render_descriptor(&bad_key)
+            .unwrap_err()
+            .path
+            .as_deref(),
+        Some("group_key")
+    );
+
+    let mut bad_label = grouped;
+    bad_label.group_label = Some("x".repeat(MAX_UI_TEXT_BYTES + 1));
+    assert_eq!(
+        validate_ui_render_descriptor(&bad_label)
+            .unwrap_err()
+            .path
+            .as_deref(),
+        Some("group_label")
     );
 }
 

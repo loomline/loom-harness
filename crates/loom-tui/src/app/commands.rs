@@ -762,6 +762,10 @@ fn help_text(keymap: &KeyMap, commands: &[SlashCommand]) -> String {
         (Action::Suspend, "Undo input; suspend when input is empty"),
         (Action::ToggleTools, "Toggle expanded tool output"),
         (
+            Action::ToggleFocusedCell,
+            "Toggle focused or latest collapsible block",
+        ),
+        (
             Action::InspectToolArtifact,
             "Inspect truncated tool output artifact",
         ),

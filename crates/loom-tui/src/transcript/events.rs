@@ -1,5 +1,7 @@
 //! Live session-event projection onto [`Transcript`] cells.
 
+use std::time::Instant;
+
 use loom_app_client::{
     CompactionOutcome, CompactionTrigger, ContentBlock, LoomError, RetryOutcome, Role, ToolResult,
 };
@@ -9,7 +11,8 @@ use serde_json::Value;
 use crate::markdown::MarkdownCache;
 use crate::tool::ToolStatus;
 
-use super::cell::{AssistantPart, CellKind, NoticeLevel};
+use super::activity_group;
+use super::cell::{AssistantPart, CellKind, NoticeLevel, ToolCellData};
 use super::descriptors;
 use super::reveal::StreamingRevealMode;
 use super::{
@@ -359,39 +362,81 @@ impl Transcript {
         }
         self.ensure_active_cell(message_id);
         let tool_index = if let Some(&existing) = self.tool_cells.get(id) {
-            if let CellKind::Tool {
-                name: cell_name,
-                progress,
-                status,
-                ..
-            } = &mut self.cells[existing].kind
-            {
-                if cell_name.is_empty() || cell_name == "tool" {
-                    *cell_name = name.to_string();
+            match &mut self.cells[existing].kind {
+                CellKind::Tool {
+                    name: cell_name,
+                    progress,
+                    status,
+                    ..
+                } => {
+                    if cell_name.is_empty() || cell_name == "tool" {
+                        *cell_name = name.to_string();
+                    }
+                    if *status == ToolStatus::Running {
+                        *progress = Some("preparing arguments (0 bytes)".to_string());
+                    }
+                    self.cells[existing].invalidate();
                 }
-                if *status == ToolStatus::Running {
-                    *progress = Some("preparing arguments (0 bytes)".to_string());
+                CellKind::ActivityGroup { entries, .. } => {
+                    if let Some((_, tool)) = activity_group::group_tool_mut(entries, id) {
+                        if tool.name.is_empty() || tool.name == "tool" {
+                            tool.name = name.to_string();
+                        }
+                        if tool.status == ToolStatus::Running {
+                            tool.progress = Some("preparing arguments (0 bytes)".to_string());
+                        }
+                    }
+                    self.cells[existing].invalidate();
                 }
+                _ => {}
             }
-            self.cells[existing].invalidate();
             existing
         } else {
-            let idx = self.push_cell(
-                CellKind::Tool {
-                    call_id: id.to_string(),
-                    name: name.to_string(),
-                    arguments: Value::Null,
-                    output: String::new(),
-                    progress: Some("preparing arguments (0 bytes)".to_string()),
-                    status: ToolStatus::Running,
-                    is_error: false,
-                    duration_ms: None,
-                    truncated: None,
-                    structured_output: None,
-                    render_text: descriptors::tool_render_text(name, &self.render_descriptors),
-                },
-                false,
+            let render_text = descriptors::tool_render_text(name, &self.render_descriptors);
+            let now = Instant::now();
+            let hint = activity_group::resolve_group_hint(
+                name,
+                &Value::Null,
+                self.tool_renderers(),
+                &self.render_descriptors,
             );
+            let tool_data = ToolCellData {
+                call_id: id.to_string(),
+                name: name.to_string(),
+                arguments: Value::Null,
+                output: String::new(),
+                progress: Some("preparing arguments (0 bytes)".to_string()),
+                status: ToolStatus::Running,
+                is_error: false,
+                duration_ms: None,
+                started_at: Some(now),
+                truncated: None,
+                structured_output: None,
+                render_text: render_text.clone(),
+            };
+            let idx = if let Some(hint) = hint
+                && let Some(group_idx) = activity_group::try_coalesce_tool(self, tool_data, hint)
+            {
+                group_idx
+            } else {
+                self.push_cell(
+                    CellKind::Tool {
+                        call_id: id.to_string(),
+                        name: name.to_string(),
+                        arguments: Value::Null,
+                        output: String::new(),
+                        progress: Some("preparing arguments (0 bytes)".to_string()),
+                        status: ToolStatus::Running,
+                        is_error: false,
+                        duration_ms: None,
+                        started_at: Some(now),
+                        truncated: None,
+                        structured_output: None,
+                        render_text,
+                    },
+                    false,
+                )
+            };
             self.tool_cells.insert(id.to_string(), idx);
             idx
         };
@@ -448,17 +493,28 @@ impl Transcript {
         let Some(&tool_index) = self.tool_cells.get(&call_id) else {
             return false;
         };
-        if let CellKind::Tool {
-            status: ToolStatus::Running,
-            progress: cell_progress,
-            ..
-        } = &mut self.cells[tool_index].kind
-        {
-            *cell_progress = Some(progress);
-            self.cells[tool_index].invalidate();
-            true
-        } else {
-            false
+        match &mut self.cells[tool_index].kind {
+            CellKind::Tool {
+                status: ToolStatus::Running,
+                progress: cell_progress,
+                ..
+            } => {
+                *cell_progress = Some(progress);
+                self.cells[tool_index].invalidate();
+                true
+            }
+            CellKind::ActivityGroup { entries, .. } => {
+                if let Some((_, tool)) = activity_group::group_tool_mut(entries, &call_id)
+                    && tool.status == ToolStatus::Running
+                {
+                    tool.progress = Some(progress);
+                    self.cells[tool_index].invalidate();
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
         }
     }
 
@@ -481,22 +537,48 @@ impl Transcript {
                 ContentBlock::ToolCall { id, arguments, .. } if id == &call_id => Some(arguments),
                 _ => None,
             });
-            if let CellKind::Tool {
-                arguments,
-                progress,
-                status,
-                ..
-            } = &mut self.cells[index].kind
-                && *status == ToolStatus::Running
-            {
-                *progress = None;
-                if let Some(final_args) = final_call {
-                    *arguments = final_args.clone();
-                } else {
-                    *status = ToolStatus::Done;
-                    self.cells[index].set_finalized(true);
+            match &mut self.cells[index].kind {
+                CellKind::Tool {
+                    arguments,
+                    progress,
+                    status,
+                    started_at,
+                    ..
+                } if *status == ToolStatus::Running => {
+                    *progress = None;
+                    if let Some(final_args) = final_call {
+                        *arguments = final_args.clone();
+                    } else {
+                        *status = ToolStatus::Done;
+                        *started_at = None;
+                        self.cells[index].set_finalized(true);
+                    }
+                    self.cells[index].invalidate();
                 }
-                self.cells[index].invalidate();
+                CellKind::ActivityGroup { entries, .. } => {
+                    if let Some((item_summary, tool)) =
+                        activity_group::group_tool_mut(entries, &call_id)
+                        && tool.status == ToolStatus::Running
+                    {
+                        tool.progress = None;
+                        if let Some(final_args) = final_call {
+                            tool.arguments = final_args.clone();
+                            if let Some(hint) = activity_group::resolve_group_hint(
+                                &tool.name,
+                                final_args,
+                                &self.tool_renderers,
+                                &self.render_descriptors,
+                            ) {
+                                *item_summary = hint.item_summary;
+                            }
+                        } else {
+                            tool.status = ToolStatus::Done;
+                            tool.started_at = None;
+                        }
+                        activity_group::update_group_state(&mut self.cells[index]);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -554,51 +636,110 @@ impl Transcript {
     }
 
     fn apply_tool_start(&mut self, tool_call_id: &str, tool_name: &str, arguments: &Value) {
+        let now = Instant::now();
+        let render_text = descriptors::tool_render_text(tool_name, &self.render_descriptors);
         if let Some(&index) = self.tool_cells.get(tool_call_id) {
-            if let CellKind::Tool {
-                name,
-                arguments: cell_arguments,
-                output,
-                progress,
-                status,
-                is_error,
-                duration_ms,
-                truncated,
-                structured_output,
-                render_text,
-                ..
-            } = &mut self.cells[index].kind
-            {
-                *name = tool_name.to_string();
-                *cell_arguments = arguments.clone();
-                output.clear();
-                *progress = None;
-                *status = ToolStatus::Running;
-                *is_error = false;
-                *duration_ms = None;
-                *truncated = None;
-                *structured_output = None;
-                *render_text = descriptors::tool_render_text(tool_name, &self.render_descriptors);
-            }
-            self.cells[index].invalidate();
-            self.cells[index].set_finalized(false);
-        } else {
-            let index = self.push_cell(
+            match &mut self.cells[index].kind {
                 CellKind::Tool {
-                    call_id: tool_call_id.to_string(),
-                    name: tool_name.to_string(),
-                    arguments: arguments.clone(),
-                    output: String::new(),
-                    progress: None,
-                    status: ToolStatus::Running,
-                    is_error: false,
-                    duration_ms: None,
-                    truncated: None,
-                    structured_output: None,
-                    render_text: descriptors::tool_render_text(tool_name, &self.render_descriptors),
-                },
-                false,
+                    name,
+                    arguments: cell_arguments,
+                    output,
+                    progress,
+                    status,
+                    is_error,
+                    duration_ms,
+                    started_at,
+                    truncated,
+                    structured_output,
+                    render_text: cell_render_text,
+                    ..
+                } => {
+                    *name = tool_name.to_string();
+                    *cell_arguments = arguments.clone();
+                    output.clear();
+                    *progress = None;
+                    *status = ToolStatus::Running;
+                    *is_error = false;
+                    *duration_ms = None;
+                    *started_at = Some(now);
+                    *truncated = None;
+                    *structured_output = None;
+                    *cell_render_text = render_text;
+                    self.cells[index].invalidate();
+                    self.cells[index].set_finalized(false);
+                }
+                CellKind::ActivityGroup { entries, .. } => {
+                    if let Some((item_summary, tool)) =
+                        activity_group::group_tool_mut(entries, tool_call_id)
+                    {
+                        tool.name = tool_name.to_string();
+                        tool.arguments = arguments.clone();
+                        tool.output.clear();
+                        tool.progress = None;
+                        tool.status = ToolStatus::Running;
+                        tool.is_error = false;
+                        tool.duration_ms = None;
+                        tool.started_at = Some(now);
+                        tool.truncated = None;
+                        tool.structured_output = None;
+                        tool.render_text = render_text;
+                        if let Some(hint) = activity_group::resolve_group_hint(
+                            tool_name,
+                            arguments,
+                            &self.tool_renderers,
+                            &self.render_descriptors,
+                        ) {
+                            *item_summary = hint.item_summary;
+                        }
+                    }
+                    activity_group::update_group_state(&mut self.cells[index]);
+                }
+                _ => {}
+            }
+        } else {
+            let hint = activity_group::resolve_group_hint(
+                tool_name,
+                arguments,
+                self.tool_renderers(),
+                &self.render_descriptors,
             );
+            let tool_data = ToolCellData {
+                call_id: tool_call_id.to_string(),
+                name: tool_name.to_string(),
+                arguments: arguments.clone(),
+                output: String::new(),
+                progress: None,
+                status: ToolStatus::Running,
+                is_error: false,
+                duration_ms: None,
+                started_at: Some(now),
+                truncated: None,
+                structured_output: None,
+                render_text: render_text.clone(),
+            };
+            let index = if let Some(hint) = hint
+                && let Some(group_idx) = activity_group::try_coalesce_tool(self, tool_data, hint)
+            {
+                group_idx
+            } else {
+                self.push_cell(
+                    CellKind::Tool {
+                        call_id: tool_call_id.to_string(),
+                        name: tool_name.to_string(),
+                        arguments: arguments.clone(),
+                        output: String::new(),
+                        progress: None,
+                        status: ToolStatus::Running,
+                        is_error: false,
+                        duration_ms: None,
+                        started_at: Some(now),
+                        truncated: None,
+                        structured_output: None,
+                        render_text,
+                    },
+                    false,
+                )
+            };
             self.tool_cells.insert(tool_call_id.to_string(), index);
         }
     }
@@ -609,11 +750,18 @@ impl Transcript {
         };
         // Any update after a terminal result would duplicate output or unfinalize
         // a committed cell.
-        if let CellKind::Tool {
-            status: ToolStatus::Done,
-            ..
-        } = &self.cells[index].kind
-        {
+        let is_done = match &self.cells[index].kind {
+            CellKind::Tool { status, .. } => *status == ToolStatus::Done,
+            CellKind::ActivityGroup { entries, .. } => entries.iter().any(|entry| {
+                matches!(
+                    entry,
+                    super::cell::ActivityEntry::Tool { tool, .. }
+                        if tool.call_id == tool_call_id && tool.status == ToolStatus::Done
+                )
+            }),
+            _ => return false,
+        };
+        if is_done {
             return false;
         }
         match update {
@@ -621,20 +769,36 @@ impl Transcript {
                 if delta.is_empty() {
                     return false;
                 }
-                if let CellKind::Tool { output, .. } = &mut self.cells[index].kind {
-                    output.push_str(delta);
-                } else {
-                    return false;
+                match &mut self.cells[index].kind {
+                    CellKind::Tool { output, .. } => output.push_str(delta),
+                    CellKind::ActivityGroup { entries, .. } => {
+                        if let Some((_, tool)) =
+                            activity_group::group_tool_mut(entries, tool_call_id)
+                        {
+                            tool.output.push_str(delta);
+                        } else {
+                            return false;
+                        }
+                    }
+                    _ => return false,
                 }
             }
             ToolUpdate::Progress { data } => {
                 // Keep only the latest progress payload so repeated updates
                 // replace the line instead of growing the cell unboundedly.
                 let next = progress_text(data);
-                if let CellKind::Tool { progress, .. } = &mut self.cells[index].kind {
-                    *progress = next;
-                } else {
-                    return false;
+                match &mut self.cells[index].kind {
+                    CellKind::Tool { progress, .. } => *progress = next,
+                    CellKind::ActivityGroup { entries, .. } => {
+                        if let Some((_, tool)) =
+                            activity_group::group_tool_mut(entries, tool_call_id)
+                        {
+                            tool.progress = next;
+                        } else {
+                            return false;
+                        }
+                    }
+                    _ => return false,
                 }
             }
             _ => return false,
@@ -670,28 +834,46 @@ impl Transcript {
         };
         let is_error = is_error || result.is_error;
         if let Some(&index) = self.tool_cells.get(tool_call_id) {
-            if let CellKind::Tool {
-                output: cell_output,
-                progress: cell_progress,
-                status,
-                is_error: cell_error,
-                duration_ms: cell_duration,
-                truncated: cell_truncated,
-                structured_output: cell_structured_output,
-                ..
-            } = &mut self.cells[index].kind
-            {
-                *cell_output = output;
-                *cell_progress = None;
-                *status = ToolStatus::Done;
-                *cell_error = is_error;
-                *cell_duration = duration_ms;
-                *cell_truncated = truncated.cloned();
-                *cell_structured_output = result.structured_output.clone();
+            match &mut self.cells[index].kind {
+                CellKind::Tool {
+                    output: cell_output,
+                    progress: cell_progress,
+                    status,
+                    is_error: cell_error,
+                    duration_ms: cell_duration,
+                    started_at,
+                    truncated: cell_truncated,
+                    structured_output: cell_structured_output,
+                    ..
+                } => {
+                    *cell_output = output;
+                    *cell_progress = None;
+                    *status = ToolStatus::Done;
+                    *cell_error = is_error;
+                    *cell_duration = duration_ms;
+                    *started_at = None;
+                    *cell_truncated = truncated.cloned();
+                    *cell_structured_output = result.structured_output.clone();
+                    self.cells[index].invalidate();
+                    self.cells[index].set_finalized(true);
+                }
+                CellKind::ActivityGroup { entries, .. } => {
+                    if let Some((_, tool)) = activity_group::group_tool_mut(entries, tool_call_id) {
+                        tool.output = output;
+                        tool.progress = None;
+                        tool.status = ToolStatus::Done;
+                        tool.is_error = is_error;
+                        tool.duration_ms = duration_ms;
+                        tool.started_at = None;
+                        tool.truncated = truncated.cloned();
+                        tool.structured_output = result.structured_output.clone();
+                    }
+                    activity_group::update_group_state(&mut self.cells[index]);
+                }
+                _ => {}
             }
-            self.cells[index].invalidate();
-            self.cells[index].set_finalized(true);
         } else {
+            let render_text = descriptors::tool_render_text(tool_name, &self.render_descriptors);
             let index = self.push_cell(
                 CellKind::Tool {
                     call_id: tool_call_id.to_string(),
@@ -702,9 +884,10 @@ impl Transcript {
                     status: ToolStatus::Done,
                     is_error,
                     duration_ms,
+                    started_at: None,
                     truncated: truncated.cloned(),
                     structured_output: result.structured_output.clone(),
-                    render_text: descriptors::tool_render_text(tool_name, &self.render_descriptors),
+                    render_text,
                 },
                 true,
             );

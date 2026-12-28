@@ -222,6 +222,8 @@ fn descriptor_matched_message_end_reconciles_streamed_tool_calls() {
         accent: None,
         structured_content: None,
         slots: None,
+        group_key: None,
+        group_label: None,
     };
     descriptors.insert(
         (

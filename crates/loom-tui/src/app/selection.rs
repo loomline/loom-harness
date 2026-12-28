@@ -31,6 +31,8 @@ pub(crate) struct ClickState {
     pub(crate) row: u16,
     pub(crate) at: Instant,
     pub(crate) count: u8,
+    pub(crate) point: Option<SelectionPoint>,
+    pub(crate) dragged: bool,
 }
 
 enum SelectMotion {
@@ -153,7 +155,7 @@ impl AppState {
             self.last_click = None;
             return Vec::new();
         };
-        let count = self.next_click_count(mouse);
+        let count = self.next_click_count(mouse, point);
         match count {
             2 => self.select_word_at(point),
             3 => self.select_line_at(point),
@@ -168,6 +170,11 @@ impl AppState {
             || self.wheel_targets_side_panel(mouse.column, mouse.row)
         {
             return;
+        }
+        if let Some(click) = self.last_click.as_mut()
+            && (click.column != mouse.column || click.row != mouse.row)
+        {
+            click.dragged = true;
         }
         let min_col = self.transcript_view.origin_x;
         let max_col = self
@@ -200,6 +207,22 @@ impl AppState {
         if self.selection.is_dragging() {
             self.selection.finish_drag();
         }
+        let click = self.last_click.take();
+        if let Some(click) = click
+            && click.count == 1
+            && !click.dragged
+            && let Some(press) = click.point
+            && self
+                .transcript
+                .is_collapsible_header_line(press.cell_id, press.line_index)
+        {
+            self.selection.clear();
+            self.transcript
+                .toggle_cell_expanded(press.cell_id, self.options);
+            return Vec::new();
+        }
+        // Restore last_click so double/triple clicks keep detecting consecutive taps.
+        self.last_click = click;
         if self.select_mode.is_active() || !self.mouse_settings.copy_on_select {
             return Vec::new();
         }
@@ -211,7 +234,7 @@ impl AppState {
         }
     }
 
-    fn next_click_count(&mut self, mouse: &MouseInput) -> u8 {
+    fn next_click_count(&mut self, mouse: &MouseInput, point: SelectionPoint) -> u8 {
         let now = Instant::now();
         let count = match self.last_click {
             Some(previous)
@@ -232,6 +255,8 @@ impl AppState {
             row: mouse.row,
             at: now,
             count,
+            point: Some(point),
+            dragged: false,
         });
         count
     }
@@ -385,7 +410,27 @@ impl AppState {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let effects = match key.code {
-            KeyCode::Enter if !blocked => self.copy_selection(),
+            KeyCode::Enter if !blocked => {
+                if self.selection.is_empty()
+                    && let Some(cursor) = self.select_mode.cursor()
+                    && self.transcript.is_cell_collapsible(cursor.cell_id)
+                {
+                    self.transcript
+                        .toggle_cell_expanded(cursor.cell_id, self.options);
+                    Vec::new()
+                } else {
+                    self.copy_selection()
+                }
+            }
+            KeyCode::Char(' ') if !blocked => {
+                if let Some(cursor) = self.select_mode.cursor()
+                    && self.transcript.is_cell_collapsible(cursor.cell_id)
+                {
+                    self.transcript
+                        .toggle_cell_expanded(cursor.cell_id, self.options);
+                }
+                Vec::new()
+            }
             KeyCode::Char('y') if !blocked => self.copy_selection(),
             KeyCode::Char('q') if !blocked => self.quote_selection(),
             KeyCode::Char('v') if !blocked => {

@@ -122,7 +122,7 @@ fn conversation_snapshot() {
     assert!(default_text.contains("code step"));
     assert!(default_text.contains("✓ bash {\"command\":\"echo hi\"}"));
     assert!(default_text.contains("✓ read {\"path\":\"src/lib.rs\"}"));
-    assert!(default_text.contains("more lines (Ctrl+O to expand)"));
+    assert!(default_text.contains("more lines (click or Ctrl+O to expand)"));
     assert!(!default_text.contains("check the parser first"));
     assert!(default_text.contains("demo · claude-sonnet · default · thinking: off"));
     assert!(default_text.contains("ctx 100/1k 10% · $0.0123"));
@@ -133,7 +133,7 @@ fn conversation_snapshot() {
     let expanded_text = render_snapshot(&mut state, 80, 28);
     assert!(expanded_text.contains("▸ check the parser first"));
     assert!(expanded_text.contains("line 9"));
-    assert!(!expanded_text.contains("more lines (Ctrl+O to expand)"));
+    assert!(!expanded_text.contains("more lines (click or Ctrl+O to expand)"));
     insta::assert_snapshot!("conversation_expanded", expanded_text);
 }
 

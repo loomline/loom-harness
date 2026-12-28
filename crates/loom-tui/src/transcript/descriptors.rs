@@ -135,6 +135,23 @@ pub(super) fn set_render_descriptors(
                     cell.invalidate();
                 }
             }
+            CellKind::ActivityGroup { entries, .. } => {
+                let mut changed = false;
+                for entry in entries {
+                    if let super::ActivityEntry::Tool { tool, .. } = entry {
+                        let prev_desc = tool_render_descriptor(&tool.name, &previous);
+                        let next_desc = tool_render_descriptor(&tool.name, &descriptors);
+                        let next = next_desc.map(|descriptor| descriptor.fallback_text.clone());
+                        if tool.render_text != next || prev_desc != next_desc {
+                            tool.render_text = next;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    cell.invalidate();
+                }
+            }
             _ => {}
         }
     }

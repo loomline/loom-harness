@@ -552,6 +552,13 @@ pub fn default_bindings() -> Vec<KeyBinding> {
             KeyStroke::new(KeyCode::Char('o'), ctrl),
             Action::ToggleTools,
         ),
+        // Alt+O is already bound to ToggleChildPanel, so per-cell disclosure
+        // uses the free Alt+E binding.
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('e'), alt),
+            Action::ToggleFocusedCell,
+        ),
         KeyBinding::action(
             Context::Global,
             KeyStroke::new(KeyCode::Char('i'), alt),

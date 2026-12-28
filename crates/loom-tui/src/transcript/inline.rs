@@ -35,10 +35,13 @@ impl Transcript {
             let renderers = &self.tool_renderers;
             let descriptors = &self.render_descriptors;
             let markdown_transforms = &self.markdown_transforms;
+            let spinner_tick = self.spinner_tick;
+            let cell_options = self.effective_options_for_cell(&self.cells[next], options);
             self.cells[next].ensure_lines(
                 width,
                 theme,
-                options,
+                cell_options,
+                spinner_tick,
                 renderers,
                 descriptors,
                 markdown_transforms,
@@ -73,14 +76,20 @@ impl Transcript {
         let start = from_cell.min(len);
         let mut total = 0usize;
         let mut any = has_previous_content;
+        let spinner_tick = self.spinner_tick;
+        let cell_options: Vec<RenderOptions> = self.cells[start..]
+            .iter()
+            .map(|cell| self.effective_options_for_cell(cell, options))
+            .collect();
         let renderers = &self.tool_renderers;
         let descriptors = &self.render_descriptors;
         let markdown_transforms = &self.markdown_transforms;
-        for cell in &mut self.cells[start..] {
+        for (cell, opts) in self.cells[start..].iter_mut().zip(cell_options) {
             cell.ensure_lines(
                 width,
                 theme,
-                options,
+                opts,
+                spinner_tick,
                 renderers,
                 descriptors,
                 markdown_transforms,
@@ -116,14 +125,20 @@ impl Transcript {
         let width = width.max(1);
         let len = self.cells.len();
         let start = from_cell.min(len);
+        let spinner_tick = self.spinner_tick;
+        let cell_options: Vec<RenderOptions> = self.cells[start..]
+            .iter()
+            .map(|cell| self.effective_options_for_cell(cell, options))
+            .collect();
         let renderers = &self.tool_renderers;
         let descriptors = &self.render_descriptors;
         let markdown_transforms = &self.markdown_transforms;
-        for cell in &mut self.cells[start..] {
+        for (cell, opts) in self.cells[start..].iter_mut().zip(cell_options) {
             cell.ensure_lines(
                 width,
                 theme,
-                options,
+                opts,
+                spinner_tick,
                 renderers,
                 descriptors,
                 markdown_transforms,

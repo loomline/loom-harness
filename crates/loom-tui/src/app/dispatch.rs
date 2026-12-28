@@ -393,6 +393,7 @@ impl AppState {
             Action::ClearOrQuit => self.handle_ctrl_c(),
             Action::ToggleTools => {
                 self.options.tools_expanded = !self.options.tools_expanded;
+                self.transcript.clear_tool_overrides();
                 if self.terminal_mode == crate::term::TerminalMode::Inline {
                     let state = if self.options.tools_expanded {
                         "expanded"
@@ -405,8 +406,22 @@ impl AppState {
                 }
                 Vec::new()
             }
+            Action::ToggleFocusedCell => {
+                let target = self
+                    .select_mode
+                    .is_active()
+                    .then(|| self.select_mode.cursor().map(|point| point.cell_id))
+                    .flatten()
+                    .filter(|&id| self.transcript.is_cell_collapsible(id))
+                    .or_else(|| self.transcript.last_collapsible_cell());
+                if let Some(cell_id) = target {
+                    self.transcript.toggle_cell_expanded(cell_id, self.options);
+                }
+                Vec::new()
+            }
             Action::ToggleThinking => {
                 self.options.thinking_visible = !self.options.thinking_visible;
+                self.transcript.clear_thinking_overrides();
                 Vec::new()
             }
             Action::Help => {

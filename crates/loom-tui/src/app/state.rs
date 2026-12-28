@@ -794,6 +794,9 @@ impl AppState {
     /// new transcript text on this tick.
     pub(crate) fn handle_tick_reporting_reveal(&mut self) -> (Vec<Effect>, bool) {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        if !self.background {
+            self.transcript.set_spinner_tick(self.spinner_tick);
+        }
         let now = std::time::Instant::now();
         let reveal_changed = if self.background {
             false

@@ -1,5 +1,7 @@
 //! Transcript cell types and per-cell rendered-line caches.
 
+use std::time::Instant;
+
 use loom_app_client::SubsessionDescriptor;
 use loom_protocol::TruncatedOutput;
 use loom_protocol::ui_descriptors::{UiRenderKind, UiRenderSlots};
@@ -9,6 +11,49 @@ use serde_json::Value;
 use crate::markdown::{MarkdownCache, MarkdownTransformPipeline};
 use crate::theme::Theme;
 use crate::tool::{ToolRendererRegistry, ToolStatus};
+
+/// Data carried by a single tool invocation inside a cell or activity group.
+#[derive(Debug, Clone)]
+pub struct ToolCellData {
+    /// Protocol call id used to match updates and results.
+    pub call_id: String,
+    /// Tool name as reported by the model.
+    pub name: String,
+    /// Raw JSON arguments, or `null` when no start event was seen.
+    pub arguments: Value,
+    /// Accumulated or final output text.
+    pub output: String,
+    /// Latest transient progress payload, cleared when the call ends.
+    pub progress: Option<String>,
+    /// Running or finished status.
+    pub status: ToolStatus,
+    /// Whether the tool call failed.
+    pub is_error: bool,
+    /// Wall-clock duration when known.
+    pub duration_ms: Option<u64>,
+    /// Local start timestamp while running (used for elapsed timer display).
+    pub started_at: Option<Instant>,
+    /// Truncation metadata and artifact reference when upstream output was truncated.
+    pub truncated: Option<TruncatedOutput>,
+    /// Optional machine-readable output payload attached by the tool.
+    pub structured_output: Option<Value>,
+    /// Plain-text fallback supplied by a matching tool render descriptor.
+    pub render_text: Option<String>,
+}
+
+/// One entry inside a coalesced [`CellKind::ActivityGroup`].
+#[derive(Debug, Clone)]
+pub enum ActivityEntry {
+    /// A tool invocation belonging to this group.
+    Tool {
+        /// Compact one-line summary shown in the collapsed group tree.
+        item_summary: String,
+        /// Full tool call state.
+        tool: Box<ToolCellData>,
+    },
+    /// Collapsed thinking text absorbed between consecutive grouped tool calls.
+    AbsorbedThinking(String),
+}
 
 /// One ordered piece of an assistant message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,12 +112,27 @@ pub enum CellKind {
         is_error: bool,
         /// Wall-clock duration when known.
         duration_ms: Option<u64>,
+        /// Local start timestamp while running (used for elapsed timer display).
+        started_at: Option<Instant>,
         /// Truncation metadata and artifact reference when upstream output was truncated.
         truncated: Option<TruncatedOutput>,
         /// Optional machine-readable output payload attached by the tool.
         structured_output: Option<Value>,
         /// Plain-text fallback supplied by a matching tool render descriptor.
         render_text: Option<String>,
+    },
+    /// Coalesced sequence of related tool calls and optional absorbed thinking.
+    ActivityGroup {
+        /// Coalescing key shared by entries in this group.
+        group_key: String,
+        /// Header label shown while any entry is running.
+        active_label: String,
+        /// Header label shown once all entries have finished.
+        done_label: String,
+        /// Ordered entries belonging to this group.
+        entries: Vec<ActivityEntry>,
+        /// Earliest local start timestamp among running entries.
+        started_at: Option<Instant>,
     },
     /// Extension message or entry rendered through a declarative render
     /// descriptor, with the plain-text fallback always shown.
@@ -253,11 +313,26 @@ impl Cell {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub(crate) fn is_running_tool(&self) -> bool {
+        match &self.kind {
+            CellKind::Tool { status, .. } => *status == ToolStatus::Running,
+            CellKind::ActivityGroup { entries, .. } => entries.iter().any(|entry| {
+                matches!(
+                    entry,
+                    ActivityEntry::Tool { tool, .. } if tool.status == ToolStatus::Running
+                )
+            }),
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_lines(
         &mut self,
         width: usize,
         theme: &Theme,
         options: RenderOptions,
+        spinner_tick: u64,
         renderers: &ToolRendererRegistry,
         descriptors: &super::descriptors::RenderDescriptorMap,
         markdown_transforms: &MarkdownTransformPipeline,
@@ -274,6 +349,7 @@ impl Cell {
             width,
             theme,
             options,
+            spinner_tick,
             renderers,
             descriptors,
             markdown_transforms,

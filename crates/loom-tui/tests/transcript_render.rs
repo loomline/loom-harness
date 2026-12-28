@@ -146,14 +146,14 @@ fn tool_cell_renders_markers_output_errors_and_truncation() {
     let mut transcript = Transcript::new();
     transcript.apply_event(&tool_start("c1", "bash", bash_args("echo hi")));
     let lines = render_all_with(&mut transcript, 40, &theme, options);
-    assert_eq!(lines_to_text(&lines), "… bash {\"command\":\"echo hi\"}");
+    assert_eq!(lines_to_text(&lines), "⠋ bash {\"command\":\"echo hi\"}");
     assert_eq!(lines[0].spans[0].style, theme.dim);
 
     transcript.apply_event(&stdout_update("c1", "line1\nline2\n"));
     let lines = render_all_with(&mut transcript, 40, &theme, options);
     assert_eq!(
         lines_to_text(&lines),
-        "… bash {\"command\":\"echo hi\"}\n  line1\n  line2"
+        "⠋ bash {\"command\":\"echo hi\"}\n  line1\n  line2"
     );
 
     transcript.apply_event(&tool_end(
@@ -245,8 +245,13 @@ fn tool_cell_collapsed_expanded_and_widths_fit() {
 
     let mut collapsed = Transcript::from_snapshot(&sn);
     let lines = render_all_with(&mut collapsed, 40, &theme, RenderOptions::default());
-    assert_eq!(lines.len(), 6);
-    assert!(lines_to_text(&lines).contains("… 6 more lines (Ctrl+O to expand)"));
+    // Header + 4 collapsed lines + wrapped expand notice at width 40.
+    assert_eq!(lines.len(), 7);
+    assert!(
+        lines_to_text(&lines)
+            .replace("\n  ", " ")
+            .contains("… 6 more lines (click or Ctrl+O to expand)")
+    );
     assert_eq!(lines[0].spans[0].content.as_ref(), "✓ ");
 
     let mut expanded = Transcript::from_snapshot(&sn);

@@ -300,6 +300,8 @@ fn prepend_preserves_item_renderers_and_render_descriptors() {
             fallback_text: "descriptor body".to_string(),
             structured_content: None,
             slots: None,
+            group_key: None,
+            group_label: None,
         },
     );
     descriptors.insert(
@@ -318,6 +320,8 @@ fn prepend_preserves_item_renderers_and_render_descriptors() {
             fallback_text: "tool fallback".to_string(),
             structured_content: None,
             slots: None,
+            group_key: None,
+            group_label: None,
         },
     );
     let mut item_renderers = loom_tui::TranscriptItemRendererRegistry::new();

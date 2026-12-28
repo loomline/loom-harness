@@ -275,6 +275,35 @@ pub(crate) fn cell_search_text(cell: &Cell) -> String {
                 .into_iter(),
             )
         }
+        CellKind::ActivityGroup {
+            active_label,
+            done_label,
+            entries,
+            ..
+        } => {
+            let mut parts: Vec<String> = vec![active_label.clone(), done_label.clone()];
+            for entry in entries {
+                match entry {
+                    crate::transcript::ActivityEntry::AbsorbedThinking(text) => {
+                        parts.push(text.clone());
+                    }
+                    crate::transcript::ActivityEntry::Tool {
+                        item_summary, tool, ..
+                    } => {
+                        parts.push(item_summary.clone());
+                        parts.push(tool.name.clone());
+                        if !tool.arguments.is_null() {
+                            parts.push(tool.arguments.to_string());
+                        }
+                        parts.push(tool.output.clone());
+                        if let Some(rt) = tool.render_text.as_deref() {
+                            parts.push(rt.to_string());
+                        }
+                    }
+                }
+            }
+            join_nonempty(parts.iter().map(String::as_str))
+        }
         CellKind::Rendered {
             title,
             label,
