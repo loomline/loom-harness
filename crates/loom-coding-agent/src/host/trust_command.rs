@@ -80,6 +80,8 @@ impl TrustCommandHandler {
             return Err(error);
         }
         self.state.refresh_mcp_snapshot(ctx.session());
+        self.state
+            .refresh_subagent_context_from_session(ctx.session())?;
 
         let mut notes = Vec::new();
         match ctx.reload_resources() {

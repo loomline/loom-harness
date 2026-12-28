@@ -24,7 +24,9 @@ use crate::ext_commands;
 
 use super::state::CodingHostState;
 
-struct InitCommandHandler;
+struct InitCommandHandler {
+    explicit_api_key_store: bool,
+}
 
 #[async_trait]
 impl RuntimeCommandHandler for InitCommandHandler {
@@ -40,7 +42,9 @@ impl RuntimeCommandHandler for InitCommandHandler {
                 )
                 .with_output_action(CommandOutputAction::Display));
             };
-            let _ = super::setup_command::run_setup_wizard(ctx, broker).await?;
+            let _ =
+                super::setup_command::run_setup_wizard(ctx, broker, self.explicit_api_key_store)
+                    .await?;
             if ctx.session().active_provider_name() == loom_runtime::UNCONFIGURED_PROVIDER_NAME {
                 return Ok(CommandExecutionOutcome::new(
                     "/init requires a configured model provider; run /setup first.",
@@ -368,7 +372,12 @@ pub(crate) fn coding_command_specs(
     }
     for descriptor in crate::commands::coding_command_infos(disabled) {
         let spec = match descriptor.name.as_str() {
-            "init" => CommandSpec::handler(descriptor, Arc::new(InitCommandHandler)),
+            "init" => CommandSpec::handler(
+                descriptor,
+                Arc::new(InitCommandHandler {
+                    explicit_api_key_store: state.services().has_explicit_api_key_store(),
+                }),
+            ),
             "setup" => CommandSpec::handler(
                 descriptor,
                 Arc::new(super::setup_command::SetupCommandHandler::new(

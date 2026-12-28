@@ -403,3 +403,127 @@ fn apply_runtime_config_preserves_mcp_trust_and_permissions_on_store_failure() {
     assert_eq!(session.permission_mode().as_str(), "accept-edits");
     assert_eq!(session.permission_rules().len(), 1);
 }
+
+#[cfg(feature = "mcp")]
+#[test]
+fn apply_runtime_config_rolls_back_all_state_without_model_change_on_rebuild_rejection() {
+    use loom_runtime::session::{RebuildHook, RebuildView};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct RejectingRebuildHook {
+        reject: AtomicBool,
+        before_commit_calls: AtomicUsize,
+    }
+
+    impl RebuildHook for RejectingRebuildHook {
+        fn before_commit(&self, _view: &RebuildView<'_>) -> Result<(), loom_core::LoomError> {
+            self.before_commit_calls.fetch_add(1, Ordering::SeqCst);
+            if self.reject.load(Ordering::SeqCst) {
+                return Err(loom_core::LoomError::new(
+                    ErrorKind::Internal,
+                    "injected rebuild rejection",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let paths = test_paths(&dir);
+    let mcp_dir = paths.workspace().join(".state");
+    std::fs::create_dir_all(&mcp_dir).unwrap();
+    std::fs::write(mcp_dir.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+    let mut initial_config = openai_config("gpt-4.1");
+    initial_config.trust_project = false;
+    initial_config.permission_mode = Some("default".to_string());
+    let resolved = resolve_for(&initial_config, "gpt-4.1");
+
+    let store = Arc::new(MemorySessionStore::new());
+    let rebuild_hook = Arc::new(RejectingRebuildHook {
+        reject: AtomicBool::new(false),
+        before_commit_calls: AtomicUsize::new(0),
+    });
+    let mcp_cfg = loom_runtime::mcp::McpConfig::paths(None, Some(mcp_dir.join("mcp.json")), false);
+    let options = SessionOptions::new()
+        .with_session_store(store.clone())
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .with_api_key_store(Arc::new(MemoryApiKeyStore::new()))
+        .with_allow_unconfigured_provider(true)
+        .with_mcp_config(mcp_cfg)
+        .without_extensions();
+    let mut session = RuntimeSession::new(
+        paths,
+        initial_config,
+        resolved,
+        None,
+        options,
+        RuntimeHooks::new().with_rebuild_hook(rebuild_hook.clone()),
+    )
+    .unwrap();
+    let session_id = session.session_id().to_string();
+    let baseline_model_changes = loom_session::SessionStore::load(store.as_ref(), &session_id)
+        .unwrap()
+        .entries
+        .iter()
+        .filter(|e| matches!(e.kind, loom_session::EntryKind::ModelChange { .. }))
+        .count();
+
+    let mut next_config = openai_config("gpt-4.1-mini");
+    next_config.trust_project = true;
+    next_config.permission_mode = Some("accept-edits".to_string());
+    next_config
+        .permissions
+        .rules
+        .push(loom_runtime::PermissionRuleConfig {
+            action: "allow".to_string(),
+            tool: "bash".to_string(),
+            ..Default::default()
+        });
+
+    rebuild_hook.reject.store(true, Ordering::SeqCst);
+    rebuild_hook.before_commit_calls.store(0, Ordering::SeqCst);
+    let err = session
+        .apply_runtime_config(next_config.clone())
+        .unwrap_err();
+    assert!(err.message.contains("injected rebuild rejection"), "{err}");
+    assert_eq!(rebuild_hook.before_commit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(session.model(), "gpt-4.1");
+    assert_eq!(session.provider_name(), "openai");
+    assert_eq!(session.active_provider_name(), UNCONFIGURED_PROVIDER_NAME);
+    assert!(!session.config().trust_project);
+    assert!(!session.mcp_manager().unwrap().project_trusted());
+    assert_eq!(session.permission_mode().as_str(), "default");
+    assert!(session.permission_rules().is_empty());
+
+    let loaded = loom_session::SessionStore::load(store.as_ref(), &session_id).unwrap();
+    let model_changes_after_reject = loaded
+        .entries
+        .iter()
+        .filter(|e| matches!(e.kind, loom_session::EntryKind::ModelChange { .. }))
+        .count();
+    assert_eq!(
+        model_changes_after_reject, baseline_model_changes,
+        "rejected rebuild must not persist ModelChange"
+    );
+
+    // Once rebuild succeeds, apply commits in a single rebuild and appends ModelChange once.
+    rebuild_hook.reject.store(false, Ordering::SeqCst);
+    rebuild_hook.before_commit_calls.store(0, Ordering::SeqCst);
+    session.apply_runtime_config(next_config).unwrap();
+    assert_eq!(
+        rebuild_hook.before_commit_calls.load(Ordering::SeqCst),
+        1,
+        "apply_runtime_config must rebuild exactly once even with trust flip"
+    );
+    assert_eq!(session.model(), "gpt-4.1-mini");
+    assert!(session.config().trust_project);
+    assert!(session.mcp_manager().unwrap().project_trusted());
+    let loaded = loom_session::SessionStore::load(store.as_ref(), &session_id).unwrap();
+    let model_changes_after_ok = loaded
+        .entries
+        .iter()
+        .filter(|e| matches!(e.kind, loom_session::EntryKind::ModelChange { .. }))
+        .count();
+    assert_eq!(model_changes_after_ok, baseline_model_changes + 1);
+}

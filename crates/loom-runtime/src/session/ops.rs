@@ -261,6 +261,19 @@ impl RuntimeSession {
         {
             mcp.validate_project_trusted(next_trusted)?;
         }
+        #[cfg(feature = "mcp")]
+        let mcp_trust_rollback = if let Some((prev_trusted, next_trusted)) = mcp_trust_change
+            && let Some(mcp) = self.mcp.as_mut()
+        {
+            mcp.set_project_trusted(next_trusted)?
+                .then_some(prev_trusted)
+        } else {
+            None
+        };
+        #[cfg(feature = "mcp")]
+        if mcp_trust_rollback.is_some() {
+            self.sync_capability_health();
+        }
         let previous_config = std::mem::replace(&mut self.config, new_config);
         let previous_catalog = std::mem::replace(&mut self.catalog, new_catalog);
         let previous_resolved = std::mem::replace(&mut self.resolved, new_resolved);
@@ -270,12 +283,22 @@ impl RuntimeSession {
         let previous_permission_rules =
             std::mem::replace(&mut self.permission_rules, new_permission_rules);
         if let Err(error) = self.rebuild_agent() {
+            #[cfg(feature = "mcp")]
+            if let Some(prev_trusted) = mcp_trust_rollback
+                && let Some(mcp) = self.mcp.as_mut()
+            {
+                let _ = mcp.set_project_trusted(prev_trusted);
+            }
             self.config = previous_config;
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
             self.provider = previous_provider;
             self.permission_mode = previous_permission_mode;
             self.permission_rules = previous_permission_rules;
+            #[cfg(feature = "mcp")]
+            if mcp_trust_rollback.is_some() {
+                self.sync_capability_health();
+            }
             self.refresh_extension_scope();
             return Err(error);
         }
@@ -288,6 +311,12 @@ impl RuntimeSession {
                 },
             )
         {
+            #[cfg(feature = "mcp")]
+            if let Some(prev_trusted) = mcp_trust_rollback
+                && let Some(mcp) = self.mcp.as_mut()
+            {
+                let _ = mcp.set_project_trusted(prev_trusted);
+            }
             self.config = previous_config;
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
@@ -295,46 +324,12 @@ impl RuntimeSession {
             self.permission_mode = previous_permission_mode;
             self.permission_rules = previous_permission_rules;
             let _ = self.rebuild_agent();
+            #[cfg(feature = "mcp")]
+            if mcp_trust_rollback.is_some() {
+                self.sync_capability_health();
+            }
             self.refresh_extension_scope();
             return Err(error);
-        }
-        #[cfg(feature = "mcp")]
-        if let Some((prev_trusted, next_trusted)) = mcp_trust_change {
-            let mcp_result = match self.mcp.as_mut() {
-                Some(mcp) => mcp.set_project_trusted(next_trusted),
-                None => Ok(false),
-            };
-            match mcp_result {
-                Ok(_changed) => {
-                    self.sync_capability_health();
-                    if let Err(error) = self.rebuild_agent() {
-                        if let Some(mcp) = self.mcp.as_mut() {
-                            let _ = mcp.set_project_trusted(prev_trusted);
-                        }
-                        self.sync_capability_health();
-                        self.config = previous_config;
-                        self.catalog = previous_catalog;
-                        self.resolved = previous_resolved;
-                        self.provider = previous_provider;
-                        self.permission_mode = previous_permission_mode;
-                        self.permission_rules = previous_permission_rules;
-                        let _ = self.rebuild_agent();
-                        self.refresh_extension_scope();
-                        return Err(error);
-                    }
-                }
-                Err(error) => {
-                    self.config = previous_config;
-                    self.catalog = previous_catalog;
-                    self.resolved = previous_resolved;
-                    self.provider = previous_provider;
-                    self.permission_mode = previous_permission_mode;
-                    self.permission_rules = previous_permission_rules;
-                    let _ = self.rebuild_agent();
-                    self.refresh_extension_scope();
-                    return Err(error);
-                }
-            }
         }
         if target_changed || provider_impl_changed {
             self.request_projector.clear_epoch_anchor();

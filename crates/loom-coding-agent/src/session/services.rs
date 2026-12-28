@@ -345,10 +345,6 @@ impl SessionServices {
 
     /// User config/resource/package/MCP/extension root. Explicit options take
     /// precedence over `LOOM_CONFIG_DIR` and `$HOME/.loom`.
-    pub(crate) fn has_explicit_api_key_store(&self) -> bool {
-        self.explicit_api_key_store
-    }
-
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
     }
@@ -381,6 +377,10 @@ impl SessionServices {
 
     pub fn api_key_store(&self) -> Arc<dyn ApiKeyStore> {
         self.inner.api_key_store()
+    }
+
+    pub(crate) fn has_explicit_api_key_store(&self) -> bool {
+        self.explicit_api_key_store
     }
 
     pub fn mcp_oauth_store(&self) -> Option<Arc<dyn OAuthTokenStore>> {

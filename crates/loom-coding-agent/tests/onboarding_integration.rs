@@ -567,16 +567,18 @@ async fn setup_status_reports_provider_model_onboarding_and_trust_from_isolated_
     env.remove("LOOM_PROVIDER");
     env.remove("LOOM_BASE_URL");
 
-    let cfg = Config::default();
-    let catalog = build_catalog(&cfg);
-    let resolved = resolve_model_with_env(&cfg, &catalog, &|_| None).unwrap();
-    let options = SessionOptions::new()
-        .with_config_dir(&config_dir)
-        .with_allow_unconfigured_provider(true)
-        .without_extensions();
-    let mut session =
+    let open_session = || {
+        let cfg = Config::load_with_config_dir(&ws, &config_dir).unwrap();
+        let catalog = build_catalog(&cfg);
+        let resolved = resolve_model_with_env(&cfg, &catalog, &|_| None).unwrap();
+        let options = SessionOptions::new()
+            .with_config_dir(&config_dir)
+            .with_allow_unconfigured_provider(true)
+            .without_extensions();
         CodingSession::new_with_config_and_resolved_and_options(ws.clone(), cfg, resolved, options)
-            .unwrap();
+            .unwrap()
+    };
+    let mut session = open_session();
 
     // 1. Brand-new empty workspace with no credentials and pending onboarding.
     let status = session.run_command("setup", "status").await.unwrap();
@@ -619,6 +621,14 @@ async fn setup_status_reports_provider_model_onboarding_and_trust_from_isolated_
     );
     trust_store.set(&parent, true).unwrap();
 
+    // A stale untrusted live session reports untrusted (session only) even though disk trusts parent.
+    let stale_status = session.run_command("setup", "status").await.unwrap();
+    assert!(
+        stale_status.contains("trust: untrusted (session only;"),
+        "{stale_status}"
+    );
+
+    let mut session = open_session();
     let status = session.run_command("setup", "status").await.unwrap();
     assert!(
         status.contains("provider: ready (openai, via credentials.toml)"),
@@ -634,6 +644,7 @@ async fn setup_status_reports_provider_model_onboarding_and_trust_from_isolated_
 
     // 4. Explicit deny on child overrides trusted parent.
     trust_store.set(&ws, false).unwrap();
+    let mut session = open_session();
     let status = session.run_command("setup", "status").await.unwrap();
     assert!(status.contains("trust: untrusted (denied)"), "{status}");
 
@@ -643,6 +654,7 @@ async fn setup_status_reports_provider_model_onboarding_and_trust_from_isolated_
         "trust_project = true\nprovider = \"openai\"\nmodel = \"gpt-4.1\"\n",
     )
     .unwrap();
+    let mut session = open_session();
     let status = session.run_command("setup", "status").await.unwrap();
     assert!(status.contains("trust: trusted (config)"), "{status}");
 }
@@ -1017,4 +1029,99 @@ async fn setup_command_reports_when_provider_override_prevents_live_replacement(
         outcome.output
     );
     assert_eq!(session.active_provider_name(), "scripted");
+}
+
+#[tokio::test]
+async fn setup_command_default_key_store_exposes_api_key_input_for_stored_credentials() {
+    let dir = tempdir().unwrap();
+    let config_dir = dir.path().join("cfg");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut env = EnvGuard::new();
+    env.set("LOOM_CONFIG_DIR", &config_dir);
+    env.remove("ANTHROPIC_API_KEY");
+    env.remove("OPENAI_API_KEY");
+    env.remove(CUSTOM_API_KEY_ENV);
+    env.remove("LOOM_MODEL");
+    env.remove("LOOM_PROVIDER");
+    env.remove("LOOM_BASE_URL");
+    env.set("NO_PROXY", "127.0.0.1,localhost");
+    env.set("no_proxy", "127.0.0.1,localhost");
+
+    let mut creds = CredentialsFile::default();
+    creds.set_api_key("custom", "sk-stored-v1");
+    creds
+        .save_to(&config_dir.join(CREDENTIALS_FILE_NAME))
+        .unwrap();
+
+    let (stub_url, stub_handle) = spawn_ok_openai_stub(2).await;
+
+    let cfg = Config::default();
+    let catalog = build_catalog(&cfg);
+    let resolved = resolve_model_with_env(&cfg, &catalog, &|_| None).unwrap();
+    // Default SessionOptions (api_key_store: None) chains EnvApiKeyStore ahead
+    // of CredentialsFileApiKeyStore; stored keys must never be treated as env vars.
+    let options = SessionOptions::new()
+        .with_config_dir(&config_dir)
+        .with_allow_unconfigured_provider(true)
+        .without_extensions();
+    let mut session =
+        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
+            .unwrap();
+
+    let make_broker = |api_key: &str| {
+        let step1 = BTreeMap::from([(
+            "provider".to_string(),
+            json!(OnboardingProviderPreset::CustomOpenAi.label()),
+        )]);
+        let step2 = BTreeMap::from([
+            ("base_url".to_string(), json!(stub_url)),
+            ("api_key".to_string(), json!(api_key)),
+            ("model".to_string(), json!("stored-key-model")),
+        ]);
+        Arc::new(ScriptedUiBroker::new(vec![
+            ExtensionUiResponse {
+                action: ExtensionUiAction::Submitted,
+                values: step1,
+            },
+            ExtensionUiResponse {
+                action: ExtensionUiAction::Submitted,
+                values: step2,
+            },
+        ]))
+    };
+
+    // (a) api_key input renders with blank-keeps-existing hint; (b) blank probes with stored key.
+    let broker1 = make_broker("");
+    session.set_extension_ui_broker(Some(broker1.clone()));
+    let outcome1 = session.run_command_outcome("setup", "").await.unwrap();
+    let api_key_label = broker1.shown_docs()[1].body.iter().find_map(|n| match n {
+        UiNode::Form { fields, .. } => fields.iter().find_map(|f| match f {
+            UiNode::Input { id, label, .. } if id == "api_key" => Some(label.clone()),
+            _ => None,
+        }),
+        _ => None,
+    });
+    assert!(
+        api_key_label
+            .as_deref()
+            .is_some_and(|l| l.contains("blank keeps existing stored key")),
+        "expected api_key input with stored-key hint, got: {api_key_label:?}"
+    );
+    assert!(
+        !outcome1.output.contains("missing") && !outcome1.output.contains("skipped"),
+        "expected probe to use stored key, got: {}",
+        outcome1.output
+    );
+    let after_blank = CredentialsFile::load_from(&config_dir.join(CREDENTIALS_FILE_NAME)).unwrap();
+    assert_eq!(after_blank.api_key("custom"), Some("sk-stored-v1"));
+
+    // (c) Entering a new key overwrites credentials.toml.
+    session.set_extension_ui_broker(Some(make_broker("sk-stored-v2")));
+    session.run_command_outcome("setup", "").await.unwrap();
+    let _ = stub_handle.await;
+    let after_rotate = CredentialsFile::load_from(&config_dir.join(CREDENTIALS_FILE_NAME)).unwrap();
+    assert_eq!(after_rotate.api_key("custom"), Some("sk-stored-v2"));
 }

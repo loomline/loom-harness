@@ -76,7 +76,7 @@ impl RuntimeCommandHandler for SetupCommandHandler {
             )));
         };
 
-        run_setup_wizard(ctx, broker).await
+        run_setup_wizard(ctx, broker, self.explicit_api_key_store).await
     }
 }
 
@@ -89,9 +89,21 @@ pub(crate) fn attached_ui_broker(ctx: &CommandContext<'_>) -> Option<Arc<dyn Ext
 pub(crate) async fn run_setup_wizard(
     ctx: &mut CommandContext<'_>,
     broker: Arc<dyn ExtensionUiBroker>,
+    explicit_api_key_store: bool,
 ) -> Result<CommandExecutionOutcome, LoomError> {
     let session_id = ctx.session_id().to_string();
     let key_store = ctx.session().services().api_key_store();
+    // Only treat the injected key store as env authority; default sessions
+    // chain EnvApiKeyStore ahead of CredentialsFileApiKeyStore, so querying
+    // key_store directly would misclassify credentials.toml entries as env vars.
+    let env_lookup = |name: &str| -> Option<String> {
+        let value = if explicit_api_key_store {
+            key_store.get(name)
+        } else {
+            std::env::var(name).ok()
+        };
+        value.filter(|v| !v.trim().is_empty())
+    };
     let (config_path, creds_path, state_path) = match ctx.config_dir() {
         Some(dir) => (
             dir.join("config.toml"),
@@ -126,7 +138,7 @@ pub(crate) async fn run_setup_wizard(
         .position(|preset| {
             preset
                 .env_var()
-                .is_some_and(|name| key_store.get(name).is_some_and(|v| !v.trim().is_empty()))
+                .is_some_and(|name| env_lookup(name).is_some())
         })
         .unwrap_or(0);
     let step1 = UiDocument {
@@ -164,9 +176,7 @@ pub(crate) async fn run_setup_wizard(
         .unwrap_or(OnboardingProviderPreset::Anthropic);
 
     // Step 2: credentials, base URL (if applicable), and default model.
-    let env_detected = preset
-        .env_var()
-        .filter(|name| key_store.get(name).is_some_and(|v| !v.trim().is_empty()));
+    let env_detected = preset.env_var().filter(|name| env_lookup(name).is_some());
     let mut fields = Vec::new();
     fields.push(UiNode::Input {
         id: "base_url".to_string(),
@@ -189,9 +199,12 @@ pub(crate) async fn run_setup_wizard(
             link: None,
         });
     } else if preset.env_var().is_some() {
+        let has_stored_key = existing_creds.api_key(preset.slug()).is_some();
         fields.push(UiNode::Input {
             id: "api_key".to_string(),
-            label: if preset.requires_api_key() {
+            label: if has_stored_key {
+                "API Key (blank keeps existing stored key; stored with 0600 perms)".to_string()
+            } else if preset.requires_api_key() {
                 "API Key (stored with 0600 perms)".to_string()
             } else {
                 "API Key (optional)".to_string()
@@ -257,7 +270,7 @@ pub(crate) async fn run_setup_wizard(
         .filter(|k| !k.is_empty());
     let effective_key = entered_key
         .clone()
-        .or_else(|| env_detected.and_then(|name| key_store.get(name)))
+        .or_else(|| env_detected.and_then(env_lookup))
         .or_else(|| existing_creds.api_key(preset.slug()).map(str::to_string));
 
     // Step 3: single-attempt connectivity probe before saving.
@@ -439,7 +452,11 @@ fn format_workspace_trust_line(
             .flatten()
             .is_some_and(|cfg| cfg.trust_project);
         if user_config_trusted {
-            return "trust: trusted (config)".to_string();
+            return if live_trusted == Some(false) {
+                "trust: untrusted (session only; config.toml grants trust)".to_string()
+            } else {
+                "trust: trusted (config)".to_string()
+            };
         }
         if let Some(store) = default_trust_store(Some(dir)) {
             match store.get_entry(&canonical_ws) {
@@ -447,6 +464,16 @@ fn format_workspace_trust_line(
                     path,
                     trusted: true,
                 })) => {
+                    if live_trusted == Some(false) {
+                        return if path == canonical_ws {
+                            "trust: untrusted (session only; trusted on disk)".to_string()
+                        } else {
+                            format!(
+                                "trust: untrusted (session only; {} trusted on disk)",
+                                path.display()
+                            )
+                        };
+                    }
                     return if path == canonical_ws {
                         "trust: trusted".to_string()
                     } else {

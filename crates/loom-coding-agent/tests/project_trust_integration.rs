@@ -595,3 +595,122 @@ async fn trust_status_and_setup_status_surface_corrupt_trust_json_errors() {
         .get_entry(&workspace);
     assert!(formatted.is_err());
 }
+
+#[tokio::test]
+async fn trust_enable_and_disable_update_subagent_mcp_servers_snapshot() {
+    let root = tempdir().unwrap();
+    let cfg_dir = root.path().join("cfg");
+    let workspace = root.path().join("repo");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(workspace.join(".loom")).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "provider = \"anthropic\"\nmodel = \"claude-sonnet-4-5\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".loom/mcp.json"),
+        r#"{"mcpServers":{"proj-mcp":{"url":"https://example.invalid/mcp"}}}"#,
+    )
+    .unwrap();
+
+    let config = Config::load_with_config_dir(&workspace, &cfg_dir).unwrap();
+    let catalog = build_catalog(&config);
+    let resolved = resolve_model(&config, &catalog).unwrap();
+    let options = SessionOptions::new()
+        .with_config_dir(&cfg_dir)
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .without_extensions();
+    let mut host = CodingHostSession::new_with_provider_and_resolved_and_options(
+        &workspace,
+        config,
+        resolved,
+        Arc::new(ScriptedProvider::new(vec![])),
+        options,
+    )
+    .unwrap();
+
+    let has_proj_mcp = |host: &CodingHostSession| {
+        host.state()
+            .subagent()
+            .snapshot()
+            .and_then(|ctx| ctx.mcp_servers_snapshot)
+            .is_some_and(|servers| servers.contains_key("proj-mcp"))
+    };
+    assert!(
+        !has_proj_mcp(&host),
+        "untrusted workspace must exclude project MCP server from subagent snapshot"
+    );
+
+    host.run_command("trust", "enable").await.unwrap();
+    assert!(
+        has_proj_mcp(&host),
+        "/trust enable must add project MCP server to SubagentContext.mcp_servers_snapshot"
+    );
+
+    host.run_command("trust", "disable").await.unwrap();
+    assert!(
+        !has_proj_mcp(&host),
+        "/trust disable must remove project MCP server from SubagentContext.mcp_servers_snapshot"
+    );
+}
+
+#[tokio::test]
+async fn setup_status_agrees_with_trust_status_on_session_deny_over_persisted_trust() {
+    let root = tempdir().unwrap();
+    let cfg_dir = root.path().join("cfg");
+    let workspace = root.path().join("repo");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(workspace.join(".loom")).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "provider = \"anthropic\"\nmodel = \"claude-sonnet-4-5\"\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.join(".loom/config.toml"), "max_turns = 8\n").unwrap();
+
+    let store = ProjectTrustStore::new(cfg_dir.join(TRUST_FILE_NAME));
+    store.set(&workspace, true).unwrap();
+
+    let broker = Arc::new(ScriptedUiBroker::new(vec![select_response(
+        "Do not trust (this session only)",
+    )]));
+    let config = Config::load_with_config_dir(&workspace, &cfg_dir).unwrap();
+    let catalog = build_catalog(&config);
+    let resolved = resolve_model(&config, &catalog).unwrap();
+    let options = SessionOptions::new()
+        .with_config_dir(&cfg_dir)
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .without_extensions();
+    let mut host = CodingHostSession::new_with_provider_and_resolved_and_options(
+        &workspace,
+        config,
+        resolved,
+        Arc::new(ScriptedProvider::new(vec![])),
+        options,
+    )
+    .unwrap();
+    assert!(host.config().trust_project);
+    host.set_extension_ui_broker(Some(broker));
+
+    host.run_command("trust", "prompt").await.unwrap();
+    assert!(!host.config().trust_project);
+    assert_eq!(store.get(&workspace).unwrap(), Some(true));
+
+    let trust_status = host.run_command("trust", "status").await.unwrap();
+    let setup_status = host.run_command("setup", "status").await.unwrap();
+    assert!(
+        trust_status.contains("trust: untrusted"),
+        "expected untrusted in /trust status, got: {trust_status}"
+    );
+    assert!(
+        setup_status.contains("trust: untrusted"),
+        "expected untrusted in /setup status, got: {setup_status}"
+    );
+    assert!(
+        !setup_status.contains("trust: trusted"),
+        "/setup status contradicted session-only deny: {setup_status}"
+    );
+}
