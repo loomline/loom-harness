@@ -17,7 +17,8 @@ use loom_app_client::{
     ModelSummary, NamedArtifactEntry, ResourceDiagnosticInfo, ResourceReloadResult,
     ServerCapabilities, SessionContinueResult, SessionDeleteResult, SessionDequeueInputResult,
     SessionForkResult, SessionHistoryResult, SessionListResult, SessionLoadResult,
-    SessionPromptResult, SessionSwitchLeafResult, SessionTreeResult, Snapshot, TriggerListResult,
+    SessionPromptResult, SessionSwitchLeafResult, SessionTreeResult, Snapshot, TaskListResult,
+    TaskReadOutputResult, TaskSendInputResult, TaskStopResult, TriggerListResult,
 };
 use loom_protocol::{PromptContent, StreamingBehavior};
 use serde_json::Value as JsonValue;
@@ -298,6 +299,47 @@ pub enum Effect {
     /// Focus the pending child approval modal for an optional child session id.
     /// Handled synchronously by `AppState` when emitted from a modal.
     JumpPendingApproval(Option<String>),
+    /// Toggle the read-only side panel for a specific child session id.
+    /// Handled synchronously by `AppState` when emitted from a modal.
+    ToggleSidePanel(String),
+    /// Open the read-only side panel for a specific child session id.
+    /// Handled synchronously by `AppState` when emitted from a modal.
+    OpenSidePanel(String),
+    /// Dismiss a finished subsession from the bottom agent strip.
+    /// Handled synchronously by `AppState` when emitted from a modal.
+    DismissSubsession(String),
+    /// List detached background tasks for a session via `task/list`.
+    TaskList {
+        /// Owning session id.
+        session_id: String,
+    },
+    /// Read incremental output for one background task via `task/read_output`.
+    TaskReadOutput {
+        /// Owning session id.
+        session_id: String,
+        /// Target task id.
+        task_id: String,
+        /// Optional starting byte offset.
+        offset: Option<u64>,
+    },
+    /// Stop a running or queued background task via `task/stop`.
+    TaskStop {
+        /// Owning session id.
+        session_id: String,
+        /// Target task id.
+        task_id: String,
+        /// Optional stop reason.
+        reason: Option<String>,
+    },
+    /// Send stdin input to an interactive running task via `task/send_input`.
+    TaskSendInput {
+        /// Owning session id.
+        session_id: String,
+        /// Target task id.
+        task_id: String,
+        /// UTF-8 input payload.
+        input: String,
+    },
     /// List available models via `model/list`. Report [`RpcOutcome::Models`].
     LoadModels,
     /// Resolve a pending interaction via `interaction/resolve`. Report
@@ -352,6 +394,14 @@ pub enum Effect {
     /// Explicitly continue an interrupted or paused session via
     /// `session/continue`. Report [`RpcOutcome::Continued`].
     ContinueSession {
+        /// Optional host/user recovery note passed to `session/continue`.
+        recovery_note: Option<String>,
+    },
+    /// Explicitly continue a specific (typically child) session via
+    /// `session/continue`. Report [`RpcOutcome::Continued`].
+    ContinueTarget {
+        /// Target session id to continue.
+        session_id: String,
         /// Optional host/user recovery note passed to `session/continue`.
         recovery_note: Option<String>,
     },
@@ -583,12 +633,46 @@ pub enum RpcOutcome {
         /// Reload report or failure.
         result: Result<ResourceReloadResult, ClientError>,
     },
-    /// Result of [`Effect::ContinueSession`].
+    /// Result of [`Effect::ContinueSession`] or [`Effect::ContinueTarget`].
     Continued {
         /// Session targeted by `session/continue` when the effect was queued.
         session_id: String,
         /// Continuation acknowledgement or failure.
         result: Result<SessionContinueResult, ClientError>,
+    },
+    /// Result of [`Effect::TaskList`].
+    TaskList {
+        /// Session targeted by `task/list`.
+        session_id: String,
+        /// Task list or error.
+        result: Result<TaskListResult, ClientError>,
+    },
+    /// Result of [`Effect::TaskReadOutput`].
+    TaskOutput {
+        /// Owning session id.
+        session_id: String,
+        /// Task whose output was read.
+        task_id: String,
+        /// Chunk result or error.
+        result: Result<TaskReadOutputResult, ClientError>,
+    },
+    /// Result of [`Effect::TaskStop`].
+    TaskStopped {
+        /// Owning session id.
+        session_id: String,
+        /// Task requested to stop.
+        task_id: String,
+        /// Stop result or error.
+        result: Result<TaskStopResult, ClientError>,
+    },
+    /// Result of [`Effect::TaskSendInput`].
+    TaskInputSent {
+        /// Owning session id.
+        session_id: String,
+        /// Task that received input.
+        task_id: String,
+        /// Send result or error.
+        result: Result<TaskSendInputResult, ClientError>,
     },
     /// Result of [`Effect::AttachFile`].
     Attachment {

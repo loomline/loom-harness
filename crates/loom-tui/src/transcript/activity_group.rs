@@ -550,6 +550,7 @@ impl Transcript {
             CellKind::CompactionSummary { text, .. } | CellKind::BranchSummary { text, .. } => {
                 !text.trim().is_empty()
             }
+            CellKind::CustomItem { text, .. } => text.trim_end_matches('\n').lines().count() > 1,
             _ => false,
         }
     }
@@ -566,7 +567,8 @@ impl Transcript {
             CellKind::Tool { .. }
             | CellKind::ActivityGroup { .. }
             | CellKind::CompactionSummary { .. }
-            | CellKind::BranchSummary { .. } => line_index == 0,
+            | CellKind::BranchSummary { .. }
+            | CellKind::CustomItem { .. } => line_index == 0,
             CellKind::Assistant { .. } => cell.cached_lines().get(line_index).is_some_and(|line| {
                 let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
                 text.starts_with("▸ ")
@@ -594,7 +596,9 @@ impl Transcript {
             return None;
         }
         let current = match cell.kind() {
-            CellKind::Tool { .. } | CellKind::ActivityGroup { .. } => self
+            CellKind::Tool { .. }
+            | CellKind::ActivityGroup { .. }
+            | CellKind::CustomItem { .. } => self
                 .expanded_overrides
                 .get(&id)
                 .copied()
@@ -623,7 +627,9 @@ impl Transcript {
             .filter(|cell| {
                 matches!(
                     cell.kind(),
-                    CellKind::Tool { .. } | CellKind::ActivityGroup { .. }
+                    CellKind::Tool { .. }
+                        | CellKind::ActivityGroup { .. }
+                        | CellKind::CustomItem { .. }
                 )
             })
             .map(Cell::id)
@@ -671,7 +677,9 @@ impl Transcript {
                     .unwrap_or(true),
                 ..base
             },
-            CellKind::Tool { .. } | CellKind::ActivityGroup { .. } => {
+            CellKind::Tool { .. }
+            | CellKind::ActivityGroup { .. }
+            | CellKind::CustomItem { .. } => {
                 match self.expanded_overrides.get(&cell.id()).copied() {
                     Some(override_val) => RenderOptions {
                         tools_expanded: override_val,

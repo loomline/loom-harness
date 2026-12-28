@@ -359,7 +359,7 @@ fn keybinding_hints_never_override_user_or_reserved_keys_and_free_chord_runs_com
     user_keymap.unbind(Context::Global, unbind_key);
     state.set_keymap(user_keymap);
 
-    let free_key = KeyStroke::new(KeyCode::Char('k'), KeyModifiers::ALT);
+    let free_key = KeyStroke::new(KeyCode::Char('j'), KeyModifiers::ALT);
     state.set_commands(vec![
         cmd(
             "hijack_ctrl_c",
@@ -420,14 +420,14 @@ fn keybinding_hints_never_override_user_or_reserved_keys_and_free_chord_runs_com
         cmd(
             "ext_ping",
             Some(KeybindingHint {
-                chord: "alt+k".to_string(),
+                chord: "alt+j".to_string(),
                 description: Some("Ping extension".to_string()),
             }),
         ),
         cmd(
             "second_ext_ping",
             Some(KeybindingHint {
-                chord: "alt+k".to_string(),
+                chord: "alt+j".to_string(),
                 description: Some("Should not overwrite first hint".to_string()),
             }),
         ),
@@ -550,7 +550,7 @@ fn keybinding_hints_reject_bare_and_shift_printable_keys_and_never_hijack_search
         cmd(
             "ext_chord",
             Some(KeybindingHint {
-                chord: "alt+k".to_string(),
+                chord: "alt+j".to_string(),
                 description: None,
             }),
         ),
@@ -571,7 +571,7 @@ fn keybinding_hints_reject_bare_and_shift_printable_keys_and_never_hijack_search
     }
 
     // Even a valid chorded extension hint must not execute inside search mode.
-    let chord_key = KeyStroke::new(KeyCode::Char('k'), KeyModifiers::ALT);
+    let chord_key = KeyStroke::new(KeyCode::Char('j'), KeyModifiers::ALT);
     let _ = state.handle_term(TermInput::Key(KeyStroke::new(
         KeyCode::Char('f'),
         KeyModifiers::CONTROL,
@@ -630,7 +630,7 @@ fn keybinding_hints_preserve_descriptions_and_appear_in_help_and_keymap_report()
         cmd(
             "ext_ping",
             Some(KeybindingHint {
-                chord: "alt+k".to_string(),
+                chord: "alt+j".to_string(),
                 description: Some("\x1b[31mPing extension\x1b[0m\nLine2".to_string()),
             }),
         ),
@@ -651,7 +651,7 @@ fn keybinding_hints_preserve_descriptions_and_appear_in_help_and_keymap_report()
     match state.modals.top() {
         Some(loom_tui::Modal::Info { title, body, .. }) => {
             assert_eq!(title, "Help");
-            assert!(body.contains("Alt+K"), "{body}");
+            assert!(body.contains("Alt+J"), "{body}");
             assert!(body.contains("/ext_ping"), "{body}");
             assert!(body.contains("Ping extension Line2"), "{body}");
             assert!(!body.contains("\x1b[31m"), "ANSI escape leaked: {body}");
@@ -665,7 +665,7 @@ fn keybinding_hints_preserve_descriptions_and_appear_in_help_and_keymap_report()
 
     let report = loom_tui::keymap_report(&state.keymap);
     assert!(report.contains("[extension hints]"), "{report}");
-    assert!(report.contains("Alt+K"), "{report}");
+    assert!(report.contains("Alt+J"), "{report}");
     assert!(report.contains("/ext_ping"), "{report}");
     assert!(report.contains("Ping extension Line2"), "{report}");
     assert!(!report.contains("\x1b[31m"), "ANSI escape leaked: {report}");

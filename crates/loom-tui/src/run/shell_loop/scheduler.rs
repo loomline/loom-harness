@@ -136,6 +136,7 @@ fn is_control_effect(effect: &Effect) -> bool {
         effect,
         Effect::Cancel
             | Effect::CancelSession(_)
+            | Effect::TaskStop { .. }
             | Effect::ResolveInteraction { .. }
             | Effect::ExtensionUiResolve { .. }
     )

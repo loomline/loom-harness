@@ -211,6 +211,7 @@ impl AppState {
                 | "reveal"
                 | "diff"
                 | "dequeue"
+                | "tasks"
                 | "help"
                 | "quit"
         );
@@ -417,6 +418,7 @@ impl AppState {
                 Vec::new()
             }
             "dequeue" => self.request_dequeue_last_input(),
+            "tasks" => self.open_tasks_modal(),
             "help" => {
                 self.open_help();
                 Vec::new()
@@ -811,6 +813,7 @@ fn help_text(keymap: &KeyMap, commands: &[SlashCommand]) -> String {
             "Jump to pending child approval",
         ),
         (Action::ToggleAgentStrip, "Focus bottom agent strip"),
+        (Action::OpenTasks, "Inspect background tasks"),
         (Action::ToggleThinking, "Toggle thinking blocks"),
         (Action::FindInTranscript, "Search transcript (fullscreen)"),
         (Action::NewTab, "New tab on the active connection"),

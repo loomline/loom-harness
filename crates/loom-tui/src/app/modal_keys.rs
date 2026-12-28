@@ -26,6 +26,8 @@ pub(crate) enum ModalKeyOutcome {
     Effect(Effect),
     /// Pop the modal.
     Close,
+    /// Pop a child approval modal without denying it (kept in pending badge).
+    Minimize,
     /// Pop the modal and emit one effect.
     CloseWith(Effect),
 }
@@ -280,7 +282,11 @@ impl Modal {
                 *selected = 0;
             }
             Self::Subsessions(state) => {
-                if matches!(
+                if state.active_tab == super::task_modal::InspectorTab::Tasks {
+                    if let Some(input) = state.tasks.stdin_input.as_mut() {
+                        input.insert_str(&single_line_paste(text));
+                    }
+                } else if matches!(
                     state.mode,
                     super::subsession_modal::SubsessionsModalMode::List
                 ) {
@@ -501,6 +507,15 @@ fn approval_key(
                         reason: Some("denied by user".to_string()),
                     },
                 );
+            }
+            'p' if super::subsessions::is_child_approval(interaction) => {
+                if let Some(child_id) = interaction.session_id.clone() {
+                    return ModalKeyOutcome::Effect(Effect::ToggleSidePanel(child_id));
+                }
+                return ModalKeyOutcome::None;
+            }
+            'm' if super::subsessions::is_child_approval(interaction) => {
+                return ModalKeyOutcome::Minimize;
             }
             'f' => {
                 *selected = ApprovalChoice::Deny;

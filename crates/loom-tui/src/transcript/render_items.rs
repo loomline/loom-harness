@@ -69,6 +69,7 @@ pub(super) fn render_custom_item(
     header: &str,
     meta: &[String],
     text: &str,
+    expanded: bool,
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
@@ -91,6 +92,35 @@ pub(super) fn render_custom_item(
         ));
     }
     let body = sanitize_text(text);
+    if !expanded {
+        let raw_lines: Vec<&str> = body.trim_end_matches('\n').lines().collect();
+        if raw_lines.len() > 1 {
+            let preview = raw_lines
+                .iter()
+                .find(|line| !line.trim().is_empty())
+                .copied()
+                .unwrap_or(raw_lines[0])
+                .trim_end();
+            let suffix = " … (click or Ctrl+O to expand)";
+            let suffix_w = crate::width::display_width(suffix);
+            if width > suffix_w + 4 {
+                let trimmed_preview = truncate_to_width(preview, width - suffix_w).to_string();
+                out.push(Line::from(vec![
+                    Span::styled(trimmed_preview, theme.base),
+                    Span::styled(suffix.to_string(), theme.dim),
+                ]));
+            } else {
+                out.extend(wrap_line(
+                    Line::from(vec![
+                        Span::styled(preview.to_string(), theme.base),
+                        Span::styled(suffix.to_string(), theme.dim),
+                    ]),
+                    width,
+                ));
+            }
+            return out;
+        }
+    }
     if !body.trim().is_empty() {
         out.extend(wrap_line(Line::from(Span::styled(body, theme.base)), width));
     }

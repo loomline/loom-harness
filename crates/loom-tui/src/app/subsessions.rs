@@ -92,6 +92,33 @@ impl AppState {
             .count()
     }
 
+    /// True when `descriptor` belongs to this session's subagent tree (direct
+    /// child, descendant of a tracked subsession, or explicit nested depth).
+    pub(crate) fn is_in_session_tree(&self, descriptor: &SubsessionDescriptor) -> bool {
+        descriptor.parent_session_id == self.session_id
+            || descriptor.depth.is_some_and(|depth| depth > 0)
+            || self
+                .subsessions
+                .iter()
+                .any(|entry| entry.child_session_id == descriptor.parent_session_id)
+    }
+
+    /// Hide a finished subsession from the bottom agent strip without killing it.
+    pub(crate) fn dismiss_subsession(&mut self, session_id: &str) {
+        let is_running = self
+            .subsessions
+            .iter()
+            .find(|desc| desc.child_session_id == session_id)
+            .is_some_and(|desc| matches!(desc.state, SubsessionState::Running));
+        if is_running || self.child_pending_approvals_for(session_id) > 0 {
+            self.status_hint = Some("cannot dismiss active subsession".to_string());
+            return;
+        }
+        self.dismissed_subsessions.insert(session_id.to_string());
+        let len = self.agent_strip_entries().len();
+        self.agent_strip.clamp(len);
+    }
+
     /// Apply a `SessionEvent::SubsessionUpdated` descriptor.
     pub(crate) fn apply_subsession_updated(&mut self, descriptor: SubsessionDescriptor) {
         if descriptor.child_session_id == self.session_id {
@@ -113,7 +140,11 @@ impl AppState {
             self.read_only = compute_read_only(self.status, Some(&descriptor), false);
             self.subsession = Some(descriptor.clone());
         }
-        if descriptor.parent_session_id == self.session_id {
+        if self.is_in_session_tree(&descriptor) {
+            if matches!(descriptor.state, SubsessionState::Running) {
+                self.dismissed_subsessions
+                    .remove(&descriptor.child_session_id);
+            }
             let local_pending = self.child_pending_approvals_for(&descriptor.child_session_id);
             let mut merged = descriptor.clone();
             merged.pending_approvals = merged.pending_approvals.max(local_pending);
@@ -198,8 +229,8 @@ impl AppState {
                 true
             }
             SessionEvent::SubsessionUpdated { descriptor }
-                if descriptor.parent_session_id == self.session_id
-                    && descriptor.child_session_id == params.session_id =>
+                if descriptor.child_session_id == params.session_id
+                    && self.is_in_session_tree(descriptor) =>
             {
                 self.apply_subsession_updated(descriptor.clone());
                 true
@@ -211,6 +242,9 @@ impl AppState {
     /// Store a pending interaction belonging to a child/background session
     /// so badges, lookup, and approval resolution stay in sync.
     pub(crate) fn record_child_pending_approval(&mut self, interaction: &PendingInteraction) {
+        if let Some(child_id) = interaction.session_id.as_deref() {
+            self.dismissed_subsessions.remove(child_id);
+        }
         self.child_pending_approvals
             .insert(interaction.id.clone(), interaction.clone());
         self.refresh_child_pending_badge(interaction.session_id.as_deref());
@@ -295,12 +329,9 @@ impl AppState {
         let load_sessions = self.method_supported(methods::SESSION_LIST);
         let load_triggers = self.method_supported(methods::TRIGGER_LIST);
         let loading = load_sessions || load_triggers;
-        self.modals
-            .push(Modal::Subsessions(SubsessionsModalState::new(
-                &self.subsessions,
-                profiles,
-                loading,
-            )));
+        let mut modal = SubsessionsModalState::new(&self.subsessions, profiles, loading);
+        self.seed_inspector_tasks(&mut modal);
+        self.modals.push(Modal::Subsessions(modal));
         let mut effects = self.file_search.reset();
         if load_sessions {
             effects.push(Effect::LoadSubsessions {

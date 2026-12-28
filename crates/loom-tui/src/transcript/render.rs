@@ -136,7 +136,7 @@ pub(crate) fn render_cell(
         }
         CellKind::CustomItem {
             header, meta, text, ..
-        } => render_custom_item(header, meta, text, width, theme),
+        } => render_custom_item(header, meta, text, options.tools_expanded, width, theme),
         CellKind::SubsessionCard { descriptor } => render_subsession_card(descriptor, width, theme),
         CellKind::Notice { text, level } => render_notice(text, *level, width, theme),
         CellKind::Rendered {

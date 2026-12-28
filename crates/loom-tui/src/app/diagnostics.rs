@@ -77,6 +77,24 @@ impl AppState {
         result: Result<SessionContinueResult, ClientError>,
     ) -> Vec<Effect> {
         if session_id != self.session_id {
+            let tracked_child = self
+                .subsessions
+                .iter()
+                .any(|desc| desc.child_session_id == session_id);
+            if !tracked_child {
+                return Vec::new();
+            }
+            match result {
+                Ok(continued) => {
+                    self.status_hint = Some(format!(
+                        "continuing {session_id} (invocation {})",
+                        continued.invocation_id
+                    ));
+                }
+                Err(error) => {
+                    self.report_error("continue subsession", &error);
+                }
+            }
             return Vec::new();
         }
         match result {

@@ -396,6 +396,65 @@ pub(crate) async fn execute_effect_with_workspace(
                 .session_continue(session_id, recovery_note.as_deref())
                 .await,
         },
+        Effect::ContinueTarget {
+            session_id: target,
+            recovery_note,
+        } => RpcOutcome::Continued {
+            session_id: target.clone(),
+            result: client
+                .session_continue(&target, recovery_note.as_deref())
+                .await,
+        },
+        Effect::TaskList { session_id: target } => RpcOutcome::TaskList {
+            session_id: target.clone(),
+            result: client.task_list(&target).await,
+        },
+        Effect::TaskReadOutput {
+            session_id: target,
+            task_id,
+            offset,
+        } => RpcOutcome::TaskOutput {
+            session_id: target.clone(),
+            task_id: task_id.clone(),
+            result: client
+                .task_read_output(loom_app_client::TaskReadOutputParams {
+                    session_id: target,
+                    task_id,
+                    offset,
+                    max_bytes: None,
+                })
+                .await,
+        },
+        Effect::TaskStop {
+            session_id: target,
+            task_id,
+            reason,
+        } => RpcOutcome::TaskStopped {
+            session_id: target.clone(),
+            task_id: task_id.clone(),
+            result: client
+                .task_stop(loom_app_client::TaskStopParams {
+                    session_id: target,
+                    task_id,
+                    reason,
+                })
+                .await,
+        },
+        Effect::TaskSendInput {
+            session_id: target,
+            task_id,
+            input,
+        } => RpcOutcome::TaskInputSent {
+            session_id: target.clone(),
+            task_id: task_id.clone(),
+            result: client
+                .task_send_input(loom_app_client::TaskSendInputParams {
+                    session_id: target,
+                    task_id,
+                    input,
+                })
+                .await,
+        },
         Effect::AttachFile { path } => attach_file(client, session_id, path, workspace).await,
         Effect::FileSearch { search_id, query } => {
             let result = client.files_search(&search_id, &query, None).await;
@@ -412,6 +471,9 @@ pub(crate) async fn execute_effect_with_workspace(
         Effect::OpenSessionInNewTab { .. }
         | Effect::CloseTab { .. }
         | Effect::JumpPendingApproval(_)
+        | Effect::ToggleSidePanel(_)
+        | Effect::OpenSidePanel(_)
+        | Effect::DismissSubsession(_)
         | Effect::SetTerminalMode(_)
         | Effect::CopySelection(_)
         | Effect::OpenExternalEditor
@@ -572,6 +634,41 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
             session_id: session_id.to_string(),
             result: Err(error),
         },
+        Effect::ContinueTarget { session_id, .. } => RpcOutcome::Continued {
+            session_id,
+            result: Err(error),
+        },
+        Effect::TaskList { session_id } => RpcOutcome::TaskList {
+            session_id,
+            result: Err(error),
+        },
+        Effect::TaskReadOutput {
+            session_id,
+            task_id,
+            ..
+        } => RpcOutcome::TaskOutput {
+            session_id,
+            task_id,
+            result: Err(error),
+        },
+        Effect::TaskStop {
+            session_id,
+            task_id,
+            ..
+        } => RpcOutcome::TaskStopped {
+            session_id,
+            task_id,
+            result: Err(error),
+        },
+        Effect::TaskSendInput {
+            session_id,
+            task_id,
+            ..
+        } => RpcOutcome::TaskInputSent {
+            session_id,
+            task_id,
+            result: Err(error),
+        },
         Effect::AttachFile { path } => RpcOutcome::Attachment {
             name: attachment_name(&path),
             result: Err(error),
@@ -588,6 +685,9 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
         Effect::OpenSessionInNewTab { .. }
         | Effect::CloseTab { .. }
         | Effect::JumpPendingApproval(_)
+        | Effect::ToggleSidePanel(_)
+        | Effect::OpenSidePanel(_)
+        | Effect::DismissSubsession(_)
         | Effect::SetTerminalMode(_)
         | Effect::CopySelection(_)
         | Effect::OpenExternalEditor

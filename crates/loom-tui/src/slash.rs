@@ -112,6 +112,7 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
             "dequeue",
             "Restore the last queued prompt into the composer",
         ),
+        SlashCommand::builtin("tasks", "Inspect background tasks"),
         SlashCommand::builtin("help", "Show keybindings and help"),
         SlashCommand::builtin("quit", "Exit the application"),
     ]

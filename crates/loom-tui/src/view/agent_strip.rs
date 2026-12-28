@@ -6,7 +6,10 @@ use crate::app::{AGENT_STRIP_MAX_VISIBLE_ROWS, AgentStripEntry, AppState};
 use crate::theme::Theme;
 
 use super::format::{sanitize_inline, truncate_spans};
-use super::subsessions::{format_subsession_state, map_semantic_color, state_style};
+use super::subsessions::{
+    effective_duration_ms, format_duration_ms, format_subsession_state, is_stalled_ms,
+    map_semantic_color, now_epoch_ms, state_style,
+};
 
 /// Number of vertical rows reserved below the composer for the agent strip.
 pub(crate) fn agent_strip_row_count(state: &AppState) -> usize {
@@ -33,6 +36,7 @@ pub(crate) fn agent_strip_lines(
     let (start, end) = state.agent_strip.visible_range(entries.len());
     let focused = state.agent_strip.focused;
     let selected = state.agent_strip.selected.min(entries.len() - 1);
+    let now_ms = now_epoch_ms();
     let mut lines = Vec::with_capacity(end - start);
     for (offset, entry) in entries[start..end].iter().enumerate() {
         let idx = start + offset;
@@ -46,6 +50,7 @@ pub(crate) fn agent_strip_lines(
             is_current,
             more_above,
             more_below,
+            now_ms,
             width,
             theme,
         ));
@@ -53,12 +58,14 @@ pub(crate) fn agent_strip_lines(
     lines
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     entry: &AgentStripEntry,
     is_selected: bool,
     is_current: bool,
     more_above: bool,
     more_below: bool,
+    now_ms: Option<u64>,
     width: usize,
     theme: &Theme,
 ) -> Line<'static> {
@@ -81,6 +88,17 @@ fn render_row(
         theme.footer
     };
     spans.push(Span::styled(prefix, label_style));
+    if entry.depth > 0 {
+        let indent = "  ".repeat(entry.depth.saturating_sub(1).min(4));
+        spans.push(Span::styled(
+            format!("{indent}└ "),
+            if is_selected {
+                theme.selection
+            } else {
+                theme.dim
+            },
+        ));
+    }
     spans.push(Span::styled("● ", dot_style));
     spans.push(Span::styled(sanitize_inline(&entry.label), label_style));
 
@@ -90,6 +108,28 @@ fn render_row(
             format_subsession_state(sub_state, None),
             state_style(sub_state, theme),
         ));
+        if let Some(ms) =
+            effective_duration_ms(sub_state, entry.duration_ms, entry.started_at_ms, now_ms)
+        {
+            spans.push(Span::styled(
+                format!(" {}", format_duration_ms(ms)),
+                theme.dim,
+            ));
+        }
+        if is_stalled_ms(sub_state, entry.last_activity_at_ms, now_ms) {
+            spans.push(Span::styled(" stalled", theme.warning));
+        }
+        if let Some(activity) = entry
+            .current_activity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            spans.push(Span::styled(
+                format!(" · {}", sanitize_inline(activity)),
+                theme.dim,
+            ));
+        }
     } else if is_current {
         spans.push(Span::styled("  active", theme.dim));
     }

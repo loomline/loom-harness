@@ -3,9 +3,12 @@
 //! Backs `CommandActionKind::InspectSubsessions` without hardcoding any domain
 //! slash command names (such as `/agents`).
 
-use crossterm::event::KeyCode;
+use std::collections::HashSet;
+
+use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::{
-    SessionListEntry, SubsessionDescriptor, SubsessionPhase, SubsessionState, TriggerItem,
+    SessionListEntry, SessionUsageSummary, SubsessionDescriptor, SubsessionPhase, SubsessionState,
+    TriggerItem,
 };
 
 use crate::action::Action;
@@ -14,9 +17,10 @@ use crate::input::KeyStroke;
 
 use super::effects::{Effect, SessionTarget};
 use super::modal_keys::{ModalKeyOutcome, move_selection, plain_char};
+use super::task_modal::{InspectorTab, TasksTabState, task_read_output_effect, tasks_tab_key};
 
 /// One row displayed in the subsession inspector modal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SubsessionListItem {
     /// Child session id.
     pub session_id: String,
@@ -34,8 +38,20 @@ pub struct SubsessionListItem {
     pub model: Option<String>,
     /// Elapsed or final duration in milliseconds, when reported.
     pub duration_ms: Option<u64>,
+    /// Start timestamp in Unix epoch milliseconds, when reported.
+    pub started_at_ms: Option<u64>,
+    /// Last activity timestamp in Unix epoch milliseconds, when reported.
+    pub last_activity_at_ms: Option<u64>,
+    /// Short human-readable current activity label, when reported.
+    pub current_activity: Option<String>,
+    /// Last error detail, when reported.
+    pub error: Option<String>,
+    /// Token usage and optional cost summary, when reported.
+    pub usage: Option<SessionUsageSummary>,
     /// Optional semantic color token.
     pub color: Option<String>,
+    /// Nesting depth in the session tree (`0` for direct children).
+    pub depth: usize,
     /// Number of pending approvals owned by this child session.
     pub pending_approvals: usize,
     /// Whether the host marks this child session as interactive.
@@ -62,7 +78,13 @@ impl SubsessionListItem {
             phase: desc.phase,
             model: desc.model.clone(),
             duration_ms: desc.duration_ms,
+            started_at_ms: desc.started_at_ms,
+            last_activity_at_ms: desc.last_activity_at_ms,
+            current_activity: desc.current_activity.clone(),
+            error: desc.error.clone(),
+            usage: desc.usage.clone(),
             color: desc.color.clone(),
+            depth: desc.depth.unwrap_or(0),
             pending_approvals: desc.pending_approvals,
             interactive: desc.interactive,
             message_count: None,
@@ -78,6 +100,22 @@ impl SubsessionListItem {
     /// True when this subsession can be stopped via `session/cancel`.
     pub fn can_stop(&self) -> bool {
         matches!(self.state, SubsessionState::Running)
+    }
+
+    /// True when this subsession can be continued/resumed via `session/continue`.
+    pub fn can_resume(&self) -> bool {
+        matches!(
+            self.state,
+            SubsessionState::Paused
+                | SubsessionState::Failed
+                | SubsessionState::TimedOut
+                | SubsessionState::Interrupted
+        )
+    }
+
+    /// True when this finished subsession can be dismissed from the agent strip.
+    pub fn can_dismiss(&self) -> bool {
+        !self.can_stop() && self.pending_approvals == 0
     }
 
     /// Sort rank grouping active, idle/paused, error, then killed items.
@@ -131,6 +169,14 @@ pub struct SubsessionsModalState {
     pub loading: bool,
     /// Last load error, if any.
     pub error: Option<String>,
+    /// Active tab (`Agents` or `Tasks`).
+    pub active_tab: InspectorTab,
+    /// True when the server advertised `capabilities.tasks`.
+    pub tasks_enabled: bool,
+    /// Owning root session id for task RPCs and resume routing.
+    pub root_session_id: String,
+    /// Background task inspector tab state.
+    pub tasks: TasksTabState,
 }
 
 impl SubsessionsModalState {
@@ -155,18 +201,24 @@ impl SubsessionsModalState {
             filter: Composer::new(),
             loading,
             error: None,
+            active_tab: InspectorTab::Agents,
+            tasks_enabled: false,
+            root_session_id: String::new(),
+            tasks: TasksTabState::default(),
         }
     }
 
-    /// Return entries matching the active filter query.
-    pub fn filtered_entries(&self) -> Vec<&SubsessionListItem> {
+    /// Return entries matching the active filter query in tree order paired with
+    /// their effective indentation depth.
+    pub fn filtered_entries_with_depth(&self) -> Vec<(usize, &SubsessionListItem)> {
         let needle = self.filter.expanded_text().trim().to_ascii_lowercase();
+        let ordered = order_subsession_tree(&self.entries);
         if needle.is_empty() {
-            return self.entries.iter().collect();
+            return ordered;
         }
-        self.entries
-            .iter()
-            .filter(|item| {
+        ordered
+            .into_iter()
+            .filter(|(_, item)| {
                 item.label.to_ascii_lowercase().contains(&needle)
                     || item.session_id.to_ascii_lowercase().contains(&needle)
                     || item.description.to_ascii_lowercase().contains(&needle)
@@ -175,6 +227,14 @@ impl SubsessionsModalState {
                         .as_deref()
                         .is_some_and(|m| m.to_ascii_lowercase().contains(&needle))
             })
+            .collect()
+    }
+
+    /// Return entries matching the active filter query in tree order.
+    pub fn filtered_entries(&self) -> Vec<&SubsessionListItem> {
+        self.filtered_entries_with_depth()
+            .into_iter()
+            .map(|(_, item)| item)
             .collect()
     }
 
@@ -239,7 +299,13 @@ impl SubsessionsModalState {
                     phase: SubsessionPhase::Finished,
                     model: entry.model.clone(),
                     duration_ms: None,
+                    started_at_ms: None,
+                    last_activity_at_ms: None,
+                    current_activity: None,
+                    error: None,
+                    usage: None,
                     color: None,
+                    depth: 0,
                     pending_approvals: local_pending_counts(&entry.session_id),
                     interactive: true,
                     message_count: Some(entry.message_count),
@@ -301,12 +367,72 @@ impl SubsessionsModalState {
     }
 }
 
+/// Order subsession items depth-first so nested children appear directly under
+/// their parent while preserving sibling sort order.
+pub(crate) fn order_subsession_tree(
+    entries: &[SubsessionListItem],
+) -> Vec<(usize, &SubsessionListItem)> {
+    let ids: HashSet<&str> = entries
+        .iter()
+        .map(|item| item.session_id.as_str())
+        .collect();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut out = Vec::with_capacity(entries.len());
+
+    fn visit<'a>(
+        item: &'a SubsessionListItem,
+        tree_depth: usize,
+        entries: &'a [SubsessionListItem],
+        visited: &mut HashSet<&'a str>,
+        out: &mut Vec<(usize, &'a SubsessionListItem)>,
+    ) {
+        if !visited.insert(item.session_id.as_str()) {
+            return;
+        }
+        let depth = item.depth.max(tree_depth);
+        out.push((depth, item));
+        for child in entries {
+            if child.parent_session_id.as_deref() == Some(item.session_id.as_str()) {
+                visit(child, depth + 1, entries, visited, out);
+            }
+        }
+    }
+
+    for item in entries {
+        let has_parent_in_list = item
+            .parent_session_id
+            .as_deref()
+            .is_some_and(|parent| parent != item.session_id && ids.contains(parent));
+        if !has_parent_in_list {
+            visit(item, item.depth, entries, &mut visited, &mut out);
+        }
+    }
+    for item in entries {
+        if !visited.contains(item.session_id.as_str()) {
+            visit(item, item.depth, entries, &mut visited, &mut out);
+        }
+    }
+    out
+}
+
 pub(crate) fn subsessions_modal_key(
     state: &mut SubsessionsModalState,
     key: KeyStroke,
     action: Option<Action>,
     width: usize,
 ) -> ModalKeyOutcome {
+    let is_tab_switch = state.tasks_enabled
+        && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    if state.active_tab == InspectorTab::Tasks {
+        if is_tab_switch && state.tasks.stdin_input.is_none() {
+            state.active_tab = InspectorTab::Agents;
+            return ModalKeyOutcome::None;
+        }
+        return tasks_tab_key(&mut state.tasks, &state.root_session_id, key, action, width);
+    }
     match state.mode {
         SubsessionsModalMode::PickProfile {
             action: prof_action,
@@ -347,6 +473,16 @@ pub(crate) fn subsessions_modal_key(
             _ => ModalKeyOutcome::None,
         },
         SubsessionsModalMode::List => {
+            if is_tab_switch {
+                state.active_tab = InspectorTab::Tasks;
+                state.tasks.loading = true;
+                if state.tasks.output_task_id.is_none() {
+                    let _ = task_read_output_effect(&mut state.tasks, &state.root_session_id);
+                }
+                return ModalKeyOutcome::Effect(Effect::TaskList {
+                    session_id: state.root_session_id.clone(),
+                });
+            }
             let filter_empty = state.filter.is_empty();
             match action {
                 Some(Action::ModalCancel) => ModalKeyOutcome::Close,
@@ -379,6 +515,42 @@ pub(crate) fn subsessions_modal_key(
                                     && entry.can_stop()
                                 {
                                     return ModalKeyOutcome::Effect(Effect::CancelSession(
+                                        entry.session_id.clone(),
+                                    ));
+                                }
+                                return ModalKeyOutcome::None;
+                            }
+                            'r' => {
+                                if let Some(entry) = state.selected_entry()
+                                    && entry.can_resume()
+                                {
+                                    let effect = if entry.session_id == state.root_session_id {
+                                        Effect::ContinueSession {
+                                            recovery_note: None,
+                                        }
+                                    } else {
+                                        Effect::ContinueTarget {
+                                            session_id: entry.session_id.clone(),
+                                            recovery_note: None,
+                                        }
+                                    };
+                                    return ModalKeyOutcome::Effect(effect);
+                                }
+                                return ModalKeyOutcome::None;
+                            }
+                            'p' => {
+                                if let Some(entry) = state.selected_entry() {
+                                    return ModalKeyOutcome::Effect(Effect::ToggleSidePanel(
+                                        entry.session_id.clone(),
+                                    ));
+                                }
+                                return ModalKeyOutcome::None;
+                            }
+                            'd' => {
+                                if let Some(entry) = state.selected_entry()
+                                    && entry.can_dismiss()
+                                {
+                                    return ModalKeyOutcome::Effect(Effect::DismissSubsession(
                                         entry.session_id.clone(),
                                     ));
                                 }

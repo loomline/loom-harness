@@ -177,6 +177,12 @@ impl AppState {
             SessionEvent::SubsessionUpdated { descriptor } => {
                 self.apply_subsession_updated(descriptor.clone());
             }
+            SessionEvent::TaskUpdated { task } => {
+                self.apply_task_updated(task.clone());
+            }
+            SessionEvent::ActiveWorkUpdated { active_work } => {
+                self.active_work = Some(*active_work);
+            }
             SessionEvent::BoardPosted { board_id, post } => {
                 self.apply_board_posted_event(board_id, post);
             }
@@ -316,6 +322,8 @@ impl AppState {
                     self.context = snapshot.info.context.clone();
                     self.refresh_welcome();
                     self.active_work = snapshot.active_work;
+                    self.tasks = snapshot.tasks.clone();
+                    super::task_modal::sort_tasks(&mut self.tasks);
                     self.status = snapshot.status;
                     self.pause_reason = snapshot.pause_reason.clone();
                     self.resumable = snapshot.resumable;
@@ -590,6 +598,27 @@ impl AppState {
             RpcOutcome::Continued { session_id, result } => {
                 self.apply_continued(&session_id, result)
             }
+            RpcOutcome::TaskList { session_id, result } => {
+                self.apply_task_list_outcome(&session_id, result)
+            }
+            RpcOutcome::TaskOutput {
+                session_id,
+                task_id,
+                result,
+            } => {
+                self.apply_task_output_outcome(&session_id, &task_id, result);
+                Vec::new()
+            }
+            RpcOutcome::TaskStopped {
+                session_id,
+                task_id,
+                result,
+            } => self.apply_task_stop_outcome(&session_id, &task_id, result),
+            RpcOutcome::TaskInputSent {
+                session_id,
+                task_id,
+                result,
+            } => self.apply_task_send_input_outcome(&session_id, &task_id, result),
             RpcOutcome::Attachment { name, result } => {
                 match result {
                     Ok(commit) => self.attachments.push(AttachmentChip {
@@ -683,6 +712,9 @@ impl AppState {
         self.resumable = snapshot.resumable;
         self.subsession = snapshot.subsession.clone();
         self.subsessions = snapshot.subsessions.clone();
+        self.tasks = snapshot.tasks.clone();
+        super::task_modal::sort_tasks(&mut self.tasks);
+        self.dismissed_subsessions.clear();
         self.read_only = super::subsessions::compute_read_only(
             snapshot.status,
             snapshot.subsession.as_ref(),
@@ -808,6 +840,11 @@ impl AppState {
         self.resumable = snapshot.resumable;
         self.subsession = snapshot.subsession.clone();
         self.subsessions = snapshot.subsessions.clone();
+        self.tasks = snapshot.tasks.clone();
+        super::task_modal::sort_tasks(&mut self.tasks);
+        if !same_session {
+            self.dismissed_subsessions.clear();
+        }
         self.read_only = super::subsessions::compute_read_only(
             snapshot.status,
             snapshot.subsession.as_ref(),
@@ -884,6 +921,8 @@ impl AppState {
         self.resumable = snapshot.resumable;
         self.subsession = snapshot.subsession.clone();
         self.subsessions = snapshot.subsessions.clone();
+        self.tasks = snapshot.tasks.clone();
+        super::task_modal::sort_tasks(&mut self.tasks);
         self.read_only = super::subsessions::compute_read_only(
             snapshot.status,
             snapshot.subsession.as_ref(),

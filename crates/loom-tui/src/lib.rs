@@ -44,11 +44,12 @@ pub use action::Action;
 pub use app::{
     ARTIFACT_PREVIEW_BYTES, Activity, AppState, ApprovalChoice, ArtifactModalState, AttachmentChip,
     BoardModalMode, BoardModalState, CloseTabChoice, DEFAULT_BOARD_MEMBER_ID,
-    DEFAULT_BOARD_READ_LIMIT, Effect, ExtensionUiControlState, ForkChoice, Modal, ModalStack,
-    OpenedSession, PickerMode, ProfileAction, QUIT_ARM_TIMEOUT, RpcOutcome, SUBAGENT_HISTORY_LIMIT,
-    SessionTarget, SidePanelStatus, SubagentSidePanel, SubsessionListItem, SubsessionsModalMode,
-    SubsessionsModalState, TabBarState, TabSummary, controls_from_document, extension_ui_prompt,
-    extension_ui_values, filter_models, filter_sessions, is_child_approval,
+    DEFAULT_BOARD_READ_LIMIT, Effect, ExtensionUiControlState, ForkChoice, InspectorTab, Modal,
+    ModalStack, OpenedSession, PickerMode, ProfileAction, QUIT_ARM_TIMEOUT, RpcOutcome,
+    SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus, SubagentSidePanel, SubsessionListItem,
+    SubsessionsModalMode, SubsessionsModalState, TabBarState, TabSummary, TasksTabState,
+    controls_from_document, extension_ui_prompt, extension_ui_values, filter_models,
+    filter_sessions, is_child_approval,
 };
 pub use diff::{
     DiffLayout, DiffRenderOptions, SPLIT_AUTO_MIN_WIDTH, SPLIT_FORCE_MIN_WIDTH, render_file_diff,

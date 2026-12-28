@@ -119,6 +119,33 @@ impl AppState {
         }]
     }
 
+    /// Open (or toggle when `toggle_if_same` is true) the read-only side panel
+    /// for an explicit child session id.
+    pub(crate) fn open_side_panel_for(
+        &mut self,
+        session_id: String,
+        toggle_if_same: bool,
+    ) -> Vec<Effect> {
+        if let Some(panel) = self.side_panel.as_ref()
+            && panel.session_id == session_id
+        {
+            if toggle_if_same {
+                self.side_panel = None;
+            }
+            return Vec::new();
+        }
+        let load_id = self.allocate_side_panel_load_id();
+        let mut panel = SubagentSidePanel::loading_with_id(session_id.clone(), load_id);
+        panel
+            .transcript
+            .set_tool_renderers(self.transcript.tool_renderers().clone());
+        self.side_panel = Some(panel);
+        vec![Effect::LoadSubagentHistory {
+            session_id,
+            load_id,
+        }]
+    }
+
     /// Close the side panel if one is open, leaving parent state untouched.
     pub fn close_side_panel(&mut self) -> bool {
         self.side_panel.take().is_some()

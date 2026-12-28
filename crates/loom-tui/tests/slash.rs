@@ -15,7 +15,8 @@ fn builtin_commands_are_unique_ordered_and_described() {
     assert_eq!(
         names(&commands),
         [
-            "display", "keymap", "vim", "verbose", "reveal", "diff", "dequeue", "help", "quit"
+            "display", "keymap", "vim", "verbose", "reveal", "diff", "dequeue", "tasks", "help",
+            "quit"
         ]
     );
     let mut sorted = names(&commands);

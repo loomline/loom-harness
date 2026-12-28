@@ -28,6 +28,7 @@ pub(crate) mod side_panel;
 mod subsession_modal;
 pub(crate) mod subsessions;
 mod tab_bar;
+mod task_modal;
 mod tree;
 mod ui_descriptors;
 mod welcome;

@@ -98,7 +98,32 @@ impl AppState {
         };
         match outcome {
             ModalKeyOutcome::None => DispatchOutcome::Handled(Vec::new()),
-            ModalKeyOutcome::Effect(effect) => DispatchOutcome::Handled(vec![effect]),
+            ModalKeyOutcome::Effect(effect) => match effect {
+                Effect::ToggleSidePanel(target) => {
+                    DispatchOutcome::Handled(self.open_side_panel_for(target, true))
+                }
+                Effect::OpenSidePanel(target) => {
+                    DispatchOutcome::Handled(self.open_side_panel_for(target, false))
+                }
+                Effect::DismissSubsession(target) => {
+                    self.dismiss_subsession(&target);
+                    DispatchOutcome::Handled(Vec::new())
+                }
+                other => DispatchOutcome::Handled(vec![other]),
+            },
+            ModalKeyOutcome::Minimize => {
+                if let Some(modal) = self.modals.pop() {
+                    if let Some(interaction) = modal.interaction() {
+                        self.record_child_pending_approval(interaction);
+                        self.status_hint = Some(
+                            "approval minimized — press a in agent strip to review".to_string(),
+                        );
+                    }
+                    self.cleanup_closed_modal(&modal);
+                    self.advance_interaction_queue();
+                }
+                DispatchOutcome::Handled(Vec::new())
+            }
             ModalKeyOutcome::Close => {
                 if let Some(modal) = self.modals.pop() {
                     self.cleanup_closed_modal(&modal);
@@ -451,6 +476,7 @@ impl AppState {
             Action::PromoteSidePanel => self.promote_side_panel(),
             Action::JumpPendingApproval => self.jump_pending_approval(None),
             Action::ToggleAgentStrip => self.toggle_or_focus_agent_strip(),
+            Action::OpenTasks => self.open_tasks_modal(),
             Action::Cancel => {
                 if self.close_side_panel() {
                     Vec::new()
@@ -712,6 +738,40 @@ impl AppState {
             KeyCode::Enter if key.modifiers == KeyModifiers::NONE => {
                 let selected = self.agent_strip.selected;
                 DispatchOutcome::Handled(self.activate_agent_strip_index(selected))
+            }
+            KeyCode::Char(ch) if key.modifiers == KeyModifiers::NONE => {
+                let entry = &entries[self.agent_strip.selected];
+                match ch.to_ascii_lowercase() {
+                    'x' if !entry.is_main
+                        && matches!(
+                            entry.state,
+                            Some(loom_app_client::SubsessionState::Running)
+                        ) =>
+                    {
+                        DispatchOutcome::Handled(vec![Effect::CancelSession(
+                            entry.session_id.clone(),
+                        )])
+                    }
+                    'a' => {
+                        let target = (!entry.is_main).then_some(entry.session_id.as_str());
+                        self.agent_strip.unfocus();
+                        DispatchOutcome::Handled(self.jump_pending_approval(target))
+                    }
+                    'p' if !entry.is_main => DispatchOutcome::Handled(
+                        self.open_side_panel_for(entry.session_id.clone(), true),
+                    ),
+                    'd' if !entry.is_main
+                        && !matches!(
+                            entry.state,
+                            Some(loom_app_client::SubsessionState::Running)
+                        )
+                        && entry.pending_approvals == 0 =>
+                    {
+                        self.dismiss_subsession(&entry.session_id);
+                        DispatchOutcome::Handled(Vec::new())
+                    }
+                    _ => DispatchOutcome::Declined,
+                }
             }
             _ => DispatchOutcome::Declined,
         }

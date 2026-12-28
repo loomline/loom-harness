@@ -75,6 +75,7 @@ mod side_panel;
 mod state;
 mod subsession_modal;
 mod subsessions;
+mod task_modal;
 mod tree;
 mod ui_descriptors;
 mod update;
@@ -110,4 +111,8 @@ pub use subsession_modal::{
     ProfileAction, SubsessionListItem, SubsessionsModalMode, SubsessionsModalState,
 };
 pub use subsessions::is_child_approval;
+pub use task_modal::{
+    InspectorTab, TasksTabState, sort_tasks, task_can_send_input, task_can_stop, task_is_running,
+    upsert_task,
+};
 pub(crate) use tree::{TreeRow, flatten_tree};

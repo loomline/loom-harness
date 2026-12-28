@@ -6,9 +6,9 @@
 //! viewing a child tab) followed by tracked subsessions and any child sessions
 //! with pending approvals not yet described by `SubsessionUpdated`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
-use loom_app_client::SubsessionState;
+use loom_app_client::{SubsessionDescriptor, SubsessionState};
 
 use super::effects::{Effect, SessionTarget};
 use super::state::AppState;
@@ -25,6 +25,11 @@ pub struct AgentStripEntry {
     pub state: Option<SubsessionState>,
     pub pending_approvals: usize,
     pub color: Option<String>,
+    pub depth: usize,
+    pub duration_ms: Option<u64>,
+    pub started_at_ms: Option<u64>,
+    pub last_activity_at_ms: Option<u64>,
+    pub current_activity: Option<String>,
 }
 
 /// Interactive focus, selection, scroll, and last-rendered hit rect for the
@@ -99,9 +104,78 @@ impl AgentStripState {
     }
 }
 
+fn subsession_visible_in_strip(state: &AppState, desc: &SubsessionDescriptor) -> bool {
+    if !state.dismissed_subsessions.contains(&desc.child_session_id) {
+        return true;
+    }
+    matches!(desc.state, SubsessionState::Running)
+        || state.child_pending_approvals_for(&desc.child_session_id) > 0
+        || desc.pending_approvals > 0
+}
+
+fn order_strip_descriptors<'a>(
+    descriptors: &[&'a SubsessionDescriptor],
+) -> Vec<(usize, &'a SubsessionDescriptor)> {
+    let ids: HashSet<&str> = descriptors
+        .iter()
+        .map(|d| d.child_session_id.as_str())
+        .collect();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut out = Vec::with_capacity(descriptors.len());
+
+    fn visit<'a>(
+        desc: &'a SubsessionDescriptor,
+        tree_depth: usize,
+        descriptors: &[&'a SubsessionDescriptor],
+        visited: &mut HashSet<&'a str>,
+        out: &mut Vec<(usize, &'a SubsessionDescriptor)>,
+    ) {
+        if !visited.insert(desc.child_session_id.as_str()) {
+            return;
+        }
+        let depth = desc.depth.unwrap_or(0).max(tree_depth);
+        out.push((depth, desc));
+        for child in descriptors {
+            if child.parent_session_id == desc.child_session_id {
+                visit(child, depth + 1, descriptors, visited, out);
+            }
+        }
+    }
+
+    for desc in descriptors {
+        let has_parent = desc.parent_session_id != desc.child_session_id
+            && ids.contains(desc.parent_session_id.as_str());
+        if !has_parent {
+            visit(
+                desc,
+                desc.depth.unwrap_or(0),
+                descriptors,
+                &mut visited,
+                &mut out,
+            );
+        }
+    }
+    for desc in descriptors {
+        if !visited.contains(desc.child_session_id.as_str()) {
+            visit(
+                desc,
+                desc.depth.unwrap_or(0),
+                descriptors,
+                &mut visited,
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
 /// True when the bottom vertical agent strip should be shown for `state`.
 pub fn agent_strip_visible(state: &AppState) -> bool {
-    !state.subsessions.is_empty() || !state.child_pending_approvals.is_empty()
+    !state.child_pending_approvals.is_empty()
+        || state
+            .subsessions
+            .iter()
+            .any(|desc| subsession_visible_in_strip(state, desc))
 }
 
 /// Ordered list of rows for the bottom vertical agent strip.
@@ -125,9 +199,19 @@ pub fn agent_strip_entries(state: &AppState) -> Vec<AgentStripEntry> {
         state: None,
         pending_approvals: 0,
         color: None,
+        depth: 0,
+        duration_ms: None,
+        started_at_ms: None,
+        last_activity_at_ms: None,
+        current_activity: None,
     });
 
-    for desc in &state.subsessions {
+    let visible: Vec<&SubsessionDescriptor> = state
+        .subsessions
+        .iter()
+        .filter(|desc| subsession_visible_in_strip(state, desc))
+        .collect();
+    for (depth, desc) in order_strip_descriptors(&visible) {
         if !seen.insert(desc.child_session_id.clone()) {
             continue;
         }
@@ -146,6 +230,11 @@ pub fn agent_strip_entries(state: &AppState) -> Vec<AgentStripEntry> {
             state: Some(desc.state),
             pending_approvals: pending,
             color: desc.color.clone(),
+            depth,
+            duration_ms: desc.duration_ms,
+            started_at_ms: desc.started_at_ms,
+            last_activity_at_ms: desc.last_activity_at_ms,
+            current_activity: desc.current_activity.clone(),
         });
     }
 
@@ -169,6 +258,11 @@ pub fn agent_strip_entries(state: &AppState) -> Vec<AgentStripEntry> {
             state: Some(SubsessionState::Running),
             pending_approvals: state.child_pending_approvals_for(child_id),
             color: None,
+            depth: 0,
+            duration_ms: None,
+            started_at_ms: None,
+            last_activity_at_ms: None,
+            current_activity: None,
         });
     }
 

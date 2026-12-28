@@ -1,12 +1,13 @@
 //! Application state shared by the TUI renderer and the event loop.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use loom_app_client::{
     ActiveBackgroundWork, ActiveTurn, CommandInfo, ContextUsage, ExtensionStateSnapshot,
     ExtensionStateStatus, ModelSummary, PendingInteraction, PendingInteractions,
     ServerCapabilities, SessionCursor, SessionInfo, SessionStatus, SessionUsageSummary, Snapshot,
-    SubsessionDescriptor, ThemeDescriptor, UiDescriptor, UiRenderDescriptor, UiRenderKind,
+    SubsessionDescriptor, TaskDescriptor, ThemeDescriptor, UiDescriptor, UiRenderDescriptor,
+    UiRenderKind,
 };
 use loom_app_client::{ContentBlock, Message, Role};
 
@@ -125,6 +126,10 @@ pub struct AppState {
     pub subsession: Option<SubsessionDescriptor>,
     /// Live or tracked child subsessions owned by this session.
     pub subsessions: Vec<SubsessionDescriptor>,
+    /// Detached background tasks sorted with running tasks first.
+    pub tasks: Vec<TaskDescriptor>,
+    /// Finished child session ids hidden from the bottom agent strip.
+    pub dismissed_subsessions: HashSet<String>,
     /// When true, prompt submission is disabled while scrolling, search,
     /// selection/copy, and tab switching stay enabled.
     pub read_only: bool,
@@ -320,6 +325,12 @@ impl AppState {
             resumable: snapshot.resumable,
             subsession: snapshot.subsession.clone(),
             subsessions: snapshot.subsessions.clone(),
+            tasks: {
+                let mut tasks = snapshot.tasks.clone();
+                super::task_modal::sort_tasks(&mut tasks);
+                tasks
+            },
+            dismissed_subsessions: HashSet::new(),
             read_only,
             child_pending_approvals: BTreeMap::new(),
             agent_strip: super::agent_strip::AgentStripState::default(),

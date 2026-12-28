@@ -54,6 +54,8 @@ pub enum Action {
     JumpPendingApproval,
     /// Focus the bottom vertical agent strip (or open subsessions modal when empty).
     ToggleAgentStrip,
+    /// Open the inspector directly on the background tasks tab.
+    OpenTasks,
     /// Suspend the TUI and hand control back to the shell.
     Suspend,
     /// Toggle composer-local Vim modal editing.
@@ -141,6 +143,7 @@ impl Action {
         Self::PromoteSidePanel,
         Self::JumpPendingApproval,
         Self::ToggleAgentStrip,
+        Self::OpenTasks,
         Self::Suspend,
         Self::ToggleVim,
         Self::OpenExternalEditor,
@@ -197,6 +200,7 @@ impl Action {
             Self::PromoteSidePanel => "promote_side_panel",
             Self::JumpPendingApproval => "jump_pending_approval",
             Self::ToggleAgentStrip => "toggle_agent_strip",
+            Self::OpenTasks => "open_tasks",
             Self::Suspend => "suspend",
             Self::ToggleVim => "toggle_vim",
             Self::OpenExternalEditor => "open_external_editor",

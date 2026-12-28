@@ -362,6 +362,8 @@ fn wrap_text_line(text: &str, width: usize, style: Style) -> Vec<Line<'static>> 
 const HINTS_APPROVAL: &str =
     "y approve · a always · n deny · f note · ←/→ · ↑/↓ scroll · Enter/Esc";
 const HINTS_APPROVAL_NO_ALWAYS: &str = "y approve · n deny · f note · ←/→ · ↑/↓ scroll · Enter/Esc";
+const HINTS_APPROVAL_CHILD: &str =
+    "y approve · p panel · m minimize · n deny · f note · ↑/↓ scroll · Enter/Esc";
 const HINTS_APPROVAL_GUARD: &str = "wait 1s before confirming · n/Esc deny · ↑/↓ scroll";
 const HINTS_APPROVAL_FEEDBACK: &str = "Enter deny with feedback · Esc back";
 const HINTS_INFO: &str = "↑/↓ PgUp/PgDn scroll · Esc/Enter close";
@@ -473,6 +475,8 @@ fn approval_view(
         HINTS_APPROVAL_FEEDBACK
     } else if guard_active {
         HINTS_APPROVAL_GUARD
+    } else if child_approval {
+        HINTS_APPROVAL_CHILD
     } else if !allow_always {
         HINTS_APPROVAL_NO_ALWAYS
     } else {
