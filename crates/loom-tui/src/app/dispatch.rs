@@ -412,6 +412,17 @@ impl AppState {
             }
             Action::Submit => self.submit(false),
             Action::FollowUp => self.submit(true),
+            Action::Newline => {
+                if self.vim.enabled() && self.vim.mode() == VimMode::Insert {
+                    let (vim, composer) = (&mut self.vim, &mut self.composer);
+                    vim.insert_newline(composer.editor_mut());
+                } else {
+                    self.composer.newline();
+                    self.vim.note_non_vim_edit(self.composer.editor_mut());
+                }
+                self.sync_palette();
+                self.sync_mentions()
+            }
             Action::ScrollUp => {
                 let rows = self.page_rows();
                 if self.side_panel_visible() {

@@ -550,6 +550,7 @@ impl Transcript {
     /// Scroll to the bottom, resume follow mode, and clear the unseen marker.
     pub fn scroll_bottom(&mut self) {
         self.follow = true;
+        self.pending_scroll = None;
         self.top = self.viewport.total.saturating_sub(self.viewport.height);
         self.unseen_output = false;
     }

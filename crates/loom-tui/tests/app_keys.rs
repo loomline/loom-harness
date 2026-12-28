@@ -61,6 +61,89 @@ fn typing_and_enter_submits_prompt() {
 }
 
 #[test]
+fn shift_enter_and_ctrl_j_insert_newline_without_submitting() {
+    let mut state = new_state();
+    assert!(!state.vim.enabled());
+
+    type_text(&mut state, "line one");
+    let shift_enter = KeyStroke::new(KeyCode::Enter, KeyModifiers::SHIFT);
+    assert!(press(&mut state, shift_enter).is_empty());
+    assert_eq!(state.composer.expanded_text(), "line one\n");
+
+    type_text(&mut state, "line two");
+    assert!(press(&mut state, ctrl('j')).is_empty());
+    assert_eq!(state.composer.expanded_text(), "line one\nline two\n");
+
+    type_text(&mut state, "line three");
+    let effects = press(&mut state, key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Prompt {
+            content,
+            behavior: StreamingBehavior::FollowUp,
+            ..
+        }] if content == &[PromptContent::Text {
+            text: "line one\nline two\nline three".to_string()
+        }]
+    ));
+    assert!(state.composer.is_empty());
+}
+
+#[test]
+fn shift_enter_and_ctrl_j_work_in_vim_insert_mode() {
+    let mut state = new_state();
+    state.vim.toggle();
+    press(&mut state, ch('i'));
+    type_text(&mut state, "a");
+    assert!(
+        press(
+            &mut state,
+            KeyStroke::new(KeyCode::Enter, KeyModifiers::SHIFT)
+        )
+        .is_empty()
+    );
+    type_text(&mut state, "b");
+    assert!(press(&mut state, ctrl('j')).is_empty());
+    type_text(&mut state, "c");
+    assert_eq!(state.composer.expanded_text(), "a\nb\nc");
+    assert_eq!(state.vim.mode(), loom_tui::VimMode::Insert);
+}
+
+#[test]
+fn submit_scrolls_transcript_to_bottom_and_clears_unseen_output() {
+    let mut state = long_state();
+    let _ = render(&mut state);
+    assert!(state.transcript.is_following());
+
+    // Scroll up and mark output unseen.
+    press(&mut state, key(KeyCode::PageUp));
+    assert!(!state.transcript.is_following());
+    state
+        .transcript
+        .push_notice("later notice", loom_tui::NoticeLevel::Dim);
+    assert!(state.transcript.has_unseen_output());
+
+    // Queue a pending scroll target (as search match selection does) before submit.
+    let first_cell_id = state.transcript.cells()[0].id();
+    state.transcript.scroll_to_cell(first_cell_id);
+    assert!(!state.transcript.is_following());
+
+    // Submitting a prompt must snap back to the tail and drop any pending scroll.
+    let effects = submit_text(&mut state, "new prompt");
+    assert!(matches!(effects.as_slice(), [Effect::Prompt { .. }]));
+    assert!(state.transcript.is_following());
+    assert!(!state.transcript.has_unseen_output());
+
+    let _ = render(&mut state);
+    assert!(state.transcript.is_following());
+    let expected_top = state
+        .transcript
+        .viewport_total()
+        .saturating_sub(state.transcript.viewport_height());
+    assert_eq!(state.transcript.viewport_offset(), expected_top);
+}
+
+#[test]
 fn enter_steers_while_running_and_alt_enter_follows_up() {
     let mut state = new_state();
     state.running = true;
@@ -200,6 +283,11 @@ fn help_key_opens_info_modal() {
             assert!(body.contains("/model"));
             assert!(body.contains("/sessions"));
             assert!(body.contains("Keybindings"));
+            assert!(
+                body.lines()
+                    .any(|line| line.contains("Shift+Enter") && line.contains("Ctrl+J")),
+                "help should document newline bindings: {body}"
+            );
         }
         other => panic!("expected help modal, got {other:?}"),
     }

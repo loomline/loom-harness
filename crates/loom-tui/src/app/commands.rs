@@ -53,6 +53,7 @@ impl AppState {
             if outcome.output.trim().is_empty() {
                 return Vec::new();
             }
+            self.transcript.scroll_bottom();
             let behavior = self.streaming_behavior(false, self.running);
             let prompt_id = self.allocate_prompt_id();
             self.pending_prompts.insert(
@@ -173,6 +174,7 @@ impl AppState {
         self.composer.set_text("");
         self.vim.after_submit();
         self.palette.reset();
+        self.transcript.scroll_bottom();
         let mut effects = search_effects;
         effects.push(Effect::Prompt {
             prompt_id,
@@ -737,6 +739,7 @@ fn help_text(keymap: &KeyMap, commands: &[SlashCommand]) -> String {
             "Submit prompt (steer while a turn is running)",
         ),
         (Action::FollowUp, "Queue follow-up while a turn is running"),
+        (Action::Newline, "Insert newline in composer"),
         (Action::Cancel, "Cancel the active turn or close a dialog"),
         (Action::ClearOrQuit, "Clear input; press twice to quit"),
         (Action::Quit, "Quit"),

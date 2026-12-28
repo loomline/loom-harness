@@ -800,6 +800,38 @@ fn composer_is_cleared_after_each_command() {
 }
 
 #[test]
+fn submit_to_model_command_output_scrolls_transcript_to_bottom() {
+    let mut messages = Vec::new();
+    for i in 0..40 {
+        messages.push(entry(
+            &format!("u{i}"),
+            assistant_message(&format!("assistant message {i}")),
+        ));
+    }
+    let mut state = state_with(&snapshot_with(messages));
+    let _ = render(&mut state);
+    press(&mut state, key(KeyCode::PageUp));
+    assert!(!state.transcript.is_following());
+    state
+        .transcript
+        .push_notice("unseen", loom_tui::NoticeLevel::Dim);
+    assert!(state.transcript.has_unseen_output());
+
+    let effects = state.apply_rpc(loom_tui::RpcOutcome::CommandRun {
+        session_id: SESSION.to_string(),
+        name: "expand".to_string(),
+        result: Ok(loom_app_client::CommandRunResult {
+            command: None,
+            output: "expanded prompt".to_string(),
+            output_action: loom_app_client::CommandOutputAction::SubmitToModel,
+        }),
+    });
+    assert!(matches!(effects.as_slice(), [Effect::Prompt { .. }]));
+    assert!(state.transcript.is_following());
+    assert!(!state.transcript.has_unseen_output());
+}
+
+#[test]
 fn thinking_picker_options_fall_back_to_session_metadata() {
     let mut state = new_state();
     state.set_commands(vec![action_command(

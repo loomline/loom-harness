@@ -12,6 +12,8 @@ pub enum Action {
     Submit,
     /// Queue a follow-up message while an agent turn is active.
     FollowUp,
+    /// Insert a newline in the composer without submitting.
+    Newline,
     /// Cancel the active turn or dismiss a transient overlay.
     Cancel,
     /// Clear composer input, or quit when the composer is empty.
@@ -114,6 +116,7 @@ impl Action {
     pub const ALL: &'static [Action] = &[
         Self::Submit,
         Self::FollowUp,
+        Self::Newline,
         Self::Cancel,
         Self::ClearOrQuit,
         Self::Quit,
@@ -167,6 +170,7 @@ impl Action {
         match self {
             Self::Submit => "submit",
             Self::FollowUp => "follow_up",
+            Self::Newline => "newline",
             Self::Cancel => "cancel",
             Self::ClearOrQuit => "clear_or_quit",
             Self::Quit => "quit",

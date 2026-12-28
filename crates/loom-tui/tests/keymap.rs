@@ -100,6 +100,14 @@ fn default_bindings_match_legacy_default_action() {
         keymap.resolve(&contexts, KeyStroke::new(KeyCode::F(4), KeyModifiers::NONE)),
         Some(Action::CopySelection)
     );
+    assert_eq!(
+        keymap.resolve(
+            &contexts,
+            KeyStroke::new(KeyCode::Enter, KeyModifiers::SHIFT)
+        ),
+        Some(Action::Newline)
+    );
+    assert_eq!(keymap.resolve(&contexts, ctrl('j')), Some(Action::Newline));
 }
 
 #[test]

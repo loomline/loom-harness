@@ -672,6 +672,16 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         ),
         KeyBinding::action(
             Context::Composer,
+            KeyStroke::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            Action::Newline,
+        ),
+        KeyBinding::action(
+            Context::Composer,
+            KeyStroke::new(KeyCode::Char('j'), ctrl),
+            Action::Newline,
+        ),
+        KeyBinding::action(
+            Context::Composer,
             KeyStroke::new(KeyCode::Up, none),
             Action::HistoryPrev,
         ),

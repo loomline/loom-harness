@@ -620,6 +620,48 @@ fn resizing_viewport_clamps_without_jumping_to_tail() {
 }
 
 #[test]
+fn resizing_viewport_while_following_stays_pinned_to_bottom() {
+    let theme = Theme::dark();
+    let options = RenderOptions::default();
+    let mut transcript = Transcript::new();
+    for i in 0..12 {
+        user_prompt(
+            &mut transcript,
+            &format!("u{i}"),
+            Message::user(format!(
+                "message {i} with enough words to rewrap across narrow widths"
+            )),
+        );
+    }
+
+    let lines = transcript.render_visible(80, 6, &theme, options);
+    assert!(transcript.is_following());
+    assert_eq!(
+        transcript.viewport_offset(),
+        transcript.viewport_total().saturating_sub(6)
+    );
+    assert!(lines_to_text(&lines).contains("message 11"));
+
+    // Narrower and shorter viewport increases wrapped line count.
+    let lines = transcript.render_visible(20, 4, &theme, options);
+    assert!(transcript.is_following());
+    assert_eq!(
+        transcript.viewport_offset(),
+        transcript.viewport_total().saturating_sub(4)
+    );
+    assert!(lines_to_text(&lines).contains("widths"));
+
+    // Wider and taller viewport decreases wrapped line count.
+    let lines = transcript.render_visible(100, 10, &theme, options);
+    assert!(transcript.is_following());
+    assert_eq!(
+        transcript.viewport_offset(),
+        transcript.viewport_total().saturating_sub(10)
+    );
+    assert!(lines_to_text(&lines).contains("message 11"));
+}
+
+#[test]
 fn cached_cells_are_not_rerendered_until_mutated() {
     let theme = Theme::dark();
     let options = RenderOptions::default();
