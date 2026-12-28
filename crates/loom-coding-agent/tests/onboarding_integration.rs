@@ -1,0 +1,415 @@
+//! Integration tests for onboarding, `CustomOpenAi` config round-trip,
+//! `CredentialsFileApiKeyStore` wiring, zero-credential app-server startup,
+//! and `/setup` live hot-apply.
+
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use async_trait::async_trait;
+use loom_app_server::{ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest, serve};
+use loom_coding_agent::config::{
+    CREDENTIALS_FILE_NAME, CUSTOM_API_KEY_ENV, Config, CredentialsFile, CredentialsFileApiKeyStore,
+    OnboardingProviderPreset, OnboardingState, STATE_FILE_NAME, apply_provider_selection_to_config,
+    build_catalog, build_provider, resolve_model_with_env,
+};
+use loom_coding_agent::frontend::app_server::app_server_components;
+use loom_coding_agent::session::{CodingSession, SessionOptions, SessionServices};
+use loom_core::{AgentEndReason, AgentEvent, CancellationToken, LoomError};
+use loom_providers::{ApiKeyStore, ChainedApiKeyStore, EnvApiKeyStore};
+use loom_ui_contract::{ExtensionUiAction, ExtensionUiResponse, UiDocument, UiNode};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvGuard {
+    _lock: MutexGuard<'static, ()>,
+    saved: Vec<(&'static str, Option<OsString>)>,
+}
+
+impl EnvGuard {
+    fn new() -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        Self {
+            _lock: lock,
+            saved: Vec::new(),
+        }
+    }
+
+    fn set(&mut self, key: &'static str, value: impl AsRef<std::ffi::OsStr>) {
+        self.saved.push((key, std::env::var_os(key)));
+        // SAFETY: every test in this binary serializes env access via `ENV_LOCK`.
+        unsafe { std::env::set_var(key, value) };
+    }
+
+    fn remove(&mut self, key: &'static str) {
+        self.saved.push((key, std::env::var_os(key)));
+        // SAFETY: every test in this binary serializes env access via `ENV_LOCK`.
+        unsafe { std::env::remove_var(key) };
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, previous) in self.saved.drain(..).rev() {
+            // SAFETY: every test in this binary serializes env access via `ENV_LOCK`.
+            unsafe {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+struct ScriptedUiBroker {
+    responses: Mutex<VecDeque<ExtensionUiResponse>>,
+    shown: Mutex<Vec<UiDocument>>,
+}
+
+impl ScriptedUiBroker {
+    fn new(responses: Vec<ExtensionUiResponse>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            shown: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn shown_docs(&self) -> Vec<UiDocument> {
+        self.shown.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[async_trait]
+impl ExtensionUiBroker for ScriptedUiBroker {
+    async fn show(&self, request: ExtensionUiRequest) -> Result<ExtensionUiHandle, LoomError> {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let id = format!("req-{}", shown.len() + 1);
+        shown.push(request.document);
+        Ok(ExtensionUiHandle {
+            request_id: id,
+            session_id: request.session_id,
+            extension: request.extension,
+            generation: request.generation,
+        })
+    }
+
+    async fn update(
+        &self,
+        _handle: &ExtensionUiHandle,
+        _document: UiDocument,
+    ) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn close(
+        &self,
+        _handle: &ExtensionUiHandle,
+        _reason: Option<String>,
+    ) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn wait(&self, _handle: &ExtensionUiHandle) -> Result<ExtensionUiResponse, LoomError> {
+        self.responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .ok_or_else(|| LoomError::config("no scripted UI response remaining"))
+    }
+}
+
+async fn spawn_ok_openai_stub(max_requests: usize) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        for _ in 0..max_requests {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut reader = BufReader::new(&mut stream);
+            let mut content_length = 0usize;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_length > 0 {
+                let mut body = vec![0u8; content_length];
+                let _ = reader.read_exact(&mut body).await;
+            }
+            let sse = concat!(
+                "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.flush().await;
+        }
+    });
+    (format!("http://{addr}/v1"), handle)
+}
+
+#[test]
+fn env_takes_precedence_over_credentials_file_and_file_reloads_live() {
+    let dir = tempdir().unwrap();
+    let config_dir = dir.path().join("cfg");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let creds_path = config_dir.join(CREDENTIALS_FILE_NAME);
+    let mut env = EnvGuard::new();
+    env.set("OPENAI_API_KEY", "env-openai-key");
+    env.remove(CUSTOM_API_KEY_ENV);
+
+    let mut creds = CredentialsFile::default();
+    creds.set_api_key("openai", "file-openai-key");
+    creds.save_to(&creds_path).unwrap();
+
+    let chained = ChainedApiKeyStore::new([
+        Arc::new(EnvApiKeyStore::new()) as Arc<dyn ApiKeyStore>,
+        Arc::new(CredentialsFileApiKeyStore::new(&creds_path)),
+    ]);
+    assert_eq!(
+        chained.get("OPENAI_API_KEY").as_deref(),
+        Some("env-openai-key")
+    );
+    assert_eq!(chained.get(CUSTOM_API_KEY_ENV), None);
+
+    // Updating credentials.toml on disk is picked up immediately by SessionServices.
+    let services = SessionServices::new(
+        dir.path().join("ws"),
+        SessionOptions::new().with_config_dir(&config_dir),
+    );
+    assert_eq!(services.api_key_store().get(CUSTOM_API_KEY_ENV), None);
+    creds.set_api_key("custom", "file-custom-key");
+    creds.save_to(&creds_path).unwrap();
+    assert_eq!(
+        services.api_key_store().get(CUSTOM_API_KEY_ENV).as_deref(),
+        Some("file-custom-key")
+    );
+    assert_eq!(
+        services.api_key_store().get("OPENAI_API_KEY").as_deref(),
+        Some("env-openai-key")
+    );
+}
+
+#[test]
+fn custom_openai_selection_round_trips_through_config_load_and_build_provider() {
+    let dir = tempdir().unwrap();
+    let config_dir = dir.path().join("cfg");
+    let config_path = config_dir.join("config.toml");
+    let creds_path = config_dir.join(CREDENTIALS_FILE_NAME);
+
+    apply_provider_selection_to_config(
+        &config_path,
+        OnboardingProviderPreset::CustomOpenAi,
+        "deepseek-chat",
+        Some("https://api.example.com/v1"),
+        Some(64_000),
+    )
+    .unwrap();
+
+    let mut creds = CredentialsFile::default();
+    creds.set_api_key("custom", "sk-custom-roundtrip");
+    creds.save_to(&creds_path).unwrap();
+
+    let loaded = Config::load_paths(None, Some(&config_path)).expect("config should load");
+    assert_eq!(loaded.provider.as_deref(), Some("custom"));
+    assert_eq!(loaded.model.as_deref(), Some("deepseek-chat"));
+    assert!(loaded.base_url.is_none());
+    let custom = loaded.providers.get("custom").expect("custom provider");
+    assert_eq!(custom.kind, "openai-compatible");
+    assert_eq!(
+        custom.base_url.as_deref(),
+        Some("https://api.example.com/v1")
+    );
+    assert_eq!(custom.api_key_env.as_deref(), Some(CUSTOM_API_KEY_ENV));
+
+    let catalog = build_catalog(&loaded);
+    let resolved = resolve_model_with_env(&loaded, &catalog, &|_| None).unwrap();
+    assert_eq!(resolved.provider, "custom");
+    assert_eq!(resolved.model, "deepseek-chat");
+    assert_eq!(
+        resolved.info.effective_capabilities().context_window,
+        64_000
+    );
+
+    let key_store = CredentialsFileApiKeyStore::new(&creds_path);
+    let provider = build_provider(
+        &loaded,
+        &resolved,
+        loom_runtime::ProviderBuildRequest::from_keys(&key_store),
+    )
+    .expect("custom provider should build using credentials.toml");
+    assert_eq!(provider.name(), "custom");
+}
+
+#[tokio::test]
+async fn app_server_components_start_session_without_credentials() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let config_dir = home.join(".loom");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut env = EnvGuard::new();
+    env.set("HOME", &home);
+    env.set("LOOM_CONFIG_DIR", &config_dir);
+    env.remove("ANTHROPIC_API_KEY");
+    env.remove("OPENAI_API_KEY");
+    env.remove(CUSTOM_API_KEY_ENV);
+    env.remove("LOOM_MODEL");
+    env.remove("LOOM_PROVIDER");
+    env.remove("LOOM_BASE_URL");
+    env.set("NO_PROXY", "127.0.0.1,localhost");
+    env.set("no_proxy", "127.0.0.1,localhost");
+
+    let (server_config, factory) = app_server_components(ws, Config::default());
+    let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+    let (read, write) = tokio::io::split(server_io);
+    let server = tokio::spawn(async move { serve(read, write, server_config, factory).await });
+
+    let (client, events) = loom_app_client::connect_stream(
+        client_io,
+        loom_app_client::ClientConfig::new("test", "0.1.0").with_extension_ui(true),
+    )
+    .await
+    .unwrap();
+    client.initialize().await.unwrap();
+    let created = client
+        .session_create(None)
+        .await
+        .expect("zero-credential session/create should succeed");
+    assert!(!created.session_id.is_empty());
+
+    let status = client.session_load(&created.session_id).await.unwrap();
+    assert_eq!(status.snapshot.session_id, created.session_id);
+
+    drop(client);
+    drop(events);
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn setup_command_probes_persists_and_hot_applies_custom_provider() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let config_dir = home.join(".loom");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut env = EnvGuard::new();
+    env.set("HOME", &home);
+    env.set("LOOM_CONFIG_DIR", &config_dir);
+    env.remove("ANTHROPIC_API_KEY");
+    env.remove("OPENAI_API_KEY");
+    env.remove(CUSTOM_API_KEY_ENV);
+    env.remove("LOOM_MODEL");
+    env.remove("LOOM_PROVIDER");
+    env.remove("LOOM_BASE_URL");
+    env.set("NO_PROXY", "127.0.0.1,localhost");
+    env.set("no_proxy", "127.0.0.1,localhost");
+
+    let (stub_url, stub_handle) = spawn_ok_openai_stub(2).await;
+
+    let options = SessionOptions::new()
+        .with_config_dir(&config_dir)
+        .with_allow_unconfigured_provider(true)
+        .without_extensions();
+    let cfg = Config::default();
+    let catalog = build_catalog(&cfg);
+    let resolved = resolve_model_with_env(&cfg, &catalog, &|_| None).unwrap();
+    let mut session =
+        CodingSession::new_with_config_and_resolved_and_options(ws.clone(), cfg, resolved, options)
+            .expect("session starts with unconfigured provider");
+
+    let step1_values: BTreeMap<String, Value> = [(
+        "provider".to_string(),
+        json!(OnboardingProviderPreset::CustomOpenAi.label()),
+    )]
+    .into_iter()
+    .collect();
+    let step2_values: BTreeMap<String, Value> = [
+        ("base_url".to_string(), json!(stub_url)),
+        ("api_key".to_string(), json!("sk-hot-apply")),
+        ("model".to_string(), json!("custom-test-model")),
+        ("context_window".to_string(), json!("32000")),
+    ]
+    .into_iter()
+    .collect();
+    let broker = Arc::new(ScriptedUiBroker::new(vec![
+        ExtensionUiResponse {
+            action: ExtensionUiAction::Submitted,
+            values: step1_values,
+        },
+        ExtensionUiResponse {
+            action: ExtensionUiAction::Submitted,
+            values: step2_values,
+        },
+    ]));
+    session.set_extension_ui_broker(Some(broker.clone()));
+
+    let outcome = session.run_command_outcome("setup", "").await.unwrap();
+    assert!(
+        outcome.output.contains("applied live"),
+        "expected hot-apply confirmation, got: {}",
+        outcome.output
+    );
+    assert_eq!(session.provider_name(), "custom");
+    assert_eq!(session.model(), "custom-test-model");
+    assert_eq!(
+        session.info().effective_capabilities().context_window,
+        32_000
+    );
+
+    // Step 2 for CustomOpenAi includes context_window input.
+    let docs = broker.shown_docs();
+    assert_eq!(docs.len(), 2, "unexpected docs: {docs:?}");
+    let has_ctx_field = docs[1].body.iter().any(|node| match node {
+        UiNode::Form { fields, .. } => fields
+            .iter()
+            .any(|f| matches!(f, UiNode::Input { id, .. } if id == "context_window")),
+        _ => false,
+    });
+    assert!(
+        has_ctx_field,
+        "CustomOpenAi form should include context_window"
+    );
+
+    // Sending a prompt immediately works against the hot-applied provider without restarting.
+    let end_reason = session
+        .run_turn("hello", CancellationToken::new(), &mut |_: &AgentEvent| {})
+        .await
+        .expect("live turn after /setup should succeed");
+    assert_eq!(end_reason, AgentEndReason::Completed);
+    let _ = stub_handle.await;
+
+    // Config, credentials, and onboarding state were persisted to config_dir.
+    let saved_cfg = Config::load_paths(None, Some(&config_dir.join("config.toml"))).unwrap();
+    assert_eq!(saved_cfg.provider.as_deref(), Some("custom"));
+    assert_eq!(saved_cfg.model.as_deref(), Some("custom-test-model"));
+    let saved_creds = CredentialsFile::load_from(&config_dir.join(CREDENTIALS_FILE_NAME)).unwrap();
+    assert_eq!(saved_creds.api_key("custom"), Some("sk-hot-apply"));
+    let saved_state = OnboardingState::load_from(&config_dir.join(STATE_FILE_NAME)).unwrap();
+    assert!(saved_state.is_onboarding_complete());
+}

@@ -40,8 +40,20 @@ impl ModelProvider for CommandOnlyProvider {
     }
 }
 
+const MISSING_CREDENTIALS_HINT: &str =
+    "Run `loom setup` or set ANTHROPIC_API_KEY / OPENAI_API_KEY.";
+
 fn fail(error: impl std::fmt::Display) -> i32 {
     eprintln!("error: {error}");
+    1
+}
+
+fn fail_loom(error: LoomError) -> i32 {
+    if loom_runtime::is_missing_credentials_error(&error) {
+        eprintln!("error: {error}\n{MISSING_CREDENTIALS_HINT}");
+    } else {
+        eprintln!("error: {error}");
+    }
     1
 }
 
@@ -180,7 +192,7 @@ pub async fn run(args: Vec<String>) -> i32 {
     };
     let session = match session {
         Ok(session) => session,
-        Err(error) => return fail(error),
+        Err(error) => return fail_loom(error),
     };
 
     match repl::run_repl(session).await {

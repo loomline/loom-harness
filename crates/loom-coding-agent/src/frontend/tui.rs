@@ -163,6 +163,16 @@ pub async fn run_tui_frontend_with(mut launch: TuiLaunch) -> Result<(), LoomErro
         .with_welcome(crate::frontend::welcome::build_welcome_spec(&welcome_ctx))
         .with_tool_renderers(crate::frontend::tool_renderers::coding_tool_renderers())
         .with_item_renderers(crate::frontend::tool_renderers::coding_transcript_item_renderers());
+    if welcome_ctx.provider_configured {
+        if !onboarding_state.is_onboarding_complete() {
+            onboarding_state.mark_onboarding_complete();
+            if let Some(path) = state_path.as_deref() {
+                let _ = onboarding_state.save_to(path);
+            }
+        }
+    } else if !onboarding_state.is_onboarding_complete() {
+        options = options.with_initial_commands(vec!["/setup".to_string()]);
+    }
     if !initial_workspace.is_empty() {
         options = options.with_workspace(initial_workspace);
     }

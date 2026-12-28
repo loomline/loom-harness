@@ -184,6 +184,22 @@ impl AppState {
         effects
     }
 
+    /// Dispatch a slash command string programmatically without modifying
+    /// composer text or input history.
+    pub(crate) fn submit_command(&mut self, raw: &str) -> Vec<Effect> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        if let Some(invocation) = parse_slash(trimmed) {
+            return self.dispatch_slash(&invocation.name, &invocation.arguments);
+        }
+        let split = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let name = &trimmed[..split];
+        let arguments = trimmed[split..].trim();
+        self.dispatch_slash(name, arguments)
+    }
+
     pub(super) fn dispatch_slash(&mut self, original_name: &str, arguments: &str) -> Vec<Effect> {
         let name = original_name.to_ascii_lowercase();
         let is_local_name = matches!(

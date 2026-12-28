@@ -29,6 +29,13 @@ use super::compaction::{RuntimeCompactionHandler, latest_relevant_usage_and_delt
 use super::selection;
 
 impl RuntimeSession {
+    /// Name reported by the currently bound [`loom_core::ModelProvider`]
+    /// implementation (for example `"unconfigured"` when running without
+    /// credentials).
+    pub fn active_provider_name(&self) -> &str {
+        self.provider.name()
+    }
+
     /// Switch the active model, rebuild the agent, and persist a
     /// `ModelChange` entry when the resolved model or provider changed.
     pub fn switch_model(&mut self, model: &str) -> Result<(), LoomError> {
@@ -143,6 +150,122 @@ impl RuntimeSession {
         }
         if target_changed {
             self.request_projector.clear_epoch_anchor();
+        }
+        let _ = self.model_switch_slot.take();
+        Ok(())
+    }
+
+    /// Replace the active runtime configuration (provider, model, base URL,
+    /// provider definitions, and model overrides), rebuild catalog, provider,
+    /// and agent atomically with rollback on failure, and persist a
+    /// `ModelChange` entry when the model or provider changed.
+    pub fn apply_runtime_config(
+        &mut self,
+        mut new_config: crate::config::RuntimeConfig,
+    ) -> Result<(), LoomError> {
+        crate::catalog::validate_providers_with_factory(
+            &new_config,
+            self.services.provider_factory().as_ref(),
+        )?;
+        #[cfg(feature = "extensions")]
+        let ext_models = self
+            .composite_host
+            .as_ref()
+            .map(|host| {
+                crate::catalog::extension_catalog_models_from_contributions(&host.contributions())
+            })
+            .unwrap_or_default();
+        #[cfg(not(feature = "extensions"))]
+        let ext_models: Vec<loom_providers::ModelInfo> = Vec::new();
+        let new_catalog = crate::catalog::try_build_catalog_with_extensions(
+            &new_config,
+            self.services.base_model_catalog().clone(),
+            &ext_models,
+        )?;
+        let env_keys = self
+            .hook_config
+            .env_keys
+            .clone()
+            .unwrap_or_else(|| EnvKeys::new("", "", ""));
+        let api_key_store = self.services.api_key_store();
+        let env = |key: &str| {
+            if key.is_empty() {
+                None
+            } else {
+                api_key_store.get(key)
+            }
+        };
+        let fallback_model = self.resolved.model.clone();
+        let mut new_resolved = crate::catalog::resolve_model(
+            &new_config,
+            &new_catalog,
+            &env_keys,
+            &fallback_model,
+            &env,
+        )?;
+        new_resolved.params.thinking = resolved_thinking(&new_config)?;
+        selection::apply_selection_hooks_sync(
+            &self.hooks,
+            &new_catalog,
+            &mut new_config,
+            &mut new_resolved,
+            Some("apply_runtime_config".to_string()),
+            self.hook_config
+                .env_keys
+                .as_ref()
+                .map(|keys| keys.base_url.as_str()),
+            &env,
+        )?;
+        if let Some(validator) = &self.hook_config.model_config_validator {
+            validator.validate(&new_config, &new_catalog, &new_resolved)?;
+        }
+        let _ = new_config.validated_context_budget(&new_resolved.info)?;
+        let new_provider = match &self.provider_override {
+            Some(provider) => Arc::clone(provider),
+            None => select_provider(
+                &self.services,
+                &new_config,
+                &new_resolved,
+                #[cfg(feature = "extensions")]
+                self.composite_host.as_ref(),
+                &self.hook_config,
+            )?,
+        };
+        let target_changed = new_resolved.model != self.resolved.model
+            || new_resolved.provider != self.resolved.provider;
+        let provider_impl_changed = new_provider.name() != self.provider.name();
+        let previous_config = std::mem::replace(&mut self.config, new_config);
+        let previous_catalog = std::mem::replace(&mut self.catalog, new_catalog);
+        let previous_resolved = std::mem::replace(&mut self.resolved, new_resolved);
+        let previous_provider = std::mem::replace(&mut self.provider, new_provider);
+        if let Err(error) = self.rebuild_agent() {
+            self.config = previous_config;
+            self.catalog = previous_catalog;
+            self.resolved = previous_resolved;
+            self.provider = previous_provider;
+            self.refresh_extension_scope();
+            return Err(error);
+        }
+        if target_changed
+            && let Err(error) = self.store.append(
+                &self.session_id,
+                EntryKind::ModelChange {
+                    model: self.resolved.model.clone(),
+                    provider: Some(self.resolved.provider.clone()),
+                },
+            )
+        {
+            self.config = previous_config;
+            self.catalog = previous_catalog;
+            self.resolved = previous_resolved;
+            self.provider = previous_provider;
+            let _ = self.rebuild_agent();
+            self.refresh_extension_scope();
+            return Err(error);
+        }
+        if target_changed || provider_impl_changed {
+            self.request_projector.clear_epoch_anchor();
+            self.request_projector.discard_staged();
         }
         let _ = self.model_switch_slot.take();
         Ok(())

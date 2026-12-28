@@ -43,9 +43,10 @@ pub use loom_subagent::{
 pub use mouse::resolved_ui_mouse;
 pub use notifications::{UiNotificationsSettings, resolved_ui_notifications};
 pub use onboarding::{
-    CREDENTIALS_FILE_NAME, CredentialSource, CredentialsFile, ONBOARDING_VERSION,
-    OnboardingProviderPreset, OnboardingState, ProviderCredential, ProviderReadiness,
-    STATE_FILE_NAME, apply_provider_selection_to_config, detect_provider_readiness,
+    CREDENTIALS_FILE_NAME, CUSTOM_API_KEY_ENV, CredentialSource, CredentialsFile,
+    CredentialsFileApiKeyStore, ONBOARDING_VERSION, OnboardingProviderPreset, OnboardingState,
+    ProviderCredential, ProviderReadiness, STATE_FILE_NAME, apply_provider_selection_to_config,
+    apply_provider_selection_to_runtime_config, detect_provider_readiness,
     resolve_provider_api_key, write_private_atomic,
 };
 pub(crate) use permissions::append_permission_rule;

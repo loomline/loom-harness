@@ -170,6 +170,13 @@ pub struct SessionOptions {
     /// Defaults to [`DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS`]; `0` disables
     /// post-settle wake continuations.
     pub max_settled_wake_continuations: usize,
+    /// Allow session creation to fall back to [`crate::UnconfiguredProvider`]
+    /// when provider construction fails due to missing API key or auth config.
+    /// Defaults to `false` (fail-fast).
+    pub allow_unconfigured_provider: bool,
+    /// Optional custom error message emitted by [`crate::UnconfiguredProvider`]
+    /// when `allow_unconfigured_provider` is enabled.
+    pub unconfigured_provider_message: Option<String>,
 }
 
 impl Default for SessionOptions {
@@ -210,6 +217,8 @@ impl Default for SessionOptions {
             task_registry: None,
             acquire_writer_lease: true,
             max_settled_wake_continuations: DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS,
+            allow_unconfigured_provider: false,
+            unconfigured_provider_message: None,
         }
     }
 }
@@ -489,6 +498,19 @@ impl SessionOptions {
         self.max_settled_wake_continuations = max;
         self
     }
+
+    /// Allow session creation to fall back to [`crate::UnconfiguredProvider`]
+    /// when provider construction fails due to missing credentials.
+    pub fn with_allow_unconfigured_provider(mut self, allow: bool) -> Self {
+        self.allow_unconfigured_provider = allow;
+        self
+    }
+
+    /// Override the error message emitted by [`crate::UnconfiguredProvider`].
+    pub fn with_unconfigured_provider_message(mut self, message: impl Into<String>) -> Self {
+        self.unconfigured_provider_message = Some(message.into());
+        self
+    }
 }
 
 /// Resolve the API key store from options, defaulting to the provider crate's
@@ -544,6 +566,8 @@ pub struct SessionServices {
     task_registry: Option<Arc<loom_tasks::TaskRegistry>>,
     acquire_writer_lease: bool,
     max_settled_wake_continuations: usize,
+    allow_unconfigured_provider: bool,
+    unconfigured_provider_message: Option<String>,
 }
 
 impl SessionServices {
@@ -626,6 +650,8 @@ impl SessionServices {
             task_registry: options.task_registry,
             acquire_writer_lease: options.acquire_writer_lease,
             max_settled_wake_continuations: options.max_settled_wake_continuations,
+            allow_unconfigured_provider: options.allow_unconfigured_provider,
+            unconfigured_provider_message: options.unconfigured_provider_message,
         }
     }
 
@@ -653,6 +679,16 @@ impl SessionServices {
     /// Configured maximum consecutive post-settle wake continuations.
     pub fn max_settled_wake_continuations(&self) -> usize {
         self.max_settled_wake_continuations
+    }
+
+    /// Whether missing credentials fall back to [`crate::UnconfiguredProvider`].
+    pub fn allow_unconfigured_provider(&self) -> bool {
+        self.allow_unconfigured_provider
+    }
+
+    /// Optional custom error message for [`crate::UnconfiguredProvider`].
+    pub fn unconfigured_provider_message(&self) -> Option<&str> {
+        self.unconfigured_provider_message.as_deref()
     }
 
     /// Host-supplied shared user-input slot, when one was injected.

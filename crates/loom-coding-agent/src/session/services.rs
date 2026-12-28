@@ -17,7 +17,8 @@ use loom_core::{CancellationToken, HookRegistry, ModelProvider};
 use loom_layout::WorkspaceLayout;
 use loom_mcp::OAuthTokenStore;
 use loom_providers::{
-    ApiKeyStore, EnvApiKeyStore, ModelCatalog, ProviderFactory, RequestHeaderHook,
+    ApiKeyStore, ChainedApiKeyStore, EnvApiKeyStore, ModelCatalog, ProviderFactory,
+    RequestHeaderHook,
 };
 use loom_resources::{ResourceLoader, ResourceSet};
 use loom_runtime::{
@@ -80,6 +81,9 @@ pub struct SessionOptions {
     /// Extension host choice. Defaults to the bundled Lua host when compiled
     /// with `scripting`; otherwise extensions are disabled.
     pub extension_host: ExtensionHostOption,
+    /// Allow session creation to fall back to [`loom_runtime::UnconfiguredProvider`]
+    /// when provider construction fails due to missing credentials.
+    pub allow_unconfigured_provider: bool,
 }
 
 impl SessionOptions {
@@ -177,15 +181,37 @@ impl SessionOptions {
         self.extension_host = ExtensionHostOption::Disabled;
         self
     }
+
+    /// Allow session creation to succeed with [`loom_runtime::UnconfiguredProvider`]
+    /// when credentials are missing.
+    pub fn with_allow_unconfigured_provider(mut self, allow: bool) -> Self {
+        self.allow_unconfigured_provider = allow;
+        self
+    }
 }
 
-/// Environment lookup backed by the options' API key store; the default
-/// store reads process environment variables, preserving CLI behavior.
+/// Resolve the API key store from session options.
+///
+/// When `options.api_key_store` is `None`, chains [`EnvApiKeyStore`] ahead of
+/// [`crate::config::CredentialsFileApiKeyStore`] rooted at
+/// `options.config_dir` (or [`crate::config::CredentialsFile::default_path`])
+/// so environment variables always take precedence over `credentials.toml`.
 pub(crate) fn options_api_key_store(options: &SessionOptions) -> Arc<dyn ApiKeyStore> {
-    options
-        .api_key_store
-        .clone()
-        .unwrap_or_else(|| Arc::new(EnvApiKeyStore::new()))
+    if let Some(store) = &options.api_key_store {
+        return Arc::clone(store);
+    }
+    let creds_path = options
+        .config_dir
+        .as_ref()
+        .map(|dir| dir.join(crate::config::CREDENTIALS_FILE_NAME))
+        .or_else(crate::config::CredentialsFile::default_path);
+    match creds_path {
+        Some(path) => Arc::new(ChainedApiKeyStore::new([
+            Arc::new(EnvApiKeyStore::new()) as Arc<dyn ApiKeyStore>,
+            Arc::new(crate::config::CredentialsFileApiKeyStore::new(path)),
+        ])),
+        None => Arc::new(EnvApiKeyStore::new()),
+    }
 }
 
 /// Builds the model catalog from a base catalog plus config layers.
@@ -214,11 +240,12 @@ pub struct SessionServices {
 impl SessionServices {
     pub fn new(workspace: impl Into<PathBuf>, options: SessionOptions) -> Self {
         let workspace = workspace.into();
+        let resolved_api_key_store = options_api_key_store(&options);
         let SessionOptions {
             session_store,
             blob_store,
             summarizer,
-            api_key_store,
+            api_key_store: _,
             mcp_oauth_store,
             config_dir,
             clock,
@@ -227,6 +254,7 @@ impl SessionServices {
             resource_loader,
             event_sink,
             extension_host,
+            allow_unconfigured_provider,
         } = options;
         let explicit_config_dir = config_dir.is_some();
         let config_dir = config_dir.unwrap_or_else(|| crate::session_build::config_dir(&workspace));
@@ -255,7 +283,7 @@ impl SessionServices {
             session_store,
             blob_store,
             summarizer,
-            api_key_store,
+            api_key_store: Some(resolved_api_key_store),
             mcp_oauth_store,
             config_dir: None,
             clock,
@@ -272,6 +300,7 @@ impl SessionServices {
             mcp_config: None,
             mcp_connect_policy: loom_runtime::McpConnectPolicy::default(),
             user_input_slot: None,
+            allow_unconfigured_provider,
             ..Default::default()
         };
         let inner = RuntimeSessionServices::new(paths, runtime_options);

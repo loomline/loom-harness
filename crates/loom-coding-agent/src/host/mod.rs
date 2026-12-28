@@ -543,7 +543,7 @@ fn prepare_coding_host(
             session_store: Some(pinned_store.clone()),
             blob_store: options.session.blob_store.clone(),
             summarizer: options.session.summarizer.clone(),
-            api_key_store: options.session.api_key_store.clone(),
+            api_key_store: Some(services.api_key_store()),
             mcp_oauth_store: oauth_store,
             mcp_config: Some(McpConfig::paths(
                 mcp_paths.user.clone(),
@@ -569,6 +569,10 @@ fn prepare_coding_host(
             package_validator: crate::packages::package_validator(),
             user_input_slot: Some(user_input_slot.clone()),
             task_registry: Some(task_registry),
+            allow_unconfigured_provider: options.session.allow_unconfigured_provider,
+            unconfigured_provider_message: options.session.allow_unconfigured_provider.then(|| {
+                "no model provider is configured; run `/setup` or `loom setup`, or set ANTHROPIC_API_KEY / OPENAI_API_KEY".to_string()
+            }),
             ..Default::default()
         };
         let paths = SessionPaths::new(workspace.clone(), crate::config::DEFAULT_STATE_DIR_NAME)

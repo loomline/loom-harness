@@ -156,7 +156,9 @@ pub use permission_grants::{
 };
 pub use prompt::{PromptParts, build_prompt};
 pub use provider::{
-    ProviderBuildRequest, RequestHeaderBridge, build_provider, effective_prompt_cache,
+    DEFAULT_UNCONFIGURED_MESSAGE, ProviderBuildRequest, RequestHeaderBridge,
+    UNCONFIGURED_PROVIDER_NAME, UnconfiguredProvider, build_provider, effective_prompt_cache,
+    is_missing_credentials_error,
 };
 pub use services::{
     Clock, DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS, DEFAULT_SESSIONS_SUBDIR, SessionEventSink,

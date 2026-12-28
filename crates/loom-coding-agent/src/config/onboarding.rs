@@ -10,10 +10,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use loom_core::LoomError;
+use loom_providers::ApiKeyStore;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Config, default_config_dir};
+use super::{Config, ProviderSettings, default_config_dir};
 
 /// Current onboarding wizard schema version.
 pub const ONBOARDING_VERSION: u32 = 1;
@@ -184,30 +185,71 @@ impl CredentialsFile {
     }
 }
 
+/// Environment variable name reserved for custom OpenAI-compatible endpoints.
+pub const CUSTOM_API_KEY_ENV: &str = "LOOM_CUSTOM_API_KEY";
+
+/// Dynamic [`ApiKeyStore`] backed by a user `credentials.toml` file.
+///
+/// Reads from disk on each lookup so keys written by `/setup` take effect in
+/// live sessions without restarting. Constructed with an explicit path so
+/// embedded hosts and tests stay isolated from `~/.loom`.
+#[derive(Debug, Clone)]
+pub struct CredentialsFileApiKeyStore {
+    path: PathBuf,
+}
+
+impl CredentialsFileApiKeyStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn provider_slug_for_env_key(key: &str) -> Option<&'static str> {
+    match key {
+        "ANTHROPIC_API_KEY" => Some("anthropic"),
+        "OPENAI_API_KEY" => Some("openai"),
+        CUSTOM_API_KEY_ENV => Some("custom"),
+        _ => None,
+    }
+}
+
+impl ApiKeyStore for CredentialsFileApiKeyStore {
+    fn get(&self, key: &str) -> Option<String> {
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let creds = CredentialsFile::load_from(&self.path).ok()?;
+        if let Some(slug) = provider_slug_for_env_key(key)
+            && let Some(value) = creds.api_key(slug)
+        {
+            return Some(value.to_string());
+        }
+        creds.api_key(key).map(str::to_string)
+    }
+}
+
 /// Built-in provider presets offered during first-run setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnboardingProviderPreset {
     Anthropic,
     OpenAi,
     CustomOpenAi,
-    Ollama,
 }
 
 impl OnboardingProviderPreset {
     /// All presets in menu order.
-    pub const ALL: [Self; 4] = [
-        Self::Anthropic,
-        Self::OpenAi,
-        Self::CustomOpenAi,
-        Self::Ollama,
-    ];
+    pub const ALL: [Self; 3] = [Self::Anthropic, Self::OpenAi, Self::CustomOpenAi];
 
     pub fn slug(self) -> &'static str {
         match self {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::CustomOpenAi => "custom",
-            Self::Ollama => "ollama",
         }
     }
 
@@ -216,7 +258,6 @@ impl OnboardingProviderPreset {
             Self::Anthropic => "Anthropic (Claude)",
             Self::OpenAi => "OpenAI (GPT)",
             Self::CustomOpenAi => "Custom OpenAI-compatible endpoint (base URL)",
-            Self::Ollama => "Local Ollama (http://localhost:11434/v1)",
         }
     }
 
@@ -224,8 +265,7 @@ impl OnboardingProviderPreset {
         match self {
             Self::Anthropic => Some("ANTHROPIC_API_KEY"),
             Self::OpenAi => Some("OPENAI_API_KEY"),
-            Self::CustomOpenAi => Some("OPENAI_API_KEY"),
-            Self::Ollama => None,
+            Self::CustomOpenAi => Some(CUSTOM_API_KEY_ENV),
         }
     }
 
@@ -234,30 +274,23 @@ impl OnboardingProviderPreset {
             Self::Anthropic => "claude-sonnet-4-5",
             Self::OpenAi => "gpt-4.1",
             Self::CustomOpenAi => "gpt-4.1",
-            Self::Ollama => "llama3.2",
         }
     }
 
     pub fn default_base_url(self) -> Option<&'static str> {
-        match self {
-            Self::Anthropic => None,
-            Self::OpenAi => None,
-            Self::CustomOpenAi => None,
-            Self::Ollama => Some("http://localhost:11434/v1"),
-        }
+        None
     }
 
     pub fn requires_api_key(self) -> bool {
-        matches!(self, Self::Anthropic | Self::OpenAi)
+        true
     }
 }
 
 /// Where a resolved provider credential came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialSource {
-    Env(&'static str),
+    Env(String),
     CredentialsFile,
-    LocalEndpoint,
 }
 
 /// High-level readiness check used before entering TUI or printing setup hints.
@@ -276,22 +309,26 @@ impl ProviderReadiness {
     }
 }
 
+fn default_env_key_for_provider(provider: &str) -> Option<&'static str> {
+    match provider {
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "openai" => Some("OPENAI_API_KEY"),
+        "custom" => Some(CUSTOM_API_KEY_ENV),
+        _ => None,
+    }
+}
+
 /// Resolve an API key for `provider`, always preferring environment variables.
 pub fn resolve_provider_api_key(
     provider: &str,
     env: &dyn Fn(&str) -> Option<String>,
     creds: &CredentialsFile,
 ) -> Option<(String, CredentialSource)> {
-    let env_key = match provider {
-        "anthropic" => Some("ANTHROPIC_API_KEY"),
-        "openai" => Some("OPENAI_API_KEY"),
-        _ => None,
-    };
-    if let Some(key_name) = env_key
+    if let Some(key_name) = default_env_key_for_provider(provider)
         && let Some(value) = env(key_name).map(|v| v.trim().to_string())
         && !value.is_empty()
     {
-        return Some((value, CredentialSource::Env(key_name)));
+        return Some((value, CredentialSource::Env(key_name.to_string())));
     }
     if let Some(value) = creds.api_key(provider) {
         return Some((value.to_string(), CredentialSource::CredentialsFile));
@@ -308,26 +345,41 @@ pub fn detect_provider_readiness(
     if let Some(provider) = config.provider.as_deref().map(str::trim)
         && !provider.is_empty()
     {
-        if is_local_provider(provider, config) {
-            return ProviderReadiness::Ready {
-                provider: provider.to_string(),
-                source: CredentialSource::LocalEndpoint,
-            };
+        if let Some(settings) = config.providers.get(provider)
+            && let Some(env_name) = settings
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        {
+            if let Some(val) = env(env_name)
+                && !val.trim().is_empty()
+            {
+                return ProviderReadiness::Ready {
+                    provider: provider.to_string(),
+                    source: CredentialSource::Env(env_name.to_string()),
+                };
+            }
+            if let Some(slug) = provider_slug_for_env_key(env_name)
+                && creds.api_key(slug).is_some()
+            {
+                return ProviderReadiness::Ready {
+                    provider: provider.to_string(),
+                    source: CredentialSource::CredentialsFile,
+                };
+            }
+            if creds.api_key(provider).is_some() || creds.api_key(env_name).is_some() {
+                return ProviderReadiness::Ready {
+                    provider: provider.to_string(),
+                    source: CredentialSource::CredentialsFile,
+                };
+            }
+            return ProviderReadiness::Missing;
         }
         if let Some((_, source)) = resolve_provider_api_key(provider, env, creds) {
             return ProviderReadiness::Ready {
                 provider: provider.to_string(),
                 source,
-            };
-        }
-        if let Some(settings) = config.providers.get(provider)
-            && let Some(env_name) = settings.api_key_env.as_deref()
-            && let Some(val) = env(env_name)
-            && !val.trim().is_empty()
-        {
-            return ProviderReadiness::Ready {
-                provider: provider.to_string(),
-                source: CredentialSource::CredentialsFile,
             };
         }
         return ProviderReadiness::Missing;
@@ -341,26 +393,66 @@ pub fn detect_provider_readiness(
             };
         }
     }
+    if config
+        .providers
+        .get("custom")
+        .and_then(|s| s.base_url.as_deref())
+        .is_some_and(|u| !u.trim().is_empty())
+        && let Some((_, source)) = resolve_provider_api_key("custom", env, creds)
+    {
+        return ProviderReadiness::Ready {
+            provider: "custom".to_string(),
+            source,
+        };
+    }
     ProviderReadiness::Missing
 }
 
-fn is_local_provider(provider: &str, config: &Config) -> bool {
-    if provider.eq_ignore_ascii_case("ollama") {
-        return true;
+/// Apply a provider preset selection directly to a [`loom_runtime::RuntimeConfig`]
+/// in memory (preserving unrelated fields such as disabled tools/middlewares).
+pub fn apply_provider_selection_to_runtime_config(
+    runtime: &mut loom_runtime::RuntimeConfig,
+    preset: OnboardingProviderPreset,
+    model: &str,
+    base_url: Option<&str>,
+    context_window: Option<usize>,
+) {
+    let model = model.trim().to_string();
+    let trimmed_base = base_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string);
+    runtime.provider = Some(preset.slug().to_string());
+    runtime.model = Some(model.clone());
+    match preset {
+        OnboardingProviderPreset::CustomOpenAi => {
+            runtime.base_url = None;
+            let entry = runtime
+                .providers
+                .entry("custom".to_string())
+                .or_insert_with(|| ProviderSettings {
+                    kind: "openai-compatible".to_string(),
+                    ..ProviderSettings::default()
+                });
+            entry.kind = "openai-compatible".to_string();
+            entry.base_url = trimmed_base;
+            entry.api_key_env = Some(CUSTOM_API_KEY_ENV.to_string());
+        }
+        OnboardingProviderPreset::Anthropic | OnboardingProviderPreset::OpenAi => {
+            runtime.base_url = trimmed_base;
+        }
     }
-    let base_url = config
-        .base_url
-        .as_deref()
-        .or_else(|| config.providers.get(provider)?.base_url.as_deref());
-    base_url.is_some_and(|url| {
-        let lower = url.to_ascii_lowercase();
-        lower.starts_with("http://localhost")
-            || lower.starts_with("http://127.0.0.1")
-            || lower.starts_with("http://[::1]")
-    })
+    if let Some(ctx) = context_window.filter(|&value| value > 0) {
+        let model_override = runtime.models.entry(model).or_default();
+        model_override.context_window = Some(ctx);
+        if preset == OnboardingProviderPreset::CustomOpenAi {
+            model_override.provider = Some("custom".to_string());
+        }
+    }
 }
 
-/// Update `provider`, `model`, optional `base_url`, and optional per-model
+/// Update `provider`, `model`, optional `base_url` (or `[providers.custom]` for
+/// [`OnboardingProviderPreset::CustomOpenAi`]), and optional per-model
 /// `context_window` override in a user `config.toml` while preserving all
 /// unrelated existing keys.
 pub fn apply_provider_selection_to_config(
@@ -391,32 +483,76 @@ pub fn apply_provider_selection_to_config(
         }
     };
 
+    let trimmed_model = model.trim().to_string();
+    let trimmed_base = base_url.map(str::trim).filter(|url| !url.is_empty());
+
     table.insert(
         "provider".to_string(),
         toml::Value::String(preset.slug().to_string()),
     );
     table.insert(
         "model".to_string(),
-        toml::Value::String(model.trim().to_string()),
+        toml::Value::String(trimmed_model.clone()),
     );
-    match base_url.map(str::trim).filter(|url| !url.is_empty()) {
-        Some(url) => {
-            table.insert("base_url".to_string(), toml::Value::String(url.to_string()));
-        }
-        None => {
+    match preset {
+        OnboardingProviderPreset::CustomOpenAi => {
             table.remove("base_url");
+            let providers_entry = table
+                .entry("providers".to_string())
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            if let Some(providers_table) = providers_entry.as_table_mut() {
+                let custom_entry = providers_table
+                    .entry("custom".to_string())
+                    .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+                if let Some(custom_table) = custom_entry.as_table_mut() {
+                    custom_table.insert(
+                        "kind".to_string(),
+                        toml::Value::String("openai-compatible".to_string()),
+                    );
+                    match trimmed_base {
+                        Some(url) => {
+                            custom_table.insert(
+                                "base_url".to_string(),
+                                toml::Value::String(url.to_string()),
+                            );
+                        }
+                        None => {
+                            custom_table.remove("base_url");
+                        }
+                    }
+                    custom_table.insert(
+                        "api_key_env".to_string(),
+                        toml::Value::String(CUSTOM_API_KEY_ENV.to_string()),
+                    );
+                }
+            }
+        }
+        OnboardingProviderPreset::Anthropic | OnboardingProviderPreset::OpenAi => {
+            match trimmed_base {
+                Some(url) => {
+                    table.insert("base_url".to_string(), toml::Value::String(url.to_string()));
+                }
+                None => {
+                    table.remove("base_url");
+                }
+            }
         }
     }
     if let Some(ctx) = context_window.filter(|&value| value > 0) {
-        let model_key = model.trim().to_string();
         let models_entry = table
             .entry("models".to_string())
             .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
         if let Some(models_table) = models_entry.as_table_mut() {
             let model_entry = models_table
-                .entry(model_key)
+                .entry(trimmed_model)
                 .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
             if let Some(model_table) = model_entry.as_table_mut() {
+                if preset == OnboardingProviderPreset::CustomOpenAi {
+                    model_table.insert(
+                        "provider".to_string(),
+                        toml::Value::String("custom".to_string()),
+                    );
+                }
                 model_table.insert(
                     "context_window".to_string(),
                     toml::Value::Integer(ctx as i64),
@@ -493,7 +629,56 @@ mod tests {
         };
         let resolved = resolve_provider_api_key("anthropic", &env, &creds).unwrap();
         assert_eq!(resolved.0, "env-key");
-        assert_eq!(resolved.1, CredentialSource::Env("ANTHROPIC_API_KEY"));
+        assert_eq!(
+            resolved.1,
+            CredentialSource::Env("ANTHROPIC_API_KEY".to_string())
+        );
+    }
+
+    #[test]
+    fn presets_exclude_ollama_and_contain_three_entries() {
+        assert_eq!(OnboardingProviderPreset::ALL.len(), 3);
+        assert!(
+            OnboardingProviderPreset::ALL
+                .iter()
+                .all(|preset| preset.slug() != "ollama")
+        );
+        assert_eq!(
+            OnboardingProviderPreset::CustomOpenAi.env_var(),
+            Some(CUSTOM_API_KEY_ENV)
+        );
+    }
+
+    #[test]
+    fn credentials_file_api_key_store_maps_env_keys_and_reloads_dynamically() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds_path = dir.path().join(CREDENTIALS_FILE_NAME);
+        let store = CredentialsFileApiKeyStore::new(&creds_path);
+
+        assert_eq!(store.get("ANTHROPIC_API_KEY"), None);
+
+        let mut creds = CredentialsFile::default();
+        creds.set_api_key("anthropic", "sk-ant-1");
+        creds.set_api_key("openai", "sk-oai-1");
+        creds.set_api_key("custom", "sk-custom-1");
+        creds.set_api_key("MY_DIRECT_KEY", "direct-val");
+        creds.save_to(&creds_path).unwrap();
+
+        assert_eq!(store.get("ANTHROPIC_API_KEY").as_deref(), Some("sk-ant-1"));
+        assert_eq!(store.get("OPENAI_API_KEY").as_deref(), Some("sk-oai-1"));
+        assert_eq!(
+            store.get(CUSTOM_API_KEY_ENV).as_deref(),
+            Some("sk-custom-1")
+        );
+        assert_eq!(store.get("MY_DIRECT_KEY").as_deref(), Some("direct-val"));
+
+        // Overwriting the file is observed immediately without recreating store.
+        creds.set_api_key("custom", "sk-custom-2");
+        creds.save_to(&creds_path).unwrap();
+        assert_eq!(
+            store.get(CUSTOM_API_KEY_ENV).as_deref(),
+            Some("sk-custom-2")
+        );
     }
 
     #[test]
@@ -528,30 +713,47 @@ mod tests {
     }
 
     #[test]
-    fn apply_provider_selection_preserves_unrelated_config_keys() {
+    fn apply_provider_selection_persists_custom_openai_and_preserves_unrelated_keys() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
-        std::fs::write(&config_path, "max_turns = 12\n[ui]\ntheme = \"dark\"\n").unwrap();
+        std::fs::write(
+            &config_path,
+            "max_turns = 12\nbase_url = \"https://stale.example\"\n[ui]\ntheme = \"dark\"\n",
+        )
+        .unwrap();
 
         apply_provider_selection_to_config(
             &config_path,
-            OnboardingProviderPreset::Ollama,
-            "llama3.2",
-            Some("http://localhost:11434/v1"),
+            OnboardingProviderPreset::CustomOpenAi,
+            "deepseek-chat",
+            Some("https://api.deepseek.com/v1"),
             Some(64_000),
         )
         .unwrap();
 
         let parsed: toml::Value =
             toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-        assert_eq!(parsed["provider"].as_str(), Some("ollama"));
-        assert_eq!(parsed["model"].as_str(), Some("llama3.2"));
+        assert_eq!(parsed["provider"].as_str(), Some("custom"));
+        assert_eq!(parsed["model"].as_str(), Some("deepseek-chat"));
+        assert!(parsed.get("base_url").is_none());
         assert_eq!(
-            parsed["base_url"].as_str(),
-            Some("http://localhost:11434/v1")
+            parsed["providers"]["custom"]["kind"].as_str(),
+            Some("openai-compatible")
         );
         assert_eq!(
-            parsed["models"]["llama3.2"]["context_window"].as_integer(),
+            parsed["providers"]["custom"]["base_url"].as_str(),
+            Some("https://api.deepseek.com/v1")
+        );
+        assert_eq!(
+            parsed["providers"]["custom"]["api_key_env"].as_str(),
+            Some(CUSTOM_API_KEY_ENV)
+        );
+        assert_eq!(
+            parsed["models"]["deepseek-chat"]["provider"].as_str(),
+            Some("custom")
+        );
+        assert_eq!(
+            parsed["models"]["deepseek-chat"]["context_window"].as_integer(),
             Some(64_000)
         );
         assert_eq!(parsed["max_turns"].as_integer(), Some(12));
@@ -559,25 +761,39 @@ mod tests {
     }
 
     #[test]
-    fn readiness_detects_local_env_and_missing_states() {
-        let creds = CredentialsFile::default();
+    fn apply_provider_selection_clears_stale_base_url_for_builtin_presets() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "provider = \"openai\"\nbase_url = \"https://proxy.example/v1\"\n",
+        )
+        .unwrap();
+
+        apply_provider_selection_to_config(
+            &config_path,
+            OnboardingProviderPreset::Anthropic,
+            "claude-sonnet-4-5",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let parsed: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(parsed["provider"].as_str(), Some("anthropic"));
+        assert_eq!(parsed["model"].as_str(), Some("claude-sonnet-4-5"));
+        assert!(parsed.get("base_url").is_none());
+    }
+
+    #[test]
+    fn readiness_distinguishes_env_credentials_file_and_custom_api_key_env() {
+        let mut creds = CredentialsFile::default();
         let empty_env = |_: &str| None;
         let cfg = Config::default();
         assert_eq!(
             detect_provider_readiness(&cfg, &empty_env, &creds),
             ProviderReadiness::Missing
-        );
-
-        let ollama_cfg = Config {
-            provider: Some("ollama".to_string()),
-            ..Config::default()
-        };
-        assert_eq!(
-            detect_provider_readiness(&ollama_cfg, &empty_env, &creds),
-            ProviderReadiness::Ready {
-                provider: "ollama".to_string(),
-                source: CredentialSource::LocalEndpoint
-            }
         );
 
         let openai_env = |key: &str| {
@@ -591,7 +807,38 @@ mod tests {
             detect_provider_readiness(&cfg, &openai_env, &creds),
             ProviderReadiness::Ready {
                 provider: "openai".to_string(),
-                source: CredentialSource::Env("OPENAI_API_KEY")
+                source: CredentialSource::Env("OPENAI_API_KEY".to_string())
+            }
+        );
+
+        let mut custom_cfg = Config {
+            provider: Some("custom".to_string()),
+            ..Config::default()
+        };
+        custom_cfg.providers.insert(
+            "custom".to_string(),
+            ProviderSettings {
+                kind: "openai-compatible".to_string(),
+                base_url: Some("https://api.example.com/v1".to_string()),
+                api_key_env: Some("MY_CUSTOM_KEY".to_string()),
+                ..ProviderSettings::default()
+            },
+        );
+        let custom_env = |key: &str| (key == "MY_CUSTOM_KEY").then(|| "secret".to_string());
+        assert_eq!(
+            detect_provider_readiness(&custom_cfg, &custom_env, &creds),
+            ProviderReadiness::Ready {
+                provider: "custom".to_string(),
+                source: CredentialSource::Env("MY_CUSTOM_KEY".to_string())
+            }
+        );
+
+        creds.set_api_key("custom", "file-secret");
+        assert_eq!(
+            detect_provider_readiness(&custom_cfg, &empty_env, &creds),
+            ProviderReadiness::Ready {
+                provider: "custom".to_string(),
+                source: CredentialSource::CredentialsFile
             }
         );
     }

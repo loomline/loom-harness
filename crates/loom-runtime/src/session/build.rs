@@ -198,7 +198,13 @@ pub(crate) fn select_provider_with_contributions(
         .with_base_url_env_key_opt(base_url_key)
         .with_factory(services.provider_factory())
         .with_response_observers(response_observers);
-    crate::provider::build_provider(config, resolved, request)
+    crate::provider::build_or_unconfigured_provider(
+        config,
+        resolved,
+        request,
+        services.allow_unconfigured_provider(),
+        services.unconfigured_provider_message(),
+    )
 }
 
 #[derive(Default)]

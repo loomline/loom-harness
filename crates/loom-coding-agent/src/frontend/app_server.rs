@@ -77,7 +77,7 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
         workspace,
         config,
         None,
-        SessionOptions::default(),
+        SessionOptions::default().with_allow_unconfigured_provider(true),
         registry,
     );
     (server_config, factory)

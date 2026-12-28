@@ -14,9 +14,10 @@ use loom_runtime::{CommandContext, CommandExecutionOutcome, RuntimeCommandHandle
 use loom_ui_contract::{ExtensionUiAction, UiDocument, UiNode};
 
 use crate::config::{
-    Config, CredentialSource, CredentialsFile, OnboardingProviderPreset, OnboardingState,
-    ProbeOutcome, ProviderReadiness, apply_provider_selection_to_config, detect_provider_readiness,
-    probe_provider_connection,
+    CREDENTIALS_FILE_NAME, Config, CredentialSource, CredentialsFile, OnboardingProviderPreset,
+    OnboardingState, ProbeOutcome, ProviderReadiness, STATE_FILE_NAME,
+    apply_provider_selection_to_config, apply_provider_selection_to_runtime_config,
+    detect_provider_readiness, probe_provider_connection,
 };
 
 const SETUP_EXTENSION_ID: &str = "loom.setup";
@@ -49,11 +50,21 @@ impl RuntimeCommandHandler for SetupCommandHandler {
 
         let session_id = ctx.session_id().to_string();
 
-        // Step 1: select provider preset.
+        // Step 1: select provider preset, defaulting to the first detected env key.
         let options: Vec<String> = OnboardingProviderPreset::ALL
             .iter()
             .map(|preset| preset.label().to_string())
             .collect();
+        let default_index = OnboardingProviderPreset::ALL
+            .iter()
+            .position(|preset| {
+                preset.env_var().is_some_and(|name| {
+                    std::env::var(name)
+                        .ok()
+                        .is_some_and(|v| !v.trim().is_empty())
+                })
+            })
+            .unwrap_or(0);
         let step1 = UiDocument {
             title: Some("Loom Setup (1/2) — Choose Provider".to_string()),
             body: vec![
@@ -65,7 +76,7 @@ impl RuntimeCommandHandler for SetupCommandHandler {
                     id: "provider".to_string(),
                     label: "Provider".to_string(),
                     options: options.clone(),
-                    default: Some(options[0].clone()),
+                    default: Some(options[default_index].clone()),
                 },
             ],
         };
@@ -97,7 +108,11 @@ impl RuntimeCommandHandler for SetupCommandHandler {
         let mut fields = Vec::new();
         fields.push(UiNode::Input {
             id: "base_url".to_string(),
-            label: "Base URL (optional, blank for default)".to_string(),
+            label: if preset == OnboardingProviderPreset::CustomOpenAi {
+                "Base URL (required)".to_string()
+            } else {
+                "Base URL (optional, blank for default)".to_string()
+            },
             placeholder: preset
                 .default_base_url()
                 .map(str::to_string)
@@ -133,14 +148,16 @@ impl RuntimeCommandHandler for SetupCommandHandler {
             secret: false,
             multiline: false,
         });
-        fields.push(UiNode::Input {
-            id: "context_window".to_string(),
-            label: "Context window override (tokens, optional)".to_string(),
-            placeholder: Some("e.g. 128000 (affects compaction threshold)".to_string()),
-            default: None,
-            secret: false,
-            multiline: false,
-        });
+        if preset == OnboardingProviderPreset::CustomOpenAi {
+            fields.push(UiNode::Input {
+                id: "context_window".to_string(),
+                label: "Context window override (tokens, optional)".to_string(),
+                placeholder: Some("e.g. 128000 (affects compaction threshold)".to_string()),
+                default: None,
+                secret: false,
+                multiline: false,
+            });
+        }
 
         let step2 = UiDocument {
             title: Some(format!("Loom Setup (2/2) — {}", preset.slug())),
@@ -225,8 +242,19 @@ impl RuntimeCommandHandler for SetupCommandHandler {
             }
         }
 
-        let config_path = Config::user_config_path()
-            .ok_or_else(|| LoomError::config("could not locate user config directory"))?;
+        let (config_path, creds_path, state_path) = match ctx.config_dir() {
+            Some(dir) => (
+                dir.join("config.toml"),
+                Some(dir.join(CREDENTIALS_FILE_NAME)),
+                Some(dir.join(STATE_FILE_NAME)),
+            ),
+            None => (
+                Config::user_config_path()
+                    .ok_or_else(|| LoomError::config("could not locate user config directory"))?,
+                CredentialsFile::default_path(),
+                OnboardingState::default_path(),
+            ),
+        };
         apply_provider_selection_to_config(
             &config_path,
             preset,
@@ -236,24 +264,41 @@ impl RuntimeCommandHandler for SetupCommandHandler {
         )?;
 
         if let Some(key) = entered_key
-            && let Some(creds_path) = CredentialsFile::default_path()
+            && let Some(creds_path) = creds_path
         {
             let mut creds = CredentialsFile::load_from(&creds_path).unwrap_or_default();
             creds.set_api_key(preset.slug(), key);
             creds.save_to(&creds_path)?;
         }
 
-        if let Some(state_path) = OnboardingState::default_path() {
+        if let Some(state_path) = state_path {
             let mut state = OnboardingState::load_from(&state_path).unwrap_or_default();
             state.mark_onboarding_complete();
             state.save_to(&state_path)?;
         }
 
-        Ok(CommandExecutionOutcome::new(format!(
-            "saved provider `{}` (model `{model}`) — {}\nrestart or start a new session to apply.",
-            preset.slug(),
-            probe.summary()
-        )))
+        let mut next_runtime = ctx.config().clone();
+        apply_provider_selection_to_runtime_config(
+            &mut next_runtime,
+            preset,
+            &model,
+            base_url.as_deref(),
+            context_window,
+        );
+        let apply_result = ctx.session_mut().apply_runtime_config(next_runtime);
+        let message = match apply_result {
+            Ok(()) => format!(
+                "saved provider `{}` (model `{model}`) — {}\napplied live; ready to send messages.",
+                preset.slug(),
+                probe.summary()
+            ),
+            Err(error) => format!(
+                "saved provider `{}` (model `{model}`) — {}\nlive apply failed: {error}",
+                preset.slug(),
+                probe.summary()
+            ),
+        };
+        Ok(CommandExecutionOutcome::new(message))
     }
 }
 
@@ -277,7 +322,6 @@ fn format_setup_status() -> String {
             let via = match source {
                 CredentialSource::Env(name) => format!("env:{name}"),
                 CredentialSource::CredentialsFile => "credentials.toml".to_string(),
-                CredentialSource::LocalEndpoint => "local endpoint".to_string(),
             };
             format!("provider: ready ({provider}, via {via})")
         }

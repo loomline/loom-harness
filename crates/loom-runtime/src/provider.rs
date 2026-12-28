@@ -8,7 +8,10 @@
 
 use std::sync::Arc;
 
-use loom_core::{LoomError, ModelProvider, ProviderHeaderContext};
+use loom_core::{
+    ErrorKind, ErrorPhase, LoomError, ModelEvent, ModelProvider, ModelRequest, ModelStream,
+    ProviderHeaderContext,
+};
 use loom_providers::{
     ApiKeyStore, EnvApiKeyStore, OpenAiChatCompat, ProviderAuthSpec, ProviderConfig,
     ProviderFactory, ProviderRequestContext, ProviderResponseObserver, ProviderSpec,
@@ -19,6 +22,87 @@ use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
 
 static ENV_KEYS: EnvApiKeyStore = EnvApiKeyStore;
+
+/// Provider name reported by [`UnconfiguredProvider`].
+pub const UNCONFIGURED_PROVIDER_NAME: &str = "unconfigured";
+
+/// Default error message emitted by [`UnconfiguredProvider`] when no model
+/// provider credentials are configured.
+pub const DEFAULT_UNCONFIGURED_MESSAGE: &str = "no model provider is configured; configure a provider or set an API key before sending messages";
+
+/// Placeholder [`ModelProvider`] used when a host opts into starting sessions
+/// without configured credentials.
+///
+/// Every streaming call emits a single non-retryable [`ErrorKind::Auth`] error
+/// instead of failing session construction.
+#[derive(Debug, Clone)]
+pub struct UnconfiguredProvider {
+    message: String,
+}
+
+impl UnconfiguredProvider {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl Default for UnconfiguredProvider {
+    fn default() -> Self {
+        Self::new(DEFAULT_UNCONFIGURED_MESSAGE)
+    }
+}
+
+impl ModelProvider for UnconfiguredProvider {
+    fn name(&self) -> &str {
+        UNCONFIGURED_PROVIDER_NAME
+    }
+
+    fn stream(&self, _request: ModelRequest) -> ModelStream {
+        let error = LoomError::new(ErrorKind::Auth, self.message.clone())
+            .with_retryable(false)
+            .with_phase(ErrorPhase::Setup);
+        Box::pin(futures::stream::iter(vec![ModelEvent::Error(error)]))
+    }
+}
+
+/// Returns `true` when `error` represents missing provider credentials or an
+/// authentication configuration failure eligible for [`UnconfiguredProvider`]
+/// fallback.
+pub fn is_missing_credentials_error(error: &LoomError) -> bool {
+    error.kind == ErrorKind::Auth
+        || (error.kind == ErrorKind::Config && error.message.contains("is not set or is empty"))
+}
+
+/// Like [`build_provider`], but falls back to [`UnconfiguredProvider`] when
+/// `allow_unconfigured` is `true` and construction fails due to missing
+/// credentials.
+pub(crate) fn build_or_unconfigured_provider(
+    config: &RuntimeConfig,
+    resolved: &ResolvedModel,
+    request: ProviderBuildRequest<'_>,
+    allow_unconfigured: bool,
+    custom_message: Option<&str>,
+) -> Result<Arc<dyn ModelProvider>, LoomError> {
+    match build_provider(config, resolved, request) {
+        Ok(provider) => Ok(provider),
+        Err(error) if allow_unconfigured && is_missing_credentials_error(&error) => {
+            let message = custom_message.map(str::to_string).unwrap_or_else(|| {
+                format!(
+                    "{}; configure a provider or set an API key before sending messages",
+                    error.message
+                )
+            });
+            Ok(Arc::new(UnconfiguredProvider::new(message)))
+        }
+        Err(error) => Err(error),
+    }
+}
 
 /// Applies a shared core hook registry as provider request headers. The
 /// registry is refreshed in place when session hooks are rebuilt, so reloads

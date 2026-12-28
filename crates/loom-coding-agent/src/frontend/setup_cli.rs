@@ -52,32 +52,43 @@ pub async fn run_setup(args: &[String]) -> Result<(), SetupCliError> {
     let state_path = OnboardingState::default_path()
         .ok_or_else(|| SetupCliError::Failed("could not locate onboarding state path".into()))?;
 
+    let mut default_index: Option<usize> = None;
     println!("◆ loom setup — configure your model provider\n");
     for (idx, preset) in OnboardingProviderPreset::ALL.iter().enumerate() {
-        let env_note = preset
-            .env_var()
-            .filter(|name| {
-                std::env::var(name)
-                    .ok()
-                    .is_some_and(|v| !v.trim().is_empty())
-            })
+        let detected = preset.env_var().filter(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        });
+        if detected.is_some() && default_index.is_none() {
+            default_index = Some(idx);
+        }
+        let env_note = detected
             .map(|name| format!("  [detected {name}]"))
             .unwrap_or_default();
         println!("  {}. {}{}", idx + 1, preset.label(), env_note);
     }
 
-    let choice = prompt_line("\nSelect provider [1-4] (default 1): ")?;
-    let preset = match choice.trim() {
-        "" | "1" => OnboardingProviderPreset::Anthropic,
-        "2" => OnboardingProviderPreset::OpenAi,
-        "3" => OnboardingProviderPreset::CustomOpenAi,
-        "4" => OnboardingProviderPreset::Ollama,
-        other => {
-            return Err(SetupCliError::Failed(format!(
-                "invalid selection `{other}`; expected 1-4"
-            )));
+    let default_choice = default_index.unwrap_or(0) + 1;
+    let choice = prompt_line(&format!(
+        "\nSelect provider [1-3] (default {default_choice}): "
+    ))?;
+    let trimmed_choice = choice.trim();
+    let selection = if trimmed_choice.is_empty() {
+        default_choice
+    } else {
+        match trimmed_choice {
+            "1" => 1,
+            "2" => 2,
+            "3" => 3,
+            other => {
+                return Err(SetupCliError::Failed(format!(
+                    "invalid selection `{other}`; expected 1-3"
+                )));
+            }
         }
     };
+    let preset = OnboardingProviderPreset::ALL[selection - 1];
 
     let base_url = match preset {
         OnboardingProviderPreset::CustomOpenAi => {
@@ -90,19 +101,7 @@ pub async fn run_setup(args: &[String]) -> Result<(), SetupCliError> {
             }
             Some(trimmed.to_string())
         }
-        OnboardingProviderPreset::Ollama => {
-            let default_url = preset
-                .default_base_url()
-                .unwrap_or("http://localhost:11434/v1");
-            let input = prompt_line(&format!("Base URL [{default_url}]: "))?;
-            let trimmed = input.trim();
-            if trimmed.is_empty() {
-                Some(default_url.to_string())
-            } else {
-                Some(trimmed.to_string())
-            }
-        }
-        _ => {
+        OnboardingProviderPreset::Anthropic | OnboardingProviderPreset::OpenAi => {
             let input = prompt_line("Base URL override (optional, Enter for default): ")?;
             let trimmed = input.trim();
             if trimmed.is_empty() {
@@ -160,20 +159,24 @@ pub async fn run_setup(args: &[String]) -> Result<(), SetupCliError> {
     } else {
         model_input.trim()
     };
-    let ctx_input =
-        prompt_line("Context window override (tokens, optional; affects compaction): ")?;
-    let context_window = if ctx_input.trim().is_empty() {
-        None
-    } else {
-        let parsed = ctx_input.trim().parse::<usize>().map_err(|_| {
-            SetupCliError::Failed("context window must be a positive integer".to_string())
-        })?;
-        if parsed == 0 {
-            return Err(SetupCliError::Failed(
-                "context window must be greater than zero".to_string(),
-            ));
+    let context_window = if preset == OnboardingProviderPreset::CustomOpenAi {
+        let ctx_input =
+            prompt_line("Context window override (tokens, optional; affects compaction): ")?;
+        if ctx_input.trim().is_empty() {
+            None
+        } else {
+            let parsed = ctx_input.trim().parse::<usize>().map_err(|_| {
+                SetupCliError::Failed("context window must be a positive integer".to_string())
+            })?;
+            if parsed == 0 {
+                return Err(SetupCliError::Failed(
+                    "context window must be greater than zero".to_string(),
+                ));
+            }
+            Some(parsed)
         }
-        Some(parsed)
+    } else {
+        None
     };
 
     println!("\nChecking connection...");
@@ -242,7 +245,6 @@ fn print_status() -> Result<(), SetupCliError> {
             let source_label = match source {
                 CredentialSource::Env(name) => format!("env:{name}"),
                 CredentialSource::CredentialsFile => "credentials.toml".to_string(),
-                CredentialSource::LocalEndpoint => "local endpoint".to_string(),
             };
             println!("provider: ready ({provider}, via {source_label})");
         }

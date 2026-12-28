@@ -101,6 +101,9 @@ pub struct RunOptions {
     pub markdown_transforms: MarkdownTransformPipeline,
     /// Optional host-supplied empty-state welcome view and footer brand label.
     pub welcome: Option<crate::welcome::WelcomeSpec>,
+    /// Slash commands dispatched once sequentially after the initial session
+    /// opens on the active tab.
+    pub initial_commands: Vec<String>,
 }
 
 impl RunOptions {
@@ -123,6 +126,7 @@ impl RunOptions {
             item_renderers: TranscriptItemRendererRegistry::new(),
             markdown_transforms: MarkdownTransformPipeline::new(),
             welcome: None,
+            initial_commands: Vec::new(),
         }
     }
 
@@ -208,6 +212,17 @@ impl RunOptions {
     /// Set the optional empty-state welcome view and subtle footer brand label.
     pub fn with_welcome(mut self, welcome: crate::welcome::WelcomeSpec) -> Self {
         self.welcome = Some(welcome);
+        self
+    }
+
+    /// Set slash commands dispatched once sequentially after the initial
+    /// session opens on the active tab.
+    pub fn with_initial_commands<I, S>(mut self, commands: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.initial_commands = commands.into_iter().map(Into::into).collect();
         self
     }
 }

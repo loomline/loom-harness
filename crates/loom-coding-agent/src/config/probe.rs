@@ -67,24 +67,27 @@ pub async fn probe_provider_connection(
         };
     }
 
+    let trimmed_base_url = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let mut cfg = Config {
         provider: Some(preset.slug().to_string()),
         model: Some(model.trim().to_string()),
-        base_url: base_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
+        base_url: if preset == OnboardingProviderPreset::CustomOpenAi {
+            None
+        } else {
+            trimmed_base_url.clone()
+        },
         ..Config::default()
     };
-    if matches!(
-        preset,
-        OnboardingProviderPreset::CustomOpenAi | OnboardingProviderPreset::Ollama
-    ) {
+    if preset == OnboardingProviderPreset::CustomOpenAi {
         cfg.providers.insert(
             preset.slug().to_string(),
             ProviderSettings {
                 kind: "openai-compatible".to_string(),
-                base_url: cfg.base_url.clone(),
+                base_url: trimmed_base_url.clone(),
+                api_key_env: Some(super::CUSTOM_API_KEY_ENV.to_string()),
                 ..ProviderSettings::default()
             },
         );
@@ -94,22 +97,17 @@ pub async fn probe_provider_connection(
     let resolved = ResolvedModel {
         model: model.trim().to_string(),
         provider: preset.slug().to_string(),
-        base_url: cfg.base_url.clone(),
+        base_url: trimmed_base_url,
         params: ModelParams::default(),
         info,
     };
 
     let env_lookup = |key: &str| -> Option<String> {
-        if let Some(supplied) = trimmed_key {
-            let expected = match preset {
-                OnboardingProviderPreset::Anthropic => "ANTHROPIC_API_KEY",
-                OnboardingProviderPreset::OpenAi
-                | OnboardingProviderPreset::CustomOpenAi
-                | OnboardingProviderPreset::Ollama => "OPENAI_API_KEY",
-            };
-            if key == expected {
-                return Some(supplied.to_string());
-            }
+        if let Some(supplied) = trimmed_key
+            && let Some(expected) = preset.env_var()
+            && key == expected
+        {
+            return Some(supplied.to_string());
         }
         std::env::var(key).ok()
     };
