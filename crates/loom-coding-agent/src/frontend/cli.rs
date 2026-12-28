@@ -18,6 +18,7 @@ use crate::frontend::ext_cli;
 use crate::frontend::headless;
 use crate::frontend::repl::{self, CliArgs};
 use crate::frontend::setup_cli;
+use crate::frontend::trust_cli;
 use crate::frontend::tui;
 use crate::session::CodingSession;
 
@@ -104,6 +105,21 @@ pub async fn run(args: Vec<String>) -> i32 {
         }
         return 0;
     }
+    if args.first().map(String::as_str) == Some("trust") {
+        if let Err(error) = trust_cli::run_trust(&args[1..]) {
+            match error {
+                trust_cli::TrustCliError::Usage(message) => {
+                    eprintln!("error: {message}\n\n{}", trust_cli::usage());
+                    return 2;
+                }
+                trust_cli::TrustCliError::Failed(message) => {
+                    eprintln!("error: {message}");
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
     let parsed: CliArgs = match repl::parse_cli_args(&args) {
         Ok(parsed) => parsed,
         Err(message) => {
@@ -158,6 +174,7 @@ pub async fn run(args: Vec<String>) -> i32 {
             Ok(config) => config,
             Err(error) => return fail(error),
         };
+        warn_if_untrusted_project(&workspace, &config);
         return match run_app_server(workspace, config).await {
             Ok(()) => 0,
             Err(error) => fail(error),
@@ -168,6 +185,7 @@ pub async fn run(args: Vec<String>) -> i32 {
         Ok(config) => config,
         Err(error) => return fail(error),
     };
+    warn_if_untrusted_project(&workspace, &config);
     apply_cli_overrides(&mut config, &parsed);
     let catalog = config::build_catalog(&config);
     let resolved = match crate::session::resolve_requested_model_with_env(
@@ -198,6 +216,25 @@ pub async fn run(args: Vec<String>) -> i32 {
     match repl::run_repl(session).await {
         Ok(()) => 0,
         Err(error) => fail(error),
+    }
+}
+
+fn warn_if_untrusted_project(workspace: &std::path::Path, config: &Config) {
+    if config.trust_project {
+        return;
+    }
+    let has_persisted_decision = config::default_trust_store(None)
+        .and_then(|store| store.get(workspace).ok().flatten())
+        .is_some();
+    if has_persisted_decision {
+        return;
+    }
+    let inventory = crate::frontend::project_onboarding::scan_project_trust_inventory(workspace);
+    if inventory.has_any() {
+        eprintln!(
+            "note: untrusted project resources ({}); run `loom trust add` to trust",
+            inventory.summary()
+        );
     }
 }
 
@@ -271,6 +308,7 @@ async fn run_print(workspace: PathBuf, parsed: CliArgs, prompt: String) -> i32 {
         Ok(config) => config,
         Err(error) => return fail(error),
     };
+    warn_if_untrusted_project(&workspace, &config);
     if let Some(model) = &parsed.model {
         config.model = Some(model.clone());
     }

@@ -40,6 +40,7 @@ pub mod services;
 pub mod session;
 pub mod summarizer;
 pub mod tools;
+pub mod trust;
 
 #[cfg(feature = "app-server")]
 pub use app_server::{
@@ -183,3 +184,4 @@ pub use tools::{
     DefaultBm25ToolSearchIndex, HandleAccessPolicy, LazyGroupLoadOutcome, LazyGroupLoader,
     ToolOverlay, ToolOverlayPolicy, ToolSearchIndex, overlay_tools,
 };
+pub use trust::{ProjectTrustStore, TrustEntry, TrustUpdate, parent_folder};

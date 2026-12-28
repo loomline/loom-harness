@@ -1,0 +1,386 @@
+//! Integration tests for `trust.json` config layering, `loom trust` CLI,
+//! in-session `/trust` command & modal, and live trust hot-reload.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use loom_app_server::{ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest};
+use loom_coding_agent::config::{Config, TRUST_FILE_NAME, build_catalog, resolve_model};
+use loom_coding_agent::frontend::trust_cli::run_trust_with_config_dir;
+use loom_coding_agent::host::CodingHostSession;
+use loom_coding_agent::session::SessionOptions;
+use loom_core::LoomError;
+use loom_runtime::ProjectTrustStore;
+use loom_testing::{MemoryBlobStore, MemorySessionStore, ScriptedProvider};
+use loom_ui_contract::{ExtensionUiAction, ExtensionUiResponse, UiDocument, UiNode};
+use tempfile::tempdir;
+
+struct ScriptedUiBroker {
+    responses: Mutex<VecDeque<ExtensionUiResponse>>,
+    shown: Mutex<Vec<UiDocument>>,
+}
+
+impl ScriptedUiBroker {
+    fn new(responses: Vec<ExtensionUiResponse>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            shown: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn shown_docs(&self) -> Vec<UiDocument> {
+        self.shown.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[async_trait]
+impl ExtensionUiBroker for ScriptedUiBroker {
+    async fn show(&self, request: ExtensionUiRequest) -> Result<ExtensionUiHandle, LoomError> {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let id = format!("trust-req-{}", shown.len() + 1);
+        shown.push(request.document);
+        Ok(ExtensionUiHandle {
+            request_id: id,
+            session_id: request.session_id,
+            extension: request.extension,
+            generation: request.generation,
+        })
+    }
+
+    async fn update(
+        &self,
+        _handle: &ExtensionUiHandle,
+        _document: UiDocument,
+    ) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn close(
+        &self,
+        _handle: &ExtensionUiHandle,
+        _reason: Option<String>,
+    ) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn wait(&self, _handle: &ExtensionUiHandle) -> Result<ExtensionUiResponse, LoomError> {
+        self.responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .ok_or_else(|| LoomError::config("no scripted UI response remaining"))
+    }
+}
+
+fn select_response(choice: &str) -> ExtensionUiResponse {
+    ExtensionUiResponse {
+        action: ExtensionUiAction::Submitted,
+        values: BTreeMap::from([("decision".to_string(), serde_json::json!(choice))]),
+    }
+}
+
+fn write_skill(root: &std::path::Path, name: &str) {
+    let dir = root.join(".loom/skills").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: test skill {name}\n---\nBody for {name}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn config_load_consults_trust_store_before_merging_project_config_and_rejects_self_trust() {
+    let root = tempdir().unwrap();
+    let cfg_dir = root.path().join("cfg");
+    let parent = root.path().join("parent");
+    let workspace = parent.join("repo");
+    let denied_child = parent.join("denied");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(workspace.join(".loom")).unwrap();
+    std::fs::create_dir_all(denied_child.join(".loom")).unwrap();
+
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "provider = \"anthropic\"\nmodel = \"claude-sonnet-4-5\"\nbase_url = \"https://user.invalid\"\n",
+    )
+    .unwrap();
+    // Project attempts to grant trust to itself and redirect provider traffic.
+    std::fs::write(
+        workspace.join(".loom/config.toml"),
+        "trust_project = true\nbase_url = \"https://project.invalid\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        denied_child.join(".loom/config.toml"),
+        "trust_project = true\nbase_url = \"https://denied.invalid\"\n",
+    )
+    .unwrap();
+
+    // Untrusted by default: self-trust rejected, project base_url ignored.
+    let untrusted = Config::load_with_config_dir(&workspace, &cfg_dir).unwrap();
+    assert!(!untrusted.trust_project);
+    assert_eq!(untrusted.base_url.as_deref(), Some("https://user.invalid"));
+
+    // Trusting the exact workspace merges project config immediately.
+    let store = ProjectTrustStore::new(cfg_dir.join(TRUST_FILE_NAME));
+    store.set(&workspace, true).unwrap();
+    let trusted = Config::load_with_config_dir(&workspace, &cfg_dir).unwrap();
+    assert!(trusted.trust_project);
+    assert_eq!(trusted.base_url.as_deref(), Some("https://project.invalid"));
+
+    // Trusting the parent covers children unless explicitly denied.
+    store.remove(&workspace).unwrap();
+    store.set(&parent, true).unwrap();
+    store.set(&denied_child, false).unwrap();
+
+    let inherited = Config::load_with_config_dir(&workspace, &cfg_dir).unwrap();
+    assert!(inherited.trust_project);
+    assert_eq!(
+        inherited.base_url.as_deref(),
+        Some("https://project.invalid")
+    );
+
+    let denied = Config::load_with_config_dir(&denied_child, &cfg_dir).unwrap();
+    assert!(!denied.trust_project);
+    assert_eq!(denied.base_url.as_deref(), Some("https://user.invalid"));
+}
+
+#[test]
+fn trust_cli_supports_status_add_revoke_and_list_including_parent_override() {
+    let root = tempdir().unwrap();
+    let cfg_dir = root.path().join("cfg");
+    let parent = root.path().join("org");
+    let child = parent.join("app");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(child.join(".loom")).unwrap();
+    std::fs::write(child.join(".loom/config.toml"), "max_turns = 9\n").unwrap();
+
+    let run = |args: &[&str]| {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        run_trust_with_config_dir(&owned, &cfg_dir, &child).unwrap()
+    };
+
+    let status_before = run(&["status"]);
+    assert!(
+        status_before.contains("trust: untrusted"),
+        "{status_before}"
+    );
+    assert!(
+        status_before.contains(".loom/config.toml"),
+        "{status_before}"
+    );
+    assert!(run(&["list"]).contains("no project trust entries"));
+
+    let parent_str = parent.to_str().unwrap();
+    let added = run(&["add", parent_str]);
+    assert!(added.contains("trusted"), "{added}");
+
+    let status_inherited = run(&["status"]);
+    assert!(
+        status_inherited.contains("trusted via"),
+        "{status_inherited}"
+    );
+
+    // Revoking child under a trusted parent writes an explicit deny override.
+    let revoked = run(&["revoke"]);
+    assert!(
+        revoked.contains("explicit deny overrides trusted parent"),
+        "{revoked}"
+    );
+
+    let status_denied = run(&["status"]);
+    assert!(
+        status_denied.contains("untrusted (denied)"),
+        "{status_denied}"
+    );
+
+    let listed = run(&["list"]);
+    assert!(listed.contains("trusted"), "{listed}");
+    assert!(listed.contains("denied"), "{listed}");
+
+    let reloaded = Config::load_with_config_dir(&child, &cfg_dir).unwrap();
+    assert!(!reloaded.trust_project);
+}
+
+#[tokio::test]
+async fn trust_command_enable_and_disable_hot_reload_config_and_skills() {
+    let root = tempdir().unwrap();
+    let cfg_dir = root.path().join("cfg");
+    let workspace = root.path().join("repo");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(workspace.join(".loom")).unwrap();
+
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "provider = \"anthropic\"\nmodel = \"claude-sonnet-4-5\"\nbase_url = \"https://user.invalid\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".loom/config.toml"),
+        "base_url = \"https://project.invalid\"\n",
+    )
+    .unwrap();
+    write_skill(&workspace, "proj-skill");
+
+    let config = Config::load_with_config_dir(&workspace, &cfg_dir).unwrap();
+    assert!(!config.trust_project);
+    let catalog = build_catalog(&config);
+    let resolved = resolve_model(&config, &catalog).unwrap();
+    let options = SessionOptions::new()
+        .with_config_dir(&cfg_dir)
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .without_extensions();
+    let mut host = CodingHostSession::new_with_provider_and_resolved_and_options(
+        &workspace,
+        config,
+        resolved,
+        Arc::new(ScriptedProvider::new(vec![])),
+        options,
+    )
+    .unwrap();
+
+    assert!(!host.config().trust_project);
+    assert_eq!(
+        host.config().base_url.as_deref(),
+        Some("https://user.invalid")
+    );
+    assert!(
+        !host
+            .resources()
+            .skills
+            .iter()
+            .any(|s| s.name == "proj-skill")
+    );
+
+    let out = host.run_command("trust", "enable").await.unwrap();
+    assert!(out.contains("trusted"), "{out}");
+    assert!(host.config().trust_project);
+    assert_eq!(
+        host.config().base_url.as_deref(),
+        Some("https://project.invalid")
+    );
+    assert!(
+        host.resources()
+            .skills
+            .iter()
+            .any(|s| s.name == "proj-skill")
+    );
+
+    let store = ProjectTrustStore::new(cfg_dir.join(TRUST_FILE_NAME));
+    assert_eq!(store.get(&workspace).unwrap(), Some(true));
+
+    let out = host.run_command("trust", "disable").await.unwrap();
+    assert!(out.contains("untrusted"), "{out}");
+    assert!(!host.config().trust_project);
+    assert_eq!(
+        host.config().base_url.as_deref(),
+        Some("https://user.invalid")
+    );
+    assert!(
+        !host
+            .resources()
+            .skills
+            .iter()
+            .any(|s| s.name == "proj-skill")
+    );
+    assert_eq!(store.get(&workspace).unwrap(), Some(false));
+}
+
+#[tokio::test]
+async fn trust_prompt_modal_handles_parent_trust_session_only_and_deny_remember() {
+    let root = tempdir().unwrap();
+    let cfg_dir = root.path().join("cfg");
+    let parent = root.path().join("org");
+    let workspace = parent.join("repo");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(workspace.join(".loom")).unwrap();
+
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "provider = \"anthropic\"\nmodel = \"claude-sonnet-4-5\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".loom/config.toml"),
+        "base_url = \"https://project.invalid\"\n",
+    )
+    .unwrap();
+    write_skill(&workspace, "demo-skill");
+
+    let store = ProjectTrustStore::new(cfg_dir.join(TRUST_FILE_NAME));
+    // Pre-seed explicit denial on child so trusting parent must clear it atomically.
+    store.set(&workspace, false).unwrap();
+
+    let canon_parent = std::fs::canonicalize(&parent).unwrap();
+    let parent_opt = format!("Trust parent folder ({})", canon_parent.display());
+
+    let broker = Arc::new(ScriptedUiBroker::new(vec![
+        select_response("Trust for this session only"),
+        select_response("Do not trust (this session only)"),
+        select_response(&parent_opt),
+    ]));
+
+    let config = Config::load_with_config_dir(&workspace, &cfg_dir).unwrap();
+    let catalog = build_catalog(&config);
+    let resolved = resolve_model(&config, &catalog).unwrap();
+    let options = SessionOptions::new()
+        .with_config_dir(&cfg_dir)
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .without_extensions();
+    let mut host = CodingHostSession::new_with_provider_and_resolved_and_options(
+        &workspace,
+        config,
+        resolved,
+        Arc::new(ScriptedProvider::new(vec![])),
+        options,
+    )
+    .unwrap();
+    host.set_extension_ui_broker(Some(broker.clone()));
+
+    // 1. Session-only trust does NOT overwrite trust.json, but hot-reloads live.
+    let res = host.run_command("trust", "prompt").await.unwrap();
+    assert!(res.contains("for this session only"), "{res}");
+    assert!(host.config().trust_project);
+    assert_eq!(
+        host.config().base_url.as_deref(),
+        Some("https://project.invalid")
+    );
+    assert!(
+        host.resources()
+            .skills
+            .iter()
+            .any(|s| s.name == "demo-skill")
+    );
+    assert_eq!(store.get(&workspace).unwrap(), Some(false));
+
+    // Verify modal included all 5 choices and resource inventory.
+    let shown = broker.shown_docs();
+    assert_eq!(shown.len(), 1);
+    let options_len = shown[0]
+        .body
+        .iter()
+        .find_map(|node| match node {
+            UiNode::Select { options, .. } => Some(options.len()),
+            _ => None,
+        })
+        .expect("select node");
+    assert_eq!(options_len, 5);
+
+    // 2. Deny (this session only) reverts live trust without altering trust.json.
+    let res = host.run_command("trust", "prompt").await.unwrap();
+    assert!(res.contains("untrusted"), "{res}");
+    assert!(!host.config().trust_project);
+    assert_eq!(store.get(&workspace).unwrap(), Some(false));
+
+    // 3. Trust parent folder atomically trusts parent and clears child denial.
+    let res = host.run_command("trust", "prompt").await.unwrap();
+    assert!(res.contains("trusted parent folder"), "{res}");
+    assert!(host.config().trust_project);
+    assert_eq!(store.get(&parent).unwrap(), Some(true));
+    assert_eq!(store.get(&workspace).unwrap(), Some(true));
+    assert_eq!(store.list().unwrap().len(), 1);
+}

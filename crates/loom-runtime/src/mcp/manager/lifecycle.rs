@@ -604,4 +604,23 @@ impl McpManager {
             merge_base_and_extension_servers(&self.base_settings, &self.extension_servers);
         Ok(self.replace_settings(effective))
     }
+
+    /// Update `project_trusted` on file-backed MCP configs and diff-reload
+    /// base settings atomically (validation runs before mutating live state).
+    pub fn set_project_trusted(&mut self, project_trusted: bool) -> Result<bool, LoomError> {
+        if !matches!(self.config, McpConfig::Paths { .. }) {
+            return Ok(false);
+        }
+        if self.config.project_trusted() == project_trusted {
+            return Ok(false);
+        }
+        let next_config = self.config.with_project_trusted(project_trusted);
+        let base_settings = next_config.load()?;
+        self.config = next_config;
+        self.base_settings = base_settings;
+        let effective =
+            merge_base_and_extension_servers(&self.base_settings, &self.extension_servers);
+        self.replace_settings(effective);
+        Ok(true)
+    }
 }

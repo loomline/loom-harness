@@ -358,6 +358,12 @@ pub(crate) fn coding_command_specs(
                 descriptor,
                 Arc::new(super::setup_command::SetupCommandHandler),
             ),
+            "trust" => CommandSpec::handler(
+                descriptor,
+                Arc::new(super::trust_command::TrustCommandHandler::new(
+                    state.clone(),
+                )),
+            ),
             "mode" => CommandSpec::handler(
                 descriptor,
                 Arc::new(ModeCommandHandler {

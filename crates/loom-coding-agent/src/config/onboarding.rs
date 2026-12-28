@@ -1,16 +1,18 @@
 //! User-level onboarding state, provider credentials, and setup helpers.
 //!
-//! Keeps ephemeral onboarding/trust decisions in `~/.loom/state.json` separate
-//! from user-authored `~/.loom/config.toml`, and stores optional API keys in
+//! Keeps ephemeral onboarding completion state in `~/.loom/state.json`
+//! separate from user-authored `~/.loom/config.toml`, stores project trust
+//! decisions in `~/.loom/trust.json`, and stores optional API keys in
 //! `~/.loom/credentials.toml` with `0600` permissions on Unix. Environment
 //! variables always take precedence over stored credentials.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use loom_core::LoomError;
 use loom_providers::ApiKeyStore;
+use loom_runtime::ProjectTrustStore;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -19,21 +21,32 @@ use super::{Config, ProviderSettings, default_config_dir};
 /// Current onboarding wizard schema version.
 pub const ONBOARDING_VERSION: u32 = 1;
 
-/// Default filename for user-level onboarding and project-trust state.
+/// Default filename for user-level onboarding state.
 pub const STATE_FILE_NAME: &str = "state.json";
+
+/// Default filename for user-level project-trust decisions (`0600` on Unix).
+pub const TRUST_FILE_NAME: &str = "trust.json";
 
 /// Default filename for user-level provider credentials (`0600` on Unix).
 pub const CREDENTIALS_FILE_NAME: &str = "credentials.toml";
 
-/// User-level onboarding and project-trust state stored in `~/.loom/state.json`.
+/// Resolve the [`ProjectTrustStore`] rooted at `config_dir` (when provided) or
+/// [`default_config_dir`].
+pub fn default_trust_store(config_dir: Option<&Path>) -> Option<ProjectTrustStore> {
+    let dir = match config_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => default_config_dir()?,
+    };
+    Some(ProjectTrustStore::new(dir.join(TRUST_FILE_NAME)))
+}
+
+/// User-level onboarding state stored in `~/.loom/state.json`.
+///
+/// Project trust decisions live exclusively in `~/.loom/trust.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnboardingState {
     #[serde(default)]
     pub onboarding_version: u32,
-    #[serde(default)]
-    pub trusted_projects: BTreeSet<String>,
-    #[serde(default)]
-    pub dismissed_projects: BTreeSet<String>,
 }
 
 impl OnboardingState {
@@ -80,40 +93,6 @@ impl OnboardingState {
     /// Record global onboarding completion.
     pub fn mark_onboarding_complete(&mut self) {
         self.onboarding_version = ONBOARDING_VERSION;
-    }
-
-    /// Normalize a workspace path for stable set membership.
-    pub fn normalize_project_key(workspace: &Path) -> String {
-        std::fs::canonicalize(workspace)
-            .unwrap_or_else(|_| workspace.to_path_buf())
-            .display()
-            .to_string()
-    }
-
-    /// Whether `workspace` has been explicitly trusted by the user.
-    pub fn is_project_trusted(&self, workspace: &Path) -> bool {
-        self.trusted_projects
-            .contains(&Self::normalize_project_key(workspace))
-    }
-
-    /// Whether the user previously dismissed trust prompts for `workspace`.
-    pub fn is_project_dismissed(&self, workspace: &Path) -> bool {
-        self.dismissed_projects
-            .contains(&Self::normalize_project_key(workspace))
-    }
-
-    /// Record explicit user trust for `workspace`.
-    pub fn trust_project(&mut self, workspace: &Path) {
-        let key = Self::normalize_project_key(workspace);
-        self.dismissed_projects.remove(&key);
-        self.trusted_projects.insert(key);
-    }
-
-    /// Record that the user chose to keep `workspace` untrusted.
-    pub fn dismiss_project(&mut self, workspace: &Path) {
-        let key = Self::normalize_project_key(workspace);
-        self.trusted_projects.remove(&key);
-        self.dismissed_projects.insert(key);
     }
 }
 
@@ -682,27 +661,21 @@ mod tests {
     }
 
     #[test]
-    fn state_persists_onboarding_trust_and_dismiss() {
+    fn state_persists_onboarding_version_without_project_trust_fields() {
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join("state.json");
-        let project_a = dir.path().join("repo-a");
-        let project_b = dir.path().join("repo-b");
-        std::fs::create_dir_all(&project_a).unwrap();
-        std::fs::create_dir_all(&project_b).unwrap();
 
         let mut state = OnboardingState::default();
         assert!(!state.is_onboarding_complete());
         state.mark_onboarding_complete();
-        state.trust_project(&project_a);
-        state.dismiss_project(&project_b);
         state.save_to(&state_path).unwrap();
+
+        let raw = std::fs::read_to_string(&state_path).unwrap();
+        assert!(!raw.contains("trusted_projects"), "{raw}");
+        assert!(!raw.contains("dismissed_projects"), "{raw}");
 
         let loaded = OnboardingState::load_from(&state_path).unwrap();
         assert!(loaded.is_onboarding_complete());
-        assert!(loaded.is_project_trusted(&project_a));
-        assert!(!loaded.is_project_dismissed(&project_a));
-        assert!(loaded.is_project_dismissed(&project_b));
-        assert!(!loaded.is_project_trusted(&project_b));
 
         #[cfg(unix)]
         {

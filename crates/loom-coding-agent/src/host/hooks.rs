@@ -423,7 +423,6 @@ pub(crate) fn build_runtime_hooks(
     let groups = coding_tool_groups(config);
 
     let prompt_config_dir = state.config_dir().to_path_buf();
-    let trust_project = config.trust_project;
     let workspace = state.workspace().to_path_buf();
 
     let mut hooks = RuntimeHooks::new();
@@ -435,13 +434,13 @@ pub(crate) fn build_runtime_hooks(
             .ensure_provider_enabled(&resolved.provider)
     }));
     let provider_state = state.clone();
-    let provider_config = config.clone();
     let provider_slot = user_input_slot.clone();
     hooks.base_tools_provider = Some(Arc::new(move |context: &ToolBuildContext<'_>| {
-        let description = delegate_description_for(&provider_state, &provider_config, context);
+        let live_config = provider_state.config();
+        let description = delegate_description_for(&provider_state, &live_config, context);
         base_tools(
             &provider_state,
-            &provider_config,
+            &live_config,
             context,
             &provider_slot,
             description,
@@ -460,10 +459,11 @@ pub(crate) fn build_runtime_hooks(
     hooks = hooks.with_skills_config(config.skills_runtime_config());
     hooks.skills_metadata_max_bytes = Some(skills_metadata_max_bytes);
     hooks.prompt_assembler = Some(Arc::new(move |context: &PromptContext<'_>| {
+        let live_trust = prompt_state.config().trust_project;
         let mut prompt = crate::prompt::system_prompt_for_with_trust_and_config_dir_and_skills_body(
             context.workspace,
             context.tools,
-            trust_project,
+            live_trust,
             &assembler_config_dir,
             context.skills_metadata_body,
         );
@@ -493,10 +493,11 @@ pub(crate) fn build_runtime_hooks(
     }));
     let mut hook_registry = HookRegistry::new();
     if !disabled.is_hook("context") {
-        hook_registry.add(Arc::new(
-            ContextPromptHook::new(&workspace, &prompt_config_dir)
-                .with_trust_project(trust_project),
-        ));
+        hook_registry.add(Arc::new(DynamicContextPromptHook {
+            state: state.clone(),
+            workspace,
+            user_config_dir: prompt_config_dir.clone(),
+        }));
     }
     hooks.hooks = hook_registry;
 
@@ -565,6 +566,28 @@ pub(crate) fn build_runtime_hooks(
         metadata
     });
     Ok(hooks)
+}
+
+/// Reads `trust_project` from live [`CodingHostState`] so in-session `/trust`
+/// toggles take effect immediately on the next prompt build.
+struct DynamicContextPromptHook {
+    state: CodingHostState,
+    workspace: std::path::PathBuf,
+    user_config_dir: std::path::PathBuf,
+}
+
+#[async_trait]
+impl loom_core::Hook for DynamicContextPromptHook {
+    async fn on_system_prompt(
+        &self,
+        sections: &mut Vec<loom_core::PromptSection>,
+    ) -> Result<(), LoomError> {
+        let trusted = self.state.config().trust_project;
+        ContextPromptHook::new(&self.workspace, &self.user_config_dir)
+            .with_trust_project(trusted)
+            .on_system_prompt(sections)
+            .await
+    }
 }
 
 /// Exempts owned non-running child worktrees (`.loom/worktrees/<child_id>`)

@@ -45,9 +45,9 @@ pub use notifications::{UiNotificationsSettings, resolved_ui_notifications};
 pub use onboarding::{
     CREDENTIALS_FILE_NAME, CUSTOM_API_KEY_ENV, CredentialSource, CredentialsFile,
     CredentialsFileApiKeyStore, ONBOARDING_VERSION, OnboardingProviderPreset, OnboardingState,
-    ProviderCredential, ProviderReadiness, STATE_FILE_NAME, apply_provider_selection_to_config,
-    apply_provider_selection_to_runtime_config, detect_provider_readiness,
-    resolve_provider_api_key, write_private_atomic,
+    ProviderCredential, ProviderReadiness, STATE_FILE_NAME, TRUST_FILE_NAME,
+    apply_provider_selection_to_config, apply_provider_selection_to_runtime_config,
+    default_trust_store, detect_provider_readiness, resolve_provider_api_key, write_private_atomic,
 };
 pub(crate) use permissions::append_permission_rule;
 pub use permissions::{permission_rules, validate_tool_groups};
@@ -209,20 +209,72 @@ impl BuiltinsSettings {
 }
 
 impl Config {
-    /// Layered load: user config at `<home>/.loom/config.toml` overlaid by
-    /// project `<cwd>/.loom/config.toml`.
+    /// Layered load: user config at `<config_dir>/config.toml` overlaid by
+    /// project `<cwd>/.loom/config.toml`, consulting `<config_dir>/trust.json`
+    /// before merging project config.
     pub fn load(cwd: &Path) -> Result<Config, LoomError> {
-        let project = Self::project_config_path(cwd);
-        let user = Self::user_config_path();
-        Self::load_paths(Some(&project), user.as_deref())
+        match default_config_dir() {
+            Some(config_dir) => Self::load_with_config_dir_and_trust(cwd, &config_dir, None),
+            None => {
+                let project = Self::project_config_path(cwd);
+                Self::load_paths(Some(&project), None)
+            }
+        }
     }
 
     /// Layered load with an explicit user config directory; avoids HOME and
-    /// `LOOM_CONFIG_DIR` lookups for embedded hosts.
+    /// `LOOM_CONFIG_DIR` lookups for embedded hosts and consults
+    /// `<config_dir>/trust.json` before merging project config.
     pub fn load_with_config_dir(cwd: &Path, config_dir: &Path) -> Result<Config, LoomError> {
+        Self::load_with_config_dir_and_trust(cwd, config_dir, None)
+    }
+
+    /// Layered load with an explicit user config directory and optional live
+    /// trust override (`Some(true)` = trust project for this load, `Some(false)`
+    /// = keep project untrusted for this load, `None` = consult `trust.json`).
+    ///
+    /// A project's own `.loom/config.toml` can never grant trust to itself.
+    pub fn load_with_config_dir_and_trust(
+        cwd: &Path,
+        config_dir: &Path,
+        trust_override: Option<bool>,
+    ) -> Result<Config, LoomError> {
         let project = Self::project_config_path(cwd);
         let user = config_dir.join("config.toml");
-        Self::load_paths(Some(&project), Some(&user))
+        let store_trusted = match trust_override {
+            Some(_) => false,
+            None => {
+                default_trust_store(Some(config_dir))
+                    .and_then(|store| store.get(cwd).ok().flatten())
+                    == Some(true)
+            }
+        };
+        let factory = ProviderFactory::builtin();
+        let config = loom_runtime::load_layered_toml(
+            Some(&user),
+            Some(&project),
+            Config::default,
+            |base| match trust_override {
+                Some(override_trust) => override_trust,
+                None => base.trust_project || store_trusted,
+            },
+            |mut base, project, trusted| {
+                base.trust_project = trusted;
+                base.merged_with(&project)
+            },
+        )?;
+        let mut config = config;
+        config.trust_project = match trust_override {
+            Some(override_trust) => override_trust,
+            None => config.trust_project || store_trusted,
+        };
+        loom_runtime::validate_providers_with_factory(&config.runtime_config(), &factory)?;
+        subagent::validate_loaded_config_with_factory(&config, &factory)?;
+        crate::builtin_policy::validate_builtin_policy(&config)?;
+        resource_filters(&config)?;
+        config.validate_resources()?;
+        try_build_catalog_with_base(&config, factory.builtin_catalog())?;
+        Ok(config)
     }
 
     /// Testable variant with explicit paths (None = skip that layer; files may

@@ -90,11 +90,11 @@ pub fn build_welcome_spec(ctx: &WelcomeContext) -> WelcomeSpec {
             WelcomeTone::Normal,
         ),
         (false, true, Some(items)) => (
-            format!("untrusted ({items}) · AGENTS.md found"),
+            format!("untrusted ({items}) · run /trust · AGENTS.md found"),
             WelcomeTone::Warning,
         ),
         (false, false, Some(items)) => (
-            format!("untrusted ({items}) · run /init for AGENTS.md"),
+            format!("untrusted ({items}) · run /trust"),
             WelcomeTone::Warning,
         ),
         (false, true, None) => (

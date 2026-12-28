@@ -191,6 +191,23 @@ impl CodingHostState {
             .clone()
     }
 
+    pub(crate) fn swap_config(&self, next: Config) -> Config {
+        let mut guard = self
+            .inner
+            .config
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        std::mem::replace(&mut *guard, next)
+    }
+
+    pub(crate) fn set_config(&self, next: Config) {
+        *self
+            .inner
+            .config
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = next;
+    }
+
     pub fn runtime_config(&self) -> RuntimeConfig {
         self.inner
             .runtime_config

@@ -234,6 +234,16 @@ impl RuntimeSession {
         let target_changed = new_resolved.model != self.resolved.model
             || new_resolved.provider != self.resolved.provider;
         let provider_impl_changed = new_provider.name() != self.provider.name();
+        #[cfg(feature = "mcp")]
+        let previous_mcp_trust = if new_config.trust_project != self.config.trust_project
+            && let Some(mcp) = self.mcp.as_mut()
+        {
+            let prev = mcp.project_trusted();
+            mcp.set_project_trusted(new_config.trust_project)?;
+            Some(prev)
+        } else {
+            None
+        };
         let previous_config = std::mem::replace(&mut self.config, new_config);
         let previous_catalog = std::mem::replace(&mut self.catalog, new_catalog);
         let previous_resolved = std::mem::replace(&mut self.resolved, new_resolved);
@@ -243,6 +253,12 @@ impl RuntimeSession {
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
             self.provider = previous_provider;
+            #[cfg(feature = "mcp")]
+            if let Some(prev) = previous_mcp_trust
+                && let Some(mcp) = self.mcp.as_mut()
+            {
+                let _ = mcp.set_project_trusted(prev);
+            }
             self.refresh_extension_scope();
             return Err(error);
         }
@@ -259,6 +275,12 @@ impl RuntimeSession {
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
             self.provider = previous_provider;
+            #[cfg(feature = "mcp")]
+            if let Some(prev) = previous_mcp_trust
+                && let Some(mcp) = self.mcp.as_mut()
+            {
+                let _ = mcp.set_project_trusted(prev);
+            }
             let _ = self.rebuild_agent();
             self.refresh_extension_scope();
             return Err(error);

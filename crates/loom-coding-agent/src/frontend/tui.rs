@@ -100,20 +100,12 @@ pub async fn run_tui_frontend(
 /// workspaces come first in listed order, then remote commands. On exit (or a
 /// startup failure) remote children are killed and in-process servers are
 /// awaited with a bounded timeout.
-pub async fn run_tui_frontend_with(mut launch: TuiLaunch) -> Result<(), LoomError> {
+pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
     let state_path = crate::config::OnboardingState::default_path();
     let mut onboarding_state = state_path
         .as_deref()
         .and_then(|path| crate::config::OnboardingState::load_from(path).ok())
         .unwrap_or_default();
-    for local in &mut launch.local_workspaces {
-        crate::frontend::project_onboarding::resolve_project_trust(
-            &local.workspace,
-            &mut local.config,
-            &mut onboarding_state,
-            state_path.as_deref(),
-        );
-    }
     let initial_workspace = launch
         .local_workspaces
         .first()
@@ -163,15 +155,25 @@ pub async fn run_tui_frontend_with(mut launch: TuiLaunch) -> Result<(), LoomErro
         .with_welcome(crate::frontend::welcome::build_welcome_spec(&welcome_ctx))
         .with_tool_renderers(crate::frontend::tool_renderers::coding_tool_renderers())
         .with_item_renderers(crate::frontend::tool_renderers::coding_transcript_item_renderers());
-    if welcome_ctx.provider_configured {
-        if !onboarding_state.is_onboarding_complete() {
-            onboarding_state.mark_onboarding_complete();
-            if let Some(path) = state_path.as_deref() {
-                let _ = onboarding_state.save_to(path);
-            }
+    if welcome_ctx.provider_configured && !onboarding_state.is_onboarding_complete() {
+        onboarding_state.mark_onboarding_complete();
+        if let Some(path) = state_path.as_deref() {
+            let _ = onboarding_state.save_to(path);
         }
-    } else if !onboarding_state.is_onboarding_complete() {
-        options = options.with_initial_commands(vec!["/setup".to_string()]);
+    }
+    let primary_store_decision = launch.local_workspaces.first().and_then(|local| {
+        crate::config::default_trust_store(None)
+            .and_then(|store| store.get(&local.workspace).ok().flatten())
+    });
+    let initial_commands = build_initial_commands(
+        welcome_ctx.provider_configured,
+        onboarding_state.is_onboarding_complete(),
+        welcome_ctx.project_trusted,
+        primary_store_decision,
+        welcome_ctx.untrusted_items.is_some(),
+    );
+    if !initial_commands.is_empty() {
+        options = options.with_initial_commands(initial_commands);
     }
     if !initial_workspace.is_empty() {
         options = options.with_workspace(initial_workspace);
@@ -189,6 +191,24 @@ pub async fn run_tui_frontend_with(mut launch: TuiLaunch) -> Result<(), LoomErro
         (Ok(()), Err(error)) => Err(error),
         (Ok(()), Ok(())) => Ok(()),
     }
+}
+
+/// Compute ordered slash commands queued when the TUI first opens.
+pub(crate) fn build_initial_commands(
+    provider_configured: bool,
+    onboarding_complete: bool,
+    project_trusted: bool,
+    store_decision: Option<bool>,
+    has_untrusted_inventory: bool,
+) -> Vec<String> {
+    let mut commands = Vec::new();
+    if !provider_configured && !onboarding_complete {
+        commands.push("/setup".to_string());
+    }
+    if !project_trusted && store_decision.is_none() && has_untrusted_inventory {
+        commands.push("/trust prompt".to_string());
+    }
+    commands
 }
 
 fn map_tui_error(error: TuiError) -> LoomError {
@@ -253,6 +273,25 @@ mod tests {
             "/tmp/ws",
         ]);
         assert!(should_use_tui(&parsed, true, true));
+    }
+
+    #[test]
+    fn initial_commands_orders_setup_before_trust_prompt() {
+        assert_eq!(
+            super::build_initial_commands(false, false, false, None, true),
+            vec!["/setup".to_string(), "/trust prompt".to_string()]
+        );
+        assert_eq!(
+            super::build_initial_commands(true, true, false, None, true),
+            vec!["/trust prompt".to_string()]
+        );
+        assert!(super::build_initial_commands(true, true, false, Some(false), true).is_empty());
+        assert!(super::build_initial_commands(true, true, true, None, true).is_empty());
+        assert!(super::build_initial_commands(true, true, false, None, false).is_empty());
+        assert_eq!(
+            super::build_initial_commands(false, false, false, Some(false), true),
+            vec!["/setup".to_string()]
+        );
     }
 
     #[test]

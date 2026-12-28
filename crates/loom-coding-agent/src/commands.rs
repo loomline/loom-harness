@@ -22,6 +22,7 @@ pub const THINKING_LEVELS: &[&str] = &["off", "low", "medium", "high"];
 
 pub(crate) const INIT_DESCRIPTION: &str = "Ask the model to create or update AGENTS.md";
 pub(crate) const SETUP_DESCRIPTION: &str = "Configure model provider and onboarding";
+pub(crate) const TRUST_DESCRIPTION: &str = "Inspect or change project trust for this workspace";
 pub(crate) const MODE_DESCRIPTION: &str = "Show or set the permission mode";
 pub(crate) const EXT_DESCRIPTION: &str = "Manage extension packages";
 pub(crate) const EXTENSIONS_DESCRIPTION: &str = "List loaded extensions";
@@ -72,6 +73,14 @@ fn coding_commands() -> Vec<CodingCommand> {
             description: SETUP_DESCRIPTION,
             kind: CommandKind::Extension,
             hint: Some("[status]"),
+            output_action: CommandOutputAction::Display,
+            action: None,
+        },
+        CodingCommand {
+            name: "trust",
+            description: TRUST_DESCRIPTION,
+            kind: CommandKind::Extension,
+            hint: Some("[status|prompt|enable|disable]"),
             output_action: CommandOutputAction::Display,
             action: None,
         },

@@ -60,6 +60,7 @@ pub(crate) fn extension_source_fingerprint_with_base(
     include_bundled_goal: bool,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
+    config.trust_project.hash(&mut hasher);
     let layout = config::workspace_layout_with_config_dir(workspace, config_dir);
     let mut roots = Vec::new();
     if let Some(dir) = layout.user_extensions_dir() {

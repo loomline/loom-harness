@@ -18,6 +18,7 @@ mod skills_command;
 mod skills_watcher;
 mod state;
 mod state_support;
+mod trust_command;
 
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};

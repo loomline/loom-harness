@@ -148,6 +148,21 @@ impl McpConfig {
         }
     }
 
+    pub(crate) fn with_project_trusted(&self, project_trusted: bool) -> Self {
+        match self {
+            Self::Paths {
+                user_config_path,
+                project_config_path,
+                ..
+            } => Self::Paths {
+                user_config_path: user_config_path.clone(),
+                project_config_path: project_config_path.clone(),
+                project_trusted,
+            },
+            Self::Settings(settings) => Self::Settings(settings.clone()),
+        }
+    }
+
     /// Load and validate effective settings. Missing files yield empty
     /// settings; malformed files, invalid entries, namespace collisions, and
     /// invalid injected settings fail closed.
