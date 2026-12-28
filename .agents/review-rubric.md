@@ -84,12 +84,10 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   Pair `pending_ui_prompt_count` with an RAII `Drop` guard, update `PendingUi::params.document` in `ExtensionUiShared::update`, and seed `Snapshot::pending_extension_ui` across all four TUI snapshot paths (`from_snapshot_with_renderers`, `apply_opened`, `apply_resync`, `apply_reloaded`) while propagating returned `Effect`s.
 - **App-server lock order, pruned subscribers & journal shutdown `[hits: 1]`**:
   Never acquire `ownership.owners` while holding `runtime.shared.state` (`try_load`/`try_subscribe` use `ensure_subscribed_for_runtime`); check `ownership.has_other_subscribers` in `unsubscribe` so pruned slow subscribers cannot tear down healthy shared sessions; fall back to snapshot-only in `try_subscribe` when `1 + replay_params.len() > outbound.capacity()`; send `JournalCommand::Shutdown` before dropping `tx` in `JournalFile::close` so stray sender clones cannot deadlock `blocking_recv`.
-- **TUI advisory keybinding hints & UTF-8 slicing `[hits: 1]`**:
-  `loom-tui/src/keymap.rs` must block unmodified printable `KeyCode::Char(_)`
-  keys from plugin `KeybindingHint` entries and use
-  `resolve_without_extension_hints` in search / Vim insert mode. Command
-  completion (`loom-tui/src/command_complete.rs`) must advance whitespace via
-  `char_indices()` + `ch.len_utf8()`, never `ws_idx + 1`.
+- **TUI hygiene, inline commit & lazy-render invariants `[hits: 2]`**:
+  Block unmodified printable chars from plugin `KeybindingHint` entries and use `resolve_without_extension_hints` in search/Vim insert; advance whitespace via `char_indices()` + `ch.len_utf8()`. Gate `PasteBurst` out of pager/select modes and hold single-line trailing `Enter` for submit; clear expired `InlineReflowState.due` while streaming to avoid busy-spin; never coalesce/pop cells below `Transcript.committed_cell_count`; hydrate offscreen cells (`ensure_cell_range`) before copy/select and adjust `top_delta` on lazy height changes; enforce `read_only` before input-prefix dispatch and `0o700`/`0o600` + `O_NOFOLLOW` + `Read::take` on clipboard/history files.
+- **App-server steer/snapshot/reload parity `[hits: 1]`**:
+  Clear tracked steers in `RuntimeState::queued_inputs` on turn completion even when `residual_steers` is empty; read lock-free `cached_active_work()` (not stale `state.active_work`) when `backend.try_lock()` fails in `snapshot_locked`; compare `SubagentHost::ptr_eq` in `register_parent` so reloaded parents reinstall approval bubbling and lifecycle observers; clear `scope_options` during Tier 4 erasure.
 - **Harness boundaries & `PlanExtension` hygiene `[hits: 1]`**:
   Keep zero `plan` / coding-agent concepts in harness crates (enforced by
   `PLAN_MODE_FORBIDDEN_CRATES` and `EXT_ALLOWED_DEPS` in
