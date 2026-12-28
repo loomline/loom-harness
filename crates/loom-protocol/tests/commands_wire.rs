@@ -378,7 +378,8 @@ fn method_names_are_listed_for_feature_detection() {
         );
     }
     assert!(methods::ALL.contains(&methods::COMMAND_COMPLETE));
-    assert_eq!(methods::ALL.len(), 43);
+    assert!(methods::ALL.contains(&methods::SESSION_DEQUEUE_INPUT));
+    assert_eq!(methods::ALL.len(), 44);
 }
 
 #[test]

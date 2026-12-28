@@ -304,6 +304,7 @@ fn initialize_and_envelope_samples_match_definitions() {
             permission_modes: Vec::new(),
             permission_mode_descriptors: Vec::new(),
             approval_recorder: true,
+            input_queue: true,
         },
         workspace: Some(WorkspaceInfo {
             root: "/workspace".to_string(),
@@ -419,6 +420,7 @@ fn snapshot_sample_matches_definition() {
         ui_render_descriptors: vec![sample_render_descriptor()],
         ui_resources: vec![sample_resource()],
         themes: Vec::new(),
+        queued_inputs: Vec::new(),
     };
     let value = serde_json::to_value(&snapshot).unwrap();
     validate_definition(&schema, "Snapshot", &value);
@@ -478,6 +480,7 @@ fn session_event_variants_and_samples_match_definitions() {
             "ui_prompt_state_changed",
             vec!["active_count", "depth", "waiting_for_input"],
         ),
+        ("queued_inputs_updated", vec![]),
         ("custom", vec![]),
     ];
     let variants = schema["definitions"]["SessionEvent"]["oneOf"]
@@ -563,11 +566,20 @@ fn session_event_variants_and_samples_match_definitions() {
             depth: 2,
             waiting_for_input: true,
         }),
+        event_params(SessionEvent::QueuedInputsUpdated {
+            items: vec![loom_protocol::QueuedInputItem {
+                id: "q-1".to_string(),
+                text: "follow up".to_string(),
+                behavior: loom_protocol::StreamingBehavior::FollowUp,
+                attachment_count: 0,
+                created_at_ms: 1_700_000_000_000,
+            }],
+        }),
     ];
     for sample in &samples {
         validate_definition(&schema, "SessionEventParams", sample);
     }
-    let descriptor_event = &samples[samples.len() - 5];
+    let descriptor_event = &samples[samples.len() - 6];
     assert_eq!(descriptor_event["event"]["type"], "ui_descriptors");
     assert_eq!(
         descriptor_event["event"]["descriptors"][0]["slot"],
@@ -577,18 +589,18 @@ fn session_event_variants_and_samples_match_definitions() {
         descriptor_event["event"]["render_descriptors"][0]["kind"],
         "entry"
     );
-    let resource_event = &samples[samples.len() - 4];
+    let resource_event = &samples[samples.len() - 5];
     assert_eq!(resource_event["event"]["type"], "ui_resources");
     assert_eq!(
         resource_event["event"]["ui_resources"][0]["uri"],
         "ui://ext/dashboard"
     );
-    let commands_changed_event = &samples[samples.len() - 3];
+    let commands_changed_event = &samples[samples.len() - 4];
     assert_eq!(commands_changed_event["event"]["type"], "commands_changed");
-    let themes_changed_event = &samples[samples.len() - 2];
+    let themes_changed_event = &samples[samples.len() - 3];
     assert_eq!(themes_changed_event["event"]["type"], "themes_changed");
     assert_eq!(themes_changed_event["event"]["themes"][0]["name"], "solar");
-    let prompt_state_event = samples.last().unwrap();
+    let prompt_state_event = &samples[samples.len() - 2];
     assert_eq!(
         prompt_state_event["event"]["type"],
         "ui_prompt_state_changed"
@@ -596,6 +608,9 @@ fn session_event_variants_and_samples_match_definitions() {
     assert_eq!(prompt_state_event["event"]["active_count"], 2);
     assert_eq!(prompt_state_event["event"]["depth"], 2);
     assert_eq!(prompt_state_event["event"]["waiting_for_input"], true);
+    let queued_event = samples.last().unwrap();
+    assert_eq!(queued_event["event"]["type"], "queued_inputs_updated");
+    assert_eq!(queued_event["event"]["items"][0]["id"], "q-1");
 }
 
 #[test]

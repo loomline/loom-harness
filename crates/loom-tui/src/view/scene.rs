@@ -19,11 +19,12 @@ use crate::transcript::TranscriptRow;
 use super::agent_strip::{agent_strip_lines, agent_strip_row_count};
 use super::chrome::{box_inner, framed_box};
 use super::command_complete::compose_command_complete_palette;
-use super::composer::{attachments_line, composer_window, compute_layout_full};
+use super::composer::{attachments_line, composer_window, compute_layout_with_queue};
 use super::file_palette::compose_file_palette;
 use super::footer::footer_line;
 use super::modal::compose_modal;
 use super::palette::compose_palette;
+use super::queued_inputs::{queued_inputs_lines, queued_inputs_row_count};
 use super::side_panel::{compose_side_panel, split_transcript};
 use super::tab_bar::{tab_bar_line, tab_bar_visible};
 
@@ -57,6 +58,8 @@ pub struct Scene {
     pub welcome: Option<SceneRegion>,
     /// Optional read-only child-session side panel shown beside the transcript.
     pub side_panel: Option<SidePanelScene>,
+    /// Optional preview of queued steer/follow-up inputs directly above the composer.
+    pub queued_inputs: Option<SceneRegion>,
     /// Optional attachment summary row.
     pub attachments: Option<SceneRegion>,
     /// Optional bordered composer box.
@@ -176,6 +179,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             transcript: empty_transcript_scene(Rect::new(area.x, area.y, 0, 0), state),
             welcome: None,
             side_panel: None,
+            queued_inputs: None,
             attachments: None,
             composer: None,
             agent_strip: None,
@@ -270,7 +274,12 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             }
         }
     }
-    let mut layout = compute_layout_full(
+    let queued_rows = if modal_dock_height > 0 {
+        0
+    } else {
+        queued_inputs_row_count(state, area.height)
+    };
+    let mut layout = compute_layout_with_queue(
         body,
         !state.attachments.is_empty(),
         if modal_dock_height > 0 {
@@ -280,6 +289,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         },
         tab_bar_visible(state),
         strip_rows,
+        queued_rows,
     );
     let mut modal_dock_y = None;
     if modal_dock_height > 0 {
@@ -299,6 +309,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
                 ms.area.height = used;
             }
             layout.composer = None;
+            layout.queued_inputs = None;
             layout.attachments = None;
             layout.transcript = Rect::new(
                 body.x,
@@ -392,6 +403,11 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     };
     let side_panel = side_panel_area.and_then(|rect| compose_side_panel(state, rect, theme));
     state.record_side_panel_view(side_panel.as_ref().map(|panel| panel.area));
+
+    let queued_inputs = layout.queued_inputs.and_then(|rect| {
+        let lines = queued_inputs_lines(state, rect.width as usize, area.height, theme);
+        (!lines.is_empty()).then_some(SceneRegion { area: rect, lines })
+    });
 
     let attachments = layout.attachments.map(|rect| {
         let names: Vec<String> = state
@@ -557,6 +573,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         transcript,
         welcome,
         side_panel,
+        queued_inputs,
         attachments,
         composer,
         agent_strip,

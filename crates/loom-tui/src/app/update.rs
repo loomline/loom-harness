@@ -215,6 +215,9 @@ impl AppState {
             SessionEvent::UiPromptStateChanged { active_count, .. } => {
                 self.pending_ui_prompt_count = *active_count;
             }
+            SessionEvent::QueuedInputsUpdated { items } => {
+                self.queued_inputs = items.clone();
+            }
             _ => {}
         }
         search_effects
@@ -329,6 +332,7 @@ impl AppState {
                         &snapshot.ui_render_descriptors,
                     );
                     self.set_themes(snapshot.themes.clone());
+                    self.queued_inputs = snapshot.queued_inputs.clone();
                     let item_renderers = self.transcript.item_renderers().clone();
                     self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
                     // Metadata-only refresh keeps the local transcript and
@@ -388,6 +392,11 @@ impl AppState {
                 }
                 Vec::new()
             }
+            RpcOutcome::InputDequeued {
+                session_id,
+                input_id,
+                result,
+            } => self.apply_input_dequeued(&session_id, &input_id, result),
             RpcOutcome::Sessions(Ok(result)) => {
                 self.apply_sessions(result.sessions);
                 Vec::new()
@@ -683,6 +692,7 @@ impl AppState {
         self.active_turn = snapshot.active_turn.clone();
         self.active_work = snapshot.active_work;
         self.pending_ui_prompt_count = snapshot.pending_ui_prompt_count;
+        self.queued_inputs = snapshot.queued_inputs.clone();
         self.activity = if self.running {
             Activity::Working
         } else {
@@ -807,6 +817,7 @@ impl AppState {
         self.active_turn = snapshot.active_turn.clone();
         self.active_work = snapshot.active_work;
         self.pending_ui_prompt_count = snapshot.pending_ui_prompt_count;
+        self.queued_inputs = snapshot.queued_inputs.clone();
         self.activity = if self.running {
             Activity::Working
         } else {
@@ -882,6 +893,7 @@ impl AppState {
         self.active_turn = snapshot.active_turn.clone();
         self.active_work = snapshot.active_work;
         self.pending_ui_prompt_count = snapshot.pending_ui_prompt_count;
+        self.queued_inputs = snapshot.queued_inputs.clone();
         self.activity = if self.running {
             Activity::Working
         } else {

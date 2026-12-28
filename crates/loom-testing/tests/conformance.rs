@@ -113,6 +113,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
             compaction_events: true,
             retry_events: true,
             approval_recorder: false,
+            input_queue: false,
             methods: methods::ALL
                 .iter()
                 .map(|method| method.to_string())
@@ -238,6 +239,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
         ui_render_descriptors: vec![render],
         ui_resources: vec![resource],
         themes: Vec::new(),
+        queued_inputs: Vec::new(),
     };
     let snapshot_value = serde_json::to_value(&snapshot).unwrap();
     for field in [

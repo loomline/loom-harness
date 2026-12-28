@@ -8,11 +8,12 @@ use loom_protocol::SessionEvent;
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RequestId, RpcError};
 use loom_protocol::params::{
-    PromptContent, SessionCancelParams, SessionCompactParams, SessionPromptParams,
-    StreamingBehavior,
+    PromptContent, SessionCancelParams, SessionCompactParams, SessionDequeueInputParams,
+    SessionPromptParams, StreamingBehavior,
 };
 use loom_protocol::results::{
-    CancelStatus, CompactStatus, SessionCancelResult, SessionCompactResult, SessionPromptResult,
+    CancelStatus, CompactStatus, SessionCancelResult, SessionCompactResult,
+    SessionDequeueInputResult, SessionPromptResult,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -454,24 +455,31 @@ async fn try_prompt(
             .expect("active turn checked")
             .turn_id
             .clone();
-        let accepted = {
+        let created_at_ms = crate::runtime::now_unix_ms();
+        let (accepted, pre_attach, backend_steer_id) = {
             let active = runtime_state.active.as_mut().expect("active turn checked");
             match active.steer.as_ref() {
                 Some(steer) => {
-                    if steer.steer(input.clone()) {
-                        true
+                    let (ok, steer_id) = steer.steer_with_id(input.clone());
+                    if ok {
+                        (true, false, steer_id)
                     } else {
                         active.accepting_steer = false;
-                        false
+                        (false, false, None)
                     }
                 }
                 None => {
                     active.pending_steers.push(input.clone());
-                    true
+                    (true, true, None)
                 }
             }
         };
         if accepted {
+            if pre_attach {
+                runtime_state.enqueue_tracked_pre_attach_steer(input.clone(), created_at_ms);
+            } else {
+                runtime_state.enqueue_tracked_steer(input.clone(), backend_steer_id, created_at_ms);
+            }
             let value = serde_json::to_value(SessionPromptResult {
                 turn_id: Some(turn_id.clone()),
                 queued: true,
@@ -481,9 +489,15 @@ async fn try_prompt(
                 runtime_state.idempotency.insert(key, value.clone());
             }
             state.send_result(request_id.clone(), value).await;
+            shared.emit_queued_inputs_locked(&mut runtime_state).await;
             emit_user_message_locked(&shared, &mut runtime_state, &turn_id, &input, false).await;
         } else {
             let follow_up_id = Uuid::new_v4().simple().to_string();
+            runtime_state.enqueue_tracked_follow_up(
+                follow_up_id.clone(),
+                input.clone(),
+                created_at_ms,
+            );
             runtime_state.follow_ups.push_back(QueuedTurn {
                 turn_id: follow_up_id.clone(),
                 input,
@@ -499,10 +513,13 @@ async fn try_prompt(
                 runtime_state.idempotency.insert(key, value.clone());
             }
             state.send_result(request_id.clone(), value).await;
+            shared.emit_queued_inputs_locked(&mut runtime_state).await;
         }
         shared.sync_user_input_pending(&runtime_state);
     } else {
         let turn_id = Uuid::new_v4().simple().to_string();
+        let created_at_ms = crate::runtime::now_unix_ms();
+        runtime_state.enqueue_tracked_follow_up(turn_id.clone(), input.clone(), created_at_ms);
         runtime_state.follow_ups.push_back(QueuedTurn {
             turn_id: turn_id.clone(),
             input,
@@ -519,9 +536,31 @@ async fn try_prompt(
             runtime_state.idempotency.insert(key, value.clone());
         }
         state.send_result(request_id.clone(), value).await;
+        shared.emit_queued_inputs_locked(&mut runtime_state).await;
     }
     drop(runtime_state);
     Ok(())
+}
+
+pub(in crate::handlers) async fn dequeue_input(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionDequeueInputParams = parse_params(request)?;
+    let runtime = get_registered(state, &params.session_id)
+        .await
+        .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
+    let shared = runtime.shared.clone();
+    let mut runtime_state = shared.state.lock().await;
+    if shared.is_deleted() || shared.is_deleting() || shared.is_unsubscribed() {
+        return Err(RpcError::session_not_found(&params.session_id));
+    }
+    let (removed, changed) = runtime_state.dequeue_input(&params.input_id);
+    if changed {
+        shared.sync_user_input_pending(&runtime_state);
+        shared.emit_queued_inputs_locked(&mut runtime_state).await;
+    }
+    to_value(SessionDequeueInputResult { removed })
 }
 
 pub(in crate::handlers) async fn cancel(
@@ -543,7 +582,14 @@ pub(in crate::handlers) async fn cancel(
             if !child_runtime.shared.is_unsubscribed() {
                 if !child_state.follow_ups.is_empty() {
                     child_state.follow_ups.clear();
+                    let changed = child_state.clear_tracked_follow_ups();
                     child_runtime.shared.sync_user_input_pending(&child_state);
+                    if changed {
+                        child_runtime
+                            .shared
+                            .emit_queued_inputs_locked(&mut child_state)
+                            .await;
+                    }
                 }
                 if let Some(active) = child_state.active.as_mut() {
                     active.cancel.cancel();
@@ -580,7 +626,14 @@ pub(in crate::handlers) async fn cancel(
         }
         if !runtime_state.follow_ups.is_empty() {
             runtime_state.follow_ups.clear();
+            let changed = runtime_state.clear_tracked_follow_ups();
             runtime.shared.sync_user_input_pending(&runtime_state);
+            if changed {
+                runtime
+                    .shared
+                    .emit_queued_inputs_locked(&mut runtime_state)
+                    .await;
+            }
         }
         if let Some(active) = runtime_state.active.as_mut() {
             active.cancel.cancel();
@@ -711,6 +764,9 @@ pub(in crate::handlers) async fn compact(
         // session was cancelled, killed, or closed while compacting.
         if shared.is_killed() || cancel.is_cancelled() {
             runtime_state.follow_ups.clear();
+            if runtime_state.clear_tracked_follow_ups() {
+                shared.emit_queued_inputs_locked(&mut runtime_state).await;
+            }
         } else if !shared.is_closed()
             && runtime_state.active.is_none()
             && !runtime_state.follow_ups.is_empty()

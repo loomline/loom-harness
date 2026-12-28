@@ -1,3 +1,4 @@
+mod input_queue;
 mod snapshot;
 mod state;
 
@@ -25,6 +26,7 @@ use crate::ownership::{
 };
 use crate::server::Outbound;
 
+pub use input_queue::{TrackedQueuedInput, build_queued_input_item};
 pub use snapshot::resolve_stale_pending;
 pub(crate) use snapshot::{
     TRANSCRIPT_PAGE_BYTE_BUDGET, emit_extension_content_updates_locked,
@@ -51,7 +53,7 @@ fn next_log_epoch() -> u64 {
     NEXT_LOG_EPOCH.fetch_add(1, Ordering::SeqCst)
 }
 
-fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -271,6 +273,8 @@ impl RuntimeShared {
                 usage,
                 active: None,
                 follow_ups: VecDeque::new(),
+                queued_inputs: VecDeque::new(),
+                next_queued_input_seq: 1,
                 pending_user_messages: Vec::new(),
                 seen_extension_content_ids: BoundedIdSet::default(),
                 waiters: HashMap::new(),
@@ -558,6 +562,14 @@ impl RuntimeShared {
     pub(crate) fn with_outbound_cancel(mut self, cancel: CancellationToken) -> Self {
         self.outbound_close = cancel;
         self
+    }
+
+    /// Emits an authoritative replacement of the session's queued inputs while
+    /// the caller holds the runtime state lock.
+    pub async fn emit_queued_inputs_locked(&self, state: &mut RuntimeState) {
+        let items = state.queued_input_items();
+        self.emit_locked(state, SessionEvent::QueuedInputsUpdated { items })
+            .await;
     }
 
     /// Replaces session metadata and emits `state_changed` only when the

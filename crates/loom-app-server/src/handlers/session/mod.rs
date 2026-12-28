@@ -27,7 +27,7 @@ use crate::runtime::{RuntimeShared, SessionRuntime, apply_context_info, latest_s
 use crate::server::ConnectionState;
 use crate::translate::Translator;
 
-pub(super) use ops::{cancel, compact, prompt};
+pub(super) use ops::{cancel, compact, dequeue_input, prompt};
 pub(super) use stream::{continue_work, load, subscribe, unsubscribe};
 
 pub(super) async fn get_registered(

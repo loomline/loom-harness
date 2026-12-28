@@ -12,6 +12,7 @@ pub const SESSION_UNSUBSCRIBE: &str = "session/unsubscribe";
 pub const SESSION_RESUME: &str = "session/resume";
 pub const SESSION_CONTINUE: &str = "session/continue";
 pub const SESSION_PROMPT: &str = "session/prompt";
+pub const SESSION_DEQUEUE_INPUT: &str = "session/dequeue_input";
 pub const SESSION_CANCEL: &str = "session/cancel";
 pub const SESSION_COMPACT: &str = "session/compact";
 pub const SESSION_LIST: &str = "session/list";
@@ -76,6 +77,7 @@ pub const ALL: &[&str] = &[
     SESSION_RESUME,
     SESSION_CONTINUE,
     SESSION_PROMPT,
+    SESSION_DEQUEUE_INPUT,
     SESSION_CANCEL,
     SESSION_COMPACT,
     SESSION_LIST,

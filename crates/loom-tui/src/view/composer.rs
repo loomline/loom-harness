@@ -16,6 +16,7 @@ const MAX_COMPOSER_ROWS: usize = 8;
 pub(crate) struct FrameLayout {
     pub tab_bar: Option<Rect>,
     pub transcript: Rect,
+    pub queued_inputs: Option<Rect>,
     pub attachments: Option<Rect>,
     pub composer: Option<Rect>,
     pub agent_strip: Option<Rect>,
@@ -37,6 +38,7 @@ pub(crate) fn compute_layout(
 }
 
 /// Split the frame while reserving optional tab bar and bottom agent strip rows.
+#[cfg(test)]
 pub(crate) fn compute_layout_full(
     area: Rect,
     has_attachments: bool,
@@ -44,11 +46,32 @@ pub(crate) fn compute_layout_full(
     has_tab_bar: bool,
     agent_strip_rows: usize,
 ) -> FrameLayout {
+    compute_layout_with_queue(
+        area,
+        has_attachments,
+        composer_lines,
+        has_tab_bar,
+        agent_strip_rows,
+        0,
+    )
+}
+
+/// Split the frame while reserving optional tab bar, bottom agent strip, and
+/// queued-input preview rows directly above the composer.
+pub(crate) fn compute_layout_with_queue(
+    area: Rect,
+    has_attachments: bool,
+    composer_lines: usize,
+    has_tab_bar: bool,
+    agent_strip_rows: usize,
+    queued_input_rows: usize,
+) -> FrameLayout {
     let empty = Rect::new(area.x, area.y, 0, 0);
     if area.width == 0 || area.height == 0 {
         return FrameLayout {
             tab_bar: None,
             transcript: empty,
+            queued_inputs: None,
             attachments: None,
             composer: None,
             agent_strip: None,
@@ -68,6 +91,7 @@ pub(crate) fn compute_layout_full(
         return FrameLayout {
             tab_bar,
             transcript: Rect::new(content.x, content.y, content.width, 0),
+            queued_inputs: None,
             attachments: None,
             composer: None,
             agent_strip: None,
@@ -104,6 +128,7 @@ pub(crate) fn compute_layout_full(
         return FrameLayout {
             tab_bar,
             transcript: Rect::new(content.x, content.y, content.width, available),
+            queued_inputs: None,
             attachments,
             composer: None,
             agent_strip,
@@ -112,14 +137,26 @@ pub(crate) fn compute_layout_full(
     }
 
     let composer_top = bottom - composer_height;
+    let avail_for_queue = composer_top.saturating_sub(content.y) as usize;
+    let queue_height = queued_input_rows.min(avail_for_queue) as u16;
+    let (queued_inputs, transcript_bottom) = if queue_height > 0 {
+        let q_top = composer_top - queue_height;
+        (
+            Some(Rect::new(content.x, q_top, content.width, queue_height)),
+            q_top,
+        )
+    } else {
+        (None, composer_top)
+    };
     FrameLayout {
         tab_bar,
         transcript: Rect::new(
             content.x,
             content.y,
             content.width,
-            composer_top - content.y,
+            transcript_bottom - content.y,
         ),
+        queued_inputs,
         attachments,
         composer: Some(Rect::new(
             content.x,

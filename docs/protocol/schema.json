@@ -1770,6 +1770,39 @@
     "ProtocolVersion": {
       "const": 1
     },
+    "QueuedInputItem": {
+      "properties": {
+        "attachment_count": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "behavior": {
+          "enum": [
+            "steer",
+            "follow_up"
+          ],
+          "type": "string"
+        },
+        "created_at_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "behavior",
+        "attachment_count",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
     "RequestId": {
       "oneOf": [
         {
@@ -1795,6 +1828,7 @@
         "session/resume",
         "session/continue",
         "session/prompt",
+        "session/dequeue_input",
         "session/cancel",
         "session/compact",
         "session/list",
@@ -1974,6 +2008,9 @@
         "durable_journal": {
           "type": "boolean"
         },
+        "input_queue": {
+          "type": "boolean"
+        },
         "media": {
           "items": {
             "enum": [
@@ -2113,6 +2150,29 @@
         },
         "profile": {
           "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "SessionDequeueInputParams": {
+      "properties": {
+        "input_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "input_id"
+      ],
+      "type": "object"
+    },
+    "SessionDequeueInputResult": {
+      "properties": {
+        "removed": {
+          "$ref": "#/definitions/QueuedInputItem"
         }
       },
       "type": "object"
@@ -2657,6 +2717,23 @@
         },
         {
           "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/definitions/QueuedInputItem"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "queued_inputs_updated"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "data": {},
             "type": {
               "const": "custom"
@@ -2969,6 +3046,12 @@
         "pending_ui_prompt_count": {
           "minimum": 0,
           "type": "integer"
+        },
+        "queued_inputs": {
+          "items": {
+            "$ref": "#/definitions/QueuedInputItem"
+          },
+          "type": "array"
         },
         "resumable": {
           "type": "boolean"
@@ -3717,6 +3800,7 @@
     "session/resume",
     "session/continue",
     "session/prompt",
+    "session/dequeue_input",
     "session/cancel",
     "session/compact",
     "session/list",

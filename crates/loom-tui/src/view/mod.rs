@@ -19,6 +19,7 @@ pub(crate) mod inline;
 mod modal;
 mod palette;
 mod pickers;
+mod queued_inputs;
 mod scene;
 pub(crate) mod search;
 mod selection;
@@ -101,6 +102,9 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &mut AppState, theme: &Theme) 
         );
         let lines: Vec<_> = panel.rows.into_iter().map(|row| row.line).collect();
         frame.render_widget(Paragraph::new(lines).style(base_style), panel.body);
+    }
+    if let Some(region) = scene.queued_inputs {
+        frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }
     if let Some(region) = scene.attachments {
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);

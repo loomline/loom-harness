@@ -447,6 +447,7 @@ impl AppState {
             }
             Action::Submit => self.submit(false),
             Action::FollowUp => self.submit(true),
+            Action::DequeueLastInput => self.request_dequeue_last_input(),
             Action::Newline => {
                 if self.vim.enabled() && self.vim.mode() == VimMode::Insert {
                     let (vim, composer) = (&mut self.vim, &mut self.composer);
@@ -757,6 +758,7 @@ mod tests {
             ui_render_descriptors: Vec::new(),
             ui_resources: Vec::new(),
             themes: Vec::new(),
+            queued_inputs: Vec::new(),
         });
         state.terminal_mode = TerminalMode::Fullscreen;
         state

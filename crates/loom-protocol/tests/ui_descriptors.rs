@@ -303,6 +303,7 @@ fn snapshot_and_event_carry_descriptor_fields_with_skip_empty() {
         ui_render_descriptors: vec![render_descriptor()],
         ui_resources: vec![resource()],
         themes: vec![],
+        queued_inputs: vec![],
     };
     let value = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(value["ui_descriptors"][0]["slot"], "status");

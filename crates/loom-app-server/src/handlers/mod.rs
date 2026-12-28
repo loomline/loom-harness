@@ -130,6 +130,7 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
             permission_modes: capabilities.permission_modes.clone(),
             permission_mode_descriptors: capabilities.permission_mode_descriptors.clone(),
             approval_recorder: capabilities.approval_recorder,
+            input_queue: capabilities.input_queue,
         },
         workspace: state.config.workspace.clone(),
     };

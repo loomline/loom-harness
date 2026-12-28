@@ -635,6 +635,7 @@ mod tests {
             ui_render_descriptors: Vec::new(),
             ui_resources: Vec::new(),
             themes: Vec::new(),
+            queued_inputs: Vec::new(),
         });
         state.terminal_mode = TerminalMode::Fullscreen;
         state

@@ -330,6 +330,12 @@ pub enum SessionEvent {
         depth: usize,
         waiting_for_input: bool,
     },
+    /// Authoritative replacement of the session's unconsumed steer/follow-up
+    /// input queue.
+    QueuedInputsUpdated {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        items: Vec<crate::results::QueuedInputItem>,
+    },
     /// Opaque host-defined event payload. Hosts use this for events with no
     /// dedicated protocol variant; clients that do not understand it ignore it
     /// while still advancing their durable cursor.
@@ -351,6 +357,7 @@ impl SessionEvent {
                 | SessionEvent::CommandsChanged
                 | SessionEvent::ThemesChanged { .. }
                 | SessionEvent::UiPromptStateChanged { .. }
+                | SessionEvent::QueuedInputsUpdated { .. }
         )
     }
 }

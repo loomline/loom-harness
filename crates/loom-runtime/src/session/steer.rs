@@ -294,6 +294,27 @@ impl SteerRouter {
         origin: SteerOrigin,
         build: impl FnOnce() -> Result<(AgentInput, T), E>,
     ) -> Result<Option<T>, E> {
+        Ok(self
+            .try_steer_with_seq(origin, build)?
+            .map(|(_, value)| value))
+    }
+
+    /// Enqueue a steer with explicit origin attribution and return its
+    /// monotonic router sequence number when accepted.
+    pub fn steer_with_seq(&self, input: AgentInput, origin: SteerOrigin) -> Option<u64> {
+        self.try_steer_with_seq(origin, || Ok::<_, std::convert::Infallible>((input, ())))
+            .ok()
+            .flatten()
+            .map(|(seq, ())| seq)
+    }
+
+    /// Like [`Self::try_steer_with_origin`], also returning the monotonic
+    /// router sequence number assigned at enqueue time.
+    pub fn try_steer_with_seq<T, E>(
+        &self,
+        origin: SteerOrigin,
+        build: impl FnOnce() -> Result<(AgentInput, T), E>,
+    ) -> Result<Option<(u64, T)>, E> {
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         match &state.mode {
             RouterMode::PreStart => {
@@ -308,7 +329,7 @@ impl SteerRouter {
                 state.pre_start.push_back(entry.clone());
                 state.in_flight.push_back(entry);
                 state.sync_pending_flag();
-                Ok(Some(value))
+                Ok(Some((seq, value)))
             }
             RouterMode::Active(handle) => {
                 let handle = handle.clone();
@@ -327,9 +348,78 @@ impl SteerRouter {
                     origin,
                 });
                 state.sync_pending_flag();
-                Ok(Some(value))
+                Ok(Some((seq, value)))
             }
             RouterMode::Closed(_) => Ok(None),
+        }
+    }
+
+    /// Atomically remove an unconsumed user steer identified by its router
+    /// sequence number. Returns `None` if already drained into the active
+    /// step, discarded, closed, or unknown.
+    pub fn dequeue_by_seq(&self, seq: u64) -> Option<AgentInput> {
+        let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        match &state.mode {
+            RouterMode::PreStart => {
+                let pos = state
+                    .pre_start
+                    .iter()
+                    .position(|entry| entry.seq == seq && entry.origin == SteerOrigin::User)?;
+                let removed = state.pre_start.remove(pos)?;
+                if let Some(in_flight_pos) =
+                    state.in_flight.iter().position(|entry| entry.seq == seq)
+                {
+                    state.in_flight.remove(in_flight_pos);
+                }
+                state.sync_pending_flag();
+                Some(removed.input)
+            }
+            RouterMode::Active(handle) => {
+                let handle = handle.clone();
+                state.reconcile_discarded_for_handle(&handle);
+                let pos = state
+                    .in_flight
+                    .iter()
+                    .position(|entry| entry.seq == seq && entry.origin == SteerOrigin::User)?;
+                let core_id = state.in_flight[pos].core_id?;
+                let _ = handle.remove(core_id)?;
+                let removed = state.in_flight.remove(pos)?;
+                state.sync_pending_flag();
+                Some(removed.input)
+            }
+            RouterMode::Closed(_) => None,
+        }
+    }
+
+    /// Returns monotonic sequence numbers for user steers still waiting
+    /// unconsumed in the queue (after reconciling discarded IDs).
+    pub fn queued_user_seqs(&self) -> Vec<u64> {
+        let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        match &state.mode {
+            RouterMode::PreStart => state
+                .pre_start
+                .iter()
+                .filter(|entry| entry.origin == SteerOrigin::User)
+                .map(|entry| entry.seq)
+                .collect(),
+            RouterMode::Active(handle) => {
+                let handle = handle.clone();
+                state.reconcile_discarded_for_handle(&handle);
+                state.sync_pending_flag();
+                let queued_core_ids = handle.queued_ids();
+                state
+                    .in_flight
+                    .iter()
+                    .filter(|entry| {
+                        entry.origin == SteerOrigin::User
+                            && entry
+                                .core_id
+                                .is_some_and(|core_id| queued_core_ids.contains(&core_id))
+                    })
+                    .map(|entry| entry.seq)
+                    .collect()
+            }
+            RouterMode::Closed(_) => Vec::new(),
         }
     }
 
@@ -441,6 +531,23 @@ impl SteerHandle {
             .steer_with_origin(input.into(), SteerOrigin::User)
     }
 
+    /// Queue steering input and return its monotonic sequence number when
+    /// accepted, or `None` once steering acceptance has closed.
+    pub fn steer_with_seq(&self, input: impl Into<AgentInput>) -> Option<u64> {
+        self.router.steer_with_seq(input.into(), SteerOrigin::User)
+    }
+
+    /// Atomically remove an unconsumed user steer identified by its sequence
+    /// number before the agent loop drains it.
+    pub fn dequeue_by_seq(&self, seq: u64) -> Option<AgentInput> {
+        self.router.dequeue_by_seq(seq)
+    }
+
+    /// Return sequence numbers of user steers still waiting unconsumed.
+    pub fn queued_user_seqs(&self) -> Vec<u64> {
+        self.router.queued_user_seqs()
+    }
+
     /// Queue an extension-originated steer (`InputDelivery::Steer`). Returns
     /// `true` if accepted, or `false` once steering acceptance has closed.
     pub fn steer_extension(&self, input: impl Into<AgentInput>) -> bool {
@@ -473,5 +580,32 @@ impl SteerHandle {
     /// steers in arrival order.
     pub fn drain_undelivered(&self) -> Vec<AgentInput> {
         self.router.close_and_drain_undelivered()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dequeue_by_seq_removes_pre_start_steer_without_flushing() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let router = SteerRouter::new(Some(flag.clone()));
+        let handle = router.handle();
+        let s1 = handle.steer_with_seq("first").unwrap();
+        let s2 = handle.steer_with_seq("second").unwrap();
+        assert_eq!(handle.queued_user_seqs(), vec![s1, s2]);
+        assert!(flag.load(Ordering::SeqCst));
+
+        let removed = handle.dequeue_by_seq(s1).expect("pre-start steer removed");
+        assert_eq!(removed.to_user_message(), Message::user("first"));
+        assert_eq!(handle.queued_user_seqs(), vec![s2]);
+        assert!(handle.dequeue_by_seq(s1).is_none());
+
+        let drained = handle.drain_undelivered();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].to_user_message(), Message::user("second"));
+        assert!(handle.queued_user_seqs().is_empty());
+        assert!(!flag.load(Ordering::SeqCst));
     }
 }

@@ -66,6 +66,7 @@ mod extension_ui;
 mod extension_ui_keys;
 mod modal_keys;
 mod modals;
+mod queued_inputs;
 mod search;
 mod selection;
 mod shell;

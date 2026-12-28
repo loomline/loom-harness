@@ -170,7 +170,11 @@ async fn steer_targets_active_turn_and_follow_ups_queue_in_order() {
         }
         events.push(params);
     }
-    for (index, params) in events.iter().enumerate() {
+    let durable_events: Vec<_> = events
+        .iter()
+        .filter(|params| !params.event.is_transient())
+        .collect();
+    for (index, params) in durable_events.iter().enumerate() {
         assert_eq!(params.seq, index as u64 + 1);
     }
 

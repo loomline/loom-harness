@@ -694,6 +694,11 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         ),
         KeyBinding::action(
             Context::Composer,
+            KeyStroke::new(KeyCode::Up, alt),
+            Action::DequeueLastInput,
+        ),
+        KeyBinding::action(
+            Context::Composer,
             KeyStroke::new(KeyCode::Down, none),
             Action::HistoryNext,
         ),

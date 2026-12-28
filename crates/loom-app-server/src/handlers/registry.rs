@@ -209,6 +209,15 @@ fn builtin_registry() -> HashMap<String, Arc<MethodHandler>> {
     );
     register(
         &mut registry,
+        methods::SESSION_DEQUEUE_INPUT,
+        |state, request| async move {
+            super::session::dequeue_input(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
+    register(
+        &mut registry,
         methods::SESSION_CANCEL,
         |state, request| async move {
             super::session::cancel(&state, &request)

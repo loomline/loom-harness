@@ -200,6 +200,8 @@ impl SessionRuntime {
         );
         let mut info = state.info.clone();
         info.last_error = latest_invocation_error(&session);
+        state.reconcile_queued_steers();
+        let queued_inputs = state.queued_input_items();
         Ok(Snapshot {
             session_id: self.shared.session_id.clone(),
             log_epoch: state.log_epoch,
@@ -233,6 +235,7 @@ impl SessionRuntime {
             ui_render_descriptors,
             ui_resources,
             themes: state.themes.clone(),
+            queued_inputs,
         })
     }
 }

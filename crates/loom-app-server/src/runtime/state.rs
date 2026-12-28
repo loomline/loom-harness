@@ -294,6 +294,8 @@ pub struct RuntimeState {
     pub usage: Option<SessionUsageSummary>,
     pub active: Option<ActiveTurnState>,
     pub follow_ups: VecDeque<QueuedTurn>,
+    pub(crate) queued_inputs: VecDeque<super::input_queue::TrackedQueuedInput>,
+    pub(crate) next_queued_input_seq: u64,
     /// Synthesized user messages whose `message_end` events already advanced
     /// `seq` but which the backend has not persisted to the store yet. Each
     /// entry records how many copies of the same message were already in the

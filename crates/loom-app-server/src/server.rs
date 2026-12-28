@@ -692,6 +692,7 @@ async fn shutdown(state: &Arc<ConnectionState>) {
         {
             let mut runtime_state = runtime.shared.state.lock().await;
             runtime_state.follow_ups.clear();
+            runtime_state.clear_tracked_follow_ups();
             if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
                 compact_cancel.cancel();
             }

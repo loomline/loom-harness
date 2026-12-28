@@ -112,6 +112,8 @@ pub struct AppState {
     pub command_completion: crate::command_complete::CommandCompletionState,
     /// Authoritative count of active UI prompts waiting for user input.
     pub pending_ui_prompt_count: usize,
+    /// Authoritative unconsumed steer and follow-up inputs queued for this session.
+    pub queued_inputs: Vec<loom_app_client::QueuedInputItem>,
     /// Session lifecycle status mirrored from snapshots and subsession events.
     pub status: SessionStatus,
     /// Optional reason describing why the session is paused.
@@ -306,6 +308,7 @@ impl AppState {
             triggers: TriggerState::new(),
             command_completion: crate::command_complete::CommandCompletionState::new(),
             pending_ui_prompt_count: snapshot.pending_ui_prompt_count,
+            queued_inputs: snapshot.queued_inputs.clone(),
             status: snapshot.status,
             pause_reason: snapshot.pause_reason.clone(),
             resumable: snapshot.resumable,
@@ -1148,6 +1151,7 @@ mod tests {
             ui_render_descriptors: Vec::new(),
             ui_resources: Vec::new(),
             themes: Vec::new(),
+            queued_inputs: Vec::new(),
         };
         let mut state = AppState::from_snapshot(&snapshot).with_workspace("/work");
         state.set_vim_settings(VimSettings::enabled(true));

@@ -12,6 +12,8 @@ pub enum Action {
     Submit,
     /// Queue a follow-up message while an agent turn is active.
     FollowUp,
+    /// Dequeue the last queued prompt back into the composer for editing.
+    DequeueLastInput,
     /// Insert a newline in the composer without submitting.
     Newline,
     /// Cancel the active turn or dismiss a transient overlay.
@@ -118,6 +120,7 @@ impl Action {
     pub const ALL: &'static [Action] = &[
         Self::Submit,
         Self::FollowUp,
+        Self::DequeueLastInput,
         Self::Newline,
         Self::Cancel,
         Self::ClearOrQuit,
@@ -173,6 +176,7 @@ impl Action {
         match self {
             Self::Submit => "submit",
             Self::FollowUp => "follow_up",
+            Self::DequeueLastInput => "dequeue_last_input",
             Self::Newline => "newline",
             Self::Cancel => "cancel",
             Self::ClearOrQuit => "clear_or_quit",

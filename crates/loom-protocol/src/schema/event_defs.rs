@@ -489,6 +489,11 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                     ("waiting_for_input", boolean()),
                 ],
             ),
+            event_variant(
+                "queued_inputs_updated",
+                &[],
+                vec![("items", array(reference("QueuedInputItem")))],
+            ),
             event_variant("custom", &[], vec![("data", any())]),
         ]),
     );

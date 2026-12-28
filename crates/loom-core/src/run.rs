@@ -136,6 +136,22 @@ impl SteerHandle {
         state.queue.drain(..).collect()
     }
 
+    /// Atomically remove an unconsumed steering input by queue ID before the
+    /// agent loop drains it into the active step. Returns `None` if already
+    /// drained, discarded, or unknown.
+    pub fn remove(&self, id: u64) -> Option<AgentInput> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = state.queue.iter().position(|(item_id, _)| *item_id == id)?;
+        state.queue.remove(pos).map(|(_, input)| input)
+    }
+
+    /// Return IDs of all steering inputs still waiting unconsumed in the queue
+    /// in arrival order.
+    pub fn queued_ids(&self) -> Vec<u64> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.queue.iter().map(|(id, _)| *id).collect()
+    }
+
     /// Drain all currently queued steering inputs into the tracked in-flight
     /// list, preserving strict FIFO order and returning `(id, input)` pairs so
     /// each input can be acknowledged individually once delivered or discarded.

@@ -18,11 +18,12 @@ use crate::theme::Theme;
 use super::agent_strip::{agent_strip_lines, agent_strip_row_count};
 use super::chrome::box_inner;
 use super::command_complete::compose_command_complete_palette;
-use super::composer::{attachments_line, composer_window, compute_layout_full};
+use super::composer::{attachments_line, composer_window, compute_layout_with_queue};
 use super::file_palette::{compose_file_palette, popup_rows as file_popup_rows};
 use super::footer::footer_line;
 use super::modal::compose_modal;
 use super::palette::{MAX_VISIBLE_ROWS as PALETTE_MAX_VISIBLE_ROWS, compose_palette};
+use super::queued_inputs::{queued_inputs_lines, queued_inputs_row_count};
 use super::side_panel::{compose_side_panel, panel_desired_rows, split_transcript};
 use super::tab_bar::{tab_bar_line, tab_bar_visible};
 
@@ -124,6 +125,11 @@ pub(crate) fn compose_inline_live(
     } else {
         composer_lines
     };
+    let queued_rows = if modal_dock_height > 0 {
+        0
+    } else {
+        queued_inputs_row_count(state, max_height)
+    };
     let palette_active = !modal_open && !state.palette.matches().is_empty();
     let palette_height = if palette_active {
         (state.palette.matches().len().min(PALETTE_MAX_VISIBLE_ROWS) + 2) as u16
@@ -179,12 +185,13 @@ pub(crate) fn compose_inline_live(
     for _ in 0..4 {
         let content_top = descriptor_rows.min(live_height);
         let body = Rect::new(0, content_top, width, live_height - content_top);
-        let layout = compute_layout_full(
+        let layout = compute_layout_with_queue(
             body,
             has_attachments && modal_dock_height == 0,
             eff_composer_lines,
             has_tab_bar,
             strip_rows,
+            queued_rows,
         );
         let chrome = if modal_dock_height > 0 {
             descriptor_rows
@@ -223,12 +230,13 @@ pub(crate) fn compose_inline_live(
     let area = Rect::new(0, 0, width, live_height);
     let content_top = descriptor_rows.min(live_height);
     let body = Rect::new(0, content_top, width, live_height - content_top);
-    let mut layout = compute_layout_full(
+    let mut layout = compute_layout_with_queue(
         body,
         has_attachments && modal_dock_height == 0,
         eff_composer_lines,
         has_tab_bar,
         strip_rows,
+        queued_rows,
     );
     let mut modal_dock_y = None;
     if modal_dock_height > 0 {
@@ -248,6 +256,7 @@ pub(crate) fn compose_inline_live(
                 ms.area.height = used;
             }
             layout.composer = None;
+            layout.queued_inputs = None;
             layout.attachments = None;
             layout.transcript = Rect::new(0, tab_bottom, width, dock_y.saturating_sub(tab_bottom));
             modal_dock_y = Some(dock_y);
@@ -345,6 +354,14 @@ pub(crate) fn compose_inline_live(
         Paragraph::new(lines)
             .style(theme.base)
             .render(panel.body, &mut buffer);
+    }
+    if let Some(rect) = layout.queued_inputs {
+        let lines = queued_inputs_lines(state, rect.width as usize, max_height, theme);
+        if !lines.is_empty() {
+            Paragraph::new(lines)
+                .style(theme.base)
+                .render(rect, &mut buffer);
+        }
     }
     if let Some(rect) = layout.attachments {
         let names: Vec<String> = state

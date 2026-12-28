@@ -204,7 +204,15 @@ impl AppState {
         let name = original_name.to_ascii_lowercase();
         let is_local_name = matches!(
             name.as_str(),
-            "display" | "keymap" | "vim" | "verbose" | "reveal" | "diff" | "help" | "quit"
+            "display"
+                | "keymap"
+                | "vim"
+                | "verbose"
+                | "reveal"
+                | "diff"
+                | "dequeue"
+                | "help"
+                | "quit"
         );
         // Check merged visible commands first so local commands stay protected
         // unless a server descriptor explicitly set `overrides_local: true`.
@@ -408,6 +416,7 @@ impl AppState {
                 self.status_hint = Some(format!("diff layout: {}", layout.as_str()));
                 Vec::new()
             }
+            "dequeue" => self.request_dequeue_last_input(),
             "help" => {
                 self.open_help();
                 Vec::new()
@@ -777,6 +786,10 @@ fn help_text(keymap: &KeyMap, commands: &[SlashCommand]) -> String {
             "Submit prompt (steer while a turn is running)",
         ),
         (Action::FollowUp, "Queue follow-up while a turn is running"),
+        (
+            Action::DequeueLastInput,
+            "Restore last queued prompt into composer",
+        ),
         (Action::Newline, "Insert newline in composer"),
         (Action::Cancel, "Cancel the active turn or close a dialog"),
         (Action::ClearOrQuit, "Clear input; press twice to quit"),

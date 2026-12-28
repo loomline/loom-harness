@@ -268,6 +268,7 @@ pub(in crate::handlers) async fn unsubscribe(
                 ));
             }
             runtime_state.follow_ups.clear();
+            runtime_state.clear_tracked_follow_ups();
             runtime.shared.sync_user_input_pending(&runtime_state);
             runtime.shared.mark_unsubscribed();
             sessions.remove(&params.session_id);

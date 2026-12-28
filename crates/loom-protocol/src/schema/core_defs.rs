@@ -232,6 +232,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                     "permission_mode_descriptors",
                     array(reference("PermissionModeDescriptor")),
                 ),
+                ("input_queue", boolean()),
             ],
         ),
     );
@@ -859,8 +860,39 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ),
                 ("ui_resources", array(reference("UiResourceDeclaration"))),
                 ("themes", array(reference("ThemeDescriptor"))),
+                ("queued_inputs", array(reference("QueuedInputItem"))),
             ],
         ),
+    );
+    add(
+        "QueuedInputItem",
+        object(
+            &[
+                "id",
+                "text",
+                "behavior",
+                "attachment_count",
+                "created_at_ms",
+            ],
+            vec![
+                ("id", string()),
+                ("text", string()),
+                ("behavior", enum_strings(&["steer", "follow_up"])),
+                ("attachment_count", non_negative_integer()),
+                ("created_at_ms", non_negative_integer()),
+            ],
+        ),
+    );
+    add(
+        "SessionDequeueInputParams",
+        object(
+            &["session_id", "input_id"],
+            vec![("session_id", string()), ("input_id", string())],
+        ),
+    );
+    add(
+        "SessionDequeueInputResult",
+        object(&[], vec![("removed", reference("QueuedInputItem"))]),
     );
     add(
         "SessionLoadResult",

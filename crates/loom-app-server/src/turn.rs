@@ -210,12 +210,18 @@ pub(crate) async fn promote_follow_up_locked(
 ) -> bool {
     if runtime.shared.is_killed() {
         state.follow_ups.clear();
+        if state.clear_tracked_follow_ups() {
+            runtime.shared.emit_queued_inputs_locked(state).await;
+        }
         runtime.shared.sync_user_input_pending(state);
         return false;
     }
     let Some(queued) = state.follow_ups.pop_front() else {
         return false;
     };
+    if state.promote_tracked_follow_up(&queued.turn_id) {
+        runtime.shared.emit_queued_inputs_locked(state).await;
+    }
     let active = ActiveTurnState::new(queued.turn_id.clone(), queued.wake);
     let next_cancel = active.cancel.clone();
     let next_index = active.index.clone();
@@ -398,6 +404,7 @@ async fn run_turn_task(
     let steer = backend.prepare_turn_steering();
     {
         let mut state = shared.state.lock().await;
+        let mut bound_steer_ids = Vec::new();
         if let Some(active) = state.active.as_mut()
             && active.turn_id == turn_id
         {
@@ -410,7 +417,10 @@ async fn run_turn_task(
             if let Some(steer_ref) = slot.as_ref() {
                 let mut rejected = Vec::new();
                 for pending_input in pending_steers.drain(..) {
-                    if !steer_ref.steer(pending_input.clone()) {
+                    let (ok, steer_id) = steer_ref.steer_with_id(pending_input.clone());
+                    if ok {
+                        bound_steer_ids.push(steer_id);
+                    } else {
                         rejected.push(pending_input);
                     }
                 }
@@ -419,6 +429,9 @@ async fn run_turn_task(
                     *pending_steers = rejected;
                 }
             }
+        }
+        for steer_id in bound_steer_ids {
+            state.bind_pre_attach_steer_id(steer_id);
         }
         shared.sync_user_input_pending(&state);
     }
@@ -552,14 +565,12 @@ async fn run_turn_task(
         if shared.is_deleted() || shared.is_deleting() || shared.is_killed() {
             state.active = None;
             state.follow_ups.clear();
+            if state.clear_tracked_follow_ups() | state.clear_tracked_steers() {
+                shared.emit_queued_inputs_locked(&mut state).await;
+            }
         } else {
-            for input in residual_steers.into_iter().rev() {
-                state.follow_ups.push_front(QueuedTurn {
-                    turn_id: Uuid::new_v4().simple().to_string(),
-                    input,
-                    wake: false,
-                    entry_backed: false,
-                });
+            if state.promote_residual_steers(residual_steers) {
+                shared.emit_queued_inputs_locked(&mut state).await;
             }
             if is_current && !promote_follow_up_locked(&runtime, &mut state).await {
                 state.active = None;
@@ -595,14 +606,11 @@ async fn run_turn_task(
                 remove_matching_pending_user_message(&mut state.pending_user_messages, input);
             }
             if should_promote && !shared.is_deleted() && !shared.is_deleting() {
-                for input in residual_steers.into_iter().rev() {
-                    state.follow_ups.push_front(QueuedTurn {
-                        turn_id: Uuid::new_v4().simple().to_string(),
-                        input,
-                        wake: false,
-                        entry_backed: false,
-                    });
+                if state.promote_residual_steers(residual_steers) {
+                    shared.emit_queued_inputs_locked(&mut state).await;
                 }
+            } else if state.clear_tracked_steers() {
+                shared.emit_queued_inputs_locked(&mut state).await;
             }
         }
         shared.sync_user_input_pending(&state);
@@ -673,6 +681,9 @@ async fn run_turn_task(
         if shared.is_deleted() || shared.is_deleting() || shared.is_killed() {
             state.active = None;
             state.follow_ups.clear();
+            if state.clear_tracked_follow_ups() | state.clear_tracked_steers() {
+                shared.emit_queued_inputs_locked(&mut state).await;
+            }
         } else {
             if let Some((commands, diagnostics)) = refreshed_commands {
                 state.commands = Some(commands);
@@ -702,6 +713,9 @@ async fn run_turn_task(
                 } else {
                     state.active = None;
                     state.follow_ups.clear();
+                    if state.clear_tracked_follow_ups() | state.clear_tracked_steers() {
+                        shared.emit_queued_inputs_locked(&mut state).await;
+                    }
                 }
             }
         }
@@ -783,13 +797,24 @@ async fn emit_translated(
         {
             active.accepting_steer = false;
         }
+    } else if matches!(event, AgentEvent::TurnStart { turn } if *turn > 1)
+        || matches!(event, AgentEvent::MessageStart { message } if message.role == Role::Assistant)
+        || matches!(event, AgentEvent::MessageEnd { message } if message.role == Role::User)
+    {
+        let mut state = shared.state.lock().await;
+        if state.reconcile_queued_steers() {
+            shared.emit_queued_inputs_locked(&mut state).await;
+        }
     }
     for protocol_event in translator.translate(event) {
         shared.emit(protocol_event).await;
     }
 }
 
-fn remove_matching_pending_user_message(pending: &mut Vec<PendingUserMessage>, input: &AgentInput) {
+pub(crate) fn remove_matching_pending_user_message(
+    pending: &mut Vec<PendingUserMessage>,
+    input: &AgentInput,
+) {
     let target = input.to_user_message();
     if let Some(pos) = pending
         .iter()

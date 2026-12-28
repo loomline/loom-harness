@@ -156,6 +156,14 @@ pub(crate) async fn execute_effect_with_workspace(
                     .await,
             }
         }
+        Effect::DequeueInput {
+            session_id: target,
+            input_id,
+        } => RpcOutcome::InputDequeued {
+            session_id: target.clone(),
+            input_id: input_id.clone(),
+            result: client.session_dequeue_input(&target, &input_id).await,
+        },
         Effect::Cancel => RpcOutcome::Mutation {
             label: "cancel",
             result: client.session_cancel(session_id).await.map(|_| ()),
@@ -454,6 +462,14 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
                 result: Err(error),
             }
         }
+        Effect::DequeueInput {
+            session_id: target,
+            input_id,
+        } => RpcOutcome::InputDequeued {
+            session_id: target,
+            input_id,
+            result: Err(error),
+        },
         Effect::Cancel => RpcOutcome::Mutation {
             label: "cancel",
             result: Err(error),

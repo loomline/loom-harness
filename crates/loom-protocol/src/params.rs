@@ -127,6 +127,10 @@ pub struct ServerCapabilities {
     /// tool approvals through an approval recorder.
     #[serde(default, skip_serializing_if = "is_false")]
     pub approval_recorder: bool,
+    /// True when the server tracks an authoritative steer/follow-up input
+    /// queue and supports `session/dequeue_input`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub input_queue: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -260,6 +264,12 @@ pub struct SessionPromptParams {
     pub client_request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<CommitSeq>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDequeueInputParams {
+    pub session_id: String,
+    pub input_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -37,6 +37,7 @@ fn snapshot(
         ui_render_descriptors: Vec::new(),
         ui_resources: Vec::new(),
         themes: Vec::new(),
+        queued_inputs: Vec::new(),
     }
 }
 

@@ -140,6 +140,26 @@ pub trait SteerSink: Send + Sync {
     /// `false` if steering acceptance has closed for the turn.
     fn steer(&self, input: AgentInput) -> bool;
 
+    /// Enqueue steering input and return an optional backend-assigned
+    /// correlation id used for atomic dequeue and queue reconciliation.
+    /// Defaults to delegating to [`Self::steer`] with no id.
+    fn steer_with_id(&self, input: AgentInput) -> (bool, Option<String>) {
+        (self.steer(input), None)
+    }
+
+    /// Atomically remove an unconsumed steering input previously returned by
+    /// [`Self::steer_with_id`]. Returns `false` if already consumed or
+    /// unsupported by the backend.
+    fn remove_steer(&self, _steer_id: &str) -> bool {
+        false
+    }
+
+    /// Return backend correlation ids for steering inputs still waiting
+    /// unconsumed in the queue, or `None` when unsupported by the backend.
+    fn queued_steer_ids(&self) -> Option<Vec<String>> {
+        None
+    }
+
     /// Close steering acceptance for the active turn. Idempotent.
     fn close(&self) {}
 
@@ -297,6 +317,9 @@ pub struct BackendCapabilities {
     pub permission_mode_descriptors: Vec<loom_protocol::PermissionModeDescriptor>,
     /// True when session backends persist remembered approvals.
     pub approval_recorder: bool,
+    /// True when the server exposes the authoritative input queue and
+    /// `session/dequeue_input`.
+    pub input_queue: bool,
     /// Extension host API version reported by `initialize` when extensions are
     /// enabled.
     pub api_version: u32,
@@ -336,6 +359,7 @@ impl Default for BackendCapabilities {
                 .collect(),
             permission_mode_descriptors: Vec::new(),
             approval_recorder: true,
+            input_queue: true,
             api_version: loom_protocol::EXTENSION_API_VERSION,
             host_capabilities: BTreeSet::new(),
             method_gates: BTreeMap::new(),
@@ -425,6 +449,7 @@ impl BackendCapabilities {
             "ui_resources" => self.ui_resources,
             "streaming" => self.streaming,
             "approval_recorder" => self.approval_recorder,
+            "input_queue" => self.input_queue,
             _ => self.host_capabilities.contains(name),
         }
     }
@@ -450,6 +475,7 @@ impl BackendCapabilities {
             methods::COMMAND_LIST | methods::COMMAND_RUN | methods::COMMAND_COMPLETE => {
                 self.commands
             }
+            methods::SESSION_DEQUEUE_INPUT => self.input_queue,
             methods::EXTENSION_LIST | methods::EXTENSION_RELOAD => self.extensions,
             methods::EXTENSION_UI_RESOLVE => self.extension_ui_enabled(),
             methods::FILES_SEARCH | methods::FILES_SEARCH_CANCEL => self.files_search,

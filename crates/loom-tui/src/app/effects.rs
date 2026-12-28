@@ -15,9 +15,9 @@ use loom_app_client::{
     ExtensionReloadResult, ExtensionUiAction, ExtensionUiResolveResult, FileSearchCancelResult,
     FileSearchResult, InteractionResolution, InteractionResolveResult, ModelListResult,
     ModelSummary, NamedArtifactEntry, ResourceDiagnosticInfo, ResourceReloadResult,
-    ServerCapabilities, SessionContinueResult, SessionDeleteResult, SessionForkResult,
-    SessionHistoryResult, SessionListResult, SessionLoadResult, SessionPromptResult,
-    SessionSwitchLeafResult, SessionTreeResult, Snapshot, TriggerListResult,
+    ServerCapabilities, SessionContinueResult, SessionDeleteResult, SessionDequeueInputResult,
+    SessionForkResult, SessionHistoryResult, SessionListResult, SessionLoadResult,
+    SessionPromptResult, SessionSwitchLeafResult, SessionTreeResult, Snapshot, TriggerListResult,
 };
 use loom_protocol::{PromptContent, StreamingBehavior};
 use serde_json::Value as JsonValue;
@@ -168,6 +168,14 @@ pub enum Effect {
         content: Vec<PromptContent>,
         /// Steering or follow-up behavior on the wire.
         behavior: StreamingBehavior,
+    },
+    /// Remove an unconsumed queued input via `session/dequeue_input`.
+    /// Report [`RpcOutcome::InputDequeued`].
+    DequeueInput {
+        /// Session that owns the queued input.
+        session_id: String,
+        /// Stable queued input id returned by the server.
+        input_id: String,
     },
     /// Cancel the active turn. Report as a [`RpcOutcome::Mutation`] labeled
     /// `"cancel"`.
@@ -446,6 +454,15 @@ pub enum RpcOutcome {
         prompt_id: u64,
         /// Prompt result or error.
         result: Result<SessionPromptResult, ClientError>,
+    },
+    /// Result of [`Effect::DequeueInput`].
+    InputDequeued {
+        /// Session targeted when the dequeue was requested.
+        session_id: String,
+        /// Input id requested for removal.
+        input_id: String,
+        /// Dequeue result or transport/RPC failure.
+        result: Result<SessionDequeueInputResult, ClientError>,
     },
     /// Result of [`Effect::LoadSessions`].
     Sessions(Result<SessionListResult, ClientError>),

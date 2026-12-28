@@ -15,10 +15,11 @@ use loom_protocol::params::{
     ExtensionListParams, ExtensionReloadParams, FileSearchCancelParams, FileSearchParams,
     InteractionResolveParams, ModelListParams, PromptContent, ResourceReloadParams,
     SessionCancelParams, SessionCompactParams, SessionContinueParams, SessionCreateParams,
-    SessionDeleteParams, SessionForkParams, SessionHistoryParams, SessionLoadParams,
-    SessionPromptParams, SessionReadParams, SessionSetModelParams, SessionSetNameParams,
-    SessionSetPermissionModeParams, SessionSetThinkingParams, SessionSubscribeParams,
-    SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams, StreamingBehavior,
+    SessionDeleteParams, SessionDequeueInputParams, SessionForkParams, SessionHistoryParams,
+    SessionLoadParams, SessionPromptParams, SessionReadParams, SessionSetModelParams,
+    SessionSetNameParams, SessionSetPermissionModeParams, SessionSetThinkingParams,
+    SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams,
+    StreamingBehavior,
 };
 use loom_protocol::results::{
     ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult, AttachmentBeginState,
@@ -26,10 +27,11 @@ use loom_protocol::results::{
     CommandRunResult, ExtensionListResult, ExtensionReloadResult, FileSearchCancelResult,
     FileSearchResult, InteractionResolveResult, ModelListResult, ResourceReloadResult,
     SessionCancelResult, SessionCompactResult, SessionContinueResult, SessionDeleteResult,
-    SessionForkResult, SessionHistoryResult, SessionIdResult, SessionListResult, SessionLoadResult,
-    SessionPromptResult, SessionReadResult, SessionSetModelResult, SessionSetNameResult,
-    SessionSetPermissionModeResult, SessionSetThinkingResult, SessionSubscribeResult,
-    SessionSwitchLeafResult, SessionTreeResult, SessionUnsubscribeResult,
+    SessionDequeueInputResult, SessionForkResult, SessionHistoryResult, SessionIdResult,
+    SessionListResult, SessionLoadResult, SessionPromptResult, SessionReadResult,
+    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
+    SessionSetThinkingResult, SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeResult,
+    SessionUnsubscribeResult,
 };
 use loom_protocol::triggers::{TriggerListParams, TriggerListResult};
 use loom_protocol::ui::{ExtensionUiAction, ExtensionUiResolveParams, ExtensionUiResolveResult};
@@ -227,6 +229,21 @@ impl AppClient {
         };
         self.request_typed(methods::SESSION_PROMPT, Some(&params))
             .await
+    }
+
+    pub async fn session_dequeue_input(
+        &self,
+        session_id: &str,
+        input_id: &str,
+    ) -> Result<SessionDequeueInputResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_DEQUEUE_INPUT,
+            Some(&SessionDequeueInputParams {
+                session_id: session_id.to_string(),
+                input_id: input_id.to_string(),
+            }),
+        )
+        .await
     }
 
     pub async fn session_read(&self, session_id: &str) -> Result<SessionReadResult, ClientError> {

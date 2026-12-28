@@ -550,6 +550,17 @@ pub struct ThemeDescriptor {
     pub data: serde_json::Value,
 }
 
+/// Authoritative unconsumed steer or follow-up input waiting in a session's
+/// input queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedInputItem {
+    pub id: String,
+    pub text: String,
+    pub behavior: crate::params::StreamingBehavior,
+    pub attachment_count: usize,
+    pub created_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub session_id: String,
@@ -620,6 +631,9 @@ pub struct Snapshot {
     /// Available UI themes advertised by the session host.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub themes: Vec<ThemeDescriptor>,
+    /// Authoritative unconsumed steer and follow-up inputs queued for this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_inputs: Vec<QueuedInputItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -651,6 +665,12 @@ pub struct SessionPromptResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     pub queued: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDequeueInputResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<QueuedInputItem>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

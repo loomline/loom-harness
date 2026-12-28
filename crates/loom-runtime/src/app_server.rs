@@ -36,6 +36,31 @@ impl SteerSink for SessionSteerSink {
         self.0.steer(input)
     }
 
+    fn steer_with_id(&self, input: AgentInput) -> (bool, Option<String>) {
+        match self.0.steer_with_seq(input) {
+            Some(seq) => (true, Some(format!("s-{seq}"))),
+            None => (false, None),
+        }
+    }
+
+    fn remove_steer(&self, steer_id: &str) -> bool {
+        steer_id
+            .strip_prefix("s-")
+            .and_then(|rest| rest.parse::<u64>().ok())
+            .and_then(|seq| self.0.dequeue_by_seq(seq))
+            .is_some()
+    }
+
+    fn queued_steer_ids(&self) -> Option<Vec<String>> {
+        Some(
+            self.0
+                .queued_user_seqs()
+                .into_iter()
+                .map(|seq| format!("s-{seq}"))
+                .collect(),
+        )
+    }
+
     fn close(&self) {
         self.0.close();
     }

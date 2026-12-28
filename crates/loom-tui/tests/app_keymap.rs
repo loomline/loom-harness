@@ -90,7 +90,7 @@ fn palette_decline_falls_through_without_mutating_palette() {
     type_text(&mut state, "/");
     assert!(state.palette.is_active());
     let total = state.palette.matches().len();
-    assert_eq!(total, 18);
+    assert_eq!(total, 19);
     press(&mut state, key(KeyCode::Down));
     assert_eq!(state.palette.selected_index(), 1);
 
