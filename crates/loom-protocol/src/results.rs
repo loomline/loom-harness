@@ -637,6 +637,9 @@ pub struct Snapshot {
     /// Authoritative unconsumed steer and follow-up inputs queued for this session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_inputs: Vec<QueuedInputItem>,
+    /// Current runtime diagnostics (for example MCP disconnects or failures).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<crate::events::DiagnosticEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

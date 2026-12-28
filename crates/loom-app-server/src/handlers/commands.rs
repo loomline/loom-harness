@@ -21,9 +21,9 @@ use super::{parse_params, to_value};
 use crate::backend::SessionBackend;
 use crate::error::map_loom_error;
 use crate::runtime::{
-    apply_context_info, emit_extension_content_updates_locked, emit_extension_state_updates_locked,
-    emit_themes_if_changed_locked, emit_ui_descriptor_updates_locked, emit_ui_resources_locked,
-    merge_runtime_info_identity,
+    apply_context_info, emit_diagnostics_if_changed_locked, emit_extension_content_updates_locked,
+    emit_extension_state_updates_locked, emit_themes_if_changed_locked,
+    emit_ui_descriptor_updates_locked, emit_ui_resources_locked, merge_runtime_info_identity,
 };
 use crate::server::ConnectionState;
 
@@ -226,6 +226,7 @@ pub(super) async fn command_run(
         Ok(result) => result,
         Err(error) => {
             let themes = backend.themes();
+            let backend_diagnostics = backend.diagnostics();
             let refreshed = if commands_changed {
                 let commands = backend_list_commands(backend.as_mut(), &session_id).await;
                 let diagnostics = backend.resource_diagnostics();
@@ -246,12 +247,19 @@ pub(super) async fn command_run(
                 }
             }
             emit_themes_if_changed_locked(&runtime.shared, &mut runtime_state, themes).await;
+            emit_diagnostics_if_changed_locked(
+                &runtime.shared,
+                &mut runtime_state,
+                backend_diagnostics,
+            )
+            .await;
             return Err(map_backend_error(error));
         }
     };
     let commands = backend_list_commands(backend.as_mut(), &session_id).await;
     let diagnostics = backend.resource_diagnostics();
     let themes = backend.themes();
+    let backend_diagnostics = backend.diagnostics();
     let context_usage = backend.context_usage();
     let context_window = backend.context_window();
     let mut info = backend.session_info();
@@ -291,6 +299,12 @@ pub(super) async fn command_run(
             }
         }
         emit_themes_if_changed_locked(&runtime.shared, &mut runtime_state, themes).await;
+        emit_diagnostics_if_changed_locked(
+            &runtime.shared,
+            &mut runtime_state,
+            backend_diagnostics,
+        )
+        .await;
         if let Some(key) = params.client_request_id {
             runtime_state.idempotency.insert(key, value.clone());
         }
@@ -352,6 +366,7 @@ pub(super) async fn extension_reload(
     let extensions = backend.list_extensions(&session_id).await;
     let models = backend.models();
     let themes = backend.themes();
+    let backend_diagnostics = backend.diagnostics();
     let context_usage = backend.context_usage();
     let context_window = backend.context_window();
     let mut info = backend.session_info();
@@ -420,6 +435,12 @@ pub(super) async fn extension_reload(
                 .await;
         }
         emit_themes_if_changed_locked(&runtime.shared, &mut runtime_state, themes).await;
+        emit_diagnostics_if_changed_locked(
+            &runtime.shared,
+            &mut runtime_state,
+            backend_diagnostics,
+        )
+        .await;
     }
     to_value(ExtensionReloadResult {
         reloaded,
@@ -456,6 +477,7 @@ pub(super) async fn resource_reload(
     let backend_commands_changed = backend.take_commands_changed();
     let commands_changed = result.commands_changed || backend_commands_changed;
     let themes = backend.themes();
+    let backend_diagnostics = backend.diagnostics();
     let context_usage = backend.context_usage();
     let context_window = backend.context_window();
     let mut info = backend.session_info();
@@ -479,6 +501,12 @@ pub(super) async fn resource_reload(
                     .await;
             }
             emit_themes_if_changed_locked(&runtime.shared, &mut runtime_state, themes).await;
+            emit_diagnostics_if_changed_locked(
+                &runtime.shared,
+                &mut runtime_state,
+                backend_diagnostics,
+            )
+            .await;
         }
     }
     to_value(result)

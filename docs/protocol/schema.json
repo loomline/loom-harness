@@ -626,6 +626,43 @@
       ],
       "type": "object"
     },
+    "DiagnosticEntry": {
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "level": {
+          "$ref": "#/definitions/DiagnosticLevel"
+        },
+        "remediation": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "source",
+        "level",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "DiagnosticLevel": {
+      "enum": [
+        "info",
+        "warning",
+        "error"
+      ],
+      "type": "string"
+    },
     "DiagnosticSeverity": {
       "enum": [
         "error",
@@ -2772,6 +2809,21 @@
         },
         {
           "properties": {
+            "diagnostic": {
+              "$ref": "#/definitions/DiagnosticEntry"
+            },
+            "type": {
+              "const": "diagnostic"
+            }
+          },
+          "required": [
+            "type",
+            "diagnostic"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "data": {},
             "type": {
               "const": "custom"
@@ -3040,6 +3092,12 @@
         "commit_seq": {
           "minimum": 0,
           "type": "integer"
+        },
+        "diagnostics": {
+          "items": {
+            "$ref": "#/definitions/DiagnosticEntry"
+          },
+          "type": "array"
         },
         "extension_states": {
           "items": {
@@ -3865,6 +3923,10 @@
         },
         "title": {
           "type": "string"
+        },
+        "ttl_ms": {
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [

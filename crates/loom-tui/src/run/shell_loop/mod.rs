@@ -794,6 +794,7 @@ mod tests {
             ui_resources: Vec::new(),
             themes: Vec::new(),
             queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
         };
         let mut state = AppState::from_snapshot(&snapshot);
         state.set_commands(vec![

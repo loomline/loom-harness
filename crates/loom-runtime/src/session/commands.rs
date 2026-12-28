@@ -830,4 +830,19 @@ impl RuntimeSession {
         self.sync_commands_changed();
         std::mem::replace(&mut self.commands_changed, false)
     }
+
+    /// Current structured MCP diagnostics; empty when MCP is disabled or unconfigured.
+    pub fn mcp_diagnostics(&self) -> Vec<loom_protocol::DiagnosticEntry> {
+        #[cfg(feature = "mcp")]
+        {
+            self.mcp
+                .as_ref()
+                .map(crate::mcp::McpManager::diagnostics)
+                .unwrap_or_default()
+        }
+        #[cfg(not(feature = "mcp"))]
+        {
+            Vec::new()
+        }
+    }
 }

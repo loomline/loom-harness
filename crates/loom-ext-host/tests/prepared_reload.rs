@@ -30,6 +30,7 @@ fn make_descriptor(extension: &str, id: &str, text: &str) -> UiDescriptor {
         progress: None,
         custom_type: None,
         ephemeral: false,
+        ttl_ms: None,
     }
 }
 

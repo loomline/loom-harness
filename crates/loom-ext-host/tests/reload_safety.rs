@@ -134,6 +134,7 @@ impl RuntimeAdapter for BlockingShutdownAdapter {
                 progress: None,
                 custom_type: None,
                 ephemeral: false,
+                ttl_ms: None,
             };
             router
                 .invoke(ServiceCall {
@@ -485,6 +486,7 @@ impl RuntimeAdapter for ResourceAdapter {
                 progress: None,
                 custom_type: None,
                 ephemeral: false,
+                ttl_ms: None,
             };
             let declaration = loom_ui_contract::UiResourceDeclaration {
                 uri: format!("ui://{}/v{generation}", spec.id),

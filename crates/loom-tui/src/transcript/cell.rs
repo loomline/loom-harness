@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use loom_app_client::SubsessionDescriptor;
+use loom_app_client::{ErrorKind, SubsessionDescriptor};
 use loom_protocol::TruncatedOutput;
 use loom_protocol::ui_descriptors::{UiRenderKind, UiRenderSlots};
 use ratatui::text::Line;
@@ -30,6 +30,8 @@ pub struct ToolCellData {
     pub status: ToolStatus,
     /// Whether the tool call failed.
     pub is_error: bool,
+    /// Structured error classification when the tool call failed.
+    pub error_kind: Option<ErrorKind>,
     /// Wall-clock duration when known.
     pub duration_ms: Option<u64>,
     /// Local start timestamp while running (used for elapsed timer display).
@@ -111,6 +113,8 @@ pub enum CellKind {
         status: ToolStatus,
         /// Whether the tool call failed.
         is_error: bool,
+        /// Structured error classification when the tool call failed.
+        error_kind: Option<ErrorKind>,
         /// Wall-clock duration when known.
         duration_ms: Option<u64>,
         /// Local start timestamp while running (used for elapsed timer display).
@@ -198,10 +202,22 @@ pub enum CellKind {
         /// Visual severity level.
         level: NoticeLevel,
     },
-    /// Session-level error line.
+    /// Session-level error card.
     Error {
         /// Error message text.
         message: String,
+        /// Structured error classification when reported.
+        kind: Option<ErrorKind>,
+        /// Optional HTTP status code from upstream/provider details.
+        http_status: Option<u16>,
+        /// Optional provider-specific error code.
+        provider_code: Option<String>,
+        /// Optional request id for tracing/support.
+        request_id: Option<String>,
+        /// Whether the failure is retryable.
+        retryable: bool,
+        /// Optional domain-agnostic remediation hint.
+        remediation: Option<String>,
     },
 }
 
@@ -299,7 +315,16 @@ fn estimate_cell_height(kind: &CellKind) -> usize {
                 text.lines().count().max(1)
             }
         }
-        CellKind::Error { message } => message.lines().count().max(1),
+        CellKind::Error {
+            message,
+            kind,
+            remediation,
+            ..
+        } => {
+            message.lines().count().max(1)
+                + usize::from(kind.is_some())
+                + usize::from(remediation.is_some())
+        }
     }
 }
 

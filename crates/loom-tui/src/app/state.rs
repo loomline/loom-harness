@@ -204,8 +204,18 @@ pub struct AppState {
     pub quit_armed_at: Option<std::time::Instant>,
     /// Persistent flag set while the tab's connection is lost and reconnecting.
     pub connection_lost: bool,
-    /// Transient status-line hint (quit prompt or last error toast).
+    /// Number of consecutive reconnect attempts for the current outage.
+    pub reconnect_attempt: u32,
+    /// Latest failure reason reported for the active reconnect cycle.
+    pub reconnect_detail: Option<String>,
+    /// Persistent error or reconnect alert (cleared on resolution, new turn, or Esc).
+    pub persistent_alert: Option<String>,
+    /// Transient status-line hint (quit prompt, copy/vim/toggle feedback; cleared on next key).
     pub status_hint: Option<String>,
+    /// Deduplicated diagnostics shown by `/diagnostics` and footer warning badge.
+    pub diagnostics: BTreeMap<String, super::diagnostics_modal::ClientDiagnostic>,
+    /// Insertion timestamps for `UiSlot::Toast` descriptors used for TTL expiry.
+    pub(crate) toast_inserted_at: BTreeMap<(String, String), std::time::Instant>,
     /// Fork points derived from snapshot user messages.
     pub fork_choices: Vec<ForkChoice>,
     /// Viewport width in columns.
@@ -375,7 +385,12 @@ impl AppState {
             quit_armed: false,
             quit_armed_at: None,
             connection_lost: false,
+            reconnect_attempt: 0,
+            reconnect_detail: None,
+            persistent_alert: None,
             status_hint: None,
+            diagnostics: BTreeMap::new(),
+            toast_inserted_at: BTreeMap::new(),
             fork_choices,
             viewport_width: DEFAULT_VIEWPORT_WIDTH,
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
@@ -396,6 +411,8 @@ impl AppState {
             tab_bar: None,
         };
         state.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
+        state.sync_protocol_diagnostics(&snapshot.diagnostics);
+        state.sync_toast_timestamps(&BTreeMap::new(), std::time::Instant::now());
         for pending in &snapshot.pending_extension_ui {
             let _ = state.apply_extension_ui_show(pending.clone());
         }
@@ -832,6 +849,7 @@ impl AppState {
                 self.status_hint = None;
             }
         }
+        let _ = self.prune_expired_toasts(now);
         for modal in self.modals.iter_mut() {
             if let super::modals::Modal::Approval { guard_until, .. } = modal
                 && guard_until.is_some_and(|until| now >= until)
@@ -1028,14 +1046,13 @@ impl AppState {
     /// `ClientEvent::Disconnected`, this keeps the transcript intact and only
     /// surfaces a reconnect hint; reconnectable connections recover their
     /// session by resubscribing.
-    pub fn mark_connection_lost(&mut self, _detail: Option<String>) {
-        self.connection_lost = true;
+    pub fn mark_connection_lost(&mut self, detail: Option<String>) {
+        self.record_connection_lost(detail);
     }
 
     /// Clear the reconnect hint after a successful resubscribe.
     pub fn mark_reconnected(&mut self) {
-        self.connection_lost = false;
-        self.status_hint = Some("reconnected".to_string());
+        self.clear_connection_lost();
     }
 
     /// Replace notification settings and update the trigger/dedupe policy.
@@ -1218,6 +1235,7 @@ mod tests {
             ui_resources: Vec::new(),
             themes: Vec::new(),
             queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
         };
         let mut state = AppState::from_snapshot(&snapshot).with_workspace("/work");
         state.set_vim_settings(VimSettings::enabled(true));

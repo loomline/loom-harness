@@ -68,6 +68,7 @@ fn host_descriptor(id: &str, text: String) -> UiDescriptor {
         progress: None,
         custom_type: None,
         ephemeral: false,
+        ttl_ms: None,
     }
 }
 
@@ -288,6 +289,10 @@ impl SessionBackend for CodingSessionBackend {
 
     fn themes(&self) -> Vec<ThemeDescriptor> {
         self.session.runtime_backend().themes()
+    }
+
+    fn diagnostics(&self) -> Vec<loom_protocol::DiagnosticEntry> {
+        self.session.runtime_backend().diagnostics()
     }
 
     async fn notify_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {

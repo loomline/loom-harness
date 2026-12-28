@@ -13,6 +13,7 @@ fn descriptor(extension: &str, id: &str, slot: UiSlot, text: &str) -> UiDescript
         progress: None,
         custom_type: None,
         ephemeral: false,
+        ttl_ms: None,
     }
 }
 
@@ -305,6 +306,7 @@ fn snapshot_and_event_carry_descriptor_fields_with_skip_empty() {
         ui_resources: vec![resource()],
         themes: vec![],
         queued_inputs: vec![],
+        diagnostics: vec![],
     };
     let value = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(value["ui_descriptors"][0]["slot"], "status");

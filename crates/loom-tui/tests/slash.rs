@@ -15,7 +15,16 @@ fn builtin_commands_are_unique_ordered_and_described() {
     assert_eq!(
         names(&commands),
         [
-            "display", "keymap", "vim", "verbose", "reveal", "diff", "dequeue", "tasks", "help",
+            "display",
+            "keymap",
+            "vim",
+            "verbose",
+            "reveal",
+            "diff",
+            "dequeue",
+            "tasks",
+            "diagnostics",
+            "help",
             "quit"
         ]
     );

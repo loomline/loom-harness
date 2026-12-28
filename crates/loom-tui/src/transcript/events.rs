@@ -2,9 +2,7 @@
 
 use std::time::Instant;
 
-use loom_app_client::{
-    CompactionOutcome, CompactionTrigger, ContentBlock, LoomError, RetryOutcome, Role, ToolResult,
-};
+use loom_app_client::{ContentBlock, ErrorKind, LoomError, RetryOutcome, Role, ToolResult};
 use loom_protocol::{MessageDelta, SessionEvent, ToolUpdate, TruncatedOutput};
 use serde_json::Value;
 
@@ -83,43 +81,28 @@ impl Transcript {
                 );
                 true
             }
-            SessionEvent::RetryStart {
-                attempt,
-                delay_ms,
-                reason,
-                status_code,
-                provider_code,
-            } => {
-                let text = retry_start_text(
-                    *attempt,
-                    *delay_ms,
-                    &reason.message,
-                    *status_code,
-                    provider_code.as_deref(),
-                );
-                self.push_notice(text, NoticeLevel::Warning);
-                true
-            }
-            SessionEvent::RetryEnd { attempt, outcome } => {
-                let (level, text) = match outcome {
-                    RetryOutcome::Succeeded => {
-                        (NoticeLevel::Success, format!("retry {attempt} succeeded"))
-                    }
-                    RetryOutcome::Cancelled => {
-                        (NoticeLevel::Dim, format!("retry {attempt} cancelled"))
-                    }
-                    RetryOutcome::Exhausted => {
-                        (NoticeLevel::Error, format!("retry {attempt} failed"))
-                    }
-                };
-                self.push_notice(text, level);
-                true
-            }
+            SessionEvent::RetryStart { .. } => false,
+            SessionEvent::RetryEnd { attempt, outcome } => match outcome {
+                RetryOutcome::Succeeded => false,
+                RetryOutcome::Cancelled => {
+                    self.push_notice(format!("retry {attempt} cancelled"), NoticeLevel::Dim);
+                    true
+                }
+                RetryOutcome::Exhausted => {
+                    self.push_notice(format!("retry {attempt} failed"), NoticeLevel::Error);
+                    true
+                }
+            },
             SessionEvent::CompactionStart { trigger } => {
-                self.push_notice(
-                    format!("compacting context ({})", describe_trigger(trigger)),
-                    NoticeLevel::Dim,
+                let text = super::error_card::format_compaction_start(trigger);
+                let idx = self.push_cell(
+                    CellKind::Notice {
+                        text,
+                        level: NoticeLevel::Dim,
+                    },
+                    false,
                 );
+                self.active_compaction_cell = Some(idx);
                 true
             }
             SessionEvent::CompactionEnd {
@@ -128,36 +111,23 @@ impl Transcript {
                 error,
                 ..
             } => {
-                let trigger = describe_trigger(trigger);
-                let (level, text) = match outcome {
-                    CompactionOutcome::Compacted => (
-                        NoticeLevel::Success,
-                        format!("compaction complete ({trigger})"),
-                    ),
-                    CompactionOutcome::Skipped => {
-                        (NoticeLevel::Dim, format!("compaction skipped ({trigger})"))
-                    }
-                    CompactionOutcome::Failed => {
-                        let reason = error
-                            .as_ref()
-                            .map_or("unknown error", |error| error.message.as_str());
-                        (
-                            NoticeLevel::Error,
-                            format!("compaction failed ({trigger}): {reason}"),
-                        )
-                    }
-                };
-                self.push_notice(text, level);
+                let (text, level) =
+                    super::error_card::format_compaction_end(trigger, outcome, error.as_ref());
+                if let Some(idx) = self.active_compaction_cell.take()
+                    && let Some(cell) = self.cells.get_mut(idx)
+                    && matches!(cell.kind, CellKind::Notice { .. })
+                {
+                    cell.kind = CellKind::Notice { text, level };
+                    cell.set_finalized(true);
+                    cell.invalidate();
+                } else {
+                    self.push_notice(text, level);
+                }
                 true
             }
             SessionEvent::Error { error, .. } => {
                 self.flush_reveal();
-                self.push_cell(
-                    CellKind::Error {
-                        message: error.message.clone(),
-                    },
-                    true,
-                );
+                self.push_cell(super::error_card::error_cell_from_loom_error(error), true);
                 true
             }
             SessionEvent::SubsessionUpdated { descriptor } => {
@@ -408,6 +378,7 @@ impl Transcript {
                 progress: Some("preparing arguments (0 bytes)".to_string()),
                 status: ToolStatus::Running,
                 is_error: false,
+                error_kind: None,
                 duration_ms: None,
                 started_at: Some(now),
                 truncated: None,
@@ -428,6 +399,7 @@ impl Transcript {
                         progress: Some("preparing arguments (0 bytes)".to_string()),
                         status: ToolStatus::Running,
                         is_error: false,
+                        error_kind: None,
                         duration_ms: None,
                         started_at: Some(now),
                         truncated: None,
@@ -711,6 +683,7 @@ impl Transcript {
                 progress: None,
                 status: ToolStatus::Running,
                 is_error: false,
+                error_kind: None,
                 duration_ms: None,
                 started_at: Some(now),
                 truncated: None,
@@ -731,6 +704,7 @@ impl Transcript {
                         progress: None,
                         status: ToolStatus::Running,
                         is_error: false,
+                        error_kind: None,
                         duration_ms: None,
                         started_at: Some(now),
                         truncated: None,
@@ -833,6 +807,14 @@ impl Transcript {
             extracted
         };
         let is_error = is_error || result.is_error;
+        let error_kind: Option<ErrorKind> = if is_error {
+            error
+                .map(|err| err.kind)
+                .or_else(|| result.error.as_ref().map(|err| err.kind))
+                .or_else(|| result.failure.as_ref().map(|f| f.kind))
+        } else {
+            None
+        };
         if let Some(&index) = self.tool_cells.get(tool_call_id) {
             match &mut self.cells[index].kind {
                 CellKind::Tool {
@@ -840,6 +822,7 @@ impl Transcript {
                     progress: cell_progress,
                     status,
                     is_error: cell_error,
+                    error_kind: cell_error_kind,
                     duration_ms: cell_duration,
                     started_at,
                     truncated: cell_truncated,
@@ -850,6 +833,7 @@ impl Transcript {
                     *cell_progress = None;
                     *status = ToolStatus::Done;
                     *cell_error = is_error;
+                    *cell_error_kind = error_kind;
                     *cell_duration = duration_ms;
                     *started_at = None;
                     *cell_truncated = truncated.cloned();
@@ -863,6 +847,7 @@ impl Transcript {
                         tool.progress = None;
                         tool.status = ToolStatus::Done;
                         tool.is_error = is_error;
+                        tool.error_kind = error_kind;
                         tool.duration_ms = duration_ms;
                         tool.started_at = None;
                         tool.truncated = truncated.cloned();
@@ -883,6 +868,7 @@ impl Transcript {
                     progress: None,
                     status: ToolStatus::Done,
                     is_error,
+                    error_kind,
                     duration_ms,
                     started_at: None,
                     truncated: truncated.cloned(),
@@ -922,38 +908,5 @@ fn progress_text(data: &Value) -> Option<String> {
         None
     } else {
         Some(text)
-    }
-}
-
-fn retry_start_text(
-    attempt: u32,
-    delay_ms: u64,
-    message: &str,
-    status_code: Option<u16>,
-    provider_code: Option<&str>,
-) -> String {
-    let mut text = format!("retry {attempt} in {delay_ms} ms: {message}");
-    let mut details = Vec::new();
-    if let Some(code) = status_code {
-        details.push(format!("status {code}"));
-    }
-    if let Some(code) = provider_code
-        && !code.is_empty()
-    {
-        details.push(code.to_string());
-    }
-    if !details.is_empty() {
-        text.push_str(&format!(" ({})", details.join(", ")));
-    }
-    text
-}
-
-fn describe_trigger(trigger: &CompactionTrigger) -> String {
-    match trigger {
-        CompactionTrigger::Threshold { estimated_tokens } => {
-            format!("auto threshold, est. {estimated_tokens} tokens")
-        }
-        CompactionTrigger::Overflow { attempt } => format!("overflow attempt {attempt}"),
-        CompactionTrigger::Manual => "manual".to_string(),
     }
 }

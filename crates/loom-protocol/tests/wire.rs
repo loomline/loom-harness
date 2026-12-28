@@ -442,6 +442,7 @@ fn results_roundtrip_and_wire_names() {
         ui_resources: Vec::new(),
         themes: Vec::new(),
         queued_inputs: Vec::new(),
+        diagnostics: Vec::new(),
     };
     let value = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(value["status"], "running");
@@ -491,6 +492,7 @@ fn results_roundtrip_and_wire_names() {
         ui_resources: Vec::new(),
         themes: Vec::new(),
         queued_inputs: Vec::new(),
+        diagnostics: Vec::new(),
     };
     let value = serde_json::to_value(&idle).unwrap();
     assert!(value.get("active_turn").is_none());

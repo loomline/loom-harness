@@ -2,8 +2,8 @@
 //! RPC outcomes.
 
 use loom_app_client::{
-    ActiveTurn, ClientError, ClientEvent, ContextUsage, ExtensionListResult, PendingInteractions,
-    SessionCursor, SessionEvent, SessionEventParams, SessionStatus, Snapshot, methods,
+    ActiveTurn, ClientError, ClientEvent, ContextUsage, PendingInteractions, SessionCursor,
+    SessionEvent, SessionEventParams, SessionStatus, Snapshot, methods,
 };
 use loom_protocol::SessionListEntry;
 
@@ -78,6 +78,7 @@ impl AppState {
                 self.running = true;
                 self.status = SessionStatus::Running;
                 self.resumable = false;
+                self.persistent_alert = None;
                 self.activity = Activity::Working;
                 self.agent_run = self.agent_run.wrapping_add(1);
             }
@@ -140,11 +141,20 @@ impl AppState {
                 };
             }
             SessionEvent::RetryStart {
-                attempt, delay_ms, ..
+                attempt,
+                delay_ms,
+                reason,
+                status_code,
+                ..
             } => {
+                self.record_diagnostic(super::diagnostics_modal::diagnostic_from_loom_error(
+                    "Model", reason,
+                ));
                 self.activity = Activity::Retrying {
                     attempt: *attempt,
                     delay_ms: *delay_ms,
+                    started_at: std::time::Instant::now(),
+                    status_code: *status_code,
                 };
             }
             SessionEvent::RetryEnd { .. } => {
@@ -192,7 +202,13 @@ impl AppState {
                 }
             }
             SessionEvent::Error { error, .. } => {
-                self.status_hint = Some(error.message.clone());
+                self.persistent_alert = Some(error.message.clone());
+                self.record_diagnostic(super::diagnostics_modal::diagnostic_from_loom_error(
+                    "Model", error,
+                ));
+            }
+            SessionEvent::Diagnostic { diagnostic } => {
+                self.record_diagnostic(diagnostic.clone());
             }
             SessionEvent::ExtensionState {
                 extension,
@@ -263,7 +279,7 @@ impl AppState {
                     None => "disconnected".to_string(),
                 };
                 self.transcript.push_error(message.clone());
-                self.status_hint = Some(message);
+                self.persistent_alert = Some(message);
                 self.clear_ui_descriptors();
                 Vec::new()
             }
@@ -341,6 +357,7 @@ impl AppState {
                     );
                     self.set_themes(snapshot.themes.clone());
                     self.queued_inputs = snapshot.queued_inputs.clone();
+                    self.sync_protocol_diagnostics(&snapshot.diagnostics);
                     let item_renderers = self.transcript.item_renderers().clone();
                     self.fork_choices = fork_choices_from_snapshot(snapshot, &item_renderers);
                     // Metadata-only refresh keeps the local transcript and
@@ -555,7 +572,7 @@ impl AppState {
             RpcOutcome::Extensions(result) => {
                 match result {
                     Ok(list) => {
-                        let body = extensions_report(&list);
+                        let body = super::diagnostics::extensions_report(&list);
                         self.modals.push(Modal::Info {
                             title: "Extensions".to_string(),
                             body,
@@ -690,6 +707,9 @@ impl AppState {
         .with_markdown_transforms(markdown_transforms);
         self.side_panel = None;
         self.connection_lost = false;
+        self.reconnect_attempt = 0;
+        self.reconnect_detail = None;
+        self.persistent_alert = None;
         self.status_hint = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
@@ -747,6 +767,8 @@ impl AppState {
         self.capabilities = opened.capabilities;
         self.set_commands(opened.commands);
         self.seen_diagnostics.clear();
+        self.diagnostics.clear();
+        self.sync_protocol_diagnostics(&snapshot.diagnostics);
         self.surface_resource_diagnostics(&opened.command_diagnostics, false);
         self.set_models(opened.models);
         self.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
@@ -861,6 +883,9 @@ impl AppState {
             Activity::Idle
         };
         self.connection_lost = false;
+        self.reconnect_attempt = 0;
+        self.reconnect_detail = None;
+        self.sync_protocol_diagnostics(&snapshot.diagnostics);
         self.reconcile_interaction_queue(snapshot);
         for pending in &snapshot.pending_extension_ui {
             if !self.pending_extension_ui.contains_key(&pending.request_id) {
@@ -941,6 +966,9 @@ impl AppState {
         self.modals.clear();
         self.interaction_queue.clear();
         self.connection_lost = false;
+        self.reconnect_attempt = 0;
+        self.reconnect_detail = None;
+        self.sync_protocol_diagnostics(&snapshot.diagnostics);
         self.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
         for pending in &snapshot.pending_extension_ui {
             effects.extend(self.apply_extension_ui_show(pending.clone()));
@@ -1014,37 +1042,7 @@ impl AppState {
         let message = format!("{context}: {error}");
         self.transcript.push_error(message.clone());
         if error.is_disconnected() {
-            self.status_hint = Some(message);
+            self.persistent_alert = Some(message);
         }
     }
-}
-
-fn extensions_report(list: &ExtensionListResult) -> String {
-    let mut lines = vec![format!("generation: {}", list.generation)];
-    if list.extensions.is_empty() {
-        lines.push("no extensions loaded".to_string());
-    }
-    for extension in &list.extensions {
-        let mut header = extension.name.clone();
-        if !extension.version.is_empty() {
-            header.push_str(&format!(" {}", extension.version));
-        }
-        if let Some(api_version) = &extension.api_version {
-            header.push_str(&format!(" (api v{api_version})"));
-        }
-        if let Some(source) = &extension.source {
-            header.push_str(&format!(" — {source}"));
-        }
-        lines.push(header);
-        if !extension.capabilities.is_empty() {
-            lines.push(format!(
-                "  capabilities: {}",
-                extension.capabilities.join(", ")
-            ));
-        }
-        for error in &extension.errors {
-            lines.push(format!("  error: {error}"));
-        }
-    }
-    lines.join("\n")
 }

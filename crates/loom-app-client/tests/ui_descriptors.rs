@@ -158,6 +158,7 @@ async fn session_event_and_snapshot_decode_ui_descriptors_and_resources() {
         }),
         custom_type: None,
         ephemeral: true,
+        ttl_ms: None,
     };
     let render = UiRenderDescriptor {
         extension: "loom-goal".to_string(),

@@ -106,6 +106,7 @@ fn protocol_ui_descriptor(
         }),
         custom_type: descriptor.custom_type,
         ephemeral: descriptor.ephemeral,
+        ttl_ms: descriptor.ttl_ms,
     }
 }
 
@@ -547,6 +548,10 @@ impl SessionBackend for RuntimeSessionBackend {
                 data: theme.data.clone(),
             })
             .collect()
+    }
+
+    fn diagnostics(&self) -> Vec<loom_protocol::DiagnosticEntry> {
+        self.session.mcp_diagnostics()
     }
 
     fn model_switch_handle(&self) -> Option<Arc<dyn ModelSwitchHandle>> {

@@ -761,6 +761,7 @@ async fn ui_service_uses_typed_contract_payloads() {
                 progress: None,
                 custom_type: None,
                 ephemeral: false,
+                ttl_ms: None,
             },
         )
         .await

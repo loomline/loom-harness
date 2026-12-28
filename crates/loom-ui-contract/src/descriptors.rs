@@ -111,6 +111,9 @@ pub struct UiDescriptor {
     pub custom_type: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub ephemeral: bool,
+    /// Optional auto-dismiss duration in milliseconds (for transient slots such as `toast`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
 }
 
 /// Kind of structured renderer a [`UiRenderDescriptor`] overrides.

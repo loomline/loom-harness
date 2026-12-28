@@ -329,6 +329,8 @@ pub struct RuntimeState {
     pub ui_resources: Vec<UiResourceDeclaration>,
     /// UI themes advertised by the backend for snapshots and reload diffs.
     pub themes: Vec<loom_protocol::results::ThemeDescriptor>,
+    /// Current runtime diagnostics advertised by the backend.
+    pub diagnostics: Vec<loom_protocol::DiagnosticEntry>,
 }
 
 /// Request for the turn task to drain pending events and pause polling the

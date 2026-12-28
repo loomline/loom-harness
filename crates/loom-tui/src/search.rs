@@ -346,7 +346,7 @@ pub(crate) fn cell_search_text(cell: &Cell) -> String {
             .into_iter(),
         ),
         CellKind::Notice { text, .. } => text.clone(),
-        CellKind::Error { message } => message.clone(),
+        CellKind::Error { message, .. } => message.clone(),
     }
 }
 

@@ -281,6 +281,7 @@ impl RuntimeAdapter for ReloadTestAdapter {
                 progress: None,
                 custom_type: None,
                 ephemeral: false,
+                ttl_ms: None,
             };
             router
                 .invoke(ServiceCall {

@@ -48,6 +48,7 @@ fn empty_snapshot() -> Snapshot {
         ui_resources: Vec::new(),
         themes: Vec::new(),
         queued_inputs: Vec::new(),
+        diagnostics: Vec::new(),
     }
 }
 

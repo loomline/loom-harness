@@ -107,6 +107,7 @@ fn descriptor(id: &str, ephemeral: bool) -> UiDescriptor {
         progress: None,
         custom_type: None,
         ephemeral,
+        ttl_ms: None,
     }
 }
 

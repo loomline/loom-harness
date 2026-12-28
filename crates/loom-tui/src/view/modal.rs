@@ -308,6 +308,9 @@ fn build_modal(
         Modal::Artifacts(state) => {
             super::artifact_modal::artifact_modal_view(state, width, body_cap, theme)
         }
+        Modal::Diagnostics(state) => {
+            super::diagnostics_modal::diagnostics_modal_view(state, width, body_cap, theme)
+        }
         Modal::ExtensionUi {
             extension,
             document,

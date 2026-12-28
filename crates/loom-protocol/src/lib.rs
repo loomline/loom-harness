@@ -28,9 +28,9 @@ pub use codec::{
 #[cfg(feature = "io")]
 pub use codec::{read_frame, write_frame};
 pub use events::{
-    ContextUsage, ExtensionStateLevel, ExtensionStateSnapshot, ExtensionStateStatus, MessageDelta,
-    SessionEvent, SessionEventParams, SessionInfo, SessionUsageSummary, ToolUpdate,
-    TruncatedOutput,
+    ContextUsage, DiagnosticEntry, DiagnosticLevel, ExtensionStateLevel, ExtensionStateSnapshot,
+    ExtensionStateStatus, MessageDelta, SessionEvent, SessionEventParams, SessionInfo,
+    SessionUsageSummary, ToolUpdate, TruncatedOutput,
 };
 pub use jsonrpc::{
     Incoming, JSONRPC_VERSION, Notification, Request, RequestId, Response, RpcError,

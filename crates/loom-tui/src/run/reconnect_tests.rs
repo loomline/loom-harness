@@ -137,6 +137,7 @@ fn snapshot(
         ui_resources: Vec::new(),
         themes: Vec::new(),
         queued_inputs: Vec::new(),
+        diagnostics: Vec::new(),
     }
 }
 
@@ -299,7 +300,7 @@ async fn reconnectable_disconnect_keeps_tabs_without_fatal_error_but_plain_disco
     );
     assert!(routed.changed);
     assert_eq!(
-        shell.tabs[2].state.status_hint.as_deref(),
+        shell.tabs[2].state.persistent_alert.as_deref(),
         Some("disconnected: gone")
     );
     assert!(!shell.tabs[2].state.transcript.cells().is_empty());

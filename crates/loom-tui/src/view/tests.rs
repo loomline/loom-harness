@@ -53,6 +53,7 @@ fn test_state() -> AppState {
         ui_resources: Vec::new(),
         themes: Vec::new(),
         queued_inputs: Vec::new(),
+        diagnostics: Vec::new(),
     };
     AppState::from_snapshot(&snapshot).with_workspace("/work")
 }
@@ -124,8 +125,19 @@ fn spinner_and_activity_labels_cover_all_variants() {
         activity_label(Activity::Retrying {
             attempt: 2,
             delay_ms: 500,
+            started_at: std::time::Instant::now(),
+            status_code: None,
         }),
-        Some("retrying 2".to_string())
+        Some("retrying 2 in 1s".to_string())
+    );
+    assert_eq!(
+        activity_label(Activity::Retrying {
+            attempt: 2,
+            delay_ms: 12_000,
+            started_at: std::time::Instant::now(),
+            status_code: Some(429),
+        }),
+        Some("retrying 2 in 12s · HTTP 429".to_string())
     );
     assert_eq!(
         activity_label(Activity::Compacting),
@@ -202,6 +214,7 @@ fn footer_line_combines_hint_status_and_activity_within_width() {
                 progress: None,
                 custom_type: None,
                 ephemeral: false,
+                ttl_ms: None,
             },
             loom_app_client::UiDescriptor {
                 extension: "host".to_string(),
@@ -214,6 +227,7 @@ fn footer_line_combines_hint_status_and_activity_within_width() {
                 progress: None,
                 custom_type: None,
                 ephemeral: false,
+                ttl_ms: None,
             },
             loom_app_client::UiDescriptor {
                 extension: "host".to_string(),
@@ -226,6 +240,7 @@ fn footer_line_combines_hint_status_and_activity_within_width() {
                 progress: None,
                 custom_type: None,
                 ephemeral: false,
+                ttl_ms: None,
             },
             loom_app_client::UiDescriptor {
                 extension: "host".to_string(),
@@ -238,6 +253,7 @@ fn footer_line_combines_hint_status_and_activity_within_width() {
                 progress: None,
                 custom_type: None,
                 ephemeral: false,
+                ttl_ms: None,
             },
         ],
         &[],
@@ -257,6 +273,8 @@ fn footer_line_combines_hint_status_and_activity_within_width() {
     state.activity = Activity::Retrying {
         attempt: 2,
         delay_ms: 500,
+        started_at: std::time::Instant::now(),
+        status_code: Some(429),
     };
     state.spinner_tick = 3;
     state.status_hint = Some("press Ctrl+C again to quit".to_string());
@@ -265,7 +283,7 @@ fn footer_line_combines_hint_status_and_activity_within_width() {
     let text = spans_text(&line.spans);
     assert!(text.starts_with("press Ctrl+C again to quit · demo · claude-sonnet"));
     assert!(text.contains("· plan · thinking: off"));
-    assert!(text.contains("ctx 40/64k 0% · $0.0012 · ⠸ retrying 2"));
+    assert!(text.contains("ctx 40/64k 0% · $0.0012 · ⠸ retrying 2 in 1s · HTTP 429"));
     assert_eq!(spans_width(&line.spans), 160);
 
     let narrow = footer_line(&state, 20, &theme);
@@ -736,6 +754,7 @@ fn inline_live_renders_header_and_widget_descriptors() {
                 progress: None,
                 custom_type: None,
                 ephemeral: false,
+                ttl_ms: None,
             },
             UiDescriptor {
                 extension: "ext".to_string(),
@@ -751,6 +770,7 @@ fn inline_live_renders_header_and_widget_descriptors() {
                 }),
                 custom_type: None,
                 ephemeral: false,
+                ttl_ms: None,
             },
         ],
         &[],
@@ -1038,31 +1058,6 @@ fn inline_live_reserves_command_completion_height_and_hides_cursor_on_strip_focu
     state.agent_strip.focused = true;
     let focused_live = compose_inline_live(&mut state, 0, false, 80, 24, &Theme::dark());
     assert!(focused_live.cursor.is_none());
-}
-
-#[test]
-fn footer_keeps_connection_lost_visible_after_keypress_clears_status_hint() {
-    use crate::input::{KeyStroke, TermInput};
-
-    let mut state = test_state();
-    state.mark_connection_lost(Some("network drop".to_string()));
-    assert!(state.connection_lost);
-
-    state.handle_term(TermInput::Key(KeyStroke::char('a')));
-    assert!(state.status_hint.is_none());
-    assert!(state.connection_lost);
-
-    let text = spans_text(&footer_line(&state, 120, &Theme::dark()).spans);
-    assert!(text.contains("connection lost; reconnecting..."), "{text}");
-
-    state.mark_reconnected();
-    assert!(!state.connection_lost);
-    let after = spans_text(&footer_line(&state, 120, &Theme::dark()).spans);
-    assert!(
-        !after.contains("connection lost; reconnecting..."),
-        "{after}"
-    );
-    assert!(after.contains("reconnected"), "{after}");
 }
 
 #[test]

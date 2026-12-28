@@ -61,6 +61,7 @@ mod ask_user;
 mod board_modal;
 mod commands;
 mod diagnostics;
+mod diagnostics_modal;
 mod dispatch;
 mod effects;
 mod extension_ui;
@@ -86,6 +87,7 @@ pub use ask_user::{AskUserStepState, AskUserWizard};
 pub use board_modal::{
     BoardModalMode, BoardModalState, DEFAULT_BOARD_MEMBER_ID, DEFAULT_BOARD_READ_LIMIT,
 };
+pub use diagnostics_modal::{ClientDiagnostic, DIAGNOSTIC_GROUPS, DiagnosticsModalState};
 pub use effects::{
     Activity, AttachmentChip, Effect, ForkChoice, OpenedSession, RpcOutcome, SessionTarget,
 };

@@ -165,6 +165,7 @@ mod tests {
                 attachment_count: 1,
                 created_at_ms: 1_700_000_000_000,
             }],
+            diagnostics: Vec::new(),
         };
         let mut state = AppState::from_snapshot(&snapshot);
         let theme = Theme::dark();

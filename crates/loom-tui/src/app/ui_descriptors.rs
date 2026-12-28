@@ -47,7 +47,11 @@ impl AppState {
         descriptors: &[UiDescriptor],
         render_descriptors: &[UiRenderDescriptor],
     ) {
-        self.ui_descriptors = normalize_ui_descriptors(descriptors);
+        let prev = std::mem::replace(
+            &mut self.ui_descriptors,
+            normalize_ui_descriptors(descriptors),
+        );
+        self.sync_toast_timestamps(&prev, std::time::Instant::now());
         self.ui_render_descriptors = normalize_ui_render_descriptors(render_descriptors);
         self.transcript
             .set_render_descriptors(self.ui_render_descriptors.clone());
@@ -56,6 +60,7 @@ impl AppState {
     /// Clear declarative descriptor state on disconnect.
     pub(crate) fn clear_ui_descriptors(&mut self) {
         self.ui_descriptors.clear();
+        self.toast_inserted_at.clear();
         self.ui_render_descriptors.clear();
         self.transcript.set_render_descriptors(BTreeMap::new());
     }
@@ -90,7 +95,11 @@ impl AppState {
 
     /// Hydrate descriptor maps from a snapshot; the transcript is rebuilt by the caller.
     pub(crate) fn hydrate_ui_descriptor_maps(&mut self, snapshot: &Snapshot) {
-        self.ui_descriptors = normalize_ui_descriptors(&snapshot.ui_descriptors);
+        let prev = std::mem::replace(
+            &mut self.ui_descriptors,
+            normalize_ui_descriptors(&snapshot.ui_descriptors),
+        );
+        self.sync_toast_timestamps(&prev, std::time::Instant::now());
         self.ui_render_descriptors =
             normalize_ui_render_descriptors(&snapshot.ui_render_descriptors);
     }

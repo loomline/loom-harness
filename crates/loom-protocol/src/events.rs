@@ -167,6 +167,30 @@ pub struct SessionUsageSummary {
 
 pub use loom_ui_contract::{ExtensionStateLevel, ExtensionStateStatus};
 
+/// Severity of a structured runtime or host diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+/// Domain-agnostic diagnostic surfaced to clients via snapshots and live
+/// `diagnostic` events. Entries are keyed for deduplication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticEntry {
+    pub key: String,
+    pub source: String,
+    pub level: DiagnosticLevel,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+}
+
 /// Latest folded value of one `(extension, key)` state pair on the active
 /// branch. `revision` is monotonic in active-branch log order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -344,6 +368,10 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         items: Vec<crate::results::QueuedInputItem>,
     },
+    /// Live diagnostic notification (for example MCP/extension/runtime issues).
+    Diagnostic {
+        diagnostic: DiagnosticEntry,
+    },
     /// Opaque host-defined event payload. Hosts use this for events with no
     /// dedicated protocol variant; clients that do not understand it ignore it
     /// while still advancing their durable cursor.
@@ -368,6 +396,7 @@ impl SessionEvent {
                 | SessionEvent::ThemesChanged { .. }
                 | SessionEvent::UiPromptStateChanged { .. }
                 | SessionEvent::QueuedInputsUpdated { .. }
+                | SessionEvent::Diagnostic { .. }
         )
     }
 }

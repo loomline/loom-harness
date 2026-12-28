@@ -59,6 +59,7 @@ pub(crate) fn render_cell(
             progress,
             status,
             is_error,
+            error_kind,
             duration_ms,
             started_at,
             truncated,
@@ -73,6 +74,7 @@ pub(crate) fn render_cell(
                 progress: progress.as_deref(),
                 status: *status,
                 is_error: *is_error,
+                error_kind: *error_kind,
                 duration_ms: *duration_ms,
                 started_at: *started_at,
                 truncated: truncated.as_ref(),
@@ -158,7 +160,25 @@ pub(crate) fn render_cell(
             width,
             theme,
         ),
-        CellKind::Error { message } => render_error(message, width, theme),
+        CellKind::Error {
+            message,
+            kind,
+            http_status,
+            provider_code,
+            request_id,
+            retryable,
+            remediation,
+        } => super::error_card::render_error_card(
+            message,
+            *kind,
+            *http_status,
+            provider_code.as_deref(),
+            request_id.as_deref(),
+            *retryable,
+            remediation.as_deref(),
+            width,
+            theme,
+        ),
     }
 }
 
@@ -460,17 +480,6 @@ fn render_notice(
         NoticeLevel::Error => theme.error,
     };
     wrap_line(Line::from(Span::styled(cleaned, style)).style(style), width)
-}
-
-fn render_error(message: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    let cleaned = sanitize_text(message);
-    emit_prefixed(
-        vec![Span::styled(cleaned, theme.error)],
-        "error: ",
-        "       ",
-        theme.error,
-        width,
-    )
 }
 
 impl Transcript {

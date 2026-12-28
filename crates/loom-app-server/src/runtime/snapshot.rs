@@ -64,6 +64,7 @@ impl SessionRuntime {
                 backend.take_extension_state_updates(),
                 backend.take_extension_content_updates(),
                 backend.take_ui_descriptor_updates(),
+                Some(backend.diagnostics()),
             ),
             Err(_) => {
                 if let Some(drainer) = self.shared.extension_content_drainer() {
@@ -74,7 +75,7 @@ impl SessionRuntime {
                 return false;
             }
         };
-        let (extension_updates, content_updates, ui_updates) = updates;
+        let (extension_updates, content_updates, ui_updates, diagnostics) = updates;
         emit_extension_state_updates_locked(&self.shared, state, extension_updates).await;
         emit_extension_content_updates_locked(&self.shared, state, content_updates).await;
         emit_ui_descriptor_updates_locked(
@@ -84,6 +85,9 @@ impl SessionRuntime {
             ui_updates,
         )
         .await;
+        if let Some(diagnostics) = diagnostics {
+            emit_diagnostics_if_changed_locked(&self.shared, state, diagnostics).await;
+        }
         true
     }
 
@@ -244,6 +248,7 @@ impl SessionRuntime {
             ui_resources,
             themes: state.themes.clone(),
             queued_inputs,
+            diagnostics: state.diagnostics.clone(),
         })
     }
 }
@@ -582,6 +587,28 @@ pub(crate) async fn emit_themes_if_changed_locked(
         shared
             .emit_locked(state, SessionEvent::ThemesChanged { themes })
             .await;
+    }
+}
+
+/// Replaces `state.diagnostics` and emits transient `diagnostic` events for
+/// each newly added or changed diagnostic. Callers hold the runtime state lock.
+pub(crate) async fn emit_diagnostics_if_changed_locked(
+    shared: &Arc<RuntimeShared>,
+    state: &mut RuntimeState,
+    diagnostics: Vec<loom_protocol::DiagnosticEntry>,
+) {
+    if state.diagnostics == diagnostics {
+        return;
+    }
+    let prev = std::mem::replace(&mut state.diagnostics, diagnostics.clone());
+    if !shared.is_deleted() && !shared.is_deleting() {
+        for diagnostic in diagnostics {
+            if !prev.contains(&diagnostic) {
+                shared
+                    .emit_locked(state, SessionEvent::Diagnostic { diagnostic })
+                    .await;
+            }
+        }
     }
 }
 

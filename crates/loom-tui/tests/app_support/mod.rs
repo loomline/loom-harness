@@ -45,6 +45,7 @@ fn host_footer_descriptor(id: &str, text: &str) -> UiDescriptor {
         progress: None,
         custom_type: None,
         ephemeral: false,
+        ttl_ms: None,
     }
 }
 
@@ -113,6 +114,7 @@ pub fn snapshot_with(messages: Vec<SnapshotMessage>) -> Snapshot {
         ui_resources: Vec::new(),
         themes: Vec::new(),
         queued_inputs: Vec::new(),
+        diagnostics: Vec::new(),
     }
 }
 

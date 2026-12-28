@@ -41,6 +41,7 @@ fn sample_descriptor() -> UiDescriptor {
         }),
         custom_type: Some("goal_progress".to_string()),
         ephemeral: false,
+        ttl_ms: None,
     }
 }
 
@@ -241,6 +242,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
         ui_resources: vec![resource],
         themes: Vec::new(),
         queued_inputs: Vec::new(),
+        diagnostics: Vec::new(),
     };
     let snapshot_value = serde_json::to_value(&snapshot).unwrap();
     for field in [

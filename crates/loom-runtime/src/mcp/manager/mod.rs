@@ -291,6 +291,36 @@ impl McpManager {
         format_statuses_with_hint(&self.statuses(), self.config.hint_path())
     }
 
+    /// Structured diagnostics for failed or degraded MCP servers.
+    /// Verbose stderr blocks are moved from `summary` into `detail`.
+    pub fn diagnostics(&self) -> Vec<loom_protocol::DiagnosticEntry> {
+        let mut entries = Vec::new();
+        for status in self.statuses() {
+            if status.disabled {
+                continue;
+            }
+            let (level, raw_error) = match (&status.state, &status.last_error) {
+                (McpServerState::Failed { error }, _) => {
+                    (loom_protocol::DiagnosticLevel::Error, error.as_str())
+                }
+                (McpServerState::Connected { .. }, Some(error)) => {
+                    (loom_protocol::DiagnosticLevel::Warning, error.as_str())
+                }
+                _ => continue,
+            };
+            let (headline, detail) = split_mcp_stderr(raw_error);
+            entries.push(loom_protocol::DiagnosticEntry {
+                key: format!("mcp:{}", status.name),
+                source: "mcp".to_string(),
+                level,
+                summary: format!("{}: {headline}", status.name),
+                detail,
+                remediation: Some("run /mcp to inspect or reconnect".to_string()),
+            });
+        }
+        entries
+    }
+
     /// Return whether `name` is currently configured and waiting in `Idle` or
     /// `Pending` state (used to preserve persisted MCP activations across
     /// rebuilds before on-demand connection completes).
@@ -317,5 +347,47 @@ impl McpManager {
 impl Drop for McpManager {
     fn drop(&mut self) {
         self.teardown_connections();
+    }
+}
+
+/// Separate a trailing `recent stderr:` block from an MCP error headline so
+/// summaries stay concise while full stderr remains available in `detail`.
+fn split_mcp_stderr(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if let Some((head, stderr)) = trimmed.split_once("\nrecent stderr:\n") {
+        let head = head.trim().to_string();
+        let stderr = stderr.trim();
+        let detail = (!stderr.is_empty()).then(|| stderr.to_string());
+        (head, detail)
+    } else if let Some((head, stderr)) = trimmed.split_once("recent stderr:\n") {
+        let head = head.trim().trim_end_matches(';').trim().to_string();
+        let stderr = stderr.trim();
+        let detail = (!stderr.is_empty()).then(|| stderr.to_string());
+        (head, detail)
+    } else if let Some((head, stderr)) = trimmed.split_once("recent stderr:") {
+        let head = head.trim().trim_end_matches(';').trim().to_string();
+        let stderr = stderr.trim();
+        let detail = (!stderr.is_empty()).then(|| stderr.to_string());
+        (head, detail)
+    } else {
+        (trimmed.to_string(), None)
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::split_mcp_stderr;
+
+    #[test]
+    fn split_mcp_stderr_moves_stderr_block_to_detail() {
+        let raw = "MCP server exited with code 1\nrecent stderr:\nline one\nline two";
+        let (summary, detail) = split_mcp_stderr(raw);
+        assert_eq!(summary, "MCP server exited with code 1");
+        assert_eq!(detail.as_deref(), Some("line one\nline two"));
+
+        let plain = "connection refused";
+        let (summary, detail) = split_mcp_stderr(plain);
+        assert_eq!(summary, "connection refused");
+        assert_eq!(detail, None);
     }
 }

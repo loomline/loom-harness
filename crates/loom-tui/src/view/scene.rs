@@ -366,11 +366,25 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     };
     state.welcome_image_placement = None;
     let welcome = if transcript_area.height > 0 && super::welcome::should_show_welcome(state) {
-        state.welcome.as_ref().map(|spec| {
-            let notice_reserve = if transcript.rows.is_empty() {
+        let diag_count = state.warning_or_error_diagnostic_count();
+        let welcome_spec = state.welcome.as_ref().cloned();
+        welcome_spec.map(|spec| {
+            let diag_line = (diag_count > 0).then(|| {
+                let noun = if diag_count == 1 {
+                    "warning"
+                } else {
+                    "warnings"
+                };
+                Line::from(ratatui::text::Span::styled(
+                    format!("⚠ {diag_count} {noun} — run /diagnostics to inspect"),
+                    theme.warning,
+                ))
+            });
+            let notice_reserve = if transcript.rows.is_empty() && diag_line.is_none() {
                 0
             } else {
-                (transcript.rows.len() + 1).min(transcript_area.height as usize / 3)
+                let extra = usize::from(diag_line.is_some()) + transcript.rows.len();
+                (extra + 1).min(transcript_area.height as usize / 3)
             };
             let welcome_area = Rect::new(
                 transcript_area.x,
@@ -379,15 +393,20 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
                 transcript_area.height.saturating_sub(notice_reserve as u16),
             );
             let (mut lines, placement) = super::welcome::compose_welcome_with_image(
-                spec,
+                &spec,
                 welcome_area,
                 theme,
                 super::welcome::env_allows_color(),
                 state.use_welcome_image,
             );
             state.welcome_image_placement = placement;
-            // Keep any startup resource warnings visible beneath the welcome block.
-            if !transcript.rows.is_empty() && lines.len() < transcript_area.height as usize {
+            // Keep at most one compact warning summary line beneath the welcome block.
+            if let Some(summary) = diag_line
+                && lines.len() + 1 < transcript_area.height as usize
+            {
+                lines.push(Line::default());
+                lines.push(summary);
+            } else if !transcript.rows.is_empty() && lines.len() < transcript_area.height as usize {
                 lines.push(Line::default());
                 for row in &transcript.rows {
                     if lines.len() >= transcript_area.height as usize {

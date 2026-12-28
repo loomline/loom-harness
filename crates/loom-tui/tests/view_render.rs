@@ -643,6 +643,8 @@ fn activity_variants_snapshot() {
     retrying.activity = Activity::Retrying {
         attempt: 2,
         delay_ms: 500,
+        started_at: std::time::Instant::now(),
+        status_code: None,
     };
     retrying.spinner_tick = 5;
     let retrying_text = render_snapshot(&mut retrying, 100, 6);
@@ -651,7 +653,7 @@ fn activity_variants_snapshot() {
             .lines()
             .last()
             .unwrap()
-            .contains("⠴ retrying 2")
+            .contains("⠴ retrying 2 in 1s")
     );
     insta::assert_snapshot!("activity_retrying", retrying_text);
 

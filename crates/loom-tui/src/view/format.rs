@@ -92,10 +92,30 @@ pub(crate) fn spinner_frame(tick: u64) -> &'static str {
 
 /// Short label for a busy activity; `None` for [`Activity::Idle`].
 pub(crate) fn activity_label(activity: Activity) -> Option<String> {
+    activity_label_at(activity, std::time::Instant::now())
+}
+
+/// Short label for a busy activity evaluated at `now` for live retry countdowns.
+pub(crate) fn activity_label_at(activity: Activity, now: std::time::Instant) -> Option<String> {
     match activity {
         Activity::Idle => None,
         Activity::Working => Some("working".to_string()),
-        Activity::Retrying { attempt, .. } => Some(format!("retrying {attempt}")),
+        Activity::Retrying {
+            attempt,
+            delay_ms,
+            started_at,
+            status_code,
+        } => {
+            let elapsed_ms = now.saturating_duration_since(started_at).as_millis() as u64;
+            let remaining_ms = delay_ms.saturating_sub(elapsed_ms);
+            let remaining_secs = remaining_ms.saturating_add(999) / 1_000;
+            match status_code {
+                Some(code) => Some(format!(
+                    "retrying {attempt} in {remaining_secs}s · HTTP {code}"
+                )),
+                None => Some(format!("retrying {attempt} in {remaining_secs}s")),
+            }
+        }
         Activity::Compacting => Some("compacting".to_string()),
     }
 }

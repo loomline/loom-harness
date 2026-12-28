@@ -12,6 +12,7 @@ mod board_modal;
 mod chrome;
 mod command_complete;
 mod composer;
+mod diagnostics_modal;
 mod extension_ui;
 mod file_palette;
 mod footer;

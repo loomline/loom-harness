@@ -652,6 +652,12 @@ pub trait SessionBackend: Send {
         Vec::new()
     }
 
+    /// Current structured diagnostics (for example MCP or runtime issues) for
+    /// snapshots and live `diagnostic` events.
+    fn diagnostics(&self) -> Vec<loom_protocol::DiagnosticEntry> {
+        Vec::new()
+    }
+
     /// Called when the runtime becomes truly idle: no active turn, no queued
     /// follow-up, not compacting, and not closed. Backends dispatch extension
     /// `agent_settled` handlers here and may admit wake inputs through

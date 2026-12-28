@@ -51,6 +51,7 @@ fn snapshot(session_id: &str, log_epoch: u64, seq: u64) -> Snapshot {
         ui_resources: Vec::new(),
         themes: Vec::new(),
         queued_inputs: Vec::new(),
+        diagnostics: Vec::new(),
     }
 }
 

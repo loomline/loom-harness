@@ -557,6 +557,7 @@ mod tests {
             ui_resources: Vec::new(),
             themes: Vec::new(),
             queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
         };
         let mut state = crate::app::AppState::from_snapshot(&snapshot);
         state.set_welcome(Some(sample_spec()));

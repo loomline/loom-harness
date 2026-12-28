@@ -72,6 +72,7 @@ fn snapshot_reconstructs_cells_in_order() {
             progress,
             status,
             is_error,
+            error_kind: _,
             duration_ms,
             truncated,
             structured_output: _,
@@ -467,6 +468,7 @@ fn tool_lifecycle_updates_output_and_finalizes() {
             output,
             status,
             is_error,
+            error_kind: _,
             duration_ms,
             truncated,
             ..
@@ -607,6 +609,7 @@ fn tool_end_without_start_and_error_fallbacks() {
             progress,
             status,
             is_error,
+            error_kind: _,
             duration_ms,
             truncated,
             structured_output: _,
@@ -697,6 +700,7 @@ fn tool_start_on_existing_cell_resets_output_and_status() {
             output,
             status,
             is_error,
+            error_kind: _,
             duration_ms,
             truncated,
             ..
@@ -716,21 +720,22 @@ fn tool_start_on_existing_cell_resets_output_and_status() {
 #[test]
 fn retry_compaction_and_error_notices_use_real_enum_variants() {
     let mut transcript = Transcript::new();
-    assert!(transcript.apply_event(&SessionEvent::RetryStart {
+    // Successful retries do not spam permanent transcript notices.
+    assert!(!transcript.apply_event(&SessionEvent::RetryStart {
         attempt: 2,
         delay_ms: 500,
         reason: LoomError::new(ErrorKind::RateLimit, "slow down"),
         status_code: Some(429),
         provider_code: Some("rate_limit".to_string()),
     }));
-    assert!(transcript.apply_event(&SessionEvent::RetryStart {
+    assert!(!transcript.apply_event(&SessionEvent::RetryStart {
         attempt: 1,
         delay_ms: 100,
         reason: LoomError::new(ErrorKind::Network, "reset"),
         status_code: None,
         provider_code: None,
     }));
-    assert!(transcript.apply_event(&SessionEvent::RetryEnd {
+    assert!(!transcript.apply_event(&SessionEvent::RetryEnd {
         attempt: 2,
         outcome: RetryOutcome::Succeeded,
     }));
@@ -745,25 +750,16 @@ fn retry_compaction_and_error_notices_use_real_enum_variants() {
     assert!(transcript.apply_event(&SessionEvent::CompactionStart {
         trigger: CompactionTrigger::Manual,
     }));
-    assert!(transcript.apply_event(&SessionEvent::CompactionStart {
-        trigger: CompactionTrigger::Threshold {
-            estimated_tokens: 9000
-        },
-    }));
-    assert!(transcript.apply_event(&SessionEvent::CompactionStart {
-        trigger: CompactionTrigger::Overflow { attempt: 2 },
-    }));
     assert!(transcript.apply_event(&SessionEvent::CompactionEnd {
         trigger: CompactionTrigger::Manual,
         outcome: CompactionOutcome::Compacted,
         error: None,
         context: None,
     }));
-    assert!(transcript.apply_event(&SessionEvent::CompactionEnd {
-        trigger: CompactionTrigger::Manual,
-        outcome: CompactionOutcome::Skipped,
-        error: None,
-        context: None,
+    assert!(transcript.apply_event(&SessionEvent::CompactionStart {
+        trigger: CompactionTrigger::Threshold {
+            estimated_tokens: 9000
+        },
     }));
     assert!(transcript.apply_event(&SessionEvent::CompactionEnd {
         trigger: CompactionTrigger::Threshold {
@@ -771,6 +767,12 @@ fn retry_compaction_and_error_notices_use_real_enum_variants() {
         },
         outcome: CompactionOutcome::Failed,
         error: Some(LoomError::new(ErrorKind::Upstream, "nope")),
+        context: None,
+    }));
+    assert!(transcript.apply_event(&SessionEvent::CompactionEnd {
+        trigger: CompactionTrigger::Manual,
+        outcome: CompactionOutcome::Skipped,
+        error: None,
         context: None,
     }));
     assert!(transcript.apply_event(&SessionEvent::CompactionEnd {
@@ -795,34 +797,28 @@ fn retry_compaction_and_error_notices_use_real_enum_variants() {
     assert_eq!(
         notices,
         vec![
-            (
-                NoticeLevel::Warning,
-                "retry 2 in 500 ms: slow down (status 429, rate_limit)"
-            ),
-            (NoticeLevel::Warning, "retry 1 in 100 ms: reset"),
-            (NoticeLevel::Success, "retry 2 succeeded"),
             (NoticeLevel::Dim, "retry 3 cancelled"),
             (NoticeLevel::Error, "retry 4 failed"),
-            (NoticeLevel::Dim, "compacting context (manual)"),
-            (
-                NoticeLevel::Dim,
-                "compacting context (auto threshold, est. 9000 tokens)"
-            ),
-            (NoticeLevel::Dim, "compacting context (overflow attempt 2)"),
-            (NoticeLevel::Success, "compaction complete (manual)"),
-            (NoticeLevel::Dim, "compaction skipped (manual)"),
-            (
-                NoticeLevel::Error,
-                "compaction failed (auto threshold, est. 9000 tokens): nope"
-            ),
-            (
-                NoticeLevel::Error,
-                "compaction failed (manual): unknown error"
-            ),
+            (NoticeLevel::Dim, "── compacted ──"),
+            (NoticeLevel::Error, "── compaction failed (auto): nope ──"),
+            (NoticeLevel::Dim, "── compaction skipped ──"),
+            (NoticeLevel::Error, "── compaction failed: unknown error ──"),
         ]
     );
     match transcript.cells().last().unwrap().kind() {
-        CellKind::Error { message } => assert_eq!(message, "model exploded"),
+        CellKind::Error {
+            message,
+            kind,
+            remediation,
+            ..
+        } => {
+            assert_eq!(message, "model exploded");
+            assert_eq!(*kind, Some(ErrorKind::Upstream));
+            assert_eq!(
+                remediation.as_deref(),
+                Some("transient failure — retry when ready")
+            );
+        }
         other => panic!("unexpected cell: {other:?}"),
     }
 }

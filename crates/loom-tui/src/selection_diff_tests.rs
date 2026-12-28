@@ -125,6 +125,7 @@ fn transcript_with_diff(
         ui_resources: Vec::new(),
         themes: Vec::new(),
         queued_inputs: Vec::new(),
+        diagnostics: Vec::new(),
     };
     let mut transcript = Transcript::from_snapshot(&snapshot).with_tool_renderers(registry);
     let rows = transcript.render_rows(
@@ -379,6 +380,7 @@ fn diff_slash_command_cycles_sets_validates_and_invalidates_cells() {
         ui_resources: Vec::new(),
         themes: Vec::new(),
         queued_inputs: Vec::new(),
+        diagnostics: Vec::new(),
     };
     let mut state = AppState::from_snapshot(&snapshot);
     let theme = Theme::dark();

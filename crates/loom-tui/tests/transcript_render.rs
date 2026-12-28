@@ -351,31 +351,27 @@ fn notice_levels_use_theme_styles_and_wrap() {
         context: None,
     });
     let lines = render_all_with(&mut transcript, 60, &theme, RenderOptions::default());
-    assert_eq!(
-        lines_to_text(&lines),
-        "retry 1 in 100 ms: boom\n\nretry 1 succeeded\n\ncompacting context (manual)\n\ncompaction failed (manual): x"
-    );
-    let expected = [theme.warning, theme.success, theme.dim, theme.error];
+    assert_eq!(lines_to_text(&lines), "── compaction failed: x ──");
     let notice_lines: Vec<_> = lines.iter().filter(|line| !line.spans.is_empty()).collect();
-    assert_eq!(notice_lines.len(), 4);
-    for (line, style) in notice_lines.iter().zip(expected) {
-        assert_eq!(line.spans[0].style, style);
-        assert_eq!(line.style, style);
-    }
+    assert_eq!(notice_lines.len(), 1);
+    assert_eq!(notice_lines[0].spans[0].style, theme.error);
+    assert_eq!(notice_lines[0].style, theme.error);
 
     let mut wrapped = Transcript::new();
-    wrapped.apply_event(&SessionEvent::RetryStart {
-        attempt: 1,
-        delay_ms: 100,
-        reason: LoomError::new(ErrorKind::Network, "this message wraps around the width"),
-        status_code: None,
-        provider_code: None,
+    wrapped.apply_event(&SessionEvent::CompactionEnd {
+        trigger: CompactionTrigger::Manual,
+        outcome: CompactionOutcome::Failed,
+        error: Some(LoomError::new(
+            ErrorKind::Network,
+            "this message wraps around the width",
+        )),
+        context: None,
     });
     let lines = render_all_with(&mut wrapped, 20, &theme, RenderOptions::default());
     assert!(lines.len() > 1);
     assert_fits(&lines, 20);
     for line in &lines {
-        assert_eq!(line.spans[0].style, theme.warning);
+        assert_eq!(line.spans[0].style, theme.error);
     }
 }
 
@@ -387,15 +383,15 @@ fn error_cell_uses_error_prefix_and_wraps() {
         error: LoomError::new(ErrorKind::Upstream, "hello world"),
         turn_id: None,
     });
-    let lines = render_all_with(&mut transcript, 13, &theme, RenderOptions::default());
-    assert_eq!(lines_to_text(&lines), "error: hello\n       world");
-    assert_eq!(lines[0].spans[0].content.as_ref(), "error: ");
-    for line in &lines {
-        for span in &line.spans {
-            assert_eq!(span.style, theme.error);
-        }
-    }
-    assert_fits(&lines, 13);
+    let lines = render_all_with(&mut transcript, 20, &theme, RenderOptions::default());
+    let text = lines_to_text(&lines);
+    assert!(text.contains("┃ [upstream]"), "{text}");
+    assert!(text.contains("retryable"), "{text}");
+    assert!(text.contains("hello world"), "{text}");
+    assert!(text.contains("→ transient"), "{text}");
+    assert_eq!(lines[0].spans[0].content.as_ref(), "┃ ");
+    assert_eq!(lines[0].spans[0].style, theme.error);
+    assert_fits(&lines, 20);
 
     let mut unbroken = Transcript::new();
     unbroken.apply_event(&SessionEvent::Error {
@@ -403,7 +399,7 @@ fn error_cell_uses_error_prefix_and_wraps() {
         turn_id: None,
     });
     let lines = render_all_with(&mut unbroken, 12, &theme, RenderOptions::default());
-    assert_eq!(lines_to_text(&lines), "error: abcde\n       fghij");
+    assert_eq!(lines_to_text(&lines), "┃ [session]\n┃ abcdefghij");
     assert_fits(&lines, 12);
 }
 

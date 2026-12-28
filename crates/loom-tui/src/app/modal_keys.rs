@@ -215,6 +215,9 @@ impl Modal {
             }
             Self::Board(state) => super::board_modal::board_modal_key(state, key, action, width),
             Self::Artifacts(state) => super::artifact_modal::artifact_modal_key(state, key, action),
+            Self::Diagnostics(state) => {
+                super::diagnostics_modal::diagnostics_modal_key(state, key, action)
+            }
             Self::ExtensionUi {
                 request_id,
                 session_id,

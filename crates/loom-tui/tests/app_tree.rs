@@ -339,7 +339,7 @@ fn tree_switch_error_keeps_picker_open_and_reports() {
             .is_empty()
     );
     assert_eq!(
-        state.status_hint.as_deref(),
+        state.persistent_alert.as_deref(),
         Some("switch leaf: disconnected")
     );
     assert!(matches!(state.modals.top(), Some(Modal::TreePicker { .. })));

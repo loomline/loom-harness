@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use loom_app_client::ErrorKind;
 use loom_protocol::TruncatedOutput;
 use loom_protocol::ui_descriptors::UiRenderSlots;
 use ratatui::style::{Modifier, Style};
@@ -29,6 +30,7 @@ pub(super) struct ToolFields<'a> {
     pub(super) progress: Option<&'a str>,
     pub(super) status: ToolStatus,
     pub(super) is_error: bool,
+    pub(super) error_kind: Option<ErrorKind>,
     pub(super) duration_ms: Option<u64>,
     pub(super) started_at: Option<Instant>,
     pub(super) truncated: Option<&'a TruncatedOutput>,
@@ -56,6 +58,7 @@ pub(super) fn render_tool_cell_lines(
         progress: tool.progress.as_deref(),
         status: tool.status,
         is_error: tool.is_error,
+        error_kind: tool.error_kind,
         duration_ms: tool.duration_ms,
         started_at: tool.started_at,
         truncated: tool.truncated.as_ref(),
@@ -144,6 +147,13 @@ pub(super) fn render_tool_fields(
             ));
         }
     }
+    super::error_card::append_tool_error_tag(
+        &mut lines,
+        fields.is_error,
+        fields.error_kind,
+        theme,
+        width,
+    );
     lines
 }
 

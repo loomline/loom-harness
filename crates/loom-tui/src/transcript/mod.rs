@@ -8,6 +8,7 @@
 mod activity_group;
 mod cell;
 mod descriptors;
+mod error_card;
 mod events;
 mod history;
 mod inline;
@@ -21,6 +22,7 @@ mod view;
 pub use cell::{
     ActivityEntry, AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions, ToolCellData,
 };
+pub(crate) use error_card::{plain_error_cell, remediation_for_error_kind};
 pub use items::{TranscriptItem, TranscriptItemRenderer, TranscriptItemRendererRegistry};
 pub use reveal::StreamingRevealMode;
 pub use view::TranscriptRow;
@@ -136,6 +138,8 @@ pub struct Transcript {
     pub(super) cells: Vec<Cell>,
     pub(super) tool_cells: HashMap<String, usize>,
     pub(super) active: Option<ActiveMessage>,
+    /// Index of the latest in-flight compaction timeline cell updated in place.
+    pub(super) active_compaction_cell: Option<usize>,
     next_cell_id: u64,
     follow: bool,
     top: usize,
@@ -161,6 +165,7 @@ impl Transcript {
             cells: Vec::new(),
             tool_cells: HashMap::new(),
             active: None,
+            active_compaction_cell: None,
             next_cell_id: 0,
             follow: true,
             top: 0,
@@ -305,6 +310,7 @@ impl Transcript {
         self.expanded_overrides.clear();
         self.active = None;
         self.reveal.clear();
+        self.active_compaction_cell = None;
         self.next_cell_id = 0;
         self.follow = true;
         self.top = 0;
@@ -315,6 +321,11 @@ impl Transcript {
         self.generation = next_generation();
         for entry in &snapshot.messages {
             self.push_snapshot_message(&entry.message);
+        }
+        if snapshot.status != loom_app_client::SessionStatus::Running
+            && let Some(last_error) = &snapshot.info.last_error
+        {
+            self.push_cell(error_card::error_cell_from_failure_record(last_error), true);
         }
     }
 
@@ -405,6 +416,7 @@ impl Transcript {
                             progress: None,
                             status: ToolStatus::Running,
                             is_error: false,
+                            error_kind: None,
                             duration_ms: None,
                             started_at: Some(std::time::Instant::now()),
                             truncated: None,
@@ -426,6 +438,7 @@ impl Transcript {
                                     progress: None,
                                     status: ToolStatus::Running,
                                     is_error: false,
+                                    error_kind: None,
                                     duration_ms: None,
                                     started_at: Some(std::time::Instant::now()),
                                     truncated: None,
@@ -446,9 +459,15 @@ impl Transcript {
                         tool_name,
                         content,
                         is_error,
+                        failure,
                         ..
                     } = block
                     {
+                        let error_kind = if *is_error {
+                            failure.as_ref().map(|f| f.kind)
+                        } else {
+                            None
+                        };
                         let output = extract_content_output(content);
                         let parsed_truncated = parse_truncation_note(&output);
                         if let Some(&index) = self.tool_cells.get(tool_call_id) {
@@ -457,6 +476,7 @@ impl Transcript {
                                     output: cell_output,
                                     status,
                                     is_error: cell_error,
+                                    error_kind: cell_error_kind,
                                     started_at,
                                     truncated: cell_truncated,
                                     ..
@@ -464,6 +484,7 @@ impl Transcript {
                                     *cell_output = output;
                                     *status = ToolStatus::Done;
                                     *cell_error = *is_error;
+                                    *cell_error_kind = error_kind;
                                     *started_at = None;
                                     *cell_truncated = parsed_truncated;
                                     self.cells[index].invalidate();
@@ -476,6 +497,7 @@ impl Transcript {
                                         tool.output = output;
                                         tool.status = ToolStatus::Done;
                                         tool.is_error = *is_error;
+                                        tool.error_kind = error_kind;
                                         tool.started_at = None;
                                         tool.truncated = parsed_truncated;
                                     }
@@ -496,6 +518,7 @@ impl Transcript {
                                     progress: None,
                                     status: ToolStatus::Done,
                                     is_error: *is_error,
+                                    error_kind,
                                     duration_ms: None,
                                     started_at: None,
                                     truncated: parsed_truncated,
@@ -551,20 +574,20 @@ impl Transcript {
         }
     }
 
+    /// Append a structured error card to the transcript.
+    pub fn push_error_cell(&mut self, kind: CellKind) {
+        self.push_cell(kind, true);
+        if !self.follow {
+            self.unseen_output = true;
+        }
+    }
+
     /// Append an error line to the transcript.
     ///
     /// Used for local failures such as RPC errors that do not come from a
     /// session event.
     pub fn push_error(&mut self, message: impl Into<String>) {
-        self.push_cell(
-            CellKind::Error {
-                message: message.into(),
-            },
-            true,
-        );
-        if !self.follow {
-            self.unseen_output = true;
-        }
+        self.push_error_cell(plain_error_cell(message.into()));
     }
 
     /// Scroll the viewport up by `rows` rows.

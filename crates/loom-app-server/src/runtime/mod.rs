@@ -29,11 +29,11 @@ use crate::server::Outbound;
 pub use input_queue::{TrackedQueuedInput, build_queued_input_item};
 pub use snapshot::resolve_stale_pending;
 pub(crate) use snapshot::{
-    TRANSCRIPT_PAGE_BYTE_BUDGET, emit_extension_content_updates_locked,
-    emit_extension_state_updates_locked, emit_themes_if_changed_locked,
-    emit_ui_descriptor_updates_locked, emit_ui_resources_locked, extension_state_snapshots,
-    has_abandoned_invocation, is_resumable_state, normalize_ui_state, preview_and_bound_messages,
-    transcript_byte_budget,
+    TRANSCRIPT_PAGE_BYTE_BUDGET, emit_diagnostics_if_changed_locked,
+    emit_extension_content_updates_locked, emit_extension_state_updates_locked,
+    emit_themes_if_changed_locked, emit_ui_descriptor_updates_locked, emit_ui_resources_locked,
+    extension_state_snapshots, has_abandoned_invocation, is_resumable_state, normalize_ui_state,
+    preview_and_bound_messages, transcript_byte_budget,
 };
 pub use state::{
     ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeState, TurnPauseGuard,
@@ -304,6 +304,7 @@ impl RuntimeShared {
                 ui_render_descriptors: Vec::new(),
                 ui_resources: Vec::new(),
                 themes: Vec::new(),
+                diagnostics: Vec::new(),
             }),
             interaction_lock: AsyncMutex::new(()),
             max_journal_events,

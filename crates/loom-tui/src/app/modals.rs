@@ -14,6 +14,7 @@ use crate::editor::Composer;
 use super::artifact_modal::ArtifactModalState;
 use super::ask_user::AskUserWizard;
 use super::board_modal::BoardModalState;
+use super::diagnostics_modal::DiagnosticsModalState;
 use super::effects::{ForkChoice, SessionTarget};
 use super::extension_ui::ExtensionUiControlState;
 use super::subsession_modal::SubsessionsModalState;
@@ -254,6 +255,8 @@ pub enum Modal {
     /// Generic named artifact inspector modal backing
     /// `CommandActionKind::InspectArtifacts`.
     Artifacts(ArtifactModalState),
+    /// Grouped read-only diagnostics center opened by `/diagnostics` or `/warnings`.
+    Diagnostics(DiagnosticsModalState),
     /// Interactive custom UI document from an extension.
     ExtensionUi {
         /// Server-issued request identifier used to resolve the request.

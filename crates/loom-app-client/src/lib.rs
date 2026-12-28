@@ -25,9 +25,9 @@ pub use loom_protocol::board::{
     BoardPostResult, BoardReadParams, BoardReadResult, BoardSummary, NamedArtifactEntry,
 };
 pub use loom_protocol::events::{
-    ContextUsage, ExtensionStateLevel, ExtensionStateSnapshot, ExtensionStateStatus, MessageDelta,
-    SessionEvent, SessionEventParams, SessionInfo, SessionUsageSummary, ToolUpdate,
-    TruncatedOutput,
+    ContextUsage, DiagnosticEntry, DiagnosticLevel, ExtensionStateLevel, ExtensionStateSnapshot,
+    ExtensionStateStatus, MessageDelta, SessionEvent, SessionEventParams, SessionInfo,
+    SessionUsageSummary, ToolUpdate, TruncatedOutput,
 };
 pub use loom_protocol::params::{
     ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,

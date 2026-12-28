@@ -504,6 +504,11 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 &[],
                 vec![("items", array(reference("QueuedInputItem")))],
             ),
+            event_variant(
+                "diagnostic",
+                &["diagnostic"],
+                vec![("diagnostic", reference("DiagnosticEntry"))],
+            ),
             event_variant("custom", &[], vec![("data", any())]),
         ]),
     );
@@ -611,6 +616,24 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
     add(
         "DiagnosticSeverity",
         enum_strings(&["error", "warning", "info"]),
+    );
+    add(
+        "DiagnosticLevel",
+        enum_strings(&["info", "warning", "error"]),
+    );
+    add(
+        "DiagnosticEntry",
+        object(
+            &["key", "source", "level", "summary"],
+            vec![
+                ("key", string()),
+                ("source", string()),
+                ("level", reference("DiagnosticLevel")),
+                ("summary", string()),
+                ("detail", string()),
+                ("remediation", string()),
+            ],
+        ),
     );
     add(
         "ResourceDiagnosticInfo",

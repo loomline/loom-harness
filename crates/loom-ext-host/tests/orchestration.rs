@@ -606,6 +606,7 @@ async fn descriptor_overflow_rejects_only_offending_write() {
         progress: None,
         custom_type: None,
         ephemeral: false,
+        ttl_ms: None,
     };
     ui.set_descriptor(&scope, "ext1", small.clone())
         .await
@@ -623,6 +624,7 @@ async fn descriptor_overflow_rejects_only_offending_write() {
         progress: None,
         custom_type: None,
         ephemeral: false,
+        ttl_ms: None,
     };
     assert!(ui.set_descriptor(&scope, "ext1", oversized).await.is_err());
 

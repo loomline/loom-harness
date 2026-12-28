@@ -277,6 +277,15 @@ impl AppState {
         if is_local_name {
             return self.dispatch_local_slash(&name, original_name, arguments);
         }
+        if self.commands.iter().any(|command| {
+            command.local
+                && command
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(&name))
+        }) {
+            return self.dispatch_local_slash(&name, original_name, arguments);
+        }
         if self.method_supported(methods::COMMAND_RUN) {
             return vec![Effect::RunCommand {
                 name: original_name.to_string(),
@@ -419,6 +428,7 @@ impl AppState {
             }
             "dequeue" => self.request_dequeue_last_input(),
             "tasks" => self.open_tasks_modal(),
+            "diagnostics" | "warnings" => self.open_diagnostics_modal(),
             "help" => {
                 self.open_help();
                 Vec::new()

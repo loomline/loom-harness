@@ -119,6 +119,7 @@ pub(super) async fn sync_footer_descriptor(
             progress: None,
             custom_type: None,
             ephemeral: false,
+            ttl_ms: None,
         };
         ServiceCall::new(
             PLAN_EXTENSION_ID,

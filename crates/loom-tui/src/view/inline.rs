@@ -162,18 +162,41 @@ pub(crate) fn compose_inline_live(
     };
 
     let show_welcome = super::welcome::should_show_welcome(state);
+    let welcome_diag_line = show_welcome
+        .then(|| {
+            let diag_count = state.warning_or_error_diagnostic_count();
+            (diag_count > 0).then(|| {
+                let noun = if diag_count == 1 {
+                    "warning"
+                } else {
+                    "warnings"
+                };
+                Line::from(ratatui::text::Span::styled(
+                    format!("⚠ {diag_count} {noun} — run /diagnostics to inspect"),
+                    theme.warning,
+                ))
+            })
+        })
+        .flatten();
     let welcome_lines = if show_welcome {
         state
             .welcome
             .as_ref()
             .map(|spec| {
-                super::welcome::compose_welcome_block(
+                let mut lines = super::welcome::compose_welcome_block(
                     spec,
                     main_shape.width as usize,
                     max_height as usize,
                     theme,
                     super::welcome::env_allows_color(),
-                )
+                );
+                if let Some(summary) = &welcome_diag_line
+                    && !lines.is_empty()
+                {
+                    lines.push(Line::default());
+                    lines.push(summary.clone());
+                }
+                lines
             })
             .unwrap_or_default()
     } else {

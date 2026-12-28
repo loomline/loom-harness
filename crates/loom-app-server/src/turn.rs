@@ -11,10 +11,10 @@ use uuid::Uuid;
 
 use crate::runtime::{
     ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeShared, RuntimeState,
-    SessionRuntime, apply_context_info, emit_extension_content_updates_locked,
-    emit_extension_state_updates_locked, emit_themes_if_changed_locked,
-    emit_ui_descriptor_updates_locked, merge_runtime_info_identity, messages_match,
-    projected_store_state, reconcile_pending_user_messages,
+    SessionRuntime, apply_context_info, emit_diagnostics_if_changed_locked,
+    emit_extension_content_updates_locked, emit_extension_state_updates_locked,
+    emit_themes_if_changed_locked, emit_ui_descriptor_updates_locked, merge_runtime_info_identity,
+    messages_match, projected_store_state, reconcile_pending_user_messages,
 };
 use crate::translate::Translator;
 
@@ -642,6 +642,7 @@ async fn run_turn_task(
     let content_updates = backend.take_extension_content_updates();
     let ui_updates = backend.take_ui_descriptor_updates();
     let themes = backend.themes();
+    let diagnostics = backend.diagnostics();
     let commands_changed = backend.take_commands_changed();
     let refreshed_commands = if commands_changed {
         let commands = if let Some(facet) = backend.command_facet_mut() {
@@ -693,6 +694,7 @@ async fn run_turn_task(
                     .await;
             }
             emit_themes_if_changed_locked(&shared, &mut state, themes).await;
+            emit_diagnostics_if_changed_locked(&shared, &mut state, diagnostics).await;
             state.usage = usage;
             state.context_window = context_window;
             merge_runtime_info_identity(&mut state, &mut info);
@@ -739,6 +741,7 @@ async fn run_turn_task(
             let content_updates = backend.take_extension_content_updates();
             let ui_updates = backend.take_ui_descriptor_updates();
             let settled_themes = backend.themes();
+            let settled_diagnostics = backend.diagnostics();
             let settled_commands_changed = backend.take_commands_changed();
             let settled_commands = if settled_commands_changed {
                 let commands = if let Some(facet) = backend.command_facet_mut() {
@@ -776,6 +779,7 @@ async fn run_turn_task(
                     }
                 }
                 emit_themes_if_changed_locked(&shared, &mut state, settled_themes).await;
+                emit_diagnostics_if_changed_locked(&shared, &mut state, settled_diagnostics).await;
             }
         }
     }

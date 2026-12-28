@@ -275,13 +275,15 @@ fn turn_end_clears_retrying_activity_to_working() {
             provider_code: None,
         },
     ));
-    assert_eq!(
+    assert!(matches!(
         state.activity,
         Activity::Retrying {
             attempt: 1,
-            delay_ms: 500
+            delay_ms: 500,
+            status_code: None,
+            ..
         }
-    );
+    ));
     state.handle_session_event(&event(
         13,
         SessionEvent::TurnEnd {
@@ -391,13 +393,15 @@ fn retry_events_cycle_activity() {
             provider_code: None,
         },
     ));
-    assert_eq!(
+    assert!(matches!(
         state.activity,
         Activity::Retrying {
             attempt: 2,
-            delay_ms: 1000
+            delay_ms: 1000,
+            status_code: Some(529),
+            ..
         }
-    );
+    ));
     state.handle_session_event(&event(
         13,
         SessionEvent::RetryEnd {
@@ -518,7 +522,7 @@ fn error_event_sets_status_hint() {
             turn_id: Some("turn-1".to_string()),
         },
     ));
-    assert_eq!(state.status_hint.as_deref(), Some("model failed"));
+    assert_eq!(state.persistent_alert.as_deref(), Some("model failed"));
 }
 
 #[test]
@@ -559,12 +563,12 @@ fn client_disconnect_is_reported_with_and_without_detail() {
     let mut state = new_state();
     state.handle_client_event(ClientEvent::Disconnected(Some("eof".to_string())));
     assert!(render(&mut state).contains("disconnected: eof"));
-    assert_eq!(state.status_hint.as_deref(), Some("disconnected: eof"));
+    assert_eq!(state.persistent_alert.as_deref(), Some("disconnected: eof"));
 
     let mut state = new_state();
     state.handle_client_event(ClientEvent::Disconnected(None));
     assert!(render(&mut state).contains("disconnected"));
-    assert_eq!(state.status_hint.as_deref(), Some("disconnected"));
+    assert_eq!(state.persistent_alert.as_deref(), Some("disconnected"));
 }
 
 #[test]

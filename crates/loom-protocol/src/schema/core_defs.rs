@@ -381,6 +381,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("progress", reference("UiDescriptorProgress")),
                 ("custom_type", string()),
                 ("ephemeral", boolean()),
+                ("ttl_ms", non_negative_integer()),
             ],
         ),
     );
@@ -868,6 +869,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("ui_resources", array(reference("UiResourceDeclaration"))),
                 ("themes", array(reference("ThemeDescriptor"))),
                 ("queued_inputs", array(reference("QueuedInputItem"))),
+                ("diagnostics", array(reference("DiagnosticEntry"))),
             ],
         ),
     );

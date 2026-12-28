@@ -171,7 +171,13 @@ fn extension_and_resource_reload_actions_dispatch_and_report_results() {
     assert!(rendered.contains("+1 added"), "{rendered}");
     assert!(rendered.contains("~1 updated"), "{rendered}");
     assert!(rendered.contains("!1 invalid"), "{rendered}");
-    assert!(rendered.contains("invalid frontmatter"), "{rendered}");
+    // Resource diagnostics are aggregated in state.diagnostics instead of dumped into transcript.
+    assert!(
+        state
+            .diagnostics
+            .values()
+            .any(|d| d.summary.contains("invalid frontmatter"))
+    );
 
     // Stale resource reload result from another session is dropped.
     let stale = state.apply_rpc(RpcOutcome::ResourcesReloaded {
@@ -328,7 +334,7 @@ fn resource_diagnostics_surface_and_deduplicate_across_open_commands_and_reloads
         "bad yaml",
     );
 
-    // Initial open surfaces d1 once.
+    // Initial open records d1 in diagnostics without spamming transcript notices.
     state.apply_rpc(RpcOutcome::Opened(Ok(OpenedSession {
         session_id: SESSION.to_string(),
         snapshot: Box::new(snapshot()),
@@ -337,9 +343,16 @@ fn resource_diagnostics_surface_and_deduplicate_across_open_commands_and_reloads
         models: Vec::new(),
         capabilities: test_capabilities(),
     })));
-    assert_eq!(render(&mut state).matches("skill a overridden").count(), 1);
+    assert_eq!(render(&mut state).matches("skill a overridden").count(), 0);
+    assert_eq!(state.warning_or_error_diagnostic_count(), 1);
+    assert!(
+        state
+            .diagnostics
+            .values()
+            .any(|d| d.summary.contains("skill a overridden"))
+    );
 
-    // Repeated command/list with identical d1 does not spam.
+    // Repeated command/list with identical d1 keeps count=1 and does not set a new-diagnostic hint.
     state.apply_rpc(RpcOutcome::Commands {
         session_id: SESSION.to_string(),
         result: Ok(CommandListResult {
@@ -347,9 +360,19 @@ fn resource_diagnostics_surface_and_deduplicate_across_open_commands_and_reloads
             diagnostics: vec![d1.clone()],
         }),
     });
-    assert_eq!(render(&mut state).matches("skill a overridden").count(), 1);
+    assert_eq!(state.warning_or_error_diagnostic_count(), 1);
+    assert_eq!(
+        state
+            .diagnostics
+            .values()
+            .find(|d| d.summary.contains("skill a overridden"))
+            .unwrap()
+            .count,
+        1
+    );
+    assert!(state.status_hint.is_none());
 
-    // New diagnostic d2 appears without re-printing d1.
+    // New diagnostic d2 appears alongside d1.
     state.apply_rpc(RpcOutcome::Commands {
         session_id: SESSION.to_string(),
         result: Ok(CommandListResult {
@@ -357,27 +380,23 @@ fn resource_diagnostics_surface_and_deduplicate_across_open_commands_and_reloads
             diagnostics: vec![d1.clone(), d2.clone()],
         }),
     });
-    let rendered = render(&mut state);
-    assert_eq!(rendered.matches("skill a overridden").count(), 1);
-    assert_eq!(rendered.matches("bad yaml").count(), 1);
+    assert_eq!(state.warning_or_error_diagnostic_count(), 2);
+    assert!(
+        state
+            .diagnostics
+            .values()
+            .any(|d| d.summary.contains("bad yaml"))
+    );
 
-    // Explicit extension reload surfaces its diagnostics and updates dedupe state
-    // so the follow-up RefreshCommands does not double-print them.
+    // Explicit extension reload updates dedupe state and emits hint only when new/changed diagnostics appear.
     state.apply_rpc(RpcOutcome::ExtensionsReloaded(Ok(ExtensionReloadResult {
         reloaded: true,
         diagnostics: vec![d1.clone()],
     })));
-    assert_eq!(render(&mut state).matches("skill a overridden").count(), 2);
-    state.apply_rpc(RpcOutcome::Commands {
-        session_id: SESSION.to_string(),
-        result: Ok(CommandListResult {
-            commands: Vec::new(),
-            diagnostics: vec![d1.clone()],
-        }),
-    });
-    assert_eq!(render(&mut state).matches("skill a overridden").count(), 2);
+    assert_eq!(state.warning_or_error_diagnostic_count(), 1);
+    assert!(state.status_hint.is_none());
 
-    // Clearing d1 then seeing it again reports it again.
+    // Clearing d1 then seeing it again counts as a new diagnostic and surfaces a hint.
     state.apply_rpc(RpcOutcome::Commands {
         session_id: SESSION.to_string(),
         result: Ok(CommandListResult {
@@ -385,6 +404,7 @@ fn resource_diagnostics_surface_and_deduplicate_across_open_commands_and_reloads
             diagnostics: Vec::new(),
         }),
     });
+    assert_eq!(state.warning_or_error_diagnostic_count(), 0);
     state.apply_rpc(RpcOutcome::Commands {
         session_id: SESSION.to_string(),
         result: Ok(CommandListResult {
@@ -392,5 +412,5 @@ fn resource_diagnostics_surface_and_deduplicate_across_open_commands_and_reloads
             diagnostics: vec![d1],
         }),
     });
-    assert_eq!(render(&mut state).matches("skill a overridden").count(), 3);
+    assert_eq!(state.warning_or_error_diagnostic_count(), 1);
 }

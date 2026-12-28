@@ -26,6 +26,7 @@ fn descriptor(extension: &str, id: &str, slot: UiSlot, text: &str) -> UiDescript
         progress: None,
         custom_type: None,
         ephemeral: false,
+        ttl_ms: None,
     }
 }
 

@@ -960,6 +960,7 @@ async fn ui_descriptors_interactive_show_wait_and_resources() {
         progress: None,
         custom_type: None,
         ephemeral: false,
+        ttl_ms: None,
     };
     call_service(
         &controller,

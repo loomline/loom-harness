@@ -1001,5 +1001,6 @@ fn build_cold_snapshot(session: &Session) -> Result<Snapshot, RpcError> {
         ui_resources: Vec::new(),
         themes: Vec::new(),
         queued_inputs: Vec::new(),
+        diagnostics: Vec::new(),
     })
 }

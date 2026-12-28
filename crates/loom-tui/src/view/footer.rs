@@ -79,12 +79,14 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
         push_segment(&mut spans, &format!("! {badge}"), theme.warning, theme);
     }
     if state.connection_lost {
-        push_segment(
-            &mut spans,
-            "connection lost; reconnecting...",
-            theme.warning,
-            theme,
-        );
+        let label = state.connection_lost_label();
+        push_segment(&mut spans, &label, theme.warning, theme);
+    } else if let Some(alert) = state.persistent_alert.as_deref() {
+        let alert = sanitize_inline(alert);
+        let alert = alert.trim();
+        if !alert.is_empty() {
+            push_segment(&mut spans, alert, theme.error, theme);
+        }
     }
     if let Some(hint) = state.status_hint.as_deref() {
         let hint = sanitize_inline(hint);
@@ -92,6 +94,9 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
         if !hint.is_empty() {
             push_segment(&mut spans, hint, theme.warning, theme);
         }
+    }
+    if let Some(badge) = state.diagnostics_badge_label() {
+        push_segment(&mut spans, &badge, theme.warning, theme);
     }
     if state.show_session_id {
         push_segment(&mut spans, &session_label(state), theme.footer, theme);
@@ -133,7 +138,7 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
 /// Right-aligned footer segments: context, cost, activity, unseen output.
 pub(crate) fn footer_right_spans(state: &AppState, theme: &Theme) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
-    let dim_activity = state.status_hint.is_some();
+    let dim_activity = state.status_hint.is_some() || state.persistent_alert.is_some();
     if let Some(context) = &state.context {
         push_segment(
             &mut spans,

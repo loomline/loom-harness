@@ -138,7 +138,7 @@ fn opened_error_is_reported() {
     state.apply_rpc(RpcOutcome::Opened(Err(ClientError::Disconnected)));
     assert!(render(&mut state).contains("open session: disconnected"));
     assert_eq!(
-        state.status_hint.as_deref(),
+        state.persistent_alert.as_deref(),
         Some("open session: disconnected")
     );
 }
@@ -405,7 +405,10 @@ fn mutation_outcome_reports_only_errors() {
         label: "compact",
         result: Err(ClientError::Disconnected),
     });
-    assert_eq!(state.status_hint.as_deref(), Some("compact: disconnected"));
+    assert_eq!(
+        state.persistent_alert.as_deref(),
+        Some("compact: disconnected")
+    );
 }
 
 #[test]
@@ -947,7 +950,10 @@ fn generic_error_outcome_reports_and_sets_hint_only_when_disconnected() {
         context: "upload",
         error: ClientError::Disconnected,
     });
-    assert_eq!(state.status_hint.as_deref(), Some("upload: disconnected"));
+    assert_eq!(
+        state.persistent_alert.as_deref(),
+        Some("upload: disconnected")
+    );
 }
 
 #[test]
@@ -973,7 +979,9 @@ fn activity_busy_predicate() {
     assert!(
         Activity::Retrying {
             attempt: 1,
-            delay_ms: 10
+            delay_ms: 10,
+            started_at: std::time::Instant::now(),
+            status_code: None,
         }
         .is_busy()
     );

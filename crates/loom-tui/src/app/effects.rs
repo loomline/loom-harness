@@ -40,6 +40,10 @@ pub enum Activity {
         attempt: u32,
         /// Backoff delay in milliseconds reported by `retry_start`.
         delay_ms: u64,
+        /// Local instant when the retry backoff began (for live countdown).
+        started_at: std::time::Instant,
+        /// Optional HTTP status code associated with the retry.
+        status_code: Option<u16>,
     },
     /// Context compaction is in progress.
     Compacting,

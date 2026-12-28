@@ -113,6 +113,14 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
             "Restore the last queued prompt into the composer",
         ),
         SlashCommand::builtin("tasks", "Inspect background tasks"),
+        {
+            let mut cmd = SlashCommand::builtin(
+                "diagnostics",
+                "Inspect MCP, extension, resource, and runtime diagnostics",
+            );
+            cmd.aliases = vec!["warnings".to_string()];
+            cmd
+        },
         SlashCommand::builtin("help", "Show keybindings and help"),
         SlashCommand::builtin("quit", "Exit the application"),
     ]

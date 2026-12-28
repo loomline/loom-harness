@@ -483,6 +483,7 @@ impl AppState {
                 } else if self.running {
                     vec![Effect::Cancel]
                 } else {
+                    self.persistent_alert = None;
                     self.palette.reset();
                     self.triggers.reset();
                     self.command_completion.reset();
@@ -839,6 +840,7 @@ mod tests {
             ui_resources: Vec::new(),
             themes: Vec::new(),
             queued_inputs: Vec::new(),
+            diagnostics: Vec::new(),
         });
         state.terminal_mode = TerminalMode::Fullscreen;
         state

@@ -357,7 +357,7 @@ impl Shell {
                         .extend(self.finish_resubscribe(connection_index));
                     applied.changed = true;
                 } else {
-                    self.connection_lost_again(connection_index);
+                    self.connection_lost_again(connection_index, Some(error.to_string()));
                     applied.restart_reconnect = true;
                     applied.changed = true;
                 }
@@ -398,7 +398,7 @@ impl Shell {
         drained
     }
 
-    fn connection_lost_again(&mut self, connection_index: usize) {
+    fn connection_lost_again(&mut self, connection_index: usize, detail: Option<String>) {
         let Some(connection) = self.connections.get_mut(connection_index) else {
             return;
         };
@@ -415,7 +415,7 @@ impl Shell {
             tab.disconnected = true;
             tab.resubscribing = false;
             tab.buffered_events.clear();
-            tab.state.mark_connection_lost(None);
+            tab.state.mark_connection_lost(detail.clone());
         }
         self.refresh_tab_bar();
     }

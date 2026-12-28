@@ -147,6 +147,7 @@ async fn scoped_ui_service_forwards_resources_to_mock_ui_broker() {
             progress: None,
             custom_type: None,
             ephemeral: true,
+            ttl_ms: None,
         },
     )
     .await
@@ -165,6 +166,7 @@ async fn scoped_ui_service_forwards_resources_to_mock_ui_broker() {
             progress: None,
             custom_type: None,
             ephemeral: false,
+            ttl_ms: None,
         },
     )
     .await
