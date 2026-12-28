@@ -418,7 +418,7 @@ async fn rejected_suspension_prepare_leaves_sibling_pending_interactions_intact(
         ) -> Result<AgentEndReason, LoomError> {
             Ok(AgentEndReason::Completed)
         }
-        async fn compact(&mut self) -> Result<bool, LoomError> {
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             Ok(false)
         }
         async fn resume_suspension(
@@ -860,7 +860,7 @@ async fn queued_steer_during_failing_suspension_prepare_is_preserved_as_follow_u
             });
             Ok(AgentEndReason::Completed)
         }
-        async fn compact(&mut self) -> Result<bool, LoomError> {
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             Ok(false)
         }
         async fn resume_suspension(

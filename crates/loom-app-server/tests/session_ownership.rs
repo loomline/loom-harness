@@ -105,7 +105,7 @@ impl SessionBackend for OwnershipBackend {
         self.woke_ran.store(true, Ordering::SeqCst);
         self.run_turn(input, cancel, on_event).await
     }
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         Ok(false)
     }
 }
@@ -287,8 +287,8 @@ impl SessionBackend for NotifierCaptureBackend {
     ) -> Result<AgentEndReason, LoomError> {
         self.inner.run_wake_turn(input, cancel, on_event).await
     }
-    async fn compact(&mut self) -> Result<bool, LoomError> {
-        self.inner.compact().await
+    async fn compact(&mut self, cancel: CancellationToken) -> Result<bool, LoomError> {
+        self.inner.compact(cancel).await
     }
 }
 

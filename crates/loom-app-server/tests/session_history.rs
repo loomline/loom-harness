@@ -329,3 +329,104 @@ async fn session_history_reads_during_active_turn_without_emitting_events() {
         .await
         .expect("turn ends");
 }
+
+#[tokio::test]
+async fn snapshot_and_history_budget_large_messages_under_frame_limit_and_paginate() {
+    use loom_core::ContentBlock;
+    use loom_protocol::DEFAULT_MAX_FRAME_BYTES;
+
+    let env = TestEnv::new(vec![]);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+    let store = env.store();
+
+    // 8 messages of 700 KiB each (~5.6 MiB raw, exceeding DEFAULT_MAX_FRAME_BYTES).
+    let huge_text = "x".repeat(700 * 1024);
+    let mut ids = Vec::new();
+    for index in 0..8 {
+        let message = match index % 3 {
+            0 => Message::user(format!("u{index}-{huge_text}")),
+            1 => Message::assistant_text(format!("a{index}-{huge_text}")),
+            _ => Message::new(
+                loom_core::Role::Tool,
+                vec![ContentBlock::tool_result(
+                    format!("call-{index}"),
+                    Some("read".to_string()),
+                    vec![ContentBlock::text(format!("t{index}-{huge_text}"))],
+                    false,
+                )],
+            ),
+        };
+        ids.push(
+            store
+                .append(&session_id, EntryKind::Message { message })
+                .unwrap()
+                .id,
+        );
+    }
+
+    let loaded = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    let load_bytes = serde_json::to_vec(&loaded).unwrap().len();
+    assert!(
+        load_bytes < DEFAULT_MAX_FRAME_BYTES,
+        "session/load response ({load_bytes} bytes) exceeded frame limit"
+    );
+    let snapshot = &loaded["snapshot"];
+    let mut collected = message_ids(snapshot);
+    assert!(!collected.is_empty());
+    assert!(
+        collected.len() < ids.len(),
+        "large transcript must paginate instead of sending all 8 messages at once"
+    );
+    let mut cursor = snapshot["history_cursor"]
+        .as_str()
+        .expect("history_cursor must be set when older entries are omitted")
+        .to_string();
+
+    // Cold read must apply the same preview truncation and byte budgeting.
+    let cold = loom_app_server::ownership::cold_read_snapshot(&store, &session_id).unwrap();
+    let cold_bytes = serde_json::to_vec(&cold).unwrap().len();
+    assert!(
+        cold_bytes < DEFAULT_MAX_FRAME_BYTES,
+        "cold snapshot ({cold_bytes} bytes) exceeded frame limit"
+    );
+    assert_eq!(cold.history_cursor.as_deref(), Some(cursor.as_str()));
+
+    // Walk backwards through session/history until all 8 entries are collected.
+    let mut pages = 0usize;
+    loop {
+        let page = client
+            .call(
+                "session/history",
+                json!({
+                    "session_id": session_id,
+                    "before_entry_id": cursor,
+                    "limit": MAX_SESSION_HISTORY_LIMIT
+                }),
+            )
+            .await;
+        let page_bytes = serde_json::to_vec(&page).unwrap().len();
+        assert!(
+            page_bytes < DEFAULT_MAX_FRAME_BYTES,
+            "session/history page ({page_bytes} bytes) exceeded frame limit"
+        );
+        let mut page_ids = message_ids(&page);
+        assert!(
+            !page_ids.is_empty(),
+            "pagination must make forward progress"
+        );
+        page_ids.append(&mut collected);
+        collected = page_ids;
+        pages += 1;
+        assert!(pages <= ids.len(), "pagination failed to terminate");
+        match page.get("next_cursor").and_then(Value::as_str) {
+            Some(next) => cursor = next.to_string(),
+            None => break,
+        }
+    }
+
+    assert_eq!(collected, ids);
+}

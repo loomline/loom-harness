@@ -722,9 +722,9 @@ impl SessionBackend for RuntimeSessionBackend {
         self.session.protocol_resource_diagnostics()
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, cancel: CancellationToken) -> Result<bool, LoomError> {
         self.session
-            .compact(true)
+            .compact_with_cancel(true, cancel)
             .await
             .map(|entry| entry.is_some())
     }

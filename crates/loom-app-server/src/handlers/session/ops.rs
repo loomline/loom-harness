@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use loom_core::{
-    AgentInput, CompactionOutcome, CompactionTrigger, ContentBlock, ErrorKind, MediaSource,
+    AgentInput, CancellationToken, CompactionOutcome, CompactionTrigger, ContentBlock, ErrorKind,
+    LoomError, MediaSource,
 };
 use loom_protocol::SessionEvent;
 use loom_protocol::error_codes;
@@ -539,11 +540,18 @@ pub(in crate::handlers) async fn cancel(
             && let Some(child_runtime) = get_registered(state, &params.session_id).await
         {
             let mut child_state = child_runtime.shared.state.lock().await;
-            if !child_runtime.shared.is_unsubscribed()
-                && let Some(active) = child_state.active.as_mut()
-            {
-                active.cancel.cancel();
-                status = CancelStatus::Cancelling;
+            if !child_runtime.shared.is_unsubscribed() {
+                if !child_state.follow_ups.is_empty() {
+                    child_state.follow_ups.clear();
+                    child_runtime.shared.sync_user_input_pending(&child_state);
+                }
+                if let Some(active) = child_state.active.as_mut() {
+                    active.cancel.cancel();
+                    status = CancelStatus::Cancelling;
+                } else if let Some(compact_cancel) = child_state.compact_cancel.as_ref() {
+                    compact_cancel.cancel();
+                    status = CancelStatus::Cancelling;
+                }
             }
         }
         if status == CancelStatus::Cancelling {
@@ -570,12 +578,18 @@ pub(in crate::handlers) async fn cancel(
         if runtime.shared.is_unsubscribed() {
             return Err(RpcError::session_not_found(&params.session_id));
         }
-        match runtime_state.active.as_mut() {
-            Some(active) => {
-                active.cancel.cancel();
-                Some(CancelStatus::Cancelling)
-            }
-            None => None,
+        if !runtime_state.follow_ups.is_empty() {
+            runtime_state.follow_ups.clear();
+            runtime.shared.sync_user_input_pending(&runtime_state);
+        }
+        if let Some(active) = runtime_state.active.as_mut() {
+            active.cancel.cancel();
+            Some(CancelStatus::Cancelling)
+        } else if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
+            compact_cancel.cancel();
+            Some(CancelStatus::Cancelling)
+        } else {
+            None
         }
     };
     let status = match status {
@@ -604,6 +618,7 @@ pub(in crate::handlers) async fn compact(
         .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
     super::super::subsession::ensure_not_killed(&runtime)?;
     let shared = runtime.shared.clone();
+    let cancel = CancellationToken::new();
     {
         let mut runtime_state = shared.state.lock().await;
         if let Some(key) = params.client_request_id.as_deref()
@@ -628,16 +643,23 @@ pub(in crate::handlers) async fn compact(
             return Err(RpcError::invalid_state("compaction already in progress"));
         }
         runtime_state.compacting = true;
+        runtime_state.compact_cancel = Some(cancel.clone());
     }
     let outcome: Result<CompactStatus, RpcError> = async {
         let mut backend = runtime.backend.lock().await;
         super::super::subsession::ensure_not_killed_locked(&runtime, backend.as_ref())?;
+        if cancel.is_cancelled() {
+            return Err(map_loom_error(
+                LoomError::cancel(),
+                error_codes::INTERNAL_ERROR,
+            ));
+        }
         shared
             .emit(SessionEvent::CompactionStart {
                 trigger: CompactionTrigger::Manual,
             })
             .await;
-        match backend.compact().await {
+        match backend.compact(cancel.clone()).await {
             Ok(compacted) => {
                 let context_usage = backend.context_usage();
                 let context_window = backend.context_window();
@@ -683,10 +705,11 @@ pub(in crate::handlers) async fn compact(
     {
         let mut runtime_state = shared.state.lock().await;
         runtime_state.compacting = false;
+        runtime_state.compact_cancel = None;
         // Wake inputs arriving during compaction were queued as follow-ups;
         // start the first one now that the backend is idle again unless the
-        // session became killed or closed while waiting for the backend lock.
-        if shared.is_killed() {
+        // session was cancelled, killed, or closed while compacting.
+        if shared.is_killed() || cancel.is_cancelled() {
             runtime_state.follow_ups.clear();
         } else if !shared.is_closed()
             && runtime_state.active.is_none()

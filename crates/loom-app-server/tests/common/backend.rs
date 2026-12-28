@@ -468,12 +468,18 @@ impl SessionBackend for TestBackend {
         }
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, cancel: CancellationToken) -> Result<bool, LoomError> {
         *self.hooks.compact_calls.lock().unwrap() += 1;
         let gate = self.hooks.compact_gate.lock().unwrap().clone();
         if let Some((started, release)) = gate {
             started.notify_one();
-            release.notified().await;
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(LoomError::cancel()),
+                _ = release.notified() => {}
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
         }
         self.hooks
             .compacts

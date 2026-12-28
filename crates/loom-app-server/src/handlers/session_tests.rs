@@ -51,7 +51,7 @@ impl SessionBackend for MinimalBackend {
     ) -> Result<AgentEndReason, LoomError> {
         Ok(AgentEndReason::Completed)
     }
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         Ok(false)
     }
 }
@@ -173,7 +173,7 @@ async fn compact_rejected_as_killed_clears_follow_ups_without_starting_wake_turn
             self.turn_runs.fetch_add(1, Ordering::SeqCst);
             Ok(AgentEndReason::Completed)
         }
-        async fn compact(&mut self) -> Result<bool, LoomError> {
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             Ok(false)
         }
     }
@@ -271,4 +271,126 @@ async fn compact_rejected_as_killed_clears_follow_ups_without_starting_wake_turn
         "killed compact must clear queued follow-ups"
     );
     assert_eq!(turn_runs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn error_turn_clears_queued_follow_up_without_starting_second_turn() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailAfterGateBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        turn_runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SessionBackend for FailAfterGateBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            None
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            let run = self.turn_runs.fetch_add(1, Ordering::SeqCst);
+            if run == 0 {
+                self.started.notify_one();
+                self.release.notified().await;
+                Err(LoomError::provider("upstream failure"))
+            } else {
+                Ok(AgentEndReason::Completed)
+            }
+        }
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let session_id = store.create().unwrap().id;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let turn_runs = Arc::new(AtomicUsize::new(0));
+    let (outbound, _rx) = tokio::sync::mpsc::channel(32);
+    let shared = Arc::new(RuntimeShared::new(
+        session_id.clone(),
+        store.clone(),
+        outbound,
+        8,
+    ));
+    let runtime = Arc::new(SessionRuntime {
+        shared: shared.clone(),
+        backend: AsyncMutex::new(Box::new(FailAfterGateBackend {
+            session_id: session_id.clone(),
+            store,
+            started: started.clone(),
+            release: release.clone(),
+            turn_runs: turn_runs.clone(),
+        })),
+        extension_ui: None,
+        extensions_enabled: false,
+        background_tasks: StdMutex::new(Vec::new()),
+    });
+
+    let active = crate::runtime::ActiveTurnState::new("turn-1".to_string(), false);
+    let cancel = active.cancel.clone();
+    let index = active.index.clone();
+    let task = {
+        let mut state = shared.state.lock().await;
+        state.active = Some(active);
+        crate::turn::activate_turn_locked(
+            &runtime,
+            &mut state,
+            "turn-1".to_string(),
+            AgentInput::text("first"),
+            cancel,
+            index,
+            false,
+            false,
+        )
+        .await;
+        state.active.as_mut().and_then(|active| active.task.take())
+    }
+    .expect("turn task spawned");
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn started");
+
+    {
+        let mut state = shared.state.lock().await;
+        state.follow_ups.push_back(crate::runtime::QueuedTurn {
+            turn_id: "turn-2".to_string(),
+            input: AgentInput::text("follow up"),
+            wake: false,
+            entry_backed: false,
+        });
+        shared.sync_user_input_pending(&state);
+    }
+    release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("turn task joined")
+        .expect("turn task ok");
+
+    assert_eq!(turn_runs.load(Ordering::SeqCst), 1);
+    let state = shared.state.lock().await;
+    assert!(state.active.is_none());
+    assert!(state.follow_ups.is_empty());
+    assert!(!shared.user_input_pending.load(Ordering::SeqCst));
 }

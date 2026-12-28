@@ -115,7 +115,7 @@ impl SessionBackend for ProviderAwareBackend {
         Ok(AgentEndReason::Completed)
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         Ok(false)
     }
 
@@ -372,7 +372,7 @@ async fn turn_end_info_merge_clears_stale_provider_when_model_changes_without_pr
             info.provider = self.provider.clone();
             info
         }
-        async fn compact(&mut self) -> Result<bool, LoomError> {
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             self.model = Some("compacted".to_string());
             self.provider = None;
             Ok(false)

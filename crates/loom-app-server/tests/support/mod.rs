@@ -342,7 +342,7 @@ impl SessionBackend for SupportBackend {
         Ok(Vec::new())
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         let gate = self.hooks.compact_gate.lock().unwrap().clone();
         if let Some((started, release)) = gate {
             started.notify_one();

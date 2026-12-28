@@ -52,7 +52,7 @@ impl SessionBackend for LifecycleBackend {
         Box::new(NoopSteer)
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         Ok(false)
     }
 
@@ -322,7 +322,7 @@ async fn snapshot_resumable_covers_all_subsession_states_for_load_and_read() {
         fn child_subsession_descriptors(&self) -> Vec<SubsessionDescriptor> {
             self.children.lock().unwrap().clone()
         }
-        async fn compact(&mut self) -> Result<bool, LoomError> {
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             Ok(false)
         }
         async fn run_turn(

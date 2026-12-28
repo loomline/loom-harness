@@ -82,7 +82,7 @@ impl SessionBackend for NotifySettledKillBackend {
         self.killed.store(true, Ordering::SeqCst);
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         self.violated.store(true, Ordering::SeqCst);
         Ok(false)
     }
@@ -310,7 +310,7 @@ async fn compact_with_wake_input_across_kill_starts_no_wake_turn() {
                 notify();
             }
         }
-        async fn compact(&mut self) -> Result<bool, LoomError> {
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             Ok(false)
         }
     }

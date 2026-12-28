@@ -89,7 +89,7 @@ impl SessionBackend for SlowEmitBackend {
         Ok(AgentEndReason::Completed)
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         Ok(false)
     }
 }
@@ -156,7 +156,7 @@ impl SessionBackend for GatedPersistBackend {
         Ok(AgentEndReason::Completed)
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         Ok(false)
     }
 }
@@ -504,7 +504,7 @@ async fn snapshot_before_wake_drain_does_not_duplicate_extension_content_updates
         ) -> Result<AgentEndReason, LoomError> {
             Ok(AgentEndReason::Completed)
         }
-        async fn compact(&mut self) -> Result<bool, LoomError> {
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             Ok(false)
         }
     }
@@ -651,7 +651,7 @@ async fn snapshot_during_turn_delivers_extension_content_live_to_existing_subscr
             });
             Ok(AgentEndReason::Completed)
         }
-        async fn compact(&mut self) -> Result<bool, LoomError> {
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             Ok(false)
         }
     }
@@ -815,7 +815,7 @@ async fn snapshot_during_turn_drains_extension_content_live_without_duplicates()
             });
             Ok(AgentEndReason::Completed)
         }
-        async fn compact(&mut self) -> Result<bool, LoomError> {
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             Ok(false)
         }
     }

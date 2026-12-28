@@ -14,7 +14,7 @@ use loom_core::{
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Notification, RpcError};
 use loom_protocol::params::InteractionResolveParams;
-use loom_protocol::results::{SNAPSHOT_MESSAGE_LIMIT, SessionStatus, Snapshot, SnapshotMessage};
+use loom_protocol::results::{SNAPSHOT_MESSAGE_LIMIT, SessionStatus, Snapshot};
 use loom_protocol::{SessionEvent, SessionInfo};
 use loom_session::{Session, SessionStore};
 use serde_json::{Value, json};
@@ -737,18 +737,11 @@ pub fn cold_read_snapshot(
 fn build_cold_snapshot(session: &Session) -> Result<Snapshot, RpcError> {
     let mut entries = session.project_client_entries().map_err(map_store_error)?;
     crate::translate::sanitize_projected_messages(&mut entries);
-    let history_cursor = if entries.len() > SNAPSHOT_MESSAGE_LIMIT {
-        let start = entries.len() - SNAPSHOT_MESSAGE_LIMIT;
-        let cursor = entries[start].0.clone();
-        entries.drain(..start);
-        cursor
-    } else {
-        None
-    };
-    let messages: Vec<SnapshotMessage> = entries
-        .into_iter()
-        .map(|(entry_id, message)| SnapshotMessage { entry_id, message })
-        .collect();
+    let (messages, history_cursor) = crate::runtime::preview_and_bound_messages(
+        entries,
+        SNAPSHOT_MESSAGE_LIMIT,
+        crate::runtime::TRANSCRIPT_PAGE_BYTE_BUDGET,
+    );
     let pending_interactions: Vec<loom_core::PendingInteraction> =
         loom_session::pending_interactions(session)
             .map_err(map_store_error)?

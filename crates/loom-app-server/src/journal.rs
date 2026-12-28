@@ -1,17 +1,24 @@
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind as IoErrorKind, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, ErrorKind as IoErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use loom_core::{ErrorKind, ErrorPhase, LoomError};
+use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
 use loom_protocol::SessionEventParams;
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 /// Process-global fallback source for durable epochs; combined with the wall
 /// clock so two runs of the same session never share an epoch.
 static NEXT_DURABLE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Bounded capacity for pending journal commands before async backpressure
+/// kicks in. Large enough to absorb streaming bursts without stalling turns.
+const JOURNAL_QUEUE_CAPACITY: usize = 4096;
 
 /// Journal state restored from disk when a session runtime is recreated.
 pub struct JournalRestore {
@@ -20,21 +27,121 @@ pub struct JournalRestore {
     pub journal: VecDeque<SessionEventParams>,
 }
 
-struct WriterState {
+enum JournalCommand {
+    Append(Box<SessionEventParams>),
+    Flush(std::sync::mpsc::Sender<Result<(), LoomError>>),
+}
+
+struct WorkerHandle {
+    tx: mpsc::Sender<JournalCommand>,
+    join: JoinHandle<()>,
+}
+
+struct JournalWorker {
+    dir: PathBuf,
+    session_id: String,
+    path: PathBuf,
+    max_events: usize,
+    compact_threshold: usize,
     /// Number of event lines currently present in the journal file.
     persisted: usize,
-    /// Set when the session is deleted so late events cannot recreate files.
-    closed: bool,
+    /// Serialized JSON lines for the latest `max_events` durable events.
+    tail_lines: VecDeque<String>,
+    /// Reusable append handle; dropped before atomic compaction and reopened
+    /// lazily on the next append.
+    writer: Option<BufWriter<File>>,
+    last_error: Option<LoomError>,
+    rewrite_count: Arc<AtomicUsize>,
+}
+
+impl JournalWorker {
+    fn ensure_writer(&mut self) -> Result<&mut BufWriter<File>, LoomError> {
+        if self.writer.is_none() {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .map_err(|error| io_error("open", &self.path, error))?;
+            self.writer = Some(BufWriter::new(file));
+        }
+        Ok(self.writer.as_mut().expect("writer initialized"))
+    }
+
+    fn flush_writer(&mut self) -> Result<(), LoomError> {
+        if let Some(writer) = self.writer.as_mut() {
+            writer
+                .flush()
+                .map_err(|error| io_error("flush", &self.path, error))?;
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, params: &SessionEventParams) -> Result<(), LoomError> {
+        let line = serde_json::to_string(params)
+            .map_err(|error| io_error("serialize", &self.path, error))?;
+        self.tail_lines.push_back(line.clone());
+        while self.tail_lines.len() > self.max_events {
+            self.tail_lines.pop_front();
+        }
+        if self.persisted >= self.compact_threshold {
+            // Flush and drop the append handle before replacing the file so
+            // subsequent appends open the new inode cleanly.
+            let _ = self.flush_writer();
+            self.writer = None;
+            write_lines_atomically(&self.dir, &self.session_id, &self.tail_lines)?;
+            self.persisted = self.tail_lines.len();
+            self.rewrite_count.fetch_add(1, Ordering::AcqRel);
+            return Ok(());
+        }
+        let path = self.path.clone();
+        let writer = self.ensure_writer()?;
+        writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.write_all(b"\n"))
+            .map_err(|error| io_error("write", &path, error))?;
+        self.persisted += 1;
+        Ok(())
+    }
+
+    fn handle(&mut self, cmd: JournalCommand) {
+        match cmd {
+            JournalCommand::Append(params) => {
+                if let Err(error) = self.append(&params) {
+                    self.last_error = Some(error);
+                }
+            }
+            JournalCommand::Flush(ack) => {
+                let result = self
+                    .flush_writer()
+                    .and_then(|()| match self.last_error.take() {
+                        Some(error) => Err(error),
+                        None => Ok(()),
+                    });
+                let _ = ack.send(result);
+            }
+        }
+    }
 }
 
 /// On-disk session event journal: `<dir>/<session_id>.jsonl` holds one
 /// `SessionEventParams` JSON per line and `<dir>/<session_id>.epoch` holds the
-/// session's `log_epoch`. It is bounded to `max_events` lines; exceeding the
-/// bound rewrites the file atomically with the retained tail.
+/// session's `log_epoch`. Appends and atomic compactions run on a dedicated
+/// ordered background worker thread so callers holding async locks never block
+/// on disk I/O. Compaction uses 2x hysteresis: once persisted lines reach
+/// `2 * max_events`, the file is rewritten atomically down to `max_events`.
 pub struct JournalFile {
     path: PathBuf,
-    max_events: usize,
-    writer: Mutex<WriterState>,
+    closed: CancellationToken,
+    shutdown: Arc<AtomicBool>,
+    worker: Mutex<Option<WorkerHandle>>,
+    #[cfg(test)]
+    rewrite_count: Arc<AtomicUsize>,
+}
+
+impl Drop for JournalFile {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 fn journal_path(dir: &Path, session_id: &str) -> PathBuf {
@@ -70,21 +177,26 @@ fn io_error(action: &str, path: &Path, error: impl std::fmt::Display) -> LoomErr
     .with_phase(ErrorPhase::Session)
 }
 
-fn write_entries_atomically(
+fn write_lines_atomically(
     dir: &Path,
     session_id: &str,
-    entries: &VecDeque<SessionEventParams>,
+    lines: &VecDeque<String>,
 ) -> Result<(), LoomError> {
     let path = journal_path(dir, session_id);
     let temp = temp_path(dir, session_id);
-    let mut buffer = String::new();
-    for params in entries {
-        let line =
-            serde_json::to_string(params).map_err(|error| io_error("serialize", &path, error))?;
-        buffer.push_str(&line);
-        buffer.push('\n');
+    {
+        let file = File::create(&temp).map_err(|error| io_error("create", &temp, error))?;
+        let mut writer = BufWriter::new(file);
+        for line in lines {
+            writer
+                .write_all(line.as_bytes())
+                .and_then(|()| writer.write_all(b"\n"))
+                .map_err(|error| io_error("write", &temp, error))?;
+        }
+        writer
+            .flush()
+            .map_err(|error| io_error("flush", &temp, error))?;
     }
-    fs::write(&temp, buffer.as_bytes()).map_err(|error| io_error("write", &temp, error))?;
     fs::rename(&temp, &path).map_err(|error| io_error("replace", &path, error))
 }
 
@@ -141,6 +253,7 @@ impl JournalFile {
             Err(error) => return Err(io_error("read", &path, error)),
         };
         let mut entries: VecDeque<SessionEventParams> = VecDeque::new();
+        let mut tail_lines: VecDeque<String> = VecDeque::new();
         let mut valid_count = 0usize;
         let mut malformed = false;
         for line in contents.lines() {
@@ -150,6 +263,7 @@ impl JournalFile {
             match serde_json::from_str::<SessionEventParams>(line) {
                 Ok(params) => {
                     entries.push_back(params);
+                    tail_lines.push_back(line.to_string());
                     valid_count += 1;
                 }
                 Err(_) => {
@@ -161,12 +275,13 @@ impl JournalFile {
         let seq = entries.back().map(|params| params.seq).unwrap_or(0);
         while entries.len() > max_events {
             entries.pop_front();
+            tail_lines.pop_front();
         }
         let needs_rewrite = malformed
             || valid_count > entries.len()
             || (!contents.is_empty() && !contents.ends_with('\n'));
         if needs_rewrite {
-            write_entries_atomically(dir, session_id, &entries)?;
+            write_lines_atomically(dir, session_id, &tail_lines)?;
         }
         let persisted = entries.len();
         let restore = JournalRestore {
@@ -174,71 +289,156 @@ impl JournalFile {
             seq,
             journal: entries,
         };
+        let rewrite_count = Arc::new(AtomicUsize::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel::<JournalCommand>(JOURNAL_QUEUE_CAPACITY);
+        let mut worker = JournalWorker {
+            dir: dir.to_path_buf(),
+            session_id: session_id.to_string(),
+            path: path.clone(),
+            max_events,
+            compact_threshold: max_events.saturating_mul(2),
+            persisted,
+            tail_lines,
+            writer: None,
+            last_error: None,
+            #[cfg(test)]
+            rewrite_count: Arc::clone(&rewrite_count),
+            #[cfg(not(test))]
+            rewrite_count,
+        };
+        let worker_shutdown = Arc::clone(&shutdown);
+        let join = thread::Builder::new()
+            .name(format!("loom-journal-{session_id}"))
+            .spawn(move || {
+                while let Some(cmd) = rx.blocking_recv() {
+                    worker.handle(cmd);
+                    while let Ok(next) = rx.try_recv() {
+                        worker.handle(next);
+                    }
+                    if let Err(error) = worker.flush_writer() {
+                        worker.last_error = Some(error);
+                    }
+                    // Exit once a shutdown signal arrives and the current batch
+                    // has been drained, even if a stray sender clone is still
+                    // unwinding from a full-queue backpressure wait.
+                    if worker_shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                let _ = worker.flush_writer();
+            })
+            .map_err(|error| io_error("spawn worker for", &path, error))?;
         Ok((
             Self {
                 path,
-                max_events,
-                writer: Mutex::new(WriterState {
-                    persisted,
-                    closed: false,
-                }),
+                closed: CancellationToken::new(),
+                shutdown,
+                worker: Mutex::new(Some(WorkerHandle { tx, join })),
+                #[cfg(test)]
+                rewrite_count,
             },
             restore,
         ))
     }
 
-    /// Stops further writes, waiting for any in-flight append to finish.
-    pub fn close(&self) {
-        let mut state = self
-            .writer
+    fn sender(&self) -> Option<mpsc::Sender<JournalCommand>> {
+        if self.closed.is_cancelled() {
+            return None;
+        }
+        self.worker
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.closed = true;
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|handle| handle.tx.clone())
     }
 
-    /// Appends one event line, rewriting the file atomically with the bounded
-    /// `journal` tail once the persisted count has reached the limit.
+    /// Stops accepting new writes, flushes previously queued entries on the
+    /// worker thread, and waits for the worker to exit so subsequent file
+    /// removal cannot race with late writes.
+    pub fn close(&self) {
+        self.closed.cancel();
+        self.shutdown.store(true, Ordering::Release);
+        let handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            drop(handle.tx);
+            let _ = handle.join.join();
+        }
+    }
+
+    /// Waits for all previously enqueued appends to be written and flushed,
+    /// returning any I/O error reported by the worker.
+    pub fn flush(&self) -> Result<(), LoomError> {
+        let Some(tx) = self.sender() else {
+            return Ok(());
+        };
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let cmd = JournalCommand::Flush(ack_tx);
+        match tx.try_send(cmd) {
+            Ok(()) => {}
+            Err(TrySendError::Closed(_)) => return Ok(()),
+            Err(TrySendError::Full(cmd)) => {
+                if tokio::runtime::Handle::try_current().is_err() {
+                    if tx.blocking_send(cmd).is_err() {
+                        return Ok(());
+                    }
+                } else {
+                    return Err(io_error("enqueue flush for", &self.path, "queue full"));
+                }
+            }
+        }
+        ack_rx.recv().unwrap_or(Ok(()))
+    }
+
+    /// Enqueues one event line for ordered background persistence without
+    /// blocking tokio worker threads.
+    pub async fn record_async(&self, params: SessionEventParams) -> Result<(), LoomError> {
+        let Some(tx) = self.sender() else {
+            return Ok(());
+        };
+        match tx.try_send(JournalCommand::Append(Box::new(params))) {
+            Ok(()) | Err(TrySendError::Closed(_)) => Ok(()),
+            Err(TrySendError::Full(cmd)) => {
+                tokio::select! {
+                    biased;
+                    _ = self.closed.cancelled() => Ok(()),
+                    _ = tx.send(cmd) => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// Enqueues one event line for ordered background persistence. The
+    /// `_journal` argument is retained for signature compatibility; the worker
+    /// maintains its own bounded tail internally.
     pub fn record(
         &self,
         params: &SessionEventParams,
-        journal: &VecDeque<SessionEventParams>,
+        _journal: &VecDeque<SessionEventParams>,
     ) -> Result<(), LoomError> {
-        let mut state = self
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.closed {
+        let Some(tx) = self.sender() else {
             return Ok(());
+        };
+        match tx.try_send(JournalCommand::Append(Box::new(params.clone()))) {
+            Ok(()) | Err(TrySendError::Closed(_)) => Ok(()),
+            Err(TrySendError::Full(cmd)) => {
+                if tokio::runtime::Handle::try_current().is_err() {
+                    let _ = tx.blocking_send(cmd);
+                    Ok(())
+                } else {
+                    Err(io_error("enqueue", &self.path, "queue full"))
+                }
+            }
         }
-        if state.persisted >= self.max_events {
-            let Some(dir) = self.path.parent() else {
-                return Err(io_error("locate", &self.path, "no parent directory"));
-            };
-            let session_id = self
-                .path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".jsonl"))
-                .ok_or_else(|| io_error("locate", &self.path, "unexpected journal name"))?;
-            write_entries_atomically(dir, session_id, journal)?;
-            state.persisted = journal.len();
-            return Ok(());
-        }
-        let line = serde_json::to_string(params)
-            .map_err(|error| io_error("serialize", &self.path, error))?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|error| io_error("open", &self.path, error))?;
-        let mut content = line;
-        content.push('\n');
-        file.write_all(content.as_bytes())
-            .map_err(|error| io_error("write", &self.path, error))?;
-        file.flush()
-            .map_err(|error| io_error("flush", &self.path, error))?;
-        state.persisted += 1;
-        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rewrite_count(&self) -> usize {
+        self.rewrite_count.load(Ordering::Acquire)
     }
 }
 
@@ -289,6 +489,7 @@ mod tests {
         let second = params(2);
         journal.push_back(second.clone());
         file.record(&second, &journal).expect("record");
+        file.flush().expect("flush");
 
         let contents =
             std::fs::read_to_string(dir.path().join("session-1.jsonl")).expect("read journal");
@@ -302,9 +503,68 @@ mod tests {
         for line in lines {
             serde_json::from_str::<SessionEventParams>(line).expect("valid journal line");
         }
+        drop(file);
 
         let (_file, restore) = JournalFile::open(dir.path(), "session-1", 10).expect("reopen");
         assert_eq!(restore.seq, 2);
         assert_eq!(restore.journal.len(), 2);
+    }
+
+    #[test]
+    fn compaction_uses_hysteresis_and_recovers_latest_max_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let max_events = 8usize;
+        let (file, restore) = JournalFile::open(dir.path(), "session-1", max_events).expect("open");
+        let mut journal = restore.journal;
+
+        // Recording up to 2 * max_events events must only append with zero rewrites.
+        for seq in 1..=(max_events * 2) as u64 {
+            let entry = params(seq);
+            journal.push_back(entry.clone());
+            file.record(&entry, &journal).expect("record");
+        }
+        file.flush().expect("flush");
+        assert_eq!(file.rewrite_count(), 0);
+
+        // One more event crosses 2 * max_events and triggers exactly one rewrite
+        // back down to max_events.
+        let trigger = params((max_events * 2 + 1) as u64);
+        journal.push_back(trigger.clone());
+        file.record(&trigger, &journal).expect("record");
+        file.flush().expect("flush");
+        assert_eq!(file.rewrite_count(), 1);
+
+        // Next max_events - 1 events stay pure appends without rewriting again.
+        for offset in 2..=max_events as u64 {
+            let entry = params((max_events * 2) as u64 + offset);
+            journal.push_back(entry.clone());
+            file.record(&entry, &journal).expect("record");
+        }
+        file.flush().expect("flush");
+        assert_eq!(file.rewrite_count(), 1);
+
+        // Reopen recovers the exact latest max_events entries in order.
+        drop(file);
+        let total = (max_events * 3) as u64;
+        let (_file, restore) =
+            JournalFile::open(dir.path(), "session-1", max_events).expect("reopen");
+        assert_eq!(restore.seq, total);
+        let recovered_seqs: Vec<u64> = restore.journal.iter().map(|p| p.seq).collect();
+        let expected_seqs: Vec<u64> = ((total - max_events as u64 + 1)..=total).collect();
+        assert_eq!(recovered_seqs, expected_seqs);
+    }
+
+    #[tokio::test]
+    async fn async_record_flushes_ordered_entries_on_close() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (file, _restore) = JournalFile::open(dir.path(), "session-1", 5).expect("open");
+        for seq in 1..=14u64 {
+            file.record_async(params(seq)).await.expect("record_async");
+        }
+        file.close();
+        let (_file, restore) = JournalFile::open(dir.path(), "session-1", 5).expect("reopen");
+        assert_eq!(restore.seq, 14);
+        let recovered_seqs: Vec<u64> = restore.journal.iter().map(|p| p.seq).collect();
+        assert_eq!(recovered_seqs, vec![10, 11, 12, 13, 14]);
     }
 }

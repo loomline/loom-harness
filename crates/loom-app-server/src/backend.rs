@@ -672,7 +672,7 @@ pub trait SessionBackend: Send {
         ))
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError>;
+    async fn compact(&mut self, cancel: CancellationToken) -> Result<bool, LoomError>;
 
     /// Switch the session's active model. Backends that cannot switch models
     /// keep the default error.

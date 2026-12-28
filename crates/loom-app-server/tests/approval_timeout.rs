@@ -108,7 +108,7 @@ impl SessionBackend for BrokerCheckBackend {
         Ok(AgentEndReason::Completed)
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         Ok(false)
     }
 }

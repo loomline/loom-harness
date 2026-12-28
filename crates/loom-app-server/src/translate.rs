@@ -57,7 +57,7 @@ impl std::io::Write for CountingWriter {
     }
 }
 
-fn json_serialized_len<T: serde::Serialize>(value: &T) -> usize {
+pub(crate) fn json_serialized_len<T: serde::Serialize>(value: &T) -> usize {
     let mut counter = CountingWriter(0);
     serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.0)
 }

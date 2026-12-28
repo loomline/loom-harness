@@ -112,27 +112,32 @@ impl SessionRuntime {
             &store_messages,
             &synthetic,
         );
-        // Bound persisted transcript messages so snapshots stay small; older
-        // pages are fetched through `session/history` using `history_cursor`.
-        let history_cursor = if entries.len() > SNAPSHOT_MESSAGE_LIMIT {
-            let start = entries.len() - SNAPSHOT_MESSAGE_LIMIT;
-            let cursor = entries[start].0.clone();
-            entries.drain(..start);
-            cursor
-        } else {
-            None
-        };
-        let mut messages: Vec<SnapshotMessage> = entries
-            .into_iter()
-            .map(|(entry_id, message)| SnapshotMessage { entry_id, message })
-            .collect();
+        // Bound persisted transcript messages by count and serialized byte
+        // budget (with wire preview truncation) so snapshots fit comfortably
+        // under the frame limit; older pages are fetched through
+        // `session/history` using `history_cursor`.
         state.pending_user_messages = pending.clone();
-        for entry in pending {
-            messages.push(SnapshotMessage {
-                entry_id: None,
-                message: entry.message,
-            });
-        }
+        let previewed_pending: Vec<SnapshotMessage> = pending
+            .into_iter()
+            .map(|mut entry| {
+                entry.message.content = crate::translate::preview_blocks(
+                    &entry.message.content,
+                    entry.message.role == loom_core::Role::Tool,
+                );
+                SnapshotMessage {
+                    entry_id: None,
+                    message: entry.message,
+                }
+            })
+            .collect();
+        let pending_bytes: usize = previewed_pending
+            .iter()
+            .map(|item| crate::translate::json_serialized_len(item).saturating_add(1))
+            .sum();
+        let entries_budget = TRANSCRIPT_PAGE_BYTE_BUDGET.saturating_sub(pending_bytes);
+        let (mut messages, history_cursor) =
+            preview_and_bound_messages(entries, SNAPSHOT_MESSAGE_LIMIT, entries_budget);
+        messages.extend(previewed_pending);
         let now = Instant::now();
         let pending_interactions = loom_session::pending_interactions(&session)?
             .into_iter()
@@ -221,6 +226,56 @@ impl SessionRuntime {
             themes: state.themes.clone(),
         })
     }
+}
+
+/// Safe aggregate serialized byte cap for projected message lists in
+/// `Snapshot.messages` and `SessionHistoryResult.messages`. Sized at half of
+/// `DEFAULT_MAX_FRAME_BYTES` (2 MiB) so envelope metadata, interactions, UI
+/// descriptors, and pending messages stay comfortably under the 4 MiB wire limit.
+pub(crate) const TRANSCRIPT_PAGE_BYTE_BUDGET: usize = loom_protocol::DEFAULT_MAX_FRAME_BYTES / 2;
+
+/// Derives the transcript page byte budget from a configured frame limit,
+/// never exceeding [`TRANSCRIPT_PAGE_BYTE_BUDGET`].
+pub(crate) fn transcript_byte_budget(max_frame_bytes: usize) -> usize {
+    (max_frame_bytes / 2).min(TRANSCRIPT_PAGE_BYTE_BUDGET)
+}
+
+/// Applies wire preview truncation (`preview_blocks`) to the newest messages
+/// within `count_limit` and `byte_budget`, keeping at least the newest message
+/// even if it exceeds `byte_budget` after preview truncation. Returns the
+/// selected messages in chronological order plus the cursor (`entry_id` of the
+/// oldest included message) when older entries were omitted.
+pub(crate) fn preview_and_bound_messages(
+    entries: Vec<(Option<String>, Message)>,
+    count_limit: usize,
+    byte_budget: usize,
+) -> (Vec<SnapshotMessage>, Option<String>) {
+    let total = entries.len();
+    let mut kept = Vec::new();
+    let mut used_bytes = 0usize;
+    for (entry_id, mut message) in entries.into_iter().rev() {
+        if kept.len() >= count_limit {
+            break;
+        }
+        message.content = crate::translate::preview_blocks(
+            &message.content,
+            message.role == loom_core::Role::Tool,
+        );
+        let item = SnapshotMessage { entry_id, message };
+        let item_bytes = crate::translate::json_serialized_len(&item).saturating_add(1);
+        if !kept.is_empty() && used_bytes.saturating_add(item_bytes) > byte_budget {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(item_bytes);
+        kept.push(item);
+    }
+    kept.reverse();
+    let cursor = if total > kept.len() {
+        kept.first().and_then(|item| item.entry_id.clone())
+    } else {
+        None
+    };
+    (kept, cursor)
 }
 
 /// Returns the sanitized [`loom_core::FailureRecord`] from the most recent

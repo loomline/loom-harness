@@ -686,12 +686,23 @@ async fn run_turn_task(
             state.context_window = context_window;
             merge_runtime_info_identity(&mut state, &mut info);
             shared.update_info_locked(&mut state, info).await;
+            let should_promote_follow_ups = matches!(
+                &result,
+                Ok(AgentEndReason::Completed | AgentEndReason::MaxTurns)
+            );
             let is_current = state
                 .active
                 .as_ref()
                 .is_some_and(|active| active.turn_id == turn_id);
-            if is_current && !promote_follow_up_locked(&runtime, &mut state).await {
-                state.active = None;
+            if is_current {
+                if should_promote_follow_ups {
+                    if !promote_follow_up_locked(&runtime, &mut state).await {
+                        state.active = None;
+                    }
+                } else {
+                    state.active = None;
+                    state.follow_ups.clear();
+                }
             }
         }
         shared.sync_user_input_pending(&state);
@@ -842,7 +853,7 @@ mod tests {
             unreachable!("this test only exercises steering an active turn")
         }
 
-        async fn compact(&mut self) -> Result<bool, LoomError> {
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             Ok(false)
         }
     }

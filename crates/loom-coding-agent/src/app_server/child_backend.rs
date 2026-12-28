@@ -906,7 +906,7 @@ impl SessionBackend for ChildCodingSessionBackend {
         return_val
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         if self.is_killed() {
             return Err(session_killed_error(&self.child_session_id));
         }

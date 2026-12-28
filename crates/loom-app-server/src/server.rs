@@ -655,6 +655,9 @@ async fn shutdown(state: &Arc<ConnectionState>) {
         {
             let mut runtime_state = runtime.shared.state.lock().await;
             runtime_state.follow_ups.clear();
+            if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
+                compact_cancel.cancel();
+            }
             if let Some(active) = runtime_state.active.as_mut() {
                 active.cancel.cancel();
                 active.accepting_steer = false;

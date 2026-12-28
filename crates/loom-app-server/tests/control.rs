@@ -156,7 +156,7 @@ impl SessionBackend for ControlBackend {
         }
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         Ok(false)
     }
 
@@ -764,11 +764,18 @@ async fn durable_journal_is_bounded_and_tolerates_truncated_tail() {
         .await;
     let epoch = load["snapshot"]["log_epoch"].as_u64().unwrap();
     assert_eq!(load["snapshot"]["seq"], TOTAL_EVENTS);
+    stop_server(client, handle).await;
     let journal_path = journal_dir.join(format!("{session_id}.jsonl"));
     let contents = std::fs::read_to_string(&journal_path).unwrap();
     assert!(contents.ends_with('\n'));
     let lines: Vec<&str> = contents.lines().collect();
-    assert_eq!(lines.len(), 2);
+    // With 2x compaction hysteresis, the file may retain up to 2 * max_journal_events
+    // lines before compacting back down to max_journal_events.
+    assert!(
+        (2..=4).contains(&lines.len()),
+        "expected bounded journal line count in 2..=4, got {}",
+        lines.len()
+    );
     let persisted: Vec<SessionEventParams> = lines
         .iter()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -776,11 +783,13 @@ async fn durable_journal_is_bounded_and_tolerates_truncated_tail() {
     assert_eq!(
         persisted
             .iter()
+            .rev()
+            .take(2)
+            .rev()
             .map(|params| params.seq)
             .collect::<Vec<_>>(),
         vec![TOTAL_EVENTS - 1, TOTAL_EVENTS]
     );
-    stop_server(client, handle).await;
 
     // Simulate a crash mid-write by appending a truncated line.
     {
@@ -791,7 +800,7 @@ async fn durable_journal_is_bounded_and_tolerates_truncated_tail() {
         std::io::Write::write_all(&mut file, b"{\"session_id\":\"trunc\"").unwrap();
     }
 
-    let (mut second, _handle) = env.spawn(config);
+    let (mut second, second_handle) = env.spawn(config);
     second.initialize().await;
     let response = second
         .call(
@@ -822,9 +831,14 @@ async fn durable_journal_is_bounded_and_tolerates_truncated_tail() {
     let events = second.until_agent_end().await;
     assert_eq!(events.first().unwrap().seq, TOTAL_EVENTS + 1);
     assert_eq!(events.last().unwrap().seq, TOTAL_EVENTS * 2);
+    stop_server(second, second_handle).await;
     let bounded = std::fs::read_to_string(&journal_path).unwrap();
     let lines: Vec<&str> = bounded.lines().collect();
-    assert_eq!(lines.len(), 2);
+    assert!(
+        (2..=4).contains(&lines.len()),
+        "expected bounded journal line count in 2..=4, got {}",
+        lines.len()
+    );
     let persisted: Vec<SessionEventParams> = lines
         .iter()
         .map(|line| serde_json::from_str(line).unwrap())

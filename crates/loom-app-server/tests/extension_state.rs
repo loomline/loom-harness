@@ -557,7 +557,7 @@ async fn idle_snapshot_does_not_suppress_concurrent_extension_content_persisted_
         ) -> Result<AgentEndReason, LoomError> {
             Ok(AgentEndReason::Completed)
         }
-        async fn compact(&mut self) -> Result<bool, LoomError> {
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
             Ok(false)
         }
     }

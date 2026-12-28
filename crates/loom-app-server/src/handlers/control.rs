@@ -13,7 +13,7 @@ use loom_protocol::results::{
     ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionHistoryResult,
     SessionListEntry, SessionListResult, SessionSetModelResult, SessionSetNameResult,
     SessionSetPermissionModeResult, SessionSetThinkingResult, SessionSwitchLeafResult,
-    SessionTreeNode, SessionTreeResult, SnapshotMessage,
+    SessionTreeNode, SessionTreeResult,
 };
 use loom_session::{EntryKind, Session, SessionStore, session_tree as build_session_tree};
 use serde_json::{Value, json};
@@ -546,24 +546,17 @@ pub(super) async fn session_history(
         .project_client_entries()
         .map_err(map_session_error)?;
     crate::translate::sanitize_projected_messages(&mut entries);
-    let projected: Vec<SnapshotMessage> = entries
-        .into_iter()
-        .map(|(entry_id, message)| SnapshotMessage { entry_id, message })
-        .collect();
     let end = match params.before_entry_id.as_deref() {
-        Some(cursor) => projected
+        Some(cursor) => entries
             .iter()
-            .position(|item| item.entry_id.as_deref() == Some(cursor))
+            .position(|(entry_id, _)| entry_id.as_deref() == Some(cursor))
             .ok_or_else(|| invalid_param(format!("unknown history cursor: {cursor}")))?,
-        None => projected.len(),
+        None => entries.len(),
     };
-    let start = end.saturating_sub(limit as usize);
-    let messages = projected[start..end].to_vec();
-    let next_cursor = if start > 0 {
-        messages.first().and_then(|item| item.entry_id.clone())
-    } else {
-        None
-    };
+    entries.truncate(end);
+    let byte_budget = crate::runtime::transcript_byte_budget(state.config.max_frame_bytes);
+    let (messages, next_cursor) =
+        crate::runtime::preview_and_bound_messages(entries, limit as usize, byte_budget);
     to_value(SessionHistoryResult {
         session_id: params.session_id,
         leaf: session.leaf.clone(),
@@ -793,6 +786,9 @@ pub(super) async fn session_delete(
                 let mut runtime_state = runtime.shared.state.lock().await;
                 runtime.shared.mark_deleting();
                 runtime_state.follow_ups.clear();
+                if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
+                    compact_cancel.cancel();
+                }
                 let task = match runtime_state.active.take() {
                     Some(active) => {
                         active.cancel.cancel();

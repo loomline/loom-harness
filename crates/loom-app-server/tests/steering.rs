@@ -388,7 +388,10 @@ impl loom_app_server::SessionBackend for RaceBackend {
         }
     }
 
-    async fn compact(&mut self) -> Result<bool, loom_core::LoomError> {
+    async fn compact(
+        &mut self,
+        _cancel: loom_core::CancellationToken,
+    ) -> Result<bool, loom_core::LoomError> {
         Ok(false)
     }
 }

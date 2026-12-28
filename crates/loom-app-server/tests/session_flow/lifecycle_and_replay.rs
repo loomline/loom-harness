@@ -433,3 +433,124 @@ async fn durable_journal_does_not_persist_tool_updates() {
     assert_eq!(events.first().unwrap().seq, 11);
     drop(handle);
 }
+
+#[tokio::test]
+async fn cancel_clears_queued_follow_up_without_starting_second_turn() {
+    let env = TestEnv::new(vec![
+        RunBehavior::WaitCancel,
+        RunBehavior::Script(vec![
+            AgentEvent::AgentStart,
+            AgentEvent::TurnStart { turn: 0 },
+            AgentEvent::TurnEnd { turn: 0 },
+            AgentEvent::AgentEnd {
+                reason: AgentEndReason::Completed,
+            },
+        ]),
+    ]);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "first", "follow_up"),
+        )
+        .await;
+    client
+        .events_until(|params| matches!(params.event, SessionEvent::MessageDelta { .. }))
+        .await;
+
+    let queued = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "dropped follow-up", "follow_up"),
+        )
+        .await;
+    assert_eq!(queued["queued"], true);
+
+    let cancel = client
+        .call("session/cancel", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(cancel["status"], "cancelling");
+    let events = client.until_agent_end().await;
+    assert_eq!(
+        events.last().unwrap().event,
+        SessionEvent::AgentEnd {
+            reason: AgentEndReason::Cancelled
+        }
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        env.inputs().len(),
+        1,
+        "cancelled session must not start queued follow-up turn"
+    );
+    let after = client
+        .call("session/cancel", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(after["status"], "no_active_turn");
+    let load = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(load["snapshot"]["status"], "idle");
+}
+
+#[tokio::test]
+async fn cancel_aborts_in_flight_manual_compaction() {
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let env = TestEnv::new(vec![]);
+    env.set_compact_gate(started.clone(), release);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let compact_req_id = client
+        .request_id("session/compact", json!({"session_id": session_id}))
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .expect("compaction started");
+
+    let cancel = client
+        .call("session/cancel", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(cancel["status"], "cancelling");
+
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.wait_response(compact_req_id),
+    )
+    .await
+    .expect("compact responded after cancel")
+    .expect_err("cancelled compact must return error");
+    assert_eq!(err["data"]["kind"], "cancelled");
+
+    let events = client
+        .events_until(|params| matches!(params.event, SessionEvent::CompactionEnd { .. }))
+        .await;
+    let SessionEvent::CompactionEnd {
+        trigger,
+        outcome,
+        error: Some(error),
+        ..
+    } = events
+        .iter()
+        .find(|p| matches!(p.event, SessionEvent::CompactionEnd { .. }))
+        .unwrap()
+        .event
+        .clone()
+    else {
+        panic!("expected failed compaction_end with error: {events:?}");
+    };
+    assert_eq!(trigger, CompactionTrigger::Manual);
+    assert_eq!(outcome, CompactionOutcome::Failed);
+    assert_eq!(error.kind, loom_core::ErrorKind::Cancelled);
+
+    let after = client
+        .call("session/cancel", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(after["status"], "no_active_turn");
+}

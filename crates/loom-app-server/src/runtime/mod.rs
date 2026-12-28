@@ -27,9 +27,11 @@ use crate::server::Outbound;
 
 pub use snapshot::resolve_stale_pending;
 pub(crate) use snapshot::{
-    emit_extension_content_updates_locked, emit_extension_state_updates_locked,
-    emit_themes_if_changed_locked, emit_ui_descriptor_updates_locked, emit_ui_resources_locked,
-    extension_state_snapshots, has_abandoned_invocation, is_resumable_state, normalize_ui_state,
+    TRANSCRIPT_PAGE_BYTE_BUDGET, emit_extension_content_updates_locked,
+    emit_extension_state_updates_locked, emit_themes_if_changed_locked,
+    emit_ui_descriptor_updates_locked, emit_ui_resources_locked, extension_state_snapshots,
+    has_abandoned_invocation, is_resumable_state, normalize_ui_state, preview_and_bound_messages,
+    transcript_byte_budget,
 };
 pub use state::{
     ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeState, TurnPauseGuard,
@@ -277,6 +279,7 @@ impl RuntimeShared {
                 idempotency: IdempotencyCache::default(),
                 active_work: (0, 0),
                 compacting: false,
+                compact_cancel: None,
                 commands: None,
                 resource_diagnostics: None,
                 extensions: None,
@@ -437,7 +440,7 @@ impl RuntimeShared {
             if let Some(journal) = &self.journal {
                 // A journal write failure must not break the live event stream
                 // the client still receives the event and can fall back to a snapshot.
-                let _ = journal.record(&params, &state.journal);
+                let _ = journal.record_async(params.clone()).await;
             }
         }
         let value = serde_json::to_value(&params).expect("session event params serialize");

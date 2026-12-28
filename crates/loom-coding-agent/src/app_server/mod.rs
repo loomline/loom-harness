@@ -511,8 +511,8 @@ impl SessionBackend for CodingSessionBackend {
         self.session.runtime_backend().resource_diagnostics()
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError> {
-        let result = self.session.runtime_backend_mut().compact().await;
+    async fn compact(&mut self, cancel: CancellationToken) -> Result<bool, LoomError> {
+        let result = self.session.runtime_backend_mut().compact(cancel).await;
         self.session.sync_config();
         result
     }

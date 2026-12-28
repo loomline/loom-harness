@@ -295,7 +295,7 @@ impl SessionBackend for ScriptedBackend {
         Ok(end_reason)
     }
 
-    async fn compact(&mut self) -> Result<bool, LoomError> {
+    async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
         Ok(false)
     }
 
