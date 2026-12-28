@@ -30,6 +30,7 @@ pub struct JournalRestore {
 enum JournalCommand {
     Append(Box<SessionEventParams>),
     Flush(std::sync::mpsc::Sender<Result<(), LoomError>>),
+    Shutdown,
 }
 
 struct WorkerHandle {
@@ -119,6 +120,7 @@ impl JournalWorker {
                     });
                 let _ = ack.send(result);
             }
+            JournalCommand::Shutdown => {}
         }
     }
 }
@@ -365,6 +367,11 @@ impl JournalFile {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(handle) = handle {
+            // Wake the worker if it is parked in `blocking_recv()` even when a
+            // stray `Sender` clone is still alive. If the queue is full, the
+            // worker is not parked and will observe `shutdown` after draining
+            // the current batch.
+            let _ = handle.tx.try_send(JournalCommand::Shutdown);
             drop(handle.tx);
             let _ = handle.join.join();
         }
@@ -566,5 +573,22 @@ mod tests {
         assert_eq!(restore.seq, 14);
         let recovered_seqs: Vec<u64> = restore.journal.iter().map(|p| p.seq).collect();
         assert_eq!(recovered_seqs, vec![10, 11, 12, 13, 14]);
+    }
+
+    #[test]
+    fn close_completes_when_stray_sender_clone_exists_while_worker_is_idle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (file, _restore) = JournalFile::open(dir.path(), "session-1", 5).expect("open");
+        let stray_tx = file.sender().expect("live sender");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let closer = thread::spawn(move || {
+            file.close();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("JournalFile::close must not deadlock when a stray Sender exists");
+        closer.join().expect("closer thread");
+        drop(stray_tx);
     }
 }

@@ -155,6 +155,9 @@ async fn create_runtime(
         );
         runtime_ui.set_capabilities(state.extension_ui.capabilities());
         runtime_ui.register_runtime(session_id.clone(), Arc::downgrade(&shared));
+        state
+            .ownership
+            .register_ui_handle(&session_id, Arc::downgrade(&runtime_ui));
         backend.set_extension_ui_broker(Some(Arc::new(ProtocolExtensionUiBroker::with_runtime(
             runtime_ui.clone(),
             session_id.clone(),

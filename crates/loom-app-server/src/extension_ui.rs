@@ -586,17 +586,18 @@ impl ExtensionUiShared {
     ) -> Result<(), LoomError> {
         validate_ui_document(&document)?;
         {
-            let registry = self.lock_registry();
-            let pending = registry
+            let mut registry = self.lock_registry();
+            let Some(pending) = registry
                 .pending
-                .get(&handle.request_id)
-                .filter(|entry| entry.handle.session_id == handle.session_id);
-            if pending.is_none() {
+                .get_mut(&handle.request_id)
+                .filter(|entry| entry.handle.session_id == handle.session_id)
+            else {
                 return Err(invalid_request(
                     "unknown_extension_ui_request",
                     "extension UI request is not pending",
                 ));
-            }
+            };
+            pending.params.document = document.clone();
         }
         let params = ExtensionUiUpdateParams {
             request_id: handle.request_id.clone(),
@@ -974,5 +975,39 @@ mod tests {
 
         assert_eq!(runtime.pending_ui_prompt_count(), 0);
         assert!(shared.lock_registry().pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_refreshes_pending_prompt_document_for_reconnect_snapshots() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let shared = Arc::new(ExtensionUiShared::new(
+            tx,
+            CancellationToken::new(),
+            Duration::from_secs(30),
+        ));
+        shared.set_capabilities(ClientUiCapabilities::all());
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+        let handle = shared
+            .show(test_request("session-1"))
+            .await
+            .expect("show succeeds");
+        let updated_doc = UiDocument {
+            title: Some("Updated Prompt".to_string()),
+            body: vec![UiNode::Text {
+                text: "New content".to_string(),
+                link: None,
+            }],
+        };
+        shared
+            .update(&handle, updated_doc.clone())
+            .await
+            .expect("update succeeds");
+
+        let pending = shared.pending_prompts("session-1");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].request_id, handle.request_id);
+        assert_eq!(pending[0].document, updated_doc);
+        drop(drain);
     }
 }

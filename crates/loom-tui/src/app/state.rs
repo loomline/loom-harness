@@ -362,6 +362,9 @@ impl AppState {
             tab_bar: None,
         };
         state.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
+        for pending in &snapshot.pending_extension_ui {
+            let _ = state.apply_extension_ui_show(pending.clone());
+        }
         state
     }
 

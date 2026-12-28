@@ -362,11 +362,31 @@ impl ConnectionState {
     /// `session_id` in the server-level ownership registry and updates the
     /// runtime's effective extension UI capabilities.
     pub async fn ensure_subscribed(&self, session_id: &str) {
+        if self.register_subscriber(session_id).await {
+            self.ownership
+                .sync_runtime_ui_capabilities(session_id)
+                .await;
+        }
+    }
+
+    /// Same as [`Self::ensure_subscribed`], but updates `runtime`'s UI
+    /// capabilities directly without acquiring the `ownership.owners` lock.
+    /// Callers holding `runtime.shared.state` must use this to preserve the
+    /// `owners -> state` lock ordering.
+    pub async fn ensure_subscribed_for_runtime(&self, runtime: &SessionRuntime) {
+        let session_id = runtime.shared.session_id.as_str();
+        if self.register_subscriber(session_id).await {
+            self.ownership
+                .sync_runtime_ui_capabilities_for(session_id, runtime);
+        }
+    }
+
+    async fn register_subscriber(&self, session_id: &str) -> bool {
         let mut subs = self.subscriptions.lock().await;
         if let Some(&existing_id) = subs.get(session_id)
             && self.ownership.has_subscriber(session_id, existing_id)
         {
-            return;
+            return false;
         }
         let id = self.ownership.add_subscriber_with_ui(
             session_id,
@@ -375,10 +395,7 @@ impl ConnectionState {
             self.extension_ui.capabilities(),
         );
         subs.insert(session_id.to_string(), id);
-        drop(subs);
-        self.ownership
-            .sync_runtime_ui_capabilities(session_id)
-            .await;
+        true
     }
 
     /// Detaches this connection's subscriber from `session_id`, refreshes the

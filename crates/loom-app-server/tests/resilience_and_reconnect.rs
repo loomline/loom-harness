@@ -462,3 +462,441 @@ async fn attaching_ui_client_to_non_ui_session_enables_extension_ui_delivery() {
         })
     ));
 }
+
+fn resp_result(resp: loom_protocol::jsonrpc::Response) -> Value {
+    match resp {
+        loom_protocol::jsonrpc::Response::Success { result, .. } => result,
+        loom_protocol::jsonrpc::Response::Error { error, .. } => {
+            panic!("expected success response, got error: {error:?}")
+        }
+    }
+}
+
+fn resp_error(resp: loom_protocol::jsonrpc::Response) -> Value {
+    match resp {
+        loom_protocol::jsonrpc::Response::Error { error, .. } => {
+            serde_json::to_value(error).expect("serialize error")
+        }
+        loom_protocol::jsonrpc::Response::Success { result, .. } => {
+            panic!("expected error response, got success: {result}")
+        }
+    }
+}
+
+#[tokio::test]
+async fn pruned_slow_subscriber_unsubscribe_keeps_healthy_session_alive() {
+    let env = TestEnv::new(vec![]);
+    env.push_extension_ui(ExtensionUiCommand::Submit {
+        document: prompt_document("After Prune"),
+        update: None,
+    });
+    let ownership =
+        Arc::new(SessionOwnershipRegistry::new().with_send_timeout(Duration::from_millis(60)));
+    let config = env.server_config().with_ownership(ownership.clone());
+
+    let (tx_a, mut rx_a) = mpsc::channel::<Outbound>(1);
+    let state_a = Arc::new(loom_app_server::server::ConnectionState::new(
+        config.clone(),
+        env.factory.clone(),
+        tx_a,
+    ));
+    let (tx_b, mut rx_b) = mpsc::channel::<Outbound>(16);
+    let state_b = Arc::new(loom_app_server::server::ConnectionState::new(
+        config,
+        env.factory.clone(),
+        tx_b,
+    ));
+
+    // Client A supports extension UI; Client B does not.
+    let init_a = loom_protocol::jsonrpc::Request::new(
+        loom_protocol::jsonrpc::RequestId::Number(1),
+        "initialize",
+    )
+    .with_params(json!({
+        "client_info": {"name": "slow-ui", "version": "0.1.0"},
+        "protocol_version": 1,
+        "capabilities": {"extension_ui": true}
+    }));
+    loom_app_server::handlers::dispatch(state_a.clone(), init_a).await;
+    let _ = rx_a.recv().await;
+
+    let init_b = loom_protocol::jsonrpc::Request::new(
+        loom_protocol::jsonrpc::RequestId::Number(1),
+        "initialize",
+    )
+    .with_params(json!({
+        "client_info": {"name": "healthy-non-ui", "version": "0.1.0"},
+        "protocol_version": 1,
+        "capabilities": {}
+    }));
+    loom_app_server::handlers::dispatch(state_b.clone(), init_b).await;
+    let _ = rx_b.recv().await;
+
+    // Client A creates the session; drain its initial response then stall it.
+    let create = loom_protocol::jsonrpc::Request::new(
+        loom_protocol::jsonrpc::RequestId::Number(2),
+        "session/create",
+    )
+    .with_params(json!({}));
+    loom_app_server::handlers::dispatch(state_a.clone(), create).await;
+    let session_id = loop {
+        match rx_a.try_recv().expect("create response") {
+            Outbound::Response(resp) => {
+                break resp_result(resp)["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+            }
+            Outbound::Notification(_) => continue,
+        }
+    };
+    let sub_id_a = *state_a.subscriptions.lock().await.get(&session_id).unwrap();
+
+    // Client B subscribes to the same session.
+    let sub_b = loom_protocol::jsonrpc::Request::new(
+        loom_protocol::jsonrpc::RequestId::Number(2),
+        "session/subscribe",
+    )
+    .with_params(json!({"session_id": session_id}));
+    loom_app_server::handlers::dispatch(state_b.clone(), sub_b).await;
+    let sub_id_b = *state_b.subscriptions.lock().await.get(&session_id).unwrap();
+
+    // Fill Client A's outbound queue so the next durable event prunes it.
+    state_a
+        .outbound
+        .try_send(Outbound::Notification(Notification::new("filler")))
+        .expect("fill slow client queue");
+    let shared = ownership
+        .get_shared(&session_id)
+        .await
+        .expect("live shared");
+    shared
+        .emit(SessionEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        })
+        .await;
+
+    assert!(
+        !ownership.has_subscriber(&session_id, sub_id_a),
+        "stalled Client A must be pruned"
+    );
+    assert!(
+        ownership.has_subscriber(&session_id, sub_id_b),
+        "healthy Client B must remain subscribed"
+    );
+    // Stale subscription entry is still present on Client A's ConnectionState.
+    assert!(state_a.subscriptions.lock().await.contains_key(&session_id));
+
+    // Pruning UI-capable Client A must refresh the runtime's effective UI
+    // capabilities down to Client B's non-UI set.
+    let ui_err = {
+        let req = loom_protocol::jsonrpc::Request::new(
+            loom_protocol::jsonrpc::RequestId::Number(3),
+            "command/run",
+        )
+        .with_params(json!({"session_id": session_id, "name": "ui"}));
+        loom_app_server::handlers::dispatch(state_b.clone(), req).await;
+        loop {
+            match rx_b.recv().await.expect("response") {
+                Outbound::Response(resp)
+                    if resp.id() == &loom_protocol::jsonrpc::RequestId::Number(3) =>
+                {
+                    break resp_error(resp);
+                }
+                _ => continue,
+            }
+        }
+    };
+    assert_eq!(
+        ui_err["data"]["details"]["reason"],
+        "extension_ui_unsupported"
+    );
+
+    // Drain the filler frame so the stalled client's unsubscribe response can
+    // be written without blocking the test harness; Client A remains pruned.
+    let _ = rx_a.try_recv();
+
+    // Client A now calls session/unsubscribe; it must NOT tear down Client B's session.
+    let unsub_a = loom_protocol::jsonrpc::Request::new(
+        loom_protocol::jsonrpc::RequestId::Number(3),
+        "session/unsubscribe",
+    )
+    .with_params(json!({"session_id": session_id}));
+    loom_app_server::handlers::dispatch(state_a.clone(), unsub_a).await;
+
+    assert!(
+        ownership.get(&session_id).await.is_some(),
+        "live session must remain registered after pruned subscriber unsubscribes"
+    );
+    assert!(
+        !shared.is_unsubscribed(),
+        "live session must not be marked unsubscribed"
+    );
+    assert!(
+        !state_a.subscriptions.lock().await.contains_key(&session_id),
+        "stale subscription entry must be removed from Client A"
+    );
+    assert!(ownership.has_subscriber(&session_id, sub_id_b));
+
+    // Client B still receives durable events on the live session.
+    while rx_b.try_recv().is_ok() {}
+    shared
+        .emit(SessionEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        })
+        .await;
+    let live_event = tokio::time::timeout(Duration::from_secs(1), rx_b.recv())
+        .await
+        .expect("Client B event timeout")
+        .expect("Client B event");
+    assert!(matches!(live_event, Outbound::Notification(_)));
+    drop(rx_a);
+}
+
+#[tokio::test]
+async fn concurrent_subscribe_load_and_delete_do_not_deadlock() {
+    let env = TestEnv::new(vec![]);
+    let ownership = Arc::new(SessionOwnershipRegistry::new());
+    let config = env.server_config().with_ownership(ownership.clone());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for round in 0..16u64 {
+            let (tx_a, mut rx_a) = mpsc::channel::<Outbound>(64);
+            let state_a = Arc::new(loom_app_server::server::ConnectionState::new(
+                config.clone(),
+                env.factory.clone(),
+                tx_a,
+            ));
+            let drain_a = tokio::spawn(async move { while rx_a.recv().await.is_some() {} });
+
+            let init_a = loom_protocol::jsonrpc::Request::new(
+                loom_protocol::jsonrpc::RequestId::Number(1),
+                "initialize",
+            )
+            .with_params(json!({
+                "client_info": {"name": "a", "version": "0.1.0"},
+                "protocol_version": 1,
+                "capabilities": {"extension_ui": true}
+            }));
+            loom_app_server::handlers::dispatch(state_a.clone(), init_a).await;
+
+            // Create session via a separate setup connection so state_a isn't subscribed yet.
+            let (tx_s, mut rx_s) = mpsc::channel::<Outbound>(16);
+            let state_s = Arc::new(loom_app_server::server::ConnectionState::new(
+                config.clone(),
+                env.factory.clone(),
+                tx_s,
+            ));
+            loom_app_server::handlers::dispatch(
+                state_s.clone(),
+                loom_protocol::jsonrpc::Request::new(
+                    loom_protocol::jsonrpc::RequestId::Number(1),
+                    "initialize",
+                )
+                .with_params(json!({
+                    "client_info": {"name": "setup", "version": "0.1.0"},
+                    "protocol_version": 1
+                })),
+            )
+            .await;
+            let _ = rx_s.recv().await;
+            loom_app_server::handlers::dispatch(
+                state_s.clone(),
+                loom_protocol::jsonrpc::Request::new(
+                    loom_protocol::jsonrpc::RequestId::Number(2),
+                    "session/create",
+                )
+                .with_params(json!({})),
+            )
+            .await;
+            let session_id = match rx_s.recv().await.expect("create reply") {
+                Outbound::Response(resp) => resp_result(resp)["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                _ => panic!("expected create response"),
+            };
+
+            // Race session/subscribe or session/load (acquires state -> ensure_subscribed_for_runtime)
+            // against session/delete (acquires owners -> state).
+            let (tx_b, mut rx_b) = mpsc::channel::<Outbound>(64);
+            let state_b = Arc::new(loom_app_server::server::ConnectionState::new(
+                config.clone(),
+                env.factory.clone(),
+                tx_b,
+            ));
+            let drain_b = tokio::spawn(async move { while rx_b.recv().await.is_some() {} });
+            loom_app_server::handlers::dispatch(
+                state_b.clone(),
+                loom_protocol::jsonrpc::Request::new(
+                    loom_protocol::jsonrpc::RequestId::Number(1),
+                    "initialize",
+                )
+                .with_params(json!({
+                    "client_info": {"name": "b", "version": "0.1.0"},
+                    "protocol_version": 1,
+                    "capabilities": {"extension_ui": true}
+                })),
+            )
+            .await;
+
+            let method = if round % 2 == 0 {
+                "session/subscribe"
+            } else {
+                "session/load"
+            };
+            let sid_a = session_id.clone();
+            let sid_b = session_id.clone();
+            let task_a = tokio::spawn(async move {
+                let req = loom_protocol::jsonrpc::Request::new(
+                    loom_protocol::jsonrpc::RequestId::Number(2),
+                    method,
+                )
+                .with_params(json!({"session_id": sid_a}));
+                loom_app_server::handlers::dispatch(state_a, req).await;
+            });
+            let task_b = tokio::spawn(async move {
+                let req = loom_protocol::jsonrpc::Request::new(
+                    loom_protocol::jsonrpc::RequestId::Number(2),
+                    "session/delete",
+                )
+                .with_params(json!({"session_id": sid_b}));
+                loom_app_server::handlers::dispatch(state_b, req).await;
+            });
+            let (res_a, res_b) = tokio::join!(task_a, task_b);
+            res_a.expect("subscribe/load task");
+            res_b.expect("delete task");
+            let _ = drain_a.await;
+            let _ = drain_b.await;
+            drop(rx_s);
+        }
+    })
+    .await
+    .expect("concurrent subscribe/load and delete deadlocked");
+}
+
+#[tokio::test]
+async fn subscribe_falls_back_to_snapshot_when_replay_exceeds_outbound_capacity() {
+    let env = TestEnv::new(vec![]);
+    let ownership = Arc::new(SessionOwnershipRegistry::new());
+    let mut config = env.server_config().with_ownership(ownership.clone());
+    config.outbound_capacity = 4;
+
+    // Create a session and emit 6 durable events (1 + 6 > outbound_capacity 4).
+    let (tx_a, mut rx_a) = mpsc::channel::<Outbound>(4);
+    let state_a = Arc::new(loom_app_server::server::ConnectionState::new(
+        config.clone(),
+        env.factory.clone(),
+        tx_a,
+    ));
+    loom_app_server::handlers::dispatch(
+        state_a.clone(),
+        loom_protocol::jsonrpc::Request::new(
+            loom_protocol::jsonrpc::RequestId::Number(1),
+            "initialize",
+        )
+        .with_params(json!({
+            "client_info": {"name": "a", "version": "0.1.0"},
+            "protocol_version": 1
+        })),
+    )
+    .await;
+    let _ = rx_a.recv().await;
+    loom_app_server::handlers::dispatch(
+        state_a.clone(),
+        loom_protocol::jsonrpc::Request::new(
+            loom_protocol::jsonrpc::RequestId::Number(2),
+            "session/create",
+        )
+        .with_params(json!({})),
+    )
+    .await;
+    let session_id = match rx_a.recv().await.expect("create reply") {
+        Outbound::Response(resp) => resp_result(resp)["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        _ => panic!("expected create response"),
+    };
+    loom_app_server::handlers::dispatch(
+        state_a.clone(),
+        loom_protocol::jsonrpc::Request::new(
+            loom_protocol::jsonrpc::RequestId::Number(3),
+            "session/load",
+        )
+        .with_params(json!({"session_id": session_id})),
+    )
+    .await;
+    let log_epoch = match rx_a.recv().await.expect("load reply") {
+        Outbound::Response(resp) => resp_result(resp)["snapshot"]["log_epoch"]
+            .as_u64()
+            .expect("log_epoch"),
+        _ => panic!("expected load response"),
+    };
+    let drain_a = tokio::spawn(async move { while rx_a.recv().await.is_some() {} });
+
+    let shared = ownership
+        .get_shared(&session_id)
+        .await
+        .expect("live shared");
+    for _ in 0..6 {
+        shared
+            .emit(SessionEvent::AgentEnd {
+                reason: AgentEndReason::Completed,
+            })
+            .await;
+    }
+
+    // A second client with outbound_capacity = 4 subscribes from after_seq = 0.
+    let (tx_b, mut rx_b) = mpsc::channel::<Outbound>(4);
+    let state_b = Arc::new(loom_app_server::server::ConnectionState::new(
+        config,
+        env.factory.clone(),
+        tx_b,
+    ));
+    loom_app_server::handlers::dispatch(
+        state_b.clone(),
+        loom_protocol::jsonrpc::Request::new(
+            loom_protocol::jsonrpc::RequestId::Number(1),
+            "initialize",
+        )
+        .with_params(json!({
+            "client_info": {"name": "b", "version": "0.1.0"},
+            "protocol_version": 1
+        })),
+    )
+    .await;
+    let _ = rx_b.recv().await;
+
+    loom_app_server::handlers::dispatch(
+        state_b.clone(),
+        loom_protocol::jsonrpc::Request::new(
+            loom_protocol::jsonrpc::RequestId::Number(2),
+            "session/subscribe",
+        )
+        .with_params(json!({
+            "session_id": session_id,
+            "after_seq": 0,
+            "log_epoch": log_epoch
+        })),
+    )
+    .await;
+
+    let reply = match rx_b.try_recv().expect("subscribe response") {
+        Outbound::Response(resp) => resp_result(resp),
+        other => panic!("expected subscribe response, got {other:?}"),
+    };
+    assert_eq!(
+        reply["replayed"], false,
+        "oversized replay must fall back to snapshot: {reply}"
+    );
+    assert!(
+        reply["snapshot"]["seq"].as_u64().unwrap_or(0) >= 6,
+        "snapshot must cover latest durable seq: {reply}"
+    );
+    assert!(
+        rx_b.try_recv().is_err(),
+        "snapshot fallback must not enqueue stale replay events"
+    );
+    drop(drain_a);
+}

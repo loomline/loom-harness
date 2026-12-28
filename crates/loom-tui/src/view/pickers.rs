@@ -70,55 +70,76 @@ pub(crate) fn visible_input_window(text: &str, cursor_col: usize, width: usize) 
         return (text.to_string(), cursor_col.min(total));
     }
     let clamped_cursor = cursor_col.min(total);
+    let max_start = total.saturating_sub(width);
     let mut start_col = if clamped_cursor >= width {
         clamped_cursor - width + 1
     } else {
         0
-    };
-    // Avoid leaving blank space on the right when cursor is near the end.
-    let max_start = total.saturating_sub(width);
-    if start_col > max_start {
-        start_col = max_start;
     }
-    let has_left = start_col > 0;
-    let has_right = start_col + width < total;
-    let left_reserve = usize::from(has_left && width > 1);
-    let right_reserve = usize::from(has_right && width > 1 + left_reserve);
-    let content_start = start_col + left_reserve;
-    let content_budget = width.saturating_sub(left_reserve + right_reserve);
+    .min(max_start);
 
-    let mut out = String::new();
-    if left_reserve > 0 {
-        out.push('…');
-    }
-    let mut col = 0usize;
-    let mut used = 0usize;
-    let mut cursor_out = left_reserve;
-    let mut cursor_placed = false;
-    for grapheme in text.graphemes(true) {
-        let cw = display_width(grapheme);
-        if col < content_start {
+    let render_window = |start_col: usize| -> (String, usize, bool) {
+        let has_left = start_col > 0;
+        let has_right = start_col + width < total;
+        let left_reserve = usize::from(has_left && width > 1);
+        let right_reserve = usize::from(has_right && width > 1 + left_reserve);
+        let content_start = start_col + left_reserve;
+        let content_budget = width.saturating_sub(left_reserve + right_reserve);
+
+        let mut out = String::new();
+        if left_reserve > 0 {
+            out.push('…');
+        }
+        let mut col = 0usize;
+        let mut used = 0usize;
+        let mut cursor_out = left_reserve;
+        let mut cursor_placed = false;
+        let mut cursor_rendered = clamped_cursor >= total;
+        for grapheme in text.graphemes(true) {
+            let cw = display_width(grapheme);
+            if col < content_start {
+                col += cw;
+                continue;
+            }
+            if !cursor_placed && (col >= clamped_cursor || clamped_cursor < col + cw) {
+                cursor_out = left_reserve + used;
+                cursor_placed = true;
+            }
+            if used + cw > content_budget {
+                break;
+            }
+            if col <= clamped_cursor && clamped_cursor < col + cw {
+                cursor_rendered = true;
+            }
+            out.push_str(grapheme);
             col += cw;
-            continue;
+            used += cw;
         }
-        if !cursor_placed && col >= clamped_cursor {
+        if !cursor_placed {
             cursor_out = left_reserve + used;
-            cursor_placed = true;
         }
-        if used + cw > content_budget {
-            break;
+        if right_reserve > 0 {
+            out.push('…');
         }
-        out.push_str(grapheme);
-        col += cw;
-        used += cw;
+        (out, cursor_out.min(width - 1), cursor_rendered)
+    };
+
+    let (mut out, mut cursor_out, mut cursor_rendered) = render_window(start_col);
+    if !cursor_rendered && clamped_cursor < total {
+        // Shift right so the grapheme under the cursor is rendered before any
+        // trailing ellipsis rather than being replaced by '…'.
+        while !cursor_rendered && start_col < max_start {
+            start_col += 1;
+            let (next_out, next_cursor, next_rendered) = render_window(start_col);
+            out = next_out;
+            cursor_out = next_cursor;
+            cursor_rendered = next_rendered;
+            if start_col > clamped_cursor {
+                break;
+            }
+        }
     }
-    if !cursor_placed {
-        cursor_out = left_reserve + used;
-    }
-    if right_reserve > 0 {
-        out.push('…');
-    }
-    (out, cursor_out.min(width - 1))
+    (out, cursor_out)
 }
 
 fn placeholder_line(text: &str, width: usize, theme: &Theme) -> Line<'static> {
@@ -605,8 +626,9 @@ mod tests {
         let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
         let input = format!("ab{family}e\u{0301}cd");
 
-        // content_start = 2 aligns with the start of the family emoji (width 2).
-        let (shown, cursor) = visible_input_window(&input, 5, 5);
+        // content_start = 2 aligns with the start of the family emoji (width 2),
+        // keeping the cursor on `é` visible inside the right ellipsis reserve.
+        let (shown, cursor) = visible_input_window(&input, 4, 5);
         assert!(shown.contains(family), "family emoji was sliced: {shown:?}");
         assert!(
             shown.contains("e\u{0301}"),
@@ -630,5 +652,47 @@ mod tests {
         assert!(tail.starts_with('…'), "{tail:?}");
         assert!(tail.ends_with("cd"), "{tail:?}");
         assert_eq!(tail_cursor, 3);
+    }
+
+    #[test]
+    fn visible_input_window_keeps_cursor_grapheme_unoccluded_for_all_positions() {
+        let grapheme_at_col = |s: &str, target: usize| -> Option<String> {
+            let mut col = 0usize;
+            for g in s.graphemes(true) {
+                let w = display_width(g);
+                if col <= target && target < col + w {
+                    return Some(g.to_string());
+                }
+                col += w;
+            }
+            None
+        };
+
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        let wide_input = format!("一{family}二三a四");
+        for (input, width) in [("abcdefghij", 5usize), (wide_input.as_str(), 5usize)] {
+            let total = display_width(input);
+            for cursor_col in 0..=total {
+                let (shown, cursor_out) = visible_input_window(input, cursor_col, width);
+                assert!(
+                    cursor_out < width,
+                    "cursor_out {cursor_out} >= width {width} for input={input:?} cursor={cursor_col}"
+                );
+                assert!(
+                    display_width(&shown) <= width,
+                    "display width {} > {width} for shown={shown:?} cursor={cursor_col}",
+                    display_width(&shown)
+                );
+                if cursor_col < total {
+                    let expected = grapheme_at_col(input, cursor_col).expect("expected grapheme");
+                    let actual = grapheme_at_col(&shown, cursor_out);
+                    assert_eq!(
+                        actual.as_deref(),
+                        Some(expected.as_str()),
+                        "cursor grapheme hidden or misaligned for input={input:?} cursor={cursor_col} shown={shown:?} cursor_out={cursor_out}"
+                    );
+                }
+            }
+        }
     }
 }

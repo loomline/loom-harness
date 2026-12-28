@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use loom_core::{
@@ -271,6 +271,9 @@ pub struct SessionOwnershipRegistry {
     /// Optional child `RuntimeShared` lookup table for parent-hosted child
     /// brokers that do not own a standalone `SessionRuntime`.
     child_shared: StdMutex<HashMap<String, Arc<RuntimeShared>>>,
+    /// Weak handles to each session's `ExtensionUiShared` so subscriber
+    /// pruning can refresh UI capabilities without acquiring `owners`.
+    ui_handles: StdMutex<HashMap<String, Weak<crate::extension_ui::ExtensionUiShared>>>,
     deleting_sessions: AsyncMutex<HashSet<String>>,
     subscribers: StdMutex<HashMap<String, HashMap<u64, SubscriberHandle>>>,
     next_subscriber_id: AtomicU64,
@@ -296,6 +299,7 @@ impl SessionOwnershipRegistry {
         Self {
             owners: AsyncMutex::new(HashMap::new()),
             child_shared: StdMutex::new(HashMap::new()),
+            ui_handles: StdMutex::new(HashMap::new()),
             deleting_sessions: AsyncMutex::new(HashSet::new()),
             subscribers: StdMutex::new(HashMap::new()),
             next_subscriber_id: AtomicU64::new(1),
@@ -482,6 +486,31 @@ impl SessionOwnershipRegistry {
             .is_some_and(|sub| !sub.close.is_cancelled() && !sub.outbound.is_closed())
     }
 
+    /// True when at least one subscriber other than `subscriber_id` is still
+    /// registered for `session_id`.
+    pub fn has_other_subscribers(&self, session_id: &str, subscriber_id: Option<u64>) -> bool {
+        let map = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(session_id)
+            .is_some_and(|subs| subs.keys().any(|&id| Some(id) != subscriber_id))
+    }
+
+    /// Registers a weak handle to `session_id`'s `ExtensionUiShared` so
+    /// subscriber pruning can refresh effective UI capabilities without
+    /// acquiring the `owners` lock.
+    pub(crate) fn register_ui_handle(
+        &self,
+        session_id: &str,
+        ui: Weak<crate::extension_ui::ExtensionUiShared>,
+    ) {
+        self.ui_handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id.to_string(), ui);
+    }
+
     /// Computes the union of `ClientUiCapabilities` across all currently live
     /// subscribers of `session_id`.
     pub fn effective_ui_capabilities(&self, session_id: &str) -> ClientUiCapabilities {
@@ -489,23 +518,17 @@ impl SessionOwnershipRegistry {
             .subscribers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut effective = ClientUiCapabilities::none();
-        if let Some(subs) = map.get(session_id) {
-            for sub in subs.values() {
-                if sub.close.is_cancelled() || sub.outbound.is_closed() {
-                    continue;
-                }
-                effective
-                    .slots
-                    .extend(sub.ui_capabilities.slots.iter().copied());
-                effective.modals |= sub.ui_capabilities.modals;
-                effective.rich_ui |= sub.ui_capabilities.rich_ui;
-                if sub.ui_capabilities.supports_resources() {
-                    effective.ui_resources = true;
-                }
-            }
+        effective_ui_capabilities_locked(&map, session_id)
+    }
+
+    /// Synchronizes `runtime`'s `ExtensionUiShared` capabilities with the
+    /// currently attached subscribers of `session_id` without acquiring the
+    /// `owners` lock.
+    pub fn sync_runtime_ui_capabilities_for(&self, session_id: &str, runtime: &SessionRuntime) {
+        if let Some(ui) = &runtime.extension_ui {
+            self.register_ui_handle(session_id, Arc::downgrade(ui));
+            ui.set_capabilities(self.effective_ui_capabilities(session_id));
         }
-        effective
     }
 
     /// Synchronizes the owning runtime's `ExtensionUiShared` capabilities with
@@ -514,9 +537,7 @@ impl SessionOwnershipRegistry {
         let Some(runtime) = self.get(session_id).await else {
             return;
         };
-        if let Some(ui) = &runtime.extension_ui {
-            ui.set_capabilities(self.effective_ui_capabilities(session_id));
-        }
+        self.sync_runtime_ui_capabilities_for(session_id, &runtime);
     }
 
     /// Detaches `subscriber_id` from `session_id` and returns how many
@@ -553,6 +574,11 @@ impl SessionOwnershipRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         map.remove(session_id);
+        drop(map);
+        self.ui_handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
     }
 
     /// Sends a transient (non-journaled) notification to every live subscriber
@@ -595,15 +621,38 @@ impl SessionOwnershipRegistry {
         if dead.is_empty() {
             return;
         }
+        let mut affected = HashSet::new();
         let mut map = self
             .subscribers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (session_id, id) in dead {
-            if let Some(subs) = map.get_mut(&session_id) {
-                subs.remove(&id);
+            if let Some(subs) = map.get_mut(&session_id)
+                && subs.remove(&id).is_some()
+            {
                 if subs.is_empty() {
                     map.remove(&session_id);
+                }
+                affected.insert(session_id);
+            }
+        }
+        if affected.is_empty() {
+            return;
+        }
+        // Refresh effective UI capabilities while holding `subscribers` so a
+        // concurrent attach cannot be overwritten by a stale snapshot, and
+        // without touching `owners` (callers may hold `runtime.shared.state`).
+        let mut ui_handles = self
+            .ui_handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for session_id in affected {
+            let effective = effective_ui_capabilities_locked(&map, &session_id);
+            if let Some(weak) = ui_handles.get(&session_id) {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_capabilities(effective);
+                } else {
+                    ui_handles.remove(&session_id);
                 }
             }
         }
@@ -712,6 +761,31 @@ impl SessionOwnershipRegistry {
         };
         self.deliver_durable_targets(targets, notification).await;
     }
+}
+
+/// Computes the union of `ClientUiCapabilities` across all live subscribers
+/// while the caller already holds the `subscribers` lock.
+fn effective_ui_capabilities_locked(
+    map: &HashMap<String, HashMap<u64, SubscriberHandle>>,
+    session_id: &str,
+) -> ClientUiCapabilities {
+    let mut effective = ClientUiCapabilities::none();
+    if let Some(subs) = map.get(session_id) {
+        for sub in subs.values() {
+            if sub.close.is_cancelled() || sub.outbound.is_closed() {
+                continue;
+            }
+            effective
+                .slots
+                .extend(sub.ui_capabilities.slots.iter().copied());
+            effective.modals |= sub.ui_capabilities.modals;
+            effective.rich_ui |= sub.ui_capabilities.rich_ui;
+            if sub.ui_capabilities.supports_resources() {
+                effective.ui_resources = true;
+            }
+        }
+    }
+    effective
 }
 
 /// Validates an optional optimistic-concurrency `expected_revision` against the

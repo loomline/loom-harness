@@ -491,3 +491,194 @@ impl AppState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{OpenedSession, RpcOutcome};
+    use loom_app_client::{
+        ServerCapabilities, SessionInfo, SessionLoadResult, SessionStatus, Snapshot,
+    };
+
+    fn pending_ui(session_id: &str, request_id: &str, title: &str) -> ExtensionUiShowParams {
+        ExtensionUiShowParams {
+            session_id: session_id.to_string(),
+            request_id: request_id.to_string(),
+            extension: "ext-test".to_string(),
+            generation: 1,
+            document: UiDocument {
+                title: Some(title.to_string()),
+                body: vec![UiNode::Text {
+                    text: "Pick one".to_string(),
+                    link: None,
+                }],
+            },
+        }
+    }
+
+    fn snapshot_with_pending_ui(
+        session_id: &str,
+        seq: u64,
+        pending: Vec<ExtensionUiShowParams>,
+    ) -> Snapshot {
+        Snapshot {
+            session_id: session_id.to_string(),
+            log_epoch: 1,
+            seq,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            info: SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: pending.len(),
+            pending_extension_ui: pending,
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+        }
+    }
+
+    fn base_state() -> AppState {
+        AppState::from_snapshot(&snapshot_with_pending_ui("session-1", 1, Vec::new()))
+            .with_workspace("/work")
+    }
+
+    #[test]
+    fn from_snapshot_seeds_pending_extension_ui_modal() {
+        let snap = snapshot_with_pending_ui(
+            "session-1",
+            1,
+            vec![pending_ui("session-1", "req-1", "Attach")],
+        );
+        let state = AppState::from_snapshot(&snap);
+        assert!(state.pending_extension_ui.contains_key("req-1"));
+        assert!(matches!(
+            state.modals.top(),
+            Some(Modal::ExtensionUi { request_id, .. }) if request_id == "req-1"
+        ));
+    }
+
+    #[test]
+    fn apply_opened_seeds_pending_extension_ui_and_propagates_file_search_cancel() {
+        let mut state = base_state();
+        state.composer.set_text("@foo");
+        let _ = state.sync_file_search();
+        let _ = state
+            .file_search
+            .on_tick(state.spinner_tick.wrapping_add(10));
+        let expected_id = state
+            .file_search
+            .active_search_id()
+            .expect("active search id")
+            .to_string();
+
+        let snap = snapshot_with_pending_ui(
+            "session-2",
+            2,
+            vec![pending_ui("session-2", "req-open", "Open")],
+        );
+        let effects = state.apply_rpc(RpcOutcome::Opened(Ok(OpenedSession {
+            session_id: "session-2".to_string(),
+            snapshot: Box::new(snap),
+            capabilities: ServerCapabilities::default(),
+            commands: Vec::new(),
+            command_diagnostics: Vec::new(),
+            models: Vec::new(),
+        })));
+        assert!(state.pending_extension_ui.contains_key("req-open"));
+        assert!(matches!(
+            state.modals.top(),
+            Some(Modal::ExtensionUi { request_id, .. }) if request_id == "req-open"
+        ));
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::FileSearchCancel { search_id } if search_id == &expected_id
+            )),
+            "expected FileSearchCancel effect, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn apply_reloaded_seeds_pending_extension_ui_and_propagates_file_search_cancel() {
+        let mut state = base_state();
+        state.composer.set_text("@bar");
+        let _ = state.sync_file_search();
+        let _ = state
+            .file_search
+            .on_tick(state.spinner_tick.wrapping_add(10));
+        let expected_id = state
+            .file_search
+            .active_search_id()
+            .expect("active search id")
+            .to_string();
+
+        let snap = snapshot_with_pending_ui(
+            "session-1",
+            5,
+            vec![pending_ui("session-1", "req-reload", "Reload")],
+        );
+        let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
+            snapshot: snap,
+        })));
+        assert!(state.pending_extension_ui.contains_key("req-reload"));
+        assert!(matches!(
+            state.modals.top(),
+            Some(Modal::ExtensionUi { request_id, .. }) if request_id == "req-reload"
+        ));
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::FileSearchCancel { search_id } if search_id == &expected_id
+            )),
+            "expected FileSearchCancel effect, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn apply_resync_seeds_pending_extension_ui_and_propagates_file_search_cancel() {
+        let mut state = base_state();
+        state.composer.set_text("@baz");
+        let _ = state.sync_file_search();
+        let _ = state
+            .file_search
+            .on_tick(state.spinner_tick.wrapping_add(10));
+        let expected_id = state
+            .file_search
+            .active_search_id()
+            .expect("active search id")
+            .to_string();
+
+        let snap = snapshot_with_pending_ui(
+            "session-1",
+            6,
+            vec![pending_ui("session-1", "req-resync", "Resync")],
+        );
+        let effects = state.apply_resync(&snap);
+        assert!(state.pending_extension_ui.contains_key("req-resync"));
+        assert!(matches!(
+            state.modals.top(),
+            Some(Modal::ExtensionUi { request_id, .. }) if request_id == "req-resync"
+        ));
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                Effect::FileSearchCancel { search_id } if search_id == &expected_id
+            )),
+            "expected FileSearchCancel effect, got {effects:?}"
+        );
+    }
+}

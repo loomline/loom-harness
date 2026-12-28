@@ -634,7 +634,7 @@ impl AppState {
     fn apply_opened(&mut self, opened: OpenedSession) -> Vec<Effect> {
         let snapshot = &opened.snapshot;
         let outgoing_session = self.session_id.clone();
-        let effects = self.cancel_pending_extension_ui(&outgoing_session);
+        let mut effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = opened.session_id;
         self.hydrate_ui_descriptor_maps(snapshot);
         self.set_themes(snapshot.themes.clone());
@@ -705,6 +705,9 @@ impl AppState {
         self.surface_resource_diagnostics(&opened.command_diagnostics, false);
         self.set_models(opened.models);
         self.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
+        for pending in &snapshot.pending_extension_ui {
+            effects.extend(self.apply_extension_ui_show(pending.clone()));
+        }
         self.notify_pending_interactions();
         effects
     }
@@ -809,7 +812,7 @@ impl AppState {
         self.reconcile_interaction_queue(snapshot);
         for pending in &snapshot.pending_extension_ui {
             if !self.pending_extension_ui.contains_key(&pending.request_id) {
-                let _ = self.apply_extension_ui_show(pending.clone());
+                effects.extend(self.apply_extension_ui_show(pending.clone()));
             }
         }
         self.notify_pending_interactions();
@@ -883,6 +886,9 @@ impl AppState {
         self.interaction_queue.clear();
         self.connection_lost = false;
         self.seed_child_approvals_from_snapshot(&snapshot.pending_interactions);
+        for pending in &snapshot.pending_extension_ui {
+            effects.extend(self.apply_extension_ui_show(pending.clone()));
+        }
         self.notify_pending_interactions();
         if self.method_supported(methods::COMMAND_LIST) {
             effects.push(Effect::RefreshCommands);

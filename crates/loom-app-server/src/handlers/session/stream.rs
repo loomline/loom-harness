@@ -50,7 +50,9 @@ async fn try_load(
             .await;
         // Register the subscriber before building the snapshot so the first
         // snapshot served to a UI-capable client reflects its UI capabilities.
-        state.ensure_subscribed(&params.session_id).await;
+        // Use the runtime directly to avoid acquiring `ownership.owners` while
+        // holding `runtime.shared.state`.
+        state.ensure_subscribed_for_runtime(&runtime).await;
         runtime
             .snapshot_locked(&mut runtime_state)
             .map_err(map_session_error)?
@@ -156,13 +158,23 @@ async fn try_subscribe(
         .await;
     // Register the subscriber before building the snapshot so the first
     // snapshot served to a UI-capable client reflects its UI capabilities.
-    state.ensure_subscribed(&session_id).await;
+    // Use the runtime directly to avoid acquiring `ownership.owners` while
+    // holding `runtime.shared.state`.
+    state.ensure_subscribed_for_runtime(&runtime).await;
     let snapshot = runtime
         .snapshot_locked(&mut runtime_state)
         .map_err(map_session_error)?;
     let replay = replay_events(&runtime_state, log_epoch, after_seq);
-    let replayed = replay.is_some();
-    let replay_params = replay.unwrap_or_default();
+    let mut replayed = replay.is_some();
+    let mut replay_params = replay.unwrap_or_default();
+    if replayed && 1 + replay_params.len() > state.outbound.capacity() {
+        // When the subscribe response plus replay tail cannot fit synchronously
+        // in the outbound channel, fall back to a snapshot-only response so
+        // live events emitted after dropping locks cannot interleave ahead of
+        // the replay tail.
+        replayed = false;
+        replay_params.clear();
+    }
     let response_value = serde_json::to_value(SessionSubscribeResult { snapshot, replayed })
         .map_err(|error| {
             internal_error(format!("failed to serialize subscribe result: {error}"))
@@ -215,21 +227,19 @@ pub(in crate::handlers) async fn unsubscribe(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionUnsubscribeParams = parse_params(request)?;
-    let has_other_subscribers = {
-        let is_sub = state
+    let (had_sub, has_other_subscribers) = {
+        let sub_id = state
             .subscriptions
             .lock()
             .await
-            .contains_key(&params.session_id);
-        let count = state.ownership.subscriber_count(&params.session_id);
-        if is_sub { count > 1 } else { count > 0 }
+            .get(&params.session_id)
+            .copied();
+        let has_others = state
+            .ownership
+            .has_other_subscribers(&params.session_id, sub_id);
+        (sub_id.is_some(), has_others)
     };
     if has_other_subscribers {
-        let had_sub = state
-            .subscriptions
-            .lock()
-            .await
-            .contains_key(&params.session_id);
         state.detach_subscriber(&params.session_id).await;
         return to_value(SessionUnsubscribeResult {
             session_id: params.session_id,

@@ -516,6 +516,7 @@ impl Transcript {
         if rows == 0 {
             return;
         }
+        self.pending_scroll = None;
         let max_top = self.viewport.total.saturating_sub(self.viewport.height);
         if self.follow {
             self.follow = false;
@@ -530,6 +531,7 @@ impl Transcript {
         if rows == 0 || self.follow {
             return;
         }
+        self.pending_scroll = None;
         let max_top = self.viewport.total.saturating_sub(self.viewport.height);
         let next = self.top.saturating_add(rows);
         if next >= max_top {
@@ -544,6 +546,7 @@ impl Transcript {
     /// Scroll to the top of the document and leave follow mode.
     pub fn scroll_top(&mut self) {
         self.follow = false;
+        self.pending_scroll = None;
         self.top = 0;
     }
 
