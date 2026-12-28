@@ -21,7 +21,18 @@ const WIDE_MIN_HEIGHT: u16 = 18;
 const SIDE_BY_SIDE_MIN_WIDTH: usize = 68;
 const CARD_MAX_WIDTH: usize = 68;
 
-/// Compose the welcome region lines fitted into `area`.
+/// Whether `state` has no conversation cells yet (startup notices do not count
+/// as conversation content, so resource warnings never hide the welcome view).
+pub(crate) fn should_show_welcome(state: &crate::app::AppState) -> bool {
+    state.welcome.is_some()
+        && !state
+            .transcript
+            .cells()
+            .iter()
+            .any(|cell| !matches!(cell.kind, crate::transcript::CellKind::Notice { .. }))
+}
+
+/// Compose the welcome region lines fitted into `area`, vertically centered.
 pub(crate) fn compose_welcome(
     spec: &WelcomeSpec,
     area: Rect,
@@ -34,12 +45,7 @@ pub(crate) fn compose_welcome(
     let width = area.width as usize;
     let height = area.height as usize;
 
-    let content = if area.width >= WIDE_MIN_WIDTH && area.height >= WIDE_MIN_HEIGHT {
-        build_wide_lines(spec, width, theme, use_color)
-    } else {
-        build_compact_lines(spec, width, theme)
-    };
-
+    let content = compose_welcome_block(spec, width, height, theme, use_color);
     let visible = if content.len() > height {
         content[..height].to_vec()
     } else {
@@ -52,6 +58,29 @@ pub(crate) fn compose_welcome(
     }
     out.extend(visible);
     out
+}
+
+/// Compose the welcome block without vertical centering padding (for inline mode).
+pub(crate) fn compose_welcome_block(
+    spec: &WelcomeSpec,
+    width: usize,
+    height: usize,
+    theme: &Theme,
+    use_color: bool,
+) -> Vec<Line<'static>> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let content = if width as u16 >= WIDE_MIN_WIDTH && height as u16 >= WIDE_MIN_HEIGHT {
+        build_wide_lines(spec, width, theme, use_color)
+    } else {
+        build_compact_lines(spec, width, theme)
+    };
+    if content.len() > height {
+        content[..height].to_vec()
+    } else {
+        content
+    }
 }
 
 /// Detect whether color logo rendering should be enabled for the current process.
@@ -397,5 +426,73 @@ mod tests {
         assert!(text.contains("◆ sample"));
         assert!(text.contains("Type /setup to configure"));
         assert!(!text.contains("Workspace"));
+    }
+
+    #[test]
+    fn welcome_stays_visible_with_startup_notice_in_inline_and_fullscreen() {
+        use loom_app_client::{Message, Snapshot, SnapshotMessage};
+
+        let snapshot = Snapshot {
+            session_id: "welcome-test".to_string(),
+            log_epoch: 1,
+            seq: 1,
+            commit_seq: Default::default(),
+            writer_epoch: 0,
+            branch_id: None,
+            head: None,
+            status: loom_app_client::SessionStatus::Idle,
+            pause_reason: None,
+            resumable: false,
+            subsession: None,
+            subsessions: Vec::new(),
+            active_turn: None,
+            active_work: None,
+            info: loom_app_client::SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            pending_ui_prompt_count: 0,
+            usage: None,
+            extension_states: Vec::new(),
+            ui_descriptors: Vec::new(),
+            ui_render_descriptors: Vec::new(),
+            ui_resources: Vec::new(),
+            themes: Vec::new(),
+        };
+        let mut state = crate::app::AppState::from_snapshot(&snapshot);
+        state.set_welcome(Some(sample_spec()));
+        state.transcript.push_notice(
+            "resource warning: big skill",
+            crate::transcript::NoticeLevel::Warning,
+        );
+        assert!(should_show_welcome(&state));
+
+        let inline =
+            crate::view::inline::compose_inline_live(&mut state, 0, false, 90, 30, &Theme::dark());
+        let mut rendered = String::new();
+        for y in 0..inline.buffer.area.height {
+            for x in 0..inline.buffer.area.width {
+                rendered.push_str(inline.buffer[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        assert!(rendered.contains("sample-app  v0.1.0"));
+        assert!(rendered.contains("Workspace"));
+        assert!(rendered.contains("resource warning: big skill"));
+
+        let scene =
+            crate::view::scene::compose(&mut state, Rect::new(0, 0, 90, 30), &Theme::dark());
+        assert!(scene.welcome.is_some());
+
+        let with_user = Snapshot {
+            messages: vec![SnapshotMessage {
+                entry_id: None,
+                message: Message::user("hello"),
+            }],
+            ..snapshot
+        };
+        let mut started = crate::app::AppState::from_snapshot(&with_user);
+        started.set_welcome(Some(sample_spec()));
+        assert!(!should_show_welcome(&started));
     }
 }

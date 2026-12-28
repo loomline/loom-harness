@@ -350,14 +350,35 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         );
         empty_transcript_scene(transcript_area, state)
     };
-    let welcome = if transcript_area.height > 0 && transcript.total_rows == 0 {
+    let welcome = if transcript_area.height > 0 && super::welcome::should_show_welcome(state) {
         state.welcome.as_ref().map(|spec| {
-            let lines = super::welcome::compose_welcome(
+            let notice_reserve = if transcript.rows.is_empty() {
+                0
+            } else {
+                (transcript.rows.len() + 1).min(transcript_area.height as usize / 3)
+            };
+            let welcome_area = Rect::new(
+                transcript_area.x,
+                transcript_area.y,
+                transcript_area.width,
+                transcript_area.height.saturating_sub(notice_reserve as u16),
+            );
+            let mut lines = super::welcome::compose_welcome(
                 spec,
-                transcript_area,
+                welcome_area,
                 theme,
                 super::welcome::env_allows_color(),
             );
+            // Keep any startup resource warnings visible beneath the welcome block.
+            if !transcript.rows.is_empty() && lines.len() < transcript_area.height as usize {
+                lines.push(Line::default());
+                for row in &transcript.rows {
+                    if lines.len() >= transcript_area.height as usize {
+                        break;
+                    }
+                    lines.push(row.line.clone());
+                }
+            }
             SceneRegion {
                 area: transcript_area,
                 lines,

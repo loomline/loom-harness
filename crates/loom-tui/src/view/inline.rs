@@ -137,6 +137,29 @@ pub(crate) fn compose_inline_live(
         0
     };
 
+    let show_welcome = super::welcome::should_show_welcome(state);
+    let welcome_lines = if show_welcome {
+        state
+            .welcome
+            .as_ref()
+            .map(|spec| {
+                super::welcome::compose_welcome_block(
+                    spec,
+                    main_shape.width as usize,
+                    max_height as usize,
+                    theme,
+                    super::welcome::env_allows_color(),
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let welcome_rows = if welcome_lines.is_empty() {
+        0
+    } else {
+        welcome_lines.len() + usize::from(total > 0)
+    };
     let mut live_height = max_height;
     for _ in 0..4 {
         let content_top = descriptor_rows.min(live_height);
@@ -157,7 +180,10 @@ pub(crate) fn compose_inline_live(
         } else {
             live_height.saturating_sub(layout.transcript.height)
         };
-        let mut wanted_transcript = total.max(side_total).min(max_height as usize) as u16;
+        let mut wanted_transcript = total
+            .saturating_add(welcome_rows)
+            .max(side_total)
+            .min(max_height as usize) as u16;
         if palette_active {
             wanted_transcript = wanted_transcript.max(palette_height);
         }
@@ -270,11 +296,25 @@ pub(crate) fn compose_inline_live(
             .style(theme.base)
             .render(rect, &mut buffer);
     }
-    if !rows.is_empty() {
-        let lines: Vec<Line<'static>> = rows.into_iter().map(|row| row.line).collect();
-        Paragraph::new(lines)
-            .style(theme.base)
-            .render(main_area, &mut buffer);
+    if main_area.height > 0 {
+        let mut combined: Vec<Line<'static>> = Vec::new();
+        if !welcome_lines.is_empty() {
+            combined.extend(welcome_lines);
+            if !rows.is_empty() && combined.len() < main_area.height as usize {
+                combined.push(Line::default());
+            }
+        }
+        for row in rows {
+            if combined.len() >= main_area.height as usize {
+                break;
+            }
+            combined.push(row.line);
+        }
+        if !combined.is_empty() {
+            Paragraph::new(combined)
+                .style(theme.base)
+                .render(main_area, &mut buffer);
+        }
     }
     if let Some(panel) = side_panel {
         Paragraph::new(panel.separator.lines)
