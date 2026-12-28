@@ -120,6 +120,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
             ui_rich_documents: true,
             ui_resources: true,
             permission_modes: Vec::new(),
+            permission_mode_descriptors: Vec::new(),
         },
         workspace: Some(WorkspaceInfo {
             root: "/workspace".to_string(),

@@ -185,6 +185,9 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   `SessionModelSwitchHandle` / reload path, and wire projector anchor + `max_tokens`
   into manual `ops.rs::compact_with_options_and_cancel`.
 
+- **Trust normalization, validate-before-persist & live sync `[hits: 1]`**:
+  `ProjectTrustStore` resolves deepest existing ancestor + lexically normalizes `..` before `ancestors()` walks; `/trust` validates/applies live config before writing `trust.json`; `apply_runtime_config` applies MCP trust before one `rebuild_agent()` and appends `ModelChange` last; live trust toggles refresh `SubagentContext.mcp_servers_snapshot`; `/setup` propagates load errors and checks `explicit_api_key_store` so `ChainedApiKeyStore` never misclassifies `credentials.toml` as env vars.
+
 ## Feature Gates & Build Hygiene
 
 - **Feature matrix, file-size & test naming `[hits: 2]`**:
