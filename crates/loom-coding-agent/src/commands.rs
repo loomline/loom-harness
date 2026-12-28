@@ -44,6 +44,10 @@ pub(crate) const COMPACT_DESCRIPTION: &str = "Compact the conversation context";
 pub(crate) const THINKING_DESCRIPTION: &str = "Show or set the thinking level";
 pub(crate) const COST_DESCRIPTION: &str = "Show token usage and estimated cost";
 pub(crate) const ATTACH_DESCRIPTION: &str = "Attach a file path to the next prompt";
+pub(crate) const SHELL_DESCRIPTION: &str =
+    "Run a local shell command and record its output in session context";
+pub(crate) const SHELL_LOCAL_DESCRIPTION: &str =
+    "Run a local shell command and display output without adding it to context";
 
 struct CodingCommand {
     name: &'static str,
@@ -254,6 +258,22 @@ fn coding_commands() -> Vec<CodingCommand> {
             hint: Some("<path>"),
             output_action: CommandOutputAction::Display,
             action: action(CommandActionKind::Attach),
+        },
+        CodingCommand {
+            name: "shell",
+            description: SHELL_DESCRIPTION,
+            kind: CommandKind::Builtin,
+            hint: Some("<command>"),
+            output_action: CommandOutputAction::Display,
+            action: None,
+        },
+        CodingCommand {
+            name: "shell-local",
+            description: SHELL_LOCAL_DESCRIPTION,
+            kind: CommandKind::Builtin,
+            hint: Some("<command>"),
+            output_action: CommandOutputAction::Display,
+            action: None,
         },
     ]
 }

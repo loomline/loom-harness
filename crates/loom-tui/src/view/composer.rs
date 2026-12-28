@@ -11,10 +11,26 @@ use crate::width::truncate_with_ellipsis;
 
 use super::format::sanitize_inline;
 
-/// Resolve composer border style and optional risk label from the active
-/// permission mode descriptor. Domain-agnostic: only inspects
-/// `PermissionModeRisk` advertised by the host.
+/// Resolve composer border style and optional label from an active host input
+/// prefix or the active permission mode descriptor. Domain-agnostic: only
+/// inspects host-registered `InputPrefixSpec` entries and `PermissionModeRisk`.
 pub(crate) fn composer_border(state: &AppState, theme: &Theme) -> (Style, Option<Line<'static>>) {
+    let display = state.composer.display_text();
+    if let Some((spec, rest)) =
+        crate::input_prefix::match_input_prefix(&state.input_prefixes, &display)
+        && !rest.trim().is_empty()
+    {
+        let label = sanitize_inline(&spec.label);
+        let style = if spec.accent {
+            theme.accent
+        } else {
+            theme.border
+        };
+        let title_style = if spec.accent { theme.accent } else { theme.dim };
+        let title = (!label.trim().is_empty())
+            .then(|| Line::from(Span::styled(format!(" {label} "), title_style)));
+        return (style, title);
+    }
     let Some(mode) = state.info.permission_mode.as_deref() else {
         return (theme.border, None);
     };

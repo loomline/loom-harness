@@ -26,6 +26,7 @@ use crate::error::TuiError;
 use crate::frame::FrameCoalescer;
 use crate::input::{KeyStroke, TermInput, convert_event};
 use crate::mouse::MouseSettings;
+use crate::paste_burst::{PasteBurst, PasteBurstAction};
 use crate::term::{TerminalMode, TerminalSession};
 use crate::theme::Theme;
 
@@ -278,6 +279,7 @@ pub(crate) async fn run_shell_loop(
         unsubscribe_tasks: JoinSet::new(),
         coalescer: FrameCoalescer::new(FRAME_INTERVAL),
         inline_resize: InlineResizeDebounce::default(),
+        paste_burst: PasteBurst::new(),
         start: Instant::now(),
         pending_opens: 0,
         pending_unsubscribes: 0,
@@ -370,6 +372,7 @@ pub(super) struct Runner<'a> {
     pub(super) unsubscribe_tasks: JoinSet<()>,
     pub(super) coalescer: FrameCoalescer,
     pub(super) inline_resize: InlineResizeDebounce,
+    pub(super) paste_burst: PasteBurst,
     pub(super) start: Instant,
     pub(super) pending_opens: usize,
     pub(super) pending_unsubscribes: usize,
@@ -397,6 +400,10 @@ impl Runner<'_> {
             });
             let resize_target = self.inline_resize.next_deadline().map(|deadline| {
                 let remaining = deadline.saturating_sub(now);
+                tokio::time::Instant::now() + remaining
+            });
+            let paste_target = self.paste_burst.next_deadline().map(|deadline| {
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 tokio::time::Instant::now() + remaining
             });
 
@@ -448,6 +455,10 @@ impl Runner<'_> {
                     if self.inline_resize.take_due(elapsed) {
                         self.coalescer.request_immediate(elapsed);
                     }
+                }
+                _ = wait_for_frame(paste_target) => {
+                    self.flush_due_paste_burst()?;
+                    self.coalescer.request_immediate(self.start.elapsed());
                 }
                 _ = ticker.tick() => self.handle_tick()?,
             }
@@ -530,8 +541,12 @@ impl Runner<'_> {
             }
             TermInput::FocusGained => self.apply_term_all(TermInput::FocusGained),
             TermInput::FocusLost => self.apply_term_all(TermInput::FocusLost),
-            TermInput::Paste(text) => self.apply_term_active(TermInput::Paste(text)),
+            TermInput::Paste(text) => {
+                self.flush_pending_paste_burst()?;
+                self.apply_term_active(TermInput::Paste(text))
+            }
             TermInput::Mouse(mouse) => {
+                self.flush_pending_paste_burst()?;
                 if mouse.action == crate::input::MouseAction::Down(crate::input::MouseButton::Left)
                     && let Some(tab) = self.shell.active_tab()
                     && tab.state.modals.is_empty()
@@ -576,6 +591,7 @@ impl Runner<'_> {
 
     fn handle_key(&mut self, key: KeyStroke) -> Result<(), TuiError> {
         if self.shell.tabs.is_empty() {
+            let _ = self.paste_burst.flush();
             if zero_tab_draining_key_requests_exit(key) {
                 self.quit_requested = true;
             }
@@ -585,6 +601,18 @@ impl Runner<'_> {
             .shell
             .active_tab()
             .and_then(|tab| tab.state.shell_tab_action(key));
+        if matches!(
+            action,
+            Some(
+                Action::NewTab
+                    | Action::CloseTab
+                    | Action::NextTab
+                    | Action::PreviousTab
+                    | Action::SelectTab(_)
+            )
+        ) {
+            self.flush_pending_paste_burst()?;
+        }
         match action {
             Some(Action::NewTab) => {
                 let Some(tab) = self.shell.active_tab() else {
@@ -609,13 +637,68 @@ impl Runner<'_> {
                 self.shell.set_active(index);
             }
             _ => {
-                let Some(tab) = self.shell.active_tab_mut() else {
-                    return Ok(());
-                };
-                let tab_id = tab.id;
-                let effects = tab.state.handle_term(TermInput::Key(key));
-                self.dispatch_effects(tab_id, effects)?;
+                let use_paste_burst = self.shell.active_tab().is_some_and(|tab| {
+                    tab.state.modals.is_empty()
+                        && !tab.state.search.is_active()
+                        && !tab.state.history_search.is_active()
+                        && !tab.state.agent_strip.focused
+                        && !(tab.state.vim.enabled()
+                            && tab.state.vim.mode() != crate::vim::VimMode::Insert)
+                });
+                if !use_paste_burst {
+                    self.flush_pending_paste_burst()?;
+                    return self.dispatch_active_key(key);
+                }
+                let action = self.paste_burst.on_key(key, Instant::now());
+                self.apply_paste_burst_action(action)?;
             }
+        }
+        Ok(())
+    }
+
+    fn dispatch_active_key(&mut self, key: KeyStroke) -> Result<(), TuiError> {
+        let Some(tab) = self.shell.active_tab_mut() else {
+            return Ok(());
+        };
+        let tab_id = tab.id;
+        let effects = tab.state.handle_term(TermInput::Key(key));
+        self.dispatch_effects(tab_id, effects)
+    }
+
+    fn apply_paste_burst_action(&mut self, action: PasteBurstAction) -> Result<(), TuiError> {
+        match action {
+            PasteBurstAction::Buffered => Ok(()),
+            PasteBurstAction::PassThrough(key) => self.dispatch_active_key(key),
+            PasteBurstAction::FlushPaste(text) => self.apply_term_active(TermInput::Paste(text)),
+            PasteBurstAction::FlushKeys(keys) => {
+                for key in keys {
+                    self.dispatch_active_key(key)?;
+                }
+                Ok(())
+            }
+            PasteBurstAction::FlushPasteThenKey(text, key) => {
+                self.apply_term_active(TermInput::Paste(text))?;
+                self.dispatch_active_key(key)
+            }
+            PasteBurstAction::FlushKeysThenKey(keys, key) => {
+                for buffered in keys {
+                    self.dispatch_active_key(buffered)?;
+                }
+                self.dispatch_active_key(key)
+            }
+        }
+    }
+
+    fn flush_due_paste_burst(&mut self) -> Result<(), TuiError> {
+        if let Some(action) = self.paste_burst.on_tick(Instant::now()) {
+            self.apply_paste_burst_action(action)?;
+        }
+        Ok(())
+    }
+
+    fn flush_pending_paste_burst(&mut self) -> Result<(), TuiError> {
+        if let Some(action) = self.paste_burst.flush() {
+            self.apply_paste_burst_action(action)?;
         }
         Ok(())
     }
@@ -637,6 +720,7 @@ impl Runner<'_> {
     }
 
     fn handle_tick(&mut self) -> Result<(), TuiError> {
+        self.flush_due_paste_burst()?;
         let mut batches = Vec::new();
         let mut vim_flushed = false;
         let mut reveal_advanced = false;

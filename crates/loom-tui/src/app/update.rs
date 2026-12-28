@@ -660,28 +660,15 @@ impl AppState {
                 Vec::new()
             }
             RpcOutcome::FileSearchCancelled { .. } => Vec::new(),
+            RpcOutcome::StatusHint(hint) => {
+                self.status_hint = Some(hint);
+                Vec::new()
+            }
             RpcOutcome::Error { context, error } => {
                 self.report_error(context, &error);
                 Vec::new()
             }
         }
-    }
-
-    fn handle_paste(&mut self, text: &str) -> Vec<Effect> {
-        self.disarm_quit();
-        self.status_hint = None;
-        if let Some(modal) = self.modals.top_mut() {
-            modal.handle_paste(text);
-            return Vec::new();
-        }
-        if self.search.is_active() {
-            return self.search_push_str(text);
-        }
-        self.vim.prepare_paste(self.composer.editor_mut());
-        self.composer.insert_str(text);
-        self.vim.note_paste(self.composer.editor_mut(), text);
-        self.sync_palette();
-        self.sync_mentions()
     }
 
     fn set_context(&mut self, context: Option<ContextUsage>) {

@@ -14,6 +14,7 @@ mod hooks;
 mod pinned_store;
 mod rebuild;
 pub(crate) mod setup_command;
+mod shell_command;
 mod skills_command;
 mod skills_watcher;
 mod state;

@@ -1,5 +1,6 @@
 //! Async runner wiring [`AppState`], the app client, and the terminal session.
 
+mod clipboard_attach;
 mod effects;
 mod reconnect;
 mod shell;
@@ -102,7 +103,7 @@ impl PartialEq for WelcomeBuilder {
 impl Eq for WelcomeBuilder {}
 
 /// Options for one interactive TUI run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct RunOptions {
     /// Optional workspace root shown by the UI.
     pub workspace: Option<String>,
@@ -144,7 +145,75 @@ pub struct RunOptions {
     /// Slash commands dispatched once sequentially after the initial session
     /// opens on the active tab.
     pub initial_commands: Vec<String>,
+    /// Optional persistent prompt history storage (`None` disables persistence).
+    pub history_store: Option<Arc<dyn crate::app::PromptHistoryStore>>,
+    /// Optional clipboard image provider (`None` disables `Ctrl+V` image paste).
+    pub clipboard_provider: Option<Arc<dyn crate::clipboard::ClipboardProvider>>,
+    /// Host-registered composer input prefixes routed to server commands.
+    pub input_prefixes: Vec<crate::input_prefix::InputPrefixSpec>,
 }
+
+impl std::fmt::Debug for RunOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunOptions")
+            .field("workspace", &self.workspace)
+            .field("theme_mode", &self.theme_mode)
+            .field("theme_name", &self.theme_name)
+            .field("start", &self.start)
+            .field("model_override", &self.model_override)
+            .field("terminal_mode", &self.terminal_mode)
+            .field("notifications", &self.notifications)
+            .field("keymap", &self.keymap)
+            .field("vim", &self.vim)
+            .field("mouse", &self.mouse)
+            .field("show_session_id", &self.show_session_id)
+            .field("tool_renderers", &self.tool_renderers)
+            .field("item_renderers", &self.item_renderers)
+            .field("markdown_transforms", &self.markdown_transforms)
+            .field("welcome", &self.welcome)
+            .field("welcome_builder", &self.welcome_builder)
+            .field("initial_commands", &self.initial_commands)
+            .field("history_store", &self.history_store.is_some())
+            .field("clipboard_provider", &self.clipboard_provider.is_some())
+            .field("input_prefixes", &self.input_prefixes)
+            .finish()
+    }
+}
+
+impl PartialEq for RunOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.workspace == other.workspace
+            && self.theme_mode == other.theme_mode
+            && self.theme_name == other.theme_name
+            && self.start == other.start
+            && self.model_override == other.model_override
+            && self.terminal_mode == other.terminal_mode
+            && self.notifications == other.notifications
+            && self.keymap == other.keymap
+            && self.vim == other.vim
+            && self.mouse == other.mouse
+            && self.show_session_id == other.show_session_id
+            && self.tool_renderers == other.tool_renderers
+            && self.item_renderers == other.item_renderers
+            && self.markdown_transforms == other.markdown_transforms
+            && self.welcome == other.welcome
+            && self.welcome_builder == other.welcome_builder
+            && self.initial_commands == other.initial_commands
+            && match (&self.history_store, &other.history_store) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+            && match (&self.clipboard_provider, &other.clipboard_provider) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.input_prefixes == other.input_prefixes
+    }
+}
+
+impl Eq for RunOptions {}
 
 impl RunOptions {
     /// Create options with automatic theme detection, no workspace label, and
@@ -168,6 +237,9 @@ impl RunOptions {
             welcome: None,
             welcome_builder: None,
             initial_commands: Vec::new(),
+            history_store: None,
+            clipboard_provider: Some(Arc::new(crate::clipboard::SystemClipboardProvider)),
+            input_prefixes: Vec::new(),
         }
     }
 
@@ -271,6 +343,42 @@ impl RunOptions {
         S: Into<String>,
     {
         self.initial_commands = commands.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Configure a persistent prompt history store.
+    pub fn with_history_store(mut self, store: Arc<dyn crate::app::PromptHistoryStore>) -> Self {
+        self.history_store = Some(store);
+        self
+    }
+
+    /// Disable persistent prompt history storage.
+    pub fn without_history_store(mut self) -> Self {
+        self.history_store = None;
+        self
+    }
+
+    /// Replace or disable (`None`) the clipboard image provider used by `Ctrl+V`.
+    pub fn with_clipboard_provider(
+        mut self,
+        provider: Option<Arc<dyn crate::clipboard::ClipboardProvider>>,
+    ) -> Self {
+        self.clipboard_provider = provider;
+        self
+    }
+
+    /// Register one host input prefix routed to a server command.
+    pub fn with_input_prefix(mut self, prefix: crate::input_prefix::InputPrefixSpec) -> Self {
+        self.input_prefixes.push(prefix);
+        self
+    }
+
+    /// Replace the registered host input prefixes.
+    pub fn with_input_prefixes<I>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = crate::input_prefix::InputPrefixSpec>,
+    {
+        self.input_prefixes = prefixes.into_iter().collect();
         self
     }
 }
@@ -382,6 +490,14 @@ pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
     state.set_theme_name(options.theme_name.clone());
     state.set_welcome(options.welcome.clone());
     state.set_welcome_builder(options.welcome_builder.clone());
+    state.input_prefixes = options.input_prefixes.clone();
+    if let Some(store) = &options.history_store {
+        for entry in store.load() {
+            if !entry.trim().is_empty() {
+                state.composer.push_history(&entry);
+            }
+        }
+    }
 }
 
 /// Whether an initial model override request should be sent.

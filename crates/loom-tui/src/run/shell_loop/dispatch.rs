@@ -341,6 +341,86 @@ impl Runner<'_> {
                     self.shell.tabs[index].copy_requests.push_back(text);
                     self.coalescer.request_immediate(self.start.elapsed());
                 }
+                Effect::PasteClipboardImage => {
+                    let connection_id = self.shell.tabs[index].connection_id.clone();
+                    let session_id = self.shell.tabs[index].state.session_id.clone();
+                    let Some(provider) = self.options.clipboard_provider.clone() else {
+                        self.shell.tabs[index].state.status_hint =
+                            Some("clipboard image paste is disabled".to_string());
+                        self.coalescer.request_immediate(self.start.elapsed());
+                        continue;
+                    };
+                    if let Some(error) = self.shell.tab_effect_error(tab_id, &connection_id) {
+                        let outcome = RpcOutcome::Attachment {
+                            name: "clipboard.png".to_string(),
+                            result: Err(error),
+                        };
+                        self.outcome_tx
+                            .send(OutcomeEnvelope {
+                                tab_id,
+                                connection_id,
+                                read_only_open: false,
+                                outcome,
+                            })
+                            .map_err(|_| TuiError::terminal("effect worker stopped"))?;
+                        continue;
+                    }
+                    let client = self.shell.connection_client(&connection_id);
+                    let tx = self.outcome_tx.clone();
+                    self.search_tasks.spawn(async move {
+                        let outcome = match client {
+                            Some(client) => {
+                                crate::run::clipboard_attach::attach_clipboard_image(
+                                    &client,
+                                    &session_id,
+                                    provider,
+                                )
+                                .await
+                            }
+                            None => RpcOutcome::Attachment {
+                                name: "clipboard.png".to_string(),
+                                result: Err(ClientError::Protocol(format!(
+                                    "connection unavailable: {connection_id}"
+                                ))),
+                            },
+                        };
+                        let _ = tx.send(OutcomeEnvelope {
+                            tab_id,
+                            connection_id,
+                            read_only_open: false,
+                            outcome,
+                        });
+                    });
+                }
+                Effect::Prompt {
+                    prompt_id,
+                    content,
+                    behavior,
+                } => {
+                    if let Some(store) = &self.options.history_store {
+                        let mut text = String::new();
+                        for block in &content {
+                            if let loom_protocol::PromptContent::Text { text: part } = block {
+                                text.push_str(part);
+                            }
+                        }
+                        if !text.trim().is_empty() {
+                            store.append(&text);
+                        }
+                    }
+                    let connection_id = self.shell.tabs[index].connection_id.clone();
+                    let session_id = self.shell.tabs[index].state.session_id.clone();
+                    self.send_effect(
+                        tab_id,
+                        connection_id,
+                        session_id,
+                        Effect::Prompt {
+                            prompt_id,
+                            content,
+                            behavior,
+                        },
+                    )?;
+                }
                 other => {
                     let connection_id = self.shell.tabs[index].connection_id.clone();
                     let session_id = self.shell.tabs[index].state.session_id.clone();

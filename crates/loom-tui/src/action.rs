@@ -34,6 +34,12 @@ pub enum Action {
     HistoryPrev,
     /// Recall the next composer history entry.
     HistoryNext,
+    /// Open incremental reverse prompt-history search.
+    HistorySearch,
+    /// Remove the last pending attachment chip without clearing the draft.
+    RemoveLastAttachment,
+    /// Read an image from the clipboard and attach it to the next prompt.
+    PasteClipboardImage,
     /// Complete the current token or path.
     Complete,
     /// Toggle tool output visibility.
@@ -139,6 +145,9 @@ impl Action {
         Self::ScrollBottom,
         Self::HistoryPrev,
         Self::HistoryNext,
+        Self::HistorySearch,
+        Self::RemoveLastAttachment,
+        Self::PasteClipboardImage,
         Self::Complete,
         Self::ToggleTools,
         Self::ToggleFocusedCell,
@@ -198,6 +207,9 @@ impl Action {
             Self::ScrollBottom => "scroll_bottom",
             Self::HistoryPrev => "history_prev",
             Self::HistoryNext => "history_next",
+            Self::HistorySearch => "history_search",
+            Self::RemoveLastAttachment => "remove_last_attachment",
+            Self::PasteClipboardImage => "paste_clipboard_image",
             Self::Complete => "complete",
             Self::ToggleTools => "toggle_tools",
             Self::ToggleFocusedCell => "toggle_focused_cell",

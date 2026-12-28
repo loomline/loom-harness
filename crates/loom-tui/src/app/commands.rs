@@ -131,6 +131,22 @@ impl AppState {
             return effects;
         }
 
+        if self.attachments.is_empty()
+            && let Some((spec, rest)) =
+                crate::input_prefix::match_input_prefix(&self.input_prefixes, &text)
+            && !rest.trim().is_empty()
+        {
+            let name = spec.command.clone();
+            let arguments = rest.trim().to_string();
+            self.composer.push_history(&text);
+            self.composer.set_text("");
+            self.vim.after_submit();
+            self.palette.reset();
+            let mut effects = search_effects;
+            effects.push(Effect::RunCommand { name, arguments });
+            return effects;
+        }
+
         if self.read_only {
             let label = self.read_only_label().unwrap_or("read-only");
             self.status_hint = Some(format!("session is {label}; prompt submission disabled"));
@@ -851,6 +867,15 @@ fn help_text(keymap: &KeyMap, commands: &[SlashCommand]) -> String {
         (
             Action::HistoryNext,
             "History next when input is empty; cursor down otherwise",
+        ),
+        (Action::HistorySearch, "Reverse-search prompt history"),
+        (
+            Action::RemoveLastAttachment,
+            "Remove last pending attachment chip",
+        ),
+        (
+            Action::PasteClipboardImage,
+            "Paste image from clipboard as attachment",
         ),
         (
             Action::ScrollTop,

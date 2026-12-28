@@ -15,12 +15,58 @@ use super::format::{
 
 /// Build the footer line for the current state, fitting exactly `width` cells.
 pub(crate) fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line<'static> {
+    if state.history_search.is_active() {
+        return history_search_footer_line(state, width, theme);
+    }
     if state.search.is_active() {
         return super::search::search_footer_line(state, width, theme);
     }
     let left = footer_left_spans(state, theme);
     let right = footer_right_spans(state, theme);
     Line::from(compose_footer(left, right, width))
+}
+
+const HISTORY_SEARCH_PREFIX: &str = "reverse-i-search: ";
+
+/// Footer line shown while `Ctrl+R` reverse history search is active.
+pub(crate) fn history_search_footer_line(
+    state: &AppState,
+    width: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    use ratatui::style::Modifier;
+    let query = sanitize_inline(state.history_search.query());
+    let position = match state.history_search.selected_position() {
+        Some((selected, total)) => format!("[{selected}/{total}]"),
+        None => "[no match]".to_string(),
+    };
+    let mut spans = vec![
+        Span::styled(
+            HISTORY_SEARCH_PREFIX.to_string(),
+            theme.accent.add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(query, theme.base),
+        Span::styled(format!("  {position}"), theme.footer),
+    ];
+    if let Some(entry) = state
+        .history_search
+        .selected_entry(state.composer.history())
+    {
+        let preview = sanitize_inline(entry);
+        spans.push(Span::styled(format!("  {preview}"), theme.dim));
+    }
+    Line::from(truncate_spans(&spans, width))
+}
+
+/// Column of the query cursor within the reverse history-search footer line.
+pub(crate) fn history_search_footer_cursor(state: &AppState, width: usize) -> Option<usize> {
+    if width == 0 {
+        return None;
+    }
+    let query = sanitize_inline(state.history_search.query());
+    let column =
+        crate::width::display_width(HISTORY_SEARCH_PREFIX) + crate::width::display_width(&query);
+    Some(column.min(width - 1))
 }
 
 /// Left-aligned footer segments: Vim mode, hint, session label, generic

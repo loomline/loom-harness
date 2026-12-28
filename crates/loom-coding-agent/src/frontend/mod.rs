@@ -19,6 +19,7 @@ pub(crate) mod repl_ui;
 pub mod setup_cli;
 pub mod trust_cli;
 pub mod tui;
+pub mod tui_history;
 
 pub mod tool_renderers;
 pub mod welcome;

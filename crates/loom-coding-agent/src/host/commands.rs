@@ -430,6 +430,18 @@ pub(crate) fn coding_command_specs(
                     "use the TUI artifacts view or artifact/list app-server RPC",
                 )),
             ),
+            "shell" => CommandSpec::handler(
+                descriptor,
+                Arc::new(super::shell_command::ShellCommandHandler {
+                    record_in_context: true,
+                }),
+            ),
+            "shell-local" => CommandSpec::handler(
+                descriptor,
+                Arc::new(super::shell_command::ShellCommandHandler {
+                    record_in_context: false,
+                }),
+            ),
             _ => CommandSpec::action_only(descriptor),
         };
         specs.push(spec);

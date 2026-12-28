@@ -479,6 +479,7 @@ pub(crate) async fn execute_effect_with_workspace(
         | Effect::DismissSubsession(_)
         | Effect::SetTerminalMode(_)
         | Effect::CopySelection(_)
+        | Effect::PasteClipboardImage
         | Effect::OpenExternalEditor
         | Effect::Suspend
         | Effect::Quit => RpcOutcome::Error {
@@ -693,6 +694,7 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
         | Effect::DismissSubsession(_)
         | Effect::SetTerminalMode(_)
         | Effect::CopySelection(_)
+        | Effect::PasteClipboardImage
         | Effect::OpenExternalEditor
         | Effect::Suspend
         | Effect::Quit => RpcOutcome::Error {

@@ -56,8 +56,9 @@ impl AppState {
     }
 
     fn dispatch_key(&mut self, key: KeyStroke) -> DispatchOutcome {
-        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 8] = [
+        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 9] = [
             Self::dispatch_modal_key,
+            Self::dispatch_history_search_key,
             Self::dispatch_palette_key,
             Self::dispatch_command_complete_key,
             Self::dispatch_file_palette_key,
@@ -399,6 +400,15 @@ impl AppState {
     }
 
     fn handle_vim_insert_edit(&mut self, key: KeyStroke) -> (bool, Vec<Effect>) {
+        if key.code == KeyCode::Backspace
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && self.composer.is_empty()
+            && self.remove_last_attachment()
+        {
+            return (true, Vec::new());
+        }
         let width = self.composer_width();
         let handled = {
             let (vim, composer) = (&mut self.vim, &mut self.composer);
@@ -608,6 +618,12 @@ impl AppState {
                 }
             }
             Action::Complete => Vec::new(),
+            Action::HistorySearch => self.open_history_search(),
+            Action::RemoveLastAttachment => {
+                self.remove_last_attachment();
+                Vec::new()
+            }
+            Action::PasteClipboardImage => vec![Effect::PasteClipboardImage],
             Action::ToggleVim => {
                 let enabled = self.vim.toggle();
                 self.status_hint = Some(format!("vim: {}", if enabled { "on" } else { "off" }));
@@ -783,6 +799,15 @@ impl AppState {
     }
 
     pub(super) fn delegate_edit(&mut self, key: KeyStroke) -> (bool, Vec<Effect>) {
+        if key.code == KeyCode::Backspace
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && self.composer.is_empty()
+            && self.remove_last_attachment()
+        {
+            return (true, Vec::new());
+        }
         let width = self.composer_width();
         let handled = self.composer.handle_edit_key(key, width);
         let mut effects = Vec::new();

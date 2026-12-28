@@ -23,7 +23,7 @@ pub const PASTE_MAX_CHARS: usize = 400;
 /// Maximum number of undo snapshots retained by one editor.
 pub const MAX_UNDO: usize = 200;
 /// Maximum number of history entries retained by one composer.
-pub const MAX_HISTORY: usize = 100;
+pub const MAX_HISTORY: usize = 200;
 
 /// One atomic paste block with its display label.
 ///

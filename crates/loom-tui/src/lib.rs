@@ -12,6 +12,7 @@
 
 pub mod action;
 pub mod app;
+pub mod clipboard;
 pub mod command_complete;
 pub mod diff;
 pub mod editor;
@@ -21,12 +22,14 @@ pub mod file_search;
 pub mod frame;
 pub mod highlight;
 pub mod input;
+pub mod input_prefix;
 pub mod keymap;
 pub mod keymap_config;
 pub mod markdown;
 pub mod mentions;
 pub mod mouse;
 pub mod notify;
+pub mod paste_burst;
 pub mod run;
 pub mod search;
 pub mod selection;
@@ -44,13 +47,14 @@ pub use action::Action;
 pub use app::{
     ARTIFACT_PREVIEW_BYTES, Activity, AppState, ApprovalChoice, ArtifactModalState, AttachmentChip,
     BoardModalMode, BoardModalState, CloseTabChoice, DEFAULT_BOARD_MEMBER_ID,
-    DEFAULT_BOARD_READ_LIMIT, Effect, ExtensionUiControlState, ForkChoice, InspectorTab, Modal,
-    ModalStack, OpenedSession, PickerMode, ProfileAction, QUIT_ARM_TIMEOUT, RpcOutcome,
-    SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus, SubagentSidePanel, SubsessionListItem,
-    SubsessionsModalMode, SubsessionsModalState, TabBarState, TabSummary, TasksTabState,
-    TreeFilterMode, controls_from_document, extension_ui_prompt, extension_ui_values,
-    filter_models, filter_sessions, is_child_approval,
+    DEFAULT_BOARD_READ_LIMIT, Effect, ExtensionUiControlState, ForkChoice, HistorySearchState,
+    InspectorTab, Modal, ModalStack, OpenedSession, PickerMode, ProfileAction, PromptHistoryStore,
+    QUIT_ARM_TIMEOUT, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus,
+    SubagentSidePanel, SubsessionListItem, SubsessionsModalMode, SubsessionsModalState,
+    TabBarState, TabSummary, TasksTabState, TreeFilterMode, controls_from_document,
+    extension_ui_prompt, extension_ui_values, filter_models, filter_sessions, is_child_approval,
 };
+pub use clipboard::{ClipboardImage, ClipboardProvider, SystemClipboardProvider};
 pub use diff::{
     DiffLayout, DiffRenderOptions, SPLIT_AUTO_MIN_WIDTH, SPLIT_FORCE_MIN_WIDTH, render_file_diff,
     render_file_diff_with_options, render_unified_diff, render_unified_diff_with_options,
@@ -71,6 +75,7 @@ pub use file_search::{
 pub use frame::FrameCoalescer;
 pub use highlight::highlight_code;
 pub use input::{KeyAction, KeyStroke, TermInput, TermKey, convert_event, default_action};
+pub use input_prefix::{InputPrefixSpec, match_input_prefix};
 pub use keymap::{
     BindingTarget, Context, ExtensionKeybindingHint, KeyBinding, KeyMap, KeymapConflict,
     KeymapError, default_bindings, default_keymap,
@@ -91,6 +96,10 @@ pub use notify::{
     AppNotification, FocusState, NotificationCondition, NotificationContext,
     NotificationMethodSetting, NotificationMode, NotificationPassthrough, NotificationPolicy,
     NotificationSettings, NotificationTrigger, ResolvedNotifications, resolve_notifications,
+};
+pub use paste_burst::{
+    PASTE_BURST_CHAR_INTERVAL, PASTE_BURST_FLUSH_TIMEOUT, PASTE_BURST_MIN_CHARS, PasteBurst,
+    PasteBurstAction,
 };
 pub use run::{
     Connection, ReconnectBackoff, ReconnectFuture, Reconnector, RunOptions, WelcomeBuilder,

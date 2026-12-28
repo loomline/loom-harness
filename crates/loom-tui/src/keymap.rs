@@ -754,6 +754,21 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         ),
         KeyBinding::action(
             Context::Composer,
+            KeyStroke::new(KeyCode::Char('r'), ctrl),
+            Action::HistorySearch,
+        ),
+        KeyBinding::action(
+            Context::Composer,
+            KeyStroke::new(KeyCode::Backspace, alt),
+            Action::RemoveLastAttachment,
+        ),
+        KeyBinding::action(
+            Context::Composer,
+            KeyStroke::new(KeyCode::Char('v'), ctrl),
+            Action::PasteClipboardImage,
+        ),
+        KeyBinding::action(
+            Context::Composer,
             KeyStroke::new(KeyCode::Tab, none),
             Action::Complete,
         ),

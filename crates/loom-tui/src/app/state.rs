@@ -139,6 +139,10 @@ pub struct AppState {
     pub agent_strip: super::agent_strip::AgentStripState,
     /// Fullscreen transcript search state.
     pub search: TranscriptSearch,
+    /// Incremental reverse prompt-history search state (`Ctrl+R`).
+    pub history_search: super::history_search::HistorySearchState,
+    /// Host-registered composer input prefixes routed to server commands.
+    pub input_prefixes: Vec<crate::input_prefix::InputPrefixSpec>,
     /// Fullscreen application-owned transcript selection.
     pub selection: TranscriptSelection,
     /// Fullscreen keyboard select-mode cursor and anchor.
@@ -347,6 +351,8 @@ impl AppState {
             child_pending_approvals: BTreeMap::new(),
             agent_strip: super::agent_strip::AgentStripState::default(),
             search: TranscriptSearch::new(),
+            history_search: super::history_search::HistorySearchState::new(),
+            input_prefixes: Vec::new(),
             selection: TranscriptSelection::new(),
             select_mode: SelectModeState::default(),
             mouse_settings: MouseSettings::default(),

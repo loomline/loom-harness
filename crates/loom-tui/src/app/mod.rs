@@ -66,6 +66,8 @@ mod dispatch;
 mod effects;
 mod extension_ui;
 mod extension_ui_keys;
+mod history_search;
+mod input_helpers;
 mod modal_keys;
 mod modals;
 mod queued_inputs;
@@ -94,6 +96,7 @@ pub use effects::{
 pub use extension_ui::{
     ExtensionUiControlState, controls_from_document, extension_ui_prompt, extension_ui_values,
 };
+pub use history_search::{HistorySearchState, PromptHistoryStore};
 pub use modals::{
     APPROVAL_IDLE_GUARD, ApprovalChoice, CloseTabChoice, MODAL_SCROLL_PAGE, Modal, ModalStack,
     PickerMode, filter_models, filter_sessions, modal_for_interaction, modal_for_interaction_at,

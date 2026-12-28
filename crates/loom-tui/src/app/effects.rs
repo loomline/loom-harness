@@ -418,6 +418,9 @@ pub enum Effect {
         /// Path to the file to attach.
         path: PathBuf,
     },
+    /// Read an image from the host clipboard provider and upload it as an
+    /// attachment. Handled by the runner via [`crate::RunOptions::clipboard_provider`].
+    PasteClipboardImage,
     /// Search workspace files via `files/search`. The runner executes this
     /// concurrently with other file searches and mutations. Report
     /// [`RpcOutcome::FileSearch`].
@@ -704,6 +707,8 @@ pub enum RpcOutcome {
         /// Cancel acknowledgement or failure.
         result: Result<FileSearchCancelResult, ClientError>,
     },
+    /// Non-error transient status hint reported by a runner effect.
+    StatusHint(String),
     /// Generic transport or protocol failure for any effect.
     Error {
         /// Short context used in the error notice, for example `"prompt"`.

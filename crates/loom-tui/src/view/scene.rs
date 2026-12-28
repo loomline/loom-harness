@@ -506,7 +506,11 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     let footer = layout.footer.map(|rect| {
         let width = rect.width as usize;
         let line = footer_line(state, width, theme);
-        if state.search.is_active()
+        if state.history_search.is_active()
+            && let Some(col) = super::footer::history_search_footer_cursor(state, width)
+        {
+            footer_cursor = Some(Position::new(rect.x + col as u16, rect.y));
+        } else if state.search.is_active()
             && let Some(col) = super::search::search_footer_cursor(state, width)
         {
             footer_cursor = Some(Position::new(rect.x + col as u16, rect.y));
@@ -605,7 +609,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
 
     let cursor = if modal_open {
         modal_cursor
-    } else if state.search.is_active() {
+    } else if state.history_search.is_active() || state.search.is_active() {
         footer_cursor
     } else if state.agent_strip.focused {
         None

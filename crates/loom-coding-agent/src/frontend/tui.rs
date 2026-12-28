@@ -166,7 +166,16 @@ pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
         .with_welcome(crate::frontend::welcome::build_welcome_spec(&welcome_ctx))
         .with_welcome_builder(welcome_builder)
         .with_tool_renderers(crate::frontend::tool_renderers::coding_tool_renderers())
-        .with_item_renderers(crate::frontend::tool_renderers::coding_transcript_item_renderers());
+        .with_item_renderers(crate::frontend::tool_renderers::coding_transcript_item_renderers())
+        .with_input_prefixes([
+            loom_tui::InputPrefixSpec::new("!!", "shell-local", "local shell"),
+            loom_tui::InputPrefixSpec::new("!", "shell", "shell"),
+        ]);
+    if let Some(history_path) = tui_history_path(launch.local_workspaces.first()) {
+        options = options.with_history_store(std::sync::Arc::new(
+            crate::frontend::tui_history::FilePromptHistoryStore::new(history_path),
+        ));
+    }
     if welcome_ctx.provider_configured && !onboarding_state.is_onboarding_complete() {
         onboarding_state.mark_onboarding_complete();
         if let Some(path) = state_path.as_deref() {
@@ -246,6 +255,18 @@ pub(crate) fn build_initial_commands(
         commands.push("/trust prompt".to_string());
     }
     commands
+}
+
+fn tui_history_path(local: Option<&LocalWorkspace>) -> Option<PathBuf> {
+    let local = local?;
+    if let Ok(dir) = std::env::var("LOOM_STATE_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("tui_history.jsonl"));
+        }
+    }
+    let config_dir = crate::config::default_config_dir()?;
+    Some(crate::config::project_state_dir(&local.workspace, &config_dir).join("tui_history.jsonl"))
 }
 
 fn map_tui_error(error: TuiError) -> LoomError {
