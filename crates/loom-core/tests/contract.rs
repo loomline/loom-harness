@@ -49,6 +49,7 @@ fn message_serde_roundtrip_and_tags() {
             cache_read_input_tokens: Some(3),
             cache_creation_input_tokens: None,
             budget_units: Some(12.5),
+            reasoning_tokens: Some(4),
         }),
     };
     assert_roundtrip(&msg);
@@ -68,16 +69,18 @@ fn message_serde_roundtrip_and_tags() {
     assert_eq!(value["usage"]["input_tokens"], 10);
     assert_eq!(value["usage"]["budget_units"], 12.5);
 
-    // Additive budget_units: absent stays None and serializes omitted.
+    // Additive budget_units/reasoning_tokens: absent stays None and serializes omitted.
     let usage_without_units = Usage {
         input_tokens: 1,
         output_tokens: 2,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
         budget_units: None,
+        reasoning_tokens: None,
     };
     let value = serde_json::to_value(usage_without_units).unwrap();
     assert!(value.get("budget_units").is_none(), "{value}");
+    assert!(value.get("reasoning_tokens").is_none(), "{value}");
     let back: Usage = serde_json::from_str(r#"{"input_tokens":1,"output_tokens":2}"#).unwrap();
     assert_eq!(back, usage_without_units);
     let with_units: Usage =

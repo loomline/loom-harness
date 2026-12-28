@@ -29,8 +29,8 @@ pub use codec::{
 pub use codec::{read_frame, write_frame};
 pub use events::{
     ContextUsage, DiagnosticEntry, DiagnosticLevel, ExtensionStateLevel, ExtensionStateSnapshot,
-    ExtensionStateStatus, MessageDelta, SessionEvent, SessionEventParams, SessionInfo,
-    SessionUsageSummary, ToolUpdate, TruncatedOutput,
+    ExtensionStateStatus, MessageDelta, RateLimitSnapshot, SessionEvent, SessionEventParams,
+    SessionInfo, SessionUsageSummary, ToolUpdate, TruncatedOutput,
 };
 pub use jsonrpc::{
     Incoming, JSONRPC_VERSION, Notification, Request, RequestId, Response, RpcError,

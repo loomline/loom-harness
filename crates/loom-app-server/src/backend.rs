@@ -548,6 +548,15 @@ pub type ExtensionContentDrainer = Arc<dyn Fn() -> Vec<(String, loom_core::Messa
 pub type BackendFactory =
     Arc<dyn Fn(BackendRequest) -> Result<Box<dyn SessionBackend>, LoomError> + Send + Sync>;
 
+/// Result of a manual compaction call, carrying optional pre-compaction token
+/// estimate and summary text for protocol `CompactionEnd` events.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactReport {
+    pub compacted: bool,
+    pub tokens_before: Option<u64>,
+    pub summary: Option<String>,
+}
+
 /// Host session driven by the app-server. One backend owns one session; the
 /// server serializes turns through `run_turn` and owns persistence of
 /// interactions via the provided store.
@@ -723,6 +732,23 @@ pub trait SessionBackend: Send {
     }
 
     async fn compact(&mut self, cancel: CancellationToken) -> Result<bool, LoomError>;
+
+    /// Manual compaction with optional caller-supplied instructions. Defaults
+    /// to calling [`Self::compact`] with pre-compaction `context_usage()` as
+    /// `tokens_before`.
+    async fn compact_with_options(
+        &mut self,
+        _instructions: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<CompactReport, LoomError> {
+        let tokens_before = self.context_usage().map(|usage| usage.prompt_tokens);
+        let compacted = self.compact(cancel).await?;
+        Ok(CompactReport {
+            compacted,
+            tokens_before,
+            summary: None,
+        })
+    }
 
     /// Switch the session's active model. Backends that cannot switch models
     /// keep the default error.

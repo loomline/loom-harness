@@ -62,6 +62,7 @@ fn snapshot_usage_roundtrips() {
         output_tokens: 100,
         cache_read_input_tokens: 500,
         cache_creation_input_tokens: 200,
+        reasoning_tokens: None,
         cost_usd: Some(0.0054),
     };
     let original = snapshot(Some(usage.clone()));
@@ -90,6 +91,7 @@ fn usage_summary_defaults_missing_fields_and_omits_unpriced_cost() {
             output_tokens: 0,
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
+            reasoning_tokens: None,
             cost_usd: None,
         }
     );

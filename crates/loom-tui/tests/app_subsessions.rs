@@ -406,6 +406,9 @@ fn inspect_subsessions_modal_lists_filters_stops_opens_and_creates_with_profile(
                 message_count: 6,
                 updated_at: None,
                 model: Some("test-model".to_string()),
+                last_user_message: None,
+                status: None,
+                resumable: false,
                 relationship: Some(SessionRelationship {
                     parent_session_id: Some(SESSION.to_string()),
                     kind: Some("subsession".to_string()),

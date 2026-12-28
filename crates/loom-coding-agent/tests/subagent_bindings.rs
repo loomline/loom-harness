@@ -127,6 +127,7 @@ fn assistant_calls_with_usage(
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
             budget_units: None,
+            reasoning_tokens: None,
         }),
     })]
 }

@@ -17,6 +17,8 @@ mod app_server_complete;
 mod app_server_model_switch;
 #[cfg(all(feature = "app-server", feature = "tasks"))]
 mod app_server_tasks;
+#[cfg(feature = "app-server")]
+mod app_server_ui;
 pub mod catalog;
 mod catalog_ext;
 mod catalog_overlay;

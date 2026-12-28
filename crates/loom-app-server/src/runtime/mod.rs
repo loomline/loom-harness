@@ -41,7 +41,8 @@ pub use state::{
 };
 pub(crate) use state::{
     BoundedIdSet, apply_context_info, latest_session_model, latest_session_model_identity,
-    latest_session_name, merge_runtime_info_identity, messages_match, projected_store_state,
+    latest_session_name, latest_user_message_preview, merge_runtime_info_identity, messages_match,
+    projected_store_state,
 };
 use state::{event_context, trim_journal};
 

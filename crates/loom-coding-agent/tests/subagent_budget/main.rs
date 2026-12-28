@@ -62,6 +62,7 @@ fn usage_text(text: &str, input: u64, output: u64) -> Vec<ModelEvent> {
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
         budget_units: None,
+        reasoning_tokens: None,
     });
     vec![ModelEvent::Message(message)]
 }
@@ -74,6 +75,7 @@ fn usage_text_with_units(text: &str, input: u64, output: u64, units: f64) -> Vec
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
         budget_units: Some(units),
+        reasoning_tokens: None,
     });
     vec![ModelEvent::Message(message)]
 }

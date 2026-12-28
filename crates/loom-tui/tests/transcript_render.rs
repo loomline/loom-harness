@@ -349,6 +349,8 @@ fn notice_levels_use_theme_styles_and_wrap() {
         outcome: CompactionOutcome::Failed,
         error: Some(LoomError::new(ErrorKind::Upstream, "x")),
         context: None,
+        tokens_before: None,
+        summary: None,
     });
     let lines = render_all_with(&mut transcript, 60, &theme, RenderOptions::default());
     assert_eq!(lines_to_text(&lines), "── compaction failed: x ──");
@@ -366,6 +368,8 @@ fn notice_levels_use_theme_styles_and_wrap() {
             "this message wraps around the width",
         )),
         context: None,
+        tokens_before: None,
+        summary: None,
     });
     let lines = render_all_with(&mut wrapped, 20, &theme, RenderOptions::default());
     assert!(lines.len() > 1);

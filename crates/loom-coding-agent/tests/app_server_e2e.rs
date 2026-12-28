@@ -31,6 +31,7 @@ async fn handshake_streaming_prompt_persistence_and_replay() {
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
         budget_units: None,
+        reasoning_tokens: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![vec![
         ModelEvent::ThinkingDelta {

@@ -317,6 +317,8 @@ fn compaction_activity_lifecycle() {
             outcome: CompactionOutcome::Compacted,
             error: None,
             context: Some(context(50, 1000)),
+            tokens_before: None,
+            summary: None,
         },
     ));
     assert_eq!(state.context, Some(context(50, 1000)));
@@ -330,6 +332,8 @@ fn compaction_activity_lifecycle() {
             outcome: CompactionOutcome::Failed,
             error: None,
             context: None,
+            tokens_before: None,
+            summary: None,
         },
     ));
     assert_eq!(state.context, Some(context(50, 1000)));
@@ -358,6 +362,8 @@ fn compaction_end_without_context_preserves_existing_context() {
             outcome: CompactionOutcome::Compacted,
             error: None,
             context: None,
+            tokens_before: None,
+            summary: None,
         },
     ));
     assert_eq!(state.context, Some(context(750, 1000)));
@@ -374,6 +380,8 @@ fn compaction_end_when_idle_returns_to_idle() {
             outcome: CompactionOutcome::Skipped,
             error: None,
             context: None,
+            tokens_before: None,
+            summary: None,
         },
     ));
     assert_eq!(state.activity, Activity::Idle);

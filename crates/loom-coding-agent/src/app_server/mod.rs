@@ -547,6 +547,20 @@ impl SessionBackend for CodingSessionBackend {
         result
     }
 
+    async fn compact_with_options(
+        &mut self,
+        instructions: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<loom_app_server::CompactReport, LoomError> {
+        let result = self
+            .session
+            .runtime_backend_mut()
+            .compact_with_options(instructions, cancel)
+            .await;
+        self.session.sync_config();
+        result
+    }
+
     fn usage_summary(&self) -> Option<SessionUsageSummary> {
         let mut summary = self.session.runtime_backend().usage_summary()?;
         if let Ok(report) = self.session.cost_report()

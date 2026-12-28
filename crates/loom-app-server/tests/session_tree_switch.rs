@@ -34,6 +34,7 @@ fn usage() -> Usage {
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
         budget_units: None,
+        reasoning_tokens: None,
     }
 }
 

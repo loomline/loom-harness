@@ -379,6 +379,15 @@ pub struct SessionListEntry {
     pub updated_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Bounded single-line preview of the latest user message on the active branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_user_message: Option<String>,
+    /// Optional status summary (for example `idle`, `running`, `paused`, `killed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// True when the session can be resumed via `session/continue`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub resumable: bool,
     /// Generic parent/child relationship when this session belongs to another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relationship: Option<SessionRelationship>,

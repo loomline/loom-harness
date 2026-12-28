@@ -15,6 +15,7 @@ pub struct ModelUsageTotals {
     pub output_tokens: u64,
     pub cache_read_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
+    pub reasoning_tokens: Option<u64>,
 }
 
 /// Aggregate every `Usage` entry on the session's current path grouped by
@@ -36,6 +37,7 @@ pub fn usage_totals(session: &Session) -> Result<Vec<ModelUsageTotals>, LoomErro
                 output_tokens: 0,
                 cache_read_input_tokens: 0,
                 cache_creation_input_tokens: 0,
+                reasoning_tokens: None,
             });
         totals.input_tokens = totals.input_tokens.saturating_add(usage.input_tokens);
         totals.output_tokens = totals.output_tokens.saturating_add(usage.output_tokens);
@@ -45,6 +47,14 @@ pub fn usage_totals(session: &Session) -> Result<Vec<ModelUsageTotals>, LoomErro
         totals.cache_creation_input_tokens = totals
             .cache_creation_input_tokens
             .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0));
+        if let Some(reasoning) = usage.reasoning_tokens {
+            totals.reasoning_tokens = Some(
+                totals
+                    .reasoning_tokens
+                    .unwrap_or(0)
+                    .saturating_add(reasoning),
+            );
+        }
     }
     Ok(by_model.into_values().collect())
 }

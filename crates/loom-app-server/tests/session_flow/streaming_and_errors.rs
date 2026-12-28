@@ -321,6 +321,8 @@ async fn prompt_streams_translated_events_with_monotonic_seq_and_persists() {
             outcome: CompactionOutcome::Compacted,
             error: None,
             context: None,
+            tokens_before: Some(1000),
+            summary: None,
         }
     );
 

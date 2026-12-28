@@ -88,6 +88,7 @@ fn text_response_with_usage(text: &str, input_tokens: u64) -> Vec<ModelEvent> {
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
         budget_units: None,
+        reasoning_tokens: None,
     });
     vec![
         ModelEvent::TextDelta {

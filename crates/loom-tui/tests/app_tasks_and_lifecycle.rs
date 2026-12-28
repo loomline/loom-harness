@@ -412,6 +412,7 @@ fn nested_subagents_indent_with_usage_activity_error_stalled_and_actions() {
         output_tokens: 300,
         cache_read_input_tokens: 0,
         cache_creation_input_tokens: 0,
+        reasoning_tokens: None,
         cost_usd: Some(0.02),
     });
 

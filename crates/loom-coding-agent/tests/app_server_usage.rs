@@ -23,6 +23,7 @@ fn sample_usage() -> Usage {
         cache_read_input_tokens: Some(500),
         cache_creation_input_tokens: Some(200),
         budget_units: None,
+        reasoning_tokens: None,
     }
 }
 

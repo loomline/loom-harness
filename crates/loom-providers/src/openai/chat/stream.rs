@@ -56,6 +56,7 @@ pub(crate) struct OpenAiState {
     output_tokens: u64,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
     budget_units: Option<f64>,
     provider: String,
     model: String,
@@ -194,6 +195,7 @@ impl OpenAiState {
             cache_read_input_tokens: self.cache_read_input_tokens,
             cache_creation_input_tokens: self.cache_creation_input_tokens,
             budget_units: self.budget_units,
+            reasoning_tokens: self.reasoning_tokens,
         }
     }
 
@@ -357,6 +359,13 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
         }
         if let Some(value) = usage.get("completion_tokens").and_then(Value::as_u64) {
             state.output_tokens = value;
+        }
+        if let Some(reasoning) = usage
+            .get("completion_tokens_details")
+            .and_then(|details| details.get("reasoning_tokens"))
+            .and_then(Value::as_u64)
+        {
+            state.reasoning_tokens = Some(reasoning);
         }
         if let Some(units) = usage.get("budget_units").and_then(Value::as_f64) {
             state.budget_units = Some(units);
@@ -540,7 +549,7 @@ mod tests {
             &mut state,
         );
         let _ = handle_openai_payload(
-            r#"{"usage":{"prompt_tokens_details":{"cached_tokens":700,"cache_write_tokens":100},"completion_tokens":50}}"#,
+            r#"{"usage":{"prompt_tokens_details":{"cached_tokens":700,"cache_write_tokens":100},"completion_tokens":50,"completion_tokens_details":{"reasoning_tokens":17}}}"#,
             &mut state,
         );
         let events = handle_openai_payload("[DONE]", &mut state);
@@ -554,5 +563,6 @@ mod tests {
         assert_eq!(usage.cache_creation_input_tokens, Some(100));
         assert_eq!(usage.prompt_tokens(), 1000);
         assert_eq!(usage.output_tokens, 50);
+        assert_eq!(usage.reasoning_tokens, Some(17));
     }
 }

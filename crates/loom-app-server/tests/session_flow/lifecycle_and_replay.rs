@@ -109,6 +109,8 @@ async fn manual_compaction_events_and_failure_mapping() {
             outcome: CompactionOutcome::Compacted,
             error: None,
             context: None,
+            tokens_before: None,
+            summary: None,
         }
     );
 
@@ -126,6 +128,8 @@ async fn manual_compaction_events_and_failure_mapping() {
             outcome: CompactionOutcome::Skipped,
             error: None,
             context: None,
+            tokens_before: None,
+            summary: None,
         }
     );
 

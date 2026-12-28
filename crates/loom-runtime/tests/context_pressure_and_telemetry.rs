@@ -116,6 +116,7 @@ async fn context_report_populates_totals_limits_s3_sources_lcp_ratio_and_provide
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
                 budget_units: None,
+                reasoning_tokens: None,
             },
         ),
         assistant_text_with_usage(
@@ -126,6 +127,7 @@ async fn context_report_populates_totals_limits_s3_sources_lcp_ratio_and_provide
                 cache_read_input_tokens: Some(800),
                 cache_creation_input_tokens: Some(100),
                 budget_units: None,
+                reasoning_tokens: None,
             },
         ),
     ]));
@@ -538,6 +540,7 @@ async fn transient_rate_limit_retry_emits_single_context_report_with_usage() {
                 cache_read_input_tokens: Some(160),
                 cache_creation_input_tokens: Some(0),
                 budget_units: None,
+                reasoning_tokens: None,
             },
         ),
     ]));
@@ -930,6 +933,7 @@ async fn retryable_error_before_projection_commit_preserves_hard_limit_ledger_an
             cache_read_input_tokens: Some(205),
             cache_creation_input_tokens: Some(0),
             budget_units: None,
+            reasoning_tokens: None,
         },
     )]));
     let mut cfg2 = bypass_config("gpt-4o-mini");

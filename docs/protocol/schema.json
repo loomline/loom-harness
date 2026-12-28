@@ -1841,6 +1841,34 @@
       ],
       "type": "object"
     },
+    "RateLimitSnapshot": {
+      "properties": {
+        "limit_requests": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "remaining_requests": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "remaining_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reset_at_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window_label": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "RequestId": {
       "oneOf": [
         {
@@ -2143,6 +2171,27 @@
       "required": [
         "name",
         "version"
+      ],
+      "type": "object"
+    },
+    "SessionCompactParams": {
+      "properties": {
+        "client_request_id": {
+          "type": "string"
+        },
+        "expected_revision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
       ],
       "type": "object"
     },
@@ -2572,6 +2621,13 @@
             "outcome": {
               "$ref": "#/definitions/CompactionOutcome"
             },
+            "summary": {
+              "type": "string"
+            },
+            "tokens_before": {
+              "minimum": 0,
+              "type": "integer"
+            },
             "trigger": {
               "$ref": "#/definitions/CompactionTrigger"
             },
@@ -2923,6 +2979,9 @@
         "provider": {
           "type": "string"
         },
+        "rate_limits": {
+          "$ref": "#/definitions/RateLimitSnapshot"
+        },
         "thinking_level": {
           "type": "string"
         }
@@ -2934,6 +2993,9 @@
         "entry_count": {
           "minimum": 0,
           "type": "integer"
+        },
+        "last_user_message": {
+          "type": "string"
         },
         "leaf": {
           "type": "string"
@@ -2951,7 +3013,13 @@
         "relationship": {
           "$ref": "#/definitions/SessionRelationship"
         },
+        "resumable": {
+          "type": "boolean"
+        },
         "session_id": {
+          "type": "string"
+        },
+        "status": {
           "type": "string"
         },
         "subsession": {
@@ -3057,6 +3125,10 @@
           "type": "integer"
         },
         "output_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reasoning_tokens": {
           "minimum": 0,
           "type": "integer"
         }
@@ -4068,6 +4140,10 @@
           "type": "integer"
         },
         "output_tokens": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reasoning_tokens": {
           "minimum": 0,
           "type": "integer"
         }

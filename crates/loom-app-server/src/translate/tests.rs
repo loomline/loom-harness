@@ -463,6 +463,7 @@ mod context_usage_tests {
             cache_read_input_tokens: Some(10),
             cache_creation_input_tokens: None,
             budget_units: None,
+            reasoning_tokens: None,
         }
     }
 
@@ -539,6 +540,7 @@ mod user_message_tests {
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
             budget_units: None,
+            reasoning_tokens: None,
         }
     }
 
@@ -694,6 +696,7 @@ mod turn_reset_tests {
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
             budget_units: None,
+            reasoning_tokens: None,
         });
         assistant.stop_reason = Some(StopReason::ToolUse);
         translator.translate(&AgentEvent::MessageEnd { message: assistant });

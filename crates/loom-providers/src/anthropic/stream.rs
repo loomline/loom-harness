@@ -55,6 +55,7 @@ impl AnthropicUsageState {
             cache_read_input_tokens: self.cache_read_input_tokens,
             cache_creation_input_tokens: self.cache_creation_input_tokens,
             budget_units: self.budget_units,
+            reasoning_tokens: None,
         }
     }
 }

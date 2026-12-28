@@ -274,6 +274,7 @@ async fn backend_session_info_thinking_and_context_usage() {
         cache_read_input_tokens: Some(20),
         cache_creation_input_tokens: Some(5),
         budget_units: None,
+        reasoning_tokens: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         message,

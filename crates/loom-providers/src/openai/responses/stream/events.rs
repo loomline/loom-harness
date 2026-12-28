@@ -587,6 +587,10 @@ fn responses_usage(usage: Option<&Value>) -> Usage {
         .get("output_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let reasoning_tokens = usage
+        .get("output_tokens_details")
+        .and_then(|details| details.get("reasoning_tokens"))
+        .and_then(Value::as_u64);
     let budget_units = usage.get("budget_units").and_then(Value::as_f64);
     Usage {
         input_tokens,
@@ -594,6 +598,7 @@ fn responses_usage(usage: Option<&Value>) -> Usage {
         cache_read_input_tokens: cached,
         cache_creation_input_tokens: cache_write,
         budget_units,
+        reasoning_tokens,
     }
 }
 
@@ -653,7 +658,7 @@ mod tests {
     fn response_model_overrides_request_model_in_terminal_message() {
         let mut state = ResponsesState::new("openai-responses".into(), "proxy-alias".into());
         let (events, done) = handle_responses_payload(
-            r#"{"type":"response.completed","response":{"model":"gpt-4.1-2025-04-14","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":2}}}"#,
+            r#"{"type":"response.completed","response":{"model":"gpt-4.1-2025-04-14","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":8,"output_tokens_details":{"reasoning_tokens":5}}}}"#,
             &mut state,
         );
         assert!(done);
@@ -661,6 +666,7 @@ mod tests {
             events.last(),
             Some(ModelEvent::Message(msg))
                 if msg.model.as_deref() == Some("gpt-4.1-2025-04-14")
+                    && msg.usage.is_some_and(|u| u.reasoning_tokens == Some(5))
         ));
     }
 }

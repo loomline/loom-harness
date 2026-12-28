@@ -299,6 +299,7 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
                     cache_read_input_tokens: None,
                     cache_creation_input_tokens: None,
                     budget_units: None,
+                    reasoning_tokens: None,
                 }),
             }),
         ]
@@ -355,6 +356,7 @@ data: {"type":"response.completed","response":{"id":"resp_2","status":"completed
                     cache_read_input_tokens: None,
                     cache_creation_input_tokens: None,
                     budget_units: None,
+                    reasoning_tokens: None,
                 }),
             }),
         ]

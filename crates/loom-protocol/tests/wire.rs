@@ -33,6 +33,7 @@ fn assistant_message_with_media() -> Message {
         cache_read_input_tokens: Some(1),
         cache_creation_input_tokens: None,
         budget_units: None,
+        reasoning_tokens: None,
     });
     message.stop_reason = Some(StopReason::EndTurn);
     message
@@ -186,6 +187,7 @@ fn session_params_roundtrip() {
         .unwrap(),
         serde_json::to_value(SessionCompactParams {
             session_id: "s1".into(),
+            instructions: Some("preserve decisions".into()),
             client_request_id: None,
             expected_revision: None,
         })
@@ -587,6 +589,9 @@ fn results_roundtrip_and_wire_names() {
                 message_count: 2,
                 updated_at: Some(1_700_000_000_000),
                 model: Some("claude-sonnet".into()),
+                last_user_message: Some("hi".into()),
+                status: Some("idle".into()),
+                resumable: false,
                 relationship: Some(loom_protocol::results::SessionRelationship {
                     parent_session_id: Some("s0".into()),
                     kind: None,

@@ -33,6 +33,133 @@ impl RetryHeaders {
     }
 }
 
+/// Parsed quota / rate-limit metadata extracted from standard provider HTTP
+/// response headers (`x-ratelimit-*` and `anthropic-ratelimit-*`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RateLimitHeaders {
+    pub remaining_requests: Option<u64>,
+    pub limit_requests: Option<u64>,
+    pub remaining_tokens: Option<u64>,
+    pub limit_tokens: Option<u64>,
+    pub reset_at_ms: Option<u64>,
+    pub window_label: Option<String>,
+}
+
+impl RateLimitHeaders {
+    /// Extract rate-limit quota fields from raw HTTP headers. Returns `None`
+    /// when no recognized rate-limit header is present.
+    pub fn from_header_map(headers: &reqwest::header::HeaderMap) -> Option<Self> {
+        let remaining_requests = first_header_u64(
+            headers,
+            &[
+                "x-ratelimit-remaining-requests",
+                "anthropic-ratelimit-requests-remaining",
+            ],
+        );
+        let limit_requests = first_header_u64(
+            headers,
+            &[
+                "x-ratelimit-limit-requests",
+                "anthropic-ratelimit-requests-limit",
+            ],
+        );
+        let remaining_tokens = first_header_u64(
+            headers,
+            &[
+                "x-ratelimit-remaining-tokens",
+                "anthropic-ratelimit-tokens-remaining",
+            ],
+        );
+        let limit_tokens = first_header_u64(
+            headers,
+            &[
+                "x-ratelimit-limit-tokens",
+                "anthropic-ratelimit-tokens-limit",
+            ],
+        );
+        let reset_at_ms = parse_rate_limit_reset_ms(headers);
+        let window_label = first_header_str(
+            headers,
+            &["anthropic-ratelimit-unified-representative-claim"],
+        );
+        let snapshot = Self {
+            remaining_requests,
+            limit_requests,
+            remaining_tokens,
+            limit_tokens,
+            reset_at_ms,
+            window_label,
+        };
+        if snapshot == Self::default() {
+            None
+        } else {
+            Some(snapshot)
+        }
+    }
+}
+
+fn first_header_u64(headers: &reqwest::header::HeaderMap, names: &[&str]) -> Option<u64> {
+    for name in names {
+        for value in headers.get_all(*name) {
+            if let Ok(text) = value.to_str()
+                && let Ok(parsed) = text.trim().parse::<u64>()
+            {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn first_header_str(headers: &reqwest::header::HeaderMap, names: &[&str]) -> Option<String> {
+    for name in names {
+        for value in headers.get_all(*name) {
+            if let Ok(text) = value.to_str() {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_rate_limit_reset_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    for name in [
+        "anthropic-ratelimit-requests-reset",
+        "anthropic-ratelimit-tokens-reset",
+    ] {
+        for value in headers.get_all(name) {
+            if let Ok(text) = value.to_str()
+                && let Some(secs) = parse_rfc3339_timestamp(text)
+                && secs >= 0
+            {
+                return Some((secs as u64).saturating_mul(1000));
+            }
+        }
+    }
+    for value in headers.get_all("anthropic-ratelimit-unified-reset") {
+        if let Ok(text) = value.to_str()
+            && let Ok(secs) = text.trim().parse::<i64>()
+            && secs >= 0
+        {
+            return Some((secs as u64).saturating_mul(1000));
+        }
+    }
+    for name in ["x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"] {
+        if let Some(delay) = first_header_delay(headers, name, parse_go_duration) {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))?;
+            let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+            return Some(now_ms.saturating_add(delay_ms));
+        }
+    }
+    None
+}
+
 fn parse_should_retry(headers: &reqwest::header::HeaderMap) -> Option<bool> {
     let mut saw_true = false;
     for value in headers.get_all("x-should-retry") {

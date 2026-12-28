@@ -407,6 +407,7 @@ fn snapshot_sample_matches_definition() {
             output_tokens: 2,
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
+            reasoning_tokens: Some(1),
             cost_usd: Some(0.1),
         }),
         extension_states: vec![ExtensionStateSnapshot {

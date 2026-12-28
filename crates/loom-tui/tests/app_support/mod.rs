@@ -97,6 +97,7 @@ pub fn snapshot_with(messages: Vec<SnapshotMessage>) -> Snapshot {
             output_tokens: 30,
             cache_read_input_tokens: 40,
             cache_creation_input_tokens: 5,
+            reasoning_tokens: None,
             cost_usd: Some(0.0123),
         }),
         extension_states: Vec::new(),
@@ -488,6 +489,9 @@ pub fn session_entry(session_id: &str, name: Option<&str>) -> SessionListEntry {
         message_count: 1,
         updated_at: None,
         model: None,
+        last_user_message: None,
+        status: None,
+        resumable: false,
         relationship: None,
         subsession: None,
     }

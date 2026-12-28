@@ -315,6 +315,9 @@ fn rich_entry(
         message_count,
         updated_at,
         model: model.map(str::to_string),
+        last_user_message: None,
+        status: None,
+        resumable: false,
         relationship: None,
         subsession: None,
     }
@@ -827,6 +830,7 @@ fn usage_without_cost_hides_cost_segment() {
         output_tokens: 2,
         cache_read_input_tokens: 0,
         cache_creation_input_tokens: 0,
+        reasoning_tokens: None,
         cost_usd: None,
     });
     let mut state = state_with(&snapshot);

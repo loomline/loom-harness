@@ -170,6 +170,7 @@ fn estimate_cost_arithmetic_includes_cache_tokens() {
         cache_read_input_tokens: Some(200_000),
         cache_creation_input_tokens: Some(100_000),
         budget_units: None,
+        reasoning_tokens: None,
     };
     // 3 + 7.5 + 0.06 + 0.375
     let cost = pricing.estimate_cost(&usage);
@@ -204,6 +205,7 @@ fn estimate_cost_arithmetic_includes_cache_tokens() {
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
         budget_units: None,
+        reasoning_tokens: None,
     };
     let cost = pricing.estimate_cost(&no_cache);
     assert!((cost - 18.0).abs() < 1e-9, "cost was {cost}");

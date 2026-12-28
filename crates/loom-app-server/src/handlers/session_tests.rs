@@ -394,3 +394,112 @@ async fn error_turn_clears_queued_follow_up_without_starting_second_turn() {
     assert!(state.follow_ups.is_empty());
     assert!(!shared.user_input_pending.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn compact_forwards_instructions_and_emits_tokens_and_summary() {
+    struct InstructedCompactBackend {
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        seen_instructions: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl SessionBackend for InstructedCompactBackend {
+        fn session_id(&self) -> String {
+            self.session_id.clone()
+        }
+        fn model(&self) -> Option<String> {
+            Some("test-model".to_string())
+        }
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            Box::new(NullSteer)
+        }
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            Ok(AgentEndReason::Completed)
+        }
+        async fn compact(&mut self, _cancel: CancellationToken) -> Result<bool, LoomError> {
+            panic!("compact_with_options should be called instead");
+        }
+        async fn compact_with_options(
+            &mut self,
+            instructions: Option<String>,
+            _cancel: CancellationToken,
+        ) -> Result<crate::CompactReport, LoomError> {
+            *self.seen_instructions.lock().unwrap() = instructions;
+            Ok(crate::CompactReport {
+                compacted: true,
+                tokens_before: Some(4200),
+                summary: Some("kept key decisions".to_string()),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+    let session = store.create().unwrap();
+    let seen_instructions = Arc::new(std::sync::Mutex::new(None));
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel(32);
+    let config = ServerConfig::new(Arc::new(FileBlobStore::for_dir(dir.path().join("blobs"))));
+    let factory: crate::backend::BackendFactory = Arc::new(|_request: BackendRequest| {
+        Err(LoomError::new(loom_core::ErrorKind::Internal, "unused"))
+    });
+    let state = Arc::new(ConnectionState::new(config, factory, outbound_tx.clone()));
+    let shared = Arc::new(RuntimeShared::new(
+        session.id.clone(),
+        store.clone(),
+        outbound_tx,
+        64,
+    ));
+    let runtime = Arc::new(SessionRuntime {
+        shared,
+        backend: AsyncMutex::new(Box::new(InstructedCompactBackend {
+            session_id: session.id.clone(),
+            store: store.clone(),
+            seen_instructions: seen_instructions.clone(),
+        })),
+        extension_ui: None,
+        extensions_enabled: true,
+        background_tasks: StdMutex::new(Vec::new()),
+    });
+    state.ownership.insert(session.id.clone(), runtime).await;
+    let request = Request::new(1, methods::SESSION_COMPACT).with_params(serde_json::json!({
+        "session_id": session.id,
+        "instructions": "focus on open bugs"
+    }));
+    let result = super::session::compact(&state, &request)
+        .await
+        .expect("compact succeeds");
+    assert_eq!(result["status"], "compacted");
+    assert_eq!(
+        seen_instructions.lock().unwrap().as_deref(),
+        Some("focus on open bugs")
+    );
+    let mut saw_end = false;
+    while let Ok(outbound) = outbound_rx.try_recv() {
+        let crate::server::Outbound::Notification(notification) = outbound else {
+            continue;
+        };
+        if let Some(params) = notification.params
+            && let Ok(parsed) = serde_json::from_value::<loom_protocol::SessionEventParams>(params)
+            && let loom_protocol::SessionEvent::CompactionEnd {
+                tokens_before,
+                summary,
+                ..
+            } = parsed.event
+        {
+            assert_eq!(tokens_before, Some(4200));
+            assert_eq!(summary.as_deref(), Some("kept key decisions"));
+            saw_end = true;
+        }
+    }
+    assert!(saw_end, "expected CompactionEnd notification");
+}

@@ -268,6 +268,7 @@ fn footer_line_combines_hint_status_and_activity_within_width() {
         output_tokens: 5,
         cache_read_input_tokens: 0,
         cache_creation_input_tokens: 0,
+        reasoning_tokens: None,
         cost_usd: Some(0.0012),
     });
     state.activity = Activity::Retrying {

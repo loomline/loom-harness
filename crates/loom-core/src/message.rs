@@ -548,6 +548,10 @@ pub struct Usage {
     /// unchanged and callers fall back to weighted token accounting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_units: Option<f64>,
+    /// Provider-reported reasoning / thinking output tokens when exposed
+    /// separately. Absent when the provider does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
 }
 
 impl Usage {

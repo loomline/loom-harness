@@ -60,6 +60,7 @@ fn assistant_ok() -> Message {
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
         budget_units: None,
+        reasoning_tokens: None,
     });
     message
 }
@@ -844,4 +845,53 @@ async fn durable_journal_is_bounded_and_tolerates_truncated_tail() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(persisted.last().unwrap().seq, TOTAL_EVENTS * 2);
+}
+
+#[tokio::test]
+async fn session_list_populates_preview_status_and_resumable() {
+    let env = ControlEnv::new();
+    let long_prompt = format!("first line\n  second line   {}", "word ".repeat(30));
+    let store = env.store();
+    let session = store.create().unwrap();
+    store
+        .append(
+            &session.id,
+            loom_session::EntryKind::Message {
+                message: Message::user(long_prompt),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &session.id,
+            loom_session::EntryKind::InvocationStarted {
+                execution: loom_core::ExecutionRef::new(&session.id, "agent", "inv-1"),
+                parent_invocation_id: None,
+                root_invocation_id: "inv-1".to_string(),
+                trigger: loom_core::ExecutionTrigger::Custom("prompt".to_string()),
+                client_request_id: None,
+            },
+        )
+        .unwrap();
+    let (mut client, handle) = env.spawn(env.config().with_store(store));
+    client.initialize().await;
+    let listed = client.call("session/list", json!({})).await;
+    let entry = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["session_id"] == session.id)
+        .expect("created session present");
+    let preview = entry["last_user_message"].as_str().expect("preview");
+    assert!(preview.starts_with("first line second line "));
+    assert!(!preview.contains('\n'));
+    assert!(
+        preview.chars().count() <= 120,
+        "preview len: {}",
+        preview.chars().count()
+    );
+    assert!(preview.ends_with("..."));
+    assert_eq!(entry["status"], "idle");
+    assert_eq!(entry["resumable"], true);
+    stop_server(client, handle).await;
 }

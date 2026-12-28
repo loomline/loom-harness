@@ -137,6 +137,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("cache_read_input_tokens", non_negative_integer()),
                 ("cache_creation_input_tokens", non_negative_integer()),
                 ("budget_units", number()),
+                ("reasoning_tokens", non_negative_integer()),
             ],
         ),
     );
@@ -433,6 +434,8 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                     ("outcome", reference("CompactionOutcome")),
                     ("error", reference("LoomError")),
                     ("context", reference("ContextUsage")),
+                    ("tokens_before", non_negative_integer()),
+                    ("summary", string()),
                 ],
             ),
             event_variant(

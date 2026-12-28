@@ -196,6 +196,48 @@ pub(crate) fn latest_session_model(session: &Session) -> Option<String> {
     latest_session_model_identity(session).0
 }
 
+/// Bounded single-line preview of the latest user message on the active branch.
+pub(crate) fn latest_user_message_preview(session: &Session, max_chars: usize) -> Option<String> {
+    let path = session.current_path().ok();
+    let entries: Vec<&loom_session::SessionEntry> = match path {
+        Some(path) => path,
+        None => session.entries.iter().collect(),
+    };
+    for entry in entries.into_iter().rev() {
+        let EntryKind::Message { message } = &entry.kind else {
+            continue;
+        };
+        if message.role != loom_core::Role::User {
+            continue;
+        }
+        let mut collapsed = String::new();
+        for block in &message.content {
+            let loom_core::ContentBlock::Text { text } = block else {
+                continue;
+            };
+            for word in text.split_whitespace() {
+                if !collapsed.is_empty() {
+                    collapsed.push(' ');
+                }
+                collapsed.push_str(word);
+            }
+        }
+        if collapsed.is_empty() {
+            continue;
+        }
+        if collapsed.chars().count() <= max_chars {
+            return Some(collapsed);
+        }
+        let keep = max_chars.saturating_sub(3);
+        let mut truncated: String = collapsed.chars().take(keep).collect();
+        if max_chars >= 3 {
+            truncated.push_str("...");
+        }
+        return Some(truncated);
+    }
+    None
+}
+
 /// Applies backend-reported context fields to session metadata.
 pub(crate) fn apply_context_info(
     info: &mut SessionInfo,

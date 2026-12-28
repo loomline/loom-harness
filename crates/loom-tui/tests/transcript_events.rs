@@ -755,6 +755,8 @@ fn retry_compaction_and_error_notices_use_real_enum_variants() {
         outcome: CompactionOutcome::Compacted,
         error: None,
         context: None,
+        tokens_before: None,
+        summary: None,
     }));
     assert!(transcript.apply_event(&SessionEvent::CompactionStart {
         trigger: CompactionTrigger::Threshold {
@@ -768,18 +770,24 @@ fn retry_compaction_and_error_notices_use_real_enum_variants() {
         outcome: CompactionOutcome::Failed,
         error: Some(LoomError::new(ErrorKind::Upstream, "nope")),
         context: None,
+        tokens_before: None,
+        summary: None,
     }));
     assert!(transcript.apply_event(&SessionEvent::CompactionEnd {
         trigger: CompactionTrigger::Manual,
         outcome: CompactionOutcome::Skipped,
         error: None,
         context: None,
+        tokens_before: None,
+        summary: None,
     }));
     assert!(transcript.apply_event(&SessionEvent::CompactionEnd {
         trigger: CompactionTrigger::Manual,
         outcome: CompactionOutcome::Failed,
         error: None,
         context: None,
+        tokens_before: None,
+        summary: None,
     }));
     assert!(transcript.apply_event(&SessionEvent::Error {
         error: LoomError::new(ErrorKind::Upstream, "model exploded"),

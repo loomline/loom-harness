@@ -64,8 +64,8 @@ pub use openai::responses::{
     build_openai_responses_request_with_capabilities,
 };
 pub use retry_after::{
-    MAX_HEADER_RETRY_DELAY, RetryHeaders, parse_go_duration, parse_http_date, parse_retry_after,
-    parse_retry_after_ms, parse_rfc3339_timestamp, parse_unix_epoch_delay,
+    MAX_HEADER_RETRY_DELAY, RateLimitHeaders, RetryHeaders, parse_go_duration, parse_http_date,
+    parse_retry_after, parse_retry_after_ms, parse_rfc3339_timestamp, parse_unix_epoch_delay,
 };
 pub use routing::{
     RoutingModelProvider, VirtualModelRouteDecision, VirtualModelRouter, VirtualModelStateStore,

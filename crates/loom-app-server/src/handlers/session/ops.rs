@@ -712,13 +712,17 @@ pub(in crate::handlers) async fn compact(
                 trigger: CompactionTrigger::Manual,
             })
             .await;
-        match backend.compact(cancel.clone()).await {
-            Ok(compacted) => {
+        let fallback_tokens_before = backend.context_usage().map(|usage| usage.prompt_tokens);
+        match backend
+            .compact_with_options(params.instructions.clone(), cancel.clone())
+            .await
+        {
+            Ok(report) => {
                 let context_usage = backend.context_usage();
                 let context_window = backend.context_window();
                 let mut info = backend.session_info();
                 apply_context_info(&mut info, context_window, context_usage.clone());
-                let (status, outcome) = if compacted {
+                let (status, outcome) = if report.compacted {
                     (CompactStatus::Compacted, CompactionOutcome::Compacted)
                 } else {
                     (CompactStatus::Skipped, CompactionOutcome::Skipped)
@@ -729,6 +733,8 @@ pub(in crate::handlers) async fn compact(
                         outcome,
                         error: None,
                         context: context_usage,
+                        tokens_before: report.tokens_before.or(fallback_tokens_before),
+                        summary: report.summary,
                     })
                     .await;
                 {
@@ -748,6 +754,8 @@ pub(in crate::handlers) async fn compact(
                         outcome: CompactionOutcome::Failed,
                         error: Some(error.clone()),
                         context: None,
+                        tokens_before: fallback_tokens_before,
+                        summary: None,
                     })
                     .await;
                 Err(map_loom_error(error, error_codes::INTERNAL_ERROR))

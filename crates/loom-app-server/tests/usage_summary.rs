@@ -15,6 +15,7 @@ fn completed_turn() -> RunBehavior {
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
             budget_units: None,
+            reasoning_tokens: None,
         }),
     );
     RunBehavior::Script(vec![
@@ -36,6 +37,7 @@ fn summary(input: u64, output: u64, cost: Option<f64>) -> SessionUsageSummary {
         output_tokens: output,
         cache_read_input_tokens: 3,
         cache_creation_input_tokens: 2,
+        reasoning_tokens: None,
         cost_usd: cost,
     }
 }

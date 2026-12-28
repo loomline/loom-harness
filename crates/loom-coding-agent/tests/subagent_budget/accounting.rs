@@ -548,6 +548,7 @@ async fn budget_exhaustion_persists_final_message_and_usage_and_skips_tool_calls
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
         budget_units: None,
+        reasoning_tokens: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         final_msg,

@@ -206,3 +206,60 @@ fn retry_headers_respect_precedence_and_duplicate_should_retry_fails_closed() {
         Some(true)
     );
 }
+
+#[test]
+fn rate_limit_headers_parse_openai_anthropic_and_return_none_when_absent() {
+    use loom_providers::RateLimitHeaders;
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    assert_eq!(RateLimitHeaders::from_header_map(&HeaderMap::new()), None);
+
+    let mut openai = HeaderMap::new();
+    openai.insert(
+        "x-ratelimit-remaining-requests",
+        HeaderValue::from_static("42"),
+    );
+    openai.insert(
+        "x-ratelimit-limit-requests",
+        HeaderValue::from_static("100"),
+    );
+    openai.insert(
+        "x-ratelimit-remaining-tokens",
+        HeaderValue::from_static("9000"),
+    );
+    openai.insert(
+        "x-ratelimit-limit-tokens",
+        HeaderValue::from_static("50000"),
+    );
+    openai.insert("x-ratelimit-reset-requests", HeaderValue::from_static("5s"));
+    let parsed = RateLimitHeaders::from_header_map(&openai).expect("openai rate limits");
+    assert_eq!(parsed.remaining_requests, Some(42));
+    assert_eq!(parsed.limit_requests, Some(100));
+    assert_eq!(parsed.remaining_tokens, Some(9000));
+    assert_eq!(parsed.limit_tokens, Some(50000));
+    assert!(parsed.reset_at_ms.is_some());
+    assert_eq!(parsed.window_label, None);
+
+    let mut anthropic = HeaderMap::new();
+    anthropic.insert(
+        "anthropic-ratelimit-requests-remaining",
+        HeaderValue::from_static("7"),
+    );
+    anthropic.insert(
+        "anthropic-ratelimit-requests-limit",
+        HeaderValue::from_static("50"),
+    );
+    anthropic.insert(
+        "anthropic-ratelimit-requests-reset",
+        HeaderValue::from_static("2026-01-01T00:00:00Z"),
+    );
+    anthropic.insert(
+        "anthropic-ratelimit-unified-representative-claim",
+        HeaderValue::from_static("five_hour"),
+    );
+    let parsed = RateLimitHeaders::from_header_map(&anthropic).expect("anthropic rate limits");
+    assert_eq!(parsed.remaining_requests, Some(7));
+    assert_eq!(parsed.limit_requests, Some(50));
+    assert_eq!(parsed.reset_at_ms, Some(1_767_225_600_000));
+    assert_eq!(parsed.window_label.as_deref(), Some("five_hour"));
+}

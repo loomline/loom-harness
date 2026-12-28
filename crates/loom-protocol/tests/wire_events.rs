@@ -34,6 +34,7 @@ fn assistant_message_with_media() -> Message {
         cache_read_input_tokens: Some(1),
         cache_creation_input_tokens: None,
         budget_units: None,
+        reasoning_tokens: None,
     });
     message.stop_reason = Some(StopReason::EndTurn);
     message
@@ -207,6 +208,8 @@ fn every_session_event_variant_roundtrips_with_wire_type_name() {
                 outcome: CompactionOutcome::Failed,
                 error: Some(err.clone()),
                 context: None,
+                tokens_before: Some(1234),
+                summary: None,
             },
             "compaction_end",
         ),
@@ -301,9 +304,13 @@ fn optional_event_fields_are_omitted_when_none() {
         outcome: CompactionOutcome::Skipped,
         error: None,
         context: None,
+        tokens_before: None,
+        summary: None,
     }))
     .unwrap();
     assert!(end_compaction["event"].get("error").is_none());
+    assert!(end_compaction["event"].get("tokens_before").is_none());
+    assert!(end_compaction["event"].get("summary").is_none());
     assert_eq!(end_compaction["event"]["trigger"]["type"], "overflow");
     assert_eq!(end_compaction["event"]["trigger"]["attempt"], 1);
 

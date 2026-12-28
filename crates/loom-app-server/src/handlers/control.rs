@@ -24,8 +24,9 @@ use super::{parse_params, parse_params_or_default, to_value};
 use crate::error::{is_session_not_found, map_loom_error, map_session_error, map_store_error};
 use crate::runtime::{
     SessionRuntime, apply_context_info, emit_extension_content_updates_locked,
-    emit_extension_state_updates_locked, emit_ui_descriptor_updates_locked, latest_session_model,
-    latest_session_name, merge_runtime_info_identity,
+    emit_extension_state_updates_locked, emit_ui_descriptor_updates_locked,
+    has_abandoned_invocation, is_resumable_state, latest_session_model, latest_session_name,
+    latest_user_message_preview, merge_runtime_info_identity,
 };
 use crate::server::ConnectionState;
 
@@ -169,6 +170,9 @@ pub(super) async fn session_list(
                     message_count: summary.message_count,
                     updated_at: summary.updated_at,
                     model: latest_session_model(&session),
+                    last_user_message: latest_user_message_preview(&session, 120),
+                    status: Some("idle".to_string()),
+                    resumable: has_abandoned_invocation(&session),
                     relationship: None,
                     subsession: None,
                 };
@@ -184,8 +188,34 @@ pub(super) async fn session_list(
             RpcError::internal_error(format!("session list task failed: {error}"))
         })??;
     let live_subsessions = collect_live_subsessions(state).await;
+    // Clone live runtime handles and release the owners lock before locking
+    // individual runtime states to preserve lock order.
+    let live_runtimes: Vec<(String, Arc<SessionRuntime>)> = {
+        let owners = state.ownership.lock_owners().await;
+        owners
+            .iter()
+            .map(|(id, runtime)| (id.clone(), runtime.clone()))
+            .collect()
+    };
+    let mut live_statuses = std::collections::HashMap::with_capacity(live_runtimes.len());
+    for (session_id, runtime) in live_runtimes {
+        let status = if runtime.shared.is_killed() {
+            loom_protocol::SessionStatus::Killed
+        } else {
+            let is_running = runtime.shared.state.lock().await.active.is_some();
+            if is_running {
+                loom_protocol::SessionStatus::Running
+            } else if runtime.shared.pause_reason().is_some() {
+                loom_protocol::SessionStatus::Paused
+            } else {
+                loom_protocol::SessionStatus::Idle
+            }
+        };
+        live_statuses.insert(session_id, status);
+    }
     let mut sessions = Vec::with_capacity(raw_entries.len());
     for mut entry in raw_entries {
+        let abandoned = entry.resumable;
         if let Some(desc) = live_subsessions.get(&entry.session_id) {
             entry.subsession = Some(desc.clone());
             if entry.relationship.is_none() && !desc.parent_session_id.is_empty() {
@@ -197,6 +227,18 @@ pub(super) async fn session_list(
             if desc.model.is_some() {
                 entry.model = desc.model.clone();
             }
+        }
+        if let Some(&status) = live_statuses.get(&entry.session_id) {
+            entry.status = serde_json::to_value(status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string));
+            entry.resumable = is_resumable_state(status, entry.subsession.as_ref(), abandoned);
+        } else if let Some(desc) = entry.subsession.as_ref() {
+            entry.status = serde_json::to_value(desc.state)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string));
+            entry.resumable =
+                is_resumable_state(loom_protocol::SessionStatus::Idle, Some(desc), abandoned);
         }
         if let Some(live_decorator) = &state.config.live_session_decorator {
             live_decorator(&mut entry);

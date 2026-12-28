@@ -40,6 +40,7 @@ fn usage(input: u64, output: u64) -> Usage {
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
         budget_units: None,
+        reasoning_tokens: None,
     }
 }
 
@@ -133,6 +134,7 @@ fn record_usage_appends_entry_with_model_and_updates_leaf() {
         cache_read_input_tokens: Some(5),
         cache_creation_input_tokens: Some(3),
         budget_units: None,
+        reasoning_tokens: Some(2),
     };
     let entry = record_usage(&store, &id, &value, Some("claude")).unwrap();
     assert_eq!(entry.parent_id.as_deref(), Some(first.id.as_str()));
@@ -190,6 +192,7 @@ fn usage_totals_groups_by_model_ordered_with_none_first() {
         cache_read_input_tokens: None,
         cache_creation_input_tokens: Some(3),
         budget_units: None,
+        reasoning_tokens: None,
     };
     let b = Usage {
         input_tokens: 10,
@@ -197,6 +200,7 @@ fn usage_totals_groups_by_model_ordered_with_none_first() {
         cache_read_input_tokens: Some(5),
         cache_creation_input_tokens: Some(7),
         budget_units: None,
+        reasoning_tokens: Some(6),
     };
     let a = Usage {
         input_tokens: 100,
@@ -204,6 +208,7 @@ fn usage_totals_groups_by_model_ordered_with_none_first() {
         cache_read_input_tokens: Some(50),
         cache_creation_input_tokens: None,
         budget_units: None,
+        reasoning_tokens: None,
     };
     let entries = vec![
         model_usage_entry("g1", None, b, Some("model-b")),
@@ -222,6 +227,7 @@ fn usage_totals_groups_by_model_ordered_with_none_first() {
                 output_tokens: 2,
                 cache_read_input_tokens: 0,
                 cache_creation_input_tokens: 3,
+                reasoning_tokens: None,
             },
             ModelUsageTotals {
                 model: Some("model-a".to_string()),
@@ -229,6 +235,7 @@ fn usage_totals_groups_by_model_ordered_with_none_first() {
                 output_tokens: 200,
                 cache_read_input_tokens: 50,
                 cache_creation_input_tokens: 0,
+                reasoning_tokens: None,
             },
             ModelUsageTotals {
                 model: Some("model-b".to_string()),
@@ -236,6 +243,7 @@ fn usage_totals_groups_by_model_ordered_with_none_first() {
                 output_tokens: 40,
                 cache_read_input_tokens: 10,
                 cache_creation_input_tokens: 14,
+                reasoning_tokens: Some(12),
             },
         ]
     );
@@ -268,6 +276,7 @@ fn usage_totals_covers_compaction_history_but_only_current_branch() {
             output_tokens: 12,
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
+            reasoning_tokens: None,
         }]
     );
 }

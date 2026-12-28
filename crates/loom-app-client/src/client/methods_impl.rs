@@ -305,10 +305,20 @@ impl AppClient {
         &self,
         session_id: &str,
     ) -> Result<SessionCompactResult, ClientError> {
+        self.session_compact_with_instructions(session_id, None)
+            .await
+    }
+
+    pub async fn session_compact_with_instructions(
+        &self,
+        session_id: &str,
+        instructions: Option<String>,
+    ) -> Result<SessionCompactResult, ClientError> {
         self.request_typed(
             methods::SESSION_COMPACT,
             Some(&SessionCompactParams {
                 session_id: session_id.to_string(),
+                instructions,
                 client_request_id: None,
                 expected_revision: None,
             }),

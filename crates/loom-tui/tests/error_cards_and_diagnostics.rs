@@ -212,6 +212,8 @@ fn compaction_timeline_updates_single_cell_in_place() {
         outcome: CompactionOutcome::Compacted,
         error: None,
         context: None,
+        tokens_before: None,
+        summary: None,
     });
     assert_eq!(transcript.cells().len(), 1);
     match transcript.cells()[0].kind() {

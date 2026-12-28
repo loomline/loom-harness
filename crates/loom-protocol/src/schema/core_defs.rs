@@ -291,6 +291,20 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
         ),
     );
     add(
+        "RateLimitSnapshot",
+        object(
+            &[],
+            vec![
+                ("remaining_requests", non_negative_integer()),
+                ("limit_requests", non_negative_integer()),
+                ("remaining_tokens", non_negative_integer()),
+                ("limit_tokens", non_negative_integer()),
+                ("reset_at_ms", non_negative_integer()),
+                ("window_label", string()),
+            ],
+        ),
+    );
+    add(
         "SessionInfo",
         object(
             &[],
@@ -301,6 +315,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("permission_mode", string()),
                 ("thinking_level", string()),
                 ("context", reference("ContextUsage")),
+                ("rate_limits", reference("RateLimitSnapshot")),
                 ("last_error", reference("FailureRecord")),
                 ("metadata", json!({ "type": "object" })),
             ],
@@ -320,6 +335,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("output_tokens", non_negative_integer()),
                 ("cache_read_input_tokens", non_negative_integer()),
                 ("cache_creation_input_tokens", non_negative_integer()),
+                ("reasoning_tokens", non_negative_integer()),
                 ("cost_usd", number()),
             ],
         ),
@@ -739,6 +755,9 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("message_count", non_negative_integer()),
                 ("updated_at", non_negative_integer()),
                 ("model", string()),
+                ("last_user_message", string()),
+                ("status", string()),
+                ("resumable", boolean()),
                 ("relationship", reference("SessionRelationship")),
                 ("subsession", reference("SubsessionDescriptor")),
             ],
@@ -914,6 +933,18 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
     add(
         "SessionReadResult",
         object(&["snapshot"], vec![("snapshot", reference("Snapshot"))]),
+    );
+    add(
+        "SessionCompactParams",
+        object(
+            &["session_id"],
+            vec![
+                ("session_id", string()),
+                ("instructions", string()),
+                ("client_request_id", string()),
+                ("expected_revision", non_negative_integer()),
+            ],
+        ),
     );
     add(
         "SessionContinueParams",

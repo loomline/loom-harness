@@ -421,6 +421,7 @@ fn child_usage_summary(session: &Session) -> Option<loom_protocol::SessionUsageS
         output_tokens: 0,
         cache_read_input_tokens: 0,
         cache_creation_input_tokens: 0,
+        reasoning_tokens: None,
         cost_usd: None,
     };
     for row in totals {
@@ -432,6 +433,14 @@ fn child_usage_summary(session: &Session) -> Option<loom_protocol::SessionUsageS
         summary.cache_creation_input_tokens = summary
             .cache_creation_input_tokens
             .saturating_add(row.cache_creation_input_tokens);
+        if let Some(reasoning) = row.reasoning_tokens {
+            summary.reasoning_tokens = Some(
+                summary
+                    .reasoning_tokens
+                    .unwrap_or(0)
+                    .saturating_add(reasoning),
+            );
+        }
     }
     Some(summary)
 }
@@ -728,6 +737,7 @@ mod tests {
                         cache_read_input_tokens: Some(10),
                         cache_creation_input_tokens: Some(5),
                         budget_units: None,
+                        reasoning_tokens: None,
                     },
                 },
             )

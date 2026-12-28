@@ -21,6 +21,7 @@ use loom_protocol::{ContextUsage, ExtensionStateSnapshot, SessionInfo, SessionUs
 use loom_session::SessionStore;
 
 use crate::app_server_model_switch::{SessionModelSwitchHandle, SharedAppliedSwitch};
+use crate::app_server_ui::protocol_ui_state;
 pub use crate::catalog::apply_persisted_model;
 use crate::catalog::{EnvKeys, resolve_requested_model, try_build_catalog_with_base};
 use crate::config::RuntimeConfig;
@@ -68,91 +69,6 @@ impl SteerSink for SessionSteerSink {
     fn drain_undelivered(&self) -> Vec<AgentInput> {
         self.0.drain_undelivered()
     }
-}
-
-fn protocol_ui_slot(slot: loom_ui_contract::UiSlot) -> loom_protocol::ui_descriptors::UiSlot {
-    use loom_protocol::ui_descriptors::UiSlot as Wire;
-    match slot {
-        loom_ui_contract::UiSlot::Status => Wire::Status,
-        loom_ui_contract::UiSlot::Widget => Wire::Widget,
-        loom_ui_contract::UiSlot::Header => Wire::Header,
-        loom_ui_contract::UiSlot::Footer => Wire::Footer,
-        loom_ui_contract::UiSlot::Toast => Wire::Toast,
-    }
-}
-
-fn protocol_ui_descriptor(
-    descriptor: loom_ui_contract::UiDescriptor,
-) -> loom_protocol::ui_descriptors::UiDescriptor {
-    use loom_protocol::ui_descriptors::UiDescriptorLevel as WireLevel;
-    loom_protocol::ui_descriptors::UiDescriptor {
-        extension: descriptor.extension,
-        id: descriptor.id,
-        slot: protocol_ui_slot(descriptor.slot),
-        text: descriptor.text,
-        title: descriptor.title,
-        detail: descriptor.detail,
-        level: descriptor.level.map(|level| match level {
-            loom_ui_contract::UiDescriptorLevel::Info => WireLevel::Info,
-            loom_ui_contract::UiDescriptorLevel::Warning => WireLevel::Warning,
-            loom_ui_contract::UiDescriptorLevel::Error => WireLevel::Error,
-            loom_ui_contract::UiDescriptorLevel::Success => WireLevel::Success,
-        }),
-        progress: descriptor.progress.map(|progress| {
-            loom_protocol::ui_descriptors::UiDescriptorProgress {
-                current: progress.current,
-                total: progress.total,
-            }
-        }),
-        custom_type: descriptor.custom_type,
-        ephemeral: descriptor.ephemeral,
-        ttl_ms: descriptor.ttl_ms,
-    }
-}
-
-fn protocol_ui_render_descriptor(
-    descriptor: loom_ui_contract::UiRenderDescriptor,
-) -> loom_protocol::ui_descriptors::UiRenderDescriptor {
-    use loom_protocol::ui_descriptors::UiRenderKind as Wire;
-    let kind = match descriptor.kind {
-        loom_ui_contract::UiRenderKind::Message => Wire::Message,
-        loom_ui_contract::UiRenderKind::Entry => Wire::Entry,
-        loom_ui_contract::UiRenderKind::Tool => Wire::Tool,
-    };
-    loom_protocol::ui_descriptors::UiRenderDescriptor {
-        extension: descriptor.extension,
-        kind,
-        custom_type: descriptor.custom_type,
-        fallback_text: descriptor.fallback_text,
-        title: descriptor.title,
-        label: descriptor.label,
-        accent: descriptor.accent,
-        structured_content: descriptor.structured_content,
-        slots: descriptor.slots,
-        group_key: descriptor.group_key,
-        group_label: descriptor.group_label,
-    }
-}
-
-fn protocol_ui_state(
-    (descriptors, render_descriptors): (
-        Vec<loom_ui_contract::UiDescriptor>,
-        Vec<loom_ui_contract::UiRenderDescriptor>,
-    ),
-) -> (
-    Vec<loom_protocol::ui_descriptors::UiDescriptor>,
-    Vec<loom_protocol::ui_descriptors::UiRenderDescriptor>,
-) {
-    (
-        descriptors
-            .into_iter()
-            .map(protocol_ui_descriptor)
-            .collect(),
-        render_descriptors
-            .into_iter()
-            .map(protocol_ui_render_descriptor)
-            .collect(),
-    )
 }
 
 /// Maps a model catalog to the protocol `model/list` summary shape, including
@@ -797,10 +713,46 @@ impl SessionBackend for RuntimeSessionBackend {
     }
 
     async fn compact(&mut self, cancel: CancellationToken) -> Result<bool, LoomError> {
-        self.session
-            .compact_with_cancel(true, cancel)
+        self.compact_with_options(None, cancel)
             .await
-            .map(|entry| entry.is_some())
+            .map(|report| report.compacted)
+    }
+
+    async fn compact_with_options(
+        &mut self,
+        instructions: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<loom_app_server::CompactReport, LoomError> {
+        let fallback_tokens_before = self.context_usage().map(|usage| usage.prompt_tokens);
+        let entry = self
+            .session
+            .compact_with_options_and_cancel(true, instructions, cancel)
+            .await?;
+        let Some(entry) = entry else {
+            return Ok(loom_app_server::CompactReport {
+                compacted: false,
+                tokens_before: fallback_tokens_before,
+                summary: None,
+            });
+        };
+        let (tokens_before, summary) = match entry.kind {
+            loom_session::EntryKind::Compaction {
+                summary,
+                tokens_before,
+                ..
+            } => (
+                tokens_before
+                    .and_then(|value| u64::try_from(value).ok())
+                    .or(fallback_tokens_before),
+                Some(summary),
+            ),
+            _ => (fallback_tokens_before, None),
+        };
+        Ok(loom_app_server::CompactReport {
+            compacted: true,
+            tokens_before,
+            summary,
+        })
     }
 
     fn usage_summary(&self) -> Option<SessionUsageSummary> {
@@ -810,6 +762,7 @@ impl SessionBackend for RuntimeSessionBackend {
             output_tokens: 0,
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
+            reasoning_tokens: None,
             cost_usd: None,
         };
         for model in totals {
@@ -821,6 +774,14 @@ impl SessionBackend for RuntimeSessionBackend {
             summary.cache_creation_input_tokens = summary
                 .cache_creation_input_tokens
                 .saturating_add(model.cache_creation_input_tokens);
+            if let Some(reasoning) = model.reasoning_tokens {
+                summary.reasoning_tokens = Some(
+                    summary
+                        .reasoning_tokens
+                        .unwrap_or(0)
+                        .saturating_add(reasoning),
+                );
+            }
         }
         Some(summary)
     }

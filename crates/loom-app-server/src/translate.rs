@@ -331,6 +331,12 @@ impl Translator {
                 // On successful compaction the pre-compaction usage no longer
                 // reflects the active context window; suppress stale context
                 // projections while preserving `last_usage` for `turn_end.usage`.
+                let tokens_before = match trigger {
+                    loom_core::CompactionTrigger::Threshold { estimated_tokens } => {
+                        u64::try_from(*estimated_tokens).ok()
+                    }
+                    _ => self.last_usage.as_ref().map(|u| u.prompt_tokens()),
+                };
                 let context = if *outcome == loom_core::CompactionOutcome::Compacted {
                     self.context_reset_by_compaction = true;
                     self.context_window.map(|context_window| ContextUsage {
@@ -347,6 +353,8 @@ impl Translator {
                     outcome: *outcome,
                     error: error.clone(),
                     context,
+                    tokens_before,
+                    summary: None,
                 }]
             }
             AgentEvent::TurnEnd { turn } => {
