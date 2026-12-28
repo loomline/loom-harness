@@ -80,11 +80,10 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
 
 ## App-Server Prompt Tracking, TUI Hygiene & Plan Decoupling
 
-- **Cancellation `Drop` guard on `ExtensionUiShared::show` `[hits: 2]`**:
-  `loom-app-server/src/extension_ui.rs` and `turn.rs` must pair
-  `pending_ui_prompt_count` registration with an RAII `Drop` guard and atomic
-  resolve-unregister transitions so dropped futures or aborted turns cannot leak
-  `waiting_for_input: true` or race `UiPromptStateChanged`.
+- **Cancellation `Drop` guard & reconnect parity on `ExtensionUiShared` `[hits: 3]`**:
+  Pair `pending_ui_prompt_count` with an RAII `Drop` guard, update `PendingUi::params.document` in `ExtensionUiShared::update`, and seed `Snapshot::pending_extension_ui` across all four TUI snapshot paths (`from_snapshot_with_renderers`, `apply_opened`, `apply_resync`, `apply_reloaded`) while propagating returned `Effect`s.
+- **App-server lock order, pruned subscribers & journal shutdown `[hits: 1]`**:
+  Never acquire `ownership.owners` while holding `runtime.shared.state` (`try_load`/`try_subscribe` use `ensure_subscribed_for_runtime`); check `ownership.has_other_subscribers` in `unsubscribe` so pruned slow subscribers cannot tear down healthy shared sessions; fall back to snapshot-only in `try_subscribe` when `1 + replay_params.len() > outbound.capacity()`; send `JournalCommand::Shutdown` before dropping `tx` in `JournalFile::close` so stray sender clones cannot deadlock `blocking_recv`.
 - **TUI advisory keybinding hints & UTF-8 slicing `[hits: 1]`**:
   `loom-tui/src/keymap.rs` must block unmodified printable `KeyCode::Char(_)`
   keys from plugin `KeybindingHint` entries and use
