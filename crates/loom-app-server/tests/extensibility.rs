@@ -153,6 +153,10 @@ async fn default_capabilities_match_previous_advertisement() {
         loom_protocol::methods::BOARD_POST,
         loom_protocol::methods::BOARD_MARK_READ,
         loom_protocol::methods::ARTIFACT_LIST,
+        loom_protocol::methods::TASK_LIST,
+        loom_protocol::methods::TASK_READ_OUTPUT,
+        loom_protocol::methods::TASK_STOP,
+        loom_protocol::methods::TASK_SEND_INPUT,
     ];
     for expected in loom_protocol::methods::ALL {
         if opt_in.contains(expected) {

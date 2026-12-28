@@ -63,6 +63,10 @@ pub use loom_protocol::results::{
     SessionUnsubscribeResult, Snapshot, SnapshotMessage, ThemeDescriptor,
 };
 pub use loom_protocol::subsession::{SubsessionDescriptor, SubsessionPhase, SubsessionState};
+pub use loom_protocol::tasks::{
+    TaskDescriptor, TaskListParams, TaskListResult, TaskReadOutputParams, TaskReadOutputResult,
+    TaskSendInputParams, TaskSendInputResult, TaskStopParams, TaskStopResult,
+};
 pub use loom_protocol::triggers::{
     TriggerGroup, TriggerItem, TriggerKind, TriggerListParams, TriggerListResult,
 };

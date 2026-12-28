@@ -27,6 +27,7 @@ pub fn snapshot(messages: Vec<Message>) -> Snapshot {
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info: SessionInfo::default(),
         messages: messages
             .into_iter()

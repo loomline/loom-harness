@@ -291,6 +291,7 @@ fn snapshot_and_event_carry_descriptor_fields_with_skip_empty() {
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info: SessionInfo::default(),
         messages: vec![],
         history_cursor: None,

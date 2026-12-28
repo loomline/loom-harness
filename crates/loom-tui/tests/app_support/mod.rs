@@ -72,6 +72,7 @@ pub fn snapshot_with(messages: Vec<SnapshotMessage>) -> Snapshot {
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info: {
             let mut info = SessionInfo::default();
             info.name = Some("demo".to_string());

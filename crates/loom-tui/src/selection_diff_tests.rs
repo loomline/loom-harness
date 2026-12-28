@@ -85,6 +85,7 @@ fn transcript_with_diff(
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info: SessionInfo::default(),
         messages: vec![
             SnapshotMessage {
@@ -361,6 +362,7 @@ fn diff_slash_command_cycles_sets_validates_and_invalidates_cells() {
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info: SessionInfo::default(),
         messages: vec![SnapshotMessage {
             entry_id: None,

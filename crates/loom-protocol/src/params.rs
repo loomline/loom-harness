@@ -131,6 +131,10 @@ pub struct ServerCapabilities {
     /// queue and supports `session/dequeue_input`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub input_queue: bool,
+    /// True when the server tracks detached background tasks and supports
+    /// `task/list`, `task/read_output`, `task/stop`, and `task/send_input`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tasks: bool,
 }
 
 fn is_false(value: &bool) -> bool {

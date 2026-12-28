@@ -23,6 +23,7 @@ struct RegistryInner {
     ownership: Option<Arc<SessionOwnershipRegistry>>,
     store: Option<Arc<dyn SessionStore>>,
     child_brokers_installed: HashSet<String>,
+    child_observers_installed: HashSet<String>,
 }
 
 /// Shared map linking live parent sessions to their [`SubagentHost`] so
@@ -48,6 +49,7 @@ impl SubagentHostRegistry {
                 ownership: None,
                 store: None,
                 child_brokers_installed: HashSet::new(),
+                child_observers_installed: HashSet::new(),
             })),
         }
     }
@@ -98,7 +100,7 @@ impl SubagentHostRegistry {
         store: Arc<dyn SessionStore>,
     ) {
         let parent_id = parent_session_id.into();
-        let (ownership, should_install_broker) = {
+        let (ownership, should_install_broker, should_install_observer) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.parents.insert(parent_id.clone(), host.clone());
             if guard.store.is_none() {
@@ -109,12 +111,25 @@ impl SubagentHostRegistry {
                     .child_to_parent
                     .insert(child.child_session_id, parent_id.clone());
             }
-            let install = guard.ownership.is_some()
-                && guard.child_brokers_installed.insert(parent_id.clone());
-            (guard.ownership.clone(), install)
+            let has_ownership = guard.ownership.is_some();
+            let install_broker =
+                has_ownership && guard.child_brokers_installed.insert(parent_id.clone());
+            let install_observer =
+                has_ownership && guard.child_observers_installed.insert(parent_id.clone());
+            (guard.ownership.clone(), install_broker, install_observer)
         };
-        if should_install_broker && let Some(ownership) = ownership {
-            install_child_approval_bubbling(&host, parent_id, store, ownership);
+        if let Some(ownership) = ownership {
+            if should_install_broker {
+                install_child_approval_bubbling(
+                    &host,
+                    parent_id.clone(),
+                    store.clone(),
+                    ownership.clone(),
+                );
+            }
+            if should_install_observer {
+                install_child_lifecycle_observer(self.clone(), &host, store, ownership);
+            }
         }
     }
 
@@ -334,33 +349,120 @@ pub(crate) fn map_child_phase(phase: ChildPhase) -> SubsessionPhase {
     }
 }
 
-pub(crate) fn persisted_child_status(
+pub(crate) struct PersistedChildStatus {
+    pub(crate) status: String,
+    pub(crate) started_at_ms: Option<u64>,
+    pub(crate) ended_at_ms: Option<u64>,
+    pub(crate) duration_ms: Option<u64>,
+    pub(crate) error: Option<String>,
+}
+
+pub(crate) fn persisted_child_status_record(
     store: &dyn SessionStore,
     parent_session_id: &str,
     child_session_id: &str,
-) -> Option<String> {
+) -> Option<PersistedChildStatus> {
     let parent = store.load(parent_session_id).ok()?;
-    parent.entries.iter().rev().find_map(|entry| {
+    let mut started_at_ms = None;
+    let mut latest = None;
+    for entry in &parent.entries {
         let EntryKind::Custom {
             namespace: Some(ns),
             data,
         } = &entry.kind
         else {
-            return None;
+            continue;
         };
-        if ns != "subagent" {
-            return None;
+        if ns != "subagent"
+            || data.get("record").and_then(|v| v.as_str()) != Some("status")
+            || data.get("child_session_id").and_then(|v| v.as_str()) != Some(child_session_id)
+        {
+            continue;
         }
-        if data.get("record").and_then(|v| v.as_str()) != Some("status") {
-            return None;
+        if let Some(ts) = data.get("started_at_ms").and_then(|v| v.as_u64())
+            && started_at_ms.is_none()
+        {
+            started_at_ms = Some(ts);
         }
-        if data.get("child_session_id").and_then(|v| v.as_str()) != Some(child_session_id) {
-            return None;
+        if let Some(status) = data.get("status").and_then(|v| v.as_str()) {
+            latest = Some(PersistedChildStatus {
+                status: status.to_string(),
+                started_at_ms: data
+                    .get("started_at_ms")
+                    .and_then(|v| v.as_u64())
+                    .or(started_at_ms),
+                ended_at_ms: data.get("ended_at_ms").and_then(|v| v.as_u64()),
+                duration_ms: data.get("duration_ms").and_then(|v| v.as_u64()),
+                error: data
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            });
         }
-        data.get("status")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-    })
+    }
+    latest
+}
+
+pub(crate) fn persisted_child_status(
+    store: &dyn SessionStore,
+    parent_session_id: &str,
+    child_session_id: &str,
+) -> Option<String> {
+    persisted_child_status_record(store, parent_session_id, child_session_id).map(|r| r.status)
+}
+
+fn child_usage_summary(session: &Session) -> Option<loom_protocol::SessionUsageSummary> {
+    let totals = loom_session::usage_totals(session).ok()?;
+    if totals.is_empty() {
+        return None;
+    }
+    let mut summary = loom_protocol::SessionUsageSummary {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cost_usd: None,
+    };
+    for row in totals {
+        summary.input_tokens = summary.input_tokens.saturating_add(row.input_tokens);
+        summary.output_tokens = summary.output_tokens.saturating_add(row.output_tokens);
+        summary.cache_read_input_tokens = summary
+            .cache_read_input_tokens
+            .saturating_add(row.cache_read_input_tokens);
+        summary.cache_creation_input_tokens = summary
+            .cache_creation_input_tokens
+            .saturating_add(row.cache_creation_input_tokens);
+    }
+    Some(summary)
+}
+
+fn install_child_lifecycle_observer(
+    registry: SubagentHostRegistry,
+    host: &SubagentHost,
+    store: Arc<dyn SessionStore>,
+    ownership: Arc<SessionOwnershipRegistry>,
+) {
+    let obs_host = host.clone();
+    host.set_child_lifecycle_observer(Some(Arc::new(move |parent_id: &str, child_id: &str| {
+        registry.register_child(child_id.to_string(), parent_id.to_string());
+        let descriptor = build_subsession_descriptor(child_id, parent_id, Some(&obs_host), &store);
+        let subagents = obs_host
+            .runtime()
+            .list_children(Some(parent_id))
+            .into_iter()
+            .filter(|c| c.state.is_running())
+            .count();
+        let parent_id = parent_id.to_string();
+        let ownership = ownership.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                ownership.emit_subsession_updated(descriptor).await;
+                ownership
+                    .emit_subagent_active_work(&parent_id, subagents)
+                    .await;
+            });
+        }
+    })));
 }
 
 pub(crate) fn persisted_child_ids_in_spawn_order(
@@ -446,12 +548,13 @@ pub(crate) fn build_subsession_descriptor(
             .find(|c| c.child_session_id == child_session_id)
     });
 
+    let persisted =
+        persisted_child_status_record(store.as_ref(), parent_session_id, child_session_id);
     let (state, pause_reason, phase) = if let Some(summary) = &live_summary {
         let (s, pr) = map_child_state(summary.state);
         (s, pr, map_child_phase(summary.phase))
     } else {
-        match persisted_child_status(store.as_ref(), parent_session_id, child_session_id).as_deref()
-        {
+        match persisted.as_ref().map(|r| r.status.as_str()) {
             Some("killed") => (SubsessionState::Killed, None, SubsessionPhase::Finished),
             Some("running") => (SubsessionState::Running, None, SubsessionPhase::Running),
             Some("failed") => (SubsessionState::Failed, None, SubsessionPhase::Finished),
@@ -480,6 +583,43 @@ pub(crate) fn build_subsession_descriptor(
     let description = def.map(|d| d.description.clone()).unwrap_or_default();
     let color = def.and_then(|d| d.color.clone());
     let model = persisted_model.or_else(|| def.and_then(|d| d.model.clone()));
+    let telemetry = host.and_then(|h| h.child_telemetry(child_session_id));
+    let started_at_ms = telemetry
+        .as_ref()
+        .and_then(|t| t.started_at_ms)
+        .or_else(|| persisted.as_ref().and_then(|p| p.started_at_ms));
+    let ended_at_ms = telemetry
+        .as_ref()
+        .and_then(|t| t.ended_at_ms)
+        .or_else(|| persisted.as_ref().and_then(|p| p.ended_at_ms));
+    let duration_ms = ended_at_ms
+        .and_then(|end| started_at_ms.map(|start| end.saturating_sub(start)))
+        .or_else(|| persisted.as_ref().and_then(|p| p.duration_ms));
+    let depth = live_summary
+        .as_ref()
+        .map(|s| s.depth)
+        .or_else(|| meta.as_ref().and_then(|m| m.depth));
+    let usage = child_session.as_ref().and_then(child_usage_summary);
+    let last_activity_at_ms = telemetry
+        .as_ref()
+        .and_then(|t| t.last_activity_at_ms)
+        .or(ended_at_ms)
+        .or(started_at_ms);
+    let current_activity = (state == SubsessionState::Running)
+        .then(|| telemetry.as_ref().and_then(|t| t.current_activity.clone()))
+        .flatten();
+    let error = matches!(
+        state,
+        SubsessionState::Failed | SubsessionState::TimedOut | SubsessionState::Interrupted
+    )
+    .then(|| {
+        telemetry
+            .as_ref()
+            .and_then(|t| t.error.clone())
+            .or_else(|| persisted.as_ref().and_then(|p| p.error.clone()))
+    })
+    .flatten();
+    let tool_use_id = telemetry.and_then(|t| t.tool_use_id);
 
     SubsessionDescriptor {
         child_session_id: child_session_id.to_string(),
@@ -489,14 +629,19 @@ pub(crate) fn build_subsession_descriptor(
         state,
         pause_reason,
         phase,
-        started_at_ms: None,
-        ended_at_ms: None,
-        duration_ms: None,
+        started_at_ms,
+        ended_at_ms,
+        duration_ms,
         model,
         color,
-        tool_use_id: None,
+        tool_use_id,
         pending_approvals,
         interactive: !state.is_killed(),
+        depth,
+        usage,
+        last_activity_at_ms,
+        current_activity,
+        error,
     }
 }
 
@@ -542,4 +687,95 @@ pub(crate) async fn emit_subsession_updated(
         return;
     };
     ownership.emit_subsession_updated(descriptor).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::Usage;
+    use loom_session::FileSessionStore;
+    use serde_json::json;
+
+    #[test]
+    fn build_subsession_descriptor_populates_timestamps_depth_usage_and_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let parent = store.create().unwrap();
+        let child = store.create().unwrap();
+
+        store
+            .append(
+                &child.id,
+                EntryKind::Custom {
+                    namespace: Some("subagent".to_string()),
+                    data: json!({
+                        "record": "child_metadata",
+                        "parent_session_id": parent.id,
+                        "name": "worker-1",
+                        "depth": 2,
+                    }),
+                },
+            )
+            .unwrap();
+        store
+            .append(
+                &child.id,
+                EntryKind::Usage {
+                    model: Some("test-model".to_string()),
+                    usage: Usage {
+                        input_tokens: 120,
+                        output_tokens: 45,
+                        cache_read_input_tokens: Some(10),
+                        cache_creation_input_tokens: Some(5),
+                        budget_units: None,
+                    },
+                },
+            )
+            .unwrap();
+        store
+            .append(
+                &parent.id,
+                EntryKind::Custom {
+                    namespace: Some("subagent".to_string()),
+                    data: json!({
+                        "record": "status",
+                        "child_session_id": child.id,
+                        "status": "running",
+                        "started_at_ms": 1_000,
+                    }),
+                },
+            )
+            .unwrap();
+        store
+            .append(
+                &parent.id,
+                EntryKind::Custom {
+                    namespace: Some("subagent".to_string()),
+                    data: json!({
+                        "record": "status",
+                        "child_session_id": child.id,
+                        "status": "failed",
+                        "ended_at_ms": 1_450,
+                        "duration_ms": 450,
+                        "error": "boom",
+                    }),
+                },
+            )
+            .unwrap();
+
+        let desc = build_subsession_descriptor(&child.id, &parent.id, None, &store);
+        assert_eq!(desc.state, SubsessionState::Failed);
+        assert_eq!(desc.started_at_ms, Some(1_000));
+        assert_eq!(desc.ended_at_ms, Some(1_450));
+        assert_eq!(desc.duration_ms, Some(450));
+        assert_eq!(desc.depth, Some(2));
+        assert_eq!(desc.last_activity_at_ms, Some(1_450));
+        assert_eq!(desc.current_activity, None);
+        assert_eq!(desc.error.as_deref(), Some("boom"));
+        let usage = desc.usage.expect("aggregated child usage");
+        assert_eq!(usage.input_tokens, 120);
+        assert_eq!(usage.output_tokens, 45);
+        assert_eq!(usage.cache_read_input_tokens, 10);
+        assert_eq!(usage.cache_creation_input_tokens, 5);
+    }
 }

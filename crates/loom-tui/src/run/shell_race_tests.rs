@@ -37,6 +37,7 @@ fn snapshot(session_id: &str, log_epoch: u64, seq: u64) -> Snapshot {
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info: SessionInfo::default(),
         messages: Vec::new(),
         history_cursor: None,

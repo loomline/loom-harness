@@ -750,6 +750,8 @@ fn strip_subagent_display_framing(output: &str, expanded: bool) -> String {
 const NOTIFICATION_PREFIX: &str = "[subagent notification: ";
 const CHILD_PREFIX: &str = "child: ";
 const DEFINITION_PREFIX: &str = "definition: ";
+const TASK_NOTIFICATION_PREFIX: &str = "[task notification: ";
+const TASK_PREFIX: &str = "task: ";
 
 /// Classifies coding-agent subagent notification frames as generic custom
 /// transcript items so `loom-tui` never parses domain message text.
@@ -889,9 +891,81 @@ impl<'a> HeaderCursor<'a> {
     }
 }
 
+/// Classifies coding-agent background task notification frames as generic
+/// custom transcript items so they render as compact task cards instead of
+/// raw user prompt bubbles and are excluded from `/fork` pickers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TaskNotificationRenderer;
+
+impl TranscriptItemRenderer for TaskNotificationRenderer {
+    fn classify(&self, message: &Message) -> Option<TranscriptItem> {
+        if message.role != loom_app_client::Role::User {
+            return None;
+        }
+        let joined = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                loom_app_client::ContentBlock::Text { text } if !text.is_empty() => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        parse_task_notification(&joined)
+    }
+}
+
+fn parse_task_notification(text: &str) -> Option<TranscriptItem> {
+    let rest = text.strip_prefix(TASK_NOTIFICATION_PREFIX)?;
+    let (header, after_header) = match rest.split_once('\n') {
+        Some((header, after)) => (header, Some(after)),
+        None => (rest, None),
+    };
+    let kind = header
+        .strip_suffix(']')
+        .unwrap_or(header)
+        .trim()
+        .to_string();
+    let after = after_header.unwrap_or("");
+    let mut cursor = HeaderCursor::new(after);
+    let task_id = cursor
+        .peek_line()
+        .and_then(|line| header_value(line, TASK_PREFIX))
+        .inspect(|_| {
+            cursor.take_line();
+        });
+    let body = if task_id.is_some()
+        && cursor
+            .peek_line()
+            .is_some_and(|line| line.trim().is_empty())
+    {
+        cursor.take_line();
+        cursor.remainder()
+    } else if task_id.is_some() {
+        cursor.remainder()
+    } else {
+        after
+    };
+    let mut meta = Vec::new();
+    if let Some(id) = task_id {
+        meta.push(format!("task: {id}"));
+    }
+    Some(TranscriptItem {
+        custom_type: "notification".to_string(),
+        header: format!("task notification: {kind}"),
+        meta,
+        text: body.to_string(),
+        child_session_id: None,
+    })
+}
+
 /// Build the registry of coding-agent transcript item renderers for TUI launch.
 pub fn coding_transcript_item_renderers() -> TranscriptItemRendererRegistry {
-    TranscriptItemRendererRegistry::new().with_renderer(Arc::new(SubagentNotificationRenderer))
+    TranscriptItemRendererRegistry::new()
+        .with_renderer(Arc::new(SubagentNotificationRenderer))
+        .with_renderer(Arc::new(TaskNotificationRenderer))
 }
 
 /// Build the registry of coding-agent tool renderers for TUI launch.

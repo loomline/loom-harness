@@ -18,7 +18,7 @@ use loom_subagent::{
 };
 use serde_json::{Value, json};
 
-use super::notifications::status_event_sink;
+use super::telemetry::telemetry_status_event_sink;
 use super::worktree::worktree_path_for;
 use super::{SubagentContext, SubagentHost};
 
@@ -327,7 +327,12 @@ impl SubagentHost {
         if runtime.return_budget().blob_store.is_none() {
             runtime.set_blob_store(Some(workspace_blob_store(&context)));
         }
-        let events = status_event_sink(context.store.clone(), parent_session_id.clone());
+        let events = telemetry_status_event_sink(
+            self.clone(),
+            context.store.clone(),
+            parent_session_id.clone(),
+            None,
+        );
         let launcher = self.foreground_launcher(worktree);
         let runner = self.background_runner(worktree);
         let mut outcome = runtime

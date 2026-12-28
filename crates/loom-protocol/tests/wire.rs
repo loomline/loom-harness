@@ -83,6 +83,7 @@ fn initialize_roundtrip_and_capabilities_defaults() {
             permission_mode_descriptors: Vec::new(),
             approval_recorder: true,
             input_queue: true,
+            tasks: true,
         },
         workspace: None,
     };
@@ -418,6 +419,7 @@ fn results_roundtrip_and_wire_names() {
             index: 1,
         }),
         active_work: None,
+        tasks: Vec::new(),
         info,
         messages: vec![SnapshotMessage {
             entry_id: Some("e1".into()),
@@ -475,6 +477,7 @@ fn results_roundtrip_and_wire_names() {
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info: SessionInfo::default(),
         messages: vec![],
         history_cursor: None,

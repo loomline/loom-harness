@@ -7,6 +7,7 @@ mod session;
 #[cfg(test)]
 mod session_tests;
 mod subsession;
+mod task;
 
 use std::sync::Arc;
 
@@ -131,6 +132,7 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
             permission_mode_descriptors: capabilities.permission_mode_descriptors.clone(),
             approval_recorder: capabilities.approval_recorder,
             input_queue: capabilities.input_queue,
+            tasks: capabilities.tasks,
         },
         workspace: state.config.workspace.clone(),
     };

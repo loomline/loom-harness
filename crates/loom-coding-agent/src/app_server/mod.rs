@@ -432,6 +432,14 @@ impl SessionBackend for CodingSessionBackend {
         )))
     }
 
+    fn task_control(&self) -> Option<Arc<dyn loom_app_server::TaskControl>> {
+        self.session.runtime_backend().task_control()
+    }
+
+    fn set_task_event_sink(&mut self, sink: loom_app_server::TaskEventSink) {
+        self.session.runtime_backend_mut().set_task_event_sink(sink);
+    }
+
     fn list_triggers(&self, prefix: Option<&str>, query: Option<&str>) -> Vec<TriggerGroup> {
         if let Some(registry) = &self.registry {
             return trigger_groups_for_session(registry, self.session.session_id(), prefix, query);

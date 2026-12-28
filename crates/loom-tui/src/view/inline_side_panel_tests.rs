@@ -21,6 +21,7 @@ fn state_with_panel() -> AppState {
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info: loom_app_client::SessionInfo::default(),
         messages: vec![SnapshotMessage {
             entry_id: None,

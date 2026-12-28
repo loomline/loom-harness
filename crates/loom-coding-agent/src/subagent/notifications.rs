@@ -18,7 +18,6 @@ use loom_subagent::{
 use super::SubagentContext;
 
 pub use loom_subagent::ADVISORY_WAKE_TURN_LIMIT;
-pub(crate) use loom_subagent::status_event_sink;
 
 struct AppSerializerBridge(Arc<dyn ChildEventSerializer>);
 

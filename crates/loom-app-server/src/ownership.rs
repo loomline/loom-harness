@@ -427,6 +427,16 @@ impl SessionOwnershipRegistry {
         }
     }
 
+    /// Updates cached active subagent count on the live owning runtime and emits
+    /// a transient `active_work_updated` notification.
+    pub async fn emit_subagent_active_work(&self, parent_session_id: &str, subagents: usize) {
+        if let Some(parent_runtime) = self.get(parent_session_id).await {
+            parent_runtime
+                .shared
+                .emit_subagent_active_work_sync(subagents);
+        }
+    }
+
     pub async fn is_deleting(&self, session_id: &str) -> bool {
         self.deleting_sessions.lock().await.contains(session_id)
     }
@@ -977,6 +987,7 @@ fn build_cold_snapshot(session: &Session) -> Result<Snapshot, RpcError> {
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info,
         messages,
         history_cursor,

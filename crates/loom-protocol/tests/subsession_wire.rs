@@ -27,6 +27,11 @@ fn subsession_descriptor_and_event_roundtrip() {
         tool_use_id: Some("call-9".to_string()),
         pending_approvals: 2,
         interactive: true,
+        depth: Some(1),
+        usage: None,
+        last_activity_at_ms: Some(150),
+        current_activity: Some("running tests".to_string()),
+        error: None,
     };
     let encoded = serde_json::to_value(&descriptor).unwrap();
     assert_eq!(encoded["state"], "paused");

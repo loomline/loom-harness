@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::events::SessionUsageSummary;
+
 /// Lifecycle state of a child/subsession managed by a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -44,7 +46,7 @@ pub enum SubsessionPhase {
 
 /// Host-published metadata describing one child session in snapshots, events,
 /// and `session/list` entries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubsessionDescriptor {
     pub child_session_id: String,
     pub parent_session_id: String,
@@ -71,4 +73,14 @@ pub struct SubsessionDescriptor {
     pub pending_approvals: usize,
     #[serde(default)]
     pub interactive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SessionUsageSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_activity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }

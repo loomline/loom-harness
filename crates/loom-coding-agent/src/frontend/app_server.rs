@@ -57,6 +57,7 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
     let capabilities = loom_app_server::BackendCapabilities {
         boards: true,
         artifact_list: true,
+        tasks: true,
         permission_mode_descriptors: coding_permission_mode_descriptors(configured_mode.as_deref()),
         ..loom_app_server::BackendCapabilities::default()
     };

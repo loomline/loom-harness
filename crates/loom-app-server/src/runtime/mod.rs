@@ -122,6 +122,14 @@ pub struct RuntimeShared {
     command_completer: std::sync::RwLock<Option<Arc<dyn crate::backend::CommandCompleter>>>,
     /// Optional lock-free parent-hosted subsession control handle.
     subsession_control: std::sync::RwLock<Option<Arc<dyn crate::backend::SubsessionControl>>>,
+    /// Optional lock-free detached task inspection and control handle.
+    task_control: std::sync::RwLock<Option<Arc<dyn crate::TaskControl>>>,
+    /// Lock-free copy of the durable sequence counter for transient events.
+    last_seq: AtomicU64,
+    /// Lock-free cached `(background_tasks, subagents)` counts for live
+    /// `active_work_updated` emissions.
+    cached_background_tasks: std::sync::atomic::AtomicUsize,
+    cached_subagents: std::sync::atomic::AtomicUsize,
     /// Optional lock-free handle draining client-visible extension content
     /// updates while a turn holds the backend lock.
     extension_content_drainer: std::sync::RwLock<Option<crate::backend::ExtensionContentDrainer>>,
@@ -315,6 +323,10 @@ impl RuntimeShared {
             model_switch_handle: std::sync::RwLock::new(None),
             command_completer: std::sync::RwLock::new(None),
             subsession_control: std::sync::RwLock::new(None),
+            task_control: std::sync::RwLock::new(None),
+            last_seq: AtomicU64::new(seq),
+            cached_background_tasks: std::sync::atomic::AtomicUsize::new(0),
+            cached_subagents: std::sync::atomic::AtomicUsize::new(0),
             extension_content_drainer: std::sync::RwLock::new(None),
             subsession_idempotency: SubsessionIdempotency::default(),
             routing_to_subsession: tokio::sync::watch::channel(0).0,
@@ -424,6 +436,7 @@ impl RuntimeShared {
         let transient = event.is_transient();
         if !transient {
             state.seq += 1;
+            self.last_seq.store(state.seq, Ordering::SeqCst);
         }
         let seq = state.seq;
         let active_turn_id = state.active.as_ref().map(|active| active.turn_id.as_str());
@@ -758,6 +771,107 @@ impl RuntimeShared {
             .subsession_control
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
+    }
+
+    pub fn task_control(&self) -> Option<Arc<dyn crate::TaskControl>> {
+        self.task_control
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_task_control(&self, handle: Option<Arc<dyn crate::TaskControl>>) {
+        *self
+            .task_control
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
+    }
+
+    /// Updates cached `(background_tasks, subagents)` counts without locking.
+    pub fn set_cached_active_work(&self, background_tasks: usize, subagents: usize) {
+        self.cached_background_tasks
+            .store(background_tasks, Ordering::SeqCst);
+        self.cached_subagents.store(subagents, Ordering::SeqCst);
+    }
+
+    /// Reads cached `(background_tasks, subagents)` counts without locking.
+    pub fn cached_active_work(&self) -> (usize, usize) {
+        (
+            self.cached_background_tasks.load(Ordering::SeqCst),
+            self.cached_subagents.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Synchronously emits a live transient session event stamped with the
+    /// latest durable sequence counter without acquiring the async state lock.
+    pub fn emit_transient_sync(&self, event: SessionEvent) {
+        debug_assert!(event.is_transient());
+        if self.is_deleted() || self.is_unsubscribed() || self.outbound_close.is_cancelled() {
+            return;
+        }
+        let seq = self.last_seq.load(Ordering::SeqCst);
+        let (execution, frame) = event_correlation(&self.session_id, None, &event);
+        let params = SessionEventParams {
+            session_id: self.session_id.clone(),
+            log_epoch: self.log_epoch,
+            seq,
+            event_id: Uuid::new_v4().simple().to_string(),
+            timestamp: now_unix_ms(),
+            execution: Some(execution),
+            frame: Some(frame),
+            event,
+        };
+        let value = serde_json::to_value(&params).expect("session event params serialize");
+        let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
+        self.ownership
+            .broadcast_transient(&self.session_id, notification);
+    }
+
+    /// Emits a transient `task_updated` event followed by `active_work_updated`
+    /// with refreshed active task counts.
+    pub fn emit_task_updated_sync(&self, task: loom_protocol::tasks::TaskDescriptor) {
+        let background_tasks = self
+            .task_control()
+            .map(|control| {
+                control
+                    .list_tasks()
+                    .iter()
+                    .filter(|item| crate::is_active_task_state(&item.state))
+                    .count()
+            })
+            .unwrap_or_else(|| self.cached_background_tasks.load(Ordering::SeqCst));
+        self.cached_background_tasks
+            .store(background_tasks, Ordering::SeqCst);
+        let subagents = self.cached_subagents.load(Ordering::SeqCst);
+        self.emit_transient_sync(SessionEvent::TaskUpdated { task });
+        self.emit_transient_sync(SessionEvent::ActiveWorkUpdated {
+            active_work: loom_protocol::results::ActiveBackgroundWork {
+                background_tasks,
+                subagents,
+            },
+        });
+    }
+
+    /// Updates cached active subagent count and emits a transient
+    /// `active_work_updated` event.
+    pub fn emit_subagent_active_work_sync(&self, subagents: usize) {
+        let background_tasks = self
+            .task_control()
+            .map(|control| {
+                control
+                    .list_tasks()
+                    .iter()
+                    .filter(|item| crate::is_active_task_state(&item.state))
+                    .count()
+            })
+            .unwrap_or_else(|| self.cached_background_tasks.load(Ordering::SeqCst));
+        self.set_cached_active_work(background_tasks, subagents);
+        self.emit_transient_sync(SessionEvent::ActiveWorkUpdated {
+            active_work: loom_protocol::results::ActiveBackgroundWork {
+                background_tasks,
+                subagents,
+            },
+        });
     }
 
     pub fn extension_content_drainer(&self) -> Option<crate::backend::ExtensionContentDrainer> {

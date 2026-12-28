@@ -36,6 +36,7 @@ fn snapshot(session_id: &str) -> Snapshot {
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info: SessionInfo::default(),
         messages: vec![SnapshotMessage {
             entry_id: Some("u1".to_string()),

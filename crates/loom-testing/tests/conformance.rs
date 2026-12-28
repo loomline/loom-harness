@@ -114,6 +114,7 @@ fn protocol_capability_negotiation_and_type_roundtrips() {
             retry_events: true,
             approval_recorder: false,
             input_queue: false,
+            tasks: false,
             methods: methods::ALL
                 .iter()
                 .map(|method| method.to_string())

@@ -360,6 +360,8 @@ pub struct RuntimeSessionBackend {
     applied_model_switch: SharedAppliedSwitch,
     #[cfg(feature = "extensions")]
     completer_aliases: crate::app_server_complete::SharedCommandAliasMap,
+    #[cfg(feature = "tasks")]
+    task_observer: crate::app_server_tasks::TaskObserverSlot,
 }
 
 impl RuntimeSessionBackend {
@@ -376,6 +378,8 @@ impl RuntimeSessionBackend {
             applied_model_switch: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(feature = "extensions")]
             completer_aliases,
+            #[cfg(feature = "tasks")]
+            task_observer: crate::app_server_tasks::TaskObserverSlot::default(),
         }
     }
 
@@ -563,6 +567,35 @@ impl SessionBackend for RuntimeSessionBackend {
 
     fn subsession_control(&self) -> Option<Arc<dyn loom_app_server::SubsessionControl>> {
         self.subsession_control.clone()
+    }
+
+    fn task_control(&self) -> Option<Arc<dyn loom_app_server::TaskControl>> {
+        #[cfg(feature = "tasks")]
+        {
+            self.session.task_registry().map(|registry| {
+                Arc::new(crate::app_server_tasks::RuntimeTaskControl::new(
+                    Arc::clone(registry),
+                    self.session.session_id_shared(),
+                )) as Arc<dyn loom_app_server::TaskControl>
+            })
+        }
+        #[cfg(not(feature = "tasks"))]
+        {
+            None
+        }
+    }
+
+    fn set_task_event_sink(&mut self, sink: loom_app_server::TaskEventSink) {
+        #[cfg(feature = "tasks")]
+        if let Some(registry) = self.session.task_registry() {
+            self.task_observer.install(
+                Arc::clone(registry),
+                self.session.session_id_shared(),
+                sink,
+            );
+        }
+        #[cfg(not(feature = "tasks"))]
+        let _ = sink;
     }
 
     fn command_completer(&self) -> Option<Arc<dyn loom_app_server::CommandCompleter>> {

@@ -43,6 +43,11 @@ fn descriptor(
         tool_use_id: None,
         pending_approvals: 0,
         interactive,
+        depth: None,
+        usage: None,
+        last_activity_at_ms: None,
+        current_activity: None,
+        error: None,
     }
 }
 

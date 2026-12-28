@@ -357,6 +357,11 @@ async fn snapshot_resumable_covers_all_subsession_states_for_load_and_read() {
             tool_use_id: None,
             pending_approvals: 0,
             interactive: !state.is_killed(),
+            depth: None,
+            usage: None,
+            last_activity_at_ms: None,
+            current_activity: None,
+            error: None,
         };
 
     let cases = [

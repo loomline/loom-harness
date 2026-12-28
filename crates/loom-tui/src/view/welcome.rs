@@ -543,6 +543,7 @@ mod tests {
             subsessions: Vec::new(),
             active_turn: None,
             active_work: None,
+            tasks: Vec::new(),
             info: loom_app_client::SessionInfo::default(),
             messages: Vec::new(),
             history_cursor: None,

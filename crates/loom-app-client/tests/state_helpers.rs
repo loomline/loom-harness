@@ -25,6 +25,7 @@ fn snapshot(
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info: SessionInfo::default(),
         messages: Vec::<SnapshotMessage>::new(),
         history_cursor: None,

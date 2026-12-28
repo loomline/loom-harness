@@ -365,7 +365,7 @@ pub struct SessionRelationship {
     pub kind: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionListEntry {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,7 +387,7 @@ pub struct SessionListEntry {
     pub subsession: Option<SubsessionDescriptor>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionListResult {
     pub sessions: Vec<SessionListEntry>,
 }
@@ -597,6 +597,9 @@ pub struct Snapshot {
     /// Active background tasks and subagents associated with this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_work: Option<ActiveBackgroundWork>,
+    /// Live or retained detached background tasks owned by this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<crate::tasks::TaskDescriptor>,
     #[serde(default)]
     pub info: SessionInfo,
     #[serde(default)]

@@ -38,6 +38,7 @@ fn snapshot(session_id: &str, log_epoch: u64, seq: u64) -> Snapshot {
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info: SessionInfo::default(),
         messages: Vec::new(),
         history_cursor: None,
@@ -115,6 +116,11 @@ fn descriptor(child_id: &str, parent_id: &str, label: &str) -> SubsessionDescrip
         tool_use_id: None,
         pending_approvals: 0,
         interactive: true,
+        depth: None,
+        usage: None,
+        last_activity_at_ms: None,
+        current_activity: None,
+        error: None,
     }
 }
 

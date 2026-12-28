@@ -11,6 +11,7 @@ mod notifications;
 mod skills;
 mod skills_deps;
 mod spawn;
+mod telemetry;
 mod tool_host;
 mod worktree;
 
@@ -200,6 +201,8 @@ pub(crate) struct HostInner {
     pub(crate) approval_cleanup_handlers: StdMutex<Vec<ChildApprovalCleanupHook>>,
     pub(crate) child_model_targets: StdMutex<HashMap<String, child_lifecycle::ChildModelHandles>>,
     pub(crate) kill_diffs: StdMutex<HashMap<String, String>>,
+    pub(crate) child_telemetry: telemetry::ChildTelemetryStore,
+    pub(crate) child_lifecycle_observer: StdMutex<Option<telemetry::ChildLifecycleObserver>>,
     extension_controller: StdMutex<Option<Arc<RuntimeExtensionController>>>,
 }
 
@@ -336,6 +339,8 @@ impl SubagentHost {
                 approval_cleanup_handlers: StdMutex::new(Vec::new()),
                 child_model_targets: StdMutex::new(HashMap::new()),
                 kill_diffs: StdMutex::new(HashMap::new()),
+                child_telemetry: telemetry::ChildTelemetryStore::default(),
+                child_lifecycle_observer: StdMutex::new(None),
                 extension_controller: StdMutex::new(None),
             }),
         };

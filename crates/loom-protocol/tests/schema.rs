@@ -305,6 +305,7 @@ fn initialize_and_envelope_samples_match_definitions() {
             permission_mode_descriptors: Vec::new(),
             approval_recorder: true,
             input_queue: true,
+            tasks: true,
         },
         workspace: Some(WorkspaceInfo {
             root: "/workspace".to_string(),
@@ -390,6 +391,7 @@ fn snapshot_sample_matches_definition() {
             background_tasks: 0,
             subagents: 0,
         }),
+        tasks: Vec::new(),
         info,
         messages: vec![SnapshotMessage {
             entry_id: Some("entry-1".to_string()),
@@ -473,6 +475,8 @@ fn session_event_variants_and_samples_match_definitions() {
         ("ui_descriptors", vec![]),
         ("ui_resources", vec![]),
         ("subsession_updated", vec!["descriptor"]),
+        ("task_updated", vec!["task"]),
+        ("active_work_updated", vec!["active_work"]),
         ("board_posted", vec!["board_id", "post"]),
         ("commands_changed", vec![]),
         ("themes_changed", vec![]),

@@ -73,6 +73,7 @@ fn snapshot(session_id: &str, name: Option<&str>) -> Snapshot {
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info: {
             let mut info = SessionInfo::default();
             info.name = name.map(str::to_string);

@@ -264,6 +264,15 @@ impl SubagentHost {
         child_session_id: &str,
         event: &loom_core::AgentEvent,
     ) {
+        match event {
+            loom_core::AgentEvent::ToolExecutionStart { tool_name, .. } => {
+                self.record_child_activity(child_session_id, Some(format!("running {tool_name}")));
+            }
+            loom_core::AgentEvent::ToolExecutionEnd { .. } => {
+                self.record_child_activity(child_session_id, None);
+            }
+            _ => {}
+        }
         let tx = self
             .inner
             .child_turn_sinks
@@ -528,17 +537,25 @@ impl SubagentHost {
         let Ok(parent_context) = self.context_for(parent_id) else {
             return;
         };
+        let (started_at_ms, ended_at_ms) = self.record_child_finished(child_session_id, None);
+        let mut payload = serde_json::json!({
+            "record": "status",
+            "child_session_id": child_session_id,
+            "status": "killed",
+            "ended_at_ms": ended_at_ms,
+        });
+        if let Some(started) = started_at_ms {
+            payload["started_at_ms"] = serde_json::json!(started);
+            payload["duration_ms"] = serde_json::json!(ended_at_ms.saturating_sub(started));
+        }
         let _ = parent_context.store.append(
             parent_id,
             EntryKind::Custom {
                 namespace: Some("subagent".to_string()),
-                data: serde_json::json!({
-                    "record": "status",
-                    "child_session_id": child_session_id,
-                    "status": "killed",
-                }),
+                data: payload,
             },
         );
+        self.notify_child_lifecycle(parent_id, child_session_id);
         let worktree_path = match metadata.worktree_path.clone() {
             Some(path) => Some(path),
             None if metadata.worktree => {

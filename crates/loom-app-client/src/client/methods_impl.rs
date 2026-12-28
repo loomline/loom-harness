@@ -33,6 +33,10 @@ use loom_protocol::results::{
     SessionSetThinkingResult, SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeResult,
     SessionUnsubscribeResult,
 };
+use loom_protocol::tasks::{
+    TaskListParams, TaskListResult, TaskReadOutputParams, TaskReadOutputResult,
+    TaskSendInputParams, TaskSendInputResult, TaskStopParams, TaskStopResult,
+};
 use loom_protocol::triggers::{TriggerListParams, TriggerListResult};
 use loom_protocol::ui::{ExtensionUiAction, ExtensionUiResolveParams, ExtensionUiResolveResult};
 use serde_json::Value;
@@ -593,6 +597,40 @@ impl AppClient {
         params: ArtifactListParams,
     ) -> Result<ArtifactListResult, ClientError> {
         self.request_typed(methods::ARTIFACT_LIST, Some(&params))
+            .await
+    }
+
+    /// Lists live and retained detached background tasks for `session_id`.
+    pub async fn task_list(&self, session_id: &str) -> Result<TaskListResult, ClientError> {
+        self.request_typed(
+            methods::TASK_LIST,
+            Some(&TaskListParams {
+                session_id: session_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    /// Reads incremental output for one detached background task.
+    pub async fn task_read_output(
+        &self,
+        params: TaskReadOutputParams,
+    ) -> Result<TaskReadOutputResult, ClientError> {
+        self.request_typed(methods::TASK_READ_OUTPUT, Some(&params))
+            .await
+    }
+
+    /// Requests cancellation/termination of one detached background task.
+    pub async fn task_stop(&self, params: TaskStopParams) -> Result<TaskStopResult, ClientError> {
+        self.request_typed(methods::TASK_STOP, Some(&params)).await
+    }
+
+    /// Sends input bytes to an interactive running background task.
+    pub async fn task_send_input(
+        &self,
+        params: TaskSendInputParams,
+    ) -> Result<TaskSendInputResult, ClientError> {
+        self.request_typed(methods::TASK_SEND_INPUT, Some(&params))
             .await
     }
 

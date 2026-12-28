@@ -8,8 +8,9 @@ use loom_subagent::{
     SubAgentEvent, SubAgentEventSink, SubagentProgress,
 };
 
-use super::notifications::{notification_sink, notifications_for_context, status_event_sink};
+use super::notifications::{notification_sink, notifications_for_context};
 use super::spawn::child_metadata;
+use super::telemetry::telemetry_status_event_sink;
 use super::{SubagentContext, SubagentHost};
 
 /// Result of sending a message to a tracked or persisted child session.
@@ -43,7 +44,12 @@ impl SubagentHost {
             self.authorize_context_refs_for(&parent_session_id, &manifest.context_refs)?;
         }
         let context = self.context_for(&parent_session_id)?;
-        let status_sink = status_event_sink(context.store.clone(), parent_session_id.clone());
+        let status_sink = telemetry_status_event_sink(
+            self.clone(),
+            context.store.clone(),
+            parent_session_id.clone(),
+            None,
+        );
         // The runtime emits Started only after admission succeeds; defer the
         // parent ownership record until then so a refused or rolled-back spawn
         // cannot leave a dangling record pointing at a deleted child.
@@ -325,7 +331,12 @@ impl SubagentHost {
         }
         let launcher = self.background_launcher(worktree);
         let runner = self.background_runner(worktree);
-        let events = status_event_sink(context.store.clone(), caller_session_id.to_string());
+        let events = telemetry_status_event_sink(
+            self.clone(),
+            context.store.clone(),
+            caller_session_id.to_string(),
+            None,
+        );
         let notifications = notifications_for_context(context);
         let sink = notification_sink(notifications, caller_session_id.to_string());
         let runtime = self.runtime();
@@ -362,6 +373,8 @@ impl SubagentHost {
         find_parent_child_record(&context, caller_session_id, child_session_id)?;
         self.runtime().stop_child(child_session_id)?;
         self.untrack_background(child_session_id);
+        let _ = self.record_child_finished(child_session_id, None);
+        self.notify_child_lifecycle(caller_session_id, child_session_id);
         Ok(())
     }
 
@@ -394,6 +407,8 @@ impl SubagentHost {
             .stop_subtree_with_mode(child_session_id, mode)?;
         for id in &stopped {
             self.untrack_background(id);
+            let _ = self.record_child_finished(id, None);
+            self.notify_child_lifecycle(caller_session_id, id);
         }
         Ok(stopped)
     }

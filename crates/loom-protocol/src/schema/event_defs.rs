@@ -470,6 +470,16 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 vec![("descriptor", reference("SubsessionDescriptor"))],
             ),
             event_variant(
+                "task_updated",
+                &["task"],
+                vec![("task", reference("TaskDescriptor"))],
+            ),
+            event_variant(
+                "active_work_updated",
+                &["active_work"],
+                vec![("active_work", reference("ActiveBackgroundWork"))],
+            ),
+            event_variant(
                 "board_posted",
                 &["board_id", "post"],
                 vec![("board_id", string()), ("post", reference("BoardPostDto"))],

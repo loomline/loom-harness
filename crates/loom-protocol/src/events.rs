@@ -310,6 +310,14 @@ pub enum SessionEvent {
     SubsessionUpdated {
         descriptor: SubsessionDescriptor,
     },
+    /// Live update for one tracked detached background task.
+    TaskUpdated {
+        task: crate::tasks::TaskDescriptor,
+    },
+    /// Live update to the session's active background task and subagent counts.
+    ActiveWorkUpdated {
+        active_work: crate::results::ActiveBackgroundWork,
+    },
     /// Live notification emitted when a post is appended to a shared board.
     BoardPosted {
         board_id: String,
@@ -353,6 +361,8 @@ impl SessionEvent {
         matches!(
             self,
             SessionEvent::ToolUpdate { .. }
+                | SessionEvent::TaskUpdated { .. }
+                | SessionEvent::ActiveWorkUpdated { .. }
                 | SessionEvent::BoardPosted { .. }
                 | SessionEvent::CommandsChanged
                 | SessionEvent::ThemesChanged { .. }

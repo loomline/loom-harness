@@ -233,6 +233,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                     array(reference("PermissionModeDescriptor")),
                 ),
                 ("input_queue", boolean()),
+                ("tasks", boolean()),
             ],
         ),
     );
@@ -629,6 +630,11 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("tool_use_id", string()),
                 ("pending_approvals", non_negative_integer()),
                 ("interactive", boolean()),
+                ("depth", non_negative_integer()),
+                ("usage", reference("SessionUsageSummary")),
+                ("last_activity_at_ms", non_negative_integer()),
+                ("current_activity", string()),
+                ("error", string()),
             ],
         ),
     );
@@ -836,6 +842,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("subsessions", array(reference("SubsessionDescriptor"))),
                 ("active_turn", reference("ActiveTurn")),
                 ("active_work", reference("ActiveBackgroundWork")),
+                ("tasks", array(reference("TaskDescriptor"))),
                 ("info", reference("SessionInfo")),
                 ("messages", array(reference("SnapshotMessage"))),
                 ("history_cursor", string()),

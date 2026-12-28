@@ -371,6 +371,10 @@ fn method_names_are_listed_for_feature_detection() {
         methods::BOARD_READ,
         methods::BOARD_POST,
         methods::BOARD_MARK_READ,
+        methods::TASK_LIST,
+        methods::TASK_READ_OUTPUT,
+        methods::TASK_STOP,
+        methods::TASK_SEND_INPUT,
     ] {
         assert!(
             methods::ALL.contains(&method),
@@ -379,7 +383,7 @@ fn method_names_are_listed_for_feature_detection() {
     }
     assert!(methods::ALL.contains(&methods::COMMAND_COMPLETE));
     assert!(methods::ALL.contains(&methods::SESSION_DEQUEUE_INPUT));
-    assert_eq!(methods::ALL.len(), 44);
+    assert_eq!(methods::ALL.len(), 48);
 }
 
 #[test]

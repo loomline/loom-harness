@@ -281,6 +281,11 @@ async fn snapshot_and_list_merge_live_subsession_descriptors_and_filter_parent()
         tool_use_id: Some("call-7".to_string()),
         pending_approvals: 1,
         interactive: true,
+        depth: None,
+        usage: None,
+        last_activity_at_ms: None,
+        current_activity: None,
+        error: None,
     };
     let children = Arc::new(Mutex::new(vec![child_desc.clone()]));
     let store_ref = store.clone();
@@ -707,6 +712,11 @@ async fn narrowed_child_clamps_approved_always_and_attributes_pending_interactio
         tool_use_id: None,
         pending_approvals: 0,
         interactive: true,
+        depth: None,
+        usage: None,
+        last_activity_at_ms: None,
+        current_activity: None,
+        error: None,
     };
     let store_ref = store.clone();
     let recorder_ref = recorder.clone();
@@ -831,6 +841,11 @@ async fn emit_subsession_updated_uses_each_runtimes_epoch_without_grandparent_le
                 tool_use_id: None,
                 pending_approvals: 0,
                 interactive: true,
+                depth: None,
+                usage: None,
+                last_activity_at_ms: None,
+                current_activity: None,
+                error: None,
             })
         } else if id == child_ref {
             Some(SubsessionDescriptor {
@@ -849,6 +864,11 @@ async fn emit_subsession_updated_uses_each_runtimes_epoch_without_grandparent_le
                 tool_use_id: None,
                 pending_approvals: 0,
                 interactive: true,
+                depth: None,
+                usage: None,
+                last_activity_at_ms: None,
+                current_activity: None,
+                error: None,
             })
         } else {
             None
@@ -912,6 +932,11 @@ async fn emit_subsession_updated_uses_each_runtimes_epoch_without_grandparent_le
         tool_use_id: None,
         pending_approvals: 0,
         interactive: true,
+        depth: None,
+        usage: None,
+        last_activity_at_ms: None,
+        current_activity: None,
+        error: None,
     };
     ownership.emit_subsession_updated(desc.clone()).await;
     ownership.emit_subsession_updated(desc).await;
@@ -964,6 +989,11 @@ async fn emit_subsession_updated_uses_each_runtimes_epoch_without_grandparent_le
         tool_use_id: None,
         pending_approvals: 0,
         interactive: false,
+        depth: None,
+        usage: None,
+        last_activity_at_ms: None,
+        current_activity: None,
+        error: None,
     };
     ownership.emit_subsession_updated(unknown_desc).await;
 

@@ -17,6 +17,7 @@ fn snapshot(usage: Option<SessionUsageSummary>) -> Snapshot {
         subsessions: Vec::new(),
         active_turn: None,
         active_work: None,
+        tasks: Vec::new(),
         info: SessionInfo::default(),
         messages: vec![],
         history_cursor: None,

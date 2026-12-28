@@ -180,6 +180,13 @@ impl SessionRuntime {
             Err(_) => state.active_work,
         };
         state.active_work = (background_tasks, subagents);
+        self.shared
+            .set_cached_active_work(background_tasks, subagents);
+        let tasks = self
+            .shared
+            .task_control()
+            .map(|control| control.list_tasks())
+            .unwrap_or_default();
         let is_killed = self.shared.is_killed();
         let pause_reason = self.shared.pause_reason();
         let subsession = self.shared.subsession_descriptor();
@@ -223,6 +230,7 @@ impl SessionRuntime {
                 background_tasks,
                 subagents,
             }),
+            tasks,
             info,
             messages,
             history_cursor,

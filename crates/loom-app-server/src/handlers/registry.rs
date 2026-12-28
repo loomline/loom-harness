@@ -522,6 +522,42 @@ fn builtin_registry() -> HashMap<String, Arc<MethodHandler>> {
                 .map(MethodOutcome::Result)
         },
     );
+    register(
+        &mut registry,
+        methods::TASK_LIST,
+        |state, request| async move {
+            super::task::task_list(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
+    register(
+        &mut registry,
+        methods::TASK_READ_OUTPUT,
+        |state, request| async move {
+            super::task::task_read_output(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
+    register(
+        &mut registry,
+        methods::TASK_STOP,
+        |state, request| async move {
+            super::task::task_stop(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
+    register(
+        &mut registry,
+        methods::TASK_SEND_INPUT,
+        |state, request| async move {
+            super::task::task_send_input(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
 
     registry
 }

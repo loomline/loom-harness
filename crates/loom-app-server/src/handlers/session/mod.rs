@@ -109,6 +109,12 @@ async fn create_runtime(
     shared.set_model_switch_handle(backend.model_switch_handle());
     shared.set_command_completer(backend.command_completer());
     shared.set_subsession_control(backend.subsession_control());
+    shared.set_task_control(backend.task_control());
+    shared.set_cached_active_work(active_work.0, active_work.1);
+    let task_shared = shared.clone();
+    backend.set_task_event_sink(Arc::new(move |task| {
+        task_shared.emit_task_updated_sync(task);
+    }));
     shared.set_extension_content_drainer(backend.extension_content_drainer());
     if let Ok(loaded) = shared.store.load(&session_id)
         && let Ok(pending) = loom_session::pending_interactions(&loaded)

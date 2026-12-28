@@ -29,6 +29,11 @@ fn subsession(child_id: &str, label: &str) -> SubsessionDescriptor {
         tool_use_id: None,
         pending_approvals: 0,
         interactive: true,
+        depth: None,
+        usage: None,
+        last_activity_at_ms: None,
+        current_activity: None,
+        error: None,
     }
 }
 

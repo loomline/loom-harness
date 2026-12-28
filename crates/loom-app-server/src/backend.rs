@@ -312,6 +312,7 @@ pub struct BackendCapabilities {
     pub triggers: bool,
     pub boards: bool,
     pub artifact_list: bool,
+    pub tasks: bool,
     pub attachments: bool,
     pub steering: bool,
     pub compaction_events: bool,
@@ -349,6 +350,7 @@ impl Default for BackendCapabilities {
             triggers: true,
             boards: false,
             artifact_list: false,
+            tasks: false,
             attachments: true,
             steering: true,
             compaction_events: true,
@@ -450,6 +452,7 @@ impl BackendCapabilities {
             "triggers" => self.triggers,
             "boards" => self.boards,
             "artifact_list" => self.artifact_list,
+            "tasks" => self.tasks,
             "attachments" => self.attachments,
             "steering" => self.steering,
             "compaction_events" => self.compaction_events,
@@ -496,6 +499,10 @@ impl BackendCapabilities {
             | methods::BOARD_POST
             | methods::BOARD_MARK_READ => self.boards,
             methods::ARTIFACT_LIST => self.artifact_list,
+            methods::TASK_LIST
+            | methods::TASK_READ_OUTPUT
+            | methods::TASK_STOP
+            | methods::TASK_SEND_INPUT => self.tasks,
             methods::ATTACHMENT_BEGIN
             | methods::ATTACHMENT_CHUNK
             | methods::ATTACHMENT_COMMIT
@@ -975,6 +982,23 @@ pub trait SessionBackend: Send {
     fn subsession_control(&self) -> Option<Arc<dyn SubsessionControl>> {
         None
     }
+
+    /// Optional lock-free handle allowing `task/*` RPCs and snapshots to
+    /// inspect and control detached background tasks without blocking on the
+    /// backend lock.
+    fn task_control(&self) -> Option<Arc<dyn crate::TaskControl>> {
+        None
+    }
+
+    /// Lists live and retained detached background tasks for this session.
+    fn list_tasks(&self) -> Vec<loom_protocol::tasks::TaskDescriptor> {
+        self.task_control()
+            .map_or_else(Vec::new, |control| control.list_tasks())
+    }
+
+    /// Installs a callback invoked synchronously whenever a detached background
+    /// task starts, updates, or reaches a terminal state.
+    fn set_task_event_sink(&mut self, _sink: crate::TaskEventSink) {}
 
     /// Lists host-supplied trigger/mention completion groups for `trigger/list`.
     fn list_triggers(&self, _prefix: Option<&str>, _query: Option<&str>) -> Vec<TriggerGroup> {

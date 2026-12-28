@@ -324,6 +324,27 @@ fn transcript_item_renderer_classifies_and_renders_subagent_notifications() {
 }
 
 #[test]
+fn transcript_item_renderer_classifies_task_notifications() {
+    let renderers = loom_coding_agent::frontend::tool_renderers::coding_transcript_item_renderers();
+    let message = loom_core::Message::user(
+        "[task notification: shell:exited]\ntask: task-42\n\nall tests passed",
+    );
+    let item = renderers
+        .classify(&message)
+        .expect("task notification classified by host renderer");
+    assert_eq!(item.custom_type, "notification");
+    assert_eq!(item.header, "task notification: shell:exited");
+    assert_eq!(item.meta, vec!["task: task-42"]);
+    assert_eq!(item.text, "all tests passed");
+    assert!(item.child_session_id.is_none());
+
+    let assistant_msg = loom_core::Message::assistant_text(
+        "[task notification: shell:exited]\ntask: task-42\n\nnot user role",
+    );
+    assert!(renderers.classify(&assistant_msg).is_none());
+}
+
+#[test]
 fn subagent_renderer_formats_header_progress_and_strips_untrusted_framing() {
     let registry = coding_tool_renderers();
     let theme = Theme::dark();

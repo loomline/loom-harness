@@ -765,6 +765,7 @@ mod tests {
             subsessions: Vec::new(),
             active_turn: None,
             active_work: None,
+            tasks: Vec::new(),
             info: SessionInfo::default(),
             messages,
             history_cursor: None,

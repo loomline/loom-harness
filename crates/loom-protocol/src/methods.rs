@@ -36,6 +36,11 @@ pub const ATTACHMENT_ABORT: &str = "attachment/abort";
 pub const ARTIFACT_READ: &str = "artifact/read";
 pub const ARTIFACT_LIST: &str = "artifact/list";
 
+pub const TASK_LIST: &str = "task/list";
+pub const TASK_READ_OUTPUT: &str = "task/read_output";
+pub const TASK_STOP: &str = "task/stop";
+pub const TASK_SEND_INPUT: &str = "task/send_input";
+
 pub const BOARD_LIST: &str = "board/list";
 pub const BOARD_READ: &str = "board/read";
 pub const BOARD_POST: &str = "board/post";
@@ -97,6 +102,10 @@ pub const ALL: &[&str] = &[
     ATTACHMENT_ABORT,
     ARTIFACT_READ,
     ARTIFACT_LIST,
+    TASK_LIST,
+    TASK_READ_OUTPUT,
+    TASK_STOP,
+    TASK_SEND_INPUT,
     BOARD_LIST,
     BOARD_READ,
     BOARD_POST,

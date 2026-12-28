@@ -1849,6 +1849,10 @@
         "attachment/abort",
         "artifact/read",
         "artifact/list",
+        "task/list",
+        "task/read_output",
+        "task/stop",
+        "task/send_input",
         "board/list",
         "board/read",
         "board/post",
@@ -2053,6 +2057,9 @@
         },
         "streaming": {
           "$ref": "#/definitions/StreamingCapabilities"
+        },
+        "tasks": {
+          "type": "boolean"
         },
         "ui_descriptors": {
           "items": {
@@ -2646,6 +2653,36 @@
         },
         {
           "properties": {
+            "task": {
+              "$ref": "#/definitions/TaskDescriptor"
+            },
+            "type": {
+              "const": "task_updated"
+            }
+          },
+          "required": [
+            "type",
+            "task"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "active_work": {
+              "$ref": "#/definitions/ActiveBackgroundWork"
+            },
+            "type": {
+              "const": "active_work_updated"
+            }
+          },
+          "required": [
+            "type",
+            "active_work"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "board_id": {
               "type": "string"
             },
@@ -3082,6 +3119,12 @@
           },
           "type": "array"
         },
+        "tasks": {
+          "items": {
+            "$ref": "#/definitions/TaskDescriptor"
+          },
+          "type": "array"
+        },
         "themes": {
           "items": {
             "$ref": "#/definitions/ThemeDescriptor"
@@ -3175,6 +3218,13 @@
         "color": {
           "type": "string"
         },
+        "current_activity": {
+          "type": "string"
+        },
+        "depth": {
+          "minimum": 0,
+          "type": "integer"
+        },
         "description": {
           "type": "string"
         },
@@ -3186,11 +3236,18 @@
           "minimum": 0,
           "type": "integer"
         },
+        "error": {
+          "type": "string"
+        },
         "interactive": {
           "type": "boolean"
         },
         "label": {
           "type": "string"
+        },
+        "last_activity_at_ms": {
+          "minimum": 0,
+          "type": "integer"
         },
         "model": {
           "type": "string"
@@ -3217,6 +3274,9 @@
         },
         "tool_use_id": {
           "type": "string"
+        },
+        "usage": {
+          "$ref": "#/definitions/SessionUsageSummary"
         }
       },
       "required": [
@@ -3248,6 +3308,185 @@
         "killed"
       ],
       "type": "string"
+    },
+    "TaskDescriptor": {
+      "properties": {
+        "artifact_ref": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ended_at_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "type": "string"
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "interactive": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "started_at_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "type": "string"
+        },
+        "timeout_kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "label",
+        "state"
+      ],
+      "type": "object"
+    },
+    "TaskListParams": {
+      "properties": {
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "TaskListResult": {
+      "properties": {
+        "tasks": {
+          "items": {
+            "$ref": "#/definitions/TaskDescriptor"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "TaskReadOutputParams": {
+      "properties": {
+        "max_bytes": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "TaskReadOutputResult": {
+      "properties": {
+        "chunk": {
+          "type": "string"
+        },
+        "eof": {
+          "type": "boolean"
+        },
+        "next_offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "task_id",
+        "chunk",
+        "next_offset",
+        "eof",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "TaskSendInputParams": {
+      "properties": {
+        "input": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "task_id",
+        "input"
+      ],
+      "type": "object"
+    },
+    "TaskSendInputResult": {
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "accepted"
+      ],
+      "type": "object"
+    },
+    "TaskStopParams": {
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "TaskStopResult": {
+      "properties": {
+        "task": {
+          "$ref": "#/definitions/TaskDescriptor"
+        }
+      },
+      "type": "object"
     },
     "ThemeDescriptor": {
       "properties": {
@@ -3821,6 +4060,10 @@
     "attachment/abort",
     "artifact/read",
     "artifact/list",
+    "task/list",
+    "task/read_output",
+    "task/stop",
+    "task/send_input",
     "board/list",
     "board/read",
     "board/post",
