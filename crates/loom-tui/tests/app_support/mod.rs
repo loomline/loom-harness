@@ -89,6 +89,7 @@ pub fn snapshot_with(messages: Vec<SnapshotMessage>) -> Snapshot {
         history_cursor: None,
         pending_interactions: Vec::new(),
         pending_ui_prompt_count: 0,
+        pending_extension_ui: Vec::new(),
         usage: Some(SessionUsageSummary {
             input_tokens: 120,
             output_tokens: 30,

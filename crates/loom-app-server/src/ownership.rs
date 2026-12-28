@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use loom_core::{
     CancellationToken, CommitSeq, ErrorKind, ExecutionFrame, ExecutionRef, LoomError,
@@ -15,6 +15,7 @@ use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Notification, RpcError};
 use loom_protocol::params::InteractionResolveParams;
 use loom_protocol::results::{SNAPSHOT_MESSAGE_LIMIT, SessionStatus, Snapshot};
+use loom_protocol::ui_descriptors::ClientUiCapabilities;
 use loom_protocol::{SessionEvent, SessionInfo};
 use loom_session::{Session, SessionStore};
 use serde_json::{Value, json};
@@ -29,11 +30,16 @@ use crate::server::Outbound;
 /// Default maximum number of `client_request_id` entries cached per session.
 pub const DEFAULT_IDEMPOTENCY_CACHE_CAPACITY: usize = 256;
 
+/// Default maximum time a durable event broadcast waits for a full subscriber
+/// outbound queue before pruning that stalled subscriber.
+pub const DEFAULT_BROADCAST_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// One subscribed client connection receiving live session notifications.
 #[derive(Clone)]
 pub struct SubscriberHandle {
     pub outbound: mpsc::Sender<Outbound>,
     pub close: CancellationToken,
+    pub ui_capabilities: ClientUiCapabilities,
 }
 
 /// Bounded per-session FIFO cache for idempotent `client_request_id` replies.
@@ -268,6 +274,7 @@ pub struct SessionOwnershipRegistry {
     deleting_sessions: AsyncMutex<HashSet<String>>,
     subscribers: StdMutex<HashMap<String, HashMap<u64, SubscriberHandle>>>,
     next_subscriber_id: AtomicU64,
+    send_timeout: Duration,
     /// Per-child forwarded-event sequence watermarks. Server-level because a
     /// parent runtime outlives the connection that created it and fans its
     /// forwarded child events out to every subscribed connection, so
@@ -292,6 +299,7 @@ impl SessionOwnershipRegistry {
             deleting_sessions: AsyncMutex::new(HashSet::new()),
             subscribers: StdMutex::new(HashMap::new()),
             next_subscriber_id: AtomicU64::new(1),
+            send_timeout: DEFAULT_BROADCAST_SEND_TIMEOUT,
             child_event_seqs: Arc::new(StdMutex::new(HashMap::new())),
             child_event_sync: Arc::new(StdMutex::new(())),
         }
@@ -305,6 +313,13 @@ impl SessionOwnershipRegistry {
     /// Shared child-event serializer lock (see the field docs).
     pub(crate) fn child_event_sync(&self) -> Arc<StdMutex<()>> {
         self.child_event_sync.clone()
+    }
+
+    /// Overrides how long a durable event broadcast waits for a full
+    /// subscriber queue before pruning the stalled subscriber.
+    pub fn with_send_timeout(mut self, timeout: Duration) -> Self {
+        self.send_timeout = timeout;
+        self
     }
 
     pub async fn lock_owners(
@@ -420,22 +435,88 @@ impl SessionOwnershipRegistry {
         self.deleting_sessions.lock().await.remove(session_id);
     }
 
-    /// Registers a subscriber stream for `session_id` and returns its id.
+    /// Registers a subscriber stream for `session_id` with no extension UI
+    /// capabilities and returns its id.
     pub fn add_subscriber(
         &self,
         session_id: &str,
         outbound: mpsc::Sender<Outbound>,
         close: CancellationToken,
     ) -> u64 {
+        self.add_subscriber_with_ui(session_id, outbound, close, ClientUiCapabilities::none())
+    }
+
+    /// Registers a subscriber stream for `session_id` along with its
+    /// negotiated extension UI capabilities and returns its id.
+    pub fn add_subscriber_with_ui(
+        &self,
+        session_id: &str,
+        outbound: mpsc::Sender<Outbound>,
+        close: CancellationToken,
+        ui_capabilities: ClientUiCapabilities,
+    ) -> u64 {
         let id = self.next_subscriber_id.fetch_add(1, Ordering::SeqCst);
         let mut map = self
             .subscribers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.entry(session_id.to_string())
-            .or_default()
-            .insert(id, SubscriberHandle { outbound, close });
+        map.entry(session_id.to_string()).or_default().insert(
+            id,
+            SubscriberHandle {
+                outbound,
+                close,
+                ui_capabilities,
+            },
+        );
         id
+    }
+
+    /// True when `subscriber_id` is still registered and live for `session_id`.
+    pub fn has_subscriber(&self, session_id: &str, subscriber_id: u64) -> bool {
+        let map = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(session_id)
+            .and_then(|subs| subs.get(&subscriber_id))
+            .is_some_and(|sub| !sub.close.is_cancelled() && !sub.outbound.is_closed())
+    }
+
+    /// Computes the union of `ClientUiCapabilities` across all currently live
+    /// subscribers of `session_id`.
+    pub fn effective_ui_capabilities(&self, session_id: &str) -> ClientUiCapabilities {
+        let map = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut effective = ClientUiCapabilities::none();
+        if let Some(subs) = map.get(session_id) {
+            for sub in subs.values() {
+                if sub.close.is_cancelled() || sub.outbound.is_closed() {
+                    continue;
+                }
+                effective
+                    .slots
+                    .extend(sub.ui_capabilities.slots.iter().copied());
+                effective.modals |= sub.ui_capabilities.modals;
+                effective.rich_ui |= sub.ui_capabilities.rich_ui;
+                if sub.ui_capabilities.supports_resources() {
+                    effective.ui_resources = true;
+                }
+            }
+        }
+        effective
+    }
+
+    /// Synchronizes the owning runtime's `ExtensionUiShared` capabilities with
+    /// the currently attached subscribers of `session_id`.
+    pub async fn sync_runtime_ui_capabilities(&self, session_id: &str) {
+        let Some(runtime) = self.get(session_id).await else {
+            return;
+        };
+        if let Some(ui) = &runtime.extension_ui {
+            ui.set_capabilities(self.effective_ui_capabilities(session_id));
+        }
     }
 
     /// Detaches `subscriber_id` from `session_id` and returns how many
@@ -474,9 +555,11 @@ impl SessionOwnershipRegistry {
         map.remove(session_id);
     }
 
-    /// Fans out `notification` to every live subscriber of `session_id`,
-    /// pruning closed or cancelled subscribers.
-    pub async fn broadcast(&self, session_id: &str, notification: Notification) {
+    /// Sends a transient (non-journaled) notification to every live subscriber
+    /// of `session_id` using non-blocking `try_send`. Full subscriber queues
+    /// drop the transient update instead of blocking the emitter; closed or
+    /// cancelled subscribers are pruned.
+    pub fn broadcast_transient(&self, session_id: &str, notification: Notification) {
         let targets: Vec<(u64, SubscriberHandle)> = {
             let map = self
                 .subscribers
@@ -493,30 +576,103 @@ impl SessionOwnershipRegistry {
                 dead.push(id);
                 continue;
             }
-            let message = Outbound::Notification(notification.clone());
-            let delivered = tokio::select! {
-                biased;
-                _ = sub.close.cancelled() => false,
-                res = sub.outbound.send(message) => res.is_ok(),
-            };
-            if !delivered {
-                dead.push(id);
+            match sub
+                .outbound
+                .try_send(Outbound::Notification(notification.clone()))
+            {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => dead.push(id),
             }
         }
-        if !dead.is_empty() {
-            let mut map = self
+        self.prune_subscribers(
+            dead.into_iter()
+                .map(|id| (session_id.to_string(), id))
+                .collect(),
+        );
+    }
+
+    fn prune_subscribers(&self, dead: Vec<(String, u64)>) {
+        if dead.is_empty() {
+            return;
+        }
+        let mut map = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (session_id, id) in dead {
+            if let Some(subs) = map.get_mut(&session_id) {
+                subs.remove(&id);
+                if subs.is_empty() {
+                    map.remove(&session_id);
+                }
+            }
+        }
+    }
+
+    async fn deliver_durable_targets(
+        &self,
+        targets: Vec<(String, u64, SubscriberHandle)>,
+        notification: Notification,
+    ) {
+        let mut dead: Vec<(String, u64)> = Vec::new();
+        let mut backpressured: Vec<(String, u64, SubscriberHandle, Outbound)> = Vec::new();
+        // Pass 1: deliver to every ready subscriber immediately so one stalled
+        // reader cannot delay healthy subscribers.
+        for (session_id, id, sub) in targets {
+            if sub.close.is_cancelled() || sub.outbound.is_closed() {
+                dead.push((session_id, id));
+                continue;
+            }
+            let message = Outbound::Notification(notification.clone());
+            match sub.outbound.try_send(message) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(unsent)) => {
+                    backpressured.push((session_id, id, sub, unsent));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    dead.push((session_id, id));
+                }
+            }
+        }
+        // Pass 2: share one bounded deadline across all full subscribers so
+        // slow-but-draining readers keep strict order while stalled readers
+        // cannot wedge the emitter or runtime state lock.
+        if !backpressured.is_empty() {
+            let deadline = tokio::time::Instant::now() + self.send_timeout;
+            for (session_id, id, sub, message) in backpressured {
+                let delivered = tokio::select! {
+                    biased;
+                    _ = sub.close.cancelled() => false,
+                    res = tokio::time::timeout_at(deadline, sub.outbound.send(message)) => {
+                        matches!(res, Ok(Ok(())))
+                    }
+                };
+                if !delivered {
+                    dead.push((session_id, id));
+                }
+            }
+        }
+        self.prune_subscribers(dead);
+    }
+
+    /// Fans out `notification` to every live subscriber of `session_id`,
+    /// delivering to ready subscribers first, bounding backpressure waits, and
+    /// pruning closed, cancelled, or stalled subscribers.
+    pub async fn broadcast(&self, session_id: &str, notification: Notification) {
+        let targets: Vec<(String, u64, SubscriberHandle)> = {
+            let map = self
                 .subscribers
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(subs) = map.get_mut(session_id) {
-                for id in dead {
-                    subs.remove(&id);
-                }
-                if subs.is_empty() {
-                    map.remove(session_id);
-                }
+            match map.get(session_id) {
+                Some(subs) => subs
+                    .iter()
+                    .map(|(id, h)| (session_id.to_string(), *id, h.clone()))
+                    .collect(),
+                None => return,
             }
-        }
+        };
+        self.deliver_durable_targets(targets, notification).await;
     }
 
     /// Fans out `notification` to live subscribers of `primary` and `secondary`
@@ -554,36 +710,7 @@ impl SessionOwnershipRegistry {
             }
             out
         };
-        let mut dead: Vec<(String, u64)> = Vec::new();
-        for (session_id, id, sub) in targets {
-            if sub.close.is_cancelled() || sub.outbound.is_closed() {
-                dead.push((session_id, id));
-                continue;
-            }
-            let message = Outbound::Notification(notification.clone());
-            let delivered = tokio::select! {
-                biased;
-                _ = sub.close.cancelled() => false,
-                res = sub.outbound.send(message) => res.is_ok(),
-            };
-            if !delivered {
-                dead.push((session_id, id));
-            }
-        }
-        if !dead.is_empty() {
-            let mut map = self
-                .subscribers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (session_id, id) in dead {
-                if let Some(subs) = map.get_mut(&session_id) {
-                    subs.remove(&id);
-                    if subs.is_empty() {
-                        map.remove(&session_id);
-                    }
-                }
-            }
-        }
+        self.deliver_durable_targets(targets, notification).await;
     }
 }
 
@@ -780,6 +907,7 @@ fn build_cold_snapshot(session: &Session) -> Result<Snapshot, RpcError> {
         messages,
         history_cursor,
         pending_ui_prompt_count: pending_interactions.len(),
+        pending_extension_ui: Vec::new(),
         pending_interactions,
         usage: None,
         extension_states,

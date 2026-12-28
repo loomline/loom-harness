@@ -445,7 +445,10 @@ impl RuntimeShared {
         }
         let value = serde_json::to_value(&params).expect("session event params serialize");
         let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
-        if bubble_to_parent
+        if transient {
+            self.ownership
+                .broadcast_transient(&self.session_id, notification);
+        } else if bubble_to_parent
             && let Some(parent_id) = self.parent_session_id()
             && parent_id != self.session_id
             && matches!(
@@ -516,11 +519,17 @@ impl RuntimeShared {
         if self.is_closed() {
             return;
         }
+        let transient = params.event.is_transient();
         let value = serde_json::to_value(&params).expect("session event params serialize");
         let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
-        self.ownership
-            .broadcast(&self.session_id, notification)
-            .await;
+        if transient {
+            self.ownership
+                .broadcast_transient(&self.session_id, notification);
+        } else {
+            self.ownership
+                .broadcast(&self.session_id, notification)
+                .await;
+        }
     }
 
     /// Emits a forwarded child/subagent event as a `session/event`

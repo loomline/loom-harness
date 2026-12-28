@@ -29,6 +29,7 @@ fn snapshot(
         messages: Vec::<SnapshotMessage>::new(),
         history_cursor: None,
         pending_ui_prompt_count: pending_interactions.len(),
+        pending_extension_ui: Vec::new(),
         pending_interactions,
         usage: None,
         extension_states: Vec::new(),

@@ -784,6 +784,28 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
         ),
     );
     add(
+        "ExtensionUiShowParams",
+        object(
+            &[
+                "session_id",
+                "request_id",
+                "extension",
+                "generation",
+                "document",
+            ],
+            vec![
+                ("session_id", string()),
+                ("request_id", string()),
+                ("extension", string()),
+                ("generation", non_negative_integer()),
+                (
+                    "document",
+                    object(&["body"], vec![("title", string()), ("body", array(any()))]),
+                ),
+            ],
+        ),
+    );
+    add(
         "Snapshot",
         object(
             &[
@@ -821,6 +843,10 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                     array(reference("PendingInteraction")),
                 ),
                 ("pending_ui_prompt_count", non_negative_integer()),
+                (
+                    "pending_extension_ui",
+                    array(reference("ExtensionUiShowParams")),
+                ),
                 ("usage", reference("SessionUsageSummary")),
                 (
                     "extension_states",

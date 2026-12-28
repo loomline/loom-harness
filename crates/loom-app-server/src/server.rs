@@ -358,29 +358,44 @@ impl ConnectionState {
         }
     }
 
-    /// Ensures this connection has exactly one subscriber registered for
-    /// `session_id` in the server-level ownership registry.
+    /// Ensures this connection has exactly one live subscriber registered for
+    /// `session_id` in the server-level ownership registry and updates the
+    /// runtime's effective extension UI capabilities.
     pub async fn ensure_subscribed(&self, session_id: &str) {
         let mut subs = self.subscriptions.lock().await;
-        if subs.contains_key(session_id) {
+        if let Some(&existing_id) = subs.get(session_id)
+            && self.ownership.has_subscriber(session_id, existing_id)
+        {
             return;
         }
-        let id = self.ownership.add_subscriber(
+        let id = self.ownership.add_subscriber_with_ui(
             session_id,
             self.outbound.clone(),
             self.outbound_close.clone(),
+            self.extension_ui.capabilities(),
         );
         subs.insert(session_id.to_string(), id);
+        drop(subs);
+        self.ownership
+            .sync_runtime_ui_capabilities(session_id)
+            .await;
     }
 
-    /// Detaches this connection's subscriber from `session_id`, returning the
-    /// number of other subscribers still attached.
+    /// Detaches this connection's subscriber from `session_id`, refreshes the
+    /// runtime's effective extension UI capabilities when others remain, and
+    /// returns the number of other subscribers still attached.
     pub async fn detach_subscriber(&self, session_id: &str) -> usize {
         let sub_id = self.subscriptions.lock().await.remove(session_id);
-        match sub_id {
+        let remaining = match sub_id {
             Some(id) => self.ownership.remove_subscriber(session_id, id),
             None => self.ownership.subscriber_count(session_id),
+        };
+        if remaining > 0 {
+            self.ownership
+                .sync_runtime_ui_capabilities(session_id)
+                .await;
         }
+        remaining
     }
 
     pub(crate) fn method_handler(&self, method: &str) -> Option<Arc<MethodHandler>> {
@@ -648,6 +663,11 @@ async fn shutdown(state: &Arc<ConnectionState>) {
             && let Some(runtime) = state.ownership.remove(&session_id).await
         {
             runtimes.push(runtime);
+        } else if remaining > 0 {
+            state
+                .ownership
+                .sync_runtime_ui_capabilities(&session_id)
+                .await;
         }
     }
     let mut tasks = Vec::new();

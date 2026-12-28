@@ -150,25 +150,42 @@ pub(super) async fn session_list(
 ) -> Result<Value, RpcError> {
     let params: SessionListParams = parse_params_or_default(request)?;
     let store = resolve_store(state).await?;
-    let summaries = store.list().map_err(map_store_error)?;
+    let decorator = state.config.session_list_decorator.clone();
+    let raw_entries =
+        tokio::task::spawn_blocking(move || -> Result<Vec<SessionListEntry>, RpcError> {
+            let summaries = store.list().map_err(map_store_error)?;
+            let mut entries = Vec::with_capacity(summaries.len());
+            for summary in summaries {
+                // Skip entries that are corrupt, truncated, or deleted between
+                // listing and loading so one bad file never aborts the whole list.
+                let Ok(session) = store.load(&summary.id) else {
+                    continue;
+                };
+                let mut entry = SessionListEntry {
+                    session_id: summary.id,
+                    name: latest_session_name(&session),
+                    leaf: summary.leaf,
+                    entry_count: summary.entry_count,
+                    message_count: summary.message_count,
+                    updated_at: summary.updated_at,
+                    model: latest_session_model(&session),
+                    relationship: None,
+                    subsession: None,
+                };
+                if let Some(decorator) = &decorator {
+                    decorator(&session, &mut entry);
+                }
+                entries.push(entry);
+            }
+            Ok(entries)
+        })
+        .await
+        .map_err(|error| {
+            RpcError::internal_error(format!("session list task failed: {error}"))
+        })??;
     let live_subsessions = collect_live_subsessions(state).await;
-    let mut sessions = Vec::with_capacity(summaries.len());
-    for summary in summaries {
-        let session = store.load(&summary.id).map_err(map_store_error)?;
-        let mut entry = SessionListEntry {
-            session_id: summary.id,
-            name: latest_session_name(&session),
-            leaf: summary.leaf,
-            entry_count: summary.entry_count,
-            message_count: summary.message_count,
-            updated_at: summary.updated_at,
-            model: latest_session_model(&session),
-            relationship: None,
-            subsession: None,
-        };
-        if let Some(decorator) = &state.config.session_list_decorator {
-            decorator(&session, &mut entry);
-        }
+    let mut sessions = Vec::with_capacity(raw_entries.len());
+    for mut entry in raw_entries {
         if let Some(desc) = live_subsessions.get(&entry.session_id) {
             entry.subsession = Some(desc.clone());
             if entry.relationship.is_none() && !desc.parent_session_id.is_empty() {

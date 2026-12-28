@@ -832,6 +832,46 @@
       ],
       "type": "object"
     },
+    "ExtensionUiShowParams": {
+      "properties": {
+        "document": {
+          "properties": {
+            "body": {
+              "items": {},
+              "type": "array"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "body"
+          ],
+          "type": "object"
+        },
+        "extension": {
+          "type": "string"
+        },
+        "generation": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "request_id",
+        "extension",
+        "generation",
+        "document"
+      ],
+      "type": "object"
+    },
     "FailureOrigin": {
       "enum": [
         "provider",
@@ -2913,6 +2953,12 @@
         },
         "pause_reason": {
           "type": "string"
+        },
+        "pending_extension_ui": {
+          "items": {
+            "$ref": "#/definitions/ExtensionUiShowParams"
+          },
+          "type": "array"
         },
         "pending_interactions": {
           "items": {

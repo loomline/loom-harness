@@ -44,6 +44,7 @@ fn snapshot(session_id: &str) -> Snapshot {
         history_cursor: None,
         pending_interactions: Vec::new(),
         pending_ui_prompt_count: 0,
+        pending_extension_ui: Vec::new(),
         usage: None,
         extension_states: Vec::new(),
         ui_descriptors: Vec::new(),

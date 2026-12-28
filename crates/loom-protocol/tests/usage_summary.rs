@@ -22,6 +22,7 @@ fn snapshot(usage: Option<SessionUsageSummary>) -> Snapshot {
         history_cursor: None,
         pending_interactions: vec![],
         pending_ui_prompt_count: 0,
+        pending_extension_ui: Vec::new(),
         usage,
         extension_states: vec![],
         ui_descriptors: Vec::new(),

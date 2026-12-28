@@ -104,13 +104,10 @@ pub(super) async fn board_post(
         },
     };
     if let Ok(value) = serde_json::to_value(event_params) {
-        state
-            .ownership
-            .broadcast(
-                &params.session_id,
-                Notification::new(methods::SESSION_EVENT).with_params(value),
-            )
-            .await;
+        state.ownership.broadcast_transient(
+            &params.session_id,
+            Notification::new(methods::SESSION_EVENT).with_params(value),
+        );
     }
     to_value(BoardPostResult { post })
 }

@@ -294,6 +294,7 @@ fn snapshot_and_event_carry_descriptor_fields_with_skip_empty() {
         history_cursor: None,
         pending_interactions: vec![],
         pending_ui_prompt_count: 0,
+        pending_extension_ui: Vec::new(),
         usage: None,
         extension_states: vec![],
         ui_descriptors: vec![descriptor("ext", "goal", UiSlot::Status, "working")],

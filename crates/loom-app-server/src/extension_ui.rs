@@ -134,6 +134,7 @@ pub fn filter_resources_for_client(
 
 struct PendingUi {
     handle: ExtensionUiHandle,
+    params: ExtensionUiShowParams,
     sender: oneshot::Sender<Result<ExtensionUiResponse, LoomError>>,
 }
 
@@ -340,6 +341,20 @@ impl ExtensionUiShared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Returns the active pending extension UI prompts for `session_id`,
+    /// sorted deterministically by `request_id`.
+    pub fn pending_prompts(&self, session_id: &str) -> Vec<ExtensionUiShowParams> {
+        let registry = self.lock_registry();
+        let mut prompts: Vec<ExtensionUiShowParams> = registry
+            .pending
+            .values()
+            .filter(|entry| entry.handle.session_id == session_id)
+            .map(|entry| entry.params.clone())
+            .collect();
+        prompts.sort_by(|left, right| left.request_id.cmp(&right.request_id));
+        prompts
+    }
+
     async fn emit(&self, session_id: &str, method: &str, params: serde_json::Value) -> bool {
         let notification = Notification::new(method).with_params(params);
         if let Some(ownership) = &self.ownership
@@ -524,18 +539,6 @@ impl ExtensionUiShared {
             cleanup_guard.armed = false;
             return Err(LoomError::cancel());
         }
-        let (sender, receiver) = oneshot::channel();
-        {
-            let mut registry = self.lock_registry();
-            registry.pending.insert(
-                request_id.clone(),
-                PendingUi {
-                    handle: handle.clone(),
-                    sender,
-                },
-            );
-            registry.waiters.insert(request_id.clone(), receiver);
-        }
         let params = ExtensionUiShowParams {
             session_id: request.session_id.clone(),
             request_id: request_id.clone(),
@@ -544,6 +547,19 @@ impl ExtensionUiShared {
             document: request.document,
         };
         let value = serde_json::to_value(&params).expect("show params serialize");
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut registry = self.lock_registry();
+            registry.pending.insert(
+                request_id.clone(),
+                PendingUi {
+                    handle: handle.clone(),
+                    params,
+                    sender,
+                },
+            );
+            registry.waiters.insert(request_id.clone(), receiver);
+        }
         if !self
             .emit(&request.session_id, methods::EXTENSION_UI_SHOW, value)
             .await

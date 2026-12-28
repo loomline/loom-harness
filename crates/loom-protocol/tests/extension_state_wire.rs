@@ -35,6 +35,7 @@ fn snapshot() -> Snapshot {
         history_cursor: None,
         pending_interactions: vec![],
         pending_ui_prompt_count: 0,
+        pending_extension_ui: Vec::new(),
         usage: None,
         extension_states: vec![],
         ui_descriptors: Vec::new(),

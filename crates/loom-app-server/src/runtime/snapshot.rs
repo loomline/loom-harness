@@ -157,6 +157,14 @@ impl SessionRuntime {
             .as_ref()
             .map(|ui| ui.capabilities())
             .unwrap_or_else(ClientUiCapabilities::none);
+        let pending_extension_ui = if capabilities.supports_interactive_modal() {
+            self.extension_ui
+                .as_ref()
+                .map(|ui| ui.pending_prompts(&self.shared.session_id))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let (ui_descriptors, ui_render_descriptors) = filter_descriptors_for_client(
             &capabilities,
             state.ui_descriptors.clone(),
@@ -218,6 +226,7 @@ impl SessionRuntime {
             history_cursor,
             pending_interactions,
             pending_ui_prompt_count: self.shared.pending_ui_prompt_count(),
+            pending_extension_ui,
             usage: state.usage.clone(),
             extension_states,
             ui_descriptors,

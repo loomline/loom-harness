@@ -395,6 +395,7 @@ fn snapshot_sample_matches_definition() {
         history_cursor: Some("entry-1".to_string()),
         pending_interactions: Vec::new(),
         pending_ui_prompt_count: 0,
+        pending_extension_ui: Vec::new(),
         usage: Some(SessionUsageSummary {
             input_tokens: 1,
             output_tokens: 2,

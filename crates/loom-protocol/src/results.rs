@@ -600,6 +600,9 @@ pub struct Snapshot {
     /// open extension UI prompts) waiting for user input on this session.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pending_ui_prompt_count: usize,
+    /// Pending extension UI prompts active on this session at snapshot time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_extension_ui: Vec<crate::ui::ExtensionUiShowParams>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<SessionUsageSummary>,
     /// Latest extension state per `(extension, key)` on the active branch.

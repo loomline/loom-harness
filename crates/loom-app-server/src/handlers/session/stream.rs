@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use loom_core::AgentInput;
 use loom_protocol::SessionEventParams;
-use loom_protocol::jsonrpc::{Notification, Request, RequestId, RpcError};
+use loom_protocol::jsonrpc::{Notification, Request, RequestId, Response, RpcError};
 use loom_protocol::methods;
 use loom_protocol::params::{
     SessionContinueParams, SessionLoadParams, SessionResumeParams, SessionSubscribeParams,
@@ -48,11 +48,12 @@ async fn try_load(
         let _ = runtime
             .flush_backend_updates_locked(&mut runtime_state)
             .await;
-        let snapshot = runtime
-            .snapshot_locked(&mut runtime_state)
-            .map_err(map_session_error)?;
+        // Register the subscriber before building the snapshot so the first
+        // snapshot served to a UI-capable client reflects its UI capabilities.
         state.ensure_subscribed(&params.session_id).await;
-        snapshot
+        runtime
+            .snapshot_locked(&mut runtime_state)
+            .map_err(map_session_error)?
     };
     let value = to_value(SessionLoadResult { snapshot })?;
     state.send_result(request_id.clone(), value).await;
@@ -153,10 +154,12 @@ async fn try_subscribe(
     let _ = runtime
         .flush_backend_updates_locked(&mut runtime_state)
         .await;
+    // Register the subscriber before building the snapshot so the first
+    // snapshot served to a UI-capable client reflects its UI capabilities.
+    state.ensure_subscribed(&session_id).await;
     let snapshot = runtime
         .snapshot_locked(&mut runtime_state)
         .map_err(map_session_error)?;
-    state.ensure_subscribed(&session_id).await;
     let replay = replay_events(&runtime_state, log_epoch, after_seq);
     let replayed = replay.is_some();
     let replay_params = replay.unwrap_or_default();
@@ -164,20 +167,46 @@ async fn try_subscribe(
         .map_err(|error| {
             internal_error(format!("failed to serialize subscribe result: {error}"))
         })?;
-    let mut notifications = Vec::with_capacity(replay_params.len());
+    let mut messages = Vec::with_capacity(1 + replay_params.len());
+    messages.push(Outbound::Response(Response::success(
+        request_id.clone(),
+        response_value,
+    )));
     for params in &replay_params {
         let value = serde_json::to_value(params)
             .map_err(|error| internal_error(format!("failed to serialize event: {error}")))?;
-        notifications.push(Outbound::Notification(
+        messages.push(Outbound::Notification(
             Notification::new(methods::SESSION_EVENT).with_params(value),
         ));
     }
-    state.send_result(request_id.clone(), response_value).await;
-    for notification in notifications {
-        state.send_outbound(notification).await;
+    // Enqueue the response and replay tail synchronously while holding the
+    // pause and state locks so healthy clients observe strict ordering with no
+    // gap; if the outbound queue fills, drop both locks before awaiting so a
+    // slow reader never stalls the active turn or RPCs like `session/cancel`.
+    let mut pending = messages.into_iter();
+    let mut blocked = None;
+    if !state.outbound_close_token().is_cancelled() {
+        for message in pending.by_ref() {
+            match state.outbound.try_send(message) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(unsent)) => {
+                    blocked = Some(unsent);
+                    break;
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    break;
+                }
+            }
+        }
     }
     drop(runtime_state);
     drop(pause);
+    if let Some(unsent) = blocked {
+        state.send_outbound(unsent).await;
+        for message in pending {
+            state.send_outbound(message).await;
+        }
+    }
     Ok(())
 }
 
