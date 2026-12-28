@@ -82,11 +82,24 @@ pub(crate) fn format_cache_hit(context: &ContextUsage) -> Option<String> {
 }
 
 /// Render an estimated USD cost with four decimals.
+#[cfg(test)]
 pub(crate) fn format_cost(cost: f64) -> String {
     if !cost.is_finite() {
         return "$?".to_string();
     }
     format!("${cost:.4}")
+}
+
+/// Render live or recent output token generation throughput as `<N> tok/s`.
+pub(crate) fn format_tok_per_sec(rate: f64) -> Option<String> {
+    if !rate.is_finite() || rate <= 0.0 {
+        return None;
+    }
+    if rate >= 10.0 {
+        Some(format!("{rate:.0} tok/s"))
+    } else {
+        Some(format!("{rate:.1} tok/s"))
+    }
 }
 
 /// Spinner glyph for the current tick.

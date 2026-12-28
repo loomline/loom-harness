@@ -571,6 +571,11 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         ),
         KeyBinding::action(
             Context::Global,
+            KeyStroke::new(KeyCode::Char('t'), alt),
+            Action::OpenTranscriptPager,
+        ),
+        KeyBinding::action(
+            Context::Global,
             KeyStroke::new(KeyCode::Char('z'), ctrl),
             Action::Suspend,
         ),

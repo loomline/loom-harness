@@ -190,7 +190,7 @@ fn override_accepts_single_key_multiple_keys_and_aliases() {
     let resolved = settings(serde_json::json!({
         "global": {
             "toggle_tools": "ctrl+k",
-            "toggle_thinking": ["ctrl+shift+t", "alt+t"],
+            "toggle_thinking": ["ctrl+shift+t", "alt+y"],
         },
         "composer": {
             "submit": ["enter", "ctrl+s"],
@@ -212,7 +212,7 @@ fn override_accepts_single_key_multiple_keys_and_aliases() {
             KeyCode::Char('T'),
             KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         ),
-        stroke(KeyCode::Char('t'), KeyModifiers::ALT),
+        stroke(KeyCode::Char('y'), KeyModifiers::ALT),
     ] {
         assert_eq!(
             resolved.resolve(&[Context::Global], key),

@@ -1,20 +1,63 @@
 //! Bottom-panel layout, composer windowing, and attachment line rendering.
 
-use loom_app_client::PermissionModeRisk;
+use loom_app_client::{ActiveBackgroundWork, PermissionModeRisk};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::app::AppState;
+use crate::app::{Activity, AppState};
 use crate::theme::Theme;
 use crate::width::truncate_with_ellipsis;
 
-use super::format::sanitize_inline;
+use super::format::{activity_label, sanitize_inline, spans_width, spinner_frame};
 
-/// Resolve composer border style and optional label from an active host input
-/// prefix or the active permission mode descriptor. Domain-agnostic: only
-/// inspects host-registered `InputPrefixSpec` entries and `PermissionModeRisk`.
-pub(crate) fn composer_border(state: &AppState, theme: &Theme) -> (Style, Option<Line<'static>>) {
+/// Resolve composer border style plus optional left (activity + risk/prefix)
+/// and right (`↑ N more`) top-border titles fitted to `box_width`.
+pub(crate) fn composer_border_for_width(
+    state: &AppState,
+    theme: &Theme,
+    box_width: usize,
+    hidden_above: usize,
+) -> (Style, Option<Line<'static>>, Option<Line<'static>>) {
+    let (border_style, badge_spans) = resolve_border_badge(state, theme);
+    let right_title = (hidden_above > 0)
+        .then(|| Line::from(Span::styled(format!(" ↑ {hidden_above} more "), theme.dim)));
+    let inner_width = box_width.saturating_sub(2);
+    let right_width = right_title
+        .as_ref()
+        .map_or(0, |line| spans_width(&line.spans));
+    let left_budget = if right_width > 0 {
+        inner_width.saturating_sub(right_width + 1)
+    } else {
+        inner_width
+    };
+
+    let activity_spans = build_activity_border_spans(state, theme, left_budget, &badge_spans);
+    let left_title = match (activity_spans.is_empty(), badge_spans.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(Line::from(activity_spans)),
+        (true, false) => Some(Line::from(badge_spans)),
+        (false, false) => {
+            let mut combined = activity_spans;
+            let sep = Span::styled("· ", theme.dim);
+            if spans_width(&combined)
+                + spans_width(std::slice::from_ref(&sep))
+                + spans_width(&badge_spans)
+                <= left_budget
+            {
+                combined.push(sep);
+                combined.extend(badge_spans);
+                Some(Line::from(combined))
+            } else {
+                // Preserve risk/prefix badge visibility when space is tight.
+                Some(Line::from(badge_spans))
+            }
+        }
+    };
+    (border_style, left_title, right_title)
+}
+
+fn resolve_border_badge(state: &AppState, theme: &Theme) -> (Style, Vec<Span<'static>>) {
     let display = state.composer.display_text();
     if let Some((spec, rest)) =
         crate::input_prefix::match_input_prefix(&state.input_prefixes, &display)
@@ -27,12 +70,15 @@ pub(crate) fn composer_border(state: &AppState, theme: &Theme) -> (Style, Option
             theme.border
         };
         let title_style = if spec.accent { theme.accent } else { theme.dim };
-        let title = (!label.trim().is_empty())
-            .then(|| Line::from(Span::styled(format!(" {label} "), title_style)));
-        return (style, title);
+        let spans = if !label.trim().is_empty() {
+            vec![Span::styled(format!(" {label} "), title_style)]
+        } else {
+            Vec::new()
+        };
+        return (style, spans);
     }
     let Some(mode) = state.info.permission_mode.as_deref() else {
-        return (theme.border, None);
+        return (theme.border, Vec::new());
     };
     let descriptor = state
         .capabilities
@@ -46,15 +92,114 @@ pub(crate) fn composer_border(state: &AppState, theme: &Theme) -> (Style, Option
                 .map(sanitize_inline)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| sanitize_inline(mode));
-            let title = Line::from(Span::styled(
-                format!(" ! {label} · high risk "),
+            (
                 theme.error,
-            ));
-            (theme.error, Some(title))
+                vec![Span::styled(
+                    format!(" ! {label} · high risk "),
+                    theme.error,
+                )],
+            )
         }
-        Some(PermissionModeRisk::Medium) => (theme.warning, None),
-        Some(PermissionModeRisk::Low) | None => (theme.border, None),
+        Some(PermissionModeRisk::Medium) => (theme.warning, Vec::new()),
+        Some(PermissionModeRisk::Low) | None => (theme.border, Vec::new()),
     }
+}
+
+fn build_activity_border_spans(
+    state: &AppState,
+    theme: &Theme,
+    budget: usize,
+    badge_spans: &[Span<'static>],
+) -> Vec<Span<'static>> {
+    if !state.activity.is_busy() || budget == 0 {
+        return Vec::new();
+    }
+    let Some(label) = activity_label(state.activity) else {
+        return Vec::new();
+    };
+    let dim_activity = state.status_hint.is_some() || state.persistent_alert.is_some();
+    let spinner_style = if dim_activity {
+        theme.dim
+    } else {
+        theme.status
+    };
+    let label_style = if dim_activity {
+        theme.dim
+    } else {
+        theme.footer
+    };
+    let spinner = spinner_frame(state.spinner_tick);
+    let elapsed = state.activity_elapsed_secs(std::time::Instant::now());
+    let is_retrying = matches!(state.activity, Activity::Retrying { .. });
+    let work = state
+        .active_work
+        .as_ref()
+        .and_then(format_compact_active_work);
+    let reserve = if badge_spans.is_empty() {
+        0
+    } else {
+        spans_width(badge_spans) + 2
+    };
+    let avail = budget.saturating_sub(reserve);
+
+    let full_text = match (is_retrying, elapsed, work.as_deref()) {
+        (true, _, Some(w)) => format!(" {label} · {w} "),
+        (true, _, None) => format!(" {label} "),
+        (false, Some(secs), Some(w)) => format!(" {label} · {secs}s · {w} "),
+        (false, Some(secs), None) => format!(" {label} · {secs}s "),
+        (false, None, Some(w)) => format!(" {label} · {w} "),
+        (false, None, None) => format!(" {label} "),
+    };
+    let no_work_text = match (is_retrying, elapsed) {
+        (true, _) => format!(" {label} "),
+        (false, Some(secs)) => format!(" {label} · {secs}s "),
+        (false, None) => format!(" {label} "),
+    };
+    let compact_text = match elapsed {
+        Some(secs) => format!(" {secs}s "),
+        None => " ".to_string(),
+    };
+
+    let prefix = format!(" {spinner}");
+    let make = |tail: String| {
+        vec![
+            Span::styled(prefix.clone(), spinner_style),
+            Span::styled(tail, label_style),
+        ]
+    };
+    for candidate in [full_text, no_work_text, compact_text] {
+        let spans = make(candidate);
+        if spans_width(&spans) <= avail {
+            return spans;
+        }
+    }
+    let minimal = vec![Span::styled(format!(" {spinner} "), spinner_style)];
+    if spans_width(&minimal) <= budget {
+        minimal
+    } else {
+        Vec::new()
+    }
+}
+
+fn format_compact_active_work(work: &ActiveBackgroundWork) -> Option<String> {
+    let mut parts = Vec::new();
+    if work.background_tasks > 0 {
+        let noun = if work.background_tasks == 1 {
+            "task"
+        } else {
+            "tasks"
+        };
+        parts.push(format!("{} {noun}", work.background_tasks));
+    }
+    if work.subagents > 0 {
+        let noun = if work.subagents == 1 {
+            "agent"
+        } else {
+            "agents"
+        };
+        parts.push(format!("{} {noun}", work.subagents));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// Maximum number of composer content rows drawn at once.

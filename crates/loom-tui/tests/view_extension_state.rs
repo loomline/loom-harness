@@ -169,6 +169,7 @@ fn footer_sanitizes_and_truncates_extension_status_text() {
         Some(status(&"active ".repeat(40), ExtensionStateLevel::Warning));
     long.session_id = "s".to_string();
     long.info = loom_app_client::SessionInfo::default();
+    long.ui_descriptors.clear();
     long.context = None;
     long.usage = None;
     for width in [10u16, 20, 30, 40] {

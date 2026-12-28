@@ -22,18 +22,15 @@ pub(crate) enum SearchResume {
 
 impl AppState {
     pub(crate) fn open_search(&mut self) -> Vec<Effect> {
-        if self.terminal_mode != TerminalMode::Fullscreen {
-            self.status_hint = Some(
-                "transcript search is only available in fullscreen mode; use terminal search"
-                    .to_string(),
-            );
-            return Vec::new();
+        let mut effects = Vec::new();
+        if self.terminal_mode != TerminalMode::Fullscreen && !self.transcript_pager_active {
+            effects.extend(self.open_transcript_pager(false));
         }
         if self.search.is_active() {
-            return Vec::new();
+            return effects;
         }
         self.palette.reset();
-        let effects = self.file_search.reset();
+        effects.extend(self.file_search.reset());
         self.search.open();
         self.search_resume = None;
         self.clear_selection();

@@ -38,6 +38,7 @@ use scheduler::EffectScheduler;
 
 const CLOSING_SESSION_TEXT: &str = "Closing session... press Ctrl+C or Ctrl+D to exit";
 const INLINE_RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
+const INLINE_REFLOW_DEBOUNCE: Duration = Duration::from_millis(75);
 
 #[derive(Debug, Default)]
 pub(super) struct InlineResizeDebounce {
@@ -225,6 +226,46 @@ impl ShutdownSignals {
 }
 
 /// Run the shell event loop and shut down workers and forwarders on exit.
+#[derive(Debug, Default)]
+pub(super) struct InlineReflowState {
+    due: Option<Duration>,
+    pending: bool,
+    last_width: Option<u16>,
+}
+
+impl InlineReflowState {
+    pub(super) fn note_resize(&mut self, width: u16, now: Duration, enabled: bool) {
+        let changed = self.last_width.is_some_and(|prev| prev != width);
+        self.last_width = Some(width);
+        if changed && enabled {
+            self.pending = true;
+            self.due = Some(now.saturating_add(INLINE_REFLOW_DEBOUNCE));
+        }
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<Duration> {
+        self.due
+    }
+
+    pub(super) fn take_ready(&mut self, now: Duration, streaming: bool) -> bool {
+        if !self.pending || streaming {
+            return false;
+        }
+        match self.due {
+            Some(deadline) if deadline <= now => {
+                self.due = None;
+                self.pending = false;
+                true
+            }
+            None => {
+                self.pending = false;
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
 pub(crate) async fn run_shell_loop(
     session: &mut TerminalSession,
     shell: Shell,
@@ -232,7 +273,7 @@ pub(crate) async fn run_shell_loop(
     options: RunOptions,
     mouse_settings: MouseSettings,
     streams: Vec<(String, ClientEventStream)>,
-) -> Result<(), TuiError> {
+) -> (Result<(), TuiError>, Option<String>, bool) {
     let (rpc_tx, rpc_rx) = mpsc::unbounded_channel::<OutcomeEnvelope>();
     let (shell_tx, shell_rx) = mpsc::unbounded_channel::<ShellOutcome>();
     let (event_tx, event_rx) = mpsc::unbounded_channel::<(String, ClientEvent)>();
@@ -254,6 +295,7 @@ pub(crate) async fn run_shell_loop(
         });
     }
 
+    let initial_width = session.size().ok().map(|(w, _)| w);
     let mut term_events = TermEventStream::new();
     let mut runner = Runner {
         session,
@@ -279,6 +321,10 @@ pub(crate) async fn run_shell_loop(
         unsubscribe_tasks: JoinSet::new(),
         coalescer: FrameCoalescer::new(FRAME_INTERVAL),
         inline_resize: InlineResizeDebounce::default(),
+        inline_reflow: InlineReflowState {
+            last_width: initial_width,
+            ..InlineReflowState::default()
+        },
         paste_burst: PasteBurst::new(),
         start: Instant::now(),
         pending_opens: 0,
@@ -288,6 +334,11 @@ pub(crate) async fn run_shell_loop(
     };
     runner.coalescer.request_immediate(Duration::ZERO);
     let result = runner.run().await;
+    let exit_session_id = runner
+        .shell
+        .active_tab()
+        .map(|tab| tab.state.session_id.clone());
+    let exited_fullscreen = runner.session.mode() == TerminalMode::Fullscreen;
 
     runner.shutdown_sessions().await;
     abort_tasks(&mut runner.search_tasks).await;
@@ -298,7 +349,7 @@ pub(crate) async fn run_shell_loop(
     abort_tasks(&mut runner.forwarders).await;
     let effects = runner.into_effects();
     effects.shutdown(WORKER_SHUTDOWN_TIMEOUT).await;
-    result
+    (result, exit_session_id, exited_fullscreen)
 }
 
 async fn abort_tasks(tasks: &mut JoinSet<()>) {
@@ -372,6 +423,7 @@ pub(super) struct Runner<'a> {
     pub(super) unsubscribe_tasks: JoinSet<()>,
     pub(super) coalescer: FrameCoalescer,
     pub(super) inline_resize: InlineResizeDebounce,
+    pub(super) inline_reflow: InlineReflowState,
     pub(super) paste_burst: PasteBurst,
     pub(super) start: Instant,
     pub(super) pending_opens: usize,
@@ -402,6 +454,10 @@ impl Runner<'_> {
                 let remaining = deadline.saturating_sub(now);
                 tokio::time::Instant::now() + remaining
             });
+            let reflow_target = self.inline_reflow.next_deadline().map(|deadline| {
+                let remaining = deadline.saturating_sub(now);
+                tokio::time::Instant::now() + remaining
+            });
             let paste_target = self.paste_burst.next_deadline().map(|deadline| {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 tokio::time::Instant::now() + remaining
@@ -417,8 +473,22 @@ impl Runner<'_> {
                         Some(Ok(event)) => {
                             if let Some(input) = convert_event(event) {
                                 let debounce = should_debounce_resize(self.session.mode(), &input);
+                                let resize_width = match input {
+                                    TermInput::Resize { width, .. } => Some(width),
+                                    _ => None,
+                                };
                                 self.handle_term(input)?;
                                 let elapsed = self.start.elapsed();
+                                if let Some(w) = resize_width
+                                    && self.session.mode() == TerminalMode::Inline
+                                {
+                                    let enabled = self.shell.active_tab().is_some_and(|tab| {
+                                        tab.state
+                                            .inline_reflow_mode
+                                            .should_reflow(self.session.capability_profile())
+                                    });
+                                    self.inline_reflow.note_resize(w, elapsed, enabled);
+                                }
                                 if debounce {
                                     self.inline_resize.schedule(elapsed);
                                 } else {
@@ -456,6 +526,9 @@ impl Runner<'_> {
                         self.coalescer.request_immediate(elapsed);
                     }
                 }
+                _ = wait_for_frame(reflow_target) => {
+                    self.coalescer.request_immediate(self.start.elapsed());
+                }
                 _ = wait_for_frame(paste_target) => {
                     self.flush_due_paste_burst()?;
                     self.coalescer.request_immediate(self.start.elapsed());
@@ -466,6 +539,23 @@ impl Runner<'_> {
             let elapsed = self.start.elapsed();
             if self.inline_resize.take_due(elapsed) {
                 self.coalescer.request_immediate(elapsed);
+            }
+            if self.session.mode() == TerminalMode::Inline {
+                let streaming = self.shell.active_tab().is_some_and(|tab| {
+                    tab.state.running || tab.state.transcript.has_unfinalized_cells()
+                });
+                if self.inline_reflow.take_ready(elapsed, streaming) {
+                    let session = &mut *self.session;
+                    let base_theme = *self.theme;
+                    if let Some(tab) = self.shell.active_tab_mut() {
+                        let effective = tab.state.resolved_theme(base_theme);
+                        session.reflow_inline(&mut tab.state, &effective)?;
+                    }
+                }
+            }
+            self.flush_preferences_if_dirty();
+            if let Some(tab) = self.shell.active_tab() {
+                self.session.emit_program_status(&tab.state)?;
             }
             self.shell.refresh_tab_bar();
             if self.coalescer.take_due(elapsed) {
@@ -796,6 +886,20 @@ impl Runner<'_> {
                 .notify(&notification.title, &notification.body)?;
         }
         Ok(())
+    }
+
+    fn flush_preferences_if_dirty(&mut self) {
+        let mut dirty_snapshot = None;
+        for tab in &mut self.shell.tabs {
+            if tab.state.take_preferences_dirty() {
+                dirty_snapshot = Some(tab.state.snapshot_preferences());
+            }
+        }
+        if let Some(prefs) = dirty_snapshot
+            && let Some(store) = &self.options.preferences_store
+        {
+            store.save(&prefs);
+        }
     }
 
     fn flush_copy_requests(&mut self) -> Result<(), TuiError> {

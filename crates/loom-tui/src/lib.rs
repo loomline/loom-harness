@@ -51,8 +51,9 @@ pub use app::{
     InspectorTab, Modal, ModalStack, OpenedSession, PickerMode, ProfileAction, PromptHistoryStore,
     QUIT_ARM_TIMEOUT, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus,
     SubagentSidePanel, SubsessionListItem, SubsessionsModalMode, SubsessionsModalState,
-    TabBarState, TabSummary, TasksTabState, TreeFilterMode, controls_from_document,
-    extension_ui_prompt, extension_ui_values, filter_models, filter_sessions, is_child_approval,
+    TabBarState, TabSummary, TasksTabState, TreeFilterMode, UiPreferences, UiPreferencesStore,
+    controls_from_document, extension_ui_prompt, extension_ui_values, filter_models,
+    filter_sessions, is_child_approval,
 };
 pub use clipboard::{ClipboardImage, ClipboardProvider, SystemClipboardProvider};
 pub use diff::{
@@ -86,7 +87,7 @@ pub use keymap_config::{
 };
 pub use markdown::{
     MAX_MARKDOWN_TRANSFORM_BYTES, MarkdownCache, MarkdownTransform, MarkdownTransformPipeline,
-    render_markdown,
+    render_markdown, render_markdown_with_osc8,
 };
 pub use mentions::{
     DmRoute, MentionEntry, MentionRow, MentionSection, TriggerState, resolve_dm_route,
@@ -112,11 +113,13 @@ pub use slash::{
 };
 pub use term::{
     Capability, CapabilityProfile, ColorDepth, ControlOutcome, CursorVisibility, EmittedControl,
-    InlineImageProtocol, MAX_CLIPBOARD_BYTES, MAX_NOTIFICATION_BODY_CHARS,
+    InlineImageProtocol, InlineReflowMode, MAX_CLIPBOARD_BYTES, MAX_NOTIFICATION_BODY_CHARS,
     MAX_NOTIFICATION_TITLE_CHARS, MAX_RAW_CONTROL_BYTES, Multiplexer, NotificationMethod,
-    RejectReason, SYNC_BEGIN, SYNC_END, TerminalMode, TerminalOutput, TerminalSession,
-    encode_base64, encode_delete_image, encode_inline_image, encode_osc52, format_image_placement,
-    preferred_mode, sanitize_notification_text, synchronized_frame,
+    Osc11ProbeOutcome, Osc133Marker, ProgramStatus, RejectReason, SYNC_BEGIN, SYNC_END,
+    TerminalMode, TerminalOutput, TerminalSession, contains_da1_response, encode_base64,
+    encode_delete_image, encode_inline_image, encode_osc52, encode_osc7501, format_image_placement,
+    format_osc8_hyperlink, osc133_marker, parse_osc11_probe_buffer, preferred_mode,
+    program_status_for_state, sanitize_notification_text, synchronized_frame,
 };
 pub use theme::{
     Background, OSC11_PROBE_TIMEOUT, Theme, ThemeMode, adapt_color, detect_background_from_env,

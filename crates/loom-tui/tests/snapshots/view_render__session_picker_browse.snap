@@ -15,4 +15,4 @@ expression: text
   │   Leap Day · session-4 · msgs 1 · gpt-4o · 2024-02-29 00:00              │
   │ Enter open · Alt+Enter tab · n/^N new · r/^R ren · d/^D del · Esc        │
   └──────────────────────────────────────────────────────────────────────────┘
-demo · claude-sonnet · default · thinking: off          ctx 100/1k 10% · $0.0123
+demo · claude-sonnet · default · thinking: off                    ctx 100/1k 10%

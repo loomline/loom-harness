@@ -276,6 +276,19 @@ impl Runner<'_> {
                     self.close_tab(tab_id, Some(choice))?;
                 }
                 Effect::SetTerminalMode(mode) => self.apply_set_terminal_mode(tab_id, mode)?,
+                Effect::SetTranscriptPager(active) => {
+                    if let Err(error) = self.session.set_transcript_pager(active)
+                        && let Some(tab) = self
+                            .shell
+                            .tab_index_by_id(tab_id)
+                            .and_then(|index| self.shell.tabs.get_mut(index))
+                    {
+                        tab.state.transcript_pager_active = false;
+                        tab.state.status_hint =
+                            Some(format!("failed to toggle transcript viewer: {error}"));
+                    }
+                    self.coalescer.request_immediate(self.start.elapsed());
+                }
                 Effect::Suspend => {
                     self.session.suspend()?;
                     let (width, height) = self.session.size()?;

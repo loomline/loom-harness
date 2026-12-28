@@ -102,7 +102,11 @@ impl SlashCommand {
 /// merged by [`merge_commands`].
 pub fn builtin_commands() -> Vec<SlashCommand> {
     vec![
-        SlashCommand::builtin("display", "Show or switch the terminal display mode"),
+        SlashCommand::builtin(
+            "display",
+            "Show or switch the terminal display mode or inline reflow",
+        ),
+        SlashCommand::builtin("transcript", "Open the expanded full transcript viewer"),
         SlashCommand::builtin("keymap", "Show effective keybindings"),
         SlashCommand::builtin("vim", "Toggle Vim modal editing or set on/off"),
         SlashCommand::builtin("verbose", "Toggle compact/verbose view (thinking & tools)"),

@@ -147,6 +147,11 @@ pub struct RunOptions {
     pub initial_commands: Vec<String>,
     /// Optional persistent prompt history storage (`None` disables persistence).
     pub history_store: Option<Arc<dyn crate::app::PromptHistoryStore>>,
+    /// Optional persistent local UI preferences storage (`None` disables persistence).
+    pub preferences_store: Option<Arc<dyn crate::app::UiPreferencesStore>>,
+    /// Optional format template printed to stdout after fullscreen exit when a
+    /// session id is active (`{id}` is replaced with the session id).
+    pub resume_hint_template: Option<String>,
     /// Optional clipboard image provider (`None` disables `Ctrl+V` image paste).
     pub clipboard_provider: Option<Arc<dyn crate::clipboard::ClipboardProvider>>,
     /// Host-registered composer input prefixes routed to server commands.
@@ -174,6 +179,8 @@ impl std::fmt::Debug for RunOptions {
             .field("welcome_builder", &self.welcome_builder)
             .field("initial_commands", &self.initial_commands)
             .field("history_store", &self.history_store.is_some())
+            .field("preferences_store", &self.preferences_store.is_some())
+            .field("resume_hint_template", &self.resume_hint_template)
             .field("clipboard_provider", &self.clipboard_provider.is_some())
             .field("input_prefixes", &self.input_prefixes)
             .finish()
@@ -204,6 +211,12 @@ impl PartialEq for RunOptions {
                 (None, None) => true,
                 _ => false,
             }
+            && match (&self.preferences_store, &other.preferences_store) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.resume_hint_template == other.resume_hint_template
             && match (&self.clipboard_provider, &other.clipboard_provider) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -238,6 +251,8 @@ impl RunOptions {
             welcome_builder: None,
             initial_commands: Vec::new(),
             history_store: None,
+            preferences_store: None,
+            resume_hint_template: None,
             clipboard_provider: Some(Arc::new(crate::clipboard::SystemClipboardProvider)),
             input_prefixes: Vec::new(),
         }
@@ -355,6 +370,28 @@ impl RunOptions {
     /// Disable persistent prompt history storage.
     pub fn without_history_store(mut self) -> Self {
         self.history_store = None;
+        self
+    }
+
+    /// Configure a persistent UI preferences store.
+    pub fn with_preferences_store(
+        mut self,
+        store: Arc<dyn crate::app::UiPreferencesStore>,
+    ) -> Self {
+        self.preferences_store = Some(store);
+        self
+    }
+
+    /// Disable persistent UI preferences storage.
+    pub fn without_preferences_store(mut self) -> Self {
+        self.preferences_store = None;
+        self
+    }
+
+    /// Set the resume hint template printed after fullscreen exit.
+    /// `{id}` is replaced with the active session id.
+    pub fn with_resume_hint_template(mut self, template: impl Into<String>) -> Self {
+        self.resume_hint_template = Some(template.into());
         self
     }
 
@@ -498,6 +535,22 @@ pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
             }
         }
     }
+    if let Some(store) = &options.preferences_store {
+        state.apply_preferences(&store.load());
+    }
+}
+
+/// Format the compact 1-2 line resume summary printed after fullscreen exit.
+pub fn format_resume_summary(session_id: &str, template: Option<&str>) -> Option<String> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let line = match template {
+        Some(tpl) if !tpl.trim().is_empty() => tpl.replace("{id}", trimmed),
+        _ => format!("Session: {trimmed}"),
+    };
+    Some(line)
 }
 
 /// Whether an initial model override request should be sent.
@@ -571,7 +624,14 @@ pub async fn run_tui_shell(
     .adapt_for_color_depth(profile.color_depth);
     let resolved = resolve_notifications(&options.notifications, &profile);
     let resolved_mouse = resolve_mouse(&options.mouse, &resolved.profile);
-    let mode = resolved_mouse.profile.preferred_mode(options.terminal_mode);
+    let saved_mode = options
+        .preferences_store
+        .as_ref()
+        .and_then(|store| store.load().terminal_mode)
+        .and_then(|val| TerminalMode::parse(&val));
+    let mode = resolved_mouse
+        .profile
+        .preferred_mode(options.terminal_mode.or(saved_mode));
 
     let mut runtimes = Vec::with_capacity(connections.len());
     let mut tabs = Vec::with_capacity(connections.len());
@@ -641,7 +701,8 @@ pub async fn run_tui_shell(
         tab.state.terminal_mode = terminal_mode;
         tab.state.set_viewport(width as usize, height as usize);
     }
-    let result = run_shell_loop(
+    let resume_template = options.resume_hint_template.clone();
+    let (result, exit_session_id, exited_fullscreen) = run_shell_loop(
         &mut session,
         shell,
         &theme,
@@ -651,6 +712,12 @@ pub async fn run_tui_shell(
     )
     .await;
     drop(session);
+    if exited_fullscreen
+        && let Some(id) = exit_session_id.as_deref()
+        && let Some(summary) = format_resume_summary(id, resume_template.as_deref())
+    {
+        println!("{summary}");
+    }
     result
 }
 

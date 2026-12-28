@@ -163,6 +163,7 @@ pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
         .with_vim(settings.vim)
         .with_mouse(settings.mouse)
         .with_show_session_id(false)
+        .with_resume_hint_template("Resume with: loom --resume {id}")
         .with_welcome(crate::frontend::welcome::build_welcome_spec(&welcome_ctx))
         .with_welcome_builder(welcome_builder)
         .with_tool_renderers(crate::frontend::tool_renderers::coding_tool_renderers())

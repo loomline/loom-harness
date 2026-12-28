@@ -577,7 +577,9 @@ pub fn query_background_from_terminal(timeout: Duration) -> Option<Background> {
             original,
         };
 
-        let query = b"\x1b]11;?\x07";
+        // Append DA1 sentinel so terminals that ignore OSC 11 reply with DA1
+        // immediately instead of blocking for the full probe timeout.
+        let query = b"\x1b]11;?\x07\x1b[c";
         let wrote = match OpenOptions::new()
             .read(true)
             .write(true)
@@ -643,12 +645,44 @@ pub fn query_background_from_terminal(timeout: Duration) -> Option<Background> {
                 return None;
             }
             buffer.extend_from_slice(&chunk[..count as usize]);
-            let text = String::from_utf8_lossy(&buffer);
-            if let Some(background) = parse_osc11_background(&text) {
-                return Some(background);
-            }
-            if buffer.contains(&0x07) || buffer.windows(2).any(|window| window == b"\x1b\\") {
-                return None;
+            match crate::term::parse_osc11_probe_buffer(&buffer) {
+                crate::term::Osc11ProbeOutcome::Background(background) => {
+                    // Drain any trailing DA1 sentinel reply briefly so it does
+                    // not leak into the event loop.
+                    if !crate::term::contains_da1_response(&buffer) {
+                        let drain_deadline = Instant::now() + Duration::from_millis(15);
+                        while Instant::now() < drain_deadline && buffer.len() < 4096 {
+                            let rem = drain_deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_millis()
+                                .min(i32::MAX as u128) as i32;
+                            let mut pfd = libc::pollfd {
+                                fd: libc::STDIN_FILENO,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            if libc::poll(&mut pfd, 1, rem) <= 0 || pfd.revents & libc::POLLIN == 0
+                            {
+                                break;
+                            }
+                            let n = libc::read(
+                                libc::STDIN_FILENO,
+                                chunk.as_mut_ptr().cast::<libc::c_void>(),
+                                chunk.len(),
+                            );
+                            if n <= 0 {
+                                break;
+                            }
+                            buffer.extend_from_slice(&chunk[..n as usize]);
+                            if crate::term::contains_da1_response(&buffer) {
+                                break;
+                            }
+                        }
+                    }
+                    return Some(background);
+                }
+                crate::term::Osc11ProbeOutcome::Done => return None,
+                crate::term::Osc11ProbeOutcome::Pending => {}
             }
             if buffer.len() > 4096 {
                 return None;

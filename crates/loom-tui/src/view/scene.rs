@@ -17,13 +17,13 @@ use crate::theme::Theme;
 use crate::transcript::TranscriptRow;
 
 use super::agent_strip::{agent_strip_lines, agent_strip_row_count};
-use super::chrome::{box_inner, framed_box};
+use super::chrome::{box_inner, framed_box_with_titles};
 use super::command_complete::compose_command_complete_palette;
 use super::composer::{
-    attachments_line, composer_border, composer_window, compute_layout_with_queue,
+    attachments_line, composer_border_for_width, composer_window, compute_layout_with_queue,
 };
 use super::file_palette::compose_file_palette;
-use super::footer::footer_line;
+use super::footer::footer_line_with_composer;
 use super::modal::{compose_floating_modal, compose_modal};
 use super::palette::compose_palette;
 use super::queued_inputs::{queued_inputs_lines, queued_inputs_row_count};
@@ -537,6 +537,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     let composer = layout.composer.map(|rect| {
         let inner = box_inner(rect);
         let mut inner_lines = Vec::new();
+        let mut hidden_above = 0usize;
         if inner.width > 0 && inner.height > 0 {
             let cursor_row = composer_render.cursor_row as usize;
             let (offset, rows) = composer_window(
@@ -544,6 +545,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
                 cursor_row,
                 inner.height as usize,
             );
+            hidden_above = offset;
             if rows > 0 && offset < composer_render.lines.len() {
                 let end = (offset + rows).min(composer_render.lines.len());
                 inner_lines = composer_render.lines[offset..end].to_vec();
@@ -557,15 +559,23 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
                 ));
             }
         }
-        let (border_style, border_title) = composer_border(state, theme);
-        let lines = framed_box(rect, border_title.as_ref(), border_style, &inner_lines);
+        let (border_style, left_title, right_title) =
+            composer_border_for_width(state, theme, rect.width as usize, hidden_above);
+        let lines = framed_box_with_titles(
+            rect,
+            left_title.as_ref(),
+            right_title.as_ref(),
+            border_style,
+            &inner_lines,
+        );
         SceneRegion { area: rect, lines }
     });
 
+    let composer_visible = composer.is_some();
     let mut footer_cursor = None;
     let footer = layout.footer.map(|rect| {
         let width = rect.width as usize;
-        let line = footer_line(state, width, theme);
+        let line = footer_line_with_composer(state, width, composer_visible, theme);
         if state.history_search.is_active()
             && let Some(col) = super::footer::history_search_footer_cursor(state, width)
         {

@@ -9,11 +9,7 @@ use loom_app_client::{
     PromptContent,
 };
 
-use crate::action::Action;
 use crate::editor::Composer;
-use crate::input::KeyStroke;
-use crate::keymap::{Context, KeyMap};
-use crate::keymap_config::{key_label, keymap_report, sanitize_single_line};
 use crate::slash::{SlashCommand, parse_slash};
 use crate::term::TerminalMode;
 use crate::transcript::NoticeLevel;
@@ -221,6 +217,7 @@ impl AppState {
         let is_local_name = matches!(
             name.as_str(),
             "display"
+                | "transcript"
                 | "keymap"
                 | "vim"
                 | "verbose"
@@ -338,6 +335,39 @@ impl AppState {
         match name {
             "display" => {
                 let trimmed = arguments.trim();
+                let mut parts = trimmed.split_whitespace();
+                if parts
+                    .next()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("reflow"))
+                {
+                    let arg = parts.next();
+                    let next = match arg {
+                        None => match self.inline_reflow_mode {
+                            crate::term::InlineReflowMode::Off => {
+                                crate::term::InlineReflowMode::NonMux
+                            }
+                            crate::term::InlineReflowMode::NonMux => {
+                                crate::term::InlineReflowMode::Always
+                            }
+                            crate::term::InlineReflowMode::Always => {
+                                crate::term::InlineReflowMode::Off
+                            }
+                        },
+                        Some(val) => match crate::term::InlineReflowMode::parse(val) {
+                            Some(mode) => mode,
+                            None => {
+                                self.transcript.push_error(
+                                    "usage: /display reflow [off|nonmux|always]".to_string(),
+                                );
+                                return Vec::new();
+                            }
+                        },
+                    };
+                    self.inline_reflow_mode = next;
+                    self.mark_preferences_dirty();
+                    self.status_hint = Some(format!("inline reflow: {}", next.as_str()));
+                    return Vec::new();
+                }
                 let requested = if trimmed.is_empty() {
                     Some(match self.terminal_mode {
                         TerminalMode::Fullscreen => TerminalMode::Inline,
@@ -347,16 +377,25 @@ impl AppState {
                     TerminalMode::parse(trimmed)
                 };
                 match requested {
-                    Some(mode) => vec![Effect::SetTerminalMode(mode)],
+                    Some(mode) => {
+                        self.mark_preferences_dirty();
+                        vec![Effect::SetTerminalMode(mode)]
+                    }
                     None => {
-                        self.transcript
-                            .push_error("usage: /display [fullscreen|inline]".to_string());
+                        self.transcript.push_error(
+                            "usage: /display [fullscreen|inline|reflow [off|nonmux|always]]"
+                                .to_string(),
+                        );
                         Vec::new()
                     }
                 }
             }
+            "transcript" => self.toggle_transcript_pager(),
             "keymap" => {
-                self.open_info("Keymap".to_string(), keymap_report(&self.keymap));
+                self.open_info(
+                    "Keymap".to_string(),
+                    crate::keymap_config::keymap_report(&self.keymap),
+                );
                 Vec::new()
             }
             "vim" => {
@@ -373,6 +412,7 @@ impl AppState {
                 };
                 self.vim.set_enabled(enabled);
                 self.vim.reconcile(self.composer.editor_mut());
+                self.mark_preferences_dirty();
                 self.status_hint = Some(format!("vim: {}", if enabled { "on" } else { "off" }));
                 Vec::new()
             }
@@ -392,6 +432,7 @@ impl AppState {
                 };
                 self.options.thinking_visible = enable_verbose;
                 self.options.tools_expanded = enable_verbose;
+                self.mark_preferences_dirty();
                 self.status_hint = Some(if enable_verbose {
                     "view: verbose (thinking & tools expanded)".to_string()
                 } else {
@@ -418,6 +459,7 @@ impl AppState {
                     return Vec::new();
                 };
                 self.transcript.set_reveal_mode(mode);
+                self.mark_preferences_dirty();
                 self.status_hint = Some(format!("streaming reveal: {}", mode.as_str()));
                 Vec::new()
             }
@@ -440,6 +482,7 @@ impl AppState {
                     self.options.diff_layout = layout;
                     self.transcript.invalidate_all();
                 }
+                self.mark_preferences_dirty();
                 self.status_hint = Some(format!("diff layout: {}", layout.as_str()));
                 Vec::new()
             }
@@ -451,6 +494,7 @@ impl AppState {
                         themes.iter().find(|t| t.name.eq_ignore_ascii_case(trimmed))
                     {
                         self.set_theme_name(Some(found.name.clone()));
+                        self.mark_preferences_dirty();
                         self.status_hint = Some(format!("theme: {}", found.name));
                     } else {
                         self.transcript
@@ -786,7 +830,7 @@ impl AppState {
     }
 
     pub(crate) fn open_help(&mut self) {
-        let body = help_text(&self.keymap, &self.commands);
+        let body = super::help::help_text(&self.keymap, &self.commands);
         self.open_info("Help".to_string(), body);
     }
 
@@ -832,171 +876,4 @@ impl AppState {
         }
         lines.join("\n")
     }
-}
-
-fn format_action_keys(keymap: &KeyMap, action: Action) -> Option<String> {
-    let mut keys: Vec<String> = keymap
-        .bindings_for_action(action)
-        .filter(|binding| {
-            matches!(
-                binding.context,
-                Context::Composer | Context::Transcript | Context::Global
-            )
-        })
-        .map(|binding| key_label(binding.key))
-        .collect();
-    keys.sort();
-    keys.dedup();
-    (!keys.is_empty()).then(|| keys.join(" / "))
-}
-
-fn help_text(keymap: &KeyMap, commands: &[SlashCommand]) -> String {
-    const ACTION_DOCS: &[(Action, &str)] = &[
-        (
-            Action::Submit,
-            "Submit prompt (steer while a turn is running)",
-        ),
-        (Action::FollowUp, "Queue follow-up while a turn is running"),
-        (
-            Action::DequeueLastInput,
-            "Restore last queued prompt into composer",
-        ),
-        (Action::Newline, "Insert newline in composer"),
-        (Action::Cancel, "Cancel the active turn or close a dialog"),
-        (Action::ClearOrQuit, "Clear input; press twice to quit"),
-        (Action::Quit, "Quit"),
-        (Action::Suspend, "Undo input; suspend when input is empty"),
-        (Action::ToggleTools, "Toggle expanded tool output"),
-        (
-            Action::ToggleFocusedCell,
-            "Toggle focused or latest collapsible block",
-        ),
-        (
-            Action::InspectToolArtifact,
-            "Inspect truncated tool output artifact",
-        ),
-        (Action::ToggleChildPanel, "Toggle side panel"),
-        (Action::PromoteSidePanel, "Promote side panel to tab"),
-        (
-            Action::JumpPendingApproval,
-            "Jump to pending child approval",
-        ),
-        (Action::ToggleAgentStrip, "Focus bottom agent strip"),
-        (Action::OpenTasks, "Inspect background tasks"),
-        (Action::ToggleThinking, "Toggle thinking blocks"),
-        (Action::FindInTranscript, "Search transcript (fullscreen)"),
-        (Action::NewTab, "New tab on the active connection"),
-        (Action::CloseTab, "Close the active tab"),
-        (Action::PreviousTab, "Previous tab"),
-        (Action::NextTab, "Next tab"),
-        (Action::Help, "Show help"),
-        (Action::ScrollUp, "Scroll transcript up"),
-        (Action::ScrollDown, "Scroll transcript down"),
-        (
-            Action::HistoryPrev,
-            "History previous when input is empty; cursor up otherwise",
-        ),
-        (
-            Action::HistoryNext,
-            "History next when input is empty; cursor down otherwise",
-        ),
-        (Action::HistorySearch, "Reverse-search prompt history"),
-        (
-            Action::RemoveLastAttachment,
-            "Remove last pending attachment chip",
-        ),
-        (
-            Action::PasteClipboardImage,
-            "Paste image from clipboard as attachment",
-        ),
-        (
-            Action::ScrollTop,
-            "Cursor home; transcript top when input is empty",
-        ),
-        (
-            Action::ScrollBottom,
-            "Cursor end; transcript bottom when input is empty",
-        ),
-        (Action::EnterSelectMode, "Enter select mode (fullscreen)"),
-        (Action::CopySelection, "Copy selection (fullscreen)"),
-        (Action::Complete, "Complete slash command"),
-        (Action::ToggleVim, "Toggle Vim modal editing"),
-        (
-            Action::OpenExternalEditor,
-            "Edit composer in $VISUAL/$EDITOR",
-        ),
-    ];
-    let mut rows: Vec<(String, &'static str)> = Vec::new();
-    for (action, description) in ACTION_DOCS {
-        if let Some(keys) = format_action_keys(keymap, action.clone()) {
-            rows.push((keys, *description));
-        }
-    }
-    for (ch, label, description) in [
-        ('k', "Ctrl+K", "Kill to end of line"),
-        ('u', "Ctrl+U", "Kill to start of line"),
-        ('w', "Ctrl+W", "Kill previous word"),
-        ('y', "Ctrl+Y", "Yank killed text"),
-    ] {
-        let key = KeyStroke::ctrl(ch);
-        let shadowed = keymap.action(Context::Composer, key).is_some()
-            || keymap.action(Context::Global, key).is_some();
-        if !shadowed {
-            rows.push((label.to_string(), description));
-        }
-    }
-    let key_width = rows
-        .iter()
-        .map(|(keys, _)| keys.len())
-        .max()
-        .unwrap_or(15)
-        .max(15);
-
-    let mut out = String::from("Keybindings:\n");
-    for (keys, description) in rows {
-        out.push_str(&format!("  {keys:<key_width$} {description}\n"));
-    }
-
-    let hints = keymap.extension_hints();
-    if !hints.is_empty() {
-        out.push_str("\nExtension keybindings (advisory):\n");
-        let hint_width = hints
-            .iter()
-            .map(|hint| key_label(hint.key).len())
-            .max()
-            .unwrap_or(key_width)
-            .max(15);
-        for hint in hints {
-            let chord = key_label(hint.key);
-            let command = sanitize_single_line(&hint.command);
-            match hint.description.as_deref() {
-                Some(description) => {
-                    let description = sanitize_single_line(description);
-                    out.push_str(&format!(
-                        "  {chord:<hint_width$} /{command} - {description}\n"
-                    ));
-                }
-                None => out.push_str(&format!("  {chord:<hint_width$} /{command}\n")),
-            }
-        }
-    }
-
-    out.push_str(
-        "\n\
-Vim mode (enabled with /vim or [ui] vim = true):\n\
-  Normal Enter submits, Insert Enter inserts a newline; Esc returns to Normal.\n\
-  Motions and operators are fixed in the composer state machine.\n\n\
-Slash commands:\n",
-    );
-    for command in commands {
-        if command.hidden {
-            continue;
-        }
-        let name = match command.argument_hint.as_deref() {
-            Some(hint) if !hint.is_empty() => format!("{} {}", command.name, hint),
-            _ => command.name.clone(),
-        };
-        out.push_str(&format!("  /{:<14} {}\n", name, command.description));
-    }
-    out.trim_end().to_string()
 }

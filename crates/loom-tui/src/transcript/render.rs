@@ -363,10 +363,12 @@ fn render_assistant(
                     Vec::new()
                 } else if !options.thinking_visible {
                     let chars = cleaned.chars().count();
-                    let label = if finalized {
-                        format!("Thought ({chars} chars) · Ctrl+T")
-                    } else {
-                        format!("Thinking… ({chars} chars) · Ctrl+T")
+                    let snippet = thinking_first_line_snippet(&cleaned, 60);
+                    let label = match (finalized, snippet.as_deref()) {
+                        (true, Some(s)) => format!("Thought ({chars} chars): {s} · Ctrl+T"),
+                        (true, None) => format!("Thought ({chars} chars) · Ctrl+T"),
+                        (false, Some(s)) => format!("Thinking… ({chars} chars): {s} · Ctrl+T"),
+                        (false, None) => format!("Thinking… ({chars} chars) · Ctrl+T"),
                     };
                     emit_prefixed(
                         vec![Span::styled(label, theme.dim)],
@@ -376,13 +378,30 @@ fn render_assistant(
                         width,
                     )
                 } else {
-                    emit_prefixed(
-                        vec![Span::styled(cleaned, theme.thinking)],
-                        "▸ ",
-                        "  ",
-                        theme.thinking,
-                        width,
-                    )
+                    let content_width = width.saturating_sub(2).max(1);
+                    let md_lines = crate::markdown::render_markdown(&cleaned, content_width, theme);
+                    md_lines
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, line)| {
+                            let prefix = if idx == 0 { "▸ " } else { "  " };
+                            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                            spans.push(Span::styled(prefix.to_string(), theme.thinking));
+                            if line.spans.is_empty() {
+                                spans.push(Span::styled(String::new(), theme.thinking));
+                            } else {
+                                for span in line.spans {
+                                    let mut styled = span.style.patch(theme.thinking);
+                                    if theme.thinking.bg.is_none() && span.style.bg == theme.base.bg
+                                    {
+                                        styled.bg = None;
+                                    }
+                                    spans.push(Span::styled(span.content, styled));
+                                }
+                            }
+                            Line::from(spans)
+                        })
+                        .collect()
                 }
             }
         };
@@ -398,6 +417,18 @@ fn render_assistant(
         out.extend(chunk);
     }
     out
+}
+
+fn thinking_first_line_snippet(cleaned: &str, max_chars: usize) -> Option<String> {
+    let first = cleaned
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let collapsed = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(crate::width::truncate_with_ellipsis(&collapsed, max_chars))
 }
 
 fn render_subsession_card(

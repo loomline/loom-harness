@@ -107,6 +107,7 @@ struct ListState {
 struct Renderer<'a> {
     width: usize,
     theme: &'a Theme,
+    osc8_links: bool,
     out: Vec<Line<'static>>,
     inline: Option<InlineBuf>,
     styles: InlineStyles,
@@ -119,10 +120,11 @@ struct Renderer<'a> {
 }
 
 impl<'a> Renderer<'a> {
-    fn new(width: usize, theme: &'a Theme) -> Self {
+    fn new(width: usize, theme: &'a Theme, osc8_links: bool) -> Self {
         Self {
             width,
             theme,
+            osc8_links,
             out: Vec::new(),
             inline: None,
             styles: InlineStyles {
@@ -294,6 +296,23 @@ impl<'a> Renderer<'a> {
             .skip(frame.start.min(line.len()))
             .map(|span| span.content.as_ref())
             .collect();
+        if self.osc8_links {
+            if let Some(line) = buf.lines.last_mut()
+                && frame.start < line.len()
+            {
+                let drained: Vec<Span<'static>> = line.drain(frame.start..).collect();
+                let label: String = drained.iter().map(|s| s.content.as_ref()).collect();
+                let style = drained.first().map_or(self.theme.link, |span| span.style);
+                let visible = if label.is_empty() {
+                    frame.url.as_str()
+                } else {
+                    label.as_str()
+                };
+                let wrapped = crate::term::format_osc8_hyperlink(&frame.url, visible, true);
+                line.push(Span::styled(wrapped, style));
+            }
+            return;
+        }
         if link_text == frame.url {
             return;
         }
@@ -600,6 +619,20 @@ impl<'a> Renderer<'a> {
 /// are separated by one blank line. Rendering never panics on malformed or
 /// unclosed Markdown and sanitizes all text before layout.
 pub fn render_markdown(markdown: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    render_markdown_with_osc8(markdown, width, theme, false)
+}
+
+/// Render Markdown to styled terminal lines, optionally wrapping link text in
+/// OSC 8 hyperlinks when the target terminal profile supports them.
+///
+/// Use `osc8_links = false` (the default of [`render_markdown`]) when drawing
+/// into a `ratatui::Buffer`, which measures escape bytes as visible columns.
+pub fn render_markdown_with_osc8(
+    markdown: &str,
+    width: usize,
+    theme: &Theme,
+    osc8_links: bool,
+) -> Vec<Line<'static>> {
     if markdown.trim().is_empty() {
         return Vec::new();
     }
@@ -609,7 +642,7 @@ pub fn render_markdown(markdown: &str, width: usize, theme: &Theme) -> Vec<Line<
     if cleaned.trim().is_empty() {
         return Vec::new();
     }
-    let mut renderer = Renderer::new(width, theme);
+    let mut renderer = Renderer::new(width, theme, osc8_links);
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     for event in Parser::new_ext(&cleaned, options) {

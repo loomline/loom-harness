@@ -16,6 +16,7 @@ fn builtin_commands_are_unique_ordered_and_described() {
         names(&commands),
         [
             "display",
+            "transcript",
             "keymap",
             "vim",
             "verbose",
@@ -204,7 +205,7 @@ fn palette_selection_wraps_and_resets_on_query_change() {
     assert_eq!(palette.selected_index(), 0);
     palette.move_selection(2);
     assert_eq!(palette.selected_index(), 2);
-    assert_eq!(palette.selected().unwrap().name, "vim");
+    assert_eq!(palette.selected().unwrap().name, "keymap");
 
     // The local command list no longer includes coding-agent domain commands.
     assert!(

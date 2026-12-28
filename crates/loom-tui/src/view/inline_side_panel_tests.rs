@@ -87,3 +87,66 @@ fn inline_live_hides_side_panel_on_narrow_viewport_but_keeps_state() {
     assert!(!text.contains("child inline output"), "{text}");
     assert!(state.side_panel.is_some());
 }
+
+#[test]
+fn scene_and_inline_place_capsule_after_toast() {
+    use loom_app_client::{UiDescriptor, UiSlot};
+    use ratatui::layout::Rect;
+
+    let theme = Theme::dark();
+    let mut state = state_with_panel();
+    state.side_panel = None;
+    state.read_only = true;
+    state.set_ui_descriptors(
+        &[
+            UiDescriptor {
+                extension: "ext".to_string(),
+                id: "hdr".to_string(),
+                slot: UiSlot::Header,
+                text: "HEADER_SLOT".to_string(),
+                title: None,
+                detail: None,
+                level: None,
+                progress: None,
+                custom_type: None,
+                ephemeral: false,
+                ttl_ms: None,
+                lines: Vec::new(),
+            },
+            UiDescriptor {
+                extension: "ext".to_string(),
+                id: "tst".to_string(),
+                slot: UiSlot::Toast,
+                text: "TOAST_SLOT".to_string(),
+                title: None,
+                detail: None,
+                level: None,
+                progress: None,
+                custom_type: None,
+                ephemeral: false,
+                ttl_ms: None,
+                lines: Vec::new(),
+            },
+        ],
+        &[],
+    );
+    let scene = super::compose(&mut state, Rect::new(0, 0, 80, 12), &theme);
+    let header_y = scene.header.expect("header").area.y;
+    let toast_y = scene.toast.expect("toast").area.y;
+    let capsule_y = scene.capsule.expect("capsule").area.y;
+    assert!(header_y < toast_y && toast_y < capsule_y);
+
+    let live = compose_inline_live(&mut state, 0, false, 80, 12, &theme);
+    let row_text = |y: u16| -> String {
+        (0..80)
+            .map(|x| live.buffer[(x, y)].symbol())
+            .collect::<String>()
+    };
+    assert!(row_text(0).contains("HEADER_SLOT"), "{}", row_text(0));
+    assert!(row_text(1).contains("TOAST_SLOT"), "{}", row_text(1));
+    assert!(
+        row_text(2).contains("read-only"),
+        "expected capsule right after toast: {}",
+        row_text(2)
+    );
+}

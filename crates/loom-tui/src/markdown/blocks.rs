@@ -114,6 +114,7 @@ pub(super) fn emit_table(
     let gap = 2usize;
     let total: usize = col_widths.iter().sum::<usize>() + gap * cols.saturating_sub(1);
     let width = width.max(1);
+    const MIN_COLUMN_WIDTH: usize = 8;
     if total <= width {
         for (row_index, row) in table.rows.iter().enumerate() {
             let mut spans = Vec::new();
@@ -146,6 +147,41 @@ pub(super) fn emit_table(
                     sep.push(Span::styled(RULE_CHAR.repeat(*col_width), theme.dim));
                 }
                 out.push(Line::from(sep));
+            }
+        }
+    } else if cols >= 2 && width < cols.saturating_mul(MIN_COLUMN_WIDTH) {
+        // Transpose narrow tables into readable `Header: Value` record blocks
+        // separated by dim rules instead of crushing columns vertically.
+        let header_row = table.rows.iter().find(|row| row.header);
+        let body_rows: Vec<&TableRow> = table.rows.iter().filter(|row| !row.header).collect();
+        let rows_to_emit: Vec<&TableRow> = if body_rows.is_empty() {
+            table.rows.iter().collect()
+        } else {
+            body_rows
+        };
+        let rule_len = width.clamp(1, 24);
+        for (record_idx, row) in rows_to_emit.iter().enumerate() {
+            if record_idx > 0 {
+                out.push(
+                    Line::from(Span::styled(RULE_CHAR.repeat(rule_len), theme.dim))
+                        .style(theme.dim),
+                );
+            }
+            for col in 0..cols {
+                let mut spans = Vec::new();
+                if let Some(header) = header_row
+                    && let Some(hcell) = header.cells.get(col)
+                    && !hcell.is_empty()
+                {
+                    spans.extend(hcell.iter().cloned());
+                } else {
+                    spans.push(Span::styled(format!("Column {}", col + 1), theme.accent));
+                }
+                spans.push(Span::styled(": ".to_string(), theme.dim));
+                if let Some(cell) = row.cells.get(col) {
+                    spans.extend(cell.iter().cloned());
+                }
+                out.extend(wrap_line(Line::from(spans), width));
             }
         }
     } else {

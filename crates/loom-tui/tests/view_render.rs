@@ -123,9 +123,10 @@ fn conversation_snapshot() {
     assert!(default_text.contains("✓ bash {\"command\":\"echo hi\"}"));
     assert!(default_text.contains("✓ read {\"path\":\"src/lib.rs\"}"));
     assert!(default_text.contains("more lines (click or Ctrl+O to expand)"));
-    assert!(!default_text.contains("check the parser first"));
+    assert!(default_text.contains("Thought (22 chars): check the parser first · Ctrl+T"));
     assert!(default_text.contains("demo · claude-sonnet · default · thinking: off"));
-    assert!(default_text.contains("ctx 100/1k 10% · $0.0123"));
+    assert!(default_text.contains("ctx 100/1k 10%"));
+    assert!(!default_text.contains('$'), "footer must not show USD cost");
     insta::assert_snapshot!("conversation", default_text);
 
     state.options.thinking_visible = true;
@@ -652,7 +653,7 @@ fn activity_variants_snapshot() {
     working.activity = Activity::Working;
     working.spinner_tick = 1;
     let working_text = render_snapshot(&mut working, 100, 6);
-    assert!(working_text.lines().last().unwrap().contains("⠙ working"));
+    assert!(working_text.contains("⠙ working"), "{working_text:?}");
     insta::assert_snapshot!("activity_working", working_text);
 
     let mut retrying = new_state();
@@ -665,11 +666,8 @@ fn activity_variants_snapshot() {
     retrying.spinner_tick = 5;
     let retrying_text = render_snapshot(&mut retrying, 100, 6);
     assert!(
-        retrying_text
-            .lines()
-            .last()
-            .unwrap()
-            .contains("⠴ retrying 2 in 1s")
+        retrying_text.contains("⠴ retrying 2 in 1s"),
+        "{retrying_text:?}"
     );
     insta::assert_snapshot!("activity_retrying", retrying_text);
 
@@ -678,11 +676,8 @@ fn activity_variants_snapshot() {
     compacting.spinner_tick = 7;
     let compacting_text = render_snapshot(&mut compacting, 100, 6);
     assert!(
-        compacting_text
-            .lines()
-            .last()
-            .unwrap()
-            .contains("⠧ compacting")
+        compacting_text.contains("⠧ compacting"),
+        "{compacting_text:?}"
     );
     insta::assert_snapshot!("activity_compacting", compacting_text);
 }

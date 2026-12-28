@@ -1,6 +1,5 @@
 ---
 source: crates/loom-tui/tests/view_render.rs
-assertion_line: 634
 expression: text
 ---
 
@@ -22,4 +21,4 @@ expression: text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
-demo · claude-sonnet · default · thinking: off          ctx 100/1k 10% · $0.0123
+demo · claude-sonnet · default · thinking: off                    ctx 100/1k 10%

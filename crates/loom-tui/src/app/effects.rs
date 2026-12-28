@@ -442,6 +442,9 @@ pub enum Effect {
     },
     /// Switch the terminal UI between fullscreen and inline display modes.
     SetTerminalMode(TerminalMode),
+    /// Toggle the temporary alternate-screen full transcript viewer while in
+    /// inline mode.
+    SetTranscriptPager(bool),
     /// Copy selected transcript text through the runner's clipboard path.
     CopySelection(String),
     /// Edit the composer text in the external editor through the runner's

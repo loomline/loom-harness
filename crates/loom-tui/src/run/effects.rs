@@ -480,6 +480,7 @@ pub(crate) async fn execute_effect_with_workspace(
         | Effect::OpenSidePanel(_)
         | Effect::DismissSubsession(_)
         | Effect::SetTerminalMode(_)
+        | Effect::SetTranscriptPager(_)
         | Effect::CopySelection(_)
         | Effect::PasteClipboardImage
         | Effect::OpenExternalEditor
@@ -695,6 +696,7 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
         | Effect::OpenSidePanel(_)
         | Effect::DismissSubsession(_)
         | Effect::SetTerminalMode(_)
+        | Effect::SetTranscriptPager(_)
         | Effect::CopySelection(_)
         | Effect::PasteClipboardImage
         | Effect::OpenExternalEditor

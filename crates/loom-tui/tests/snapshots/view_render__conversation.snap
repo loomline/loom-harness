@@ -4,7 +4,7 @@ expression: default_text
 ---
 › Fix the parser bug
 
-▸ Thought (22 chars) · Ctrl+T
+▸ Thought (22 chars): check the parser first · Ctrl+T
 
 Summary
 
@@ -29,4 +29,4 @@ Summary
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
-demo · claude-sonnet · default · thinking: off          ctx 100/1k 10% · $0.0123
+demo · claude-sonnet · default · thinking: off                    ctx 100/1k 10%

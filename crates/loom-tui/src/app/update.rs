@@ -79,7 +79,8 @@ impl AppState {
                 self.status = SessionStatus::Running;
                 self.resumable = false;
                 self.persistent_alert = None;
-                self.activity = Activity::Working;
+                self.set_activity(Activity::Working);
+                self.record_turn_generation_start(std::time::Instant::now());
                 self.agent_run = self.agent_run.wrapping_add(1);
             }
             SessionEvent::AgentEnd { reason } => {
@@ -87,7 +88,8 @@ impl AppState {
                 if self.status != SessionStatus::Killed {
                     self.status = SessionStatus::Idle;
                 }
-                self.activity = Activity::Idle;
+                self.set_activity(Activity::Idle);
+                self.finish_turn_generation();
                 self.active_turn = None;
                 let run = self.agent_run;
                 let trigger = NotificationTrigger::AgentEnd {
@@ -108,8 +110,9 @@ impl AppState {
                     turn_id: turn_id.clone(),
                     index: *index,
                 });
+                self.record_turn_generation_start(std::time::Instant::now());
                 if self.running && !matches!(self.activity, Activity::Compacting) {
-                    self.activity = Activity::Working;
+                    self.set_activity(Activity::Working);
                 }
             }
             SessionEvent::TurnEnd { context, .. } => {
@@ -118,8 +121,11 @@ impl AppState {
                 }
                 self.active_turn = None;
                 if self.running && matches!(self.activity, Activity::Retrying { .. }) {
-                    self.activity = Activity::Working;
+                    self.set_activity(Activity::Working);
                 }
+            }
+            SessionEvent::MessageDelta { delta, .. } => {
+                self.record_message_delta(delta, std::time::Instant::now());
             }
             SessionEvent::MessageEnd {
                 context: Some(context),
@@ -128,17 +134,17 @@ impl AppState {
                 self.set_context(Some(context.clone()));
             }
             SessionEvent::CompactionStart { .. } => {
-                self.activity = Activity::Compacting;
+                self.set_activity(Activity::Compacting);
             }
             SessionEvent::CompactionEnd { context, .. } => {
                 if let Some(context) = context {
                     self.set_context(Some(context.clone()));
                 }
-                self.activity = if self.running {
+                self.set_activity(if self.running {
                     Activity::Working
                 } else {
                     Activity::Idle
-                };
+                });
             }
             SessionEvent::RetryStart {
                 attempt,
@@ -150,19 +156,19 @@ impl AppState {
                 self.record_diagnostic(super::diagnostics_modal::diagnostic_from_loom_error(
                     "Model", reason,
                 ));
-                self.activity = Activity::Retrying {
+                self.set_activity(Activity::Retrying {
                     attempt: *attempt,
                     delay_ms: *delay_ms,
                     started_at: std::time::Instant::now(),
                     status_code: *status_code,
-                };
+                });
             }
             SessionEvent::RetryEnd { .. } => {
-                self.activity = if self.running {
+                self.set_activity(if self.running {
                     Activity::Working
                 } else {
                     Activity::Idle
-                };
+                });
             }
             SessionEvent::InteractionPending { interaction } => {
                 self.pending.apply(event);
@@ -334,6 +340,9 @@ impl AppState {
                 let snapshot = &result.snapshot;
                 if snapshot.session_id == self.session_id {
                     self.info = snapshot.info.clone();
+                    if let Some(out) = snapshot.usage.as_ref().map(|u| u.output_tokens) {
+                        self.record_authoritative_output_tokens(out, std::time::Instant::now());
+                    }
                     self.usage = snapshot.usage.clone();
                     self.context = snapshot.info.context.clone();
                     self.refresh_welcome();

@@ -66,13 +66,53 @@ impl InlineRenderer {
         out
     }
 
+    /// Clear scrollback/visible screen, reset commit watermarks, and re-emit
+    /// all source cells at the new `(width, height)`.
+    pub(crate) fn reflow(
+        &mut self,
+        state: &mut AppState,
+        width: u16,
+        height: u16,
+        theme: &Theme,
+        osc133_prompt_zones: bool,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        if width == 0 || height == 0 {
+            return out;
+        }
+        out.extend_from_slice(b"\r\x1b[0m\x1b[H\x1b[2J\x1b[3J");
+        self.reset_anchor();
+        out.extend_from_slice(&self.build_frame_with_osc(
+            state,
+            width,
+            height,
+            theme,
+            osc133_prompt_zones,
+        ));
+        out
+    }
+
     /// Build the bytes for one inline frame, updating internal anchor state.
+    #[cfg(test)]
     pub(crate) fn build_frame(
         &mut self,
         state: &mut AppState,
         width: u16,
         height: u16,
         theme: &Theme,
+    ) -> Vec<u8> {
+        self.build_frame_with_osc(state, width, height, theme, false)
+    }
+
+    /// Build the bytes for one inline frame with optional OSC 133 prompt zone
+    /// markers around committed user prompt lines.
+    pub(crate) fn build_frame_with_osc(
+        &mut self,
+        state: &mut AppState,
+        width: u16,
+        height: u16,
+        theme: &Theme,
+        osc133_prompt_zones: bool,
     ) -> Vec<u8> {
         state.set_viewport(width as usize, height as usize);
         if width == 0 || height == 0 {
@@ -95,7 +135,7 @@ impl InlineRenderer {
         // commit them at the same main-column width the live region uses while
         // the side panel splits the viewport.
         let commit_width = main_transcript_width(width, state.side_panel.is_some());
-        let (committed, next_cell, content) = state.transcript.commit_finalized_lines(
+        let (committed, next_cell, content) = state.transcript.commit_finalized_lines_marked(
             self.committed_cells,
             self.committed_content,
             commit_width as usize,
@@ -160,9 +200,35 @@ impl InlineRenderer {
             out.extend_from_slice(b"\x1b[J");
         }
 
-        for line in committed {
+        let mut in_user_zone = false;
+        for (line, is_user) in committed {
+            if osc133_prompt_zones {
+                if is_user && !in_user_zone {
+                    out.extend_from_slice(super::osc::osc133_marker(
+                        super::osc::Osc133Marker::PromptStart,
+                        true,
+                    ));
+                    out.extend_from_slice(super::osc::osc133_marker(
+                        super::osc::Osc133Marker::CommandStart,
+                        true,
+                    ));
+                    in_user_zone = true;
+                } else if !is_user && in_user_zone {
+                    out.extend_from_slice(super::osc::osc133_marker(
+                        super::osc::Osc133Marker::CommandExec,
+                        true,
+                    ));
+                    in_user_zone = false;
+                }
+            }
             write_styled_line(&mut out, &line, theme);
             out.extend_from_slice(b"\x1b[0m\r\n");
+        }
+        if osc133_prompt_zones && in_user_zone {
+            out.extend_from_slice(super::osc::osc133_marker(
+                super::osc::Osc133Marker::CommandExec,
+                true,
+            ));
         }
 
         let live_width = live.buffer.area.width;

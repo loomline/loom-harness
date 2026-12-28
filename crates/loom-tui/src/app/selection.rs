@@ -11,7 +11,6 @@ use crate::selection::{
     DocumentRow, SelectionPoint, document_rows, extract_text, find_point_index, line_text,
     step_grapheme, word_range,
 };
-use crate::term::TerminalMode;
 use crate::transcript::Transcript;
 
 use super::dispatch::DispatchOutcome;
@@ -19,8 +18,12 @@ use super::effects::Effect;
 use super::modals::Modal;
 use super::state::AppState;
 
-/// Maximum wheel rows scrolled per mouse wheel event.
+/// Base wheel rows scrolled per mouse wheel event.
 const WHEEL_SCROLL_ROWS: usize = 3;
+/// Maximum accelerated wheel rows scrolled on rapid consecutive wheel events.
+const WHEEL_SCROLL_MAX_ROWS: usize = 12;
+/// Window within which consecutive same-direction wheel events accelerate.
+const WHEEL_ACCEL_WINDOW: Duration = Duration::from_millis(120);
 /// Maximum interval between clicks that still counts as a multi-click.
 const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 
@@ -48,7 +51,7 @@ enum SelectMotion {
 
 impl AppState {
     pub(crate) fn handle_mouse(&mut self, mouse: MouseInput) -> Vec<Effect> {
-        if self.terminal_mode != TerminalMode::Fullscreen {
+        if !self.has_fullscreen_transcript() {
             return Vec::new();
         }
         if !self.modals.is_empty() {
@@ -105,14 +108,28 @@ impl AppState {
         effects
     }
 
+    pub(crate) fn next_wheel_step_at(&mut self, up: bool, now: Instant) -> usize {
+        let streak = match self.last_wheel {
+            Some((at, prev_up, prev_streak))
+                if prev_up == up && now.duration_since(at) <= WHEEL_ACCEL_WINDOW =>
+            {
+                prev_streak.saturating_add(1).min(5)
+            }
+            _ => 0,
+        };
+        self.last_wheel = Some((now, up, streak));
+        (WHEEL_SCROLL_ROWS + (streak as usize) * 2).min(WHEEL_SCROLL_MAX_ROWS)
+    }
+
     fn scroll_wheel_up(&mut self, column: u16, row: u16) -> Vec<Effect> {
+        let step = self.next_wheel_step_at(true, Instant::now());
         if self.wheel_targets_side_panel(column, row) {
             if let Some(panel) = self.side_panel.as_mut() {
-                panel.transcript.scroll_up(WHEEL_SCROLL_ROWS);
+                panel.transcript.scroll_up(step);
             }
             Vec::new()
         } else if self.transcript_view.contains_cell(column, row) {
-            self.transcript.scroll_up(WHEEL_SCROLL_ROWS);
+            self.transcript.scroll_up(step);
             self.maybe_prefetch_history()
         } else {
             Vec::new()
@@ -120,12 +137,13 @@ impl AppState {
     }
 
     fn scroll_wheel_down(&mut self, column: u16, row: u16) {
+        let step = self.next_wheel_step_at(false, Instant::now());
         if self.wheel_targets_side_panel(column, row) {
             if let Some(panel) = self.side_panel.as_mut() {
-                panel.transcript.scroll_down(WHEEL_SCROLL_ROWS);
+                panel.transcript.scroll_down(step);
             }
         } else if self.transcript_view.contains_cell(column, row) {
-            self.transcript.scroll_down(WHEEL_SCROLL_ROWS);
+            self.transcript.scroll_down(step);
         }
     }
 
@@ -298,7 +316,7 @@ impl AppState {
     }
 
     pub(crate) fn enter_select_mode(&mut self) -> Vec<Effect> {
-        if self.terminal_mode != TerminalMode::Fullscreen {
+        if !self.has_fullscreen_transcript() {
             self.status_hint = Some(
                 "transcript selection is only available in fullscreen mode; use terminal selection"
                     .to_string(),
@@ -329,7 +347,7 @@ impl AppState {
     }
 
     pub(crate) fn copy_selection(&mut self) -> Vec<Effect> {
-        if self.terminal_mode != TerminalMode::Fullscreen {
+        if !self.has_fullscreen_transcript() {
             self.status_hint = Some(
                 "transcript selection is only available in fullscreen mode; use terminal selection"
                     .to_string(),
@@ -346,7 +364,7 @@ impl AppState {
     /// Insert the current fullscreen selection into the composer as a Markdown
     /// blockquote (`> line\n`) and exit selection mode.
     pub(crate) fn quote_selection(&mut self) -> Vec<Effect> {
-        if self.terminal_mode != TerminalMode::Fullscreen {
+        if !self.has_fullscreen_transcript() {
             self.status_hint = Some(
                 "transcript selection is only available in fullscreen mode; use terminal selection"
                     .to_string(),
@@ -712,6 +730,7 @@ mod tests {
     use crate::app::artifact_modal::ArtifactModalState;
     use crate::editor::Composer;
     use crate::selection::SelectionViewport;
+    use crate::term::TerminalMode;
     use crate::transcript::TranscriptRow;
     use loom_app_client::{ModelSummary, NamedArtifactEntry, SessionInfo, SessionStatus, Snapshot};
     use ratatui::text::Line;
@@ -878,5 +897,44 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(state.selection.head().map(|p| p.char_offset), Some(0));
+    }
+
+    #[test]
+    fn wheel_acceleration_scales_smoothly_and_resets_after_pause_or_reversal() {
+        let mut state = test_state();
+        let t0 = Instant::now();
+        assert_eq!(state.next_wheel_step_at(true, t0), 3);
+        assert_eq!(
+            state.next_wheel_step_at(true, t0 + Duration::from_millis(40)),
+            5
+        );
+        assert_eq!(
+            state.next_wheel_step_at(true, t0 + Duration::from_millis(80)),
+            7
+        );
+        assert_eq!(
+            state.next_wheel_step_at(true, t0 + Duration::from_millis(120)),
+            9
+        );
+        assert_eq!(
+            state.next_wheel_step_at(true, t0 + Duration::from_millis(160)),
+            11
+        );
+        assert_eq!(
+            state.next_wheel_step_at(true, t0 + Duration::from_millis(200)),
+            12
+        );
+        assert_eq!(
+            state.next_wheel_step_at(true, t0 + Duration::from_millis(240)),
+            12
+        );
+        assert_eq!(
+            state.next_wheel_step_at(false, t0 + Duration::from_millis(260)),
+            3
+        );
+        assert_eq!(
+            state.next_wheel_step_at(false, t0 + Duration::from_millis(500)),
+            3
+        );
     }
 }

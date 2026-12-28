@@ -34,6 +34,18 @@ pub(crate) fn framed_box(
     border_style: Style,
     inner_lines: &[Line<'static>],
 ) -> Vec<Line<'static>> {
+    framed_box_with_titles(rect, title, None, border_style, inner_lines)
+}
+
+/// Render a bordered box with optional left-aligned and right-aligned titles
+/// embedded in the top border row.
+pub(crate) fn framed_box_with_titles(
+    rect: Rect,
+    left_title: Option<&Line<'static>>,
+    right_title: Option<&Line<'static>>,
+    border_style: Style,
+    inner_lines: &[Line<'static>],
+) -> Vec<Line<'static>> {
     if rect.width == 0 || rect.height == 0 {
         return Vec::new();
     }
@@ -42,7 +54,12 @@ pub(crate) fn framed_box(
     let inner_width = rect.width.saturating_sub(4) as usize;
     let inner_height = rect.height.saturating_sub(2) as usize;
     let mut lines = Vec::with_capacity(height);
-    lines.push(top_row(width, title, border_style));
+    lines.push(top_row_with_titles(
+        width,
+        left_title,
+        right_title,
+        border_style,
+    ));
     for row in 1..height.saturating_sub(1) {
         let content = if inner_width > 0 && row - 1 < inner_height {
             inner_lines.get(row - 1)
@@ -57,32 +74,56 @@ pub(crate) fn framed_box(
     lines
 }
 
-fn top_row(width: usize, title: Option<&Line<'static>>, border_style: Style) -> Line<'static> {
+fn collect_title_spans(title: &Line<'static>, budget: usize) -> (Vec<Span<'static>>, usize) {
+    let mut spans = Vec::new();
+    let mut used = 0usize;
+    for span in &title.spans {
+        if used >= budget {
+            break;
+        }
+        let piece = truncate_to_width(span.content.as_ref(), budget - used);
+        if piece.is_empty() {
+            break;
+        }
+        used += display_width(piece);
+        spans.push(Span::styled(
+            piece.to_string(),
+            title.style.patch(span.style),
+        ));
+    }
+    (spans, used)
+}
+
+fn top_row_with_titles(
+    width: usize,
+    left_title: Option<&Line<'static>>,
+    right_title: Option<&Line<'static>>,
+    border_style: Style,
+) -> Line<'static> {
     if width == 1 {
         return Line::from(Span::styled("┌", border_style));
     }
     let inner_width = width - 2;
     let mut spans = vec![Span::styled("┌", border_style)];
-    let mut used = 0usize;
-    if let Some(title) = title {
-        for span in &title.spans {
-            if used >= inner_width {
-                break;
-            }
-            let piece = truncate_to_width(span.content.as_ref(), inner_width - used);
-            if piece.is_empty() {
-                break;
-            }
-            used += display_width(piece);
-            spans.push(Span::styled(
-                piece.to_string(),
-                title.style.patch(span.style),
-            ));
-        }
+    let (right_spans, right_used) = match right_title {
+        Some(title) if inner_width > 0 => collect_title_spans(title, inner_width),
+        _ => (Vec::new(), 0),
+    };
+    let left_budget = if right_used > 0 {
+        inner_width.saturating_sub(right_used + 1)
+    } else {
+        inner_width
+    };
+    let (left_spans, left_used) = match left_title {
+        Some(title) if left_budget > 0 => collect_title_spans(title, left_budget),
+        _ => (Vec::new(), 0),
+    };
+    spans.extend(left_spans);
+    let fill = inner_width.saturating_sub(left_used + right_used);
+    if fill > 0 {
+        spans.push(Span::styled("─".repeat(fill), border_style));
     }
-    if used < inner_width {
-        spans.push(Span::styled("─".repeat(inner_width - used), border_style));
-    }
+    spans.extend(right_spans);
     spans.push(Span::styled("┐", border_style));
     Line::from(spans)
 }

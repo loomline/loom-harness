@@ -82,7 +82,7 @@ fn assistant_cell_renders_text_and_thinking_parts() {
     let lines = render_all_with(&mut hidden, 40, &theme, RenderOptions::default());
     assert_eq!(
         lines_to_text(&lines),
-        "▸ Thought (3 chars) · Ctrl+T\n\nhello bold"
+        "▸ Thought (3 chars): hmm · Ctrl+T\n\nhello bold"
     );
 
     let mut visible = Transcript::from_snapshot(&snapshot(vec![message]));
@@ -109,7 +109,7 @@ fn assistant_cell_renders_text_and_thinking_parts() {
     let lines = render_all_with(&mut thinking_only, 40, &theme, RenderOptions::default());
     assert_eq!(
         lines_to_text(&lines),
-        "▸ Thought (6 chars) · Ctrl+T\n\n› after"
+        "▸ Thought (6 chars): secret · Ctrl+T\n\n› after"
     );
     let lines = render_all_with(
         &mut thinking_only,
@@ -420,7 +420,7 @@ fn separators_skip_empty_cells_without_leading_or_trailing_blanks() {
     let lines = render_all_with(&mut transcript, 40, &theme, RenderOptions::default());
     assert_eq!(
         lines_to_text(&lines),
-        "› first\n\n▸ Thought (6 chars) · Ctrl+T\n\n› second"
+        "› first\n\n▸ Thought (6 chars): secret · Ctrl+T\n\n› second"
     );
     assert_eq!(lines.len(), 5);
 
@@ -769,7 +769,7 @@ fn option_toggles_change_lines_and_rerender() {
     };
 
     let default_lines = transcript.render_visible(40, 100, &theme, RenderOptions::default());
-    assert!(!lines_to_text(&default_lines).contains("secret"));
+    assert!(lines_to_text(&default_lines).contains("Thought (6 chars): secret · Ctrl+T"));
     let collapsed_count = tool_line_count(&default_lines);
     assert_eq!(transcript.cells()[0].render_count(), 1);
     assert_eq!(transcript.cells()[1].render_count(), 1);
@@ -798,7 +798,7 @@ fn option_toggles_change_lines_and_rerender() {
             ..Default::default()
         },
     );
-    assert!(!lines_to_text(&expanded_lines).contains("secret"));
+    assert!(lines_to_text(&expanded_lines).contains("Thought (6 chars): secret · Ctrl+T"));
     assert!(tool_line_count(&expanded_lines) > collapsed_count);
     assert_eq!(transcript.cells()[0].render_count(), 3);
     assert_eq!(transcript.cells()[1].render_count(), 3);

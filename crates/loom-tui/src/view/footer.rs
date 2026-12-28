@@ -1,29 +1,41 @@
-//! Footer status line composition.
+//! Footer status line composition with 4-tier progressive width degradation.
 
 use loom_app_client::{ActiveBackgroundWork, ExtensionStateLevel};
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::app::AppState;
 use crate::theme::Theme;
 use crate::width::truncate_with_ellipsis;
 
+use super::footer_priority::{FooterSegment, FooterTier, compose_prioritized_footer};
 use super::format::{
-    activity_label, context_usage_percent, format_cache_hit, format_context_usage, format_cost,
-    sanitize_inline, spans_width, spinner_frame, truncate_spans,
+    activity_label, context_usage_percent, format_cache_hit, format_context_usage,
+    format_tok_per_sec, sanitize_inline, spinner_frame, truncate_spans,
 };
 
 /// Build the footer line for the current state, fitting exactly `width` cells.
+#[cfg(test)]
 pub(crate) fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line<'static> {
+    footer_line_with_composer(state, width, true, theme)
+}
+
+/// Build the footer line knowing whether the composer top border is visible
+/// (so busy activity status is never duplicated across both rows).
+pub(crate) fn footer_line_with_composer(
+    state: &AppState,
+    width: usize,
+    composer_visible: bool,
+    theme: &Theme,
+) -> Line<'static> {
     if state.history_search.is_active() {
         return history_search_footer_line(state, width, theme);
     }
     if state.search.is_active() {
         return super::search::search_footer_line(state, width, theme);
     }
-    let left = footer_left_spans(state, theme);
-    let right = footer_right_spans(state, theme);
-    Line::from(compose_footer(left, right, width))
+    let left = footer_left_segments(state, theme);
+    let right = footer_right_segments(state, composer_visible, theme);
+    Line::from(compose_prioritized_footer(&left, &right, width, theme))
 }
 
 const HISTORY_SEARCH_PREFIX: &str = "reverse-i-search: ";
@@ -69,12 +81,13 @@ pub(crate) fn history_search_footer_cursor(state: &AppState, width: usize) -> Op
     Some(column.min(width - 1))
 }
 
-/// Left-aligned footer segments: Vim mode, hint, session label, generic
-/// metadata, extension states, and host footer descriptors. Domain fields such
-/// as model, permission mode, and thinking are host-provided footer
-/// descriptors rather than hardcoded frontend state.
-pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
+/// Left-aligned footer segments tagged with degradation priority tiers:
+/// - `Critical`: select-mode hint, `! N approvals`, reconnect/alert, status hint, pager/paused/read-only.
+/// - `High`: `⚠ N` diagnostics badge, Vim mode, host footer descriptors (model/permission/plan/thinking).
+/// - `Normal`: footer metadata, extension states, `PgUp: older history`.
+/// - `Low`: brand label, session id, scroll percentage.
+pub(crate) fn footer_left_segments(state: &AppState, theme: &Theme) -> Vec<FooterSegment> {
+    let mut segs = Vec::new();
     if let Some(brand) = state
         .welcome
         .as_ref()
@@ -83,67 +96,103 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
         let brand = sanitize_inline(brand);
         let brand = brand.trim();
         if !brand.is_empty() {
-            push_segment(&mut spans, brand, theme.accent, theme);
+            segs.push(FooterSegment::text(FooterTier::Low, brand, theme.accent));
         }
     }
+    if state.transcript_pager_active {
+        segs.push(FooterSegment::text(
+            FooterTier::Critical,
+            "transcript · Esc/q close · Ctrl+F search · v select · y copy",
+            theme.accent,
+        ));
+    }
     if let Some(label) = state.vim.mode_label() {
-        push_segment(&mut spans, label, theme.accent, theme);
+        segs.push(FooterSegment::text(FooterTier::High, label, theme.accent));
     }
     if state.select_mode.is_active() {
-        push_segment(
-            &mut spans,
+        segs.push(FooterSegment::text(
+            FooterTier::Critical,
             "select: arrows move · v select · y copy · q quote · Esc exit",
             theme.accent,
-            theme,
-        );
+        ));
     }
     if let Some(label) = state.read_only_label() {
-        push_segment(&mut spans, label, theme.warning, theme);
+        segs.push(FooterSegment::text(
+            FooterTier::Critical,
+            label,
+            theme.warning,
+        ));
     }
     if let Some(reason) = trimmed_field(state.pause_reason.as_deref()) {
-        push_segment(
-            &mut spans,
-            &format!("paused: {reason}"),
+        segs.push(FooterSegment::text(
+            FooterTier::Critical,
+            format!("paused: {reason}"),
             theme.warning,
-            theme,
-        );
+        ));
     } else if state.status == loom_app_client::SessionStatus::Paused {
-        push_segment(&mut spans, "paused", theme.warning, theme);
+        segs.push(FooterSegment::text(
+            FooterTier::Critical,
+            "paused",
+            theme.warning,
+        ));
     }
     if state.resumable {
-        push_segment(&mut spans, "resumable", theme.warning, theme);
+        segs.push(FooterSegment::text(
+            FooterTier::Critical,
+            "resumable",
+            theme.warning,
+        ));
     }
     if state.terminal_mode == crate::term::TerminalMode::Inline
+        && !state.transcript_pager_active
         && state.history_cursor.is_some()
         && !state.history_loading
     {
-        push_segment(&mut spans, "PgUp: older history", theme.footer, theme);
+        segs.push(FooterSegment::text(
+            FooterTier::Normal,
+            "PgUp: older history",
+            theme.footer,
+        ));
     }
     if let Some(badge) =
         super::subsessions::pending_approval_badge(state.child_pending_approval_count())
     {
-        push_segment(&mut spans, &format!("! {badge}"), theme.warning, theme);
+        segs.push(FooterSegment::text(
+            FooterTier::Critical,
+            format!("! {badge}"),
+            theme.warning,
+        ));
     }
     if state.connection_lost {
         let label = state.connection_lost_label();
-        push_segment(&mut spans, &label, theme.warning, theme);
+        segs.push(FooterSegment::text(
+            FooterTier::Critical,
+            label,
+            theme.warning,
+        ));
     } else if let Some(alert) = state.persistent_alert.as_deref() {
         let alert = sanitize_inline(alert);
         let alert = alert.trim();
         if !alert.is_empty() {
-            push_segment(&mut spans, alert, theme.error, theme);
+            segs.push(FooterSegment::text(
+                FooterTier::Critical,
+                alert,
+                theme.error,
+            ));
         }
     }
     if let Some(hint) = state.status_hint.as_deref() {
         let hint = sanitize_inline(hint);
         let hint = hint.trim();
         if !hint.is_empty() {
-            push_segment(&mut spans, hint, theme.warning, theme);
+            segs.push(FooterSegment::text(
+                FooterTier::Critical,
+                hint,
+                theme.warning,
+            ));
         }
     }
-    if state.terminal_mode == crate::term::TerminalMode::Fullscreen
-        && !state.transcript.is_following()
-    {
+    if state.has_fullscreen_transcript() && !state.transcript.is_following() {
         let total = state.transcript.viewport_total();
         let height = state.transcript.viewport_height();
         let max_top = total.saturating_sub(height);
@@ -159,17 +208,21 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
             None
         };
         if let Some(label) = indicator {
-            push_segment(&mut spans, &label, theme.dim, theme);
+            segs.push(FooterSegment::text(FooterTier::Low, label, theme.dim));
         }
     }
     if let Some(badge) = state.diagnostics_badge_label() {
-        push_segment(&mut spans, &badge, theme.warning, theme);
+        segs.push(FooterSegment::text(FooterTier::High, badge, theme.warning));
     }
     if state.show_session_id {
-        push_segment(&mut spans, &session_label(state), theme.footer, theme);
+        segs.push(FooterSegment::text(
+            FooterTier::Low,
+            session_label(state),
+            theme.footer,
+        ));
     }
     for text in footer_metadata(state) {
-        push_segment(&mut spans, &text, theme.footer, theme);
+        segs.push(FooterSegment::text(FooterTier::Normal, text, theme.footer));
     }
     for extension_state in &state.extension_states {
         let Some(status) = extension_state.status.as_ref() else {
@@ -194,17 +247,23 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
             ExtensionStateLevel::Success => theme.success,
             _ => theme.footer,
         };
-        push_segment(&mut spans, &label, style, theme);
+        segs.push(FooterSegment::text(FooterTier::Normal, label, style));
     }
     for (label, style) in super::ui_descriptors::footer_descriptor_segments(state, theme) {
-        push_segment(&mut spans, &label, style, theme);
+        segs.push(FooterSegment::text(FooterTier::High, label, style));
     }
-    spans
+    segs
 }
 
-/// Right-aligned footer segments: context, cost, activity, unseen output.
-pub(crate) fn footer_right_spans(state: &AppState, theme: &Theme) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
+/// Right-aligned footer segments tagged with degradation priority tiers.
+/// USD `$cost` is intentionally omitted from the single-row footer (kept in
+/// `/cost` and `/status`); live/recent `tok/s` appears alongside `cache XX%`.
+pub(crate) fn footer_right_segments(
+    state: &AppState,
+    composer_visible: bool,
+    theme: &Theme,
+) -> Vec<FooterSegment> {
+    let mut segs = Vec::new();
     let dim_activity = state.status_hint.is_some() || state.persistent_alert.is_some();
     if let Some(context) = &state.context {
         let percent = context_usage_percent(context);
@@ -215,23 +274,36 @@ pub(crate) fn footer_right_spans(state: &AppState, theme: &Theme) -> Vec<Span<'s
         } else {
             theme.footer
         };
-        push_segment(&mut spans, &format_context_usage(context), ctx_style, theme);
+        segs.push(FooterSegment::text(
+            FooterTier::High,
+            format_context_usage(context),
+            ctx_style,
+        ));
         if let Some(cache) = format_cache_hit(context) {
-            push_segment(&mut spans, &cache, theme.footer, theme);
+            segs.push(FooterSegment::text(FooterTier::Normal, cache, theme.footer));
         }
     }
-    if let Some(cost) = state.usage.as_ref().and_then(|usage| usage.cost_usd) {
-        push_segment(&mut spans, &format_cost(cost), theme.footer, theme);
+    if let Some(tok_s) = state.output_tokens_per_sec.and_then(format_tok_per_sec) {
+        segs.push(FooterSegment::text(FooterTier::Normal, tok_s, theme.footer));
     }
-    if let Some(label) = state.active_work.as_ref().and_then(format_active_work) {
-        push_segment(&mut spans, &label, theme.status, theme);
+    // While busy and composer is visible, active work is embedded in the
+    // composer top border alongside the spinner; show it here when idle or
+    // when the composer box is collapsed on tiny viewports.
+    if (!state.activity.is_busy() || !composer_visible)
+        && let Some(label) = state.active_work.as_ref().and_then(format_active_work)
+    {
+        segs.push(FooterSegment::text(FooterTier::Normal, label, theme.status));
     }
     if state.is_waiting_for_input() {
-        push_segment(&mut spans, "waiting for input", theme.warning, theme);
-    } else if state.activity.is_busy()
+        segs.push(FooterSegment::text(
+            FooterTier::Critical,
+            "waiting for input",
+            theme.warning,
+        ));
+    } else if !composer_visible
+        && state.activity.is_busy()
         && let Some(label) = activity_label(state.activity)
     {
-        push_separator(&mut spans, theme);
         let spinner_style = if dim_activity {
             theme.dim
         } else {
@@ -242,16 +314,22 @@ pub(crate) fn footer_right_spans(state: &AppState, theme: &Theme) -> Vec<Span<'s
         } else {
             theme.footer
         };
-        spans.push(Span::styled(
-            spinner_frame(state.spinner_tick).to_string(),
-            spinner_style,
+        segs.push(FooterSegment::spans(
+            FooterTier::Critical,
+            vec![
+                Span::styled(spinner_frame(state.spinner_tick).to_string(), spinner_style),
+                Span::styled(format!(" {label}"), label_style),
+            ],
         ));
-        spans.push(Span::styled(format!(" {label}"), label_style));
     }
     if state.transcript.has_unseen_output() {
-        push_segment(&mut spans, "↓ new output", theme.warning, theme);
+        segs.push(FooterSegment::text(
+            FooterTier::Critical,
+            "↓ new output",
+            theme.warning,
+        ));
     }
-    spans
+    segs
 }
 
 fn format_active_work(work: &ActiveBackgroundWork) -> Option<String> {
@@ -316,17 +394,6 @@ fn session_label(state: &AppState) -> String {
     }
 }
 
-fn push_separator(spans: &mut Vec<Span<'static>>, theme: &Theme) {
-    if !spans.is_empty() {
-        spans.push(Span::styled(" · ", theme.footer));
-    }
-}
-
-fn push_segment(spans: &mut Vec<Span<'static>>, text: &str, style: Style, theme: &Theme) {
-    push_separator(spans, theme);
-    spans.push(Span::styled(text.to_string(), style));
-}
-
 /// Place left and right spans on one row of `width` cells.
 ///
 /// The right side is kept intact when it fits; the left side is truncated
@@ -337,6 +404,7 @@ pub(crate) fn compose_footer(
     right: Vec<Span<'static>>,
     width: usize,
 ) -> Vec<Span<'static>> {
+    use super::format::spans_width;
     if width == 0 {
         return Vec::new();
     }

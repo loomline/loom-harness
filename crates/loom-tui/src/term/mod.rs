@@ -3,13 +3,18 @@
 mod capability;
 mod image;
 mod inline;
+mod osc;
 mod output;
 
 pub use capability::{
-    CapabilityProfile, ColorDepth, InlineImageProtocol, Multiplexer, NotificationMethod,
-    TerminalMode, preferred_mode,
+    CapabilityProfile, ColorDepth, InlineImageProtocol, InlineReflowMode, Multiplexer,
+    NotificationMethod, TerminalMode, preferred_mode,
 };
 pub use image::{encode_delete_image, encode_inline_image, format_image_placement};
+pub use osc::{
+    Osc11ProbeOutcome, Osc133Marker, ProgramStatus, contains_da1_response, encode_osc7501,
+    format_osc8_hyperlink, osc133_marker, parse_osc11_probe_buffer, program_status_for_state,
+};
 pub use output::{
     Capability, ControlOutcome, CursorVisibility, EmittedControl, MAX_CLIPBOARD_BYTES,
     MAX_NOTIFICATION_BODY_CHARS, MAX_NOTIFICATION_TITLE_CHARS, MAX_RAW_CONTROL_BYTES, RejectReason,
@@ -263,6 +268,8 @@ pub struct TerminalSession {
     output: TerminalOutput<std::io::Stdout>,
     state: ActiveFlag,
     mode: TerminalMode,
+    transcript_pager_active: bool,
+    last_program_status: Option<ProgramStatus>,
     inline: InlineRenderer,
     last_welcome_image: Option<(u16, u16, u16, u16)>,
     width: u16,
@@ -331,6 +338,8 @@ impl TerminalSession {
             output: TerminalOutput::new(std::io::stdout(), profile),
             state: ActiveFlag { active: true },
             mode,
+            transcript_pager_active: false,
+            last_program_status: None,
             inline: InlineRenderer::default(),
             last_welcome_image: None,
             width: size.width,
@@ -356,51 +365,132 @@ impl TerminalSession {
     /// Draw the application state in the current terminal mode.
     pub fn draw_state(&mut self, state: &mut AppState, theme: &Theme) -> Result<(), TuiError> {
         let image_proto = self.output.profile().inline_images;
-        match self.mode {
-            TerminalMode::Fullscreen => {
-                state.use_welcome_image = image_proto != InlineImageProtocol::None;
-                self.draw(|frame| render_frame(frame, state, theme))?;
-                let next_placement = if state.use_welcome_image {
-                    state.welcome_image_placement
-                } else {
-                    None
-                };
-                if next_placement != self.last_welcome_image {
-                    if let Some(delete_seq) = image::encode_delete_image(image_proto)
-                        && self.last_welcome_image.is_some()
-                    {
-                        let _ = self
-                            .output
-                            .frame(|w| w.write_all(delete_seq.as_bytes()).map_err(TuiError::from));
-                    }
-                    if let Some((x, y, cols, rows)) = next_placement
-                        && let Some(img) =
-                            state.welcome.as_ref().and_then(|w| w.logo_image.as_ref())
-                        && let Some(seq) =
-                            image::format_image_placement(image_proto, &img.png, x, y, cols, rows)
-                    {
-                        let _ = self
-                            .output
-                            .frame(|w| w.write_all(&seq).map_err(TuiError::from));
-                    }
-                    self.last_welcome_image = next_placement;
+        if self.mode == TerminalMode::Fullscreen || self.transcript_pager_active {
+            state.use_welcome_image =
+                self.mode == TerminalMode::Fullscreen && image_proto != InlineImageProtocol::None;
+            self.draw(|frame| render_frame(frame, state, theme))?;
+            let next_placement = if state.use_welcome_image {
+                state.welcome_image_placement
+            } else {
+                None
+            };
+            if next_placement != self.last_welcome_image {
+                if let Some(delete_seq) = image::encode_delete_image(image_proto)
+                    && self.last_welcome_image.is_some()
+                {
+                    let _ = self
+                        .output
+                        .frame(|w| w.write_all(delete_seq.as_bytes()).map_err(TuiError::from));
                 }
-                Ok(())
-            }
-            TerminalMode::Inline => {
-                state.use_welcome_image = false;
-                state.welcome_image_placement = None;
-                let (width, height) = self.size()?;
-                self.width = width;
-                self.height = height;
-                let bytes = self.inline.build_frame(state, width, height, theme);
-                if bytes.is_empty() {
-                    return Ok(());
+                if let Some((x, y, cols, rows)) = next_placement
+                    && let Some(img) = state.welcome.as_ref().and_then(|w| w.logo_image.as_ref())
+                    && let Some(seq) =
+                        image::format_image_placement(image_proto, &img.png, x, y, cols, rows)
+                {
+                    let _ = self
+                        .output
+                        .frame(|w| w.write_all(&seq).map_err(TuiError::from));
                 }
-                let output = &mut self.output;
-                output.frame(|writer| writer.write_all(&bytes).map_err(TuiError::from))
+                self.last_welcome_image = next_placement;
             }
+            return Ok(());
         }
+        state.use_welcome_image = false;
+        state.welcome_image_placement = None;
+        let (width, height) = self.size()?;
+        self.width = width;
+        self.height = height;
+        let osc133 = self.output.profile().osc133_prompt_zones;
+        let bytes = self
+            .inline
+            .build_frame_with_osc(state, width, height, theme, osc133);
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let output = &mut self.output;
+        output.frame(|writer| writer.write_all(&bytes).map_err(TuiError::from))
+    }
+
+    /// Clear and re-emit inline scrollback at the current terminal width.
+    pub fn reflow_inline(&mut self, state: &mut AppState, theme: &Theme) -> Result<(), TuiError> {
+        if self.mode != TerminalMode::Inline || self.transcript_pager_active {
+            return Ok(());
+        }
+        let (width, height) = self.size()?;
+        self.width = width;
+        self.height = height;
+        let osc133 = self.output.profile().osc133_prompt_zones;
+        let bytes = self.inline.reflow(state, width, height, theme, osc133);
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let output = &mut self.output;
+        output.frame(|writer| writer.write_all(&bytes).map_err(TuiError::from))
+    }
+
+    /// Toggle temporary alternate-screen viewing while keeping inline mode as
+    /// the session's primary display mode.
+    pub fn set_transcript_pager(&mut self, active: bool) -> Result<(), TuiError> {
+        if !self.state.is_active() {
+            return Err(TuiError::terminal("terminal session is not active"));
+        }
+        if self.mode != TerminalMode::Inline || self.transcript_pager_active == active {
+            return Ok(());
+        }
+        if active {
+            let fresh = new_terminal(&self.capture)?;
+            let mouse_enabled =
+                should_enable_mouse(TerminalMode::Fullscreen, self.output.profile());
+            let mut bytes = self.inline.leave_normal_screen();
+            bytes.extend_from_slice(b"\x1b[?1049h\x1b[2J\x1b[H");
+            if mouse_enabled {
+                bytes.extend_from_slice(&mouse_capture_bytes(true));
+            }
+            if let Err(error) = self.emit_bytes(&bytes) {
+                let mut cleanup = Vec::new();
+                if mouse_enabled {
+                    cleanup.extend_from_slice(&mouse_capture_bytes(false));
+                }
+                cleanup.extend_from_slice(b"\x1b[?1049l\x1b[?25h");
+                let _ = self.emit_bytes(&cleanup);
+                self.inline.reset_anchor();
+                return Err(error);
+            }
+            if mouse_enabled {
+                MOUSE_REPORTING_ENABLED.store(true, Ordering::SeqCst);
+            }
+            self.terminal = fresh;
+            self.transcript_pager_active = true;
+            TERMINAL_ACTIVE.store(active_code(TerminalMode::Fullscreen), Ordering::SeqCst);
+        } else {
+            let mut bytes = Vec::new();
+            if MOUSE_REPORTING_ENABLED.load(Ordering::SeqCst) {
+                bytes.extend_from_slice(&mouse_capture_bytes(false));
+            }
+            bytes.extend_from_slice(b"\x1b[?1049l\x1b[?25h\x1b[0m");
+            self.emit_bytes(&bytes)?;
+            MOUSE_REPORTING_ENABLED.store(false, Ordering::SeqCst);
+            self.transcript_pager_active = false;
+            TERMINAL_ACTIVE.store(active_code(TerminalMode::Inline), Ordering::SeqCst);
+            self.inline.reset_anchor();
+        }
+        Ok(())
+    }
+
+    /// Emit an OSC 7501 program status notification when supported by the
+    /// capability profile and the derived status changed since the last call.
+    pub fn emit_program_status(&mut self, state: &AppState) -> Result<(), TuiError> {
+        if !self.state.is_active() || !self.output.profile().osc7501_status {
+            return Ok(());
+        }
+        let next = program_status_for_state(state);
+        if self.last_program_status == Some(next) {
+            return Ok(());
+        }
+        let seq = encode_osc7501(next);
+        let _ = self.output.write_control(&seq)?;
+        self.last_program_status = Some(next);
+        Ok(())
     }
 
     /// Current terminal mode.
@@ -530,7 +620,8 @@ impl TerminalSession {
             return Ok(());
         }
         let _span = tracing::debug_span!("tui.restore").entered();
-        if self.mode == TerminalMode::Inline {
+        let leave_alt = self.mode == TerminalMode::Fullscreen || self.transcript_pager_active;
+        if !leave_alt {
             // Clear only the live region; committed transcript rows stay in
             // native scrollback.
             let bytes = self.inline.leave_normal_screen();
@@ -538,7 +629,8 @@ impl TerminalSession {
                 let _ = self.emit_bytes(&bytes);
             }
         }
-        restore_terminal_io(self.mode == TerminalMode::Fullscreen)?;
+        restore_terminal_io(leave_alt)?;
+        self.transcript_pager_active = false;
         self.state.deactivate();
         TERMINAL_ACTIVE.store(ACTIVE_INACTIVE, Ordering::SeqCst);
         Ok(())

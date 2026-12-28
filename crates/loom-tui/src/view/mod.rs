@@ -16,6 +16,7 @@ mod diagnostics_modal;
 mod extension_ui;
 mod file_palette;
 mod footer;
+mod footer_priority;
 pub(crate) mod format;
 pub(crate) mod inline;
 mod modal;

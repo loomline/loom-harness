@@ -252,8 +252,21 @@ fn footer_line_combines_hint_status_and_activity_within_width() {
     let text = spans_text(&line.spans);
     assert!(text.starts_with("press Ctrl+C again to quit · demo · claude-sonnet"));
     assert!(text.contains("· plan · thinking: off"));
-    assert!(text.contains("ctx 40/64k 0% · $0.0012 · ⠸ retrying 2 in 1s · HTTP 429"));
+    assert!(text.contains("ctx 40/64k 0%"));
+    assert!(
+        !text.contains('$'),
+        "footer must not show USD cost: {text:?}"
+    );
     assert_eq!(spans_width(&line.spans), 160);
+
+    // When the composer is collapsed on tiny viewports, activity still surfaces
+    // in the footer row.
+    let collapsed = super::footer::footer_line_with_composer(&state, 160, false, &theme);
+    let collapsed_text = spans_text(&collapsed.spans);
+    assert!(
+        collapsed_text.contains("⠸ retrying 2 in 1s · HTTP 429"),
+        "{collapsed_text:?}"
+    );
 
     let narrow = footer_line(&state, 20, &theme);
     assert!(spans_width(&narrow.spans) <= 20);

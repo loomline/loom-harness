@@ -13,10 +13,10 @@ expression: text
 › fifth message
 
 › sixth message
-┌────────────────────────────────────────────────────────────────────┐
+┌ ⠹ working ─────────────────────────────────────────────────────────┐
 │ first line                                                         │
 │ second line                                                        │
 │ third line that wraps a bit                                        │
 └────────────────────────────────────────────────────────────────────┘
 attached: notes.txt, diagram.png  (Ctrl+C clears)
-press Ctrl+C agai… ctx 100/1k 10% · $0.0123 · ⠹ working · ↓ new output
+press Ctrl+C again to quit                                ↓ new output

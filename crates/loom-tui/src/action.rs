@@ -48,6 +48,8 @@ pub enum Action {
     ToggleFocusedCell,
     /// Open the artifact preview modal for truncated tool output.
     InspectToolArtifact,
+    /// Open the full transcript viewer (temporary alt-screen in inline mode).
+    OpenTranscriptPager,
     /// Toggle thinking block visibility.
     ToggleThinking,
     /// Show keybinding help.
@@ -152,6 +154,7 @@ impl Action {
         Self::ToggleTools,
         Self::ToggleFocusedCell,
         Self::InspectToolArtifact,
+        Self::OpenTranscriptPager,
         Self::ToggleThinking,
         Self::Help,
         Self::ToggleChildPanel,
@@ -214,6 +217,7 @@ impl Action {
             Self::ToggleTools => "toggle_tools",
             Self::ToggleFocusedCell => "toggle_focused_cell",
             Self::InspectToolArtifact => "inspect_tool_artifact",
+            Self::OpenTranscriptPager => "open_transcript_pager",
             Self::ToggleThinking => "toggle_thinking",
             Self::Help => "help",
             Self::ToggleChildPanel => "toggle_child_panel",

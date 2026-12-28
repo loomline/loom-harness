@@ -13,4 +13,4 @@ expression: text
   │ Deny ]                           │
   │ y approve · a always · n deny ·… │
   └──────────────────────────────────┘
-demo · claude-… ctx 100/1k 10% · $0.0123
+claude-sonnet · default … ctx 100/1k 10%

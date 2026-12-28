@@ -104,19 +104,22 @@ fn paste_goes_to_search_query_while_active() {
 }
 
 #[test]
-fn inline_mode_rejects_search_with_status_hint() {
+fn inline_mode_search_opens_temporary_transcript_pager_with_search() {
     let mut state = new_state();
     state.terminal_mode = TerminalMode::Inline;
     let effects = press(&mut state, ctrl('f'));
-    assert!(effects.is_empty());
-    assert!(!state.search.is_active());
-    let hint = state.status_hint.as_deref().unwrap_or_default();
-    assert!(hint.contains("fullscreen"), "{hint}");
-    assert!(hint.contains("terminal search"), "{hint}");
+    assert_eq!(effects, vec![Effect::SetTranscriptPager(true)]);
+    assert!(state.transcript_pager_active);
+    assert!(state.search.is_active());
 
-    type_text(&mut state, "abc");
-    assert_eq!(state.composer.expanded_text(), "abc");
+    let close_effects = press(&mut state, key(KeyCode::Esc));
+    assert!(close_effects.is_empty());
     assert!(!state.search.is_active());
+    assert!(state.transcript_pager_active);
+
+    let exit_effects = press(&mut state, key(KeyCode::Char('q')));
+    assert_eq!(exit_effects, vec![Effect::SetTranscriptPager(false)]);
+    assert!(!state.transcript_pager_active);
 }
 
 #[test]

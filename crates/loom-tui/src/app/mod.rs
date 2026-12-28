@@ -66,10 +66,14 @@ mod dispatch;
 mod effects;
 mod extension_ui;
 mod extension_ui_keys;
+mod help;
 mod history_search;
 mod input_helpers;
+mod metrics;
 mod modal_keys;
 mod modals;
+mod pager;
+mod preferences;
 mod queued_inputs;
 mod search;
 mod selection;
@@ -107,6 +111,7 @@ pub(crate) use modals::{
     allow_always_enabled, effective_scope_options, format_approval_arg_lines,
     format_grant_scope_label, modal_outer_width, threaded_sessions,
 };
+pub use preferences::{UiPreferences, UiPreferencesStore};
 pub(crate) use shell::TabBarHitMap;
 pub use shell::{TabBarState, TabSummary};
 pub use side_panel::{SUBAGENT_HISTORY_LIMIT, SidePanelStatus, SubagentSidePanel};

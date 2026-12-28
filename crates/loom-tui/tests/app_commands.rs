@@ -252,7 +252,8 @@ fn display_switches_and_validates_mode() {
     );
     assert!(run_slash(&mut state, "/display bogus").is_empty());
     assert!(
-        render(&mut state).contains("usage: /display [fullscreen|inline]"),
+        render(&mut state)
+            .contains("usage: /display [fullscreen|inline|reflow [off|nonmux|always]]"),
         "{}",
         render(&mut state)
     );

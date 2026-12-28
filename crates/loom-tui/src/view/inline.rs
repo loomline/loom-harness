@@ -19,10 +19,10 @@ use super::agent_strip::{agent_strip_lines, agent_strip_row_count};
 use super::chrome::box_inner;
 use super::command_complete::compose_command_complete_palette;
 use super::composer::{
-    attachments_line, composer_border, composer_window, compute_layout_with_queue,
+    attachments_line, composer_border_for_width, composer_window, compute_layout_with_queue,
 };
 use super::file_palette::{compose_file_palette, popup_rows as file_popup_rows};
-use super::footer::footer_line;
+use super::footer::footer_line_with_composer;
 use super::modal::compose_modal;
 use super::palette::{MAX_VISIBLE_ROWS as PALETTE_MAX_VISIBLE_ROWS, compose_palette};
 use super::queued_inputs::{queued_inputs_lines, queued_inputs_row_count};
@@ -352,39 +352,24 @@ pub(crate) fn compose_inline_live(
 
     let mut buffer = Buffer::empty(area);
     Block::default().style(theme.base).render(area, &mut buffer);
-    let mut descriptor_top = 0u16;
-    if let Some(line) = header_line
-        && descriptor_top < live_height
+    for (descriptor_top, line) in [
+        header_line,
+        widget_line,
+        status_line,
+        toast_line,
+        capsule_line,
+    ]
+    .into_iter()
+    .flatten()
+    .enumerate()
     {
-        Paragraph::new(vec![line])
-            .style(theme.base)
-            .render(Rect::new(0, descriptor_top, width, 1), &mut buffer);
-        descriptor_top += 1;
-    }
-    if let Some(line) = capsule_line
-        && descriptor_top < live_height
-    {
-        Paragraph::new(vec![line])
-            .style(theme.base)
-            .render(Rect::new(0, descriptor_top, width, 1), &mut buffer);
-        descriptor_top += 1;
-    }
-    if let Some(line) = widget_line
-        && descriptor_top < live_height
-    {
-        Paragraph::new(vec![line])
-            .style(theme.base)
-            .render(Rect::new(0, descriptor_top, width, 1), &mut buffer);
-        descriptor_top += 1;
-    }
-    for line in [status_line, toast_line].into_iter().flatten() {
+        let descriptor_top = descriptor_top as u16;
         if descriptor_top >= live_height {
             break;
         }
         Paragraph::new(vec![line])
             .style(theme.base)
             .render(Rect::new(0, descriptor_top, width, 1), &mut buffer);
-        descriptor_top += 1;
     }
     if let Some(rect) = layout.tab_bar
         && let Some(line) = tab_bar_line(state, rect.width as usize, theme)
@@ -453,9 +438,11 @@ pub(crate) fn compose_inline_live(
             .render(rect, &mut buffer);
     }
     let mut composer_cursor = None;
+    let composer_visible = layout.composer.is_some();
     if let Some(rect) = layout.composer {
         let inner = box_inner(rect);
         let mut inner_lines = Vec::new();
+        let mut hidden_above = 0usize;
         if inner.width > 0 && inner.height > 0 {
             let cursor_row = composer_render.cursor_row as usize;
             let (offset, rows) = composer_window(
@@ -463,6 +450,7 @@ pub(crate) fn compose_inline_live(
                 cursor_row,
                 inner.height as usize,
             );
+            hidden_above = offset;
             if rows > 0 && offset < composer_render.lines.len() {
                 let end = (offset + rows).min(composer_render.lines.len());
                 inner_lines = composer_render.lines[offset..end].to_vec();
@@ -476,9 +464,15 @@ pub(crate) fn compose_inline_live(
                 ));
             }
         }
-        let (border_style, border_title) = composer_border(state, theme);
-        let lines =
-            super::chrome::framed_box(rect, border_title.as_ref(), border_style, &inner_lines);
+        let (border_style, left_title, right_title) =
+            composer_border_for_width(state, theme, rect.width as usize, hidden_above);
+        let lines = super::chrome::framed_box_with_titles(
+            rect,
+            left_title.as_ref(),
+            right_title.as_ref(),
+            border_style,
+            &inner_lines,
+        );
         Paragraph::new(lines)
             .style(theme.base)
             .render(rect, &mut buffer);
@@ -503,7 +497,7 @@ pub(crate) fn compose_inline_live(
     let mut footer_cursor = None;
     if let Some(rect) = layout.footer {
         let width = rect.width as usize;
-        let line = footer_line(state, width, theme);
+        let line = footer_line_with_composer(state, width, composer_visible, theme);
         if state.search.is_active()
             && let Some(col) = super::search::search_footer_cursor(state, width)
         {

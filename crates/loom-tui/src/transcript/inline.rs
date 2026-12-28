@@ -23,6 +23,25 @@ impl Transcript {
         theme: &Theme,
         options: RenderOptions,
     ) -> (Vec<Line<'static>>, usize, bool) {
+        let (rows, next, content) =
+            self.commit_finalized_lines_marked(from_cell, had_content, width, theme, options);
+        (
+            rows.into_iter().map(|(line, _)| line).collect(),
+            next,
+            content,
+        )
+    }
+
+    /// Consume the finalized prefix starting at `from_cell`, tagging each row
+    /// with whether it belongs to a user prompt cell (for OSC 133 markers).
+    pub fn commit_finalized_lines_marked(
+        &mut self,
+        from_cell: usize,
+        had_content: bool,
+        width: usize,
+        theme: &Theme,
+        options: RenderOptions,
+    ) -> (Vec<(Line<'static>, bool)>, usize, bool) {
         let width = width.max(1);
         let len = self.cells.len();
         let mut next = from_cell.min(len);
@@ -32,6 +51,7 @@ impl Transcript {
             if !self.cells[next].is_finalized() {
                 break;
             }
+            let is_user = matches!(self.cells[next].kind, super::CellKind::User { .. });
             let renderers = &self.tool_renderers;
             let descriptors = &self.render_descriptors;
             let markdown_transforms = &self.markdown_transforms;
@@ -49,9 +69,11 @@ impl Transcript {
             let lines = self.cells[next].cached_lines();
             if !lines.is_empty() {
                 if content {
-                    rows.push(Line::default());
+                    rows.push((Line::default(), false));
                 }
-                rows.extend(lines.iter().cloned());
+                for line in lines {
+                    rows.push((line.clone(), is_user));
+                }
                 content = true;
             }
             next += 1;

@@ -55,6 +55,48 @@ impl TerminalMode {
     }
 }
 
+/// Opt-in policy for re-emitting inline scrollback when terminal width changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InlineReflowMode {
+    /// Never clear and re-emit committed inline scrollback on resize.
+    #[default]
+    Off,
+    /// Reflow on width changes only when not running inside a multiplexer.
+    NonMux,
+    /// Always reflow on width changes in inline mode.
+    Always,
+}
+
+impl InlineReflowMode {
+    /// Parse an inline reflow mode name case-insensitively.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" | "0" => Some(Self::Off),
+            "nonmux" | "non-mux" | "non_mux" => Some(Self::NonMux),
+            "always" | "on" | "true" | "1" => Some(Self::Always),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase name for configuration and display.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::NonMux => "nonmux",
+            Self::Always => "always",
+        }
+    }
+
+    /// Whether inline reflow should run under `profile`.
+    pub fn should_reflow(self, profile: &CapabilityProfile) -> bool {
+        match self {
+            Self::Off => false,
+            Self::NonMux => profile.multiplexer.is_none(),
+            Self::Always => true,
+        }
+    }
+}
+
 /// Notification escape sequence chosen for a profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationMethod {
@@ -149,6 +191,12 @@ pub struct CapabilityProfile {
     pub focus_reporting: bool,
     /// Kitty keyboard protocol (CSI u) disambiguation support.
     pub kitty_keyboard: bool,
+    /// OSC 133 semantic prompt zone markers (`A`/`B`/`C`).
+    pub osc133_prompt_zones: bool,
+    /// OSC 8 terminal hyperlinks.
+    pub osc8_hyperlinks: bool,
+    /// OSC 7501 program status notifications (`working`/`blocked`/`done`/`error`).
+    pub osc7501_status: bool,
     /// Inline raster image protocol supported locally (never claimed over SSH
     /// or unconfirmed multiplexers).
     pub inline_images: InlineImageProtocol,
@@ -244,6 +292,9 @@ impl CapabilityProfile {
         self.mouse_reporting = caps.mouse_reporting;
         self.focus_reporting = caps.focus_reporting;
         self.kitty_keyboard = caps.kitty_keyboard;
+        self.osc133_prompt_zones = caps.osc133_prompt_zones;
+        self.osc8_hyperlinks = caps.osc8_hyperlinks;
+        self.osc7501_status = caps.osc7501_status;
         self.inline_images = caps.inline_images;
     }
 
@@ -346,6 +397,9 @@ struct FamilyCapabilities {
     mouse_reporting: bool,
     focus_reporting: bool,
     kitty_keyboard: bool,
+    osc133_prompt_zones: bool,
+    osc8_hyperlinks: bool,
+    osc7501_status: bool,
     inline_images: InlineImageProtocol,
 }
 
@@ -362,6 +416,9 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: true,
+                osc133_prompt_zones: true,
+                osc8_hyperlinks: true,
+                osc7501_status: true,
                 inline_images: InlineImageProtocol::Iterm2,
             },
             Self::Ghostty => FamilyCapabilities {
@@ -374,6 +431,9 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: true,
+                osc133_prompt_zones: true,
+                osc8_hyperlinks: true,
+                osc7501_status: true,
                 inline_images: InlineImageProtocol::Kitty,
             },
             Self::Kitty => FamilyCapabilities {
@@ -387,6 +447,9 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: true,
+                osc133_prompt_zones: true,
+                osc8_hyperlinks: true,
+                osc7501_status: true,
                 inline_images: InlineImageProtocol::Kitty,
             },
             Self::WezTerm => FamilyCapabilities {
@@ -399,6 +462,9 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: true,
+                osc133_prompt_zones: true,
+                osc8_hyperlinks: true,
+                osc7501_status: true,
                 inline_images: InlineImageProtocol::Kitty,
             },
             Self::Alacritty => FamilyCapabilities {
@@ -411,6 +477,9 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: true,
+                osc133_prompt_zones: false,
+                osc8_hyperlinks: true,
+                osc7501_status: false,
                 inline_images: InlineImageProtocol::None,
             },
             Self::Foot => FamilyCapabilities {
@@ -423,6 +492,9 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: true,
+                osc133_prompt_zones: true,
+                osc8_hyperlinks: true,
+                osc7501_status: true,
                 inline_images: InlineImageProtocol::None,
             },
             Self::WindowsTerminal => FamilyCapabilities {
@@ -435,6 +507,9 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: false,
+                osc133_prompt_zones: false,
+                osc8_hyperlinks: true,
+                osc7501_status: false,
                 inline_images: InlineImageProtocol::None,
             },
             Self::VSCode => FamilyCapabilities {
@@ -447,6 +522,9 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: false,
+                osc133_prompt_zones: false,
+                osc8_hyperlinks: true,
+                osc7501_status: false,
                 inline_images: InlineImageProtocol::None,
             },
             Self::Xterm => FamilyCapabilities {
@@ -459,6 +537,9 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: true,
                 kitty_keyboard: false,
+                osc133_prompt_zones: false,
+                osc8_hyperlinks: false,
+                osc7501_status: false,
                 inline_images: InlineImageProtocol::None,
             },
             Self::AppleTerminal => FamilyCapabilities {
@@ -471,6 +552,9 @@ impl TerminalFamily {
                 mouse_reporting: true,
                 focus_reporting: false,
                 kitty_keyboard: false,
+                osc133_prompt_zones: false,
+                osc8_hyperlinks: false,
+                osc7501_status: false,
                 inline_images: InlineImageProtocol::None,
             },
         }

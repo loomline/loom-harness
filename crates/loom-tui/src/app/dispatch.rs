@@ -56,7 +56,7 @@ impl AppState {
     }
 
     fn dispatch_key(&mut self, key: KeyStroke) -> DispatchOutcome {
-        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 9] = [
+        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 10] = [
             Self::dispatch_modal_key,
             Self::dispatch_history_search_key,
             Self::dispatch_palette_key,
@@ -64,6 +64,7 @@ impl AppState {
             Self::dispatch_file_palette_key,
             Self::dispatch_search_key,
             Self::dispatch_select_key,
+            Self::dispatch_transcript_pager_key,
             Self::dispatch_agent_strip_key,
             Self::dispatch_main_key,
         ];
@@ -140,6 +141,7 @@ impl AppState {
                     self.cleanup_closed_modal(&modal);
                 }
                 self.set_theme_name(name.clone());
+                self.mark_preferences_dirty();
                 if let Some(label) = name {
                     self.status_hint = Some(format!("theme: {label}"));
                 }
@@ -350,6 +352,19 @@ impl AppState {
                 }
             }
         }
+        if key.code == KeyCode::Char('?')
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && self.composer.is_empty()
+            && self.modals.is_empty()
+            && !self.search.is_active()
+            && !self.history_search.is_active()
+        {
+            let effects = self.file_search.reset();
+            self.open_help();
+            return DispatchOutcome::Handled(effects);
+        }
         match self.lookup_action(key) {
             Some(action) => {
                 let effects = self.perform_action(action, key);
@@ -486,6 +501,7 @@ impl AppState {
                 }
                 Vec::new()
             }
+            Action::OpenTranscriptPager => self.toggle_transcript_pager(),
             Action::ToggleThinking => {
                 self.options.thinking_visible = !self.options.thinking_visible;
                 self.transcript.clear_thinking_overrides();
@@ -640,6 +656,7 @@ impl AppState {
             Action::PasteClipboardImage => vec![Effect::PasteClipboardImage],
             Action::ToggleVim => {
                 let enabled = self.vim.toggle();
+                self.mark_preferences_dirty();
                 self.status_hint = Some(format!("vim: {}", if enabled { "on" } else { "off" }));
                 Vec::new()
             }
