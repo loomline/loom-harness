@@ -184,4 +184,4 @@ pub use tools::{
     DefaultBm25ToolSearchIndex, HandleAccessPolicy, LazyGroupLoadOutcome, LazyGroupLoader,
     ToolOverlay, ToolOverlayPolicy, ToolSearchIndex, overlay_tools,
 };
-pub use trust::{ProjectTrustStore, TrustEntry, TrustUpdate, parent_folder};
+pub use trust::{ProjectTrustStore, RevokeResult, TrustEntry, TrustUpdate, parent_folder};

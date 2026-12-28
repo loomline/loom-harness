@@ -204,3 +204,74 @@ fn corrupt_json_returns_config_error() {
     assert_eq!(err.kind, loom_core::ErrorKind::Config);
     assert!(err.message.contains("invalid trust store"), "{err}");
 }
+
+#[test]
+fn nonexistent_parent_traversal_does_not_inherit_sibling_trust() {
+    let root = tempdir().unwrap();
+    let trust_path = root.path().join("trust.json");
+    let store = ProjectTrustStore::new(&trust_path);
+
+    let trusted = root.path().join("org/trusted");
+    std::fs::create_dir_all(&trusted).unwrap();
+    store.set(&trusted, true).unwrap();
+
+    let traversal = trusted.join("../untrusted");
+    assert_eq!(store.get(&traversal).unwrap(), None);
+    assert_eq!(store.get_entry(&traversal).unwrap(), None);
+
+    // Deeper nonexistent path traversing out of a trusted directory also stays untrusted.
+    let nested_traversal = trusted.join("missing/../..").join("untrusted-sibling");
+    assert_eq!(store.get(&nested_traversal).unwrap(), None);
+    assert_eq!(store.get_entry(&nested_traversal).unwrap(), None);
+}
+
+#[test]
+fn revoke_atomically_removes_exact_or_writes_deny_override_under_trusted_parent() {
+    let root = tempdir().unwrap();
+    let trust_path = root.path().join("trust.json");
+    let store = ProjectTrustStore::new(&trust_path);
+
+    let parent = root.path().join("org");
+    let standalone = root.path().join("standalone");
+    let child = parent.join("app");
+    std::fs::create_dir_all(&standalone).unwrap();
+    std::fs::create_dir_all(&child).unwrap();
+
+    let canon_parent = std::fs::canonicalize(&parent).unwrap();
+    let canon_child = std::fs::canonicalize(&child).unwrap();
+
+    // Unknown path returns NotTrusted.
+    assert_eq!(
+        store.revoke(&standalone).unwrap(),
+        loom_runtime::RevokeResult::NotTrusted
+    );
+
+    // Exact entry with no trusted ancestor is removed.
+    store.set(&standalone, true).unwrap();
+    assert_eq!(
+        store.revoke(&standalone).unwrap(),
+        loom_runtime::RevokeResult::Removed
+    );
+    assert_eq!(store.get(&standalone).unwrap(), None);
+
+    // Child under a trusted parent records an explicit false override.
+    store.set(&parent, true).unwrap();
+    store.set(&child, true).unwrap();
+    assert_eq!(
+        store.revoke(&child).unwrap(),
+        loom_runtime::RevokeResult::DeniedOverParent {
+            overridden_parent: canon_parent,
+        }
+    );
+    assert_eq!(store.get(&child).unwrap(), Some(false));
+
+    // Revoking an already-denied child reports AlreadyDenied without altering state.
+    assert_eq!(
+        store.revoke(&child).unwrap(),
+        loom_runtime::RevokeResult::AlreadyDenied {
+            entry_path: canon_child,
+        }
+    );
+    assert_eq!(store.get(&child).unwrap(), Some(false));
+    assert_eq!(store.get(&parent).unwrap(), Some(true));
+}

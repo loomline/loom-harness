@@ -67,6 +67,57 @@ impl WelcomeContext {
             untrusted_items,
         }
     }
+
+    /// Build welcome context dynamically from live [`loom_protocol::SessionInfo`]
+    /// metadata so in-session `/setup` and `/trust` updates refresh the card.
+    pub fn from_session_info(workspace: Option<&Path>, info: &loom_protocol::SessionInfo) -> Self {
+        let workspace_display = workspace
+            .map(shorten_home)
+            .unwrap_or_else(|| "(remote)".to_string());
+        let active_provider = info
+            .metadata
+            .get("active_provider")
+            .and_then(serde_json::Value::as_str)
+            .or(info.provider.as_deref());
+        let provider_configured = match active_provider {
+            Some(name) => name != loom_runtime::UNCONFIGURED_PROVIDER_NAME,
+            None => false,
+        };
+        let project_trusted = info
+            .metadata
+            .get("trust_project")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let has_agents_md = workspace.is_some_and(|dir| dir.join("AGENTS.md").is_file());
+        let untrusted_items = if !project_trusted {
+            workspace.and_then(|dir| {
+                let inv = crate::frontend::project_onboarding::scan_project_trust_inventory(dir);
+                inv.has_any().then(|| inv.summary())
+            })
+        } else {
+            None
+        };
+        let model_label = if provider_configured {
+            let model = info
+                .model
+                .as_deref()
+                .unwrap_or(crate::config::DEFAULT_MODEL);
+            match info.provider.as_deref() {
+                Some(provider) if !provider.trim().is_empty() => format!("{model} ({provider})"),
+                _ => model.to_string(),
+            }
+        } else {
+            "Not configured — run /setup".to_string()
+        };
+        Self {
+            workspace_display,
+            model_label,
+            provider_configured,
+            project_trusted,
+            has_agents_md,
+            untrusted_items,
+        }
+    }
 }
 
 /// Build the full `WelcomeSpec` injected into `loom_tui::RunOptions`.

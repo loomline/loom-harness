@@ -213,7 +213,7 @@ impl RuntimeSession {
             package_resources,
             package_subagents,
             capabilities,
-        ) = {
+        ) = if self.config.extensions_host_enabled() {
             let layer = discover_package_layer_for(
                 self.services.layout(),
                 &self.config,
@@ -242,6 +242,14 @@ impl RuntimeSession {
                 layer.raw_resources,
                 layer.subagents,
                 capabilities,
+            )
+        } else {
+            (
+                Vec::new(),
+                Vec::new(),
+                ResourceSet::default(),
+                Vec::new(),
+                base_capabilities,
             )
         };
         #[cfg(not(feature = "packages"))]
@@ -490,7 +498,22 @@ impl RuntimeSession {
             let mut prepared: Option<PreparedReload> = None;
             let mut discovery_load_errors = Vec::new();
 
-            if let Some(spec) = self.extension_spec.clone()
+            let extensions_enabled = self.config.extensions_host_enabled();
+            if !extensions_enabled {
+                let has_loaded = !host.contributions().entries.is_empty();
+                if has_loaded {
+                    let scope = self.main_scope();
+                    let source = StaticExtensionSource::new(Vec::new());
+                    let candidate_caps = inputs.capabilities.clone();
+                    let host_for_prepare = Arc::clone(&host);
+                    let staged = block_on_runtime(async move {
+                        host_for_prepare
+                            .prepare_reload(&source, &scope, Some(candidate_caps))
+                            .await
+                    })?;
+                    prepared = Some(staged);
+                }
+            } else if let Some(spec) = self.extension_spec.clone()
                 && spec.has_discovery()
                 && (fingerprint.is_none() || fingerprint != self.last_extension_fingerprint)
             {

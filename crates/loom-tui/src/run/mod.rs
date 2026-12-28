@@ -64,6 +64,43 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Host-supplied builder invoked to compute or refresh the empty-state
+/// welcome view whenever session metadata changes.
+#[derive(Clone)]
+pub struct WelcomeBuilder(
+    Arc<dyn Fn(&loom_app_client::SessionInfo) -> crate::welcome::WelcomeSpec + Send + Sync>,
+);
+
+impl WelcomeBuilder {
+    /// Wrap a closure converting [`loom_app_client::SessionInfo`] into a
+    /// [`crate::welcome::WelcomeSpec`].
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(&loom_app_client::SessionInfo) -> crate::welcome::WelcomeSpec + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    /// Build the welcome specification for `info`.
+    pub fn build(&self, info: &loom_app_client::SessionInfo) -> crate::welcome::WelcomeSpec {
+        (self.0)(info)
+    }
+}
+
+impl std::fmt::Debug for WelcomeBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WelcomeBuilder").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for WelcomeBuilder {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for WelcomeBuilder {}
+
 /// Options for one interactive TUI run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOptions {
@@ -101,6 +138,9 @@ pub struct RunOptions {
     pub markdown_transforms: MarkdownTransformPipeline,
     /// Optional host-supplied empty-state welcome view and footer brand label.
     pub welcome: Option<crate::welcome::WelcomeSpec>,
+    /// Optional dynamic builder refreshing [`Self::welcome`] whenever
+    /// session info updates (for example after in-session setup or trust changes).
+    pub welcome_builder: Option<WelcomeBuilder>,
     /// Slash commands dispatched once sequentially after the initial session
     /// opens on the active tab.
     pub initial_commands: Vec<String>,
@@ -126,6 +166,7 @@ impl RunOptions {
             item_renderers: TranscriptItemRendererRegistry::new(),
             markdown_transforms: MarkdownTransformPipeline::new(),
             welcome: None,
+            welcome_builder: None,
             initial_commands: Vec::new(),
         }
     }
@@ -212,6 +253,13 @@ impl RunOptions {
     /// Set the optional empty-state welcome view and subtle footer brand label.
     pub fn with_welcome(mut self, welcome: crate::welcome::WelcomeSpec) -> Self {
         self.welcome = Some(welcome);
+        self
+    }
+
+    /// Set a dynamic builder that refreshes the welcome view whenever session
+    /// info updates.
+    pub fn with_welcome_builder(mut self, builder: WelcomeBuilder) -> Self {
+        self.welcome_builder = Some(builder);
         self
     }
 
@@ -333,6 +381,7 @@ pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
     state.set_markdown_transforms(options.markdown_transforms.clone());
     state.set_theme_name(options.theme_name.clone());
     state.set_welcome(options.welcome.clone());
+    state.set_welcome_builder(options.welcome_builder.clone());
 }
 
 /// Whether an initial model override request should be sent.

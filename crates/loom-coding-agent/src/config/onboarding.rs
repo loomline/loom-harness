@@ -315,6 +315,97 @@ pub fn resolve_provider_api_key(
     None
 }
 
+/// Validate the base URL entered during setup for `preset`.
+///
+/// Requires a non-empty `http://` or `https://` URL for
+/// [`OnboardingProviderPreset::CustomOpenAi`], and accepts either blank or an
+/// `http://` / `https://` URL for built-in presets.
+pub fn validate_setup_base_url(
+    preset: OnboardingProviderPreset,
+    raw: Option<&str>,
+) -> Result<Option<String>, LoomError> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return match preset {
+            OnboardingProviderPreset::CustomOpenAi => Err(LoomError::config(
+                "base URL is required for custom OpenAI-compatible endpoints",
+            )),
+            OnboardingProviderPreset::Anthropic | OnboardingProviderPreset::OpenAi => Ok(None),
+        };
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(LoomError::config(
+            "base URL must start with http:// or https://",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Parse an optional positive integer context-window override entered during
+/// setup. Blank input returns `Ok(None)`; zero, negative, or non-integer
+/// values return a config error.
+pub fn parse_setup_context_window(raw: Option<&str>) -> Result<Option<usize>, LoomError> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = trimmed
+        .parse::<usize>()
+        .map_err(|_| LoomError::config("context window must be a positive integer"))?;
+    if parsed == 0 {
+        return Err(LoomError::config(
+            "context window must be greater than zero",
+        ));
+    }
+    Ok(Some(parsed))
+}
+
+fn check_explicit_provider_readiness(
+    config: &Config,
+    provider: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    creds: &CredentialsFile,
+) -> ProviderReadiness {
+    if let Some(settings) = config.providers.get(provider)
+        && let Some(env_name) = settings
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    {
+        if let Some(val) = env(env_name)
+            && !val.trim().is_empty()
+        {
+            return ProviderReadiness::Ready {
+                provider: provider.to_string(),
+                source: CredentialSource::Env(env_name.to_string()),
+            };
+        }
+        if let Some(slug) = provider_slug_for_env_key(env_name)
+            && creds.api_key(slug).is_some()
+        {
+            return ProviderReadiness::Ready {
+                provider: provider.to_string(),
+                source: CredentialSource::CredentialsFile,
+            };
+        }
+        if creds.api_key(provider).is_some() || creds.api_key(env_name).is_some() {
+            return ProviderReadiness::Ready {
+                provider: provider.to_string(),
+                source: CredentialSource::CredentialsFile,
+            };
+        }
+        return ProviderReadiness::Missing;
+    }
+    if let Some((_, source)) = resolve_provider_api_key(provider, env, creds) {
+        return ProviderReadiness::Ready {
+            provider: provider.to_string(),
+            source,
+        };
+    }
+    ProviderReadiness::Missing
+}
+
 /// Check whether `config` + environment + stored credentials yield a usable provider.
 pub fn detect_provider_readiness(
     config: &Config,
@@ -324,44 +415,14 @@ pub fn detect_provider_readiness(
     if let Some(provider) = config.provider.as_deref().map(str::trim)
         && !provider.is_empty()
     {
-        if let Some(settings) = config.providers.get(provider)
-            && let Some(env_name) = settings
-                .api_key_env
-                .as_deref()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-        {
-            if let Some(val) = env(env_name)
-                && !val.trim().is_empty()
-            {
-                return ProviderReadiness::Ready {
-                    provider: provider.to_string(),
-                    source: CredentialSource::Env(env_name.to_string()),
-                };
-            }
-            if let Some(slug) = provider_slug_for_env_key(env_name)
-                && creds.api_key(slug).is_some()
-            {
-                return ProviderReadiness::Ready {
-                    provider: provider.to_string(),
-                    source: CredentialSource::CredentialsFile,
-                };
-            }
-            if creds.api_key(provider).is_some() || creds.api_key(env_name).is_some() {
-                return ProviderReadiness::Ready {
-                    provider: provider.to_string(),
-                    source: CredentialSource::CredentialsFile,
-                };
-            }
-            return ProviderReadiness::Missing;
-        }
-        if let Some((_, source)) = resolve_provider_api_key(provider, env, creds) {
-            return ProviderReadiness::Ready {
-                provider: provider.to_string(),
-                source,
-            };
-        }
-        return ProviderReadiness::Missing;
+        return check_explicit_provider_readiness(config, provider, env, creds);
+    }
+
+    if let Some(model) = config.model.as_deref().map(str::trim)
+        && !model.is_empty()
+        && let Some(inferred) = loom_runtime::infer_provider_from_id(model)
+    {
+        return check_explicit_provider_readiness(config, &inferred, env, creds);
     }
 
     for candidate in ["anthropic", "openai"] {
@@ -814,5 +875,81 @@ mod tests {
                 source: CredentialSource::CredentialsFile
             }
         );
+    }
+
+    #[test]
+    fn detect_provider_readiness_infers_provider_from_model_before_fallback() {
+        let creds = CredentialsFile::default();
+        let anthropic_only = |key: &str| {
+            if key == "ANTHROPIC_API_KEY" {
+                Some("sk-ant-only".to_string())
+            } else {
+                None
+            }
+        };
+        let cfg = Config {
+            provider: None,
+            model: Some("gpt-4.1".to_string()),
+            ..Config::default()
+        };
+        assert_eq!(
+            detect_provider_readiness(&cfg, &anthropic_only, &creds),
+            ProviderReadiness::Missing
+        );
+
+        let openai_env = |key: &str| {
+            if key == "OPENAI_API_KEY" {
+                Some("sk-oai".to_string())
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            detect_provider_readiness(&cfg, &openai_env, &creds),
+            ProviderReadiness::Ready {
+                provider: "openai".to_string(),
+                source: CredentialSource::Env("OPENAI_API_KEY".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn validate_setup_base_url_and_parse_context_window_enforce_bounds() {
+        assert!(validate_setup_base_url(OnboardingProviderPreset::CustomOpenAi, None).is_err());
+        assert!(
+            validate_setup_base_url(OnboardingProviderPreset::CustomOpenAi, Some("   ")).is_err()
+        );
+        assert!(
+            validate_setup_base_url(
+                OnboardingProviderPreset::CustomOpenAi,
+                Some("ftp://example.com/v1")
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validate_setup_base_url(
+                OnboardingProviderPreset::CustomOpenAi,
+                Some("https://api.example.com/v1")
+            )
+            .unwrap(),
+            Some("https://api.example.com/v1".to_string())
+        );
+        assert_eq!(
+            validate_setup_base_url(OnboardingProviderPreset::OpenAi, Some("  ")).unwrap(),
+            None
+        );
+        assert!(
+            validate_setup_base_url(OnboardingProviderPreset::OpenAi, Some("not-a-url")).is_err()
+        );
+
+        assert_eq!(parse_setup_context_window(None).unwrap(), None);
+        assert_eq!(parse_setup_context_window(Some("  ")).unwrap(), None);
+        assert_eq!(
+            parse_setup_context_window(Some("64000")).unwrap(),
+            Some(64_000)
+        );
+        assert!(parse_setup_context_window(Some("0")).is_err());
+        assert!(parse_setup_context_window(Some("-1")).is_err());
+        assert!(parse_setup_context_window(Some("abc")).is_err());
     }
 }

@@ -24,6 +24,93 @@ fn approval_request(tool: &str, arguments: serde_json::Value) -> PermissionReque
 }
 
 #[test]
+fn host_ui_descriptors_show_unconfigured_and_session_info_metadata() {
+    let dir = tempdir().unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let cfg = Config::default();
+    let catalog = crate::config::build_catalog(&cfg);
+    let resolved = crate::config::resolve_model_with_env(&cfg, &catalog, &|_| None).unwrap();
+    let options = SessionOptions::new()
+        .with_config_dir(&cfg_dir)
+        .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new()))
+        .with_allow_unconfigured_provider(true)
+        .without_extensions();
+    let session =
+        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
+            .unwrap();
+    let backend = CodingSessionBackend::new(session);
+
+    let descriptors = host_ui_descriptors(backend.session());
+    let model_desc = descriptors
+        .iter()
+        .find(|d| d.id == "model")
+        .expect("model descriptor");
+    assert_eq!(model_desc.text, "unconfigured (run /setup)");
+
+    let info = backend.session_info();
+    assert_eq!(
+        info.provider.as_deref(),
+        Some(loom_runtime::UNCONFIGURED_PROVIDER_NAME)
+    );
+    assert_eq!(
+        info.metadata.get("active_provider"),
+        Some(&json!(loom_runtime::UNCONFIGURED_PROVIDER_NAME))
+    );
+    assert_eq!(info.metadata.get("trust_project"), Some(&json!(false)));
+
+    // A configured session with trust enabled emits the model name and metadata.
+    let keys = Arc::new(loom_providers::MemoryApiKeyStore::new());
+    keys.insert("TEST_KEY", "sk-live");
+    let mut cfg2 = Config {
+        provider: Some("custom".to_string()),
+        model: Some("configured-model".to_string()),
+        trust_project: true,
+        ..Config::default()
+    };
+    cfg2.providers.insert(
+        "custom".to_string(),
+        crate::config::ProviderSettings {
+            kind: "openai-compatible".to_string(),
+            base_url: Some("https://api.example.com/v1".to_string()),
+            api_key_env: Some("TEST_KEY".to_string()),
+            ..Default::default()
+        },
+    );
+    let catalog2 = crate::config::build_catalog(&cfg2);
+    let resolved2 = crate::config::resolve_model_with_env(&cfg2, &catalog2, &|_| None).unwrap();
+    let options2 = SessionOptions::new()
+        .with_config_dir(&cfg_dir)
+        .with_api_key_store(keys)
+        .with_allow_unconfigured_provider(true)
+        .without_extensions();
+    let session2 = CodingSession::new_with_config_and_resolved_and_options(
+        dir.path().join("ws2"),
+        cfg2,
+        resolved2,
+        options2,
+    )
+    .unwrap();
+    let backend2 = CodingSessionBackend::new(session2);
+    let descriptors2 = host_ui_descriptors(backend2.session());
+    let model_desc2 = descriptors2
+        .iter()
+        .find(|d| d.id == "model")
+        .expect("model descriptor");
+    assert_eq!(model_desc2.text, "configured-model");
+    let info2 = backend2.session_info();
+    assert_eq!(info2.provider.as_deref(), Some("custom"));
+    assert_eq!(
+        info2.metadata.get("active_provider"),
+        Some(&json!("custom"))
+    );
+    assert_eq!(info2.metadata.get("trust_project"), Some(&json!(true)));
+}
+
+#[test]
 fn recorder_persists_rule_queues_it_and_matches_requests() {
     let dir = tempdir().unwrap();
     let config_path = dir.path().join("nested").join("config.toml");

@@ -89,8 +89,8 @@ pub use notify::{
     NotificationSettings, NotificationTrigger, ResolvedNotifications, resolve_notifications,
 };
 pub use run::{
-    Connection, ReconnectBackoff, ReconnectFuture, Reconnector, RunOptions, mime_for_path, run_tui,
-    run_tui_shell,
+    Connection, ReconnectBackoff, ReconnectFuture, Reconnector, RunOptions, WelcomeBuilder,
+    mime_for_path, run_tui, run_tui_shell,
 };
 pub use search::{MAX_SEARCH_QUERY_BYTES, SearchMatch, TranscriptSearch};
 pub use selection::{SelectModeState, SelectionPoint, TranscriptSelection};

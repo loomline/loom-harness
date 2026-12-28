@@ -605,6 +605,22 @@ impl McpManager {
         Ok(self.replace_settings(effective))
     }
 
+    /// Validate whether updating `project_trusted` on file-backed MCP configs
+    /// loads cleanly without mutating live connections. Returns `Ok(true)` when
+    /// a trust change would reload settings, or `Ok(false)` when injected or
+    /// already matching.
+    pub fn validate_project_trusted(&self, project_trusted: bool) -> Result<bool, LoomError> {
+        if !matches!(self.config, McpConfig::Paths { .. }) {
+            return Ok(false);
+        }
+        if self.config.project_trusted() == project_trusted {
+            return Ok(false);
+        }
+        let next_config = self.config.with_project_trusted(project_trusted);
+        let _ = next_config.load()?;
+        Ok(true)
+    }
+
     /// Update `project_trusted` on file-backed MCP configs and diff-reload
     /// base settings atomically (validation runs before mutating live state).
     pub fn set_project_trusted(&mut self, project_trusted: bool) -> Result<bool, LoomError> {

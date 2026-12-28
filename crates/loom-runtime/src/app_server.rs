@@ -581,7 +581,16 @@ impl SessionBackend for RuntimeSessionBackend {
     fn session_info(&self) -> SessionInfo {
         let mut info = SessionInfo::default();
         info.model = Some(self.session.model().to_string());
-        info.provider = Some(self.session.provider_name().to_string());
+        let active_provider = self.session.active_provider_name();
+        info.provider = Some(if active_provider == crate::UNCONFIGURED_PROVIDER_NAME {
+            active_provider.to_string()
+        } else {
+            self.session.provider_name().to_string()
+        });
+        info.metadata.insert(
+            "active_provider".to_string(),
+            serde_json::Value::String(active_provider.to_string()),
+        );
         info.permission_mode = Some(self.session.permission_mode().as_str().to_string());
         info.thinking_level = self.session.thinking_level().map(str::to_string);
         if let Some(response_model) = self.session.latest_response_model().ok().flatten() {

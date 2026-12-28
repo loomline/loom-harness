@@ -237,3 +237,169 @@ fn apply_runtime_config_replaces_unconfigured_provider_and_rolls_back_on_error()
     assert_eq!(session.provider_name(), "custom");
     assert_eq!(session.model(), "deepseek-chat");
 }
+
+#[test]
+fn has_provider_override_reports_explicit_override_state() {
+    let dir = tempdir().unwrap();
+    let config = openai_config("gpt-4.1");
+    let resolved = resolve_for(&config, "gpt-4.1");
+
+    let unconfigured = RuntimeSession::new(
+        test_paths(&dir),
+        config.clone(),
+        resolved.clone(),
+        None,
+        SessionOptions::new()
+            .with_session_store(Arc::new(MemorySessionStore::new()))
+            .with_blob_store(Arc::new(MemoryBlobStore::new()))
+            .with_api_key_store(Arc::new(MemoryApiKeyStore::new()))
+            .with_allow_unconfigured_provider(true)
+            .without_extensions(),
+        RuntimeHooks::new(),
+    )
+    .unwrap();
+    assert!(!unconfigured.has_provider_override());
+
+    let overridden = RuntimeSession::new(
+        test_paths(&dir),
+        config,
+        resolved,
+        Some(Arc::new(loom_testing::ScriptedProvider::new(vec![]))),
+        SessionOptions::new()
+            .with_session_store(Arc::new(MemorySessionStore::new()))
+            .with_blob_store(Arc::new(MemoryBlobStore::new()))
+            .without_extensions(),
+        RuntimeHooks::new(),
+    )
+    .unwrap();
+    assert!(overridden.has_provider_override());
+}
+
+struct FailOnModelChangeStore {
+    inner: Arc<MemorySessionStore>,
+    fail_model_change: std::sync::atomic::AtomicBool,
+}
+
+impl loom_session::SessionStore for FailOnModelChangeStore {
+    fn create(&self) -> Result<loom_session::Session, loom_core::LoomError> {
+        self.inner.create()
+    }
+    fn load(&self, id: &str) -> Result<loom_session::Session, loom_core::LoomError> {
+        self.inner.load(id)
+    }
+    fn list(&self) -> Result<Vec<loom_session::SessionSummary>, loom_core::LoomError> {
+        self.inner.list()
+    }
+    fn append(
+        &self,
+        id: &str,
+        kind: loom_session::EntryKind,
+    ) -> Result<loom_session::SessionEntry, loom_core::LoomError> {
+        if self
+            .fail_model_change
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && matches!(kind, loom_session::EntryKind::ModelChange { .. })
+        {
+            return Err(loom_core::LoomError::new(
+                ErrorKind::Internal,
+                "injected ModelChange append failure",
+            ));
+        }
+        self.inner.append(id, kind)
+    }
+    fn append_from(
+        &self,
+        id: &str,
+        parent_id: &loom_session::EntryId,
+        kind: loom_session::EntryKind,
+    ) -> Result<loom_session::SessionEntry, loom_core::LoomError> {
+        self.inner.append_from(id, parent_id, kind)
+    }
+    fn set_leaf(&self, id: &str, leaf: &loom_session::EntryId) -> Result<(), loom_core::LoomError> {
+        self.inner.set_leaf(id, leaf)
+    }
+    fn fork(
+        &self,
+        id: &str,
+        entry_id: &loom_session::EntryId,
+    ) -> Result<loom_session::Session, loom_core::LoomError> {
+        self.inner.fork(id, entry_id)
+    }
+    fn delete(&self, id: &str) -> Result<(), loom_core::LoomError> {
+        self.inner.delete(id)
+    }
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn apply_runtime_config_preserves_mcp_trust_and_permissions_on_store_failure() {
+    let dir = tempdir().unwrap();
+    let paths = test_paths(&dir);
+    let mcp_dir = paths.workspace().join(".state");
+    std::fs::create_dir_all(&mcp_dir).unwrap();
+    std::fs::write(mcp_dir.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+    let mut initial_config = openai_config("gpt-4.1");
+    initial_config.trust_project = false;
+    initial_config.permission_mode = Some("default".to_string());
+    let resolved = resolve_for(&initial_config, "gpt-4.1");
+
+    let store = Arc::new(FailOnModelChangeStore {
+        inner: Arc::new(MemorySessionStore::new()),
+        fail_model_change: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mcp_cfg = loom_runtime::mcp::McpConfig::paths(None, Some(mcp_dir.join("mcp.json")), false);
+    let options = SessionOptions::new()
+        .with_session_store(store.clone())
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .with_api_key_store(Arc::new(MemoryApiKeyStore::new()))
+        .with_allow_unconfigured_provider(true)
+        .with_mcp_config(mcp_cfg)
+        .without_extensions();
+    let mut session = RuntimeSession::new(
+        paths,
+        initial_config,
+        resolved,
+        None,
+        options,
+        RuntimeHooks::new(),
+    )
+    .unwrap();
+    store
+        .fail_model_change
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(!session.mcp_manager().unwrap().project_trusted());
+    assert_eq!(session.permission_mode().as_str(), "default");
+    assert!(session.permission_rules().is_empty());
+
+    let mut next_config = openai_config("gpt-4.1-mini");
+    next_config.trust_project = true;
+    next_config.permission_mode = Some("accept-edits".to_string());
+    next_config
+        .permissions
+        .rules
+        .push(loom_runtime::PermissionRuleConfig {
+            action: "allow".to_string(),
+            tool: "bash".to_string(),
+            ..Default::default()
+        });
+
+    let err = session
+        .apply_runtime_config(next_config.clone())
+        .unwrap_err();
+    assert!(err.message.contains("injected ModelChange"), "{err}");
+    assert!(!session.config().trust_project);
+    assert!(!session.mcp_manager().unwrap().project_trusted());
+    assert_eq!(session.permission_mode().as_str(), "default");
+    assert!(session.permission_rules().is_empty());
+
+    // Once store succeeds, trust flip applies both MCP trust and permissions live.
+    store
+        .fail_model_change
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    session.apply_runtime_config(next_config).unwrap();
+    assert!(session.config().trust_project);
+    assert!(session.mcp_manager().unwrap().project_trusted());
+    assert_eq!(session.permission_mode().as_str(), "accept-edits");
+    assert_eq!(session.permission_rules().len(), 1);
+}

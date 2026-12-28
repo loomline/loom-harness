@@ -33,6 +33,21 @@ pub struct TrustUpdate {
     pub decision: Option<bool>,
 }
 
+/// Outcome of an atomic [`ProjectTrustStore::revoke`] operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevokeResult {
+    /// Removed the exact entry; no ancestor grants trust.
+    Removed,
+    /// Removed any exact entry and persisted an explicit `false` override
+    /// because `overridden_parent` grants trust.
+    DeniedOverParent { overridden_parent: PathBuf },
+    /// No exact entry was removed and an existing denial at `entry_path`
+    /// already keeps the workspace untrusted.
+    AlreadyDenied { entry_path: PathBuf },
+    /// Neither an exact entry nor an ancestor entry existed.
+    NotTrusted,
+}
+
 impl TrustUpdate {
     pub fn set(path: impl Into<PathBuf>, trusted: bool) -> Self {
         Self {
@@ -131,6 +146,49 @@ impl ProjectTrustStore {
         Ok(removed)
     }
 
+    /// Atomically revoke trust for canonical `workspace` under a single lock.
+    ///
+    /// Removes any exact entry and, if an ancestor directory still grants
+    /// trust, persists an explicit `false` override for `workspace`.
+    pub fn revoke(&self, workspace: &Path) -> Result<RevokeResult, LoomError> {
+        let _lock = self.acquire_lock()?;
+        let mut map = self.load_map()?;
+        let canonical = canonicalize_or_self(workspace);
+        let key = path_key(&canonical);
+        if map.get(&key) == Some(&false) {
+            return Ok(RevokeResult::AlreadyDenied {
+                entry_path: canonical,
+            });
+        }
+        let removed = map.remove(&key).is_some();
+        let remaining = canonical.ancestors().find_map(|ancestor| {
+            let ancestor_key = path_key(ancestor);
+            map.get(&ancestor_key).copied().map(|trusted| TrustEntry {
+                path: ancestor.to_path_buf(),
+                trusted,
+            })
+        });
+        match remaining {
+            Some(TrustEntry {
+                path: overridden_parent,
+                trusted: true,
+            }) => {
+                map.insert(key, false);
+                self.save_map(&map)?;
+                Ok(RevokeResult::DeniedOverParent { overridden_parent })
+            }
+            Some(TrustEntry {
+                path: entry_path,
+                trusted: false,
+            }) if !removed => Ok(RevokeResult::AlreadyDenied { entry_path }),
+            _ if removed => {
+                self.save_map(&map)?;
+                Ok(RevokeResult::Removed)
+            }
+            _ => Ok(RevokeResult::NotTrusted),
+        }
+    }
+
     /// Return all persisted trust entries in deterministic path order.
     pub fn list(&self) -> Result<Vec<TrustEntry>, LoomError> {
         let map = self.load_map()?;
@@ -214,7 +272,65 @@ pub fn parent_folder(workspace: &Path) -> Option<PathBuf> {
 }
 
 fn canonicalize_or_self(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    // Walk up until the deepest existing ancestor canonicalizes, then append
+    // remaining components with lexical `.` / `..` normalization so callers
+    // never store or match raw `..` traversal segments.
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    let base = loop {
+        if let Some(name) = cursor.components().next_back() {
+            match cursor.parent() {
+                Some(parent) => {
+                    suffix.push(name.as_os_str().to_os_string());
+                    cursor = parent;
+                    if !cursor.as_os_str().is_empty()
+                        && let Ok(canonical) = std::fs::canonicalize(cursor)
+                    {
+                        break Some(canonical);
+                    }
+                }
+                None => {
+                    suffix.push(name.as_os_str().to_os_string());
+                    break None;
+                }
+            }
+        } else {
+            break None;
+        }
+    };
+    let mut normalized = base.unwrap_or_default();
+    let mut has_root = normalized.has_root();
+    for part in suffix.into_iter().rev() {
+        for component in Path::new(&part).components() {
+            match component {
+                std::path::Component::Prefix(prefix) => {
+                    normalized.push(prefix.as_os_str());
+                }
+                std::path::Component::RootDir => {
+                    normalized.push(component.as_os_str());
+                    has_root = true;
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if matches!(
+                        normalized.components().next_back(),
+                        Some(std::path::Component::Normal(_))
+                    ) {
+                        normalized.pop();
+                    } else if !has_root {
+                        // Never retain raw `..` in trust keys or ancestor walks.
+                    }
+                }
+                std::path::Component::Normal(normal) => {
+                    normalized.push(normal);
+                }
+            }
+        }
+    }
+    normalized
 }
 
 fn path_key(path: &Path) -> String {
@@ -317,21 +433,25 @@ fn acquire_file_lock(lock_path: &Path) -> Result<TrustFileLock, LoomError> {
 #[cfg(not(unix))]
 struct TrustFileLock {
     path: PathBuf,
+    token: String,
 }
 
 #[cfg(not(unix))]
 impl Drop for TrustFileLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(self.token.as_str()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
 #[cfg(not(unix))]
 fn acquire_file_lock(lock_path: &Path) -> Result<TrustFileLock, LoomError> {
-    const MAX_ATTEMPTS: usize = 200;
+    const MAX_ATTEMPTS: usize = 500;
     const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
     const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
+    let token = format!("{}:{}", std::process::id(), Uuid::new_v4());
     for attempt in 0..MAX_ATTEMPTS {
         match std::fs::OpenOptions::new()
             .write(true)
@@ -339,9 +459,20 @@ fn acquire_file_lock(lock_path: &Path) -> Result<TrustFileLock, LoomError> {
             .open(lock_path)
         {
             Ok(mut file) => {
-                let _ = write!(file, "{}", std::process::id());
+                if let Err(error) = file
+                    .write_all(token.as_bytes())
+                    .and_then(|()| file.sync_all())
+                {
+                    drop(file);
+                    let _ = std::fs::remove_file(lock_path);
+                    return Err(LoomError::config(format!(
+                        "failed to write trust lock file {}: {error}",
+                        lock_path.display()
+                    )));
+                }
                 return Ok(TrustFileLock {
                     path: lock_path.to_path_buf(),
+                    token,
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -349,8 +480,14 @@ fn acquire_file_lock(lock_path: &Path) -> Result<TrustFileLock, LoomError> {
                     && let Ok(modified) = meta.modified()
                     && modified.elapsed().is_ok_and(|age| age > STALE_AFTER)
                 {
-                    let _ = std::fs::remove_file(lock_path);
-                    continue;
+                    // Reclaim via atomic rename so racing peers cannot unlink a
+                    // lockfile freshly created by another owner.
+                    let reclaim_path =
+                        lock_path.with_extension(format!("reclaim-{}", Uuid::new_v4()));
+                    if std::fs::rename(lock_path, &reclaim_path).is_ok() {
+                        let _ = std::fs::remove_file(&reclaim_path);
+                        continue;
+                    }
                 }
                 if attempt + 1 == MAX_ATTEMPTS {
                     return Err(LoomError::config(format!(

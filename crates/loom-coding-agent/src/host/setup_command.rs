@@ -19,14 +19,24 @@ use crate::config::{
     CREDENTIALS_FILE_NAME, Config, CredentialSource, CredentialsFile, DEFAULT_MODEL,
     OnboardingProviderPreset, OnboardingState, ProbeOutcome, ProviderReadiness, STATE_FILE_NAME,
     apply_provider_selection_to_config, apply_provider_selection_to_runtime_config, build_catalog,
-    default_config_dir, default_trust_store, detect_provider_readiness, probe_provider_connection,
-    resolve_model_with_env,
+    default_config_dir, default_trust_store, detect_provider_readiness, parse_setup_context_window,
+    probe_provider_connection, resolve_model_with_env, validate_setup_base_url,
 };
 use crate::frontend::project_onboarding::scan_project_trust_inventory;
 
 const SETUP_EXTENSION_ID: &str = "loom.setup";
 
-pub(crate) struct SetupCommandHandler;
+pub(crate) struct SetupCommandHandler {
+    explicit_api_key_store: bool,
+}
+
+impl SetupCommandHandler {
+    pub(crate) fn new(explicit_api_key_store: bool) -> Self {
+        Self {
+            explicit_api_key_store,
+        }
+    }
+}
 
 #[async_trait]
 impl RuntimeCommandHandler for SetupCommandHandler {
@@ -36,17 +46,33 @@ impl RuntimeCommandHandler for SetupCommandHandler {
         args: &str,
     ) -> Result<CommandExecutionOutcome, LoomError> {
         let arg = args.trim().to_ascii_lowercase();
+        let key_store = ctx.session().services().api_key_store();
+        let live_trusted = Some(ctx.config().trust_project);
+        let env_lookup = |key: &str| -> Option<String> {
+            if self.explicit_api_key_store {
+                key_store.get(key)
+            } else {
+                std::env::var(key).ok()
+            }
+        };
         if arg == "status" {
-            return Ok(CommandExecutionOutcome::new(format_setup_status(
+            return Ok(CommandExecutionOutcome::new(format_setup_status_with_env(
                 Some(ctx.workspace()),
                 ctx.config_dir(),
+                &env_lookup,
+                live_trusted,
             )?));
         }
 
         let Some(broker) = attached_ui_broker(ctx) else {
             return Ok(CommandExecutionOutcome::new(format!(
                 "{}\n\nNo interactive UI is attached. Run `loom setup` in a terminal or set ANTHROPIC_API_KEY / OPENAI_API_KEY.",
-                format_setup_status(Some(ctx.workspace()), ctx.config_dir())?
+                format_setup_status_with_env(
+                    Some(ctx.workspace()),
+                    ctx.config_dir(),
+                    &env_lookup,
+                    live_trusted,
+                )?
             )));
         };
 
@@ -65,8 +91,32 @@ pub(crate) async fn run_setup_wizard(
     broker: Arc<dyn ExtensionUiBroker>,
 ) -> Result<CommandExecutionOutcome, LoomError> {
     let session_id = ctx.session_id().to_string();
+    let key_store = ctx.session().services().api_key_store();
+    let (config_path, creds_path, state_path) = match ctx.config_dir() {
+        Some(dir) => (
+            dir.join("config.toml"),
+            Some(dir.join(CREDENTIALS_FILE_NAME)),
+            Some(dir.join(STATE_FILE_NAME)),
+        ),
+        None => (
+            Config::user_config_path()
+                .ok_or_else(|| LoomError::config("could not locate user config directory"))?,
+            CredentialsFile::default_path(),
+            OnboardingState::default_path(),
+        ),
+    };
+    let mut existing_creds = creds_path
+        .as_deref()
+        .map(CredentialsFile::load_from)
+        .transpose()?
+        .unwrap_or_default();
+    let mut existing_state = state_path
+        .as_deref()
+        .map(OnboardingState::load_from)
+        .transpose()?
+        .unwrap_or_default();
 
-    // Step 1: select provider preset, defaulting to the first detected env key.
+    // Step 1: select provider preset, defaulting to the first detected key.
     let options: Vec<String> = OnboardingProviderPreset::ALL
         .iter()
         .map(|preset| preset.label().to_string())
@@ -74,11 +124,9 @@ pub(crate) async fn run_setup_wizard(
     let default_index = OnboardingProviderPreset::ALL
         .iter()
         .position(|preset| {
-            preset.env_var().is_some_and(|name| {
-                std::env::var(name)
-                    .ok()
-                    .is_some_and(|v| !v.trim().is_empty())
-            })
+            preset
+                .env_var()
+                .is_some_and(|name| key_store.get(name).is_some_and(|v| !v.trim().is_empty()))
         })
         .unwrap_or(0);
     let step1 = UiDocument {
@@ -116,11 +164,9 @@ pub(crate) async fn run_setup_wizard(
         .unwrap_or(OnboardingProviderPreset::Anthropic);
 
     // Step 2: credentials, base URL (if applicable), and default model.
-    let env_detected = preset.env_var().filter(|name| {
-        std::env::var(name)
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-    });
+    let env_detected = preset
+        .env_var()
+        .filter(|name| key_store.get(name).is_some_and(|v| !v.trim().is_empty()));
     let mut fields = Vec::new();
     fields.push(UiNode::Input {
         id: "base_url".to_string(),
@@ -198,20 +244,21 @@ pub(crate) async fn run_setup_wizard(
     let model = string_value(&resp2.values, "model")
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| preset.default_model().to_string());
-    let base_url = string_value(&resp2.values, "base_url")
-        .map(|u| u.trim().to_string())
-        .filter(|u| !u.is_empty());
-    let context_window = string_value(&resp2.values, "context_window")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&v| v > 0);
+    let raw_base_url = string_value(&resp2.values, "base_url");
+    let base_url = validate_setup_base_url(preset, raw_base_url.as_deref())?;
+    let raw_context_window = string_value(&resp2.values, "context_window");
+    let context_window = if preset == OnboardingProviderPreset::CustomOpenAi {
+        parse_setup_context_window(raw_context_window.as_deref())?
+    } else {
+        None
+    };
     let entered_key = string_value(&resp2.values, "api_key")
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty());
     let effective_key = entered_key
         .clone()
-        .or_else(|| env_detected.and_then(|name| std::env::var(name).ok()));
+        .or_else(|| env_detected.and_then(|name| key_store.get(name)))
+        .or_else(|| existing_creds.api_key(preset.slug()).map(str::to_string));
 
     // Step 3: single-attempt connectivity probe before saving.
     let probe = probe_provider_connection(
@@ -258,19 +305,13 @@ pub(crate) async fn run_setup_wizard(
         }
     }
 
-    let (config_path, creds_path, state_path) = match ctx.config_dir() {
-        Some(dir) => (
-            dir.join("config.toml"),
-            Some(dir.join(CREDENTIALS_FILE_NAME)),
-            Some(dir.join(STATE_FILE_NAME)),
-        ),
-        None => (
-            Config::user_config_path()
-                .ok_or_else(|| LoomError::config("could not locate user config directory"))?,
-            CredentialsFile::default_path(),
-            OnboardingState::default_path(),
-        ),
-    };
+    if let Some(key) = entered_key
+        && let Some(creds_path) = creds_path
+    {
+        existing_creds.set_api_key(preset.slug(), key);
+        existing_creds.save_to(&creds_path)?;
+    }
+
     apply_provider_selection_to_config(
         &config_path,
         preset,
@@ -279,18 +320,9 @@ pub(crate) async fn run_setup_wizard(
         context_window,
     )?;
 
-    if let Some(key) = entered_key
-        && let Some(creds_path) = creds_path
-    {
-        let mut creds = CredentialsFile::load_from(&creds_path).unwrap_or_default();
-        creds.set_api_key(preset.slug(), key);
-        creds.save_to(&creds_path)?;
-    }
-
     if let Some(state_path) = state_path {
-        let mut state = OnboardingState::load_from(&state_path).unwrap_or_default();
-        state.mark_onboarding_complete();
-        state.save_to(&state_path)?;
+        existing_state.mark_onboarding_complete();
+        existing_state.save_to(&state_path)?;
     }
 
     let mut next_runtime = ctx.config().clone();
@@ -303,6 +335,11 @@ pub(crate) async fn run_setup_wizard(
     );
     let apply_result = ctx.session_mut().apply_runtime_config(next_runtime);
     let message = match apply_result {
+        Ok(()) if ctx.session().has_provider_override() => format!(
+            "saved provider `{}` (model `{model}`) — {}\nconfig updated; active session keeps its explicit provider override.",
+            preset.slug(),
+            probe.summary()
+        ),
         Ok(()) => format!(
             "saved provider `{}` (model `{model}`) — {}\napplied live; ready to send messages.",
             preset.slug(),
@@ -325,6 +362,15 @@ pub(crate) fn format_setup_status(
     workspace: Option<&Path>,
     config_dir: Option<&Path>,
 ) -> Result<String, LoomError> {
+    format_setup_status_with_env(workspace, config_dir, &|key| std::env::var(key).ok(), None)
+}
+
+pub(crate) fn format_setup_status_with_env(
+    workspace: Option<&Path>,
+    config_dir: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+    live_trusted: Option<bool>,
+) -> Result<String, LoomError> {
     let effective_config_dir = config_dir
         .map(Path::to_path_buf)
         .or_else(default_config_dir);
@@ -345,7 +391,7 @@ pub(crate) fn format_setup_status(
         .transpose()?
         .unwrap_or_default();
 
-    let readiness = detect_provider_readiness(&config, &|key| std::env::var(key).ok(), &creds);
+    let readiness = detect_provider_readiness(&config, env, &creds);
     let provider_line = match readiness {
         ProviderReadiness::Ready { provider, source } => {
             let via = match source {
@@ -357,7 +403,7 @@ pub(crate) fn format_setup_status(
         ProviderReadiness::Missing => "provider: missing (run /setup or `loom setup`)".to_string(),
     };
     let catalog = build_catalog(&config);
-    let model = resolve_model_with_env(&config, &catalog, &|key| std::env::var(key).ok())
+    let model = resolve_model_with_env(&config, &catalog, env)
         .map(|resolved| resolved.model)
         .unwrap_or_else(|_| {
             config
@@ -371,13 +417,18 @@ pub(crate) fn format_setup_status(
     } else {
         "onboarding: pending"
     };
-    let trust_line = format_workspace_trust_line(workspace, effective_config_dir.as_deref());
+    let trust_line =
+        format_workspace_trust_line(workspace, effective_config_dir.as_deref(), live_trusted);
     Ok(format!(
         "{provider_line}\n{model_line}\n{onboarding_line}\n{trust_line}"
     ))
 }
 
-fn format_workspace_trust_line(workspace: Option<&Path>, config_dir: Option<&Path>) -> String {
+fn format_workspace_trust_line(
+    workspace: Option<&Path>,
+    config_dir: Option<&Path>,
+    live_trusted: Option<bool>,
+) -> String {
     let Some(workspace) = workspace else {
         return "trust: unknown (no workspace)".to_string();
     };
@@ -390,32 +441,48 @@ fn format_workspace_trust_line(workspace: Option<&Path>, config_dir: Option<&Pat
         if user_config_trusted {
             return "trust: trusted (config)".to_string();
         }
-        if let Some(entry) = default_trust_store(Some(dir))
-            .and_then(|store| store.get_entry(&canonical_ws).ok().flatten())
-        {
-            return match entry {
-                TrustEntry {
+        if let Some(store) = default_trust_store(Some(dir)) {
+            match store.get_entry(&canonical_ws) {
+                Ok(Some(TrustEntry {
                     path,
                     trusted: true,
-                } => {
-                    if path == canonical_ws {
+                })) => {
+                    return if path == canonical_ws {
                         "trust: trusted".to_string()
                     } else {
                         format!("trust: trusted via {}", path.display())
-                    }
+                    };
                 }
-                TrustEntry {
+                Ok(Some(TrustEntry {
                     path,
                     trusted: false,
-                } => {
-                    if path == canonical_ws {
+                })) => {
+                    if live_trusted == Some(true) {
+                        return "trust: trusted (session only)".to_string();
+                    }
+                    return if path == canonical_ws {
                         "trust: untrusted (denied)".to_string()
                     } else {
                         format!("trust: untrusted (denied via {})", path.display())
+                    };
+                }
+                Ok(None) => {
+                    if live_trusted == Some(true) {
+                        return "trust: trusted (session only)".to_string();
                     }
                 }
-            };
+                Err(error) => {
+                    if live_trusted == Some(true) {
+                        return format!(
+                            "trust: trusted (session only; error reading trust.json: {error})"
+                        );
+                    }
+                    return format!("trust: untrusted (error reading trust.json: {error})");
+                }
+            }
         }
+    } else if live_trusted == Some(true) {
+        return "trust: trusted (session only)".to_string();
     }
     let inventory = scan_project_trust_inventory(workspace);
     if inventory.has_any() {

@@ -234,6 +234,7 @@ pub struct SessionServices {
     explicit_config_dir: bool,
     explicit_blob_store: bool,
     explicit_resource_loader: bool,
+    explicit_api_key_store: bool,
     bundled_goal: bool,
 }
 
@@ -245,7 +246,7 @@ impl SessionServices {
             session_store,
             blob_store,
             summarizer,
-            api_key_store: _,
+            api_key_store,
             mcp_oauth_store,
             config_dir,
             clock,
@@ -260,6 +261,7 @@ impl SessionServices {
         let config_dir = config_dir.unwrap_or_else(|| crate::session_build::config_dir(&workspace));
         let explicit_blob_store = blob_store.is_some();
         let explicit_resource_loader = resource_loader.is_some();
+        let explicit_api_key_store = api_key_store.is_some();
         let (extension_host_spec, bundled_goal) = match extension_host {
             ExtensionHostOption::Default => {
                 let spec = crate::extension_host::default_extension_host_spec();
@@ -310,6 +312,7 @@ impl SessionServices {
             explicit_config_dir,
             explicit_blob_store,
             explicit_resource_loader,
+            explicit_api_key_store,
             bundled_goal,
         }
     }
@@ -342,6 +345,10 @@ impl SessionServices {
 
     /// User config/resource/package/MCP/extension root. Explicit options take
     /// precedence over `LOOM_CONFIG_DIR` and `$HOME/.loom`.
+    pub(crate) fn has_explicit_api_key_store(&self) -> bool {
+        self.explicit_api_key_store
+    }
+
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
     }

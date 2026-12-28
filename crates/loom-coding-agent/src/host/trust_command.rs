@@ -79,6 +79,7 @@ impl TrustCommandHandler {
             self.state.set_config(previous);
             return Err(error);
         }
+        self.state.refresh_mcp_snapshot(ctx.session());
 
         let mut notes = Vec::new();
         match ctx.reload_resources() {
@@ -197,10 +198,10 @@ impl TrustCommandHandler {
             .unwrap_or(OPT_DENY_SESSION);
 
         if choice == OPT_TRUST_PROJECT {
+            let suffix = self.apply_live_trust(ctx, config_dir, true)?;
             if let Some(store) = self.trust_store(config_dir) {
                 store.set(&canonical_ws, true)?;
             }
-            let suffix = self.apply_live_trust(ctx, config_dir, true)?;
             return Ok(CommandExecutionOutcome::new(format!(
                 "trusted {}{suffix}",
                 canonical_ws.display()
@@ -210,13 +211,13 @@ impl TrustCommandHandler {
             && choice == opt
             && let Some(parent_dir) = parent
         {
+            let suffix = self.apply_live_trust(ctx, config_dir, true)?;
             if let Some(store) = self.trust_store(config_dir) {
                 store.set_many(&[
                     TrustUpdate::set(&parent_dir, true),
                     TrustUpdate::remove(&canonical_ws),
                 ])?;
             }
-            let suffix = self.apply_live_trust(ctx, config_dir, true)?;
             return Ok(CommandExecutionOutcome::new(format!(
                 "trusted parent folder {} (covers {}){suffix}",
                 parent_dir.display(),
@@ -283,10 +284,10 @@ impl RuntimeCommandHandler for TrustCommandHandler {
             ))),
             "prompt" => self.run_prompt(ctx, &config_dir).await,
             "enable" | "allow" | "on" => {
+                let suffix = self.apply_live_trust(ctx, &config_dir, true)?;
                 if let Some(store) = self.trust_store(&config_dir) {
                     store.set(&canonical_ws, true)?;
                 }
-                let suffix = self.apply_live_trust(ctx, &config_dir, true)?;
                 Ok(CommandExecutionOutcome::new(format!(
                     "trusted {}{suffix}",
                     canonical_ws.display()
@@ -315,17 +316,19 @@ impl RuntimeCommandHandler for TrustCommandHandler {
 pub(crate) fn format_trust_status(workspace: &Path, config: &Config, config_dir: &Path) -> String {
     let canonical_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let user_config_trusted = TrustCommandHandler::user_config_grants_trust(config_dir);
-    let entry = default_trust_store(Some(config_dir))
-        .and_then(|store| store.get_entry(&canonical_ws).ok().flatten());
-    let status = match (config.trust_project, user_config_trusted, entry) {
+    let entry_result = default_trust_store(Some(config_dir))
+        .map(|store| store.get_entry(&canonical_ws))
+        .transpose()
+        .map(Option::flatten);
+    let status = match (config.trust_project, user_config_trusted, entry_result) {
         (true, true, _) => "trusted (config)".to_string(),
         (
             true,
             false,
-            Some(TrustEntry {
+            Ok(Some(TrustEntry {
                 path,
                 trusted: true,
-            }),
+            })),
         ) => {
             if path == canonical_ws {
                 "trusted".to_string()
@@ -333,14 +336,18 @@ pub(crate) fn format_trust_status(workspace: &Path, config: &Config, config_dir:
                 format!("trusted via {}", path.display())
             }
         }
+        (true, false, Err(error)) => {
+            format!("trusted (session only; error reading trust.json: {error})")
+        }
         (true, false, _) => "trusted (session only)".to_string(),
+        (false, _, Err(error)) => format!("untrusted (error reading trust.json: {error})"),
         (
             false,
             _,
-            Some(TrustEntry {
+            Ok(Some(TrustEntry {
                 path,
                 trusted: false,
-            }),
+            })),
         ) => {
             if path == canonical_ws {
                 "untrusted (denied)".to_string()

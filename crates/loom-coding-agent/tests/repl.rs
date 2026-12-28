@@ -300,9 +300,12 @@ fn usage_mentions_key_pieces() {
     for needle in [
         "loom [--resume <id>]",
         "loom --app-server",
+        "loom setup [--status]",
+        "loom trust [status|add|revoke|list] [path]",
         "--workspace <dir>",
         "--connect <command>",
         "/model",
+        "/setup [status]",
         "/new",
         "/sessions",
         "/fork",

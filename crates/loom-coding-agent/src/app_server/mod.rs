@@ -81,7 +81,12 @@ fn host_ui_descriptors(session: &CodingSession) -> Vec<UiDescriptor> {
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .map(str::to_string);
-    if let Some(model) = response_model.or(info.model) {
+    if session.active_provider_name() == loom_runtime::UNCONFIGURED_PROVIDER_NAME {
+        descriptors.push(host_descriptor(
+            "model",
+            "unconfigured (run /setup)".to_string(),
+        ));
+    } else if let Some(model) = response_model.or(info.model) {
         descriptors.push(host_descriptor("model", model));
     }
     if let Some(mode) = info.permission_mode {
@@ -320,6 +325,14 @@ impl SessionBackend for CodingSessionBackend {
         info.metadata.insert(
             "thinking_levels".to_string(),
             json!(crate::commands::THINKING_LEVELS),
+        );
+        info.metadata.insert(
+            "trust_project".to_string(),
+            json!(self.session.config().trust_project),
+        );
+        info.metadata.insert(
+            "active_provider".to_string(),
+            json!(self.session.active_provider_name()),
         );
         if let Some(profile) = self.session.profile() {
             info.metadata

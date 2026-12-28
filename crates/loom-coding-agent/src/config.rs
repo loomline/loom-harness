@@ -47,7 +47,8 @@ pub use onboarding::{
     CredentialsFileApiKeyStore, ONBOARDING_VERSION, OnboardingProviderPreset, OnboardingState,
     ProviderCredential, ProviderReadiness, STATE_FILE_NAME, TRUST_FILE_NAME,
     apply_provider_selection_to_config, apply_provider_selection_to_runtime_config,
-    default_trust_store, detect_provider_readiness, resolve_provider_api_key, write_private_atomic,
+    default_trust_store, detect_provider_readiness, parse_setup_context_window,
+    resolve_provider_api_key, validate_setup_base_url, write_private_atomic,
 };
 pub(crate) use permissions::append_permission_rule;
 pub use permissions::{permission_rules, validate_tool_groups};

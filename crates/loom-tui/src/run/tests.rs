@@ -273,6 +273,66 @@ fn run_options_vim_applies_before_event_loop_dispatch() {
 }
 
 #[test]
+fn welcome_builder_refreshes_welcome_on_snapshot_and_state_changes() {
+    use crate::run::WelcomeBuilder;
+    use crate::welcome::WelcomeSpec;
+
+    let builder = WelcomeBuilder::new(|info| {
+        WelcomeSpec::new(info.model.clone().unwrap_or_else(|| "none".to_string()))
+            .with_tagline(info.provider.clone().unwrap_or_else(|| "unset".to_string()))
+    });
+    let options = RunOptions::new(SessionTarget::New { model: None }).with_welcome_builder(builder);
+    let mut state = AppState::from_snapshot(&minimal_snapshot());
+    apply_run_options(&mut state, &options);
+    assert_eq!(
+        state.welcome.as_ref().map(|w| w.title.as_str()),
+        Some("none")
+    );
+
+    // StateChanged event refreshes welcome immediately.
+    let mut next_info = state.info.clone();
+    next_info.model = Some("gpt-4.1".to_string());
+    next_info.provider = Some("openai".to_string());
+    let _ = state.handle_session_event(&loom_app_client::SessionEventParams {
+        session_id: state.session_id.clone(),
+        log_epoch: 0,
+        seq: 1,
+        event_id: "evt-1".to_string(),
+        timestamp: 1_700_000_000_001,
+        execution: None,
+        frame: None,
+        event: loom_app_client::SessionEvent::StateChanged { info: next_info },
+    });
+    assert_eq!(
+        state.welcome.as_ref().map(|w| w.title.as_str()),
+        Some("gpt-4.1")
+    );
+    assert_eq!(
+        state.welcome.as_ref().and_then(|w| w.tagline.as_deref()),
+        Some("openai")
+    );
+
+    // RpcOutcome::Refreshed refreshes welcome from the refreshed snapshot.
+    let mut refreshed = minimal_snapshot();
+    refreshed.session_id = state.session_id.clone();
+    refreshed.info.model = Some("claude-sonnet-4-5".to_string());
+    refreshed.info.provider = Some("anthropic".to_string());
+    let _ = state.apply_rpc(RpcOutcome::Refreshed(Ok(
+        loom_app_client::SessionLoadResult {
+            snapshot: refreshed,
+        },
+    )));
+    assert_eq!(
+        state.welcome.as_ref().map(|w| w.title.as_str()),
+        Some("claude-sonnet-4-5")
+    );
+    assert_eq!(
+        state.welcome.as_ref().and_then(|w| w.tagline.as_deref()),
+        Some("anthropic")
+    );
+}
+
+#[test]
 fn mime_for_path_maps_known_extensions_case_insensitively() {
     assert_eq!(mime_for_path(Path::new("a.png")), "image/png");
     assert_eq!(mime_for_path(Path::new("a.jpg")), "image/jpeg");

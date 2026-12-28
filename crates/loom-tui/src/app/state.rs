@@ -203,6 +203,8 @@ pub struct AppState {
     pub show_session_id: bool,
     /// Optional host-supplied empty-state welcome view and subtle brand label.
     pub welcome: Option<crate::welcome::WelcomeSpec>,
+    /// Optional dynamic builder refreshing [`Self::welcome`] when session info updates.
+    pub(crate) welcome_builder: Option<crate::run::WelcomeBuilder>,
     /// Whether the active terminal supports inline raster graphics in fullscreen.
     pub(crate) use_welcome_image: bool,
     /// Last composed absolute placement `(x, y, cols, rows)` for the welcome PNG.
@@ -310,6 +312,7 @@ impl AppState {
             mouse_settings: MouseSettings::default(),
             show_session_id: true,
             welcome: None,
+            welcome_builder: None,
             use_welcome_image: false,
             welcome_image_placement: None,
             history_cursor: snapshot.history_cursor.clone(),
@@ -464,6 +467,20 @@ impl AppState {
     /// Set the optional empty-state welcome view and subtle footer brand label.
     pub fn set_welcome(&mut self, welcome: Option<crate::welcome::WelcomeSpec>) {
         self.welcome = welcome;
+    }
+
+    /// Install a dynamic builder invoked whenever session info updates and
+    /// immediately refresh [`Self::welcome`] from the current session info.
+    pub fn set_welcome_builder(&mut self, builder: Option<crate::run::WelcomeBuilder>) {
+        self.welcome_builder = builder;
+        self.refresh_welcome();
+    }
+
+    /// Recompute [`Self::welcome`] when a [`Self::welcome_builder`] is set.
+    pub(crate) fn refresh_welcome(&mut self) {
+        if let Some(builder) = &self.welcome_builder {
+            self.welcome = Some(builder.build(&self.info));
+        }
     }
 
     /// Set the workspace label shown in the header.

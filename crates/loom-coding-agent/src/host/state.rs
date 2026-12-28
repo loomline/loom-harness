@@ -624,22 +624,24 @@ impl CodingHostState {
             task_notifications.set_owner(session.session_id().to_string());
         }
         self.sync_mirrors_from_session(session);
-        self.capture_startup_mcp_snapshot(session);
+        self.refresh_mcp_snapshot(session);
         self.inner
             .notifications
             .set_owner(session.session_id().to_string());
         self.refresh_subagent_context_from_session(session)
     }
 
-    fn capture_startup_mcp_snapshot(&self, session: &RuntimeSession) {
+    pub(crate) fn refresh_mcp_snapshot(&self, session: &RuntimeSession) {
         let mut slot = self
             .inner
             .mcp_servers_snapshot
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if slot.is_some() {
-            return;
-        }
+        let mut user_slot = self
+            .inner
+            .user_mcp_servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if let Some(manager) = session.mcp_manager() {
             let enabled: std::collections::BTreeMap<String, loom_mcp::McpServerConfig> = manager
                 .settings()
@@ -652,12 +654,13 @@ impl CodingHostState {
             if let Some(user_path) = manager.user_config_path()
                 && let Ok(Some(user_settings)) = loom_mcp::load_mcp_file(user_path)
             {
-                *self
-                    .inner
-                    .user_mcp_servers
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(user_settings.servers);
+                *user_slot = Some(user_settings.servers);
+            } else {
+                *user_slot = None;
             }
+        } else {
+            *slot = None;
+            *user_slot = None;
         }
     }
 

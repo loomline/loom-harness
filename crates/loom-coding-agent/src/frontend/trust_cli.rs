@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use loom_runtime::TrustEntry;
+use loom_runtime::{RevokeResult, TrustEntry};
 
 use crate::config::{Config, default_config_dir, default_trust_store};
 use crate::frontend::project_onboarding::scan_project_trust_inventory;
@@ -119,36 +119,24 @@ pub fn run_trust_with_config_dir(
             }
             let target = resolve_target_path(args.get(1).map(String::as_str), cwd);
             let canonical = canonical_or_self(&target);
-            let removed = store
-                .remove(&canonical)
+            let outcome = store
+                .revoke(&canonical)
                 .map_err(|error| TrustCliError::Failed(error.to_string()))?;
-            let remaining = store
-                .get_entry(&canonical)
-                .map_err(|error| TrustCliError::Failed(error.to_string()))?;
-            let mut message = match remaining {
-                Some(TrustEntry {
-                    path: parent,
-                    trusted: true,
-                }) => {
-                    store
-                        .set(&canonical, false)
-                        .map_err(|error| TrustCliError::Failed(error.to_string()))?;
-                    format!(
-                        "revoked trust for {} (explicit deny overrides trusted parent {})",
-                        canonical.display(),
-                        parent.display()
-                    )
-                }
-                Some(TrustEntry {
-                    path,
-                    trusted: false,
-                }) if !removed => format!(
+            let mut message = match outcome {
+                RevokeResult::DeniedOverParent {
+                    overridden_parent: parent,
+                } => format!(
+                    "revoked trust for {} (explicit deny overrides trusted parent {})",
+                    canonical.display(),
+                    parent.display()
+                ),
+                RevokeResult::AlreadyDenied { entry_path } => format!(
                     "{} is already untrusted (denied via {})",
                     canonical.display(),
-                    path.display()
+                    entry_path.display()
                 ),
-                _ if removed => format!("revoked trust for {}", canonical.display()),
-                _ => format!("{} was not trusted", canonical.display()),
+                RevokeResult::Removed => format!("revoked trust for {}", canonical.display()),
+                RevokeResult::NotTrusted => format!("{} was not trusted", canonical.display()),
             };
             if user_config_grants_trust(config_dir) {
                 message.push_str(

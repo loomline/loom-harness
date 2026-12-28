@@ -9,7 +9,8 @@ use std::io::{self, IsTerminal, Write};
 
 use crate::config::{
     Config, CredentialsFile, OnboardingProviderPreset, OnboardingState, ProbeOutcome,
-    apply_provider_selection_to_config, default_config_dir, probe_provider_connection,
+    apply_provider_selection_to_config, default_config_dir, parse_setup_context_window,
+    probe_provider_connection, validate_setup_base_url,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,31 +90,15 @@ pub async fn run_setup(args: &[String]) -> Result<(), SetupCliError> {
     };
     let preset = OnboardingProviderPreset::ALL[selection - 1];
 
-    let base_url = match preset {
-        OnboardingProviderPreset::CustomOpenAi => {
-            let input = prompt_line("Base URL (e.g. https://api.deepseek.com/v1): ")?;
-            let trimmed = input.trim();
-            if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-                return Err(SetupCliError::Failed(
-                    "base URL must start with http:// or https://".to_string(),
-                ));
-            }
-            Some(trimmed.to_string())
-        }
+    let base_url_prompt = match preset {
+        OnboardingProviderPreset::CustomOpenAi => "Base URL (e.g. https://api.deepseek.com/v1): ",
         OnboardingProviderPreset::Anthropic | OnboardingProviderPreset::OpenAi => {
-            let input = prompt_line("Base URL override (optional, Enter for default): ")?;
-            let trimmed = input.trim();
-            if trimmed.is_empty() {
-                None
-            } else if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-                return Err(SetupCliError::Failed(
-                    "base URL must start with http:// or https://".to_string(),
-                ));
-            } else {
-                Some(trimmed.to_string())
-            }
+            "Base URL override (optional, Enter for default): "
         }
     };
+    let base_url_input = prompt_line(base_url_prompt)?;
+    let base_url = validate_setup_base_url(preset, Some(&base_url_input))
+        .map_err(|error| SetupCliError::Failed(error.to_string()))?;
 
     let mut creds = CredentialsFile::load_from(&creds_path)
         .map_err(|error| SetupCliError::Failed(error.to_string()))?;
@@ -143,6 +128,9 @@ pub async fn run_setup(args: &[String]) -> Result<(), SetupCliError> {
             if !trimmed.is_empty() {
                 entered_key = Some(trimmed.clone());
                 effective_key = Some(trimmed);
+            } else if let Some(stored) = creds.api_key(preset.slug()) {
+                effective_key = Some(stored.to_string());
+                println!("Using existing API key from {}.", creds_path.display());
             } else if preset.requires_api_key() {
                 println!(
                     "No key entered; set {env_name} or run `loom setup` later before sending prompts."
@@ -161,19 +149,8 @@ pub async fn run_setup(args: &[String]) -> Result<(), SetupCliError> {
     let context_window = if preset == OnboardingProviderPreset::CustomOpenAi {
         let ctx_input =
             prompt_line("Context window override (tokens, optional; affects compaction): ")?;
-        if ctx_input.trim().is_empty() {
-            None
-        } else {
-            let parsed = ctx_input.trim().parse::<usize>().map_err(|_| {
-                SetupCliError::Failed("context window must be a positive integer".to_string())
-            })?;
-            if parsed == 0 {
-                return Err(SetupCliError::Failed(
-                    "context window must be greater than zero".to_string(),
-                ));
-            }
-            Some(parsed)
-        }
+        parse_setup_context_window(Some(&ctx_input))
+            .map_err(|error| SetupCliError::Failed(error.to_string()))?
     } else {
         None
     };

@@ -354,6 +354,10 @@ const SLASH_COMMAND_HELP: &[(&str, &str)] = &[
         "List, inspect, or reload skills",
     ),
     (
+        "/setup [status]",
+        "Configure provider credentials or inspect setup status",
+    ),
+    (
         "/trust [status|prompt|enable|disable]",
         "Inspect or change project trust",
     ),
@@ -384,6 +388,7 @@ pub fn usage() -> String {
     text.push_str("    loom --app-server [--workspace <dir>]\n");
     text.push_str("    loom ext <list|search|install|remove|update> ... [--workspace <dir>]\n");
     text.push_str("    loom agents <list|show|validate|enable|disable> ... [--workspace <dir>]\n");
+    text.push_str("    loom setup [--status]\n");
     text.push_str("    loom trust [status|add|revoke|list] [path]\n");
     text.push_str("    loom -h | --help\n");
     text.push_str("    loom -V | --version\n\n");

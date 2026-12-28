@@ -145,6 +145,17 @@ pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
                 readiness.is_ready(),
             )
         });
+    let welcome_ws = launch
+        .local_workspaces
+        .first()
+        .map(|local| local.workspace.clone());
+    let welcome_builder = loom_tui::WelcomeBuilder::new(move |info| {
+        let ctx = crate::frontend::welcome::WelcomeContext::from_session_info(
+            welcome_ws.as_deref(),
+            info,
+        );
+        crate::frontend::welcome::build_welcome_spec(&ctx)
+    });
     let mut options = RunOptions::new(SessionTarget::New { model: None })
         .with_theme_mode(settings.theme_mode)
         .with_notifications(settings.notifications)
@@ -153,6 +164,7 @@ pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
         .with_mouse(settings.mouse)
         .with_show_session_id(false)
         .with_welcome(crate::frontend::welcome::build_welcome_spec(&welcome_ctx))
+        .with_welcome_builder(welcome_builder)
         .with_tool_renderers(crate::frontend::tool_renderers::coding_tool_renderers())
         .with_item_renderers(crate::frontend::tool_renderers::coding_transcript_item_renderers());
     if welcome_ctx.provider_configured && !onboarding_state.is_onboarding_complete() {
@@ -165,7 +177,8 @@ pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
         crate::config::default_trust_store(None)
             .and_then(|store| store.get(&local.workspace).ok().flatten())
     });
-    let initial_commands = build_initial_commands(
+    let initial_commands = build_initial_commands_for_launch(
+        !launch.local_workspaces.is_empty(),
         welcome_ctx.provider_configured,
         onboarding_state.is_onboarding_complete(),
         welcome_ctx.project_trusted,
@@ -191,6 +204,30 @@ pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
         (Ok(()), Err(error)) => Err(error),
         (Ok(()), Ok(())) => Ok(()),
     }
+}
+
+/// Compute ordered slash commands queued when the TUI first opens.
+///
+/// Remote-only launches (`--connect` with no local workspaces) receive no
+/// local onboarding or trust commands.
+pub(crate) fn build_initial_commands_for_launch(
+    has_local_workspace: bool,
+    provider_configured: bool,
+    onboarding_complete: bool,
+    project_trusted: bool,
+    store_decision: Option<bool>,
+    has_untrusted_inventory: bool,
+) -> Vec<String> {
+    if !has_local_workspace {
+        return Vec::new();
+    }
+    build_initial_commands(
+        provider_configured,
+        onboarding_complete,
+        project_trusted,
+        store_decision,
+        has_untrusted_inventory,
+    )
 }
 
 /// Compute ordered slash commands queued when the TUI first opens.
@@ -291,6 +328,18 @@ mod tests {
         assert_eq!(
             super::build_initial_commands(false, false, false, Some(false), true),
             vec!["/setup".to_string()]
+        );
+    }
+
+    #[test]
+    fn remote_only_launch_skips_local_initial_commands() {
+        assert!(
+            super::build_initial_commands_for_launch(false, false, false, false, None, true)
+                .is_empty()
+        );
+        assert_eq!(
+            super::build_initial_commands_for_launch(true, false, false, false, None, true),
+            vec!["/setup".to_string(), "/trust prompt".to_string()]
         );
     }
 

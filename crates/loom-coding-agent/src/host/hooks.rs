@@ -26,7 +26,7 @@ use loom_runtime::{
 };
 
 use crate::budget::{BudgetMiddleware, BudgetUsageHook};
-use crate::builtin_policy::{BuiltinDisableSet, BuiltinKind};
+use crate::builtin_policy::BuiltinKind;
 use crate::compaction::CodingCompactionHandler;
 use crate::config::{Config, ResolvedModel};
 use crate::context_files::ContextPromptHook;
@@ -43,7 +43,6 @@ use super::rebuild::CodingRebuildHook;
 use super::state::{CodingHostState, CodingSessionSwitchHook, UserInputSlot};
 
 struct CodingHostToolPolicy {
-    disabled: BuiltinDisableSet,
     state: CodingHostState,
 }
 
@@ -53,7 +52,7 @@ impl ToolOverlayPolicy for CodingHostToolPolicy {
     }
 
     fn is_disabled(&self, name: &str) -> bool {
-        if self.disabled.is_tool(name) {
+        if self.state.disabled_builtins().is_tool(name) {
             return true;
         }
         if let Some(profile) = self.state.profile() {
@@ -449,7 +448,6 @@ pub(crate) fn build_runtime_hooks(
     hooks.tool_groups = groups;
     hooks = hooks.with_context_tools(loom_runtime::ContextToolsConfig::enabled());
     hooks.tool_policy = Arc::new(CodingHostToolPolicy {
-        disabled: disabled.clone(),
         state: state.clone(),
     });
     let assembler_config_dir = prompt_config_dir.clone();

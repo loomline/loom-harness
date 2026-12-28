@@ -759,3 +759,262 @@ fn headless_print_in_untrusted_workspace_stays_fail_closed_and_warns_only_on_std
         "untrusted skill leaked into /skills list: {skills_stdout}"
     );
 }
+
+#[tokio::test]
+async fn setup_command_fails_without_overwriting_malformed_credentials_file() {
+    let dir = tempdir().unwrap();
+    let config_dir = dir.path().join("cfg");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let creds_path = config_dir.join(CREDENTIALS_FILE_NAME);
+    let malformed = "not = [valid toml";
+    std::fs::write(&creds_path, malformed).unwrap();
+
+    let cfg = Config::default();
+    let catalog = build_catalog(&cfg);
+    let resolved = resolve_model_with_env(&cfg, &catalog, &|_| None).unwrap();
+    let options = SessionOptions::new()
+        .with_config_dir(&config_dir)
+        .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new()))
+        .with_allow_unconfigured_provider(true)
+        .without_extensions();
+    let mut session =
+        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
+            .unwrap();
+    session.set_extension_ui_broker(Some(Arc::new(ScriptedUiBroker::new(vec![]))));
+
+    let err = session.run_command_outcome("setup", "").await.unwrap_err();
+    assert!(err.message.contains("invalid credentials file"), "{err}");
+    assert_eq!(std::fs::read_to_string(&creds_path).unwrap(), malformed);
+    assert!(!config_dir.join("config.toml").exists());
+}
+
+#[tokio::test]
+async fn setup_command_rejects_invalid_base_url_and_context_window_without_mutating_config() {
+    let dir = tempdir().unwrap();
+    let config_dir = dir.path().join("cfg");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let config_path = config_dir.join("config.toml");
+    let original_cfg = "max_turns = 7\n";
+    std::fs::write(&config_path, original_cfg).unwrap();
+
+    let cfg = Config::default();
+    let catalog = build_catalog(&cfg);
+    let resolved = resolve_model_with_env(&cfg, &catalog, &|_| None).unwrap();
+    let options = SessionOptions::new()
+        .with_config_dir(&config_dir)
+        .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new()))
+        .with_allow_unconfigured_provider(true)
+        .without_extensions();
+    let mut session =
+        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
+            .unwrap();
+
+    let step1 = || ExtensionUiResponse {
+        action: ExtensionUiAction::Submitted,
+        values: [(
+            "provider".to_string(),
+            json!(OnboardingProviderPreset::CustomOpenAi.label()),
+        )]
+        .into_iter()
+        .collect(),
+    };
+
+    for (base_url, ctx_win) in [
+        ("", ""),
+        ("ftp://example.com/v1", ""),
+        ("https://example.com/v1", "0"),
+        ("https://example.com/v1", "not-a-number"),
+    ] {
+        let broker = Arc::new(ScriptedUiBroker::new(vec![
+            step1(),
+            ExtensionUiResponse {
+                action: ExtensionUiAction::Submitted,
+                values: [
+                    ("base_url".to_string(), json!(base_url)),
+                    ("context_window".to_string(), json!(ctx_win)),
+                    ("model".to_string(), json!("demo-model")),
+                ]
+                .into_iter()
+                .collect(),
+            },
+        ]));
+        session.set_extension_ui_broker(Some(broker));
+        assert!(
+            session.run_command_outcome("setup", "").await.is_err(),
+            "expected validation error for base_url={base_url:?}, ctx_win={ctx_win:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original_cfg);
+    }
+}
+
+#[tokio::test]
+async fn setup_command_blank_key_probes_using_existing_credentials_file_key() {
+    let dir = tempdir().unwrap();
+    let config_dir = dir.path().join("cfg");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut env = EnvGuard::new();
+    env.remove("ANTHROPIC_API_KEY");
+    env.remove("OPENAI_API_KEY");
+    env.remove(CUSTOM_API_KEY_ENV);
+    env.set("NO_PROXY", "127.0.0.1,localhost");
+    env.set("no_proxy", "127.0.0.1,localhost");
+
+    // Seed existing stored key in credentials.toml.
+    let mut creds = CredentialsFile::default();
+    creds.set_api_key("custom", "sk-existing-stored");
+    creds
+        .save_to(&config_dir.join(CREDENTIALS_FILE_NAME))
+        .unwrap();
+
+    let (stub_url, stub_handle) = spawn_ok_openai_stub(1).await;
+
+    let cfg = Config::default();
+    let catalog = build_catalog(&cfg);
+    let resolved = resolve_model_with_env(&cfg, &catalog, &|_| None).unwrap();
+    // Inject empty api_key_store to confirm fallback reads existing credentials.toml.
+    let options = SessionOptions::new()
+        .with_config_dir(&config_dir)
+        .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new()))
+        .with_allow_unconfigured_provider(true)
+        .without_extensions();
+    let mut session =
+        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
+            .unwrap();
+
+    let broker = Arc::new(ScriptedUiBroker::new(vec![
+        ExtensionUiResponse {
+            action: ExtensionUiAction::Submitted,
+            values: [(
+                "provider".to_string(),
+                json!(OnboardingProviderPreset::CustomOpenAi.label()),
+            )]
+            .into_iter()
+            .collect(),
+        },
+        ExtensionUiResponse {
+            action: ExtensionUiAction::Submitted,
+            values: [
+                ("base_url".to_string(), json!(stub_url)),
+                ("api_key".to_string(), json!("")),
+                ("model".to_string(), json!("existing-key-model")),
+            ]
+            .into_iter()
+            .collect(),
+        },
+    ]));
+    session.set_extension_ui_broker(Some(broker));
+    let outcome = session.run_command_outcome("setup", "").await.unwrap();
+    let _ = stub_handle.await;
+
+    assert!(
+        !outcome.output.contains("missing") && !outcome.output.contains("skipped"),
+        "expected probe to run using stored key, got: {}",
+        outcome.output
+    );
+    let saved_creds = CredentialsFile::load_from(&config_dir.join(CREDENTIALS_FILE_NAME)).unwrap();
+    assert_eq!(saved_creds.api_key("custom"), Some("sk-existing-stored"));
+}
+
+#[tokio::test]
+async fn setup_command_uses_injected_api_key_store_over_ambient_env() {
+    let dir = tempdir().unwrap();
+    let config_dir = dir.path().join("cfg");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut env = EnvGuard::new();
+    // Ambient env has ANTHROPIC_API_KEY, but injected store is empty.
+    env.set("ANTHROPIC_API_KEY", "sk-ambient-ignored");
+    env.remove("OPENAI_API_KEY");
+    env.remove(CUSTOM_API_KEY_ENV);
+
+    let cfg = Config::default();
+    let catalog = build_catalog(&cfg);
+    let resolved = resolve_model_with_env(&cfg, &catalog, &|_| None).unwrap();
+    let options = SessionOptions::new()
+        .with_config_dir(&config_dir)
+        .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new()))
+        .with_allow_unconfigured_provider(true)
+        .without_extensions();
+    let mut session =
+        CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
+            .unwrap();
+
+    let status = session.run_command("setup", "status").await.unwrap();
+    assert!(
+        status.contains("provider: missing"),
+        "injected empty api_key_store must ignore ambient env, got: {status}"
+    );
+}
+
+#[tokio::test]
+async fn setup_command_reports_when_provider_override_prevents_live_replacement() {
+    let dir = tempdir().unwrap();
+    let config_dir = dir.path().join("cfg");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut env = EnvGuard::new();
+    env.set("NO_PROXY", "127.0.0.1,localhost");
+    env.set("no_proxy", "127.0.0.1,localhost");
+
+    let (stub_url, stub_handle) = spawn_ok_openai_stub(1).await;
+
+    let cfg = Config::default();
+    let catalog = build_catalog(&cfg);
+    let resolved = resolve_model_with_env(&cfg, &catalog, &|_| None).unwrap();
+    let options = SessionOptions::new()
+        .with_config_dir(&config_dir)
+        .with_api_key_store(Arc::new(loom_providers::MemoryApiKeyStore::new()))
+        .without_extensions();
+    let mut session = CodingSession::new_with_provider_and_resolved_and_options(
+        ws,
+        cfg,
+        resolved,
+        Arc::new(loom_testing::ScriptedProvider::new(vec![])),
+        options,
+    )
+    .unwrap();
+
+    let broker = Arc::new(ScriptedUiBroker::new(vec![
+        ExtensionUiResponse {
+            action: ExtensionUiAction::Submitted,
+            values: [(
+                "provider".to_string(),
+                json!(OnboardingProviderPreset::CustomOpenAi.label()),
+            )]
+            .into_iter()
+            .collect(),
+        },
+        ExtensionUiResponse {
+            action: ExtensionUiAction::Submitted,
+            values: [
+                ("base_url".to_string(), json!(stub_url)),
+                ("api_key".to_string(), json!("sk-override-test")),
+                ("model".to_string(), json!("override-model")),
+            ]
+            .into_iter()
+            .collect(),
+        },
+    ]));
+    session.set_extension_ui_broker(Some(broker));
+    let outcome = session.run_command_outcome("setup", "").await.unwrap();
+    let _ = stub_handle.await;
+
+    assert!(
+        outcome.output.contains("explicit provider override"),
+        "expected override notice, got: {}",
+        outcome.output
+    );
+    assert_eq!(session.active_provider_name(), "scripted");
+}

@@ -100,6 +100,7 @@ impl AppState {
             SessionEvent::StateChanged { info } => {
                 self.info = info.clone();
                 self.context = info.context.clone();
+                self.refresh_welcome();
             }
             SessionEvent::TurnStart { turn_id, index } => {
                 self.active_turn = Some(ActiveTurn {
@@ -310,6 +311,7 @@ impl AppState {
                     self.info = snapshot.info.clone();
                     self.usage = snapshot.usage.clone();
                     self.context = snapshot.info.context.clone();
+                    self.refresh_welcome();
                     self.active_work = snapshot.active_work;
                     self.status = snapshot.status;
                     self.pause_reason = snapshot.pause_reason.clone();
@@ -654,6 +656,7 @@ impl AppState {
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
+        self.refresh_welcome();
         self.set_extension_states(&snapshot.extension_states);
         // Opening rebuilds every piece of session state from this snapshot,
         // so the cursor must describe exactly that snapshot.
@@ -778,6 +781,7 @@ impl AppState {
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
+        self.refresh_welcome();
         self.set_extension_states(&snapshot.extension_states);
         match self.cursor.as_mut() {
             Some(cursor) if cursor.session_id == snapshot.session_id => {
@@ -848,6 +852,7 @@ impl AppState {
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
+        self.refresh_welcome();
         self.set_extension_states(&snapshot.extension_states);
         match self.cursor.as_mut() {
             Some(cursor) if cursor.session_id == snapshot.session_id => {

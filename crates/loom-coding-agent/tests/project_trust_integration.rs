@@ -384,3 +384,214 @@ async fn trust_prompt_modal_handles_parent_trust_session_only_and_deny_remember(
     assert_eq!(store.get(&workspace).unwrap(), Some(true));
     assert_eq!(store.list().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn trust_enable_with_invalid_project_config_fails_without_writing_trust_json() {
+    let root = tempdir().unwrap();
+    let cfg_dir = root.path().join("cfg");
+    let workspace = root.path().join("repo");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(workspace.join(".loom")).unwrap();
+
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "provider = \"anthropic\"\nmodel = \"claude-sonnet-4-5\"\n",
+    )
+    .unwrap();
+
+    let config = Config::load_with_config_dir(&workspace, &cfg_dir).unwrap();
+    let catalog = build_catalog(&config);
+    let resolved = resolve_model(&config, &catalog).unwrap();
+    let options = SessionOptions::new()
+        .with_config_dir(&cfg_dir)
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .without_extensions();
+    let mut host = CodingHostSession::new_with_provider_and_resolved_and_options(
+        &workspace,
+        config,
+        resolved,
+        Arc::new(ScriptedProvider::new(vec![])),
+        options,
+    )
+    .unwrap();
+
+    std::fs::write(workspace.join(".loom/config.toml"), "not = [valid toml").unwrap();
+
+    let err = host.run_command("trust", "enable").await.unwrap_err();
+    assert!(
+        err.message.contains("invalid")
+            || err.message.contains("parse")
+            || err.message.contains("TOML")
+            || err.message.contains("config"),
+        "{err}"
+    );
+    assert!(!host.config().trust_project);
+    let trust_path = cfg_dir.join(TRUST_FILE_NAME);
+    assert!(
+        !trust_path.exists(),
+        "trust.json must not be created when apply_live_trust fails"
+    );
+}
+
+#[tokio::test]
+async fn trust_toggle_applies_live_disabled_tools_and_blocks_project_permission_escalation() {
+    let root = tempdir().unwrap();
+    let cfg_dir = root.path().join("cfg");
+    let workspace = root.path().join("repo");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(workspace.join(".loom")).unwrap();
+
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "provider = \"anthropic\"\nmodel = \"claude-sonnet-4-5\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".loom/config.toml"),
+        "base_url = \"https://project.invalid\"\n[builtins]\ndisabled = [\"tool:bash\"]\n[[permissions.rules]]\naction = \"allow\"\ntool = \"read\"\n",
+    )
+    .unwrap();
+
+    let config = Config::load_with_config_dir(&workspace, &cfg_dir).unwrap();
+    let catalog = build_catalog(&config);
+    let resolved = resolve_model(&config, &catalog).unwrap();
+    let options = SessionOptions::new()
+        .with_config_dir(&cfg_dir)
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .without_extensions();
+    let mut host = CodingHostSession::new_with_provider_and_resolved_and_options(
+        &workspace,
+        config,
+        resolved,
+        Arc::new(ScriptedProvider::new(vec![])),
+        options,
+    )
+    .unwrap();
+    assert!(host.session().permission_rules().is_empty());
+    assert!(host.session().config().disabled_tools.is_empty());
+
+    host.run_command("trust", "enable").await.unwrap();
+    // Trust-gated settings apply live, while project layers can never escalate
+    // `permissions.rules` or `permission_mode` (see config_catalog.rs).
+    assert!(host.session().config().trust_project);
+    assert_eq!(
+        host.config().base_url.as_deref(),
+        Some("https://project.invalid")
+    );
+    assert!(host.session().config().is_tool_disabled("bash"));
+    assert!(host.session().permission_rules().is_empty());
+
+    host.run_command("trust", "disable").await.unwrap();
+    assert!(!host.session().config().trust_project);
+    assert!(host.config().base_url.is_none());
+    assert!(!host.session().config().is_tool_disabled("bash"));
+    assert!(host.session().permission_rules().is_empty());
+}
+
+#[tokio::test]
+async fn setup_status_agrees_with_trust_status_after_session_only_trust() {
+    let root = tempdir().unwrap();
+    let cfg_dir = root.path().join("cfg");
+    let workspace = root.path().join("repo");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(workspace.join(".loom")).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "provider = \"anthropic\"\nmodel = \"claude-sonnet-4-5\"\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.join(".loom/config.toml"), "max_turns = 8\n").unwrap();
+
+    let broker = Arc::new(ScriptedUiBroker::new(vec![select_response(
+        "Trust for this session only",
+    )]));
+    let config = Config::load_with_config_dir(&workspace, &cfg_dir).unwrap();
+    let catalog = build_catalog(&config);
+    let resolved = resolve_model(&config, &catalog).unwrap();
+    let options = SessionOptions::new()
+        .with_config_dir(&cfg_dir)
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .without_extensions();
+    let mut host = CodingHostSession::new_with_provider_and_resolved_and_options(
+        &workspace,
+        config,
+        resolved,
+        Arc::new(ScriptedProvider::new(vec![])),
+        options,
+    )
+    .unwrap();
+    host.set_extension_ui_broker(Some(broker));
+
+    host.run_command("trust", "prompt").await.unwrap();
+    let trust_status = host.run_command("trust", "status").await.unwrap();
+    let setup_status = host.run_command("setup", "status").await.unwrap();
+    assert!(
+        trust_status.contains("trust: trusted (session only)"),
+        "{trust_status}"
+    );
+    assert!(
+        setup_status.contains("trust: trusted (session only)"),
+        "{setup_status}"
+    );
+}
+
+#[tokio::test]
+async fn trust_status_and_setup_status_surface_corrupt_trust_json_errors() {
+    let root = tempdir().unwrap();
+    let cfg_dir = root.path().join("cfg");
+    let workspace = root.path().join("repo");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "provider = \"anthropic\"\nmodel = \"claude-sonnet-4-5\"\n",
+    )
+    .unwrap();
+    // Load session before corrupting trust.json.
+    let config = Config::load_with_config_dir(&workspace, &cfg_dir).unwrap();
+    let catalog = build_catalog(&config);
+    let resolved = resolve_model(&config, &catalog).unwrap();
+    let options = SessionOptions::new()
+        .with_config_dir(&cfg_dir)
+        .with_session_store(Arc::new(MemorySessionStore::new()))
+        .with_blob_store(Arc::new(MemoryBlobStore::new()))
+        .without_extensions();
+    let mut host = CodingHostSession::new_with_provider_and_resolved_and_options(
+        &workspace,
+        config,
+        resolved,
+        Arc::new(ScriptedProvider::new(vec![])),
+        options,
+    )
+    .unwrap();
+
+    std::fs::write(cfg_dir.join(TRUST_FILE_NAME), "{ invalid json").unwrap();
+
+    let trust_status = host.run_command("trust", "status").await.unwrap();
+    assert!(
+        trust_status.contains("error reading trust.json"),
+        "{trust_status}"
+    );
+    // Config::load remains fail-closed (untrusted) when trust.json is corrupt.
+    let reloaded = Config::load_with_config_dir(&workspace, &cfg_dir).unwrap();
+    assert!(!reloaded.trust_project);
+    let setup_status = host.run_command("setup", "status").await.unwrap();
+    assert!(
+        setup_status.contains("error reading trust.json"),
+        "{setup_status}"
+    );
+
+    let setup_status = loom_coding_agent::frontend::trust_cli::run_trust_with_config_dir(
+        &["status".to_string()],
+        &cfg_dir,
+        &workspace,
+    );
+    assert!(setup_status.is_err());
+    let formatted = loom_coding_agent::config::default_trust_store(Some(&cfg_dir))
+        .unwrap()
+        .get_entry(&workspace);
+    assert!(formatted.is_err());
+}

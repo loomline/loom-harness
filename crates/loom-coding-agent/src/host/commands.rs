@@ -371,7 +371,9 @@ pub(crate) fn coding_command_specs(
             "init" => CommandSpec::handler(descriptor, Arc::new(InitCommandHandler)),
             "setup" => CommandSpec::handler(
                 descriptor,
-                Arc::new(super::setup_command::SetupCommandHandler),
+                Arc::new(super::setup_command::SetupCommandHandler::new(
+                    state.services().has_explicit_api_key_store(),
+                )),
             ),
             "trust" => CommandSpec::handler(
                 descriptor,

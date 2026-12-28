@@ -121,10 +121,11 @@ pub fn scan_project_trust_inventory(workspace: &Path) -> ProjectTrustInventory {
 
 /// Count non-hidden entries in `.agents/skills/` across `workspace` and
 /// ancestor directories up to the git repo root (when inside a repo) or
-/// filesystem root, strictly excluding `<home>/.agents/skills`.
+/// `workspace` itself (outside any git repo), strictly excluding
+/// `<home>/.agents/skills`.
 pub(crate) fn count_agents_skills_with_home(workspace: &Path, home: Option<&Path>) -> usize {
     let canonical_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let repo_root = detect_git_repo_root(&canonical_ws);
+    let boundary_root = detect_git_repo_root(&canonical_ws).unwrap_or_else(|| canonical_ws.clone());
     let excluded_home_skills = home.map(|home_dir| {
         let raw = home_dir.join(".agents").join("skills");
         let canon = std::fs::canonicalize(&raw).unwrap_or_else(|_| {
@@ -148,9 +149,7 @@ pub(crate) fn count_agents_skills_with_home(workspace: &Path, home: Option<&Path
                 total += count_dir_entries(&candidate);
             }
         }
-        if let Some(root) = repo_root.as_deref()
-            && ancestor == root
-        {
+        if ancestor == boundary_root.as_path() {
             break;
         }
     }
@@ -245,5 +244,17 @@ mod tests {
         let child = home.path().join("proj");
         std::fs::create_dir_all(child.join(".agents/skills/local")).unwrap();
         assert_eq!(count_agents_skills_with_home(&child, Some(home.path())), 1);
+    }
+
+    #[test]
+    fn outside_git_repo_does_not_count_ancestor_agents_skills_above_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("a/b/ws");
+        std::fs::create_dir_all(root.path().join(".agents/skills/outside-root")).unwrap();
+        std::fs::create_dir_all(root.path().join("a/.agents/skills/outside-a")).unwrap();
+        std::fs::create_dir_all(ws.join(".agents/skills/inside-ws")).unwrap();
+
+        let other_home = root.path().join("other-home");
+        assert_eq!(count_agents_skills_with_home(&ws, Some(&other_home)), 1);
     }
 }
