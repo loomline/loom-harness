@@ -350,6 +350,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         );
         empty_transcript_scene(transcript_area, state)
     };
+    state.welcome_image_placement = None;
     let welcome = if transcript_area.height > 0 && super::welcome::should_show_welcome(state) {
         state.welcome.as_ref().map(|spec| {
             let notice_reserve = if transcript.rows.is_empty() {
@@ -363,12 +364,14 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
                 transcript_area.width,
                 transcript_area.height.saturating_sub(notice_reserve as u16),
             );
-            let mut lines = super::welcome::compose_welcome(
+            let (mut lines, placement) = super::welcome::compose_welcome_with_image(
                 spec,
                 welcome_area,
                 theme,
                 super::welcome::env_allows_color(),
+                state.use_welcome_image,
             );
+            state.welcome_image_placement = placement;
             // Keep any startup resource warnings visible beneath the welcome block.
             if !transcript.rows.is_empty() && lines.len() < transcript_area.height as usize {
                 lines.push(Line::default());

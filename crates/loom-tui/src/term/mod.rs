@@ -1,12 +1,15 @@
 //! Terminal lifecycle management built on ratatui and crossterm.
 
 mod capability;
+mod image;
 mod inline;
 mod output;
 
 pub use capability::{
-    CapabilityProfile, Multiplexer, NotificationMethod, TerminalMode, preferred_mode,
+    CapabilityProfile, InlineImageProtocol, Multiplexer, NotificationMethod, TerminalMode,
+    preferred_mode,
 };
+pub use image::{encode_delete_image, encode_inline_image, format_image_placement};
 pub use output::{
     Capability, ControlOutcome, CursorVisibility, EmittedControl, MAX_CLIPBOARD_BYTES,
     MAX_NOTIFICATION_BODY_CHARS, MAX_NOTIFICATION_TITLE_CHARS, MAX_RAW_CONTROL_BYTES, RejectReason,
@@ -215,6 +218,7 @@ pub struct TerminalSession {
     state: ActiveFlag,
     mode: TerminalMode,
     inline: InlineRenderer,
+    last_welcome_image: Option<(u16, u16, u16, u16)>,
     width: u16,
     height: u16,
 }
@@ -292,6 +296,7 @@ impl TerminalSession {
             state: ActiveFlag { active: true },
             mode,
             inline: InlineRenderer::default(),
+            last_welcome_image: None,
             width: size.width,
             height: size.height,
         })
@@ -314,9 +319,41 @@ impl TerminalSession {
 
     /// Draw the application state in the current terminal mode.
     pub fn draw_state(&mut self, state: &mut AppState, theme: &Theme) -> Result<(), TuiError> {
+        let image_proto = self.output.profile().inline_images;
         match self.mode {
-            TerminalMode::Fullscreen => self.draw(|frame| render_frame(frame, state, theme)),
+            TerminalMode::Fullscreen => {
+                state.use_welcome_image = image_proto != InlineImageProtocol::None;
+                self.draw(|frame| render_frame(frame, state, theme))?;
+                let next_placement = if state.use_welcome_image {
+                    state.welcome_image_placement
+                } else {
+                    None
+                };
+                if next_placement != self.last_welcome_image {
+                    if let Some(delete_seq) = image::encode_delete_image(image_proto)
+                        && self.last_welcome_image.is_some()
+                    {
+                        let _ = self
+                            .output
+                            .frame(|w| w.write_all(delete_seq.as_bytes()).map_err(TuiError::from));
+                    }
+                    if let Some((x, y, cols, rows)) = next_placement
+                        && let Some(img) =
+                            state.welcome.as_ref().and_then(|w| w.logo_image.as_ref())
+                        && let Some(seq) =
+                            image::format_image_placement(image_proto, &img.png, x, y, cols, rows)
+                    {
+                        let _ = self
+                            .output
+                            .frame(|w| w.write_all(&seq).map_err(TuiError::from));
+                    }
+                    self.last_welcome_image = next_placement;
+                }
+                Ok(())
+            }
             TerminalMode::Inline => {
+                state.use_welcome_image = false;
+                state.welcome_image_placement = None;
                 let (width, height) = self.size()?;
                 self.width = width;
                 self.height = height;

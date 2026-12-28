@@ -66,6 +66,18 @@ pub enum NotificationMethod {
     Bel,
 }
 
+/// Inline raster image protocol supported by a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InlineImageProtocol {
+    /// No inline image protocol detected; fall back to half-block characters.
+    #[default]
+    None,
+    /// iTerm2 OSC 1337 inline image protocol (iTerm2).
+    Iterm2,
+    /// Kitty graphics APC protocol (Kitty, Ghostty, WezTerm).
+    Kitty,
+}
+
 /// Snapshot of terminal capabilities and environment facts.
 ///
 /// The struct is plain data so it is cheap to copy into the output arbiter
@@ -91,6 +103,9 @@ pub struct CapabilityProfile {
     pub mouse_reporting: bool,
     /// Focus event reporting mode.
     pub focus_reporting: bool,
+    /// Inline raster image protocol supported locally (never claimed over SSH
+    /// or unconfirmed multiplexers).
+    pub inline_images: InlineImageProtocol,
     /// Running inside an SSH session (`SSH_CONNECTION`, `SSH_CLIENT`, or
     /// `SSH_TTY`).
     pub ssh: bool,
@@ -180,6 +195,7 @@ impl CapabilityProfile {
         self.notify_bel = caps.notify_bel;
         self.mouse_reporting = caps.mouse_reporting;
         self.focus_reporting = caps.focus_reporting;
+        self.inline_images = caps.inline_images;
     }
 
     /// Whether the terminal is a known-good local fullscreen terminal.
@@ -279,6 +295,7 @@ struct FamilyCapabilities {
     notify_bel: bool,
     mouse_reporting: bool,
     focus_reporting: bool,
+    inline_images: InlineImageProtocol,
 }
 
 impl TerminalFamily {
@@ -293,6 +310,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                inline_images: InlineImageProtocol::Iterm2,
             },
             Self::Ghostty => FamilyCapabilities {
                 synchronized_output: true,
@@ -303,6 +321,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                inline_images: InlineImageProtocol::Kitty,
             },
             Self::Kitty => FamilyCapabilities {
                 synchronized_output: true,
@@ -314,6 +333,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                inline_images: InlineImageProtocol::Kitty,
             },
             Self::WezTerm => FamilyCapabilities {
                 synchronized_output: true,
@@ -324,6 +344,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                inline_images: InlineImageProtocol::Kitty,
             },
             Self::Alacritty => FamilyCapabilities {
                 synchronized_output: false,
@@ -334,6 +355,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                inline_images: InlineImageProtocol::None,
             },
             Self::WindowsTerminal => FamilyCapabilities {
                 synchronized_output: true,
@@ -344,6 +366,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                inline_images: InlineImageProtocol::None,
             },
             Self::VSCode => FamilyCapabilities {
                 synchronized_output: false,
@@ -354,6 +377,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                inline_images: InlineImageProtocol::None,
             },
             Self::Xterm => FamilyCapabilities {
                 synchronized_output: false,
@@ -364,6 +388,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: true,
+                inline_images: InlineImageProtocol::None,
             },
             Self::AppleTerminal => FamilyCapabilities {
                 synchronized_output: false,
@@ -374,6 +399,7 @@ impl TerminalFamily {
                 notify_bel: true,
                 mouse_reporting: true,
                 focus_reporting: false,
+                inline_images: InlineImageProtocol::None,
             },
         }
     }

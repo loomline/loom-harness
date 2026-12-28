@@ -33,19 +33,32 @@ pub(crate) fn should_show_welcome(state: &crate::app::AppState) -> bool {
 }
 
 /// Compose the welcome region lines fitted into `area`, vertically centered.
-pub(crate) fn compose_welcome(
+///
+/// When `use_image` is true and `spec.logo_image` is present in wide layout,
+/// reserves blank cells for the inline PNG and returns its absolute
+/// `(x, y, cols, rows)` placement for the terminal session to emit.
+pub(crate) type ImagePlacement = (u16, u16, u16, u16);
+type RelImagePlacement = (usize, usize, u16, u16);
+
+pub(crate) fn compose_welcome_with_image(
     spec: &WelcomeSpec,
     area: Rect,
     theme: &Theme,
     use_color: bool,
-) -> Vec<Line<'static>> {
+    use_image: bool,
+) -> (Vec<Line<'static>>, Option<ImagePlacement>) {
     if area.width == 0 || area.height == 0 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let width = area.width as usize;
     let height = area.height as usize;
 
-    let content = compose_welcome_block(spec, width, height, theme, use_color);
+    let (content, rel_placement) = if area.width >= WIDE_MIN_WIDTH && area.height >= WIDE_MIN_HEIGHT
+    {
+        build_wide_lines_with_image(spec, width, theme, use_color, use_image)
+    } else {
+        (build_compact_lines(spec, width, theme), None)
+    };
     let visible = if content.len() > height {
         content[..height].to_vec()
     } else {
@@ -57,7 +70,27 @@ pub(crate) fn compose_welcome(
         out.push(Line::default());
     }
     out.extend(visible);
-    out
+    let abs_placement = rel_placement.and_then(|(rx, ry, cols, rows)| {
+        let abs_y = area.y.saturating_add((top_pad + ry) as u16);
+        let abs_x = area.x.saturating_add(rx as u16);
+        if abs_y.saturating_add(rows) <= area.y.saturating_add(area.height) {
+            Some((abs_x, abs_y, cols, rows))
+        } else {
+            None
+        }
+    });
+    (out, abs_placement)
+}
+
+/// Compose the welcome region lines fitted into `area`, vertically centered.
+#[cfg(test)]
+pub(crate) fn compose_welcome(
+    spec: &WelcomeSpec,
+    area: Rect,
+    theme: &Theme,
+    use_color: bool,
+) -> Vec<Line<'static>> {
+    compose_welcome_with_image(spec, area, theme, use_color, false).0
 }
 
 /// Compose the welcome block without vertical centering padding (for inline mode).
@@ -135,12 +168,29 @@ fn build_wide_lines(
     theme: &Theme,
     use_color: bool,
 ) -> Vec<Line<'static>> {
+    build_wide_lines_with_image(spec, width, theme, use_color, false).0
+}
+
+fn build_wide_lines_with_image(
+    spec: &WelcomeSpec,
+    width: usize,
+    theme: &Theme,
+    use_color: bool,
+    use_image: bool,
+) -> (Vec<Line<'static>>, Option<RelImagePlacement>) {
     let content_width = width.saturating_sub(4).min(CARD_MAX_WIDTH);
     let left_pad = width.saturating_sub(content_width) / 2;
     let indent = " ".repeat(left_pad);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let logo_lines = render_logo_lines(spec, use_color);
+    let image_spec = use_image.then_some(spec.logo_image.as_ref()).flatten();
+    let logo_lines = if let Some(img) = image_spec {
+        vec![Line::from(Span::raw(" ".repeat(img.cols as usize))); img.rows as usize]
+    } else {
+        render_logo_lines(spec, use_color)
+    };
+    let mut placement: Option<(usize, usize, u16, u16)> =
+        image_spec.map(|img| (left_pad, 0, img.cols, img.rows));
 
     let title_text = sanitize_inline(&spec.title);
     let tagline_text = spec.tagline.as_deref().map(sanitize_inline);
@@ -180,8 +230,11 @@ fn build_wide_lines(
             spans.extend(logo_line.spans);
             lines.push(Line::from(spans));
         }
-        if !spec.logo_color.is_empty() || !spec.logo_plain.is_empty() {
+        if !spec.logo_color.is_empty() || !spec.logo_plain.is_empty() || image_spec.is_some() {
             lines.push(Line::default());
+        }
+        if let Some(p) = placement.as_mut() {
+            p.1 = 0;
         }
         lines.push(Line::from(vec![
             Span::raw(indent.clone()),
@@ -193,6 +246,9 @@ fn build_wide_lines(
                 Span::styled(truncate_with_ellipsis(&tag, content_width), theme.dim),
             ]));
         }
+    }
+    if logo_lines_empty_check(&lines) {
+        placement = None;
     }
 
     if !spec.card_lines.is_empty() && content_width >= 10 {
@@ -269,7 +325,11 @@ fn build_wide_lines(
         }
     }
 
-    lines
+    (lines, placement)
+}
+
+fn logo_lines_empty_check(lines: &[Line<'static>]) -> bool {
+    lines.is_empty()
 }
 
 fn render_logo_lines(spec: &WelcomeSpec, use_color: bool) -> Vec<Line<'static>> {

@@ -201,6 +201,10 @@ pub struct AppState {
     pub show_session_id: bool,
     /// Optional host-supplied empty-state welcome view and subtle brand label.
     pub welcome: Option<crate::welcome::WelcomeSpec>,
+    /// Whether the active terminal supports inline raster graphics in fullscreen.
+    pub(crate) use_welcome_image: bool,
+    /// Last composed absolute placement `(x, y, cols, rows)` for the welcome PNG.
+    pub(crate) welcome_image_placement: Option<(u16, u16, u16, u16)>,
     /// Last observed terminal focus state from focus reporting events.
     pub focus: FocusState,
     /// Notification settings used by the trigger/dedupe policy.
@@ -303,6 +307,8 @@ impl AppState {
             mouse_settings: MouseSettings::default(),
             show_session_id: true,
             welcome: None,
+            use_welcome_image: false,
+            welcome_image_placement: None,
             history_cursor: snapshot.history_cursor.clone(),
             history_loading: false,
             search_resume: None,

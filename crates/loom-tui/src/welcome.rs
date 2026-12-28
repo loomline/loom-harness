@@ -107,6 +107,25 @@ impl WelcomeShortcut {
     }
 }
 
+/// Host-supplied raster PNG logo rendered via Kitty/iTerm2 graphics protocols
+/// when supported, falling back to half-block characters otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WelcomeImage {
+    /// Raw RGBA/RGB PNG bytes.
+    pub png: Vec<u8>,
+    /// Target width in terminal columns.
+    pub cols: u16,
+    /// Target height in terminal rows.
+    pub rows: u16,
+}
+
+impl WelcomeImage {
+    /// Create a PNG logo descriptor sized to `cols × rows` terminal cells.
+    pub fn new(png: Vec<u8>, cols: u16, rows: u16) -> Self {
+        Self { png, cols, rows }
+    }
+}
+
 /// Host-supplied empty-state welcome view and subtle brand mark.
 ///
 /// The welcome view is displayed inside the transcript viewport only when the
@@ -115,6 +134,9 @@ impl WelcomeShortcut {
 /// conversation starts.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WelcomeSpec {
+    /// Optional high-resolution PNG logo used on terminals supporting Kitty or
+    /// iTerm2 inline graphics protocols.
+    pub logo_image: Option<WelcomeImage>,
     /// Optional rich color logo rows (used when terminal color is enabled).
     pub logo_color: Vec<Vec<WelcomeLogoSpan>>,
     /// Optional plain-text fallback logo rows (used under `NO_COLOR`).
@@ -146,6 +168,12 @@ impl WelcomeSpec {
             title: title.into(),
             ..Self::default()
         }
+    }
+
+    /// Set the optional PNG logo rendered via Kitty/iTerm2 inline graphics.
+    pub fn with_logo_image(mut self, image: WelcomeImage) -> Self {
+        self.logo_image = Some(image);
+        self
     }
 
     /// Set the rich color logo rows.

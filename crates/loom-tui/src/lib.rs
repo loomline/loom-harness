@@ -99,10 +99,11 @@ pub use slash::{
 };
 pub use term::{
     Capability, CapabilityProfile, ControlOutcome, CursorVisibility, EmittedControl,
-    MAX_CLIPBOARD_BYTES, MAX_NOTIFICATION_BODY_CHARS, MAX_NOTIFICATION_TITLE_CHARS,
-    MAX_RAW_CONTROL_BYTES, Multiplexer, NotificationMethod, RejectReason, SYNC_BEGIN, SYNC_END,
-    TerminalMode, TerminalOutput, TerminalSession, encode_base64, encode_osc52, preferred_mode,
-    sanitize_notification_text, synchronized_frame,
+    InlineImageProtocol, MAX_CLIPBOARD_BYTES, MAX_NOTIFICATION_BODY_CHARS,
+    MAX_NOTIFICATION_TITLE_CHARS, MAX_RAW_CONTROL_BYTES, Multiplexer, NotificationMethod,
+    RejectReason, SYNC_BEGIN, SYNC_END, TerminalMode, TerminalOutput, TerminalSession,
+    encode_base64, encode_delete_image, encode_inline_image, encode_osc52, format_image_placement,
+    preferred_mode, sanitize_notification_text, synchronized_frame,
 };
 pub use theme::{
     Background, OSC11_PROBE_TIMEOUT, Theme, ThemeMode, detect_background_from_env,
@@ -121,7 +122,9 @@ pub use view::{
     render_frame,
 };
 pub use vim::{VimMode, VimSettings, VimState, validate_vim_escape_sequence};
-pub use welcome::{WelcomeCardLine, WelcomeLogoSpan, WelcomeShortcut, WelcomeSpec, WelcomeTone};
+pub use welcome::{
+    WelcomeCardLine, WelcomeImage, WelcomeLogoSpan, WelcomeShortcut, WelcomeSpec, WelcomeTone,
+};
 pub use width::{
     display_width, sanitize_text, truncate_to_width, truncate_with_ellipsis, wrap_line, wrap_text,
 };
