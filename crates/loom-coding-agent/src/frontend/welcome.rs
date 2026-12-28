@@ -201,18 +201,20 @@ fn color_for_cell(cell: u8, col: usize, row: usize) -> Option<(u8, u8, u8)> {
         b'.' => None,
         b'b' => Some(bg),
         b'1' => {
-            let t = ((col as f32 + row as f32) / 14.0).clamp(0.0, 1.0);
+            let t = ((col as f32 * 0.7 + row as f32) / 17.0).clamp(0.0, 1.0);
             Some(lerp_rgb((0x38, 0xBD, 0xF8), (0x81, 0x8C, 0xF8), t))
         }
         b'2' => {
-            let t = ((col as f32 + row as f32) / 14.0).clamp(0.0, 1.0);
+            let t = ((col as f32 * 0.7 + row as f32) / 17.0).clamp(0.0, 1.0);
             let weave1 = lerp_rgb((0x38, 0xBD, 0xF8), (0x81, 0x8C, 0xF8), t);
             Some(lerp_rgb(bg, weave1, 0.85))
         }
-        b'W' => Some((0xFF, 0xFF, 0xFF)),
+        b'W' => Some(lerp_rgb(bg, (0xFF, 0xFF, 0xFF), 0.92)),
         b'G' => {
+            // SVG weave2 gradient runs from (208, 48) -> (48, 208): teal/cyan on
+            // the right transitioning to royal blue on the left.
             let t = ((col.saturating_sub(2)) as f32 / 7.0).clamp(0.0, 1.0);
-            Some(lerp_rgb((0x34, 0xD3, 0x99), (0x3B, 0x82, 0xF6), t))
+            Some(lerp_rgb((0x3A, 0x8C, 0xEC), (0x37, 0xAD, 0xC6), t))
         }
         _ => Some(bg),
     }
