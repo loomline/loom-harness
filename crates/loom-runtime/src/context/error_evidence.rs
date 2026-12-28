@@ -272,36 +272,37 @@ impl ErrorEvidenceStore {
 
         let mut trusted_lines = Vec::new();
         let mut untrusted_items: Vec<UntrustedDetail> = Vec::new();
+        let mut seen_untrusted_sources: HashSet<String> = HashSet::new();
 
-        {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut seen_untrusted_sources: HashSet<&str> = HashSet::new();
-            for entry in state.entries.iter().rev() {
-                if !entry.trusted_summary.is_empty() {
-                    trusted_lines.push(entry.trusted_summary.clone());
-                }
-                if let Some(detail) = &entry.untrusted_detail
-                    && seen_untrusted_sources.insert(detail.source.as_str())
-                {
-                    untrusted_items.push(detail.clone());
-                }
-            }
-        }
-
+        // Surface the current transcript's latest real tool error ahead of
+        // buffered prior-turn failures so default `max_items` cannot starve
+        // active tool error details behind an older `provider:unknown` entry.
         let origins = self
             .tool_origins
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some((meta_line, detail)) = latest_real_tool_error(messages, &origins, cfg) {
-            if !trusted_lines.iter().any(|existing| existing == &meta_line) {
-                trusted_lines.push(meta_line);
-            }
-            if !untrusted_items
-                .iter()
-                .any(|existing| existing.source == detail.source && existing.text == detail.text)
-            {
-                untrusted_items.push(detail);
+            trusted_lines.push(meta_line);
+            seen_untrusted_sources.insert(detail.source.clone());
+            untrusted_items.push(detail);
+        }
+
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in state.entries.iter().rev() {
+                if !entry.trusted_summary.is_empty()
+                    && !trusted_lines
+                        .iter()
+                        .any(|existing| existing == &entry.trusted_summary)
+                {
+                    trusted_lines.push(entry.trusted_summary.clone());
+                }
+                if let Some(detail) = &entry.untrusted_detail
+                    && seen_untrusted_sources.insert(detail.source.clone())
+                {
+                    untrusted_items.push(detail.clone());
+                }
             }
         }
 

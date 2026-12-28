@@ -349,9 +349,13 @@ async fn repl_mode_and_plan_commands() {
     let mut session =
         CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
 
-    assert_eq!(
-        handle_command(&mut session, "/mode").await.unwrap(),
-        CommandAction::Output("permission mode: default".to_string())
+    let CommandAction::Output(mode_out) = handle_command(&mut session, "/mode").await.unwrap()
+    else {
+        panic!("expected command output");
+    };
+    assert!(
+        mode_out.starts_with("permission mode: default\n"),
+        "{mode_out}"
     );
     let invalid_mode = handle_command(&mut session, "/mode bogus")
         .await
@@ -363,19 +367,28 @@ async fn repl_mode_and_plan_commands() {
         "{invalid_mode}"
     );
     assert_eq!(session.permission_mode(), &PermissionMode::new("default"));
-    assert_eq!(
-        handle_command(&mut session, "/mode accept-edits")
-            .await
-            .unwrap(),
-        CommandAction::Output("permission mode set to accept-edits".to_string())
+    let CommandAction::Output(mode_set_out) = handle_command(&mut session, "/mode accept-edits")
+        .await
+        .unwrap()
+    else {
+        panic!("expected command output");
+    };
+    assert!(
+        mode_set_out.starts_with("permission mode set to accept-edits\n"),
+        "{mode_set_out}"
     );
     assert_eq!(
         session.permission_mode(),
         &PermissionMode::new("accept-edits")
     );
-    assert_eq!(
-        handle_command(&mut session, "/mode").await.unwrap(),
-        CommandAction::Output("permission mode: accept-edits".to_string())
+    let CommandAction::Output(mode_after_out) =
+        handle_command(&mut session, "/mode").await.unwrap()
+    else {
+        panic!("expected command output");
+    };
+    assert!(
+        mode_after_out.starts_with("permission mode: accept-edits\n"),
+        "{mode_after_out}"
     );
 
     let plan_path = session.plan_path().display().to_string();
@@ -389,9 +402,13 @@ async fn repl_mode_and_plan_commands() {
         AgentEndReason::Completed
     );
     assert!(session.is_plan_mode());
-    assert_eq!(
-        handle_command(&mut session, "/mode").await.unwrap(),
-        CommandAction::Output("permission mode: accept-edits (plan mode active)".to_string())
+    let CommandAction::Output(mode_plan_out) = handle_command(&mut session, "/mode").await.unwrap()
+    else {
+        panic!("expected command output");
+    };
+    assert!(
+        mode_plan_out.starts_with("permission mode: accept-edits (plan mode active)\n"),
+        "{mode_plan_out}"
     );
 
     let session_plan_path = session.plan_path().to_path_buf();
@@ -406,7 +423,7 @@ async fn repl_mode_and_plan_commands() {
 
     let usage_text = usage();
     for needle in [
-        "/mode [name]",
+        "/mode [default|auto|turbo|request-review|dont-ask]",
         "/plan",
         "/thinking [level]",
         "/cost",
@@ -421,7 +438,7 @@ async fn repl_mode_and_plan_commands() {
     assert_eq!(
         handle_command(&mut session, "/bogus").await.unwrap(),
         CommandAction::Output(
-            "unknown command: /bogus; commands: /model /new /sessions /fork /compact /mode /thinking /cost /plan /mcp /init /ext /skills /quit; prompt templates are also available as /<name> [args]"
+            "unknown command: /bogus; commands: /model /new /sessions /rename /fork /tree /compact /continue /mode /thinking /attach /cost /plan /tasks /agents /board /artifacts /mcp /init /ext /extensions /reload-extensions /reload-resources /skills /setup /trust /quit; prompt templates are also available as /<name> [args]"
                 .to_string()
         )
     );

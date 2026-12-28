@@ -420,9 +420,16 @@ pub fn detect_provider_readiness(
 
     if let Some(model) = config.model.as_deref().map(str::trim)
         && !model.is_empty()
-        && let Some(inferred) = loom_runtime::infer_provider_from_id(model)
     {
-        return check_explicit_provider_readiness(config, &inferred, env, creds);
+        let catalog = super::build_catalog(config);
+        let runtime = config.runtime_config();
+        let (prefixed_provider, _) = loom_runtime::split_model_reference(&runtime, &catalog, model);
+        if let Some(inferred) = prefixed_provider
+            .or_else(|| catalog.get(model).map(|info| info.provider.clone()))
+            .or_else(|| loom_runtime::infer_provider_from_id(model))
+        {
+            return check_explicit_provider_readiness(config, &inferred, env, creds);
+        }
     }
 
     for candidate in ["anthropic", "openai"] {
@@ -909,6 +916,42 @@ mod tests {
             ProviderReadiness::Ready {
                 provider: "openai".to_string(),
                 source: CredentialSource::Env("OPENAI_API_KEY".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn detect_provider_readiness_resolves_model_from_configured_provider_catalog() {
+        let creds = CredentialsFile::default();
+        let mut cfg = Config {
+            provider: None,
+            model: Some("mock-model".to_string()),
+            ..Config::default()
+        };
+        cfg.providers.insert(
+            "mock".to_string(),
+            ProviderSettings {
+                kind: "openai-compatible".to_string(),
+                base_url: Some("http://127.0.0.1:8080".to_string()),
+                api_key_env: Some("TEST_API_KEY".to_string()),
+                models: vec![super::super::ProviderModelConfig {
+                    id: "mock-model".to_string(),
+                    ..Default::default()
+                }],
+                ..ProviderSettings::default()
+            },
+        );
+        let empty_env = |_: &str| None;
+        assert_eq!(
+            detect_provider_readiness(&cfg, &empty_env, &creds),
+            ProviderReadiness::Missing
+        );
+        let mock_env = |key: &str| (key == "TEST_API_KEY").then(|| "test-key".to_string());
+        assert_eq!(
+            detect_provider_readiness(&cfg, &mock_env, &creds),
+            ProviderReadiness::Ready {
+                provider: "mock".to_string(),
+                source: CredentialSource::Env("TEST_API_KEY".to_string())
             }
         );
     }

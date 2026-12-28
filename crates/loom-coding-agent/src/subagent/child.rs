@@ -102,6 +102,37 @@ pub(crate) struct HostChildRunner {
     worktree: bool,
 }
 
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn run_on_fresh_stack<F>(fut: F) -> Result<ChildRunResult, LoomError>
+where
+    F: std::future::Future<Output = Result<ChildRunResult, LoomError>> + Send + 'static,
+{
+    let handle = tokio::spawn(fut);
+    let mut guard = AbortOnDrop(Some(handle));
+    let joined = guard.0.as_mut().expect("join handle").await;
+    guard.0 = None;
+    match joined {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => Err(LoomError::new(
+            ErrorKind::Internal,
+            "subagent child task panicked",
+        )),
+        Err(error) => Err(LoomError::new(
+            ErrorKind::Internal,
+            format!("subagent child task aborted: {error}"),
+        )),
+    }
+}
+
 #[async_trait]
 impl ChildAgentRunner for HostChildRunner {
     async fn run_child(
@@ -110,9 +141,13 @@ impl ChildAgentRunner for HostChildRunner {
         cancel: CancellationToken,
         progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {
-        upgrade_host(&self.inner)?
-            .run_child_with_worktree_deferred(&spec, self.worktree, cancel, progress)
-            .await
+        let host = upgrade_host(&self.inner)?;
+        let worktree = self.worktree;
+        run_on_fresh_stack(async move {
+            host.run_child_with_worktree_deferred(&spec, worktree, cancel, progress)
+                .await
+        })
+        .await
     }
 
     async fn resume_child(
@@ -121,9 +156,12 @@ impl ChildAgentRunner for HostChildRunner {
         cancel: CancellationToken,
         progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {
-        upgrade_host(&self.inner)?
-            .resume_child_with_worktree_deferred(&spec, cancel, progress)
-            .await
+        let host = upgrade_host(&self.inner)?;
+        run_on_fresh_stack(async move {
+            host.resume_child_with_worktree_deferred(&spec, cancel, progress)
+                .await
+        })
+        .await
     }
 
     fn steer_child(&self, child_session_id: &str, input: &str) -> Result<bool, LoomError> {

@@ -547,14 +547,27 @@ impl PermissionPolicy for CodingPermissionPolicy {
             ChildWorktreeAccess::ConflictRunning { child_session_id } => {
                 return worktree_conflict_denial(child_session_id);
             }
-            ChildWorktreeAccess::Allowed { .. } => evaluate_protected_without_loom(
-                self.base.mode(),
-                self.base.rules(),
-                ws,
-                self.base.protected_paths(),
-                request,
-                false,
-            ),
+            ChildWorktreeAccess::Allowed { child_session_id } => {
+                let eval_root = ws.map(|root| {
+                    let wt_dir = crate::config::workspace_layout(root)
+                        .state_dir()
+                        .join("worktrees")
+                        .join(child_session_id);
+                    if wt_dir.starts_with(root) {
+                        root.to_path_buf()
+                    } else {
+                        wt_dir
+                    }
+                });
+                evaluate_protected_without_loom(
+                    self.base.mode(),
+                    self.base.rules(),
+                    eval_root.as_deref(),
+                    self.base.protected_paths(),
+                    request,
+                    false,
+                )
+            }
             ChildWorktreeAccess::NotOwned => self.base.evaluate(request),
         };
         apply_plan_overlay(
@@ -681,14 +694,27 @@ impl PermissionPolicy for CodingPermissionSnapshot {
             ChildWorktreeAccess::ConflictRunning { child_session_id } => {
                 return worktree_conflict_denial(child_session_id);
             }
-            ChildWorktreeAccess::Allowed { .. } => evaluate_protected_without_loom(
-                self.base.mode(),
-                self.base.rules(),
-                ws,
-                self.base.protected_paths(),
-                request,
-                true,
-            ),
+            ChildWorktreeAccess::Allowed { child_session_id } => {
+                let eval_root = ws.map(|root| {
+                    let wt_dir = crate::config::workspace_layout(root)
+                        .state_dir()
+                        .join("worktrees")
+                        .join(child_session_id);
+                    if wt_dir.starts_with(root) {
+                        root.to_path_buf()
+                    } else {
+                        wt_dir
+                    }
+                });
+                evaluate_protected_without_loom(
+                    self.base.mode(),
+                    self.base.rules(),
+                    eval_root.as_deref(),
+                    self.base.protected_paths(),
+                    request,
+                    true,
+                )
+            }
             ChildWorktreeAccess::NotOwned => self.base.evaluate(request),
         };
         let mut decision = apply_plan_overlay(

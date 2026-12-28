@@ -88,7 +88,7 @@ async fn multi_workspace_tabs_create_switch_close_and_quit() {
     pty.wait_for_screen("mock-model");
     pty.wait_until("two-tab bar with both connection labels", |screen| {
         let top = screen.lines().next().unwrap_or("");
-        top.contains(" @ . ") && top.contains(" @ ../ws-two ") && top.matches(" │ ").count() == 1
+        top.contains(" @ . ") && top.contains(" @ ws-two ") && top.matches(" │ ").count() == 1
     });
 
     // Submit in the first tab and wait for the mock answer.
@@ -102,7 +102,7 @@ async fn multi_workspace_tabs_create_switch_close_and_quit() {
         let top = screen.lines().next().unwrap_or("");
         top.matches(" │ ").count() == 2
             && top.contains(" @ . ")
-            && top.contains(" @ ../ws-two ")
+            && top.contains(" @ ws-two ")
             && !screen.contains("TAB_PROMPT_ANSWER")
     });
 

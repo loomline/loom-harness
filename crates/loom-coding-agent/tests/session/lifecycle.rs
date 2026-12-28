@@ -19,8 +19,7 @@ async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change
         FALLBACK_CONTEXT_WINDOW
     );
 
-    let path = workspace
-        .join(SESSIONS_SUBDIR)
+    let path = loom_coding_agent::session::sessions_dir(&workspace)
         .join(format!("{}.jsonl", session.session_id()));
     assert!(path.exists(), "expected session file at {}", path.display());
 
@@ -543,9 +542,8 @@ async fn new_session_creates_fresh_session_and_keeps_old() {
     );
 
     let old_id = session.session_id().to_string();
-    let old_path = workspace
-        .join(SESSIONS_SUBDIR)
-        .join(format!("{old_id}.jsonl"));
+    let old_path =
+        loom_coding_agent::session::sessions_dir(&workspace).join(format!("{old_id}.jsonl"));
     let old_contents = std::fs::read_to_string(&old_path).unwrap();
 
     let new_id = session.new_session().unwrap();
@@ -553,9 +551,8 @@ async fn new_session_creates_fresh_session_and_keeps_old() {
     assert_eq!(session.session_id(), new_id);
     assert_eq!(std::fs::read_to_string(&old_path).unwrap(), old_contents);
 
-    let new_path = workspace
-        .join(SESSIONS_SUBDIR)
-        .join(format!("{new_id}.jsonl"));
+    let new_path =
+        loom_coding_agent::session::sessions_dir(&workspace).join(format!("{new_id}.jsonl"));
     assert!(new_path.exists());
 
     assert!(session.project().unwrap().is_empty());

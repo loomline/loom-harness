@@ -6,8 +6,7 @@ use loom_coding_agent::config::{
     CompactionSettings, Config, FALLBACK_CONTEXT_WINDOW, ModelOverride,
 };
 use loom_coding_agent::session::{
-    CodingSession, ProviderSummarizer, SESSIONS_SUBDIR, build_system_prompt, render_transcript,
-    sessions_dir,
+    CodingSession, ProviderSummarizer, build_system_prompt, render_transcript, sessions_dir,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, LoomError, Message, ModelEvent,

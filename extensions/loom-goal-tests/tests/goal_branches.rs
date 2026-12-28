@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 use goal_support::{
     all_entries, assistant_text_with_usage, call_tool, command, context_messages, extension_inputs,
     goal, goal_config, goal_status, goal_tokens, message_text, path_entries, provider,
-    request_text, result_text, run_turn, session_with_config, usage, verification_records,
-    wait_goal, wait_status, wait_until, workspace,
+    request_text, result_text, resume_with_config, run_turn, session_with_config, usage,
+    verification_records, wait_goal, wait_status, wait_until, workspace,
 };
 use loom_coding_agent::session::CodingSession;
 use loom_core::{AgentEndReason, LoomError};
@@ -65,13 +65,12 @@ async fn active_goal_cold_resume_preserves_state_and_hydrates_request_context() 
     drop(session);
 
     let resumed_provider = provider();
-    let mut resumed = CodingSession::resume_with_provider(
+    let mut resumed = resume_with_config(
         &ws,
         goal_config(json!({})),
         &session_id,
         resumed_provider.clone(),
-    )
-    .unwrap();
+    );
     assert!(resumed.take_extension_errors().is_empty());
     let value = wait_goal(&resumed, |value| value["status"] == "active").await;
     assert_eq!(value["id"], goal_id);
@@ -117,13 +116,12 @@ async fn paused_goal_cold_resume_requires_explicit_resume() {
     drop(session);
 
     let resumed_provider = provider();
-    let mut resumed = CodingSession::resume_with_provider(
+    let mut resumed = resume_with_config(
         &ws,
         goal_config(json!({})),
         &session_id,
         resumed_provider.clone(),
-    )
-    .unwrap();
+    );
     assert!(resumed.take_extension_errors().is_empty());
     let value = wait_goal(&resumed, |value| value["status"] == "paused").await;
     assert_eq!(value["id"], goal_id);
@@ -170,13 +168,12 @@ async fn blocked_goal_cold_resume_resets_blocker_audit_on_explicit_resume() {
     drop(session);
 
     let resumed_provider = provider();
-    let mut resumed = CodingSession::resume_with_provider(
+    let mut resumed = resume_with_config(
         &ws,
         goal_config(json!({})),
         &session_id,
         resumed_provider.clone(),
-    )
-    .unwrap();
+    );
     assert!(resumed.take_extension_errors().is_empty());
     let value = wait_status(&resumed, "blocked").await;
     assert_eq!(value["id"], goal_id);
@@ -228,13 +225,12 @@ async fn budget_limited_goal_cold_resume_requires_budget_increase_then_resume() 
     drop(session);
 
     let resumed_provider = provider();
-    let mut resumed = CodingSession::resume_with_provider(
+    let mut resumed = resume_with_config(
         &ws,
         goal_config(json!({})),
         &session_id,
         resumed_provider.clone(),
-    )
-    .unwrap();
+    );
     assert!(resumed.take_extension_errors().is_empty());
     let value = wait_status(&resumed, "budget_limited").await;
     assert_eq!(value["id"], goal_id);
@@ -295,13 +291,12 @@ async fn usage_limited_and_complete_goals_have_correct_cold_resume_rules() {
     drop(session);
 
     let resumed_provider = provider();
-    let mut resumed = CodingSession::resume_with_provider(
+    let mut resumed = resume_with_config(
         &ws,
         goal_config(json!({})),
         &session_id,
         resumed_provider.clone(),
-    )
-    .unwrap();
+    );
     assert!(resumed.take_extension_errors().is_empty());
     let value = wait_status(&resumed, "usage_limited").await;
     assert_eq!(value["id"], goal_id);
@@ -335,13 +330,12 @@ async fn usage_limited_and_complete_goals_have_correct_cold_resume_rules() {
     drop(completed);
 
     let resumed_provider = provider();
-    let mut resumed = CodingSession::resume_with_provider(
+    let mut resumed = resume_with_config(
         &ws2,
         goal_config(json!({})),
         &session_id,
         resumed_provider.clone(),
-    )
-    .unwrap();
+    );
     assert!(resumed.take_extension_errors().is_empty());
     let value = wait_status(&resumed, "complete").await;
     assert_eq!(value["id"], completed_id);

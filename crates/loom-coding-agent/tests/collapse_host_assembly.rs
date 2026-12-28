@@ -703,27 +703,30 @@ async fn host_wrapper_commands_and_pending_approval_application_before_turn() {
         host.run_command("init", "").await.unwrap(),
         loom_coding_agent::commands::INIT_PROMPT
     );
-    assert_eq!(
-        host.run_command("mode", "").await.unwrap(),
-        "permission mode: default"
+    let mode_out = host.run_command("mode", "").await.unwrap();
+    assert!(
+        mode_out.starts_with("permission mode: default\n"),
+        "{mode_out}"
     );
     assert_eq!(
         host.run_command("plan", "on").await.unwrap(),
         "plan mode enabled"
     );
     assert!(host.state().plan().is_active());
-    assert_eq!(
-        host.run_command("mode", "").await.unwrap(),
-        "permission mode: default (plan mode active)"
+    let mode_plan_out = host.run_command("mode", "").await.unwrap();
+    assert!(
+        mode_plan_out.starts_with("permission mode: default (plan mode active)\n"),
+        "{mode_plan_out}"
     );
     assert_eq!(
         host.run_command("plan", "off").await.unwrap(),
         "plan mode disabled"
     );
     assert!(!host.state().plan().is_active());
-    assert_eq!(
-        host.run_command("mode", "bypass").await.unwrap(),
-        "permission mode set to bypass"
+    let mode_set_out = host.run_command("mode", "bypass").await.unwrap();
+    assert!(
+        mode_set_out.starts_with("permission mode set to bypass\n"),
+        "{mode_set_out}"
     );
 
     let rule = PermissionRule::new("bash", PermissionDecision::allow()).with_command("echo hi");

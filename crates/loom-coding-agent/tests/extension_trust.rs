@@ -423,7 +423,7 @@ async fn trusted_user_config_enables_project_provider_extension() {
     env.set("LOOM_CONFIG_DIR", &config);
     let workspace = dir.path().join("ws");
     write_file(
-        &home.join(".loom/config.toml"),
+        &config.join("config.toml"),
         r#"
 model = "lua-model"
 provider = "lua_mock"
@@ -471,7 +471,7 @@ async fn trusted_user_config_provider_extension_supports_model_switch() {
     env.set("LOOM_CONFIG_DIR", &config);
     let workspace = dir.path().join("ws");
     write_file(
-        &home.join(".loom/config.toml"),
+        &config.join("config.toml"),
         r#"
 model = "lua-model"
 provider = "lua_mock"

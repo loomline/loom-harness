@@ -82,6 +82,24 @@ pub fn session_with_config(
     CodingSession::new_with_options(workspace, config, provider, options).unwrap()
 }
 
+pub fn resume_with_config(
+    workspace: &Path,
+    config: Config,
+    session_id: &str,
+    provider: Arc<dyn ModelProvider>,
+) -> CodingSession {
+    let options = SessionOptions::new().with_config_dir(config_dir_for(workspace));
+    CodingSession::resume_with_provider_and_options(
+        workspace, config, session_id, provider, options,
+    )
+    .unwrap()
+}
+
+pub fn sessions_dir_for(workspace: &Path) -> PathBuf {
+    loom_coding_agent::config::project_state_dir(workspace, &config_dir_for(workspace))
+        .join("sessions")
+}
+
 pub fn session_with(workspace: &Path, provider: Arc<dyn ModelProvider>) -> CodingSession {
     session_with_config(workspace, base_config(), provider)
 }

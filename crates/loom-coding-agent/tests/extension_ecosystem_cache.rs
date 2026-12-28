@@ -64,7 +64,10 @@ loom.register_command{
 async fn cache_round_trip_persists_across_sessions_and_isolates_extensions() {
     let (_dir, workspace) = make_workspace();
     write_script(&workspace, "cache_ops.lua", CACHE_SCRIPT);
-    let root = workspace.join(".loom").join("cache").join("extensions");
+    let cache_root = loom_coding_agent::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("cache");
+    let root = cache_root.join("extensions");
     let ext_dir = root.join("cache_ops");
 
     let mut first = session_with_provider(&workspace, test_config(), empty_provider());
@@ -91,13 +94,7 @@ async fn cache_round_trip_persists_across_sessions_and_isolates_extensions() {
     assert!(escape.starts_with("false:"), "{escape}");
     assert!(escape.contains("path separators"), "{escape}");
     assert!(!root.join("x.json").exists());
-    assert!(
-        !workspace
-            .join(".loom")
-            .join("cache")
-            .join("x.json")
-            .exists()
-    );
+    assert!(!cache_root.join("x.json").exists());
     assert!(!ext_dir.join("x.json").exists());
     assert!(first.take_extension_errors().is_empty());
     drop(first);
@@ -171,7 +168,10 @@ loom.register_command{
         "from-alpha"
     );
     assert_eq!(iso.run_command("beta_get", "").await.unwrap(), "from-beta");
-    let iso_root = iso_workspace.join(".loom").join("cache").join("extensions");
+    let iso_root = loom_coding_agent::config::workspace_layout(&iso_workspace)
+        .state_dir()
+        .join("cache")
+        .join("extensions");
     assert!(iso_root.join("alpha").join("shared.json").is_file());
     assert!(iso_root.join("beta").join("shared.json").is_file());
     let alpha_value: serde_json::Value = serde_json::from_str(
@@ -232,7 +232,10 @@ loom.register_command{
         "{}",
         parts[3]
     );
-    let root = workspace.join(".loom").join("cache").join("extensions");
+    let root = loom_coding_agent::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("cache")
+        .join("extensions");
     assert!(
         !root.exists(),
         "denied cache writes must not create the root"

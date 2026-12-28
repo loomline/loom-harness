@@ -4,7 +4,7 @@ use loom_artifacts::BlobStore;
 use loom_coding_agent::artifacts::{FileBlobStore, sha256_hex};
 use loom_coding_agent::compaction::{CodingCompactionHandler, latest_relevant_usage};
 use loom_coding_agent::config::{CompactionSettings, Config, ModelOverride};
-use loom_coding_agent::session::{CodingSession, ProviderSummarizer, SESSIONS_SUBDIR};
+use loom_coding_agent::session::{CodingSession, ProviderSummarizer};
 use loom_compaction::CompactionHandler;
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, CompactionTrigger, ContentBlock, LoomError,
@@ -451,13 +451,15 @@ async fn output_budget_truncates_tool_output_and_stores_artifact() {
     let text = text_of(tool_message);
     assert!(text.contains("[output truncated:"), "{text}");
     assert!(text.contains("full output stored as artifact"), "{text}");
-    assert!(text.contains(".loom/blobs"), "{text}");
+    let blobs_dir = loom_coding_agent::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("blobs");
+    assert!(text.contains(&blobs_dir.display().to_string()), "{text}");
     assert!(
         !text.contains(&"0".repeat(200)),
         "budgeted transcript still contains the full output"
     );
 
-    let blobs_dir = workspace.join(".loom/blobs");
     let files: Vec<_> = std::fs::read_dir(&blobs_dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -495,11 +497,14 @@ async fn compaction_handler_records_first_kept_and_propagates_summarizer_error()
     let failing_provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Error(
         LoomError::provider("summarizer down"),
     )]]));
-    let failing_summarizer: Arc<dyn loom_session::Summarizer> = Arc::new(ProviderSummarizer::new(
-        failing_provider,
-        "test-model",
-        ModelParams::default(),
-    ));
+    let failing_summarizer: Arc<dyn loom_session::Summarizer> = Arc::new(
+        ProviderSummarizer::new(failing_provider, "test-model", ModelParams::default()).with_retry(
+            loom_core::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            },
+        ),
+    );
     let failing_handler = CodingCompactionHandler::new(
         store.clone(),
         id.clone(),
@@ -510,7 +515,16 @@ async fn compaction_handler_records_first_kept_and_propagates_summarizer_error()
         .compact(CompactionTrigger::Overflow { attempt: 1 })
         .await
         .unwrap_err();
-    assert_eq!(error, LoomError::provider("summarizer down"));
+    assert_eq!(error.kind, loom_core::ErrorKind::Upstream);
+    assert_eq!(error.message, "summarizer down");
+    assert!(error.retryable);
+    assert!(
+        error
+            .details
+            .as_ref()
+            .and_then(|d| d.get("compaction_error"))
+            .is_some()
+    );
     assert!(
         !store
             .load(&id)
@@ -797,5 +811,5 @@ async fn overflow_error_recovers_by_compacting_and_retrying() {
         ]
     );
     assert_eq!(session.session_id(), id);
-    assert!(workspace.join(SESSIONS_SUBDIR).is_dir());
+    assert!(loom_coding_agent::session::sessions_dir(&workspace).is_dir());
 }

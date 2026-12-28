@@ -223,7 +223,18 @@ async fn handshake_streaming_prompt_persistence_and_replay() {
         .await;
     let snapshot = &loaded["snapshot"];
     assert_eq!(snapshot["status"], "idle");
-    assert_eq!(snapshot["seq"], events.len() as u64);
+    let after_end: Vec<loom_protocol::SessionEventParams> = client
+        .inbox
+        .drain(..)
+        .map(|raw| serde_json::from_value(raw["params"].clone()).unwrap())
+        .collect();
+    assert!(
+        after_end
+            .iter()
+            .all(|params| matches!(params.event, SessionEvent::StateChanged { .. })),
+        "unexpected post-AgentEnd events: {after_end:?}"
+    );
+    assert_eq!(snapshot["seq"], (events.len() + after_end.len()) as u64);
     assert_eq!(snapshot["info"]["model"], "test-model");
     assert!(snapshot.get("active_turn").is_none_or(Value::is_null));
     assert_eq!(snapshot["pending_interactions"], json!([]));

@@ -44,10 +44,7 @@ fn make_workspace() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn session_path(workspace: &Path, session_id: &str) -> PathBuf {
-    workspace
-        .join(".loom")
-        .join("sessions")
-        .join(format!("{session_id}.jsonl"))
+    loom_coding_agent::session::sessions_dir(workspace).join(format!("{session_id}.jsonl"))
 }
 
 fn line_count(path: &Path) -> usize {

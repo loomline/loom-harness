@@ -302,6 +302,20 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
     ),
     entry(
         BuiltinKind::Command,
+        "setup",
+        true,
+        true,
+        "builtin provider onboarding and setup command",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "trust",
+        true,
+        true,
+        "builtin project trust command",
+    ),
+    entry(
+        BuiltinKind::Command,
         "mode",
         true,
         true,
@@ -449,10 +463,31 @@ pub const BUILTIN_POLICY: &[BuiltinPolicyEntry] = &[
     ),
     entry(
         BuiltinKind::Command,
+        "status",
+        true,
+        true,
+        "builtin session status command",
+    ),
+    entry(
+        BuiltinKind::Command,
         "attach",
         true,
         true,
         "builtin UI action: attach a file path",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "shell",
+        true,
+        true,
+        "builtin local shell command recorded in context",
+    ),
+    entry(
+        BuiltinKind::Command,
+        "shell-local",
+        true,
+        true,
+        "builtin local shell command not recorded in context",
     ),
     entry(
         BuiltinKind::Provider,

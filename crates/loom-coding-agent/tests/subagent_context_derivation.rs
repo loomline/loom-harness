@@ -214,16 +214,23 @@ async fn grandchild_derives_tools_permission_model_and_worktree_from_child() {
         Some(a_id.as_str())
     );
     let b_worktree = worktree_path(&b_metadata);
+    let a_worktrees_root = loom_coding_agent::config::workspace_layout(&a_worktree)
+        .state_dir()
+        .join("worktrees");
     assert!(
-        b_worktree.starts_with(&a_worktree),
-        "grandchild worktree {} must be created under child worktree {}",
+        b_worktree.starts_with(&a_worktrees_root),
+        "grandchild worktree {} must be created under child worktrees root {}",
         b_worktree.display(),
-        a_worktree.display()
+        a_worktrees_root.display()
     );
     assert_ne!(b_worktree, a_worktree);
     assert!(b_worktree.is_dir(), "{}", b_worktree.display());
     assert!(
-        !ws.join(".loom/worktrees").join(&b_id).exists(),
+        !loom_coding_agent::config::workspace_layout(&ws)
+            .state_dir()
+            .join("worktrees")
+            .join(&b_id)
+            .exists(),
         "grandchild worktree must not be created under root workspace"
     );
 
@@ -338,7 +345,15 @@ async fn cold_resumed_grandchild_rebuilds_pinned_parent_chain_context() {
         Some(a_id.as_str())
     );
     let b_worktree = worktree_path(&b_metadata);
-    assert!(b_worktree.starts_with(&a_worktree));
+    let a_worktrees_root = loom_coding_agent::config::workspace_layout(&a_worktree)
+        .state_dir()
+        .join("worktrees");
+    assert!(
+        b_worktree.starts_with(&a_worktrees_root),
+        "expected {} under {}",
+        b_worktree.display(),
+        a_worktrees_root.display()
+    );
     std::fs::write(b_worktree.join("pin.txt"), "pinned workspace").unwrap();
     drop(session);
 

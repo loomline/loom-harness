@@ -208,7 +208,7 @@ async fn repl_attachment_is_persisted_as_artifact_and_sent_as_base64() {
         other => panic!("expected media block, got {other:?}"),
     }
 
-    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(&workspace, ".loom"));
+    let store = FileBlobStore::for_layout(&loom_coding_agent::config::workspace_layout(&workspace));
     let session =
         loom_session::FileSessionStore::new(loom_coding_agent::session::sessions_dir(&workspace))
             .load(&session_id)
@@ -255,7 +255,7 @@ async fn attachment_to_text_only_model_fails_before_provider_without_retry() {
     )]]));
     let mut session =
         CodingSession::new_with_provider(&workspace, text_only_config(), provider.clone()).unwrap();
-    let store = FileBlobStore::for_layout(&WorkspaceLayout::new(&workspace, ".loom"));
+    let store = FileBlobStore::for_layout(&loom_coding_agent::config::workspace_layout(&workspace));
     let input = build_input("look @pixel.png", &workspace, &store).await;
 
     let cancel = CancellationToken::new();

@@ -30,7 +30,15 @@ impl RuntimeSession {
             }
             if let Some(info) = self
                 .catalog
-                .get_for_provider(&self.resolved.provider, &response_model)
+                .get_by_key(
+                    &self.resolved.info.effective_api(),
+                    Some(&self.resolved.provider),
+                    &response_model,
+                )
+                .or_else(|| {
+                    self.catalog
+                        .get_for_provider(&self.resolved.provider, &response_model)
+                })
                 .or_else(|| self.catalog.get(&response_model))
             {
                 let window = info.effective_capabilities().context_window;

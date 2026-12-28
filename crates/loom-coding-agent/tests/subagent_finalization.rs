@@ -98,7 +98,9 @@ fn git_repo() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn worktree_entries(workspace: &Path) -> Vec<PathBuf> {
-    let root = workspace.join(".loom").join("worktrees");
+    let root = loom_coding_agent::config::workspace_layout(workspace)
+        .state_dir()
+        .join("worktrees");
     let mut paths = Vec::new();
     if let Ok(entries) = std::fs::read_dir(root) {
         for entry in entries.flatten() {
@@ -566,12 +568,12 @@ async fn background_timeout_finalizer_deletes_failed_child_session() {
         1,
         "append-only parent record remains"
     );
+    let worktree = loom_coding_agent::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("worktrees")
+        .join(&child_id);
     assert!(
-        workspace
-            .join(".loom")
-            .join("worktrees")
-            .join(&child_id)
-            .is_dir(),
+        worktree.is_dir(),
         "timed-out worktree must survive until Kill"
     );
     session
@@ -579,14 +581,7 @@ async fn background_timeout_finalizer_deletes_failed_child_session() {
         .runtime()
         .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
         .unwrap();
-    assert!(
-        !workspace
-            .join(".loom")
-            .join("worktrees")
-            .join(&child_id)
-            .exists(),
-        "worktree must be cleaned on Kill"
-    );
+    assert!(!worktree.exists(), "worktree must be cleaned on Kill");
     let dropped = subagent_support::wait_until(TIMEOUT, || dropped.load(Ordering::SeqCst)).await;
     assert!(dropped, "timed-out child stream was not dropped");
 }
@@ -631,25 +626,17 @@ async fn foreground_timeout_finalizer_deletes_failed_child_session() {
         parent_records_for(&store, session.session_id(), &child_id),
         1
     );
-    assert!(
-        workspace
-            .join(".loom")
-            .join("worktrees")
-            .join(&child_id)
-            .is_dir()
-    );
+    let worktree = loom_coding_agent::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("worktrees")
+        .join(&child_id);
+    assert!(worktree.is_dir());
     session
         .subagent_host()
         .runtime()
         .stop_subtree_with_mode(&child_id, loom_subagent::StopMode::Kill)
         .unwrap();
-    assert!(
-        !workspace
-            .join(".loom")
-            .join("worktrees")
-            .join(&child_id)
-            .exists()
-    );
+    assert!(!worktree.exists());
     let dropped = subagent_support::wait_until(TIMEOUT, || dropped.load(Ordering::SeqCst)).await;
     assert!(dropped);
 }

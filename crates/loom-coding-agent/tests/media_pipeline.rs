@@ -296,7 +296,8 @@ async fn overflow_compaction_materializes_artifact_media_in_retried_request() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
-    let blob_store = FileBlobStore::for_layout(&WorkspaceLayout::new(&workspace, ".loom"));
+    let blob_store =
+        FileBlobStore::for_layout(&loom_coding_agent::config::workspace_layout(&workspace));
     let artifact = blob_store.put(b"kept-image".to_vec()).await.unwrap();
     let media_message = Message::new(Role::User, vec![artifact_media(artifact)]);
 

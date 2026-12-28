@@ -344,7 +344,10 @@ async fn worktree_survives_idle_and_interrupt_then_cleans_on_kill_with_diff() {
         .delegate_background(spec, "work", true, None)
         .await
         .unwrap();
-    let wt_path = ws.join(".loom/worktrees").join(&handle.child_session_id);
+    let wt_path = loom_coding_agent::config::workspace_layout(&ws)
+        .state_dir()
+        .join("worktrees")
+        .join(&handle.child_session_id);
     assert!(
         wait_until(TIMEOUT, || {
             host.runtime()
@@ -431,7 +434,11 @@ async fn parent_worktree_access_exempts_idle_blocks_running_and_keeps_git_protec
     )
     .with_child_worktree_hook(host.child_worktree_access_hook(&root_id));
 
-    let wt_file = format!(".loom/worktrees/{}/note.txt", handle.child_session_id);
+    let wt_dir = loom_coding_agent::config::workspace_layout(&ws)
+        .state_dir()
+        .join("worktrees")
+        .join(&handle.child_session_id);
+    let wt_file = wt_dir.join("note.txt").display().to_string();
     let write_req = PermissionRequest::new(
         "c1",
         "write",
@@ -452,7 +459,7 @@ async fn parent_worktree_access_exempts_idle_blocks_running_and_keeps_git_protec
     let git_req = PermissionRequest::new(
         "c2",
         "write",
-        json!({"path": format!(".loom/worktrees/{}/.git/HEAD", handle.child_session_id)}),
+        json!({"path": wt_dir.join(".git/HEAD").display().to_string()}),
         PermissionMode::new("accept-edits"),
         false,
     )

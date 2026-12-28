@@ -40,8 +40,8 @@ async fn delegate_worktree_isolates_writes_and_reports_diff() {
     assert!(!workspace.join("new.txt").exists());
 
     let child_id = child_session_id(&results[0].text);
-    let worktree_file = workspace
-        .join(".loom")
+    let worktree_file = loom_coding_agent::config::workspace_layout(&workspace)
+        .state_dir()
         .join("worktrees")
         .join(&child_id)
         .join("new.txt");
@@ -120,15 +120,18 @@ async fn delegate_worktree_handles_relative_workspace_path() {
     assert!(!results[0].is_error, "{}", results[0].text);
     assert!(results[0].text.contains("wrote"), "{}", results[0].text);
     let child_id = child_session_id(&results[0].text);
-    let worktree_file = workspace
-        .join(".loom")
+    let worktree_file = loom_coding_agent::config::workspace_layout(&workspace)
+        .state_dir()
         .join("worktrees")
         .join(&child_id)
         .join("new.txt");
     assert!(worktree_file.exists(), "{}", worktree_file.display());
     assert_eq!(std::fs::read_to_string(&worktree_file).unwrap(), "hi");
     assert!(runtime_worktree_registered(&workspace, &child_id));
-    let expected_worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    let expected_worktree = loom_coding_agent::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("worktrees")
+        .join(&child_id);
     let expected_canonical = std::fs::canonicalize(&expected_worktree).unwrap();
     let registered = worktree_list_paths(&workspace);
     assert!(

@@ -191,21 +191,36 @@ async fn command_methods_match_repl_resolution_over_app_server() {
             json!({"session_id": session_id, "name": "mode", "arguments": ""}),
         )
         .await;
-    assert_eq!(mode_result["output"], "permission mode: bypass");
+    assert!(
+        mode_result["output"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("permission mode: bypass\n")),
+        "{mode_result}"
+    );
     let mode_result = client
         .call(
             "command/run",
             json!({"session_id": session_id, "name": "mode", "arguments": "accept-edits"}),
         )
         .await;
-    assert_eq!(mode_result["output"], "permission mode set to accept-edits");
+    assert!(
+        mode_result["output"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("permission mode set to accept-edits\n")),
+        "{mode_result}"
+    );
     let mode_result = client
         .call(
             "command/run",
             json!({"session_id": session_id, "name": "mode", "arguments": "  "}),
         )
         .await;
-    assert_eq!(mode_result["output"], "permission mode: accept-edits");
+    assert!(
+        mode_result["output"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("permission mode: accept-edits\n")),
+        "{mode_result}"
+    );
     let invalid_mode = client
         .call_err(
             "command/run",
@@ -248,9 +263,11 @@ async fn command_methods_match_repl_resolution_over_app_server() {
             json!({"session_id": session_id, "name": "mode", "arguments": ""}),
         )
         .await;
-    assert_eq!(
-        mode_result["output"],
-        "permission mode: accept-edits (plan mode active)"
+    assert!(
+        mode_result["output"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("permission mode: accept-edits (plan mode active)\n")),
+        "{mode_result}"
     );
     std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
     std::fs::write(&plan_path, "# Plan\n- step\n").unwrap();

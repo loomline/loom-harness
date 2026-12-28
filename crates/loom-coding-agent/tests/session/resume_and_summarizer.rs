@@ -225,7 +225,12 @@ async fn provider_summarizer_sends_transcript_and_collects_text() {
 
 fn summarizer_with(responses: Vec<Vec<ModelEvent>>) -> ProviderSummarizer {
     let provider = Arc::new(ScriptedProvider::new(responses));
-    ProviderSummarizer::new(provider, "test-model", ModelParams::default())
+    ProviderSummarizer::new(provider, "test-model", ModelParams::default()).with_retry(
+        loom_core::RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        },
+    )
 }
 
 #[tokio::test]
@@ -235,16 +240,29 @@ async fn provider_summarizer_errors() {
         .summarize(&[Message::user("hi")])
         .await
         .unwrap_err();
-    assert_eq!(err, LoomError::provider("boom"));
+    assert_eq!(err.kind, loom_core::ErrorKind::Upstream);
+    assert_eq!(err.message, "boom");
+    assert!(err.retryable);
+    assert!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("compaction_error"))
+            .is_some()
+    );
 
     let summarizer = summarizer_with(vec![vec![]]);
     let err = summarizer
         .summarize(&[Message::user("hi")])
         .await
         .unwrap_err();
-    assert_eq!(
-        err,
-        LoomError::provider("summarizer stream ended without a message")
+    assert_eq!(err.kind, loom_core::ErrorKind::Upstream);
+    assert_eq!(err.message, "summarizer stream ended without a message");
+    assert!(err.retryable);
+    assert!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("compaction_error"))
+            .is_some()
     );
 
     let summarizer = summarizer_with(vec![assistant_text("   ")]);
@@ -252,7 +270,15 @@ async fn provider_summarizer_errors() {
         .summarize(&[Message::user("hi")])
         .await
         .unwrap_err();
-    assert_eq!(err, LoomError::provider("summarizer returned no text"));
+    assert_eq!(err.kind, loom_core::ErrorKind::Upstream);
+    assert_eq!(err.message, "summarizer returned no text");
+    assert!(!err.retryable);
+    assert!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("compaction_error"))
+            .is_some()
+    );
 }
 
 #[tokio::test]

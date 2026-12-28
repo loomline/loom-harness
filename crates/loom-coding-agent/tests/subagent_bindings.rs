@@ -19,7 +19,6 @@ use loom_core::{
     AgentEndReason, CancellationToken, ContentBlock, HookRegistry, MediaKind, MediaSource, Message,
     ModelEvent, ModelParams, ModelProvider, PermissionMode, Role, StopReason, Toolkit, Usage,
 };
-use loom_layout::WorkspaceLayout;
 use loom_resources::ResourceSet;
 use loom_session::{EntryKind, FileSessionStore, SessionStore};
 use loom_subagent::{ChildRunSpec, ChildSessionMode, ChildSessionSpec, SubagentDefinition};
@@ -337,7 +336,9 @@ async fn child_output_budget_stores_artifacts_in_child_workspace() {
     let child_worktree = worktree_path(&child_metadata(&load_entries(&store, &child_id)).unwrap());
     let results = child_tool_text(&store, &child_id);
     assert!(results.contains("[output truncated:"), "{results}");
-    let child_blobs = child_worktree.join(".loom/blobs");
+    let child_blobs = loom_coding_agent::config::workspace_layout(&child_worktree)
+        .state_dir()
+        .join("blobs");
     assert!(
         results.contains(&child_blobs.display().to_string()),
         "artifact note must point at child worktree blobs: {results}"
@@ -348,7 +349,10 @@ async fn child_output_budget_stores_artifacts_in_child_workspace() {
         .collect();
     assert_eq!(files.len(), 1, "{files:?}");
     assert!(
-        !ws.join(".loom/blobs").exists(),
+        !loom_coding_agent::config::workspace_layout(&ws)
+            .state_dir()
+            .join("blobs")
+            .exists(),
         "parent blob store must not receive child artifacts"
     );
 }
@@ -527,7 +531,9 @@ async fn child_artifact_media_resolves_from_child_workspace_blob_store() {
     let handle = host.spawn_child_with_worktree(spec, true).await.unwrap();
     let child_id = handle.child_session_id;
     let child_worktree = worktree_path(&child_metadata(&load_entries(&store, &child_id)).unwrap());
-    let blob_store = FileBlobStore::for_layout(&WorkspaceLayout::new(&child_worktree, ".loom"));
+    let blob_store = FileBlobStore::for_layout(&loom_coding_agent::config::workspace_layout(
+        &child_worktree,
+    ));
     let artifact = blob_store.put(b"child-image-bytes".to_vec()).await.unwrap();
     store
         .append(

@@ -136,7 +136,9 @@ fn git_repo() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn worktree_entries(workspace: &Path) -> Vec<PathBuf> {
-    let root = workspace.join(".loom").join("worktrees");
+    let root = loom_coding_agent::config::workspace_layout(workspace)
+        .state_dir()
+        .join("worktrees");
     let mut paths = Vec::new();
     if let Ok(entries) = std::fs::read_dir(root) {
         for entry in entries.flatten() {
@@ -329,7 +331,10 @@ async fn worktree_diff_summary_does_not_mutate_real_index() {
     assert_eq!(results.len(), 1);
     assert!(!results[0].1, "{}", results[0].0);
     let child_id = child_session_id(&results[0].0);
-    let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    let worktree = loom_coding_agent::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("worktrees")
+        .join(&child_id);
     assert!(worktree.exists(), "worktree must survive Idle");
     let status = git(&worktree, &["status", "--porcelain"]);
     assert_eq!(status, "?? new.txt\n", "{status}");
@@ -378,7 +383,10 @@ async fn clean_on_success_removes_worktree_and_keeps_diff_summary() {
     assert!(!results[0].1, "{}", results[0].0);
     assert!(results[0].0.contains("wrote"), "{}", results[0].0);
     let child_id = child_session_id(&results[0].0);
-    let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    let worktree = loom_coding_agent::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("worktrees")
+        .join(&child_id);
     assert!(worktree.is_dir(), "worktree survives Idle");
     assert!(runtime_worktree_registered(&workspace, &child_id));
     session
@@ -503,7 +511,10 @@ async fn background_timeout_removes_worktree_when_cleanup_is_clean() {
     let (_dir, workspace, child_id, text, session) =
         background_timeout_outcome(WorktreeCleanup::Clean).await;
     assert!(text.contains("timed out"), "{text}");
-    let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    let worktree = loom_coding_agent::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("worktrees")
+        .join(&child_id);
     assert!(worktree.is_dir(), "worktree survives TimedOut until Kill");
     session
         .subagent_host()
@@ -524,7 +535,10 @@ async fn background_timeout_keeps_worktree_when_cleanup_is_clean_on_success() {
     let (_dir, workspace, child_id, text, _session) =
         background_timeout_outcome(WorktreeCleanup::CleanOnSuccess).await;
     assert!(text.contains("timed out"), "{text}");
-    let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    let worktree = loom_coding_agent::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("worktrees")
+        .join(&child_id);
     assert!(worktree.is_dir(), "{}", worktree.display());
     assert!(runtime_worktree_registered(&workspace, &child_id));
 }
@@ -742,7 +756,10 @@ async fn background_store_error_finalizes_worktree_and_notifies() {
             other => panic!("expected notification, got {other:?}"),
         };
         assert!(text.contains("injected child run append failure"), "{text}");
-        let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+        let worktree = loom_coding_agent::config::workspace_layout(&workspace)
+            .state_dir()
+            .join("worktrees")
+            .join(&child_id);
         assert!(worktree.is_dir(), "worktree survives Failed until Kill");
         assert!(runtime_worktree_registered(&workspace, &child_id));
         if !keep {
@@ -825,7 +842,10 @@ async fn cleanup_failure_warning_is_attached_to_run_error() {
         .with_depth(1);
     let handle = host.spawn_child_with_worktree(spec, true).await.unwrap();
     let child_id = handle.child_session_id;
-    let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    let worktree = loom_coding_agent::config::workspace_layout(&workspace)
+        .state_dir()
+        .join("worktrees")
+        .join(&child_id);
     assert!(worktree.is_dir(), "{}", worktree.display());
     let lock = Command::new("git")
         .arg("-C")

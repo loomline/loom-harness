@@ -3,8 +3,8 @@ mod goal_support;
 use goal_support::{
     GoalProvider, all_entries, assert_provenance, assistant_text_with_usage, call_tool, command,
     context_messages, extension_inputs, goal, goal_config, goal_status, goal_tokens, message_text,
-    provider, request_text, result_text, session_with_config, usage, verification_records,
-    wait_goal, wait_status, wait_until, workspace,
+    provider, request_text, result_text, resume_with_config, session_with_config, sessions_dir_for,
+    usage, verification_records, wait_goal, wait_status, wait_until, workspace,
 };
 use loom_coding_agent::config::Config;
 use loom_coding_agent::session::CodingSession;
@@ -370,7 +370,7 @@ async fn clear_cancels_in_flight_verifier_and_resume_marks_interrupted_started_r
     assert_eq!(started[0]["status"], "started");
     // Snapshot the log while the verifier is in flight, as if the process
     // crashed before cancellation was persisted, then drop the live session.
-    let sessions = loom_coding_agent::session::sessions_dir(&ws2);
+    let sessions = sessions_dir_for(&ws2);
     let crashed_id = "interrupted-verify-copy";
     std::fs::copy(
         sessions.join(format!("{session_id}.jsonl")),
@@ -381,13 +381,12 @@ async fn clear_cancels_in_flight_verifier_and_resume_marks_interrupted_started_r
     wait_until(|| dropped2.load(std::sync::atomic::Ordering::SeqCst)).await;
 
     let resumed_provider = provider();
-    let resumed = CodingSession::resume_with_provider(
+    let resumed = resume_with_config(
         &ws2,
         goal_config(json!({})),
         crashed_id,
         resumed_provider.clone(),
-    )
-    .unwrap();
+    );
     wait_until(|| verification_records(&resumed).len() == 2).await;
     let records = verification_records(&resumed);
     assert_eq!(records[0]["status"], "started");

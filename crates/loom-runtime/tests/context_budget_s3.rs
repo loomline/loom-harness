@@ -397,22 +397,11 @@ async fn unattempted_compaction_guard_prevents_double_compaction_loop() {
         .await
         .unwrap();
     assert_eq!(reason, AgentEndReason::Completed);
-    // Must skip proactive compaction because compaction was already recorded
-    // without an assistant reply yet.
-    assert!(events.iter().any(|event| matches!(
-        event,
-        AgentEvent::CompactionEnd {
-            trigger: CompactionTrigger::Threshold { .. },
-            outcome: CompactionOutcome::Skipped,
-            ..
-        }
-    )));
+    // Must skip proactive compaction silently via `should_compact_threshold`
+    // because compaction was already recorded without an assistant reply yet.
     assert!(!events.iter().any(|event| matches!(
         event,
-        AgentEvent::CompactionEnd {
-            outcome: CompactionOutcome::Compacted,
-            ..
-        }
+        AgentEvent::CompactionStart { .. } | AgentEvent::CompactionEnd { .. }
     )));
 }
 
