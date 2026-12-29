@@ -648,24 +648,13 @@ impl TransportInner {
         self.transport_cancel.child_token()
     }
 
-    pub(super) fn resolve_nested_tool_caller(&self, call_id: Option<&str>) -> Option<String> {
+    pub(super) fn resolve_nested_tool_caller(
+        &self,
+        call_id: Option<&str>,
+        session_id: &str,
+    ) -> Option<String> {
         let scopes = self.lock_scopes();
-        if let Some(id) = call_id
-            && let Some((_, host_id, session_id, _)) = scopes.tool_call_depths.get(id)
-        {
-            let prefix = format!("{host_id}:");
-            return scopes
-                .tool_call_depths
-                .values()
-                .filter(|(_, h, s, _)| s == session_id && (h == host_id || h.starts_with(&prefix)))
-                .max_by_key(|(_, _, _, depth)| *depth)
-                .map(|(_, h, _, _)| h.clone());
-        }
-        scopes
-            .tool_call_depths
-            .values()
-            .max_by_key(|(_, _, _, depth)| *depth)
-            .map(|(_, h, _, _)| h.clone())
+        resolve_nested_tool_caller_in_map(&scopes.tool_call_depths, call_id, session_id)
     }
 
     pub(super) async fn send_value(&self, value: &Value) -> Result<(), LoomError> {
@@ -901,5 +890,88 @@ impl TransportInner {
                 Err(LoomError::cancel().with_details(json!({ "method": method })))
             }
         }
+    }
+}
+
+fn resolve_nested_tool_caller_in_map(
+    tool_call_depths: &HashMap<String, (u64, String, String, usize)>,
+    call_id: Option<&str>,
+    session_id: &str,
+) -> Option<String> {
+    if let Some(id) = call_id {
+        if let Some((_, host_id, entry_session, _)) = tool_call_depths.get(id)
+            && entry_session == session_id
+        {
+            let prefix = format!("{host_id}:");
+            return tool_call_depths
+                .values()
+                .filter(|(_, h, s, _)| s == session_id && (h == host_id || h.starts_with(&prefix)))
+                .max_by_key(|(_, _, _, depth)| *depth)
+                .map(|(_, h, _, _)| h.clone());
+        }
+        let prefix = format!("{id}:");
+        if let Some(matched) = tool_call_depths
+            .values()
+            .filter(|(_, h, s, _)| s == session_id && (h == id || h.starts_with(&prefix)))
+            .max_by_key(|(_, _, _, depth)| *depth)
+            .map(|(_, h, _, _)| h.clone())
+        {
+            return Some(matched);
+        }
+    }
+    tool_call_depths
+        .values()
+        .filter(|(_, _, s, _)| s == session_id)
+        .max_by_key(|(_, _, _, depth)| *depth)
+        .map(|(_, h, _, _)| h.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_nested_tool_caller_isolates_sessions_on_fallback_and_spoofed_ids() {
+        let mut depths = HashMap::new();
+        depths.insert(
+            "a-1".to_string(),
+            (1, "a".to_string(), "sess-a".to_string(), 0),
+        );
+        depths.insert(
+            "b:nested-1-2".to_string(),
+            (2, "b:nested-1".to_string(), "sess-b".to_string(), 1),
+        );
+
+        // Omitted, unknown, or cross-session call_id never leaks Session B's deeper entry.
+        assert_eq!(
+            resolve_nested_tool_caller_in_map(&depths, None, "sess-a").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            resolve_nested_tool_caller_in_map(&depths, Some("unknown"), "sess-a").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            resolve_nested_tool_caller_in_map(&depths, Some("b:nested-1-2"), "sess-a").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            resolve_nested_tool_caller_in_map(&depths, None, "sess-empty"),
+            None
+        );
+
+        // Same-session wire and raw host ancestor IDs both resolve to the deepest descendant.
+        depths.insert(
+            "a:nested-1-3".to_string(),
+            (3, "a:nested-1".to_string(), "sess-a".to_string(), 1),
+        );
+        assert_eq!(
+            resolve_nested_tool_caller_in_map(&depths, Some("a-1"), "sess-a").as_deref(),
+            Some("a:nested-1")
+        );
+        assert_eq!(
+            resolve_nested_tool_caller_in_map(&depths, Some("a"), "sess-a").as_deref(),
+            Some("a:nested-1")
+        );
     }
 }

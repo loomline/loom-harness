@@ -175,7 +175,8 @@ impl TransportInner {
         if parsed.service == loom_ext::abi::SERVICE_NESTED_TOOL
             && matches!(parsed.method.as_str(), "execute" | "execute_tool")
         {
-            let parent_call_id = self.resolve_nested_tool_caller(parsed.call_id.as_deref());
+            let parent_call_id =
+                self.resolve_nested_tool_caller(parsed.call_id.as_deref(), &scope.session_id);
             sanitize_nested_tool_params(&mut service_params, parent_call_id.as_deref());
         }
         let call = ServiceCall {

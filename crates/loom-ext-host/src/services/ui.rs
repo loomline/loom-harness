@@ -702,7 +702,8 @@ impl ScopedUiService {
             active_gen
         };
 
-        if let Some(broker) = self.current_broker() {
+        let broker = self.current_broker();
+        if let Some(broker) = &broker {
             broker
                 .declare_resource(scope, extension_id, declaration.clone())
                 .await?;
@@ -746,7 +747,7 @@ impl ScopedUiService {
             }
         };
         if let Err((err, should_withdraw)) = post_await_outcome {
-            if should_withdraw && let Some(broker) = self.current_broker() {
+            if should_withdraw && let Some(broker) = &broker {
                 let _ = broker.withdraw_resource(scope, extension_id, &uri).await;
             }
             return Err(err);
