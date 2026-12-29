@@ -150,3 +150,193 @@ fn scene_and_inline_place_capsule_after_toast() {
         row_text(2)
     );
 }
+
+fn subsession_desc(child_id: &str, label: &str) -> loom_app_client::SubsessionDescriptor {
+    loom_app_client::SubsessionDescriptor {
+        child_session_id: child_id.to_string(),
+        parent_session_id: "parent".to_string(),
+        label: label.to_string(),
+        description: format!("task {label}"),
+        state: loom_app_client::SubsessionState::Running,
+        pause_reason: None,
+        phase: loom_app_client::SubsessionPhase::Running,
+        started_at_ms: Some(1_000),
+        ended_at_ms: None,
+        duration_ms: Some(2_000),
+        model: None,
+        color: None,
+        tool_use_id: None,
+        pending_approvals: 0,
+        interactive: true,
+        depth: None,
+        usage: None,
+        last_activity_at_ms: None,
+        current_activity: None,
+        error: None,
+    }
+}
+
+#[test]
+fn inline_live_places_footer_above_agent_strip_and_keeps_search_cursor_on_footer() {
+    use loom_app_client::{UiDescriptor, UiSlot};
+
+    let theme = Theme::dark();
+    let mut state = state_with_panel();
+    state.side_panel = None;
+    state.subsessions = vec![
+        subsession_desc("child-1", "worker-alpha"),
+        subsession_desc("child-2", "worker-beta"),
+    ];
+    state.set_ui_descriptors(
+        &[UiDescriptor {
+            extension: "ext".to_string(),
+            id: "below".to_string(),
+            slot: UiSlot::BelowEditor,
+            text: "BELOW_WIDGET".to_string(),
+            title: None,
+            detail: None,
+            level: None,
+            progress: None,
+            custom_type: None,
+            ephemeral: false,
+            ttl_ms: None,
+            lines: vec!["BELOW_LINE_1".to_string(), "BELOW_LINE_2".to_string()],
+        }],
+        &[],
+    );
+    state.search.open();
+    state.search.push_str("needle");
+
+    let live = compose_inline_live(&mut state, 0, false, 80, 20, &theme);
+    let rows: Vec<String> = (0..live.height)
+        .map(|y| {
+            (0..80)
+                .map(|x| live.buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+
+    let below1_y = rows
+        .iter()
+        .position(|r| r.contains("BELOW_LINE_1"))
+        .expect("below line 1");
+    let below2_y = rows
+        .iter()
+        .position(|r| r.contains("BELOW_LINE_2"))
+        .expect("below line 2");
+    let footer_y = rows
+        .iter()
+        .position(|r| r.contains("find: needle"))
+        .expect("footer search row");
+    let main_strip_y = rows
+        .iter()
+        .position(|r| r.contains("● main"))
+        .expect("main strip row");
+    let child1_y = rows
+        .iter()
+        .position(|r| r.contains("worker-alpha"))
+        .expect("child 1 strip row");
+    let child2_y = rows
+        .iter()
+        .position(|r| r.contains("worker-beta"))
+        .expect("child 2 strip row");
+
+    assert_eq!(below2_y, below1_y + 1);
+    assert_eq!(footer_y, below2_y + 1, "below_editor must sit above footer");
+    assert_eq!(
+        main_strip_y,
+        footer_y + 1,
+        "footer must sit directly above agent_strip with no separator"
+    );
+    assert_eq!(child1_y, main_strip_y + 1);
+    assert_eq!(child2_y, child1_y + 1);
+    assert_eq!(child2_y + 1, live.height as usize);
+    assert_eq!(
+        state.agent_strip.last_rect,
+        Some((0, main_strip_y as u16, 80, 3))
+    );
+    let cursor = live.cursor.expect("search cursor");
+    assert_eq!(cursor.y, footer_y as u16);
+
+    // Tiny inline height prioritizes footer over agent_strip.
+    let tiny = compose_inline_live(&mut state, 0, false, 80, 1, &theme);
+    assert_eq!(tiny.height, 1);
+    let tiny_row: String = (0..80).map(|x| tiny.buffer[(x, 0)].symbol()).collect();
+    assert!(tiny_row.contains("find: needle"), "{tiny_row}");
+    assert_eq!(state.agent_strip.last_rect, None);
+}
+
+#[test]
+fn inline_live_docked_modal_sits_above_footer_and_agent_strip() {
+    use crate::app::modal_for_interaction;
+    use loom_app_client::{PendingInteraction, UiDescriptor, UiSlot};
+    use serde_json::json;
+
+    let theme = Theme::dark();
+    let mut state = state_with_panel();
+    state.side_panel = None;
+    state.subsessions = vec![
+        subsession_desc("child-1", "worker-alpha"),
+        subsession_desc("child-2", "worker-beta"),
+    ];
+    state.set_ui_descriptors(
+        &[UiDescriptor {
+            extension: "ext".to_string(),
+            id: "below".to_string(),
+            slot: UiSlot::BelowEditor,
+            text: "BELOW_HIDDEN".to_string(),
+            title: None,
+            detail: None,
+            level: None,
+            progress: None,
+            custom_type: None,
+            ephemeral: false,
+            ttl_ms: None,
+            lines: vec!["BELOW_HIDDEN".to_string()],
+        }],
+        &[],
+    );
+    let interaction = PendingInteraction::tool_approval(
+        "i-dock",
+        "c-dock",
+        "shell",
+        json!({"cmd": "echo hi"}),
+        None,
+    );
+    state.modals.push(modal_for_interaction(&interaction));
+
+    let live = compose_inline_live(&mut state, 0, false, 80, 24, &theme);
+    let rows: Vec<String> = (0..live.height)
+        .map(|y| {
+            (0..80)
+                .map(|x| live.buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    let text = rows.join("\n");
+    assert!(!text.contains("BELOW_HIDDEN"), "{text}");
+
+    let modal_bottom_y = rows
+        .iter()
+        .rposition(|r| r.contains('└') || r.contains('┘'))
+        .expect("modal bottom border");
+    let main_strip_y = rows
+        .iter()
+        .position(|r| r.contains("● main"))
+        .expect("main strip row");
+    let child2_y = rows
+        .iter()
+        .position(|r| r.contains("worker-beta"))
+        .expect("child 2 strip row");
+
+    // Modal bottom border must end above the 1-row footer, which sits above agent_strip.
+    let footer_y = main_strip_y - 1;
+    assert_eq!(modal_bottom_y + 1, footer_y, "{text}");
+    assert_eq!(child2_y, main_strip_y + 2, "{text}");
+    assert_eq!(child2_y + 1, live.height as usize, "{text}");
+    assert!(
+        !rows[footer_y].contains("worker-alpha") && !rows[footer_y].contains("● main"),
+        "footer row overwritten: {:?}",
+        rows[footer_y]
+    );
+}

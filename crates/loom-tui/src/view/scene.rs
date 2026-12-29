@@ -33,8 +33,9 @@ use super::tab_bar::{tab_bar_compose_with_hits, tab_bar_visible};
 /// One full-screen scene ready for a backend to draw.
 ///
 /// Regions use absolute terminal coordinates from the composed `area`. The
-/// draw order is base fill, tab bar, transcript, side panel, attachments,
-/// composer, footer, then `overlays` in vector order (later entries draw on top).
+/// draw order is base fill, tab bar, transcript, side panel, above_editor,
+/// queued_inputs, attachments, composer, below_editor, footer, agent_strip,
+/// then `overlays` in vector order (later entries draw on top).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
     /// Viewport rectangle the scene was composed for.
@@ -70,9 +71,9 @@ pub struct Scene {
     pub composer: Option<SceneRegion>,
     /// Optional multi-line widget rows directly between the composer and footer.
     pub below_editor: Option<SceneRegion>,
-    /// Optional unified bottom vertical agent selector strip.
+    /// Optional unified bottom vertical agent selector strip below the footer.
     pub agent_strip: Option<SceneRegion>,
-    /// Optional footer status row.
+    /// Optional footer status row directly above the agent strip.
     pub footer: Option<SceneRegion>,
     /// Popup overlays in draw order.
     pub overlays: Vec<SceneOverlay>,
@@ -324,11 +325,11 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             composer_render.lines.len()
         },
         tab_bar_visible(state),
-        strip_rows + below_lines.len(),
+        strip_rows,
+        below_lines.len(),
         queued_rows + above_lines.len(),
     );
     let mut above_editor_rect = None;
-    let mut below_editor_rect = None;
     if !above_lines.is_empty()
         && let Some(q_rect) = layout.queued_inputs
     {
@@ -338,20 +339,11 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         layout.queued_inputs =
             (rem > 0).then_some(Rect::new(q_rect.x, q_rect.y + a_h, q_rect.width, rem));
     }
-    if !below_lines.is_empty()
-        && let Some(s_rect) = layout.agent_strip
-    {
-        let b_h = (below_lines.len() as u16).min(s_rect.height);
-        below_editor_rect = Some(Rect::new(s_rect.x, s_rect.y, s_rect.width, b_h));
-        let rem = s_rect.height.saturating_sub(b_h);
-        layout.agent_strip =
-            (rem > 0).then_some(Rect::new(s_rect.x, s_rect.y + b_h, s_rect.width, rem));
-    }
     let mut modal_dock_y = None;
     if modal_dock_height > 0 {
         let bottom_chrome_top = layout
-            .agent_strip
-            .or(layout.footer)
+            .footer
+            .or(layout.agent_strip)
             .map(|r| r.y)
             .unwrap_or(body.y + body.height);
         let tab_bottom = layout.tab_bar.map(|r| r.y + r.height).unwrap_or(body.y);
@@ -367,6 +359,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             layout.composer = None;
             layout.queued_inputs = None;
             layout.attachments = None;
+            layout.below_editor = None;
             layout.transcript = Rect::new(
                 body.x,
                 tab_bottom,
@@ -511,7 +504,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         area: rect,
         lines: above_lines.into_iter().take(rect.height as usize).collect(),
     });
-    let below_editor = below_editor_rect.map(|rect| SceneRegion {
+    let below_editor = layout.below_editor.map(|rect| SceneRegion {
         area: rect,
         lines: below_lines.into_iter().take(rect.height as usize).collect(),
     });

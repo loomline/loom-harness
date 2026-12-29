@@ -327,6 +327,26 @@ fn compute_layout_splits_frame_and_handles_tiny_areas() {
 }
 
 #[test]
+fn compute_layout_places_footer_above_agent_strip_and_below_editor() {
+    let layout = super::composer::compute_layout_with_queue(area(80, 24), true, 1, false, 3, 2, 0);
+    let (composer, below, footer, strip) = (
+        layout.composer.expect("composer"),
+        layout.below_editor.expect("below_editor"),
+        layout.footer.expect("footer"),
+        layout.agent_strip.expect("agent_strip"),
+    );
+    assert!(composer.bottom() <= below.y);
+    assert_eq!(below.bottom(), footer.y);
+    assert_eq!(footer.bottom(), strip.y);
+    assert_eq!(strip.bottom(), 24);
+    assert_eq!(layout.attachments.map(|r| r.bottom()), Some(below.y));
+    let tiny = super::composer::compute_layout_with_queue(area(80, 1), false, 1, false, 3, 2, 0);
+    assert_eq!(tiny.footer, Some(Rect::new(0, 0, 80, 1)));
+    assert_eq!(tiny.agent_strip, None);
+    assert_eq!(tiny.below_editor, None);
+}
+
+#[test]
 fn modal_geometry_clamps_for_tiny_terminals() {
     assert_eq!(modal_width(area(100, 24)), 80);
     assert_eq!(modal_width(area(40, 12)), 36);

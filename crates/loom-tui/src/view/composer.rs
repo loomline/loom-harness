@@ -213,15 +213,17 @@ pub(crate) struct FrameLayout {
     pub queued_inputs: Option<Rect>,
     pub attachments: Option<Rect>,
     pub composer: Option<Rect>,
-    pub agent_strip: Option<Rect>,
+    pub below_editor: Option<Rect>,
     pub footer: Option<Rect>,
+    pub agent_strip: Option<Rect>,
 }
 
 /// Split the frame into transcript, attachments row, composer box, and footer.
 ///
-/// The footer occupies the last row, the attachments row sits just above it
-/// when present, and the composer box takes the remaining requested rows.
-/// Tiny areas degrade to zero-height regions without panicking.
+/// The footer sits above the optional bottom agent strip (or on the last row
+/// when no strip rows are requested), `below_editor` and attachments sit above
+/// the footer, and the composer box takes the remaining requested rows. Tiny
+/// areas degrade to zero-height regions without panicking.
 #[cfg(test)]
 pub(crate) fn compute_layout(
     area: Rect,
@@ -247,17 +249,20 @@ pub(crate) fn compute_layout_full(
         has_tab_bar,
         agent_strip_rows,
         0,
+        0,
     )
 }
 
-/// Split the frame while reserving optional tab bar, bottom agent strip, and
-/// queued-input preview rows directly above the composer.
+/// Split the frame while reserving optional tab bar, bottom agent strip below
+/// the footer, `below_editor` widget rows above the footer, and queued-input
+/// preview rows directly above the composer.
 pub(crate) fn compute_layout_with_queue(
     area: Rect,
     has_attachments: bool,
     composer_lines: usize,
     has_tab_bar: bool,
     agent_strip_rows: usize,
+    below_editor_rows: usize,
     queued_input_rows: usize,
 ) -> FrameLayout {
     let empty = Rect::new(area.x, area.y, 0, 0);
@@ -268,8 +273,9 @@ pub(crate) fn compute_layout_with_queue(
             queued_inputs: None,
             attachments: None,
             composer: None,
-            agent_strip: None,
+            below_editor: None,
             footer: None,
+            agent_strip: None,
         };
     }
 
@@ -288,19 +294,35 @@ pub(crate) fn compute_layout_with_queue(
             queued_inputs: None,
             attachments: None,
             composer: None,
-            agent_strip: None,
+            below_editor: None,
             footer: None,
+            agent_strip: None,
         };
     }
 
-    let footer = Rect::new(content.x, content.y + content.height - 1, content.width, 1);
-    let mut bottom = content.y + content.height - 1;
-
-    let available_for_strip = bottom.saturating_sub(content.y) as usize;
-    let strip_height = agent_strip_rows.min(available_for_strip) as u16;
+    // Reserve footer first so status and search input stay usable at height 1.
+    let content_bottom = content.y + content.height;
+    let strip_height = agent_strip_rows.min(content.height.saturating_sub(1) as usize) as u16;
     let agent_strip = if strip_height > 0 {
-        bottom -= strip_height;
-        Some(Rect::new(content.x, bottom, content.width, strip_height))
+        Some(Rect::new(
+            content.x,
+            content_bottom - strip_height,
+            content.width,
+            strip_height,
+        ))
+    } else {
+        None
+    };
+
+    let footer_y = content_bottom - strip_height - 1;
+    let footer = Rect::new(content.x, footer_y, content.width, 1);
+    let mut bottom = footer_y;
+
+    let available_for_below = bottom.saturating_sub(content.y) as usize;
+    let below_height = below_editor_rows.min(available_for_below) as u16;
+    let below_editor = if below_height > 0 {
+        bottom -= below_height;
+        Some(Rect::new(content.x, bottom, content.width, below_height))
     } else {
         None
     };
@@ -325,8 +347,9 @@ pub(crate) fn compute_layout_with_queue(
             queued_inputs: None,
             attachments,
             composer: None,
-            agent_strip,
+            below_editor,
             footer: Some(footer),
+            agent_strip,
         };
     }
 
@@ -358,8 +381,9 @@ pub(crate) fn compute_layout_with_queue(
             content.width,
             composer_height,
         )),
-        agent_strip,
+        below_editor,
         footer: Some(footer),
+        agent_strip,
     }
 }
 
