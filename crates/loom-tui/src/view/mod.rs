@@ -122,10 +122,10 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &mut AppState, theme: &Theme) 
     if let Some(region) = scene.below_editor {
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }
-    if let Some(region) = scene.agent_strip {
+    if let Some(region) = scene.footer {
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }
-    if let Some(region) = scene.footer {
+    if let Some(region) = scene.agent_strip {
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }
     for overlay in scene.overlays {

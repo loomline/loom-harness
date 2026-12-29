@@ -909,3 +909,148 @@ fn bottom_vertical_agent_strip_scrolls_and_switches_with_keys_and_mouse() {
     let _ = press(&mut state, key(KeyCode::Esc));
     assert!(!state.agent_strip.focused);
 }
+
+#[test]
+fn fullscreen_footer_sits_above_agent_strip_and_routes_bottom_clicks() {
+    use loom_app_client::{UiDescriptor, UiSlot};
+    use loom_tui::input::{MouseAction, MouseButton, MouseInput, TermInput};
+
+    let mut snap = snapshot();
+    snap.ui_descriptors = vec![UiDescriptor {
+        extension: "ext".to_string(),
+        id: "below".to_string(),
+        slot: UiSlot::BelowEditor,
+        text: "below".to_string(),
+        title: None,
+        detail: None,
+        level: None,
+        progress: None,
+        custom_type: None,
+        ephemeral: false,
+        ttl_ms: None,
+        lines: vec!["below-1".to_string(), "below-2".to_string()],
+    }];
+    let mut state = state_with(&snap);
+    for (idx, (id, label)) in [("child-1", "worker-1"), ("child-2", "worker-2")]
+        .into_iter()
+        .enumerate()
+    {
+        state.handle_session_event(&event_params(
+            SESSION,
+            11 + idx as u64,
+            SessionEvent::SubsessionUpdated {
+                descriptor: descriptor(
+                    id,
+                    SESSION,
+                    label,
+                    SubsessionState::Running,
+                    SubsessionPhase::Running,
+                    true,
+                ),
+            },
+        ));
+    }
+
+    let area = Rect::new(0, 0, 100, 24);
+    let scene = compose(&mut state, area, &Theme::dark());
+    let composer = scene.composer.expect("composer");
+    let below = scene.below_editor.expect("below_editor");
+    let footer = scene.footer.expect("footer");
+    let strip = scene.agent_strip.expect("agent_strip");
+
+    assert!(composer.area.bottom() <= below.area.y);
+    assert_eq!(below.area.bottom(), footer.area.y);
+    assert_eq!(footer.area.bottom(), strip.area.y);
+    assert_eq!(strip.area.bottom(), area.bottom());
+    assert_eq!(
+        state.agent_strip.last_rect,
+        Some((
+            strip.area.x,
+            strip.area.y,
+            strip.area.width,
+            strip.area.height
+        ))
+    );
+
+    let click = |row: u16| {
+        TermInput::Mouse(MouseInput {
+            action: MouseAction::Down(MouseButton::Left),
+            column: 4,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+
+    // Clicking the footer row above agent_strip must not activate a subsession.
+    let effects = state.handle_term(click(footer.area.y));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::OpenSessionInNewTab { .. })),
+        "unexpected click hit on footer row: {effects:?}"
+    );
+
+    // Clicking the bottom child row routes to child-2.
+    let effects = state.handle_term(click(strip.area.y + 2));
+    assert_eq!(
+        effects,
+        vec![Effect::OpenSessionInNewTab {
+            target: SessionTarget::Resume("child-2".to_string()),
+        }]
+    );
+}
+
+#[test]
+fn fullscreen_docked_modal_sits_above_footer_without_overlapping_agent_strip() {
+    use loom_app_client::{UiDescriptor, UiSlot};
+    use loom_tui::OverlayKind;
+    use loom_tui::app::modal_for_interaction;
+
+    let mut snap = snapshot();
+    snap.ui_descriptors = vec![UiDescriptor {
+        extension: "ext".to_string(),
+        id: "below".to_string(),
+        slot: UiSlot::BelowEditor,
+        text: "below".to_string(),
+        title: None,
+        detail: None,
+        level: None,
+        progress: None,
+        custom_type: None,
+        ephemeral: false,
+        ttl_ms: None,
+        lines: vec!["below-1".to_string()],
+    }];
+    let mut state = state_with(&snap);
+    for (idx, (id, label)) in [("child-1", "worker-1"), ("child-2", "worker-2")]
+        .into_iter()
+        .enumerate()
+    {
+        state.handle_session_event(&event_params(
+            SESSION,
+            11 + idx as u64,
+            SessionEvent::SubsessionUpdated {
+                descriptor: descriptor(
+                    id,
+                    SESSION,
+                    label,
+                    SubsessionState::Running,
+                    SubsessionPhase::Running,
+                    true,
+                ),
+            },
+        ));
+    }
+    state.modals.push(modal_for_interaction(&approval("int-1")));
+
+    let area = Rect::new(0, 0, 100, 24);
+    let scene = compose(&mut state, area, &Theme::dark());
+    assert!(scene.composer.is_none());
+    assert!(scene.below_editor.is_none());
+    let modal = scene.overlay(OverlayKind::Modal).expect("docked modal");
+    let footer = scene.footer.as_ref().expect("footer");
+    let strip = scene.agent_strip.as_ref().expect("agent_strip");
+    assert_eq!(modal.area.bottom(), footer.area.y);
+    assert_eq!(footer.area.bottom(), strip.area.y);
+    assert_eq!(strip.area.bottom(), area.bottom());
+}

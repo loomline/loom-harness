@@ -156,7 +156,7 @@ pub(crate) fn compose_inline_live(
         queued_inputs_row_count(state, max_height)
     };
     let total_above_rows = queued_rows + above_lines.len();
-    let total_below_rows = strip_rows + below_lines.len();
+    let below_editor_rows = below_lines.len();
     let palette_active = !modal_open && !state.palette.matches().is_empty();
     let palette_height = if palette_active {
         (state.palette.matches().len().min(PALETTE_MAX_VISIBLE_ROWS) + 2) as u16
@@ -240,7 +240,8 @@ pub(crate) fn compose_inline_live(
             has_attachments && modal_dock_height == 0,
             eff_composer_lines,
             has_tab_bar,
-            total_below_rows,
+            strip_rows,
+            below_editor_rows,
             total_above_rows,
         );
         let chrome = if modal_dock_height > 0 {
@@ -285,11 +286,11 @@ pub(crate) fn compose_inline_live(
         has_attachments && modal_dock_height == 0,
         eff_composer_lines,
         has_tab_bar,
-        total_below_rows,
+        strip_rows,
+        below_editor_rows,
         total_above_rows,
     );
     let mut above_editor_rect = None;
-    let mut below_editor_rect = None;
     if !above_lines.is_empty()
         && let Some(q_rect) = layout.queued_inputs
     {
@@ -299,20 +300,11 @@ pub(crate) fn compose_inline_live(
         layout.queued_inputs =
             (rem > 0).then_some(Rect::new(q_rect.x, q_rect.y + a_h, q_rect.width, rem));
     }
-    if !below_lines.is_empty()
-        && let Some(s_rect) = layout.agent_strip
-    {
-        let b_h = (below_lines.len() as u16).min(s_rect.height);
-        below_editor_rect = Some(Rect::new(s_rect.x, s_rect.y, s_rect.width, b_h));
-        let rem = s_rect.height.saturating_sub(b_h);
-        layout.agent_strip =
-            (rem > 0).then_some(Rect::new(s_rect.x, s_rect.y + b_h, s_rect.width, rem));
-    }
     let mut modal_dock_y = None;
     if modal_dock_height > 0 {
         let bottom_chrome_top = layout
-            .agent_strip
-            .or(layout.footer)
+            .footer
+            .or(layout.agent_strip)
             .map(|r| r.y)
             .unwrap_or(body.y + body.height);
         let tab_bottom = layout.tab_bar.map(|r| r.y + r.height).unwrap_or(body.y);
@@ -328,6 +320,7 @@ pub(crate) fn compose_inline_live(
             layout.composer = None;
             layout.queued_inputs = None;
             layout.attachments = None;
+            layout.below_editor = None;
             layout.transcript = Rect::new(0, tab_bottom, width, dock_y.saturating_sub(tab_bottom));
             modal_dock_y = Some(dock_y);
         }
@@ -477,22 +470,13 @@ pub(crate) fn compose_inline_live(
             .style(theme.base)
             .render(rect, &mut buffer);
     }
-    if let Some(rect) = below_editor_rect {
+    if let Some(rect) = layout.below_editor {
         let lines: Vec<_> = below_lines.into_iter().take(rect.height as usize).collect();
         if !lines.is_empty() {
             Paragraph::new(lines)
                 .style(theme.base)
                 .render(rect, &mut buffer);
         }
-    }
-    if let Some(rect) = layout.agent_strip {
-        let lines = agent_strip_lines(state, rect.width as usize, theme);
-        Paragraph::new(lines)
-            .style(theme.base)
-            .render(rect, &mut buffer);
-        state.record_agent_strip_rect(Some((rect.x, rect.y, rect.width, rect.height)));
-    } else {
-        state.record_agent_strip_rect(None);
     }
     let mut footer_cursor = None;
     if let Some(rect) = layout.footer {
@@ -506,6 +490,15 @@ pub(crate) fn compose_inline_live(
         Paragraph::new(vec![line])
             .style(theme.base)
             .render(rect, &mut buffer);
+    }
+    if let Some(rect) = layout.agent_strip {
+        let lines = agent_strip_lines(state, rect.width as usize, theme);
+        Paragraph::new(lines)
+            .style(theme.base)
+            .render(rect, &mut buffer);
+        state.record_agent_strip_rect(Some((rect.x, rect.y, rect.width, rect.height)));
+    } else {
+        state.record_agent_strip_rect(None);
     }
     let mut modal_cursor = None;
     if palette_active && let Some(palette) = compose_palette(area, layout.transcript, state, theme)
