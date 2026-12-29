@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use loom_core::{
-    ContentBlock, ContextItem, ContextTrust, ErrorDisposition, ErrorKind, ErrorPhase,
-    ErrorVisibility, FailureOrigin, FailureRecord, Hook, LoomError, Message, MessageProvenance,
-    RequestContext, Role, SideEffectState, ToolCallPayload, ToolFailure, ToolGate, ToolResult,
-    ToolResultAction,
+    ContentBlock, ContextItem, ContextTrust, EphemeralItemMeta, ErrorDisposition, ErrorKind,
+    ErrorPhase, ErrorVisibility, FailureOrigin, FailureRecord, Hook, LoomError, Message,
+    MessageProvenance, RequestContext, Role, SideEffectState, ToolCallPayload, ToolFailure,
+    ToolGate, ToolResult, ToolResultAction,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -176,6 +176,7 @@ pub struct FailureLoopState {
     suppressed_call_ids: HashSet<String>,
     in_flight_calls: HashMap<String, CallKey>,
     nudge_counts: HashMap<CallKey, usize>,
+    pending_nudge: Option<(CallKey, String)>,
     pending_ask_keys: HashMap<String, CallKey>,
     last_abort_record: Option<FailureRecord>,
     nudges_emitted: u64,
@@ -195,6 +196,7 @@ impl FailureLoopState {
         self.suppressed_call_ids.clear();
         self.in_flight_calls.clear();
         self.nudge_counts.clear();
+        self.pending_nudge = None;
         self.pending_ask_keys.clear();
         self.last_abort_record = None;
         self.clear_existing_on_next_scan = false;
@@ -288,6 +290,9 @@ impl FailureLoopState {
 
     fn reset_call_key(&mut self, key: &CallKey) {
         self.nudge_counts.remove(key);
+        if self.pending_nudge.as_ref().is_some_and(|(k, _)| k == key) {
+            self.pending_nudge = None;
+        }
         let matching_ids: Vec<String> = self
             .window
             .iter()
@@ -340,11 +345,16 @@ impl FailureLoopState {
             .max_by_key(|(count, _)| *count)
     }
 
+    /// Prepare an advisory nudge without charging `max_nudges` yet; the
+    /// charge happens in [`Self::record_nudge_sent`] only after the provider
+    /// accepts a request whose final post-`S3BudgetGate` tail still contains
+    /// the nudge.
     fn select_nudge(
         &mut self,
         messages: &[Message],
         config: FailureLoopConfig,
     ) -> Option<ContextItem> {
+        self.pending_nudge = None;
         if !config.enabled || config.window_size == 0 {
             return None;
         }
@@ -358,9 +368,52 @@ impl FailureLoopState {
         if emitted >= config.max_nudges {
             return None;
         }
+        let expected_prefix = format!("Loop detected: tool `{}`", candidate.fingerprint.tool_name);
+        self.pending_nudge = Some((call_key, expected_prefix));
+        Some(build_nudge_item(&candidate, self.window.len()))
+    }
+
+    /// Charge the pending nudge against `max_nudges` and `nudges_emitted` ONLY
+    /// when the provider accepted a request whose final post-`S3BudgetGate`
+    /// `ephemeral_tail` (and aligned `ephemeral_tail_meta`, when present)
+    /// still carries that nudge.
+    pub fn record_nudge_sent(
+        &mut self,
+        ephemeral_tail: &[Message],
+        ephemeral_tail_meta: &[EphemeralItemMeta],
+    ) -> bool {
+        let Some((call_key, expected_prefix)) = self.pending_nudge.take() else {
+            return false;
+        };
+        let meta_aligned = ephemeral_tail_meta.len() == ephemeral_tail.len();
+        let delivered = ephemeral_tail.iter().enumerate().any(|(idx, msg)| {
+            let prov_ok = msg
+                .provenance
+                .as_ref()
+                .is_some_and(|p| p.source == LOOP_GUARD_SOURCE && p.kind == LOOP_GUARD_KIND);
+            if !prov_ok {
+                return false;
+            }
+            if meta_aligned
+                && !ephemeral_tail_meta[idx]
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|p| p.source == LOOP_GUARD_SOURCE && p.kind == LOOP_GUARD_KIND)
+            {
+                return false;
+            }
+            msg.content.iter().any(|block| match block {
+                ContentBlock::Text { text } => text.contains(&expected_prefix),
+                _ => false,
+            })
+        });
+        if !delivered {
+            return false;
+        }
+        let emitted = self.nudge_counts.get(&call_key).copied().unwrap_or(0);
         self.nudge_counts.insert(call_key, emitted + 1);
         self.nudges_emitted += 1;
-        Some(build_nudge_item(&candidate, self.window.len()))
+        true
     }
 }
 

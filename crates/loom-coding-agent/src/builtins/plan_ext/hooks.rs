@@ -78,15 +78,28 @@ impl Hook for PlanBeforeToolCallHook {
 }
 
 /// Injects a bounded 1-line plan-mode hint (and optional bounded preview of
-/// the session plan file) into S3 (`request_context`) so toggling plan mode
-/// never mutates `S0` system prompt sections or invalidates prompt caches.
+/// the session plan file) into S3 (`request_context`) while plan mode is
+/// active so toggling plan mode never mutates `S0` system prompt sections or
+/// invalidates prompt caches, and completed plans stop polluting context after
+/// exiting plan mode.
 pub struct PlanRequestContextHook {
     plan: PlanModeState,
+    inject_when_inactive: bool,
 }
 
 impl PlanRequestContextHook {
     pub fn new(plan: PlanModeState) -> Self {
-        Self { plan }
+        Self {
+            plan,
+            inject_when_inactive: false,
+        }
+    }
+
+    /// Opt in to injecting persisted plan contents even after plan mode is
+    /// deactivated. Defaults to `false`.
+    pub fn with_inject_when_inactive(mut self, inject_when_inactive: bool) -> Self {
+        self.inject_when_inactive = inject_when_inactive;
+        self
     }
 }
 
@@ -97,6 +110,9 @@ impl Hook for PlanRequestContextHook {
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         let active = self.plan.is_active();
+        if !active && !self.inject_when_inactive {
+            return Ok(Vec::new());
+        }
         let contents = self.plan.plan_contents();
         if !active && contents.is_none() {
             return Ok(Vec::new());

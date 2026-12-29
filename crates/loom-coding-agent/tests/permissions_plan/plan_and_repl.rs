@@ -242,7 +242,14 @@ async fn exit_plan_mode_asks_broker_and_writes_plan() {
     );
     let modeled = provider.requests();
     assert_eq!(modeled.len(), 4);
-    assert_plan_context(&modeled[3], plan_text);
+    assert!(
+        !modeled[3].all_messages().any(|m| {
+            m.provenance
+                .as_ref()
+                .is_some_and(|p| p.source == "coding_agent:plan")
+        }),
+        "plan context must not be injected after exiting plan mode"
+    );
     let loaded = session.load_session().unwrap();
     let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
     assert!(!snapshot.prompt.contains(plan_text));
@@ -297,7 +304,14 @@ async fn plan_persists_across_compaction_and_resume() {
     );
     let requests = provider.requests();
     assert_eq!(requests.len(), 7);
-    assert_plan_context(&requests[6], plan_text);
+    assert!(
+        !requests[6].all_messages().any(|m| {
+            m.provenance
+                .as_ref()
+                .is_some_and(|p| p.source == "coding_agent:plan")
+        }),
+        "inactive plan must not be injected after compaction"
+    );
     let loaded = session.load_session().unwrap();
     let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
     assert!(
@@ -324,7 +338,14 @@ async fn plan_persists_across_compaction_and_resume() {
     );
     let resumed_requests = resumed_provider.requests();
     assert_eq!(resumed_requests.len(), 1);
-    assert_plan_context(&resumed_requests[0], plan_text);
+    assert!(
+        !resumed_requests[0].all_messages().any(|m| {
+            m.provenance
+                .as_ref()
+                .is_some_and(|p| p.source == "coding_agent:plan")
+        }),
+        "inactive plan must not be injected after resume"
+    );
     let resumed_loaded = resumed.load_session().unwrap();
     let resumed_snapshot = latest_prompt_snapshot(&resumed_loaded).unwrap().unwrap();
     assert!(

@@ -25,7 +25,7 @@ use loom_runtime::{
     ToolOverlayPolicy,
 };
 
-use crate::budget::{BudgetMiddleware, BudgetUsageHook};
+use crate::budget::{BudgetMiddleware, BudgetRequestContextHook, BudgetUsageHook};
 use crate::builtin_policy::BuiltinKind;
 use crate::compaction::CodingCompactionHandler;
 use crate::config::{Config, ResolvedModel};
@@ -530,6 +530,11 @@ pub(crate) fn build_runtime_hooks(
         hooks
             .hooks
             .add(Arc::new(BudgetUsageHook::new(budget.clone())));
+        if !disabled.is_middleware("budget") {
+            hooks
+                .hooks
+                .add(Arc::new(BudgetRequestContextHook::new(budget.clone())));
+        }
         hooks.middlewares.push(MiddlewareLayer::new(
             MiddlewareSlot::Budget,
             "budget",

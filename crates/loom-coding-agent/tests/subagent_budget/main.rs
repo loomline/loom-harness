@@ -81,14 +81,26 @@ fn usage_text_with_units(text: &str, input: u64, output: u64, units: f64) -> Vec
 }
 
 fn reminder_message(request: &ModelRequest) -> Option<String> {
-    user_texts(request)
-        .into_iter()
-        .find(|text| text.contains("<rollout_budget>"))
+    assert!(
+        !user_texts(request)
+            .into_iter()
+            .any(|text| text.contains("<rollout_budget>")),
+        "budget reminder must live in S3 ephemeral_tail, never S2 messages"
+    );
+    request
+        .ephemeral_tail
+        .iter()
+        .find(|message| {
+            message.provenance.as_ref().is_some_and(|p| {
+                p.source == "coding_agent:rollout_budget" && p.kind == "budget_reminder"
+            })
+        })
+        .map(subagent_support::all_text)
 }
 
 fn expects_reminder(remaining: u64) -> String {
     format!(
-        "<rollout_budget> You have {remaining} weighted tokens left in the shared session token budget. </rollout_budget>"
+        "[context-item source=\"coding_agent:rollout_budget\" trust=\"trusted\" kind=\"budget_reminder\"]\n<rollout_budget> You have {remaining} weighted tokens left in the shared session token budget. </rollout_budget>\n[/context-item]"
     )
 }
 

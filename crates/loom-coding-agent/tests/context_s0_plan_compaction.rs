@@ -156,6 +156,7 @@ async fn editing_plan_file_between_turns_keeps_s0_and_epoch_unchanged_while_upda
     ]));
     let mut session =
         CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    session.set_plan_mode(true);
     let observer = RecordingObserver::new();
     session.set_context_report_observer(Some(observer.clone()));
 

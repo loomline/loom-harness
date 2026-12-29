@@ -43,6 +43,34 @@ enum UserMessagePhase {
     HookInjected,
 }
 
+fn error_source_name<'a>(
+    error: &'a LoomError,
+    origin: loom_core::FailureOrigin,
+    provider_name: &'a str,
+) -> Option<&'a str> {
+    let detail_str = |key: &str| {
+        error
+            .details
+            .as_ref()
+            .and_then(|d| d.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    match origin {
+        loom_core::FailureOrigin::Tool => detail_str("tool_name").or_else(|| detail_str("tool")),
+        loom_core::FailureOrigin::Extension => {
+            detail_str("extension_id").or_else(|| detail_str("extension"))
+        }
+        loom_core::FailureOrigin::Delegation => {
+            detail_str("delegation_id").or_else(|| detail_str("child_session_id"))
+        }
+        loom_core::FailureOrigin::Provider => detail_str("provider")
+            .or_else(|| (!provider_name.trim().is_empty()).then_some(provider_name.trim())),
+        _ => None,
+    }
+}
+
 impl RuntimeSession {
     /// Validate every [`PendingBoundaryEntry`] first, then commit the entire
     /// batch atomically to the active session branch.
@@ -770,7 +798,13 @@ impl RuntimeSession {
                 end_reason.as_ref(),
                 &failure_record,
             );
-            self.error_evidence.record_failure(&failure_record);
+            let source_name = error_source_name(
+                failure_error,
+                failure_record.origin,
+                &self.resolved.provider,
+            );
+            self.error_evidence
+                .record_failure_with_source(&failure_record, source_name);
             // Best-effort persistence so activations completed before a
             // failure are not lost without masking the original turn error.
             let _ = self.sync_toolkit_activation();
@@ -860,23 +894,29 @@ impl RuntimeSession {
         record_prompt_snapshot(store.as_ref(), &session_id, &prompt, &sections, &tools)?;
         let final_reason =
             end_reason.ok_or_else(|| LoomError::session("agent stream ended without agent_end"))?;
-        let invocation_error = if matches!(
+        let (invocation_error, invocation_error_source) = if matches!(
             final_reason,
             AgentEndReason::Error | AgentEndReason::Cancelled
         ) {
             let err_opt = last_error
                 .or_else(|| (final_reason == AgentEndReason::Cancelled).then(LoomError::cancel));
-            err_opt.map(|e| {
-                if super::turn_reconcile::is_tool_gate_abort(&e)
-                    && let Some(record) = abort_record
-                {
-                    record
-                } else {
-                    super::turn_reconcile::failure_record_for_error(&e, Some(&final_reason))
+            match err_opt {
+                Some(e) => {
+                    let record = if super::turn_reconcile::is_tool_gate_abort(&e)
+                        && let Some(record) = abort_record
+                    {
+                        record
+                    } else {
+                        super::turn_reconcile::failure_record_for_error(&e, Some(&final_reason))
+                    };
+                    let source = error_source_name(&e, record.origin, &self.resolved.provider)
+                        .map(str::to_string);
+                    (Some(record), source)
                 }
-            })
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         if invocation_started_committed {
             raw_store.commit_batch(
@@ -894,7 +934,8 @@ impl RuntimeSession {
             )?;
         }
         if let Some(ref record) = invocation_error {
-            self.error_evidence.record_failure(record);
+            self.error_evidence
+                .record_failure_with_source(record, invocation_error_source.as_deref());
         } else if final_reason == AgentEndReason::Completed {
             self.error_evidence.record_successful_turn();
             if !compacted_this_turn {

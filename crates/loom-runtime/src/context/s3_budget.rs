@@ -953,13 +953,66 @@ fn compute_water_filling_cap<T>(entries: &[S3Entry<T>], max_tokens: usize) -> us
     cap
 }
 
-/// Water-filling cap for Step 5 (`GoalOrError`): compute the highest per-item
-/// ceiling `cap` such that `sum(min(tokens_i, cap)) <= max_tokens`. Probes
-/// truncation non-destructively; if any remaining item cannot fit in `cap`
-/// (e.g. `cap` < provenance envelope overhead), drops ONLY the single lowest
-/// `(priority, original_index)` item and recomputes water-filling iteratively
-/// so highest-priority goals survive intact.
+/// Priority-tiered water-filling for Step 5 (`GoalOrError`): partitions entries
+/// by distinct priority tier and trims or drops the lowest tier first so
+/// higher-priority goals (e.g. `priority = 100`) are never trimmed to
+/// accommodate lower-priority reminders (`95`) or error evidence (`90`).
 fn trim_goal_items_to_budget<T, FTrunc, FMeasure, FTokens>(
+    entries: &mut Vec<S3Entry<T>>,
+    max_tokens: usize,
+    truncate_entry: &mut FTrunc,
+    measure_tokens: &mut FMeasure,
+    update_tokens: &mut FTokens,
+) where
+    T: Clone + PartialEq,
+    FTrunc: FnMut(&mut T, usize) -> bool,
+    FMeasure: FnMut(&T) -> usize,
+    FTokens: FnMut(&mut T, usize),
+{
+    loop {
+        if entries.is_empty() || total_tokens(entries) <= max_tokens {
+            return;
+        }
+        let min_priority = entries.iter().map(|e| e.priority).min().unwrap();
+        let max_priority = entries.iter().map(|e| e.priority).max().unwrap();
+        if min_priority == max_priority {
+            trim_single_tier_to_budget(
+                entries,
+                max_tokens,
+                truncate_entry,
+                measure_tokens,
+                update_tokens,
+            );
+            return;
+        }
+        let higher_tokens = entries
+            .iter()
+            .filter(|e| e.priority > min_priority)
+            .fold(0usize, |acc, e| acc.saturating_add(e.tokens));
+        if higher_tokens >= max_tokens {
+            entries.retain(|e| e.priority > min_priority);
+            continue;
+        }
+        let (mut tier, higher): (Vec<_>, Vec<_>) =
+            entries.drain(..).partition(|e| e.priority == min_priority);
+        trim_single_tier_to_budget(
+            &mut tier,
+            max_tokens - higher_tokens,
+            truncate_entry,
+            measure_tokens,
+            update_tokens,
+        );
+        *entries = higher;
+        entries.extend(tier);
+    }
+}
+
+/// Water-filling cap within a single equal-priority tier: compute the highest
+/// per-item ceiling `cap` such that `sum(min(tokens_i, cap)) <= max_tokens`.
+/// Probes truncation non-destructively; if any remaining item cannot fit in
+/// `cap` (e.g. `cap` < provenance envelope overhead), drops ONLY the single
+/// lowest `(priority, original_index)` item and recomputes iteratively.
+fn trim_single_tier_to_budget<T, FTrunc, FMeasure, FTokens>(
     entries: &mut Vec<S3Entry<T>>,
     max_tokens: usize,
     truncate_entry: &mut FTrunc,

@@ -219,6 +219,66 @@ async fn reminder_tracks_remaining_tokens_and_never_persists() {
 }
 
 #[tokio::test]
+async fn budget_reminder_activates_in_s3_without_prefix_diverged_epoch_switch() {
+    use std::sync::Mutex;
+
+    struct RecordingObserver {
+        reports: Mutex<Vec<loom_runtime::ContextReport>>,
+    }
+
+    impl loom_runtime::ContextReportObserver for RecordingObserver {
+        fn on_report(&self, report: &loom_runtime::ContextReport) {
+            self.reports.lock().unwrap().push(report.clone());
+        }
+    }
+
+    let (_dir, ws) = workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        usage_text("one", 100, 100),
+        usage_text("two", 100, 300),
+        usage_text("three", 50, 50),
+    ]));
+    let mut session = CodingSession::new_with_provider(
+        &ws,
+        budget_config(false, 1000, vec![800, 400]),
+        provider.clone() as Arc<dyn ModelProvider>,
+    )
+    .unwrap();
+    let observer = Arc::new(RecordingObserver {
+        reports: Mutex::new(Vec::new()),
+    });
+    session.set_context_report_observer(Some(observer.clone()));
+
+    for text in ["u1", "u2", "u3"] {
+        assert_eq!(run(&mut session, text).await, AgentEndReason::Completed);
+    }
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(reminder_message(&requests[0]).is_none());
+    assert_eq!(
+        reminder_message(&requests[1]).as_deref(),
+        Some(expects_reminder(800).as_str())
+    );
+    assert_eq!(
+        reminder_message(&requests[2]).as_deref(),
+        Some(expects_reminder(400).as_str())
+    );
+
+    let reports = observer.reports.lock().unwrap().clone();
+    assert_eq!(reports.len(), 3);
+    assert_eq!(reports[0].context_epoch, 1);
+    assert_eq!(reports[1].context_epoch, 1);
+    assert_eq!(reports[2].context_epoch, 1);
+    for report in &reports[1..] {
+        assert_eq!(
+            report.epoch_switch_reason, None,
+            "activating or updating S3 budget reminder must not switch context epoch: {report:?}"
+        );
+        assert_eq!(report.first_unexpected_divergence, None);
+    }
+}
+
+#[tokio::test]
 async fn provider_budget_units_charge_units_instead_of_weighted_tokens() {
     let (_dir, ws) = workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![usage_text_with_units(

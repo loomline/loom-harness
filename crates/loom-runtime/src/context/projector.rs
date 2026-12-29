@@ -25,8 +25,8 @@ use super::epoch::{
 use super::ledger::ProjectionLedger;
 use super::pressure::{AnchorState, EpochUsageAnchor, effective_pressure, estimate_s0_tokens};
 use super::projector_commit::{
-    CommittedCallContext, ContextTelemetry, LoopCountersReader, PendingCallContext,
-    ProjectionCommitMiddleware, StagedProjection, commit_staged_into_ledger,
+    CommittedCallContext, ContextTelemetry, LoopCountersReader, LoopNudgeAcceptedHook,
+    PendingCallContext, ProjectionCommitMiddleware, StagedProjection, commit_staged_into_ledger,
 };
 use super::projector_overrides::{
     align_message_entry_ids, apply_frozen_overrides, capture_microcompact_overrides,
@@ -92,6 +92,7 @@ pub struct RuntimeRequestProjector {
     last_formatted_s2_digests: Arc<Mutex<HashSet<String>>>,
     pub(crate) telemetry: Arc<Mutex<ContextTelemetry>>,
     pub(crate) loop_counters_reader: Arc<Mutex<Option<LoopCountersReader>>>,
+    pub(crate) loop_nudge_accepted: Arc<Mutex<Option<LoopNudgeAcceptedHook>>>,
 }
 
 impl RuntimeRequestProjector {
@@ -146,6 +147,7 @@ impl RuntimeRequestProjector {
             last_formatted_s2_digests: Arc::new(Mutex::new(HashSet::new())),
             telemetry: Arc::new(Mutex::new(ContextTelemetry::default())),
             loop_counters_reader: Arc::new(Mutex::new(None)),
+            loop_nudge_accepted: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -455,7 +457,24 @@ impl RuntimeRequestProjector {
             .take()
     }
 
+    /// Bind a callback invoked when the provider accepts a request so deferred
+    /// loop-guard nudge accounting sees the final post-`S3BudgetGate` tail.
+    pub fn set_loop_nudge_accepted_hook(&self, hook: Option<LoopNudgeAcceptedHook>) {
+        *self
+            .loop_nudge_accepted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
     pub(crate) fn commit_pending_call(&self, pending: PendingCallContext) -> CommittedCallContext {
+        let on_nudge_accepted = self
+            .loop_nudge_accepted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(callback) = on_nudge_accepted {
+            callback(&pending.ephemeral_tail, &pending.ephemeral_tail_meta);
+        }
         let input_limit = self.input_limit_tokens();
         let soft_limit = self.soft_limit_tokens();
         let hook_summary = self.current_hook_summary();

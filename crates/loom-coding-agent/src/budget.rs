@@ -3,13 +3,25 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::middleware::ModelCallNext;
-use loom_core::{Hook, LoomError, Message, Middleware, ModelEvent, ModelRequest, ModelStream};
+use loom_core::{
+    ContentBlock, ContextItem, ContextTrust, Hook, LoomError, Message, MessageProvenance,
+    Middleware, ModelEvent, ModelRequest, ModelStream, RequestContext,
+};
 use loom_subagent::RolloutBudget;
 
-/// Request-only reminder injection and pre-call rollout budget enforcement.
-/// Reminders are recomputed from remaining tokens on each request and never
-/// persisted. Usage recording and post-response exhaustion checks run through
-/// [`BudgetUsageHook`] on the `model.response` hook (`after_provider_response`).
+/// Provenance `source` and `dedupe_key` for S3 rollout budget reminders.
+pub const BUDGET_REMINDER_SOURCE: &str = "coding_agent:rollout_budget";
+/// Provenance `kind` for S3 rollout budget reminders.
+pub const BUDGET_REMINDER_KIND: &str = "budget_reminder";
+/// S3 priority above generic extension context (`50`) and loop guard (`65`),
+/// strictly below plan (`80`), error evidence (`90`), and goal (`100`).
+pub const BUDGET_REMINDER_PRIORITY: u8 = 75;
+
+/// Pre-call rollout budget enforcement. Exhaustion refuses the request before
+/// hitting the provider. Volatile remaining-token reminders live in
+/// [`BudgetRequestContextHook`] (S3 `ephemeral_tail`) so S2 `request.messages`
+/// stays strictly append-only. Usage recording and post-response exhaustion
+/// checks run through [`BudgetUsageHook`].
 pub struct BudgetMiddleware {
     budget: Arc<RolloutBudget>,
 }
@@ -17,12 +29,6 @@ pub struct BudgetMiddleware {
 impl BudgetMiddleware {
     pub fn new(budget: Arc<RolloutBudget>) -> Self {
         Self { budget }
-    }
-
-    fn reminder_message(threshold: u64) -> Message {
-        Message::user(format!(
-            "<rollout_budget> You have {threshold} weighted tokens left in the shared session token budget. </rollout_budget>"
-        ))
     }
 }
 
@@ -32,17 +38,59 @@ impl Middleware for BudgetMiddleware {
         "budget"
     }
 
-    async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
+    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
         if let Err(error) = self.budget.check_exhausted() {
             return futures::stream::once(async move { ModelEvent::Error(error) }).boxed();
         }
-        if self.budget.reminder_at_remaining().is_some() {
-            // The threshold decides whether to remind; the message reports the
-            // current remaining amount so it stays accurate after compaction.
-            let remaining = self.budget.remaining_tokens().floor() as u64;
-            request.messages.push(Self::reminder_message(remaining));
-        }
         next(request).await
+    }
+}
+
+/// Request-only S3 context contributor that emits a trusted budget reminder
+/// when the shared [`RolloutBudget`] crosses a configured remaining-token
+/// threshold. Emitting into S3 (`ephemeral_tail`) instead of S2
+/// (`request.messages`) prevents `PrefixDiverged` epoch switches and keeps the
+/// reminder subject to `S3BudgetGate`.
+pub struct BudgetRequestContextHook {
+    budget: Arc<RolloutBudget>,
+}
+
+impl BudgetRequestContextHook {
+    pub fn new(budget: Arc<RolloutBudget>) -> Self {
+        Self { budget }
+    }
+
+    fn reminder_text(remaining: u64) -> String {
+        format!(
+            "<rollout_budget> You have {remaining} weighted tokens left in the shared session token budget. </rollout_budget>"
+        )
+    }
+}
+
+#[async_trait]
+impl Hook for BudgetRequestContextHook {
+    async fn request_context(
+        &self,
+        _context: &RequestContext<'_>,
+    ) -> Result<Vec<ContextItem>, LoomError> {
+        if self.budget.reminder_at_remaining().is_none() {
+            return Ok(Vec::new());
+        }
+        // The threshold decides whether to remind; the text reports the
+        // current remaining amount so it stays accurate after compaction.
+        let remaining = self.budget.remaining_tokens().floor() as u64;
+        Ok(vec![
+            ContextItem::new(
+                vec![ContentBlock::text(Self::reminder_text(remaining))],
+                MessageProvenance {
+                    source: BUDGET_REMINDER_SOURCE.to_string(),
+                    trust: ContextTrust::Trusted,
+                    kind: BUDGET_REMINDER_KIND.to_string(),
+                },
+            )
+            .with_priority(BUDGET_REMINDER_PRIORITY)
+            .with_dedupe_key(BUDGET_REMINDER_SOURCE),
+        ])
     }
 }
 

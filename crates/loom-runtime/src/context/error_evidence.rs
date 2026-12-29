@@ -6,9 +6,9 @@
 //! facts without mutating historical transcript messages or leaking secrets.
 //!
 //! Security & budgeting invariants:
-//! - Priority is [`PRIORITY_ERROR_EVIDENCE`] (`PRIORITY_GOAL - 5 = 95`): inside
-//!   `S3Category::GoalOrError`, strictly below real user goals (`100`) so
-//!   `ext:goal` survives tight S3 budgets.
+//! - Priority is [`PRIORITY_ERROR_EVIDENCE`] (`PRIORITY_GOAL - 10 = 90`): inside
+//!   `S3Category::GoalOrError`, strictly below real user goals (`100`) and goal
+//!   reminders (`95`) so `ext:goal` survives tight S3 budgets without trimming.
 //! - Host/provider/runtime failure summaries emit as `ContextTrust::Trusted`
 //!   (`source: "runtime:error_evidence"`).
 //! - Untrusted tool/MCP/extension error text and hints emit as **separate**
@@ -33,10 +33,10 @@ use serde::{Deserialize, Serialize};
 
 /// S3 priority assigned to error-evidence items.
 ///
-/// Strictly below [`ContextItem::PRIORITY_GOAL`] (`100`) so active goals always
-/// survive tight S3 budgets, while staying inside `S3Category::GoalOrError`
-/// (`>= 90`).
-pub const PRIORITY_ERROR_EVIDENCE: u8 = ContextItem::PRIORITY_GOAL - 5;
+/// Strictly below [`ContextItem::PRIORITY_GOAL`] (`100`) and goal reminders
+/// (`95`) so active goals survive tight S3 budgets without trimming, while
+/// staying inside `S3Category::GoalOrError` (`>= 90`).
+pub const PRIORITY_ERROR_EVIDENCE: u8 = ContextItem::PRIORITY_GOAL - 10;
 
 /// Provenance `kind` used for error-evidence S3 items.
 pub const ERROR_EVIDENCE_KIND: &str = "error_evidence";
@@ -164,11 +164,19 @@ impl ErrorEvidenceStore {
     /// Record a durable [`FailureRecord`] (for example from
     /// `InvocationEnded.error`).
     pub fn record_failure(&self, record: &FailureRecord) {
+        self.record_failure_with_source(record, None);
+    }
+
+    /// Record a durable [`FailureRecord`] with an optional origin-specific
+    /// source identifier (tool name, extension id, delegation id, or provider
+    /// name) so untrusted provenance attributes as `tool:<name>`, `ext:<id>`,
+    /// `delegation:<id>`, or `provider:<name>` instead of `*:unknown`.
+    pub fn record_failure_with_source(&self, record: &FailureRecord, source_name: Option<&str>) {
         let cfg = self.config();
         if !cfg.enabled || cfg.retain_turns == 0 {
             return;
         }
-        let evidence = evidence_from_failure_record(record, cfg.retain_turns);
+        let evidence = evidence_from_failure_record(record, source_name, cfg.retain_turns);
         self.push_evidence(evidence, cfg.max_items.max(1));
     }
 
@@ -250,7 +258,7 @@ impl ErrorEvidenceStore {
         if let Some(record) = latest_failure {
             let remaining = cfg.retain_turns.saturating_sub(trailing_ok_turns);
             if remaining > 0 {
-                let evidence = evidence_from_failure_record(record, remaining);
+                let evidence = evidence_from_failure_record(record, None, remaining);
                 self.push_evidence(evidence, cfg.max_items.max(1));
             }
         }
@@ -274,9 +282,9 @@ impl ErrorEvidenceStore {
         let mut untrusted_items: Vec<UntrustedDetail> = Vec::new();
         let mut seen_untrusted_sources: HashSet<String> = HashSet::new();
 
-        // Surface the current transcript's latest real tool error ahead of
+        // Surface the current transcript's latest trailing tool error ahead of
         // buffered prior-turn failures so default `max_items` cannot starve
-        // active tool error details behind an older `provider:unknown` entry.
+        // active tool error details behind an older buffered entry.
         let origins = self
             .tool_origins
             .lock()
@@ -395,6 +403,7 @@ impl Hook for RuntimeErrorEvidenceHook {
 
 fn evidence_from_failure_record(
     record: &FailureRecord,
+    source_name: Option<&str>,
     turns_remaining: usize,
 ) -> BufferedEvidence {
     let kind = error_kind_label(record.kind);
@@ -409,11 +418,16 @@ fn evidence_from_failure_record(
         .map(|c| format!("/{c}"))
         .unwrap_or_default();
 
+    let name = source_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_source_segment)
+        .unwrap_or_else(|| "unknown".to_string());
     let untrusted_source = match record.origin {
-        FailureOrigin::Tool => Some("tool:unknown".to_string()),
-        FailureOrigin::Extension => Some("ext:unknown".to_string()),
-        FailureOrigin::Delegation => Some("delegation:unknown".to_string()),
-        FailureOrigin::Provider => Some("provider:unknown".to_string()),
+        FailureOrigin::Tool => Some(format!("tool:{name}")),
+        FailureOrigin::Extension => Some(format!("ext:{name}")),
+        FailureOrigin::Delegation => Some(format!("delegation:{name}")),
+        FailureOrigin::Provider => Some(format!("provider:{name}")),
         _ => None,
     };
 
@@ -467,22 +481,12 @@ fn latest_real_tool_error(
     if cfg.retain_turns == 0 {
         return None;
     }
-    let mut trailing_ok_assistant_turns = 0usize;
+    // Restrict strictly to the trailing contiguous `Role::Tool` batch so
+    // resolved errors from earlier tool rounds or prior user turns are never
+    // re-injected into S3.
     for message in messages.iter().rev() {
-        if message.role == Role::Assistant
-            && !message
-                .content
-                .iter()
-                .any(|b| matches!(b, ContentBlock::ToolCall { .. }))
-        {
-            trailing_ok_assistant_turns = trailing_ok_assistant_turns.saturating_add(1);
-            if trailing_ok_assistant_turns >= cfg.retain_turns {
-                return None;
-            }
-            continue;
-        }
         if message.role != Role::Tool {
-            continue;
+            break;
         }
         for block in message.content.iter().rev() {
             let ContentBlock::ToolResult {

@@ -543,17 +543,7 @@ impl RuntimeSession {
         let s3_budget = Arc::new(Mutex::new(hooks.s3_budget));
         let loop_guard = Arc::new(Mutex::new(hooks.loop_guard));
         let loop_guard_state = Arc::new(Mutex::new(FailureLoopState::new()));
-        let loop_reader_state = Arc::clone(&loop_guard_state);
-        request_projector.set_loop_counters_reader(Some(Arc::new(move || {
-            let stats = loop_reader_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .stats();
-            (
-                stats.nudges_emitted as usize,
-                stats.escalations_triggered as usize,
-            )
-        })));
+        context_controls::wire_loop_guard_callbacks(&request_projector, &loop_guard_state);
         let error_evidence = ErrorEvidenceStore::new(hooks.error_evidence);
         let capability_health = Arc::new(Mutex::new(CapabilityHealthSnapshot::new()));
         let compaction_thrash = Arc::new(Mutex::new(compaction::CompactionThrashState::default()));

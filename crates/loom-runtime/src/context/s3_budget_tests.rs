@@ -619,3 +619,64 @@ fn over_estimated_multiline_plan_keeps_all_lines_intact_with_zero_trimmed_count(
         "all lines of intact multiline plan must be preserved: {body:?}"
     );
 }
+
+#[test]
+fn step_five_preserves_goal_and_reminder_tiers_before_trimming_error_evidence() {
+    let gate = S3BudgetGate::new(S3BudgetConfig::new(2_000, 600));
+    let mut items = vec![
+        ContextItem::new(
+            vec![ContentBlock::text(tokens_text(1_200, 'g'))],
+            prov("ext:goal", "goal_objective"),
+        )
+        .with_priority(ContextItem::PRIORITY_GOAL),
+        ContextItem::new(
+            vec![ContentBlock::text(tokens_text(500, 'm'))],
+            prov("ext:goal", "goal_reminder"),
+        )
+        .with_priority(95),
+        ContextItem::new(
+            vec![ContentBlock::text(tokens_text(1_000, 'e'))],
+            prov("runtime:error_evidence", "error_evidence"),
+        )
+        .with_priority(PRIORITY_ERROR_EVIDENCE),
+    ];
+
+    let stats = gate.apply_items(&mut items);
+    assert_eq!(stats.estimated_tokens, 2_000);
+    assert_eq!(stats.dropped_count, 0);
+    assert_eq!(stats.trimmed_count, 1);
+    assert_eq!(items.len(), 3);
+    assert_eq!(estimate_content_tokens(&items[0].content), 1_200);
+    assert_eq!(estimate_content_tokens(&items[1].content), 500);
+    assert_eq!(estimate_content_tokens(&items[2].content), 300);
+
+    // When higher tiers alone exceed budget, lower error_evidence is dropped first
+    // and goal_objective (100) stays untouched before trimming goal_reminder (95).
+    let gate_tight = S3BudgetGate::new(S3BudgetConfig::new(1_500, 500));
+    let mut tight_items = vec![
+        ContextItem::new(
+            vec![ContentBlock::text(tokens_text(1_000, 'g'))],
+            prov("ext:goal", "goal_objective"),
+        )
+        .with_priority(ContextItem::PRIORITY_GOAL),
+        ContextItem::new(
+            vec![ContentBlock::text(tokens_text(600, 'm'))],
+            prov("ext:goal", "goal_reminder"),
+        )
+        .with_priority(95),
+        ContextItem::new(
+            vec![ContentBlock::text(tokens_text(600, 'e'))],
+            prov("runtime:error_evidence", "error_evidence"),
+        )
+        .with_priority(PRIORITY_ERROR_EVIDENCE),
+    ];
+    let tight_stats = gate_tight.apply_items(&mut tight_items);
+    assert_eq!(tight_stats.estimated_tokens, 1_500);
+    assert_eq!(tight_stats.dropped_count, 1);
+    assert_eq!(tight_stats.trimmed_count, 1);
+    assert_eq!(tight_items.len(), 2);
+    assert_eq!(tight_items[0].provenance.kind, "goal_objective");
+    assert_eq!(estimate_content_tokens(&tight_items[0].content), 1_000);
+    assert_eq!(tight_items[1].provenance.kind, "goal_reminder");
+    assert_eq!(estimate_content_tokens(&tight_items[1].content), 500);
+}

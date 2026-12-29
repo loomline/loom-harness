@@ -70,7 +70,7 @@ fn tight_s3_budget_preserves_goal_over_error_evidence() {
         "active goal must survive tight S3 budget: {:?}",
         request.ephemeral_tail
     );
-    assert_eq!(PRIORITY_ERROR_EVIDENCE, 95);
+    assert_eq!(PRIORITY_ERROR_EVIDENCE, 90);
 }
 
 #[tokio::test]

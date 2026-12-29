@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use futures::Stream;
 use loom_compaction::estimate_messages_tokens;
 use loom_core::{
-    ContentBlock, ErrorKind, Message, Middleware, ModelCallNext, ModelEvent, ModelRequest,
-    ModelStream, ToolDefinition, Usage, normalize_ephemeral_tail_with_meta,
+    ContentBlock, EphemeralItemMeta, ErrorKind, Message, Middleware, ModelCallNext, ModelEvent,
+    ModelRequest, ModelStream, ToolDefinition, Usage, normalize_ephemeral_tail_with_meta,
     normalize_request_messages,
 };
 
@@ -33,6 +33,10 @@ use super::s3_budget::S3GateStats;
 /// Reader callback supplying `(nudges_emitted, escalations_triggered)` from
 /// the session's `FailureLoopState`.
 pub type LoopCountersReader = Arc<dyn Fn() -> (usize, usize) + Send + Sync>;
+
+/// Callback invoked once the provider accepts a request, receiving the final
+/// post-`S3BudgetGate` `ephemeral_tail` and aligned `ephemeral_tail_meta`.
+pub type LoopNudgeAcceptedHook = Arc<dyn Fn(&[Message], &[EphemeralItemMeta]) + Send + Sync>;
 
 /// Metadata-only error/retry/compaction counters attached to emitted
 /// [`ContextReport`] values.
@@ -367,6 +371,7 @@ pub(crate) struct PendingCallContext {
     pub tools: Vec<ToolDefinition>,
     pub messages: Vec<Message>,
     pub ephemeral_tail: Vec<Message>,
+    pub ephemeral_tail_meta: Vec<EphemeralItemMeta>,
 }
 
 /// Committed pre-send metadata held while a provider stream that already
@@ -740,6 +745,7 @@ impl Middleware for ProjectionCommitMiddleware {
                 tools: request.tools.clone(),
                 messages: request.messages.clone(),
                 ephemeral_tail: request.ephemeral_tail.clone(),
+                ephemeral_tail_meta: request.ephemeral_tail_meta.clone(),
             };
             if let Some(err) = self.check_hard_input_limit(&request) {
                 return self.hard_input_limit_stream(err, Some(ctx));
@@ -757,6 +763,7 @@ impl Middleware for ProjectionCommitMiddleware {
                     ctx.tools = request.tools.clone();
                     ctx.messages = request.messages.clone();
                     ctx.ephemeral_tail = request.ephemeral_tail.clone();
+                    ctx.ephemeral_tail_meta = request.ephemeral_tail_meta.clone();
                     ctx
                 });
             if let Some(err) = self.check_hard_input_limit(&request) {

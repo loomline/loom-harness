@@ -572,6 +572,9 @@ impl SubagentHost {
             child_hooks.add(Arc::new(crate::budget::BudgetUsageHook::new(Arc::clone(
                 budget,
             ))));
+            child_hooks.add(Arc::new(crate::budget::BudgetRequestContextHook::new(
+                Arc::clone(budget),
+            )));
         }
         let model_switch_slot = ModelSwitchSlot::new();
         self.register_model_switch_slot_for_child(child_session_id, model_switch_slot.clone());

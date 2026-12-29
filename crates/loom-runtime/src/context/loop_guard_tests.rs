@@ -217,7 +217,7 @@ fn respects_window_size_and_disabled_config() {
 }
 
 #[test]
-fn max_nudges_caps_repeated_s3_items() {
+fn max_nudges_caps_only_delivered_s3_items_and_aborted_or_dropped_requests_do_not_burn() {
     let cfg = FailureLoopConfig::default().with_max_nudges(2);
     let mut state = FailureLoopState::new();
     let mut messages = vec![Message::user("go")];
@@ -238,8 +238,49 @@ fn max_nudges_caps_repeated_s3_items() {
         false,
     ));
 
-    assert!(state.select_nudge(&messages, cfg).is_some());
-    assert!(state.select_nudge(&messages, cfg).is_some());
+    // Aborted / never-accepted request: select_nudge without record_nudge_sent burns 0.
+    let first = state.select_nudge(&messages, cfg).expect("nudge 1");
+    assert_eq!(state.stats().nudges_emitted, 0);
+
+    // Request accepted, but S3BudgetGate dropped the nudge: burns 0.
+    assert!(!state.record_nudge_sent(&[], &[]));
+    assert_eq!(state.stats().nudges_emitted, 0);
+
+    // Spoofed/replaced text under the same provenance does not burn.
+    let _ = state.select_nudge(&messages, cfg).expect("nudge 1 retry");
+    let spoofed =
+        Message::user("completely different content").with_provenance(first.provenance.clone());
+    assert!(!state.record_nudge_sent(&[spoofed], &[]));
+    assert_eq!(state.stats().nudges_emitted, 0);
+
+    // Accepted request carrying the wrapped nudge burns 1.
+    let item1 = state.select_nudge(&messages, cfg).expect("nudge 1 sent");
+    let wrapped_text = format!(
+        "[context-item source=\"runtime:loop_guard\" trust=\"trusted\" kind=\"loop_guard\"]\n{}\n[/context-item]",
+        match &item1.content[0] {
+            ContentBlock::Text { text } => text.as_str(),
+            _ => panic!("expected text"),
+        }
+    );
+    let delivered1 = Message::user(wrapped_text).with_provenance(item1.provenance.clone());
+    assert!(state.record_nudge_sent(&[delivered1], &[]));
+    assert_eq!(state.stats().nudges_emitted, 1);
+
+    // Calling record_nudge_sent again without a new select_nudge is a no-op (retry safety).
+    assert!(!state.record_nudge_sent(&[], &[]));
+    assert_eq!(state.stats().nudges_emitted, 1);
+
+    // Second accepted nudge reaches max_nudges=2.
+    let item2 = state.select_nudge(&messages, cfg).expect("nudge 2 sent");
+    let delivered2 = Message::new(Role::User, item2.content).with_provenance(item2.provenance);
+    let meta2 = vec![EphemeralItemMeta {
+        priority: PRIORITY_LOOP_GUARD,
+        dedupe_key: Some(LOOP_GUARD_SOURCE.to_string()),
+        estimated_tokens: None,
+        content_digest: String::new(),
+        provenance: delivered2.provenance.clone(),
+    }];
+    assert!(state.record_nudge_sent(&[delivered2], &meta2));
     assert!(state.select_nudge(&messages, cfg).is_none());
     assert_eq!(state.stats().nudges_emitted, 2);
 }

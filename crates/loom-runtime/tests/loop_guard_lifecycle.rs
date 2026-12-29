@@ -421,3 +421,110 @@ async fn expired_suspension_returns_suspension_expired_and_denial_returns_user_r
         Some("suspension_expired")
     );
 }
+
+#[tokio::test]
+async fn loop_guard_aborted_and_s3_dropped_requests_do_not_burn_max_nudges() {
+    let env = TestEnv::new();
+    let calls = Arc::new(Mutex::new(0));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_msg("c1", "flaky", json!({"x": 1})),
+        tool_call_msg("c2", "flaky", json!({"x": 1})),
+        // Non-retryable provider failure before acceptance: must not burn max_nudges=1.
+        vec![ModelEvent::Error(
+            LoomError::new(ErrorKind::InvalidRequest, "rejected before send").with_retryable(false),
+        )],
+        // Next turn runs with S3 max_tokens=0 so S3BudgetGate drops the nudge: still must not burn.
+        vec![ModelEvent::Message(Message::assistant_text("dropped"))],
+    ]));
+    let hooks = RuntimeHooks::new()
+        .with_tool(Arc::new(FailingTool {
+            name: "flaky",
+            calls: Arc::clone(&calls),
+        }))
+        .with_loop_guard(
+            FailureLoopConfig::default()
+                .with_error_threshold(2)
+                .with_max_nudges(1),
+        );
+    let mut session = env.start(
+        bypass_config("gpt-4o-mini"),
+        "gpt-4o-mini",
+        Some(provider.clone()),
+        hooks,
+    );
+
+    let first_end = session
+        .run_turn("trigger loop", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(first_end, AgentEndReason::Error);
+    assert_eq!(
+        session.loop_guard_stats().nudges_emitted,
+        0,
+        "aborted request before provider acceptance must not burn max_nudges"
+    );
+
+    // Force S3BudgetGate to drop the nudge on an accepted request.
+    session.set_s3_budget(loom_runtime::S3BudgetConfig::new(0, 0));
+    let dropped_end = session
+        .run_turn("s3 dropped", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(dropped_end, AgentEndReason::Completed);
+    assert_eq!(
+        session.loop_guard_stats().nudges_emitted,
+        0,
+        "S3BudgetGate-dropped nudge must not burn max_nudges"
+    );
+
+    // Verify a subsequent accepted request (including retryable failure before
+    // acceptance) emits the nudge and charges max_nudges exactly once.
+    let p2 = Arc::new(ScriptedProvider::new(vec![
+        tool_call_msg("d1", "flaky", json!({"y": 1})),
+        tool_call_msg("d2", "flaky", json!({"y": 1})),
+        // Retryable error before provider acceptance: must not burn max_nudges.
+        vec![ModelEvent::Error(
+            LoomError::new(ErrorKind::Upstream, "transient").with_retryable(true),
+        )],
+        // Retry succeeds and delivers the nudge: must burn exactly 1.
+        vec![ModelEvent::Message(Message::assistant_text("delivered"))],
+    ]));
+    let mut session2 = env.start(
+        bypass_config("gpt-4o-mini"),
+        "gpt-4o-mini",
+        Some(p2.clone()),
+        RuntimeHooks::new()
+            .with_tool(Arc::new(FailingTool {
+                name: "flaky",
+                calls: Arc::new(Mutex::new(0)),
+            }))
+            .with_loop_guard(
+                FailureLoopConfig::default()
+                    .with_error_threshold(2)
+                    .with_max_nudges(1),
+            ),
+    );
+    assert_eq!(
+        session2
+            .run_turn("loop then retry", CancellationToken::new(), &mut |_| {})
+            .await
+            .unwrap(),
+        AgentEndReason::Completed
+    );
+    let reqs2 = p2.requests();
+    assert_eq!(reqs2.len(), 4);
+    assert!(
+        reqs2[3].ephemeral_tail.iter().any(|m| {
+            m.provenance
+                .as_ref()
+                .is_some_and(|p| p.source == "runtime:loop_guard")
+        }),
+        "retry must still carry the loop_guard nudge: {:?}",
+        reqs2[3].ephemeral_tail
+    );
+    assert_eq!(
+        session2.loop_guard_stats().nudges_emitted,
+        1,
+        "accepted request carrying nudge must record exactly 1 nudge"
+    );
+}

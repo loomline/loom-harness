@@ -1,19 +1,12 @@
 use std::path::Path;
 
-use loom_core::{
-    ContentBlock, ContextItem, ContextTrust, Hook, LoomError, MessageProvenance, PromptSection,
-    RequestContext, SystemPrompt, ToolDefinition,
-};
+use loom_core::{PromptSection, SystemPrompt, ToolDefinition};
 use loom_resources::ResourceSet;
 use loom_runtime::PromptParts;
-
-use crate::permission::PlanModeState;
 
 /// Maximum inline plan characters included in S3 `request_context` before
 /// truncating with a pointer to read the full plan file.
 pub const PLAN_CONTEXT_MAX_CHARS: usize = 2_000;
-
-const PLAN_MODE_CONSTRAINT: &str = "Plan mode is active (read-only; only plan file edits are permitted until the plan is approved).";
 
 pub const GUIDELINES: [&str; 6] = [
     "- Use tools to inspect and modify files in the workspace.",
@@ -79,7 +72,7 @@ fn build_system_prompt_sections_inner(
     // Tool schemas already travel in `ModelRequest.tools`; omitting a static
     // `# Tools` copy from S0 prevents token duplication and stale S0 text
     // after `tool_search` or `tool_loadout`. Mutable plan contents live in S3
-    // via `PlanPromptHook::request_context` so plan edits preserve S0 cache.
+    // via `PlanRequestContextHook::request_context` so plan edits preserve S0 cache.
     let mut parts = PromptParts::new()
         .with_role(default_role_section())
         .with_environment(PromptSection::new(
@@ -99,71 +92,6 @@ fn build_system_prompt_sections_inner(
         trust_project,
     );
     prompt
-}
-
-fn truncate_plan_preview(contents: &str, max_chars: usize) -> (&str, bool) {
-    match contents.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => (&contents[..byte_idx], true),
-        None => (contents, false),
-    }
-}
-
-/// Injects active plan mode status and a bounded preview + path handle of the
-/// session plan into S3 (`request_context`) on every model call. Keeping
-/// mutable plan state out of S0 (`SystemPrompt`) prevents plan edits from
-/// invalidating the system prompt cache or bumping `context_epoch`.
-pub struct PlanPromptHook {
-    plan: PlanModeState,
-}
-
-impl PlanPromptHook {
-    pub fn new(plan: PlanModeState) -> Self {
-        Self { plan }
-    }
-}
-
-#[async_trait::async_trait]
-impl Hook for PlanPromptHook {
-    async fn request_context(
-        &self,
-        _context: &RequestContext<'_>,
-    ) -> Result<Vec<ContextItem>, LoomError> {
-        let active = self.plan.is_active();
-        let contents = self.plan.plan_contents();
-        if !active && contents.is_none() {
-            return Ok(Vec::new());
-        }
-
-        let mut parts = Vec::new();
-        if active {
-            parts.push(PLAN_MODE_CONSTRAINT.to_string());
-        }
-        if let Some(contents) = contents {
-            let plan_path = self.plan.plan_path();
-            let path_display = plan_path.display();
-            let (preview, truncated) = truncate_plan_preview(&contents, PLAN_CONTEXT_MAX_CHARS);
-            if truncated {
-                parts.push(format!(
-                    "Current plan ({path_display}):\n{preview}\n...[truncated; read {path_display} for the full plan]"
-                ));
-            } else {
-                parts.push(format!("Current plan ({path_display}):\n{preview}"));
-            }
-        }
-
-        Ok(vec![
-            ContextItem::new(
-                vec![ContentBlock::text(parts.join("\n\n"))],
-                MessageProvenance {
-                    source: "coding_agent:plan".to_string(),
-                    trust: ContextTrust::Trusted,
-                    kind: "plan_context".to_string(),
-                },
-            )
-            .with_priority(ContextItem::PRIORITY_PLAN)
-            .with_dedupe_key("coding_agent:plan"),
-        ])
-    }
 }
 
 /// Rendered system prompt text for backward-compatible callers and snapshots.

@@ -267,6 +267,15 @@ async fn plan_extension_toggles_via_tools_command_and_rpc_with_ui_modal_and_foot
             .contains("Plan mode is active"),
         "plan_mode section must be omitted when inactive"
     );
+    assert!(
+        !inactive_req.ephemeral_tail.iter().any(|m| {
+            m.provenance
+                .as_ref()
+                .is_some_and(|p| p.source == "coding_agent:plan")
+        }),
+        "completed plan must not be injected into S3 after exiting plan mode: {:?}",
+        inactive_req.ephemeral_tail
+    );
 
     // ext/plan/toggle toggles on and off.
     let toggled_on = composite
@@ -289,6 +298,37 @@ async fn plan_extension_toggles_via_tools_command_and_rpc_with_ui_modal_and_foot
         .await
         .unwrap();
     assert_eq!(toggled_off["active"], json!(false));
+}
+
+#[tokio::test]
+async fn plan_request_context_hook_skips_inactive_plan_unless_opted_in() {
+    use loom_coding_agent::builtins::PlanRequestContextHook;
+    use loom_coding_agent::permission::PlanModeState;
+    use loom_core::{Hook, ModelParams, RequestContext, SystemPrompt};
+
+    let dir = tempdir().unwrap();
+    let state = PlanModeState::new(dir.path(), "session-inactive");
+    let plan_path = state.plan_path();
+    std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+    std::fs::write(&plan_path, "# Completed Plan\n1. already done").unwrap();
+    assert!(!state.is_active());
+
+    let sys = SystemPrompt::default();
+    let params = ModelParams::default();
+    let ctx = RequestContext {
+        messages: &[],
+        system_prompt: &sys,
+        tools: &[],
+        params: &params,
+    };
+
+    let default_hook = PlanRequestContextHook::new(state.clone());
+    assert!(default_hook.request_context(&ctx).await.unwrap().is_empty());
+
+    let opt_in_hook = PlanRequestContextHook::new(state).with_inject_when_inactive(true);
+    let items = opt_in_hook.request_context(&ctx).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].provenance.source, "coding_agent:plan");
 }
 
 #[tokio::test]
