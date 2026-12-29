@@ -846,6 +846,7 @@ async fn extension_ui_resolve_effect_uses_explicit_session_id_and_values() {
                     session_id: "session-old".to_string(),
                     request_id: "req-1".to_string(),
                     action: ExtensionUiAction::Submitted,
+                    action_id: None,
                     values: BTreeMap::from([
                         ("color".to_string(), json!("blue")),
                         ("verbose".to_string(), json!(true)),

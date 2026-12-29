@@ -43,6 +43,7 @@ fn default_response() -> ExtensionUiResponse {
     ExtensionUiResponse {
         action: ExtensionUiAction::Submitted,
         values: BTreeMap::new(),
+        action_id: None,
     }
 }
 

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crossterm::event::{KeyCode, KeyModifiers};
-use loom_app_client::ExtensionUiAction;
+use loom_app_client::{ExtensionUiAction, UiAction};
 
 use crate::action::Action;
 use crate::input::KeyStroke;
@@ -22,11 +22,13 @@ fn ctrl_or_alt(key: KeyStroke) -> bool {
 pub(crate) struct ExtensionUiBindings<'a> {
     pub session_id: &'a str,
     pub request_id: &'a str,
+    pub actions: &'a [UiAction],
 }
 
 pub(crate) struct ExtensionUiKeyState<'a> {
     pub controls: &'a mut [ExtensionUiControlState],
     pub focus: &'a mut usize,
+    pub selected_action: &'a mut usize,
     pub scroll: &'a mut usize,
     pub follow_focus: &'a mut bool,
     pub submitting: &'a mut bool,
@@ -36,14 +38,27 @@ pub(crate) struct ExtensionUiKeyState<'a> {
 fn resolve_effect(
     bindings: ExtensionUiBindings<'_>,
     action: ExtensionUiAction,
+    action_id: Option<String>,
     values: BTreeMap<String, serde_json::Value>,
 ) -> ModalKeyOutcome {
     ModalKeyOutcome::CloseWith(Effect::ExtensionUiResolve {
         session_id: bindings.session_id.to_string(),
         request_id: bindings.request_id.to_string(),
         action,
+        action_id,
         values,
     })
+}
+
+fn current_action_id(actions: &[UiAction], selected_action: usize) -> Option<String> {
+    actions
+        .get(selected_action)
+        .or_else(|| actions.first())
+        .map(|action| action.id.clone())
+}
+
+fn focus_count(controls: &[ExtensionUiControlState], actions: &[UiAction]) -> usize {
+    controls.len() + usize::from(!actions.is_empty())
 }
 
 fn step_focus(focus: &mut usize, len: usize, delta: isize) {
@@ -69,6 +84,41 @@ fn cycle_select(controls: &mut [ExtensionUiControlState], focus: usize, delta: i
     }
 }
 
+fn cycle_multi_select(controls: &mut [ExtensionUiControlState], focus: usize, delta: isize) {
+    if let Some(ExtensionUiControlState::MultiSelect {
+        options, cursor, ..
+    }) = controls.get_mut(focus)
+    {
+        if options.is_empty() {
+            *cursor = 0;
+        } else {
+            let len = options.len() as isize;
+            *cursor = (*cursor as isize + delta).rem_euclid(len) as usize;
+        }
+    }
+}
+
+fn toggle_multi_select(controls: &mut [ExtensionUiControlState], focus: usize) {
+    if let Some(ExtensionUiControlState::MultiSelect {
+        options,
+        selected,
+        cursor,
+        ..
+    }) = controls.get_mut(focus)
+    {
+        if options.is_empty() {
+            return;
+        }
+        let target = (*cursor).min(options.len() - 1);
+        if let Some(pos) = selected.iter().position(|&idx| idx == target) {
+            selected.remove(pos);
+        } else {
+            selected.push(target);
+            selected.sort_unstable();
+        }
+    }
+}
+
 fn toggle_confirm(controls: &mut [ExtensionUiControlState], focus: usize) {
     if let Some(ExtensionUiControlState::Confirm { value, .. }) = controls.get_mut(focus) {
         *value = !*value;
@@ -85,6 +135,13 @@ fn is_select(controls: &[ExtensionUiControlState], focus: usize) -> bool {
     matches!(
         controls.get(focus),
         Some(ExtensionUiControlState::Select { .. })
+    )
+}
+
+fn is_multi_select(controls: &[ExtensionUiControlState], focus: usize) -> bool {
+    matches!(
+        controls.get(focus),
+        Some(ExtensionUiControlState::MultiSelect { .. })
     )
 }
 
@@ -105,17 +162,29 @@ pub(crate) fn extension_ui_key(
     let ExtensionUiKeyState {
         controls,
         focus,
+        selected_action,
         scroll,
         follow_focus,
         submitting,
         error,
     } = state;
     if action == Some(Action::ModalCancel) {
-        return resolve_effect(bindings, ExtensionUiAction::Cancelled, BTreeMap::new());
+        return resolve_effect(
+            bindings,
+            ExtensionUiAction::Cancelled,
+            None,
+            BTreeMap::new(),
+        );
     }
     if *submitting {
         return ModalKeyOutcome::None;
     }
+    if !bindings.actions.is_empty() && *selected_action >= bindings.actions.len() {
+        *selected_action = 0;
+    }
+    let total_focus = focus_count(controls, bindings.actions);
+    let on_action_bar = !bindings.actions.is_empty() && *focus == controls.len();
+
     // Alt+R toggles reveal/mask on a focused secret input.
     if key.modifiers.contains(KeyModifiers::ALT)
         && !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -129,7 +198,7 @@ pub(crate) fn extension_ui_key(
         *revealed = !*revealed;
         return ModalKeyOutcome::None;
     }
-    // Ctrl+S submits immediately from any field.
+    // Ctrl+S submits immediately from any field using the selected action id (if any).
     let explicit_submit = key.modifiers.contains(KeyModifiers::CONTROL)
         && !key.modifiers.contains(KeyModifiers::ALT)
         && matches!(key.code, KeyCode::Char('s' | 'S'));
@@ -140,11 +209,12 @@ pub(crate) fn extension_ui_key(
             session_id: bindings.session_id.to_string(),
             request_id: bindings.request_id.to_string(),
             action: ExtensionUiAction::Submitted,
+            action_id: current_action_id(bindings.actions, *selected_action),
             values: extension_ui_values(controls),
         });
     }
     if action == Some(Action::ModalConfirm) {
-        if !controls.is_empty() && *focus + 1 < controls.len() {
+        if total_focus > 0 && *focus + 1 < total_focus {
             *focus += 1;
             *follow_focus = true;
             return ModalKeyOutcome::None;
@@ -155,6 +225,7 @@ pub(crate) fn extension_ui_key(
             session_id: bindings.session_id.to_string(),
             request_id: bindings.request_id.to_string(),
             action: ExtensionUiAction::Submitted,
+            action_id: current_action_id(bindings.actions, *selected_action),
             values: extension_ui_values(controls),
         });
     }
@@ -170,25 +241,57 @@ pub(crate) fn extension_ui_key(
         }
         return ModalKeyOutcome::None;
     }
-    if controls.is_empty() {
+    if total_focus == 0 {
         *focus = 0;
-    } else if *focus >= controls.len() {
-        *focus = controls.len() - 1;
+    } else if *focus >= total_focus {
+        *focus = total_focus - 1;
     }
 
-    // Tab/Shift+Tab always move between controls, including while editing.
+    // Tab/Shift+Tab always move between controls (and the action bar), including while editing.
     if !ctrl_or_alt(key) && key.code == KeyCode::Tab {
-        step_focus(focus, controls.len(), 1);
+        step_focus(focus, total_focus, 1);
         *follow_focus = true;
         return ModalKeyOutcome::None;
     }
     if key.code == KeyCode::BackTab {
-        step_focus(focus, controls.len(), -1);
+        step_focus(focus, total_focus, -1);
         *follow_focus = true;
         return ModalKeyOutcome::None;
     }
 
-    if let Some(ExtensionUiControlState::Input { composer, .. }) = controls.get_mut(*focus) {
+    if on_action_bar {
+        let len = bindings.actions.len() as isize;
+        match action {
+            Some(Action::ModalPrev | Action::ModalUp) => {
+                *selected_action = (*selected_action as isize - 1).rem_euclid(len) as usize;
+                return ModalKeyOutcome::None;
+            }
+            Some(Action::ModalNext | Action::ModalDown) => {
+                *selected_action = (*selected_action as isize + 1).rem_euclid(len) as usize;
+                return ModalKeyOutcome::None;
+            }
+            Some(
+                Action::ModalPageUp
+                | Action::ModalPageDown
+                | Action::ModalTop
+                | Action::ModalBottom,
+            ) => {}
+            _ => {
+                if action.is_none() && !ctrl_or_alt(key) && matches!(key.code, KeyCode::Char(' ')) {
+                    *submitting = true;
+                    *error = None;
+                    return ModalKeyOutcome::Effect(Effect::ExtensionUiResolve {
+                        session_id: bindings.session_id.to_string(),
+                        request_id: bindings.request_id.to_string(),
+                        action: ExtensionUiAction::Submitted,
+                        action_id: current_action_id(bindings.actions, *selected_action),
+                        values: extension_ui_values(controls),
+                    });
+                }
+                return ModalKeyOutcome::None;
+            }
+        }
+    } else if let Some(ExtensionUiControlState::Input { composer, .. }) = controls.get_mut(*focus) {
         if composer.handle_edit_key(key, width) {
             *follow_focus = true;
             return ModalKeyOutcome::None;
@@ -206,13 +309,16 @@ pub(crate) fn extension_ui_key(
         }
     } else if !controls.is_empty() {
         let select = is_select(controls, *focus);
+        let multi = is_multi_select(controls, *focus);
         let confirm = is_confirm(controls, *focus);
         match action {
             Some(Action::ModalUp) => {
                 if select {
                     cycle_select(controls, *focus, -1);
+                } else if multi {
+                    cycle_multi_select(controls, *focus, -1);
                 } else {
-                    step_focus(focus, controls.len(), -1);
+                    step_focus(focus, total_focus, -1);
                     *follow_focus = true;
                 }
                 return ModalKeyOutcome::None;
@@ -220,8 +326,10 @@ pub(crate) fn extension_ui_key(
             Some(Action::ModalDown) => {
                 if select {
                     cycle_select(controls, *focus, 1);
+                } else if multi {
+                    cycle_multi_select(controls, *focus, 1);
                 } else {
-                    step_focus(focus, controls.len(), 1);
+                    step_focus(focus, total_focus, 1);
                     *follow_focus = true;
                 }
                 return ModalKeyOutcome::None;
@@ -231,27 +339,31 @@ pub(crate) fn extension_ui_key(
                     KeyCode::Left => {
                         if select {
                             cycle_select(controls, *focus, -1);
+                        } else if multi {
+                            cycle_multi_select(controls, *focus, -1);
                         } else if confirm {
                             toggle_confirm(controls, *focus);
                         } else {
-                            step_focus(focus, controls.len(), -1);
+                            step_focus(focus, total_focus, -1);
                             *follow_focus = true;
                         }
                     }
                     KeyCode::Right => {
                         if select {
                             cycle_select(controls, *focus, 1);
+                        } else if multi {
+                            cycle_multi_select(controls, *focus, 1);
                         } else if confirm {
                             toggle_confirm(controls, *focus);
                         } else {
-                            step_focus(focus, controls.len(), 1);
+                            step_focus(focus, total_focus, 1);
                             *follow_focus = true;
                         }
                     }
                     _ => {
                         step_focus(
                             focus,
-                            controls.len(),
+                            total_focus,
                             if action == Some(Action::ModalNext) {
                                 1
                             } else {
@@ -277,6 +389,8 @@ pub(crate) fn extension_ui_key(
                     if ch == ' ' {
                         if confirm {
                             toggle_confirm(controls, *focus);
+                        } else if multi {
+                            toggle_multi_select(controls, *focus);
                         } else if select {
                             cycle_select(controls, *focus, 1);
                         }

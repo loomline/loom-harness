@@ -177,6 +177,7 @@ impl TrustCommandHandler {
                     default: Some(OPT_DENY_SESSION.to_string()),
                 },
             ],
+            actions: Vec::new(),
         };
         let handle = broker
             .show(ExtensionUiRequest {

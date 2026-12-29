@@ -40,8 +40,8 @@ use loom_app_server::{
 };
 use loom_core::{ErrorKind, LoomError};
 use loom_protocol::ui::{
-    ExtensionUiAction, ExtensionUiResponse, MAX_UI_VALUE_BYTES, UiDocument, UiListItem, UiNode,
-    validate_ui_document, validate_ui_response,
+    ExtensionUiAction, ExtensionUiResponse, UiDocument, UiNode, validate_ui_document,
+    validate_ui_response,
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::{mpsc, oneshot};
@@ -148,6 +148,7 @@ fn submitted_response() -> ExtensionUiResponse {
     ExtensionUiResponse {
         action: ExtensionUiAction::Submitted,
         values: BTreeMap::new(),
+        action_id: None,
     }
 }
 
@@ -155,6 +156,7 @@ fn cancelled_response() -> ExtensionUiResponse {
     ExtensionUiResponse {
         action: ExtensionUiAction::Cancelled,
         values: BTreeMap::new(),
+        action_id: None,
     }
 }
 
@@ -162,9 +164,14 @@ fn node_has_interactive(node: &UiNode) -> bool {
     match node {
         UiNode::Row { children } => children.iter().any(node_has_interactive),
         UiNode::Form { fields, .. } => fields.iter().any(node_has_interactive),
-        UiNode::Select { .. } | UiNode::Confirm { .. } | UiNode::Input { .. } => true,
+        UiNode::Select { .. }
+        | UiNode::MultiSelect { .. }
+        | UiNode::Confirm { .. }
+        | UiNode::Input { .. } => true,
         UiNode::Text { .. }
         | UiNode::Markdown { .. }
+        | UiNode::Code { .. }
+        | UiNode::Diff { .. }
         | UiNode::List { .. }
         | UiNode::Progress { .. } => false,
     }
@@ -403,127 +410,10 @@ impl HostExtensionUiBroker for ReplUiBroker {
     }
 }
 
-#[derive(Debug)]
-enum StaticStep {
-    Text {
-        text: String,
-        link: Option<String>,
-    },
-    List {
-        items: Vec<UiListItem>,
-    },
-    Progress {
-        label: Option<String>,
-        current: u64,
-        total: Option<u64>,
-    },
-}
+#[path = "repl_ui_steps.rs"]
+mod steps;
 
-#[derive(Clone, Debug)]
-enum Field {
-    Confirm {
-        id: String,
-        label: String,
-        default: Option<bool>,
-    },
-    Select {
-        id: String,
-        label: String,
-        options: Vec<String>,
-        default: Option<String>,
-    },
-    Input {
-        id: String,
-        label: String,
-        placeholder: Option<String>,
-        default: Option<String>,
-    },
-}
-
-impl Field {
-    fn id(&self) -> &str {
-        match self {
-            Field::Confirm { id, .. } | Field::Select { id, .. } | Field::Input { id, .. } => id,
-        }
-    }
-}
-
-#[derive(Debug)]
-enum Step {
-    Static(StaticStep),
-    Field(Field),
-}
-
-fn flatten_node(node: &UiNode, steps: &mut Vec<Step>) {
-    match node {
-        UiNode::Text { text, link } => steps.push(Step::Static(StaticStep::Text {
-            text: text.clone(),
-            link: link.clone(),
-        })),
-        UiNode::Markdown { text } => steps.push(Step::Static(StaticStep::Text {
-            text: text.clone(),
-            link: None,
-        })),
-        UiNode::Row { children } => {
-            for child in children {
-                flatten_node(child, steps);
-            }
-        }
-        UiNode::Form { fields, .. } => {
-            for field in fields {
-                flatten_node(field, steps);
-            }
-        }
-        UiNode::Select {
-            id,
-            label,
-            options,
-            default,
-        } => steps.push(Step::Field(Field::Select {
-            id: id.clone(),
-            label: label.clone(),
-            options: options.clone(),
-            default: default.clone(),
-        })),
-        UiNode::Confirm { id, label, default } => steps.push(Step::Field(Field::Confirm {
-            id: id.clone(),
-            label: label.clone(),
-            default: *default,
-        })),
-        UiNode::Input {
-            id,
-            label,
-            placeholder,
-            default,
-            ..
-        } => steps.push(Step::Field(Field::Input {
-            id: id.clone(),
-            label: label.clone(),
-            placeholder: placeholder.clone(),
-            default: default.clone(),
-        })),
-        UiNode::List { items } => steps.push(Step::Static(StaticStep::List {
-            items: items.clone(),
-        })),
-        UiNode::Progress {
-            label,
-            current,
-            total,
-        } => steps.push(Step::Static(StaticStep::Progress {
-            label: label.clone(),
-            current: *current,
-            total: *total,
-        })),
-    }
-}
-
-fn flatten_document(document: &UiDocument) -> Vec<Step> {
-    let mut steps = Vec::new();
-    for node in &document.body {
-        flatten_node(node, &mut steps);
-    }
-    steps
-}
+use steps::{Field, StaticStep, Step, flatten_document, parse_answer, write_field_prompt};
 
 struct ActiveUi {
     handle: HostHandle,
@@ -768,6 +658,7 @@ impl ReplUiPump {
             let response = ExtensionUiResponse {
                 action: ExtensionUiAction::Submitted,
                 values: ui.values,
+                action_id: None,
             };
             self.broker.deliver(&ui.handle.request_id, response);
         }
@@ -823,51 +714,6 @@ impl ReplUiPump {
         self.broker.shutdown(reason);
         self.active = None;
         self.queue.clear();
-    }
-}
-
-fn parse_answer(field: &Field, line: &str) -> Result<JsonValue, String> {
-    let trimmed = line.trim();
-    match field {
-        Field::Confirm { default, .. } => {
-            if trimmed.is_empty() {
-                return Ok(JsonValue::Bool(default.unwrap_or(false)));
-            }
-            match trimmed.to_ascii_lowercase().as_str() {
-                "y" | "yes" => Ok(JsonValue::Bool(true)),
-                "n" | "no" => Ok(JsonValue::Bool(false)),
-                _ => Err("expected y or n".to_string()),
-            }
-        }
-        Field::Select {
-            options, default, ..
-        } => {
-            if trimmed.is_empty() {
-                return match default {
-                    Some(default) => Ok(JsonValue::String(default.clone())),
-                    None => Err(format!("expected 1-{} or an option", options.len())),
-                };
-            }
-            if let Ok(number) = trimmed.parse::<usize>() {
-                if (1..=options.len()).contains(&number) {
-                    return Ok(JsonValue::String(options[number - 1].clone()));
-                }
-                return Err(format!("expected 1-{} or an option", options.len()));
-            }
-            if let Some(option) = options.iter().find(|option| option.as_str() == trimmed) {
-                return Ok(JsonValue::String(option.clone()));
-            }
-            Err(format!("expected 1-{} or an option", options.len()))
-        }
-        Field::Input { default, .. } => {
-            if trimmed.is_empty() {
-                return Ok(JsonValue::String(default.clone().unwrap_or_default()));
-            }
-            if line.len() > MAX_UI_VALUE_BYTES {
-                return Err(format!("input exceeds {MAX_UI_VALUE_BYTES} bytes"));
-            }
-            Ok(JsonValue::String(line.to_string()))
-        }
     }
 }
 
@@ -965,78 +811,6 @@ fn render_static(step: &StaticStep, write: &dyn Fn(&str)) {
                 None => format!("{label}: {current}"),
             };
             emit(write, &line);
-        }
-    }
-}
-
-fn write_field_prompt(field: &Field, write: &dyn Fn(&str)) {
-    match field {
-        Field::Confirm { label, default, .. } => {
-            let label = sanitize_inline(label);
-            let label = if label.is_empty() {
-                "confirm".to_string()
-            } else {
-                label
-            };
-            let hint = if *default == Some(true) { "Y/n" } else { "y/N" };
-            emit(write, &format!("{label} [{hint}]"));
-        }
-        Field::Select {
-            label,
-            options,
-            default,
-            ..
-        } => {
-            for (index, option) in options.iter().enumerate() {
-                let marker = if default.as_deref() == Some(option.as_str()) {
-                    " (default)"
-                } else {
-                    ""
-                };
-                emit(
-                    write,
-                    &format!("  {}) {}{}", index + 1, sanitize_inline(option), marker),
-                );
-            }
-            let label = sanitize_inline(label);
-            let label = if label.is_empty() {
-                "select".to_string()
-            } else {
-                label
-            };
-            let prompt = match default {
-                Some(default) => format!(
-                    "{label} [1-{}, default: {}]",
-                    options.len(),
-                    sanitize_inline(default)
-                ),
-                None => format!("{label} [1-{}]", options.len()),
-            };
-            emit(write, &prompt);
-        }
-        Field::Input {
-            label,
-            placeholder,
-            default,
-            ..
-        } => {
-            if let Some(placeholder) = placeholder.as_deref() {
-                let placeholder = sanitize_inline(placeholder);
-                if !placeholder.is_empty() {
-                    emit(write, &format!("hint: {placeholder}"));
-                }
-            }
-            let label = sanitize_inline(label);
-            let label = if label.is_empty() {
-                "input".to_string()
-            } else {
-                label
-            };
-            let prompt = match default {
-                Some(default) => format!("{label} [default: {}]", sanitize_inline(default)),
-                None => label,
-            };
-            emit(write, &prompt);
         }
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use loom_protocol::ui::UiListItem;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -77,6 +78,7 @@ fn doc(title: &str, body: Vec<UiNode>) -> UiDocument {
     UiDocument {
         title: Some(title.to_string()),
         body,
+        actions: Vec::new(),
     }
 }
 
@@ -331,6 +333,7 @@ async fn form_collects_nested_fields_in_traversal_order() {
                 total: None,
             },
         ],
+        actions: Vec::new(),
     };
     let handle = harness.show(document).await;
     let first = harness.output();

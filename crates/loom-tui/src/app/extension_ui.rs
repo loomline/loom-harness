@@ -40,6 +40,17 @@ pub enum ExtensionUiControlState {
         /// Selected option index.
         selected: usize,
     },
+    /// Multi-select control returning a bounded string array.
+    MultiSelect {
+        /// Node id used as the response key.
+        id: String,
+        /// Options from the latest document.
+        options: Vec<String>,
+        /// Selected option indices (sorted unique).
+        selected: Vec<usize>,
+        /// Highlighted option cursor index.
+        cursor: usize,
+    },
     /// Confirm control with its current boolean value.
     Confirm {
         /// Node id used as the response key.
@@ -66,16 +77,32 @@ impl ExtensionUiControlState {
     /// Stable node id for this control.
     pub fn id(&self) -> &str {
         match self {
-            Self::Select { id, .. } | Self::Confirm { id, .. } | Self::Input { id, .. } => id,
+            Self::Select { id, .. }
+            | Self::MultiSelect { id, .. }
+            | Self::Confirm { id, .. }
+            | Self::Input { id, .. } => id,
         }
     }
 
-    /// Scalar response value for this control.
+    /// Response value for this control (scalar or string array for `MultiSelect`).
     pub fn value(&self) -> JsonValue {
         match self {
             Self::Select {
                 options, selected, ..
             } => JsonValue::String(options.get(*selected).cloned().unwrap_or_else(String::new)),
+            Self::MultiSelect {
+                options, selected, ..
+            } => {
+                let mut indices = selected.clone();
+                indices.sort_unstable();
+                indices.dedup();
+                JsonValue::Array(
+                    indices
+                        .into_iter()
+                        .filter_map(|index| options.get(index).cloned().map(JsonValue::String))
+                        .collect(),
+                )
+            }
             Self::Confirm { value, .. } => JsonValue::Bool(*value),
             Self::Input { composer, .. } => JsonValue::String(composer.expanded_text()),
         }
@@ -108,6 +135,25 @@ fn collect_controls(nodes: &[UiNode], controls: &mut Vec<ExtensionUiControlState
                     selected,
                 });
             }
+            UiNode::MultiSelect {
+                id,
+                options,
+                default,
+                ..
+            } => {
+                let mut selected: Vec<usize> = default
+                    .iter()
+                    .filter_map(|value| options.iter().position(|option| option == value))
+                    .collect();
+                selected.sort_unstable();
+                selected.dedup();
+                controls.push(ExtensionUiControlState::MultiSelect {
+                    id: id.clone(),
+                    options: options.clone(),
+                    selected,
+                    cursor: 0,
+                });
+            }
             UiNode::Confirm { id, default, .. } => {
                 controls.push(ExtensionUiControlState::Confirm {
                     id: id.clone(),
@@ -137,6 +183,8 @@ fn collect_controls(nodes: &[UiNode], controls: &mut Vec<ExtensionUiControlState
             UiNode::Form { fields, .. } => collect_controls(fields, controls),
             UiNode::Text { .. }
             | UiNode::Markdown { .. }
+            | UiNode::Code { .. }
+            | UiNode::Diff { .. }
             | UiNode::List { .. }
             | UiNode::Progress { .. } => {}
         }
@@ -149,12 +197,18 @@ pub(crate) fn replace_extension_ui_document(modal: &mut Modal, new_document: UiD
         document,
         controls,
         focus,
+        selected_action,
         follow_focus,
         ..
     } = modal
     else {
         return;
     };
+    let old_action_id = document
+        .actions
+        .get(*selected_action)
+        .map(|action| action.id.clone());
+    let old_focus_was_actions = !document.actions.is_empty() && *focus == controls.len();
     let old_focus = controls.get(*focus).map(|control| control.id().to_string());
     let old_controls = std::mem::take(controls);
     let mut next = controls_from_document(&new_document);
@@ -183,6 +237,34 @@ pub(crate) fn replace_extension_ui_document(modal: &mut Modal, new_document: UiD
                 }
             }
             (
+                ExtensionUiControlState::MultiSelect {
+                    options,
+                    selected,
+                    cursor,
+                    ..
+                },
+                ExtensionUiControlState::MultiSelect {
+                    options: previous_options,
+                    selected: previous_selected,
+                    cursor: previous_cursor,
+                    ..
+                },
+            ) => {
+                let mut next_selected: Vec<usize> = previous_selected
+                    .iter()
+                    .filter_map(|&idx| previous_options.get(idx))
+                    .filter_map(|value| options.iter().position(|option| option == value))
+                    .collect();
+                next_selected.sort_unstable();
+                next_selected.dedup();
+                *selected = next_selected;
+                *cursor = if options.is_empty() {
+                    0
+                } else {
+                    (*previous_cursor).min(options.len() - 1)
+                };
+            }
+            (
                 ExtensionUiControlState::Confirm { value, .. },
                 ExtensionUiControlState::Confirm {
                     value: previous_value,
@@ -207,13 +289,21 @@ pub(crate) fn replace_extension_ui_document(modal: &mut Modal, new_document: UiD
             _ => {}
         }
     }
-    let next_focus = old_focus
-        .as_deref()
-        .and_then(|id| next.iter().position(|control| control.id() == id));
+    let next_focus = if old_focus_was_actions && !new_document.actions.is_empty() {
+        Some(next.len())
+    } else {
+        old_focus
+            .as_deref()
+            .and_then(|id| next.iter().position(|control| control.id() == id))
+    };
     if next_focus != Some(*focus) {
         *follow_focus = true;
     }
     *focus = next_focus.unwrap_or(0);
+    *selected_action = old_action_id
+        .as_deref()
+        .and_then(|id| new_document.actions.iter().position(|a| a.id == id))
+        .unwrap_or(0);
     *controls = next;
     *document = new_document;
 }
@@ -265,8 +355,11 @@ fn first_text(nodes: &[UiNode]) -> Option<&str> {
                 }
             }
             UiNode::Select { .. }
+            | UiNode::MultiSelect { .. }
             | UiNode::Confirm { .. }
             | UiNode::Input { .. }
+            | UiNode::Code { .. }
+            | UiNode::Diff { .. }
             | UiNode::List { .. }
             | UiNode::Progress { .. } => {}
         }
@@ -283,12 +376,23 @@ fn first_label(nodes: &[UiNode]) -> Option<&str> {
     for node in nodes {
         match node {
             UiNode::Text { .. } | UiNode::Markdown { .. } => {}
+            UiNode::Code { language, .. } => {
+                if let Some(language) = language.as_deref().and_then(non_empty_label) {
+                    return Some(language);
+                }
+            }
+            UiNode::Diff { path, .. } => {
+                if let Some(path) = path.as_deref().and_then(non_empty_label) {
+                    return Some(path);
+                }
+            }
             UiNode::Row { children } => {
                 if let Some(label) = first_label(children) {
                     return Some(label);
                 }
             }
             UiNode::Select { label, .. }
+            | UiNode::MultiSelect { label, .. }
             | UiNode::Confirm { label, .. }
             | UiNode::Input { label, .. } => {
                 if let Some(label) = non_empty_label(label) {
@@ -357,6 +461,7 @@ impl AppState {
             document: params.document,
             controls,
             focus: 0,
+            selected_action: 0,
             scroll: 0,
             follow_focus: true,
             submitting: false,
@@ -478,6 +583,7 @@ impl AppState {
                 session_id: pending.session_id,
                 request_id,
                 action: ExtensionUiAction::Cancelled,
+                action_id: None,
                 values: BTreeMap::new(),
             });
         }
@@ -493,6 +599,36 @@ impl AppState {
         for (request_id, prompt) in pending {
             self.notify_extension_ui_wait(request_id, prompt);
         }
+    }
+
+    /// Reconciles local pending extension UI modals against an authoritative
+    /// snapshot (removing vanished requests, refreshing updated documents, and
+    /// opening newly arrived ones).
+    pub(crate) fn reconcile_pending_extension_ui(
+        &mut self,
+        pending_ui: &[ExtensionUiShowParams],
+    ) -> Vec<Effect> {
+        let snapshot_ids: std::collections::BTreeSet<&str> = pending_ui
+            .iter()
+            .map(|pending| pending.request_id.as_str())
+            .collect();
+        let vanished_ids: Vec<String> = self
+            .pending_extension_ui
+            .iter()
+            .filter(|(id, pending)| {
+                pending.session_id == self.session_id && !snapshot_ids.contains(id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for request_id in vanished_ids {
+            self.pending_extension_ui.remove(&request_id);
+            self.modals.remove_extension_ui(&request_id);
+        }
+        let mut effects = Vec::new();
+        for pending in pending_ui {
+            effects.extend(self.apply_extension_ui_show(pending.clone()));
+        }
+        effects
     }
 
     pub(crate) fn cleanup_closed_modal(&mut self, modal: &Modal) {
@@ -522,6 +658,7 @@ mod tests {
                     text: "Pick one".to_string(),
                     link: None,
                 }],
+                actions: Vec::new(),
             },
         }
     }

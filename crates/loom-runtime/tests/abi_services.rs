@@ -935,6 +935,7 @@ async fn ui_descriptors_interactive_show_wait_and_resources() {
     let broker = Arc::new(MockUiBroker::new().with_response(ExtensionUiResponse {
         action: ExtensionUiAction::Submitted,
         values,
+        action_id: None,
     }));
 
     let adapter = Arc::new(StaticRustAdapter::new());
@@ -982,6 +983,7 @@ async fn ui_descriptors_interactive_show_wait_and_resources() {
             text: "Proceed?".to_string(),
             link: None,
         }],
+        actions: Vec::new(),
     };
     let handle = call_service(
         &controller,

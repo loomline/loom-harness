@@ -54,6 +54,7 @@ pub const EXTENSION_LIST: &str = "extension/list";
 pub const EXTENSION_RELOAD: &str = "extension/reload";
 
 pub const EXTENSION_UI_RESOLVE: &str = "extension/ui/resolve";
+pub const EXTENSION_UI_RESOURCE_MESSAGE: &str = "extension/ui/resource_message";
 
 pub const FILES_SEARCH: &str = "files/search";
 pub const FILES_SEARCH_CANCEL: &str = "files/search/cancel";
@@ -117,6 +118,7 @@ pub const ALL: &[&str] = &[
     EXTENSION_LIST,
     EXTENSION_RELOAD,
     EXTENSION_UI_RESOLVE,
+    EXTENSION_UI_RESOURCE_MESSAGE,
     FILES_SEARCH,
     FILES_SEARCH_CANCEL,
     TRIGGER_LIST,

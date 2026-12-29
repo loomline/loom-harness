@@ -313,6 +313,7 @@ async fn unsubscribe_closes_pending_extension_ui_and_fails_waiter() {
                 text: "Confirm".into(),
                 link: None,
             }],
+            actions: Vec::new(),
         },
         update: None,
     });

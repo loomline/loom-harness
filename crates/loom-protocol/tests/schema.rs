@@ -228,6 +228,7 @@ fn schema_document_metadata_and_methods_are_complete() {
             methods::EXTENSION_UI_SHOW,
             methods::EXTENSION_UI_UPDATE,
             methods::EXTENSION_UI_CLOSE,
+            methods::EXTENSION_UI_RESOURCE_MESSAGE,
         ]
     );
     let notification_enum: Vec<&str> = schema["definitions"]["NotificationMethod"]["enum"]

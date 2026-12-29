@@ -1,6 +1,6 @@
 //! Renderer for declarative extension custom UI documents.
 
-use loom_app_client::{UiDocument, UiListItem, UiNode};
+use loom_app_client::{UiAction, UiActionStyle, UiDocument, UiListItem, UiNode};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -24,6 +24,8 @@ const HINTS_SUBMITTING: &str = "submitting… · Esc cancel";
 struct RenderContext<'a> {
     controls: &'a [ExtensionUiControlState],
     focused_id: Option<&'a str>,
+    actions_focused: bool,
+    selected_action: usize,
     theme: &'a Theme,
 }
 
@@ -488,14 +490,190 @@ fn render_markdown_node(text: &str, ctx: &RenderContext<'_>, width: usize) -> Bl
     }
 }
 
+fn render_code(language: Option<&str>, code: &str, ctx: &RenderContext<'_>, width: usize) -> Block {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    if let Some(lang) = language
+        .map(sanitize_inline)
+        .filter(|l| !l.trim().is_empty())
+    {
+        lines.push(fit_line(
+            Line::from(Span::styled(format!("── {lang} ──"), ctx.theme.dim)),
+            width,
+        ));
+    }
+    let cleaned = sanitize_text(code);
+    for raw in cleaned.split('\n') {
+        let prefix = "│ ";
+        let inner_width = width.saturating_sub(display_width(prefix)).max(1);
+        for row in wrap_text(raw, inner_width) {
+            lines.push(fit_line(
+                Line::from(vec![
+                    Span::styled(prefix, ctx.theme.dim),
+                    Span::styled(row, ctx.theme.base),
+                ]),
+                width,
+            ));
+        }
+    }
+    Block {
+        lines,
+        cursor: None,
+        focus_range: None,
+    }
+}
+
+fn render_diff(path: Option<&str>, diff: &str, ctx: &RenderContext<'_>, width: usize) -> Block {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    if let Some(path) = path.map(sanitize_inline).filter(|p| !p.trim().is_empty()) {
+        lines.push(fit_line(
+            Line::from(Span::styled(format!("diff: {path}"), ctx.theme.accent)),
+            width,
+        ));
+    }
+    let cleaned = sanitize_text(diff);
+    for raw in cleaned.split('\n') {
+        let style = if raw.starts_with("+++")
+            || raw.starts_with("---")
+            || raw.starts_with("@@")
+            || raw.starts_with("diff ")
+            || raw.starts_with("index ")
+        {
+            ctx.theme.dim
+        } else if raw.starts_with('+') {
+            ctx.theme.success
+        } else if raw.starts_with('-') {
+            ctx.theme.error
+        } else {
+            ctx.theme.base
+        };
+        for row in wrap_text(raw, width) {
+            lines.push(fit_line(Line::from(Span::styled(row, style)), width));
+        }
+    }
+    Block {
+        lines,
+        cursor: None,
+        focus_range: None,
+    }
+}
+
+fn render_multi_select(
+    id: &str,
+    label: &str,
+    options: &[String],
+    default: &[String],
+    ctx: &RenderContext<'_>,
+    width: usize,
+) -> Block {
+    let width = width.max(1);
+    let focused = ctx.focused_id == Some(id);
+    let (state_options, selected, cursor_idx): (&[String], Vec<usize>, usize) =
+        match ctx.controls.iter().find(|control| control.id() == id) {
+            Some(ExtensionUiControlState::MultiSelect {
+                options: opts,
+                selected,
+                cursor,
+                ..
+            }) => (opts.as_slice(), selected.clone(), *cursor),
+            _ => {
+                let defaults = default
+                    .iter()
+                    .filter_map(|value| options.iter().position(|opt| opt == value))
+                    .collect();
+                (options, defaults, 0)
+            }
+        };
+    let marker = if focused { "› " } else { "  " };
+    let mut lines = vec![selectable_line(
+        format!("{marker}{}:", sanitize_inline(label)),
+        focused,
+        width,
+        ctx.theme,
+    )];
+    for (idx, option) in state_options.iter().enumerate() {
+        let checked = selected.contains(&idx);
+        let row_focused = focused && idx == cursor_idx.min(state_options.len().saturating_sub(1));
+        let row_marker = if row_focused { "›" } else { " " };
+        let text = format!(
+            "  {row_marker} [{}] {}",
+            if checked { "x" } else { " " },
+            sanitize_inline(option)
+        );
+        lines.push(selectable_line(text, row_focused, width, ctx.theme));
+    }
+    Block {
+        lines,
+        cursor: None,
+        focus_range: focused.then_some((0, 1 + state_options.len())),
+    }
+}
+
+fn render_actions(actions: &[UiAction], ctx: &RenderContext<'_>, width: usize) -> Block {
+    if actions.is_empty() {
+        return Block {
+            lines: Vec::new(),
+            cursor: None,
+            focus_range: None,
+        };
+    }
+    let width = width.max(1);
+    let selected = ctx.selected_action.min(actions.len() - 1);
+    let mut lines = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    for (idx, action) in actions.iter().enumerate() {
+        let label = format!("[ {} ]", sanitize_inline(&action.label));
+        let label_w = display_width(&label);
+        let sep_w = if current.is_empty() { 0 } else { 2 };
+        if !current.is_empty() && used + sep_w + label_w > width {
+            lines.push(fit_line(Line::from(std::mem::take(&mut current)), width));
+            used = 0;
+        }
+        if !current.is_empty() {
+            current.push(Span::raw("  "));
+            used += 2;
+        }
+        let style = if ctx.actions_focused && idx == selected {
+            ctx.theme.selection
+        } else {
+            match action.style {
+                UiActionStyle::Default => ctx.theme.base,
+                UiActionStyle::Primary => ctx.theme.accent,
+                UiActionStyle::Danger => ctx.theme.error,
+            }
+        };
+        current.push(Span::styled(label, style));
+        used += label_w;
+    }
+    if !current.is_empty() {
+        lines.push(fit_line(Line::from(current), width));
+    }
+    let height = lines.len();
+    Block {
+        lines,
+        cursor: None,
+        focus_range: ctx.actions_focused.then_some((0, height)),
+    }
+}
+
 fn render_node(node: &UiNode, ctx: &RenderContext<'_>, width: usize) -> Block {
     match node {
         UiNode::Text { text, link } => render_text(text, link.as_deref(), ctx, width),
         UiNode::Markdown { text } => render_markdown_node(text, ctx, width),
+        UiNode::Code { language, code } => render_code(language.as_deref(), code, ctx, width),
+        UiNode::Diff { path, diff } => render_diff(path.as_deref(), diff, ctx, width),
         UiNode::Row { children } => render_row(children, ctx, width),
         UiNode::Select {
             id, label, options, ..
         } => render_select(id, label, options, ctx, width),
+        UiNode::MultiSelect {
+            id,
+            label,
+            options,
+            default,
+        } => render_multi_select(id, label, options, default, ctx, width),
         UiNode::Confirm { id, label, default } => render_confirm(id, label, *default, ctx, width),
         UiNode::Input {
             id,
@@ -531,6 +709,7 @@ pub(crate) struct ExtensionUiViewState<'a> {
     pub document: &'a UiDocument,
     pub controls: &'a [ExtensionUiControlState],
     pub focus: usize,
+    pub selected_action: usize,
     pub scroll: usize,
     pub follow_focus: bool,
     pub submitting: bool,
@@ -548,13 +727,19 @@ pub(crate) fn extension_ui_view(
         document,
         controls,
         focus,
+        selected_action,
         scroll,
         follow_focus,
         submitting,
         error,
     } = state;
     let width = width.max(1);
-    let focused_id = controls.get(focus).map(|control| control.id());
+    let actions_focused = !document.actions.is_empty() && focus == controls.len();
+    let focused_id = if actions_focused {
+        None
+    } else {
+        controls.get(focus).map(|control| control.id())
+    };
     let title = document
         .title
         .as_deref()
@@ -606,9 +791,22 @@ pub(crate) fn extension_ui_view(
         let ctx = RenderContext {
             controls,
             focused_id,
+            actions_focused,
+            selected_action,
             theme,
         };
         let mut block = render_node_document(&document.body, &ctx, width);
+        if !document.actions.is_empty() {
+            if !block.lines.is_empty() {
+                block.lines.push(Line::default());
+            }
+            let offset = block.lines.len();
+            let action_block = render_actions(&document.actions, &ctx, width);
+            if let Some((start, end)) = action_block.focus_range {
+                block.focus_range = Some((offset + start, offset + end));
+            }
+            block.lines.extend(action_block.lines);
+        }
         if block.lines.len() > MAX_EXTENSION_UI_LINES {
             block.lines.truncate(MAX_EXTENSION_UI_LINES - 1);
             block.lines.push(Line::from(Span::styled(

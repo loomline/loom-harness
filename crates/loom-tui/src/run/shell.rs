@@ -507,7 +507,9 @@ impl Shell {
             ClientEvent::ExtensionUiClose(params) => {
                 self.route_extension_ui_close(connection_id, params, &mut result);
             }
-            ClientEvent::ProtocolError(_) | ClientEvent::Notification { .. } => {
+            ClientEvent::ExtensionUiResourceMessage(_)
+            | ClientEvent::ProtocolError(_)
+            | ClientEvent::Notification { .. } => {
                 self.route_connection_wide(connection_id, event, &mut result);
             }
             ClientEvent::Disconnected(detail) => {

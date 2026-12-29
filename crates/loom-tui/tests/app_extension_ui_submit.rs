@@ -43,6 +43,7 @@ fn input_document(default: &str) -> UiDocument {
                 default: Some(false),
             },
         ],
+        actions: Vec::new(),
     }
 }
 
@@ -72,6 +73,7 @@ fn submitted(effects: Vec<Effect>) -> (String, String, BTreeMap<String, JsonValu
                 session_id,
                 request_id,
                 action: ExtensionUiAction::Submitted,
+                action_id: None,
                 values,
             },
         ] => (session_id.clone(), request_id.clone(), values.clone()),
@@ -86,6 +88,7 @@ fn cancelled(effects: Vec<Effect>) -> (String, String) {
                 session_id,
                 request_id,
                 action: ExtensionUiAction::Cancelled,
+                action_id: None,
                 values,
             },
         ] if values.is_empty() => (session_id.clone(), request_id.clone()),

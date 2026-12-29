@@ -510,6 +510,7 @@ fn inline_live_composes_extension_ui_modal_with_cursor() {
                     multiline: false,
                 },
             ],
+            actions: Vec::new(),
         },
     }));
     let theme = Theme::dark();

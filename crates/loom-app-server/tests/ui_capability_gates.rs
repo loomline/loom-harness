@@ -192,6 +192,7 @@ async fn api_version_reports_host_value_and_hides_extension_ui_without_extension
                 text: "unavailable".into(),
                 link: None,
             }],
+            actions: Vec::new(),
         },
     });
     let error = client

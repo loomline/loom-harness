@@ -62,6 +62,7 @@ impl AppState {
         self.ui_descriptors.clear();
         self.toast_inserted_at.clear();
         self.ui_render_descriptors.clear();
+        self.ui_resources.clear();
         self.transcript.set_render_descriptors(BTreeMap::new());
     }
 
@@ -93,6 +94,14 @@ impl AppState {
         self.set_ui_descriptors(descriptors, render_descriptors);
     }
 
+    /// Replace declared `ui://` resources from a snapshot or replacement event.
+    pub(crate) fn set_ui_resources(
+        &mut self,
+        resources: &[loom_app_client::UiResourceDeclaration],
+    ) {
+        self.ui_resources = resources.to_vec();
+    }
+
     /// Hydrate descriptor maps from a snapshot; the transcript is rebuilt by the caller.
     pub(crate) fn hydrate_ui_descriptor_maps(&mut self, snapshot: &Snapshot) {
         let prev = std::mem::replace(
@@ -102,5 +111,6 @@ impl AppState {
         self.sync_toast_timestamps(&prev, std::time::Instant::now());
         self.ui_render_descriptors =
             normalize_ui_render_descriptors(&snapshot.ui_render_descriptors);
+        self.ui_resources = snapshot.ui_resources.clone();
     }
 }

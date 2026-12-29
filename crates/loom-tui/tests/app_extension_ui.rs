@@ -91,6 +91,7 @@ fn rich_document() -> UiDocument {
                 multiline: false,
             },
         ],
+        actions: Vec::new(),
     }
 }
 
@@ -101,6 +102,7 @@ fn submitted(effects: Vec<Effect>) -> (String, String, BTreeMap<String, JsonValu
                 session_id,
                 request_id,
                 action: ExtensionUiAction::Submitted,
+                action_id: None,
                 values,
             },
         ] => (session_id.clone(), request_id.clone(), values.clone()),
@@ -115,6 +117,7 @@ fn cancelled(effects: Vec<Effect>) -> (String, String, BTreeMap<String, JsonValu
                 session_id,
                 request_id,
                 action: ExtensionUiAction::Cancelled,
+                action_id: None,
                 values,
             },
         ] => (session_id.clone(), request_id.clone(), values.clone()),
@@ -175,6 +178,7 @@ fn show_opens_modal_and_notifies_once() {
             label: "Verbose".to_string(),
             default: Some(true),
         }],
+        actions: Vec::new(),
     };
     state.handle_client_event(show(REQUEST, replacement));
     assert_eq!(state.modals.len(), 1);
@@ -195,6 +199,7 @@ fn update_close_lifecycle_ignores_late_events() {
     let updated = UiDocument {
         title: Some("Updated".to_string()),
         body: vec![text("new body")],
+        actions: Vec::new(),
     };
     state.handle_client_event(update(REQUEST, updated));
     let (document, controls, _) = extension_modal(&state);
@@ -285,6 +290,7 @@ fn select_cycles_wrap_in_both_directions() {
                 options: vec!["a".into(), "b".into(), "c".into()],
                 default: Some("a".to_string()),
             }],
+            actions: Vec::new(),
         },
     ));
     let (_, controls, _) = extension_modal(&state);
@@ -323,6 +329,7 @@ fn confirm_toggles_with_keyboard_shortcuts() {
                 label: "Proceed".to_string(),
                 default: None,
             }],
+            actions: Vec::new(),
         },
     ));
     assert!(matches!(
@@ -394,6 +401,7 @@ fn form_collects_nested_defaults_edits_and_newlines() {
                 ],
                 submit_label: Some("Save".to_string()),
             }],
+            actions: Vec::new(),
         },
     ));
     type_text(&mut state, "!");
@@ -457,6 +465,7 @@ fn form_defaults_submit_without_edits() {
                 ],
                 submit_label: Some("Save".to_string()),
             }],
+            actions: Vec::new(),
         },
     ));
     let effects = press(&mut state, key(crossterm::event::KeyCode::Enter));
@@ -491,6 +500,7 @@ fn multiline_newline_shortcut_is_ignored_for_single_line_input() {
                 secret: false,
                 multiline: false,
             }],
+            actions: Vec::new(),
         },
     ));
     press(&mut state, alt_enter());
@@ -527,6 +537,7 @@ fn paste_goes_to_focused_input_and_flattens_single_line() {
                     multiline: true,
                 },
             ],
+            actions: Vec::new(),
         },
     ));
     paste(&mut state, "one\ntwo");
@@ -589,6 +600,7 @@ fn update_preserves_matching_values_focus_and_resets_missing_controls() {
                     multiline: false,
                 },
             ],
+            actions: Vec::new(),
         },
     ));
     let (_, controls, focus) = extension_modal(&state);
@@ -642,6 +654,7 @@ fn update_preserves_matching_values_focus_and_resets_missing_controls() {
                     multiline: false,
                 },
             ],
+            actions: Vec::new(),
         },
     ));
     type_text(&mut state, "!");
@@ -669,6 +682,7 @@ fn update_preserves_matching_values_focus_and_resets_missing_controls() {
                     multiline: false,
                 },
             ],
+            actions: Vec::new(),
         },
     ));
     let (_, controls, focus) = extension_modal(&state);
@@ -704,6 +718,7 @@ fn non_interactive_document_submits_or_cancels() {
                 total: Some(2),
             },
         ],
+        actions: Vec::new(),
     };
     state.handle_client_event(show(REQUEST, document.clone()));
     let effects = press(&mut state, ctrl_s());
@@ -743,6 +758,7 @@ fn malformed_and_unbound_events_are_ignored() {
                 text: "bad".to_string(),
                 link: Some("javascript:alert(1)".to_string()),
             }],
+            actions: Vec::new(),
         },
     ));
     assert!(state.modals.is_empty());
@@ -772,6 +788,7 @@ fn malformed_and_unbound_events_are_ignored() {
                     default: None,
                 },
             ],
+            actions: Vec::new(),
         },
     ));
     let (document, _, _) = extension_modal(&state);
@@ -857,6 +874,7 @@ fn notifications_use_title_text_or_label_and_skip_updates_close_and_resolved() {
         UiDocument {
             title: Some("Choose target".to_string()),
             body: vec![text("body text")],
+            actions: Vec::new(),
         },
     ));
     let notes = state.take_notifications();
@@ -868,6 +886,7 @@ fn notifications_use_title_text_or_label_and_skip_updates_close_and_resolved() {
         UiDocument {
             title: None,
             body: vec![text("Pick a file")],
+            actions: Vec::new(),
         },
     ));
     let notes = state.take_notifications();
@@ -883,6 +902,7 @@ fn notifications_use_title_text_or_label_and_skip_updates_close_and_resolved() {
                 label: "Proceed?".to_string(),
                 default: None,
             }],
+            actions: Vec::new(),
         },
     ));
     let notes = state.take_notifications();
@@ -895,6 +915,7 @@ fn notifications_use_title_text_or_label_and_skip_updates_close_and_resolved() {
         UiDocument {
             title: Some("New title".to_string()),
             body: vec![text("New body")],
+            actions: Vec::new(),
         },
     ));
     state.handle_client_event(update(
@@ -902,6 +923,7 @@ fn notifications_use_title_text_or_label_and_skip_updates_close_and_resolved() {
         UiDocument {
             title: Some("Changed".to_string()),
             body: Vec::new(),
+            actions: Vec::new(),
         },
     ));
     assert!(state.take_notifications().is_empty());
@@ -919,6 +941,7 @@ fn focus_loss_flushes_pending_extension_ui_with_latest_prompt() {
         UiDocument {
             title: Some("Initial".to_string()),
             body: vec![text("body")],
+            actions: Vec::new(),
         },
     ));
     assert!(state.take_notifications().is_empty());
@@ -929,6 +952,7 @@ fn focus_loss_flushes_pending_extension_ui_with_latest_prompt() {
         UiDocument {
             title: Some("Latest".to_string()),
             body: vec![text("body")],
+            actions: Vec::new(),
         },
     ));
     assert!(state.take_notifications().is_empty());
@@ -1039,6 +1063,7 @@ fn controls_from_document_handles_all_node_kinds() {
                 total: None,
             },
         ],
+        actions: Vec::new(),
     };
     let controls = loom_tui::app::controls_from_document(&document);
     let ids: Vec<&str> = controls.iter().map(ExtensionUiControlState::id).collect();

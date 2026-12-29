@@ -492,6 +492,9 @@ impl BackendCapabilities {
             methods::SESSION_DEQUEUE_INPUT => self.input_queue,
             methods::EXTENSION_LIST | methods::EXTENSION_RELOAD => self.extensions,
             methods::EXTENSION_UI_RESOLVE => self.extension_ui_enabled(),
+            methods::EXTENSION_UI_RESOURCE_MESSAGE => {
+                self.extension_ui_enabled() && self.ui_rich_documents && self.ui_resources
+            }
             methods::FILES_SEARCH | methods::FILES_SEARCH_CANCEL => self.files_search,
             methods::TRIGGER_LIST => self.triggers,
             methods::BOARD_LIST
@@ -653,6 +656,22 @@ pub trait SessionBackend: Send {
     /// without rich UI resource support receive only plain-text fallbacks.
     fn ui_resources(&self) -> Vec<UiResourceDeclaration> {
         Vec::new()
+    }
+
+    /// Handles a validated client-originated `ui://` resource message that was
+    /// not handled by `call_extension_rpc`. Returns `(delivered, response)`.
+    async fn handle_ui_resource_message(
+        &mut self,
+        _uri: &str,
+        _message: loom_protocol::ui_descriptors::UiResourceMessage,
+    ) -> Result<
+        (
+            bool,
+            Option<loom_protocol::ui_descriptors::UiResourceMessage>,
+        ),
+        LoomError,
+    > {
+        Ok((false, None))
     }
 
     /// UI themes advertised by the session for snapshots and `themes_changed`

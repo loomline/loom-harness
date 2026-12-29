@@ -200,7 +200,13 @@ impl ScopedServiceRouter {
     /// Central `ui://` resource authority ownership enforcement.
     fn verify_ui_resource_ownership(call: &ServiceCall) -> Result<(), ServiceError> {
         if call.service != loom_ext::abi::SERVICE_UI
-            || (call.method != "declare_resource" && call.method != "withdraw_resource")
+            || !matches!(
+                call.method.as_str(),
+                "declare_resource"
+                    | "withdraw_resource"
+                    | "send_resource_message"
+                    | "take_resource_messages"
+            )
         {
             return Ok(());
         }

@@ -179,6 +179,7 @@ pub fn plan_ui_document(plan_path: &std::path::Path, contents: Option<&str>) -> 
     UiDocument {
         title: Some("Plan".to_string()),
         body,
+        actions: Vec::new(),
     }
 }
 

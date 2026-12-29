@@ -371,10 +371,17 @@ pub(crate) async fn execute_effect_with_workspace(
             session_id: target,
             request_id,
             action,
+            action_id,
             values,
         } => {
             let result = client
-                .extension_ui_resolve(&target, &request_id, action, values)
+                .extension_ui_resolve_with_action_id(
+                    &target,
+                    &request_id,
+                    action,
+                    action_id,
+                    values,
+                )
                 .await;
             RpcOutcome::ExtensionUiResolved {
                 session_id: target,

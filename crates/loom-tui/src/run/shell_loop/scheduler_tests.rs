@@ -109,6 +109,7 @@ async fn extension_ui_resolve_is_sent_while_command_run_awaits_it() {
             session_id: "s1".to_string(),
             request_id: "ui-1".to_string(),
             action: ExtensionUiAction::Submitted,
+            action_id: None,
             values: BTreeMap::new(),
         },
     ));

@@ -12,7 +12,14 @@ use loom_protocol::params::{InteractionResolveParams, SessionCreateParams, Sessi
 use loom_protocol::results::{
     InteractionResolveResult, InteractionResolveStatus, SessionIdResult, SessionReadResult,
 };
-use loom_protocol::ui::{ExtensionUiResolveParams, ExtensionUiResolveResult, ExtensionUiResponse};
+use loom_protocol::ui::{
+    ExtensionUiResolveParams, ExtensionUiResolveResult, ExtensionUiResourceMessageParams,
+    ExtensionUiResourceMessageResult, ExtensionUiResponse,
+};
+use loom_protocol::ui_descriptors::{
+    UiResourceMessage, parse_ui_resource_uri, ui_unsupported,
+    validate_ui_resource_message_for_extension,
+};
 use loom_session::SessionStore;
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
@@ -370,6 +377,7 @@ pub(super) async fn resolve_extension_ui(
     let params: ExtensionUiResolveParams = parse_params(request)?;
     let response = ExtensionUiResponse {
         action: params.action,
+        action_id: params.action_id,
         values: params.values,
     };
     let ui = state
@@ -389,6 +397,109 @@ pub(super) async fn resolve_extension_ui(
     to_value(ExtensionUiResolveResult {
         request_id: params.request_id,
         resolved,
+    })
+}
+
+/// Validates and routes a client-originated `ui://` resource message to the
+/// owning extension's RPC handler or backend resource handler, strictly
+/// rejecting cross-extension `ext/<other>/*` method calls.
+pub(super) async fn resource_message_extension_ui(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    if !state.config.capabilities.extension_ui_enabled()
+        || !state.config.capabilities.ui_rich_documents
+        || !state.config.capabilities.ui_resources
+    {
+        return Err(map_loom_error(
+            ui_unsupported("server does not support rich UI resources"),
+            error_codes::INVALID_PARAMS,
+        ));
+    }
+    let params: ExtensionUiResourceMessageParams = parse_params(request)?;
+    let (owner_ext, _path) = parse_ui_resource_uri(&params.uri)
+        .map_err(|error| map_loom_error(error, error_codes::INVALID_PARAMS))?;
+    validate_ui_resource_message_for_extension(owner_ext, &params.message)
+        .map_err(|error| map_loom_error(error, error_codes::INVALID_PARAMS))?;
+    let runtime = load_or_get(state, &params.session_id).await?;
+    let declared_in_broker = runtime.extension_ui.as_ref().is_some_and(|ui| {
+        ui.ui_resources(&params.session_id)
+            .iter()
+            .any(|res| res.uri == params.uri && res.extension == owner_ext)
+    });
+    let mut backend = runtime.backend.lock().await;
+    let declared_in_backend = !declared_in_broker
+        && backend
+            .ui_resources()
+            .iter()
+            .any(|res| res.uri == params.uri && res.extension == owner_ext);
+    if !declared_in_broker && !declared_in_backend {
+        return Err(map_loom_error(
+            loom_core::LoomError::new(
+                loom_core::ErrorKind::NotFound,
+                format!("ui resource not declared: {}", params.uri),
+            ),
+            error_codes::INVALID_PARAMS,
+        ));
+    }
+    if let Some(method) = params.message.method.as_deref()
+        && method.starts_with("ext/")
+    {
+        let mut rpc_params = params
+            .message
+            .params
+            .clone()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        if let Some(obj) = rpc_params.as_object_mut() {
+            obj.entry("session_id".to_string())
+                .or_insert_with(|| Value::String(params.session_id.clone()));
+        }
+        let rpc_result = match backend.extension_facet_mut() {
+            Some(facet) => facet.call_extension_rpc(method, rpc_params).await,
+            None => backend.call_extension_rpc(method, rpc_params).await,
+        };
+        match rpc_result {
+            Ok(value) => {
+                let response = params
+                    .message
+                    .id
+                    .clone()
+                    .map(|id| UiResourceMessage::result(id, value));
+                return to_value(ExtensionUiResourceMessageResult {
+                    delivered: true,
+                    response,
+                });
+            }
+            Err(error)
+                if error.kind == loom_core::ErrorKind::NotFound
+                    && error
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(Value::as_str)
+                        == Some(crate::facets::REASON_METHOD_NOT_FOUND) =>
+            {
+                let (delivered, response) = backend
+                    .handle_ui_resource_message(&params.uri, params.message)
+                    .await
+                    .map_err(|err| map_loom_error(err, error_codes::INTERNAL_ERROR))?;
+                return to_value(ExtensionUiResourceMessageResult {
+                    delivered,
+                    response,
+                });
+            }
+            Err(error) => {
+                return Err(map_loom_error(error, error_codes::INTERNAL_ERROR));
+            }
+        }
+    }
+    let (delivered, response) = backend
+        .handle_ui_resource_message(&params.uri, params.message)
+        .await
+        .map_err(|err| map_loom_error(err, error_codes::INTERNAL_ERROR))?;
+    to_value(ExtensionUiResourceMessageResult {
+        delivered,
+        response,
     })
 }
 

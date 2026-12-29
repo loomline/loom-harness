@@ -290,6 +290,7 @@ fn sample_request(extension: &str, generation: u64, title: &str) -> ExtensionUiR
                 text: "body".to_string(),
                 link: None,
             }],
+            actions: Vec::new(),
         },
     }
 }
@@ -301,6 +302,7 @@ fn submitted(values: &[(&str, &str)]) -> ExtensionUiResponse {
             .iter()
             .map(|(key, value)| ((*key).to_string(), serde_json::json!(value)))
             .collect(),
+        action_id: None,
     }
 }
 
@@ -308,6 +310,7 @@ fn cancelled() -> ExtensionUiResponse {
     ExtensionUiResponse {
         action: ExtensionUiAction::Cancelled,
         values: BTreeMap::new(),
+        action_id: None,
     }
 }
 
@@ -339,6 +342,7 @@ async fn mock_ui_broker_records_calls_and_tracks_documents() {
             text: "new body".to_string(),
             link: None,
         }],
+        actions: Vec::new(),
     };
     broker
         .update(&scope, "demo", &handle, updated.clone())
@@ -568,6 +572,7 @@ async fn mock_ui_broker_rejects_unknown_handles_and_clone_shares_state() {
                 UiDocument {
                     title: None,
                     body: Vec::new(),
+                    actions: Vec::new(),
                 },
             )
             .await
@@ -612,6 +617,7 @@ async fn mock_ui_broker_close_marks_handle_closed() {
             UiDocument {
                 title: Some("After close".to_string()),
                 body: Vec::new(),
+                actions: Vec::new(),
             },
         )
         .await

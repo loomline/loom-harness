@@ -133,11 +133,19 @@ impl AppState {
             return search_effects;
         }
 
-        if self.attachments.is_empty()
-            && let Some((spec, rest)) =
-                crate::input_prefix::match_input_prefix(&self.input_prefixes, &text)
+        if let Some((spec, rest)) =
+            crate::input_prefix::match_input_prefix(&self.input_prefixes, &text)
             && !rest.trim().is_empty()
         {
+            if !self.attachments.is_empty() {
+                let message = format!(
+                    "cannot run {} command with pending attachments; remove attachments first",
+                    spec.prefix
+                );
+                self.status_hint = Some(message.clone());
+                self.transcript.push_notice(message, NoticeLevel::Warning);
+                return search_effects;
+            }
             let name = spec.command.clone();
             let arguments = rest.trim().to_string();
             self.composer.push_history(&text);

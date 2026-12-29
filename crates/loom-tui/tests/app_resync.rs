@@ -21,6 +21,7 @@ fn show_extension_ui(state: &mut AppState, request_id: &str) {
             text: "choose".to_string(),
             link: None,
         }],
+        actions: Vec::new(),
     };
     state.handle_client_event(ClientEvent::ExtensionUiShow(ExtensionUiShowParams {
         session_id: SESSION.to_string(),
@@ -122,8 +123,23 @@ fn same_session_resync_preserves_extension_ui_and_modals() {
     assert!(has_extension_ui_modal(&state, "req-1"));
     state.handle_session_event(&event(15, SessionEvent::AgentStart));
 
+    // When the authoritative snapshot still lists req-1, it stays open.
     let mut snap = snapshot();
     snap.seq = 15;
+    snap.pending_extension_ui = vec![ExtensionUiShowParams {
+        session_id: SESSION.to_string(),
+        request_id: "req-1".to_string(),
+        extension: "demo-ext".to_string(),
+        generation: 1,
+        document: UiDocument {
+            title: Some("Pick".to_string()),
+            body: vec![UiNode::Text {
+                text: "choose".to_string(),
+                link: None,
+            }],
+            actions: Vec::new(),
+        },
+    }];
     let effects = state.apply_rpc(resynced(snap.clone()));
     assert!(
         !effects
@@ -142,6 +158,18 @@ fn same_session_resync_preserves_extension_ui_and_modals() {
         "{effects:?}"
     );
     assert!(has_extension_ui_modal(&state, "req-1"));
+
+    // Once the server drops req-1 from pending_extension_ui, resync closes it.
+    let mut closed_snap = snapshot();
+    closed_snap.seq = 16;
+    let effects = state.apply_rpc(resynced(closed_snap));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ExtensionUiResolve { .. })),
+        "{effects:?}"
+    );
+    assert!(!has_extension_ui_modal(&state, "req-1"));
 }
 
 #[test]
@@ -316,7 +344,7 @@ fn open_resync_and_reload_classify_snapshot_with_item_renderers() {
 }
 
 #[test]
-fn resync_adopts_missing_pending_extension_ui_without_clobbering_existing() {
+fn resync_reconciles_existing_and_missing_pending_extension_ui() {
     let mut state = new_state();
     show_extension_ui(&mut state, "existing-ui");
     if let Some(Modal::ExtensionUi { focus, .. }) = state.modals.top_mut() {
@@ -334,9 +362,10 @@ fn resync_adopts_missing_pending_extension_ui_without_clobbering_existing() {
             document: UiDocument {
                 title: Some("Replacement".to_string()),
                 body: vec![UiNode::Text {
-                    text: "should not overwrite".to_string(),
+                    text: "updated content".to_string(),
                     link: None,
                 }],
+                actions: Vec::new(),
             },
         },
         ExtensionUiShowParams {
@@ -350,6 +379,7 @@ fn resync_adopts_missing_pending_extension_ui_without_clobbering_existing() {
                     text: "reconnected prompt".to_string(),
                     link: None,
                 }],
+                actions: Vec::new(),
             },
         },
     ];
@@ -370,5 +400,5 @@ fn resync_adopts_missing_pending_extension_ui_without_clobbering_existing() {
             _ => None,
         })
         .expect("existing modal");
-    assert_eq!(existing, (1, Some("Pick")));
+    assert_eq!(existing, (0, Some("Replacement")));
 }

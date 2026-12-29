@@ -72,11 +72,14 @@ pub use loom_protocol::triggers::{
 };
 pub use loom_protocol::ui::{
     ExtensionUiAction, ExtensionUiCloseParams, ExtensionUiResolveParams, ExtensionUiResolveResult,
-    ExtensionUiResponse, ExtensionUiShowParams, ExtensionUiUpdateParams, MAX_UI_DEPTH,
-    MAX_UI_DOCUMENT_BYTES, MAX_UI_ID_BYTES, MAX_UI_LIST_ITEMS, MAX_UI_NODES, MAX_UI_OPTIONS,
-    MAX_UI_TEXT_BYTES, MAX_UI_VALUE_BYTES, MAX_UI_VALUES, REASON_INVALID_UI_DOCUMENT,
-    REASON_INVALID_UI_VALUES, UiDocument, UiListItem, UiNode, validate_ui_document,
-    validate_ui_response, validate_ui_values,
+    ExtensionUiResourceMessageParams, ExtensionUiResourceMessageResult, ExtensionUiResponse,
+    ExtensionUiShowParams, ExtensionUiUpdateParams, MAX_UI_ACTIONS, MAX_UI_CODE_BYTES,
+    MAX_UI_DEPTH, MAX_UI_DOCUMENT_BYTES, MAX_UI_ID_BYTES, MAX_UI_LIST_ITEMS,
+    MAX_UI_MULTI_SELECT_VALUES, MAX_UI_NODES, MAX_UI_OPTIONS, MAX_UI_TEXT_BYTES,
+    MAX_UI_VALUE_BYTES, MAX_UI_VALUES, REASON_INVALID_UI_DOCUMENT, REASON_INVALID_UI_VALUES,
+    UiAction, UiActionStyle, UiDocument, UiListItem, UiNode, validate_ui_document,
+    validate_ui_response, validate_ui_response_for_document, validate_ui_values,
+    validate_ui_values_for_document,
 };
 pub use loom_protocol::ui_descriptors::{
     ClientUiCapabilities, KeybindingHint, MAX_UI_CSP_ENTRIES, MAX_UI_CSP_ORIGIN_BYTES,
@@ -86,9 +89,10 @@ pub use loom_protocol::ui_descriptors::{
     UiCapabilitySlot, UiCspPolicy, UiDescriptor, UiDescriptorLevel, UiDescriptorProgress,
     UiRenderDescriptor, UiRenderKind, UiRenderSlots, UiResourceDeclaration, UiResourceError,
     UiResourceMessage, UiResourcePermission, UiSlot, parse_client_ui_capabilities,
-    validate_ui_descriptor, validate_ui_descriptors, validate_ui_render_descriptor,
-    validate_ui_render_descriptors, validate_ui_resource_declaration, validate_ui_resource_message,
-    validate_ui_resources,
+    parse_ui_resource_uri, validate_ui_descriptor, validate_ui_descriptors,
+    validate_ui_render_descriptor, validate_ui_render_descriptors,
+    validate_ui_resource_declaration, validate_ui_resource_message,
+    validate_ui_resource_message_for_extension, validate_ui_resources,
 };
 pub use loom_protocol::{DEFAULT_MAX_FRAME_BYTES, RpcError, error_codes, methods};
 

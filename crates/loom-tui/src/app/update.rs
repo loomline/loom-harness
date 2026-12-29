@@ -237,6 +237,9 @@ impl AppState {
             } => {
                 self.apply_ui_descriptor_event(descriptors, render_descriptors);
             }
+            SessionEvent::UiResources { ui_resources } => {
+                self.set_ui_resources(ui_resources);
+            }
             SessionEvent::ThemesChanged { themes } => {
                 self.set_themes(themes.clone());
             }
@@ -278,7 +281,9 @@ impl AppState {
                 self.apply_extension_ui_close(params);
                 Vec::new()
             }
-            ClientEvent::Notification { .. } => Vec::new(),
+            ClientEvent::ExtensionUiResourceMessage(_) | ClientEvent::Notification { .. } => {
+                Vec::new()
+            }
             ClientEvent::Disconnected(detail) => {
                 let message = match detail {
                     Some(detail) => format!("disconnected: {detail}"),
@@ -891,11 +896,7 @@ impl AppState {
         self.reconnect_detail = None;
         self.sync_protocol_diagnostics(&snapshot.diagnostics);
         self.reconcile_interaction_queue(snapshot);
-        for pending in &snapshot.pending_extension_ui {
-            if !self.pending_extension_ui.contains_key(&pending.request_id) {
-                effects.extend(self.apply_extension_ui_show(pending.clone()));
-            }
-        }
+        effects.extend(self.reconcile_pending_extension_ui(&snapshot.pending_extension_ui));
         self.notify_pending_interactions();
         if self.method_supported(methods::COMMAND_LIST) {
             effects.push(Effect::RefreshCommands);

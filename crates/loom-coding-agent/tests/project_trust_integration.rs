@@ -77,6 +77,7 @@ fn select_response(choice: &str) -> ExtensionUiResponse {
     ExtensionUiResponse {
         action: ExtensionUiAction::Submitted,
         values: BTreeMap::from([("decision".to_string(), serde_json::json!(choice))]),
+        action_id: None,
     }
 }
 

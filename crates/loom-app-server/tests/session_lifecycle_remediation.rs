@@ -504,6 +504,7 @@ fn sample_doc() -> UiDocument {
             text: "Proceed?".to_string(),
             link: None,
         }],
+        actions: Vec::new(),
     }
 }
 

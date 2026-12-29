@@ -136,6 +136,7 @@ fn extension_ui_show(session_id: &str, request_id: &str) -> ClientEvent {
                 text: "choose".to_string(),
                 link: None,
             }],
+            actions: Vec::new(),
         },
     })
 }

@@ -7,7 +7,7 @@ use loom_app_client::{
     ExtensionStateStatus, ModelSummary, PendingInteraction, PendingInteractions,
     ServerCapabilities, SessionCursor, SessionInfo, SessionStatus, SessionUsageSummary, Snapshot,
     SubsessionDescriptor, TaskDescriptor, ThemeDescriptor, UiDescriptor, UiRenderDescriptor,
-    UiRenderKind,
+    UiRenderKind, UiResourceDeclaration,
 };
 use loom_app_client::{ContentBlock, Message, Role};
 
@@ -91,6 +91,8 @@ pub struct AppState {
     pub ui_descriptors: BTreeMap<(String, String), UiDescriptor>,
     /// Render descriptors keyed by `(extension, kind, custom_type)`.
     pub ui_render_descriptors: BTreeMap<(String, UiRenderKind, String), UiRenderDescriptor>,
+    /// Declared optional `ui://` resources with plain-text fallback.
+    pub ui_resources: Vec<UiResourceDeclaration>,
     /// Available UI themes advertised by the session host.
     pub themes: Vec<ThemeDescriptor>,
     /// Optional configured theme name matched case-insensitively against [`Self::themes`].
@@ -340,6 +342,7 @@ impl AppState {
             extension_states: normalize_extension_states(&snapshot.extension_states),
             ui_descriptors,
             ui_render_descriptors,
+            ui_resources: snapshot.ui_resources.clone(),
             themes: snapshot.themes.clone(),
             theme_name: None,
             workspace: None,

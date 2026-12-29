@@ -12,6 +12,7 @@ use loom_core::{CancellationToken, ErrorKind, LoomError};
 use loom_ext::abi::{AbiExecutionScope, ServiceError, UiBrokerBackend};
 use loom_ui_contract::{
     ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiDocument, UiResourceDeclaration,
+    UiResourceMessage,
 };
 
 use crate::extension_ui::ExtensionUiSlot;
@@ -178,6 +179,20 @@ impl UiBrokerBackend for RuntimeUiBrokerBridge {
     ) -> Result<(), ServiceError> {
         let host = self.host()?;
         host.withdraw_ui_resource(uri).await.map_err(map_ui_error)
+    }
+
+    async fn send_resource_message(
+        &self,
+        _scope: &AbiExecutionScope,
+        extension_id: &str,
+        _generation: u64,
+        uri: &str,
+        message: UiResourceMessage,
+    ) -> Result<(), ServiceError> {
+        let host = self.host()?;
+        host.send_ui_resource_message(extension_id, uri, message)
+            .await
+            .map_err(map_ui_error)
     }
 }
 

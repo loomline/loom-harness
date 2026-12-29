@@ -873,6 +873,10 @@
       "properties": {
         "document": {
           "properties": {
+            "actions": {
+              "items": {},
+              "type": "array"
+            },
             "body": {
               "items": {},
               "type": "array"
@@ -1691,7 +1695,8 @@
         "session/event",
         "extension/ui/show",
         "extension/ui/update",
-        "extension/ui/close"
+        "extension/ui/close",
+        "extension/ui/resource_message"
       ],
       "type": "string"
     },
@@ -1929,6 +1934,7 @@
         "extension/list",
         "extension/reload",
         "extension/ui/resolve",
+        "extension/ui/resource_message",
         "files/search",
         "files/search/cancel",
         "trigger/list"
@@ -4227,6 +4233,7 @@
     "extension/list",
     "extension/reload",
     "extension/ui/resolve",
+    "extension/ui/resource_message",
     "files/search",
     "files/search/cancel",
     "trigger/list"
@@ -4235,7 +4242,8 @@
     "session/event",
     "extension/ui/show",
     "extension/ui/update",
-    "extension/ui/close"
+    "extension/ui/close",
+    "extension/ui/resource_message"
   ],
   "protocol_version": 1,
   "snapshot_message_limit": 200,

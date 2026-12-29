@@ -71,6 +71,7 @@ impl MockUiBroker {
             log: Mutex::new(BrokerLog::default()),
             response: WireUiResponse {
                 action: WireAction::Submitted,
+                action_id: None,
                 values: [
                     ("target".to_string(), json!("prod")),
                     ("confirm".to_string(), json!(true)),

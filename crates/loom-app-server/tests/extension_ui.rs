@@ -34,6 +34,7 @@ fn document(title: &str) -> UiDocument {
                 submit_label: Some("Run".into()),
             },
         ],
+        actions: Vec::new(),
     }
 }
 
@@ -54,6 +55,7 @@ fn updated_document() -> UiDocument {
                 total: Some(2),
             },
         ],
+        actions: Vec::new(),
     }
 }
 
@@ -64,6 +66,7 @@ fn invalid_document() -> UiDocument {
             text: "bad link".into(),
             link: Some("javascript:alert(1)".into()),
         }],
+        actions: Vec::new(),
     }
 }
 

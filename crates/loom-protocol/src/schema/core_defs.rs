@@ -22,6 +22,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
             methods::EXTENSION_UI_SHOW,
             methods::EXTENSION_UI_UPDATE,
             methods::EXTENSION_UI_CLOSE,
+            methods::EXTENSION_UI_RESOURCE_MESSAGE,
         ]),
     );
     add(
@@ -838,7 +839,14 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("generation", non_negative_integer()),
                 (
                     "document",
-                    object(&["body"], vec![("title", string()), ("body", array(any()))]),
+                    object(
+                        &["body"],
+                        vec![
+                            ("title", string()),
+                            ("body", array(any())),
+                            ("actions", array(any())),
+                        ],
+                    ),
                 ),
             ],
         ),

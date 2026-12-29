@@ -71,6 +71,34 @@ pub(crate) fn check_id_syntax(
     Ok(())
 }
 
+/// Validates an extension identifier matching `loom-ext`'s manifest rules:
+/// 1..=[`MAX_UI_ID_BYTES`] ASCII letters, digits, `_`, or `-` (may start with
+/// a digit, `_`, or `-`).
+pub(crate) fn check_extension_id(
+    value: &str,
+    path: &str,
+    reason: &'static str,
+) -> Result<(), UiContractError> {
+    if value.is_empty() || value.len() > MAX_UI_ID_BYTES {
+        return Err(UiContractError::invalid(
+            reason,
+            path,
+            format!("extension id must be 1..={MAX_UI_ID_BYTES} bytes"),
+        ));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(UiContractError::invalid(
+            reason,
+            path,
+            "extension id must match [A-Za-z0-9_-]+",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_identifier(
     value: &str,
     path: &str,

@@ -41,13 +41,14 @@ fn form_document() -> UiDocument {
                 submit_label: Some("Deploy".into()),
             },
         ],
+        actions: Vec::new(),
     }
 }
 
 #[test]
 fn methods_and_fixture_wire_shapes() {
     assert_eq!(PROTOCOL_VERSION, 1);
-    assert_eq!(methods::ALL.len(), 48);
+    assert_eq!(methods::ALL.len(), 49);
     assert_eq!(methods::SESSION_UNSUBSCRIBE, "session/unsubscribe");
     assert!(methods::ALL.contains(&methods::SESSION_UNSUBSCRIBE));
     assert_eq!(methods::EXTENSION_UI_RESOLVE, "extension/ui/resolve");
@@ -100,6 +101,7 @@ fn methods_and_fixture_wire_shapes() {
                 current: 1,
                 total: Some(3),
             }],
+            actions: Vec::new(),
         },
     };
     serde_json::from_value::<ExtensionUiUpdateParams>(serde_json::to_value(&update).unwrap())
@@ -121,6 +123,7 @@ fn methods_and_fixture_wire_shapes() {
         request_id: "req-1".into(),
         action: ExtensionUiAction::Submitted,
         values: BTreeMap::from([("target".to_string(), json!("prod"))]),
+        action_id: None,
     };
     let value = serde_json::to_value(&resolve).unwrap();
     assert_eq!(value["action"], "submitted");
@@ -225,6 +228,7 @@ fn valid_document_covers_all_node_variants() {
                 multiline: true,
             },
         ],
+        actions: Vec::new(),
     };
     validate_ui_document(&document).unwrap();
 }
@@ -258,6 +262,7 @@ fn rejects_invalid_links_and_ids_and_duplicates() {
                     text: "x".into(),
                     link: Some(link.into()),
                 }],
+                actions: Vec::new(),
             },
             REASON_INVALID_UI_DOCUMENT,
         );
@@ -271,6 +276,7 @@ fn rejects_invalid_links_and_ids_and_duplicates() {
                     label: "ok?".into(),
                     default: None,
                 }],
+                actions: Vec::new(),
             },
             REASON_INVALID_UI_DOCUMENT,
         );
@@ -295,6 +301,7 @@ fn rejects_invalid_links_and_ids_and_duplicates() {
                     }],
                 },
             ],
+            actions: Vec::new(),
         },
         REASON_INVALID_UI_DOCUMENT,
     );
@@ -312,6 +319,7 @@ fn rejects_bounds_violations() {
                 options: vec!["a".into()],
                 default: Some("b".into()),
             }],
+            actions: Vec::new(),
         },
         REASON_INVALID_UI_DOCUMENT,
     );
@@ -324,6 +332,7 @@ fn rejects_bounds_violations() {
                 options: vec![],
                 default: None,
             }],
+            actions: Vec::new(),
         },
         REASON_INVALID_UI_DOCUMENT,
     );
@@ -337,6 +346,7 @@ fn rejects_bounds_violations() {
                 current: 4,
                 total: Some(3),
             }],
+            actions: Vec::new(),
         },
         REASON_INVALID_UI_DOCUMENT,
     );
@@ -348,6 +358,7 @@ fn rejects_bounds_violations() {
                 current: 0,
                 total: Some(0),
             }],
+            actions: Vec::new(),
         },
         REASON_INVALID_UI_DOCUMENT,
     );
@@ -357,6 +368,7 @@ fn rejects_bounds_violations() {
         &UiDocument {
             title: Some("x".repeat(MAX_UI_TEXT_BYTES + 1)),
             body: vec![],
+            actions: Vec::new(),
         },
         REASON_INVALID_UI_DOCUMENT,
     );
@@ -367,6 +379,7 @@ fn rejects_bounds_violations() {
         &UiDocument {
             title: None,
             body: big_body,
+            actions: Vec::new(),
         },
         REASON_INVALID_UI_DOCUMENT,
     );
@@ -379,6 +392,7 @@ fn rejects_bounds_violations() {
         &UiDocument {
             title: None,
             body: too_many_nodes,
+            actions: Vec::new(),
         },
         REASON_INVALID_UI_DOCUMENT,
     );
@@ -394,6 +408,7 @@ fn rejects_bounds_violations() {
         &UiDocument {
             title: None,
             body: vec![deep],
+            actions: Vec::new(),
         },
         REASON_INVALID_UI_DOCUMENT,
     );
@@ -409,6 +424,7 @@ fn validates_response_values_as_bounded_scalars() {
             ("count".to_string(), json!(3)),
             ("unset".to_string(), json!(null)),
         ]),
+        action_id: None,
     };
     validate_ui_response(&ok).unwrap();
 

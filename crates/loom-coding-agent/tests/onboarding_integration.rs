@@ -25,6 +25,14 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+fn ui_resp(action: ExtensionUiAction, values: BTreeMap<String, Value>) -> ExtensionUiResponse {
+    ExtensionUiResponse {
+        action,
+        action_id: None,
+        values,
+    }
+}
+
 struct EnvGuard {
     _lock: MutexGuard<'static, ()>,
     saved: Vec<(&'static str, Option<OsString>)>,
@@ -358,14 +366,8 @@ async fn setup_command_probes_persists_and_hot_applies_custom_provider() {
     .into_iter()
     .collect();
     let broker = Arc::new(ScriptedUiBroker::new(vec![
-        ExtensionUiResponse {
-            action: ExtensionUiAction::Submitted,
-            values: step1_values,
-        },
-        ExtensionUiResponse {
-            action: ExtensionUiAction::Submitted,
-            values: step2_values,
-        },
+        ui_resp(ExtensionUiAction::Submitted, step1_values),
+        ui_resp(ExtensionUiAction::Submitted, step2_values),
     ]));
     session.set_extension_ui_broker(Some(broker.clone()));
 
@@ -491,10 +493,10 @@ async fn init_with_ui_on_unconfigured_session_chains_into_setup_on_cancel_and_su
             .expect("session starts unconfigured");
 
     // 1. Cancelling the chained setup wizard returns Display guidance and leaves provider unconfigured.
-    let cancel_broker = Arc::new(ScriptedUiBroker::new(vec![ExtensionUiResponse {
-        action: ExtensionUiAction::Cancelled,
-        values: BTreeMap::new(),
-    }]));
+    let cancel_broker = Arc::new(ScriptedUiBroker::new(vec![ui_resp(
+        ExtensionUiAction::Cancelled,
+        BTreeMap::new(),
+    )]));
     session.set_extension_ui_broker(Some(cancel_broker.clone()));
     let cancelled = session.run_command_outcome("init", "").await.unwrap();
     assert_eq!(
@@ -514,25 +516,25 @@ async fn init_with_ui_on_unconfigured_session_chains_into_setup_on_cancel_and_su
     // 2. Completing the chained setup wizard hot-applies the provider and submits the /init prompt.
     let (stub_url, stub_handle) = spawn_ok_openai_stub(1).await;
     let complete_broker = Arc::new(ScriptedUiBroker::new(vec![
-        ExtensionUiResponse {
-            action: ExtensionUiAction::Submitted,
-            values: [(
+        ui_resp(
+            ExtensionUiAction::Submitted,
+            [(
                 "provider".to_string(),
                 json!(OnboardingProviderPreset::CustomOpenAi.label()),
             )]
             .into_iter()
             .collect(),
-        },
-        ExtensionUiResponse {
-            action: ExtensionUiAction::Submitted,
-            values: [
+        ),
+        ui_resp(
+            ExtensionUiAction::Submitted,
+            [
                 ("base_url".to_string(), json!(stub_url)),
                 ("api_key".to_string(), json!("sk-init-chain")),
                 ("model".to_string(), json!("init-model")),
             ]
             .into_iter()
             .collect(),
-        },
+        ),
     ]));
     session.set_extension_ui_broker(Some(complete_broker.clone()));
     let ready = session.run_command_outcome("init", "").await.unwrap();
@@ -826,14 +828,16 @@ async fn setup_command_rejects_invalid_base_url_and_context_window_without_mutat
         CodingSession::new_with_config_and_resolved_and_options(ws, cfg, resolved, options)
             .unwrap();
 
-    let step1 = || ExtensionUiResponse {
-        action: ExtensionUiAction::Submitted,
-        values: [(
-            "provider".to_string(),
-            json!(OnboardingProviderPreset::CustomOpenAi.label()),
-        )]
-        .into_iter()
-        .collect(),
+    let step1 = || {
+        ui_resp(
+            ExtensionUiAction::Submitted,
+            [(
+                "provider".to_string(),
+                json!(OnboardingProviderPreset::CustomOpenAi.label()),
+            )]
+            .into_iter()
+            .collect(),
+        )
     };
 
     for (base_url, ctx_win) in [
@@ -844,16 +848,16 @@ async fn setup_command_rejects_invalid_base_url_and_context_window_without_mutat
     ] {
         let broker = Arc::new(ScriptedUiBroker::new(vec![
             step1(),
-            ExtensionUiResponse {
-                action: ExtensionUiAction::Submitted,
-                values: [
+            ui_resp(
+                ExtensionUiAction::Submitted,
+                [
                     ("base_url".to_string(), json!(base_url)),
                     ("context_window".to_string(), json!(ctx_win)),
                     ("model".to_string(), json!("demo-model")),
                 ]
                 .into_iter()
                 .collect(),
-            },
+            ),
         ]));
         session.set_extension_ui_broker(Some(broker));
         assert!(
@@ -902,25 +906,25 @@ async fn setup_command_blank_key_probes_using_existing_credentials_file_key() {
             .unwrap();
 
     let broker = Arc::new(ScriptedUiBroker::new(vec![
-        ExtensionUiResponse {
-            action: ExtensionUiAction::Submitted,
-            values: [(
+        ui_resp(
+            ExtensionUiAction::Submitted,
+            [(
                 "provider".to_string(),
                 json!(OnboardingProviderPreset::CustomOpenAi.label()),
             )]
             .into_iter()
             .collect(),
-        },
-        ExtensionUiResponse {
-            action: ExtensionUiAction::Submitted,
-            values: [
+        ),
+        ui_resp(
+            ExtensionUiAction::Submitted,
+            [
                 ("base_url".to_string(), json!(stub_url)),
                 ("api_key".to_string(), json!("")),
                 ("model".to_string(), json!("existing-key-model")),
             ]
             .into_iter()
             .collect(),
-        },
+        ),
     ]));
     session.set_extension_ui_broker(Some(broker));
     let outcome = session.run_command_outcome("setup", "").await.unwrap();
@@ -999,25 +1003,25 @@ async fn setup_command_reports_when_provider_override_prevents_live_replacement(
     .unwrap();
 
     let broker = Arc::new(ScriptedUiBroker::new(vec![
-        ExtensionUiResponse {
-            action: ExtensionUiAction::Submitted,
-            values: [(
+        ui_resp(
+            ExtensionUiAction::Submitted,
+            [(
                 "provider".to_string(),
                 json!(OnboardingProviderPreset::CustomOpenAi.label()),
             )]
             .into_iter()
             .collect(),
-        },
-        ExtensionUiResponse {
-            action: ExtensionUiAction::Submitted,
-            values: [
+        ),
+        ui_resp(
+            ExtensionUiAction::Submitted,
+            [
                 ("base_url".to_string(), json!(stub_url)),
                 ("api_key".to_string(), json!("sk-override-test")),
                 ("model".to_string(), json!("override-model")),
             ]
             .into_iter()
             .collect(),
-        },
+        ),
     ]));
     session.set_extension_ui_broker(Some(broker));
     let outcome = session.run_command_outcome("setup", "").await.unwrap();
@@ -1082,14 +1086,8 @@ async fn setup_command_default_key_store_exposes_api_key_input_for_stored_creden
             ("model".to_string(), json!("stored-key-model")),
         ]);
         Arc::new(ScriptedUiBroker::new(vec![
-            ExtensionUiResponse {
-                action: ExtensionUiAction::Submitted,
-                values: step1,
-            },
-            ExtensionUiResponse {
-                action: ExtensionUiAction::Submitted,
-                values: step2,
-            },
+            ui_resp(ExtensionUiAction::Submitted, step1),
+            ui_resp(ExtensionUiAction::Submitted, step2),
         ]))
     };
 

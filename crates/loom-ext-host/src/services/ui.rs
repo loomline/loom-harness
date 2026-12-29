@@ -1,7 +1,7 @@
 //! Scoped UI mediation service enforcing write-time descriptor byte limits
 //! and `ui://` resource ownership.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -10,15 +10,21 @@ pub use loom_ext::abi::UiBrokerBackend;
 use loom_ext::abi::{AbiExecutionScope, ServiceError, UiService};
 use loom_ui_contract::{
     ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiDescriptor, UiDocument,
-    UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, parse_ui_resource_uri,
-    validate_ui_descriptor, validate_ui_descriptors, validate_ui_render_descriptor,
-    validate_ui_render_descriptors, validate_ui_resource_declaration, validate_ui_resources,
+    UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, UiResourceMessage,
+    parse_ui_resource_uri, validate_ui_descriptor, validate_ui_descriptors,
+    validate_ui_render_descriptor, validate_ui_render_descriptors,
+    validate_ui_resource_declaration, validate_ui_resource_message_for_extension,
+    validate_ui_resources,
 };
+
+/// Maximum number of queued inbound `ui://` resource messages per resource URI.
+pub const MAX_RESOURCE_MESSAGE_QUEUE: usize = 64;
 
 struct LiveResourceEntry {
     generation: u64,
     scope: AbiExecutionScope,
     declaration: UiResourceDeclaration,
+    inbox: VecDeque<UiResourceMessage>,
 }
 
 #[derive(Default)]
@@ -172,6 +178,7 @@ impl ScopedUiService {
                         generation,
                         scope: entry.scope,
                         declaration: entry.declaration,
+                        inbox: VecDeque::new(),
                     },
                 );
             }
@@ -237,6 +244,7 @@ impl ScopedUiService {
                             generation,
                             scope: entry.scope,
                             declaration: entry.declaration,
+                            inbox: VecDeque::new(),
                         },
                     );
                 } else {
@@ -720,9 +728,146 @@ impl ScopedUiService {
                 generation,
                 scope: scope.clone(),
                 declaration,
+                inbox: VecDeque::new(),
             },
         );
         Ok(())
+    }
+
+    /// Validates and forwards an extension-originated `ui://` resource message
+    /// to the broker, enforcing URI authority ownership and generation binding.
+    pub async fn send_resource_message_with_generation(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        generation: u64,
+        uri: &str,
+        message: UiResourceMessage,
+    ) -> Result<(), ServiceError> {
+        let (authority, _path) = parse_ui_resource_uri(uri)
+            .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+        if authority != extension_id {
+            return Err(ServiceError::OwnershipViolation(format!(
+                "extension `{extension_id}` cannot send message for ui resource owned by `{authority}`"
+            )));
+        }
+        validate_ui_resource_message_for_extension(extension_id, &message)
+            .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+        {
+            let store = self.store.read().expect("ui store lock poisoned");
+            if store.active_generation > 0 && generation != store.active_generation {
+                return Err(ServiceError::StaleGeneration {
+                    expected: store.active_generation,
+                    actual: generation,
+                });
+            }
+            let entry = store
+                .sessions
+                .get(&scope.session_id)
+                .and_then(|state| state.resources.get(uri))
+                .ok_or_else(|| {
+                    ServiceError::NotFound(format!("ui resource not declared: {uri}"))
+                })?;
+            if entry.declaration.extension != extension_id {
+                return Err(ServiceError::OwnershipViolation(format!(
+                    "extension `{extension_id}` cannot send message for ui resource owned by `{}`",
+                    entry.declaration.extension
+                )));
+            }
+            if entry.generation != generation {
+                return Err(ServiceError::StaleGeneration {
+                    expected: entry.generation,
+                    actual: generation,
+                });
+            }
+        }
+        self.require_broker()?
+            .send_resource_message(scope, extension_id, generation, uri, message)
+            .await
+    }
+
+    /// Enqueues a client-originated `ui://` resource message for the owning
+    /// extension after validating URI ownership, method whitelist, and active
+    /// generation binding.
+    pub fn push_resource_message(
+        &self,
+        session_id: &str,
+        uri: &str,
+        message: UiResourceMessage,
+    ) -> Result<(), ServiceError> {
+        let (authority, _path) = parse_ui_resource_uri(uri)
+            .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+        validate_ui_resource_message_for_extension(authority, &message)
+            .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        let active_generation = store.active_generation;
+        let entry = store
+            .sessions
+            .get_mut(session_id)
+            .and_then(|state| state.resources.get_mut(uri))
+            .ok_or_else(|| ServiceError::NotFound(format!("ui resource not declared: {uri}")))?;
+        if entry.declaration.extension != authority {
+            return Err(ServiceError::OwnershipViolation(format!(
+                "ui resource `{uri}` owner mismatch: expected `{authority}`, got `{}`",
+                entry.declaration.extension
+            )));
+        }
+        if active_generation > 0 && entry.generation != active_generation {
+            return Err(ServiceError::StaleGeneration {
+                expected: active_generation,
+                actual: entry.generation,
+            });
+        }
+        if entry.inbox.len() >= MAX_RESOURCE_MESSAGE_QUEUE {
+            return Err(ServiceError::InvalidParams(format!(
+                "ui resource message queue exceeds {MAX_RESOURCE_MESSAGE_QUEUE} entries"
+            )));
+        }
+        entry.inbox.push_back(message);
+        Ok(())
+    }
+
+    /// Drains queued inbound `ui://` resource messages for the owning extension
+    /// and active generation.
+    pub fn take_resource_messages_with_generation(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        generation: u64,
+        uri: &str,
+    ) -> Result<Vec<UiResourceMessage>, ServiceError> {
+        let (authority, _path) = parse_ui_resource_uri(uri)
+            .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+        if authority != extension_id {
+            return Err(ServiceError::OwnershipViolation(format!(
+                "extension `{extension_id}` cannot read messages for ui resource owned by `{authority}`"
+            )));
+        }
+        let mut store = self.store.write().expect("ui store lock poisoned");
+        if store.active_generation > 0 && generation != store.active_generation {
+            return Err(ServiceError::StaleGeneration {
+                expected: store.active_generation,
+                actual: generation,
+            });
+        }
+        let entry = store
+            .sessions
+            .get_mut(&scope.session_id)
+            .and_then(|state| state.resources.get_mut(uri))
+            .ok_or_else(|| ServiceError::NotFound(format!("ui resource not declared: {uri}")))?;
+        if entry.declaration.extension != extension_id {
+            return Err(ServiceError::OwnershipViolation(format!(
+                "extension `{extension_id}` cannot read messages for ui resource owned by `{}`",
+                entry.declaration.extension
+            )));
+        }
+        if entry.generation != generation {
+            return Err(ServiceError::StaleGeneration {
+                expected: entry.generation,
+                actual: generation,
+            });
+        }
+        Ok(entry.inbox.drain(..).collect())
     }
 
     pub(super) async fn withdraw_resource_with_generation(
@@ -873,6 +1018,28 @@ impl UiService for ScopedUiService {
     ) -> Result<(), ServiceError> {
         self.withdraw_resource_with_generation(scope, extension_id, 0, uri)
             .await
+    }
+
+    async fn send_resource_message(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        generation: u64,
+        uri: &str,
+        message: UiResourceMessage,
+    ) -> Result<(), ServiceError> {
+        self.send_resource_message_with_generation(scope, extension_id, generation, uri, message)
+            .await
+    }
+
+    async fn take_resource_messages(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        generation: u64,
+        uri: &str,
+    ) -> Result<Vec<UiResourceMessage>, ServiceError> {
+        self.take_resource_messages_with_generation(scope, extension_id, generation, uri)
     }
 
     async fn set_descriptor(

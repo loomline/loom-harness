@@ -12,12 +12,15 @@ use loom_core::{CancellationToken, ErrorKind, LoomError};
 use loom_protocol::jsonrpc::Notification;
 use loom_protocol::methods;
 use loom_protocol::ui::{
-    ExtensionUiCloseParams, ExtensionUiResponse, ExtensionUiShowParams, ExtensionUiUpdateParams,
-    UiDocument, validate_ui_document, validate_ui_response,
+    ExtensionUiCloseParams, ExtensionUiResourceMessageParams, ExtensionUiResponse,
+    ExtensionUiShowParams, ExtensionUiUpdateParams, UiDocument, validate_ui_document,
+    validate_ui_response, validate_ui_response_for_document,
 };
 use loom_protocol::ui_descriptors::{
     ClientUiCapabilities, REASON_UI_UNSUPPORTED, UiDescriptor, UiRenderDescriptor,
-    UiResourceDeclaration, validate_ui_resource_declaration, validate_ui_resources,
+    UiResourceDeclaration, UiResourceMessage, parse_ui_resource_uri,
+    validate_ui_resource_declaration, validate_ui_resource_message_for_extension,
+    validate_ui_resources,
 };
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
@@ -86,6 +89,17 @@ pub trait ExtensionUiBroker: Send + Sync {
 
     /// Withdraws a declared resource by URI.
     async fn withdraw_ui_resource(&self, _uri: &str) -> Result<(), LoomError> {
+        Err(ui_resource_unsupported())
+    }
+
+    /// Sends an extension-originated `ui://` resource message to clients
+    /// advertising `ui_resources` support.
+    async fn send_ui_resource_message(
+        &self,
+        _extension: &str,
+        _uri: &str,
+        _message: UiResourceMessage,
+    ) -> Result<(), LoomError> {
         Err(ui_resource_unsupported())
     }
 }
@@ -361,12 +375,19 @@ impl ExtensionUiShared {
             method,
             methods::EXTENSION_UI_SHOW | methods::EXTENSION_UI_UPDATE | methods::EXTENSION_UI_CLOSE
         );
+        let is_resource_event = method == methods::EXTENSION_UI_RESOURCE_MESSAGE;
         if let Some(ownership) = &self.ownership {
             if ownership.subscriber_count(session_id) > 0 {
                 if is_modal_event {
                     ownership
                         .broadcast_filtered(session_id, notification, |caps| {
                             caps.supports_interactive_modal()
+                        })
+                        .await;
+                } else if is_resource_event {
+                    ownership
+                        .broadcast_filtered(session_id, notification, |caps| {
+                            caps.supports_resources()
                         })
                         .await;
                 } else {
@@ -377,12 +398,16 @@ impl ExtensionUiShared {
             // Keep pending prompts alive while a runtime is detached under
             // `GracePeriod` or `KeepAlive`; reconnecting clients receive the
             // authoritative state via `snapshot.pending_extension_ui`.
-            if self
-                .prompt_runtime(session_id)
-                .is_some_and(|runtime| !runtime.is_closed())
+            if !is_resource_event
+                && self
+                    .prompt_runtime(session_id)
+                    .is_some_and(|runtime| !runtime.is_closed())
             {
                 return true;
             }
+        }
+        if is_resource_event && !self.capabilities().supports_resources() {
+            return false;
         }
         if self.outbound_close.is_cancelled() {
             return false;
@@ -392,6 +417,70 @@ impl ExtensionUiShared {
             _ = self.outbound_close.cancelled() => false,
             result = self.outbound.send(Outbound::Notification(notification)) => result.is_ok(),
         }
+    }
+
+    /// Validates and broadcasts an extension-originated `ui://` resource
+    /// message solely to subscribers declaring `ui_resources` support.
+    pub async fn send_resource_message(
+        &self,
+        session_id: &str,
+        extension: &str,
+        uri: &str,
+        message: UiResourceMessage,
+    ) -> Result<(), LoomError> {
+        let (authority, _path) = parse_ui_resource_uri(uri)?;
+        if authority != extension {
+            return Err(LoomError::new(
+                ErrorKind::Permission,
+                format!(
+                    "extension `{extension}` cannot send message for ui resource owned by `{authority}`"
+                ),
+            ));
+        }
+        validate_ui_resource_message_for_extension(extension, &message)?;
+        if !self.capabilities().supports_resources() {
+            return Err(ui_resource_unsupported());
+        }
+        {
+            let sessions = self
+                .resources
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = sessions
+                .get(session_id)
+                .and_then(|entries| entries.get(uri))
+                .ok_or_else(|| {
+                    LoomError::new(
+                        ErrorKind::NotFound,
+                        format!("ui resource not declared: {uri}"),
+                    )
+                })?;
+            if entry.extension != extension {
+                return Err(LoomError::new(
+                    ErrorKind::Permission,
+                    format!(
+                        "extension `{extension}` cannot send message for ui resource owned by `{}`",
+                        entry.extension
+                    ),
+                ));
+            }
+        }
+        if self.outbound_close.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+        let params = ExtensionUiResourceMessageParams {
+            session_id: session_id.to_string(),
+            uri: uri.to_string(),
+            message,
+        };
+        let value = serde_json::to_value(&params).expect("resource message params serialize");
+        if !self
+            .emit(session_id, methods::EXTENSION_UI_RESOURCE_MESSAGE, value)
+            .await
+        {
+            return Err(LoomError::cancel());
+        }
+        Ok(())
     }
 
     /// Resolves one pending request bound to `session_id`. Returns `false` for
@@ -407,13 +496,14 @@ impl ExtensionUiShared {
         validate_ui_response(&response)?;
         let entry = {
             let mut registry = self.lock_registry();
-            let matches = registry
+            let Some(existing) = registry
                 .pending
                 .get(request_id)
-                .is_some_and(|entry| entry.handle.session_id == session_id);
-            if !matches {
+                .filter(|entry| entry.handle.session_id == session_id)
+            else {
                 return Ok(false);
-            }
+            };
+            validate_ui_response_for_document(&existing.params.document, &response)?;
             registry
                 .pending
                 .remove(request_id)
@@ -831,6 +921,17 @@ impl ExtensionUiBroker for ProtocolExtensionUiBroker {
         }
         Ok(())
     }
+
+    async fn send_ui_resource_message(
+        &self,
+        extension: &str,
+        uri: &str,
+        message: UiResourceMessage,
+    ) -> Result<(), LoomError> {
+        self.shared
+            .send_resource_message(&self.session_id, extension, uri, message)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -849,6 +950,7 @@ mod tests {
                     text: "Pick".to_string(),
                     link: None,
                 }],
+                actions: Vec::new(),
             },
         }
     }
@@ -1019,6 +1121,7 @@ mod tests {
                 text: "New content".to_string(),
                 link: None,
             }],
+            actions: Vec::new(),
         };
         shared
             .update(&handle, updated_doc.clone())

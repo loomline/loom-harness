@@ -249,8 +249,10 @@ impl Modal {
             Self::ExtensionUi {
                 request_id,
                 session_id,
+                document,
                 controls,
                 focus,
+                selected_action,
                 scroll,
                 follow_focus,
                 submitting,
@@ -260,10 +262,12 @@ impl Modal {
                 super::extension_ui_keys::ExtensionUiBindings {
                     session_id,
                     request_id,
+                    actions: &document.actions,
                 },
                 super::extension_ui_keys::ExtensionUiKeyState {
                     controls,
                     focus,
+                    selected_action,
                     scroll,
                     follow_focus,
                     submitting,

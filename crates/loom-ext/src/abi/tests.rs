@@ -617,6 +617,7 @@ impl UiService for StubUiService {
         Ok(ExtensionUiResponse {
             action: ExtensionUiAction::Submitted,
             values: Default::default(),
+            action_id: None,
         })
     }
 
@@ -695,6 +696,7 @@ async fn ui_service_uses_typed_contract_payloads() {
             text: "ok?".into(),
             link: None,
         }],
+        actions: Vec::new(),
     };
 
     let handle = service

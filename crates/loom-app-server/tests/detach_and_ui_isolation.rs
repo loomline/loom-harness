@@ -176,6 +176,7 @@ impl SessionBackend for DetachBackend {
                     text: "UI-only payload".to_string(),
                     link: None,
                 }],
+                actions: Vec::new(),
             };
             let handle = ui
                 .show(ExtensionUiRequest {
@@ -202,6 +203,7 @@ impl SessionBackend for DetachBackend {
                             text: "stays pending".to_string(),
                             link: None,
                         }],
+                        actions: Vec::new(),
                     },
                 })
                 .await?;

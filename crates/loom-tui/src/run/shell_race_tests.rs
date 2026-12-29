@@ -93,6 +93,7 @@ fn ui_doc(title: &str) -> UiDocument {
             text: title.to_string(),
             link: None,
         }],
+        actions: Vec::new(),
     }
 }
 

@@ -382,7 +382,9 @@ pub enum Effect {
         request_id: String,
         /// Submitted or cancelled action.
         action: ExtensionUiAction,
-        /// Scalar response values keyed by interactive node id.
+        /// Optional explicit action button id matching `document.actions`.
+        action_id: Option<String>,
+        /// Scalar or string-array response values keyed by interactive node id.
         values: BTreeMap<String, JsonValue>,
     },
     /// Run a server command via `command/run`. Report

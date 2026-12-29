@@ -355,6 +355,49 @@ async fn reconnect_task_retries_with_backoff_until_success() {
         .await
         .expect("reconnect outcome timed out")
         .expect("reconnect outcome");
+    let ShellOutcome::ReconnectFailed {
+        connection_id: failed_conn,
+        attempt: attempt1,
+        detail: detail1,
+    } = outcome
+    else {
+        panic!("expected first ReconnectFailed outcome");
+    };
+    assert_eq!(failed_conn, "conn-a");
+    assert_eq!(attempt1, 1);
+    assert_eq!(detail1, "offline");
+    shell.apply_reconnect_failed(&failed_conn, attempt1, detail1);
+    assert_eq!(shell.tabs[0].state.reconnect_attempt, 1);
+    assert_eq!(
+        shell.tabs[0].state.reconnect_detail.as_deref(),
+        Some("offline")
+    );
+
+    let outcome = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("reconnect outcome timed out")
+        .expect("reconnect outcome");
+    let ShellOutcome::ReconnectFailed {
+        connection_id: failed_conn,
+        attempt: attempt2,
+        detail: detail2,
+    } = outcome
+    else {
+        panic!("expected second ReconnectFailed outcome");
+    };
+    assert_eq!(attempt2, 2);
+    assert_eq!(detail2, "still offline");
+    shell.apply_reconnect_failed(&failed_conn, attempt2, detail2);
+    assert_eq!(shell.tabs[0].state.reconnect_attempt, 2);
+    assert_eq!(
+        shell.tabs[0].state.reconnect_detail.as_deref(),
+        Some("still offline")
+    );
+
+    let outcome = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("reconnect outcome timed out")
+        .expect("reconnect outcome");
     let ShellOutcome::Reconnected(outcome) = outcome else {
         panic!("expected reconnected outcome");
     };

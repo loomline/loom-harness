@@ -288,8 +288,11 @@ pub enum Modal {
         document: UiDocument,
         /// Interactive control state in document order.
         controls: Vec<ExtensionUiControlState>,
-        /// Index into `controls` for the focused control.
+        /// Index into `controls` for the focused control (or `controls.len()`
+        /// for the document action bar when `document.actions` is non-empty).
         focus: usize,
+        /// Currently highlighted action button index in `document.actions`.
+        selected_action: usize,
         /// Top content line offset.
         scroll: usize,
         /// Keep the focused control within the visible window on render.

@@ -115,6 +115,7 @@ impl ExtensionUiBroker for RecordingUiBroker {
         Ok(ExtensionUiResponse {
             action: ExtensionUiAction::Cancelled,
             values: Default::default(),
+            action_id: None,
         })
     }
 }

@@ -57,6 +57,7 @@ impl HostUiBroker for RecordingHostBroker {
         Ok(ExtensionUiResponse {
             action: ExtensionUiAction::Submitted,
             values: std::collections::BTreeMap::new(),
+            action_id: None,
         })
     }
 }
@@ -212,6 +213,7 @@ async fn runtime_ui_broker_bridge_fails_closed_until_broker_is_installed() {
         document: UiDocument {
             title: Some("Hello".to_string()),
             body: Vec::new(),
+            actions: Vec::new(),
         },
     };
     let broker = RuntimeUiBrokerBridge::new(session.extension_ui_slot());

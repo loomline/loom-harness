@@ -9,8 +9,8 @@ use serde_json::Value as JsonValue;
 use crate::document::{MAX_UI_DOCUMENT_BYTES, MAX_UI_TEXT_BYTES};
 use crate::error::UiContractError;
 use crate::validate::{
-    check_collection_bytes, check_id_syntax, check_identifier, check_required_text,
-    check_structured_content, check_text, is_false,
+    check_collection_bytes, check_extension_id, check_id_syntax, check_identifier,
+    check_required_text, check_structured_content, check_text, is_false,
 };
 
 /// Maximum number of UI descriptors in one snapshot or event.
@@ -242,7 +242,7 @@ pub fn validate_render_custom_type(custom_type: &str) -> Result<(), UiContractEr
 /// Validates one descriptor against contract bounds.
 pub fn validate_ui_descriptor(descriptor: &UiDescriptor) -> Result<(), UiContractError> {
     let reason = REASON_INVALID_UI_DESCRIPTOR;
-    check_identifier(&descriptor.extension, "extension", reason)?;
+    check_extension_id(&descriptor.extension, "extension", reason)?;
     check_id_syntax(&descriptor.id, "id", "id", reason)?;
     check_required_text(&descriptor.text, "text", reason)?;
     if let Some(title) = &descriptor.title {
@@ -329,7 +329,7 @@ pub fn validate_ui_render_descriptor(
     descriptor: &UiRenderDescriptor,
 ) -> Result<(), UiContractError> {
     let reason = REASON_INVALID_UI_DESCRIPTOR;
-    check_identifier(&descriptor.extension, "extension", reason)?;
+    check_extension_id(&descriptor.extension, "extension", reason)?;
     check_identifier(&descriptor.custom_type, "custom_type", reason)?;
     check_required_text(&descriptor.fallback_text, "fallback_text", reason)?;
     if let Some(title) = &descriptor.title {

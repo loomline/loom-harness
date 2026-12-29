@@ -116,6 +116,7 @@ fn all_kinds_document() -> UiDocument {
                 total: Some(4),
             },
         ],
+        actions: Vec::new(),
     }
 }
 
@@ -217,6 +218,7 @@ fn form_focus_editing_and_secret_masking() {
                 ],
                 submit_label: Some("Send".to_string()),
             }],
+            actions: Vec::new(),
         },
     ));
     let theme = Theme::dark();
@@ -267,6 +269,7 @@ fn long_extension_ui_scrolls_with_modal_keys() {
         UiDocument {
             title: Some("Long".to_string()),
             body: vec![UiNode::List { items }],
+            actions: Vec::new(),
         },
     ));
 
@@ -311,6 +314,7 @@ fn row_falls_back_to_vertical_layout_when_narrow() {
                     },
                 ],
             }],
+            actions: Vec::new(),
         },
     ));
     let lines = render_lines(&mut state, 30, 12);
@@ -338,6 +342,7 @@ fn tiny_terminals_render_extension_ui_without_panicking() {
                 text: "long ".repeat(80),
                 link: Some("https://example.com/very/long/path".to_string()),
             }],
+            actions: Vec::new(),
         },
         UiDocument {
             title: Some("Form".to_string()),
@@ -362,6 +367,7 @@ fn tiny_terminals_render_extension_ui_without_panicking() {
                 ],
                 submit_label: Some("Submit".to_string()),
             }],
+            actions: Vec::new(),
         },
     ];
     let sizes = [
@@ -405,6 +411,7 @@ fn modal_editor_cursor_navigation_matches_rendered_modal_width() {
                 secret: false,
                 multiline: false,
             }],
+            actions: Vec::new(),
         },
     ));
     let _ = draw(&mut state, 120, 24, &theme);
@@ -467,6 +474,7 @@ fn tab_and_backtab_scroll_focused_extension_form_control_into_view() {
                 fields: input_fields,
                 submit_label: Some("Save".to_string()),
             }],
+            actions: Vec::new(),
         },
     ));
     let theme = Theme::dark();
@@ -528,6 +536,7 @@ fn tab_and_backtab_scroll_focused_extension_form_control_into_view() {
         UiDocument {
             title: Some("Many toggles".to_string()),
             body: confirm_fields,
+            actions: Vec::new(),
         },
     ));
     let text = render_snapshot(&mut confirm_state, 80, 10);

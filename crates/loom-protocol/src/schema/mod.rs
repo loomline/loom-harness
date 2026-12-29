@@ -168,6 +168,7 @@ pub fn protocol_schema() -> Value {
             methods::EXTENSION_UI_SHOW,
             methods::EXTENSION_UI_UPDATE,
             methods::EXTENSION_UI_CLOSE,
+            methods::EXTENSION_UI_RESOURCE_MESSAGE,
         ],
         "definitions": definitions(),
     })

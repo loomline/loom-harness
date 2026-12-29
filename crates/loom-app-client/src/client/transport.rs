@@ -147,6 +147,11 @@ async fn reader_task<R>(
                                 params,
                                 ClientEvent::ExtensionUiClose,
                             ),
+                            methods::EXTENSION_UI_RESOURCE_MESSAGE => parse_notification(
+                                methods::EXTENSION_UI_RESOURCE_MESSAGE,
+                                params,
+                                ClientEvent::ExtensionUiResourceMessage,
+                            ),
                             _ => ClientEvent::Notification { method, params },
                         };
                         let _ = events_tx.send(event);

@@ -21,6 +21,11 @@ pub use loom_ui_contract::{
     UiResourceMessage, UiResourcePermission, UiSlot,
 };
 
+/// Parses a `ui://<extension>/<path>` URI into `(extension, path)`.
+pub fn parse_ui_resource_uri(uri: &str) -> Result<(&str, &str), LoomError> {
+    loom_ui_contract::parse_ui_resource_uri(uri).map_err(to_loom_error)
+}
+
 /// Validates one descriptor against protocol bounds.
 pub fn validate_ui_descriptor(descriptor: &UiDescriptor) -> Result<(), LoomError> {
     loom_ui_contract::validate_ui_descriptor(descriptor).map_err(to_loom_error)
@@ -68,6 +73,16 @@ pub fn validate_ui_resources(resources: &[UiResourceDeclaration]) -> Result<(), 
 /// request/response shape, allowlisted methods, id shape, and total size.
 pub fn validate_ui_resource_message(message: &UiResourceMessage) -> Result<(), LoomError> {
     loom_ui_contract::validate_ui_resource_message(message).map_err(to_loom_error)
+}
+
+/// Validates one bounded resource JSON-RPC message for `owner_extension`,
+/// allowing `ext/<owner_extension>/*` and rejecting cross-extension calls.
+pub fn validate_ui_resource_message_for_extension(
+    owner_extension: &str,
+    message: &UiResourceMessage,
+) -> Result<(), LoomError> {
+    loom_ui_contract::validate_ui_resource_message_for_extension(owner_extension, message)
+        .map_err(to_loom_error)
 }
 
 /// Builds a structured `InvalidRequest` error indicating the host or client

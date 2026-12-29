@@ -38,7 +38,11 @@ use loom_protocol::tasks::{
     TaskSendInputParams, TaskSendInputResult, TaskStopParams, TaskStopResult,
 };
 use loom_protocol::triggers::{TriggerListParams, TriggerListResult};
-use loom_protocol::ui::{ExtensionUiAction, ExtensionUiResolveParams, ExtensionUiResolveResult};
+use loom_protocol::ui::{
+    ExtensionUiAction, ExtensionUiResolveParams, ExtensionUiResolveResult,
+    ExtensionUiResourceMessageParams, ExtensionUiResourceMessageResult,
+};
+use loom_protocol::ui_descriptors::UiResourceMessage;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -775,13 +779,44 @@ impl AppClient {
         action: ExtensionUiAction,
         values: BTreeMap<String, Value>,
     ) -> Result<ExtensionUiResolveResult, ClientError> {
+        self.extension_ui_resolve_with_action_id(session_id, request_id, action, None, values)
+            .await
+    }
+
+    /// Resolves a pending server-initiated extension UI request with an
+    /// optional explicit `action_id` matching one of the document's `actions`.
+    pub async fn extension_ui_resolve_with_action_id(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        action: ExtensionUiAction,
+        action_id: Option<String>,
+        values: BTreeMap<String, Value>,
+    ) -> Result<ExtensionUiResolveResult, ClientError> {
         let params = ExtensionUiResolveParams {
             session_id: session_id.to_string(),
             request_id: request_id.to_string(),
             action,
+            action_id,
             values,
         };
         self.request_typed(methods::EXTENSION_UI_RESOLVE, Some(&params))
+            .await
+    }
+
+    /// Sends a validated `ui://` resource message to the owning extension.
+    pub async fn extension_ui_resource_message(
+        &self,
+        session_id: &str,
+        uri: &str,
+        message: UiResourceMessage,
+    ) -> Result<ExtensionUiResourceMessageResult, ClientError> {
+        let params = ExtensionUiResourceMessageParams {
+            session_id: session_id.to_string(),
+            uri: uri.to_string(),
+            message,
+        };
+        self.request_typed(methods::EXTENSION_UI_RESOURCE_MESSAGE, Some(&params))
             .await
     }
 

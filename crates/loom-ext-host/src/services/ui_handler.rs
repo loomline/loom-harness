@@ -6,7 +6,7 @@ use loom_ext::abi::{
 };
 use loom_ui_contract::{
     ExtensionUiHandle, ExtensionUiRequest, UiDescriptor, UiDocument, UiRenderDescriptor,
-    UiRenderKind, UiResourceDeclaration,
+    UiRenderKind, UiResourceDeclaration, UiResourceMessage,
 };
 use serde_json::{Value, json};
 
@@ -29,7 +29,10 @@ impl ServiceHandler for ScopedUiService {
             | "set_render_descriptor"
             | "remove_render_descriptor"
             | "clear_descriptors" => Some(UI_REQUEST),
-            "declare_resource" | "withdraw_resource" => Some(UI_RESOURCE),
+            "declare_resource"
+            | "withdraw_resource"
+            | "send_resource_message"
+            | "take_resource_messages" => Some(UI_RESOURCE),
             _ => None,
         }
     }
@@ -126,6 +129,48 @@ impl ServiceHandler for ScopedUiService {
                 )
                 .await?;
                 Ok(json!({ "ok": true }))
+            }
+            "send_resource_message" => {
+                let uri = call
+                    .params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ServiceError::InvalidParams(
+                            "ui.send_resource_message requires `uri`".into(),
+                        )
+                    })?;
+                let message: UiResourceMessage = serde_json::from_value(
+                    call.params.get("message").cloned().unwrap_or(Value::Null),
+                )
+                .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+                self.send_resource_message_with_generation(
+                    &call.scope,
+                    &call.extension_id,
+                    call.generation,
+                    uri,
+                    message,
+                )
+                .await?;
+                Ok(json!({ "ok": true }))
+            }
+            "take_resource_messages" => {
+                let uri = call
+                    .params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ServiceError::InvalidParams(
+                            "ui.take_resource_messages requires `uri`".into(),
+                        )
+                    })?;
+                let messages = self.take_resource_messages_with_generation(
+                    &call.scope,
+                    &call.extension_id,
+                    call.generation,
+                    uri,
+                )?;
+                Ok(json!({ "messages": messages }))
             }
             "set_descriptor" => {
                 let mut raw = call

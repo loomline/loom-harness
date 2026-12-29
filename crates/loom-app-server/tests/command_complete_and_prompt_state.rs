@@ -73,6 +73,7 @@ fn ui_doc(title: &str) -> UiDocument {
             text: "Choose".to_string(),
             link: None,
         }],
+        actions: Vec::new(),
     }
 }
 

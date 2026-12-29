@@ -369,6 +369,26 @@ impl AppState {
         });
     }
 
+    /// Update live reconnect status after a failed backoff retry attempt.
+    pub(crate) fn record_reconnect_failure(&mut self, attempt: u32, detail: String) {
+        self.connection_lost = true;
+        self.reconnect_attempt = attempt.max(1);
+        let trimmed = detail.trim();
+        if !trimmed.is_empty() {
+            self.reconnect_detail = Some(trimmed.to_string());
+        }
+        let summary = self.connection_lost_label();
+        self.persistent_alert = Some(summary.clone());
+        self.record_diagnostic(DiagnosticEntry {
+            key: "runtime:reconnect".to_string(),
+            source: "Runtime".to_string(),
+            level: DiagnosticLevel::Warning,
+            summary,
+            detail: self.reconnect_detail.clone(),
+            remediation: Some("waiting for reconnect or restart app-server".to_string()),
+        });
+    }
+
     /// Clear connection-lost state and transient reconnect diagnostics after resubscribe.
     pub(crate) fn clear_connection_lost(&mut self) {
         self.connection_lost = false;

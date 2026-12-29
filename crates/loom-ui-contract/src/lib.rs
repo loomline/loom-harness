@@ -18,11 +18,13 @@ pub use descriptors::{
     validate_ui_render_descriptor, validate_ui_render_descriptors,
 };
 pub use document::{
-    ExtensionUiAction, ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, MAX_UI_DEPTH,
-    MAX_UI_DOCUMENT_BYTES, MAX_UI_ID_BYTES, MAX_UI_LIST_ITEMS, MAX_UI_NODES, MAX_UI_OPTIONS,
-    MAX_UI_TEXT_BYTES, MAX_UI_VALUE_BYTES, MAX_UI_VALUES, REASON_INVALID_UI_DOCUMENT,
-    REASON_INVALID_UI_VALUES, UiDocument, UiListItem, UiNode, validate_ui_document,
-    validate_ui_response, validate_ui_values,
+    ExtensionUiAction, ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, MAX_UI_ACTIONS,
+    MAX_UI_CODE_BYTES, MAX_UI_DEPTH, MAX_UI_DOCUMENT_BYTES, MAX_UI_ID_BYTES, MAX_UI_LIST_ITEMS,
+    MAX_UI_MULTI_SELECT_VALUES, MAX_UI_NODES, MAX_UI_OPTIONS, MAX_UI_TEXT_BYTES,
+    MAX_UI_VALUE_BYTES, MAX_UI_VALUES, REASON_INVALID_UI_DOCUMENT, REASON_INVALID_UI_VALUES,
+    UiAction, UiActionStyle, UiDocument, UiListItem, UiNode, validate_ui_document,
+    validate_ui_response, validate_ui_response_for_document, validate_ui_values,
+    validate_ui_values_for_document,
 };
 pub use error::UiContractError;
 pub use resources::{
@@ -30,6 +32,6 @@ pub use resources::{
     MAX_UI_RESOURCE_PERMISSIONS, MAX_UI_RESOURCES, REASON_INVALID_UI_RESOURCE, UiCspPolicy,
     UiResourceDeclaration, UiResourceError, UiResourceMessage, UiResourcePermission,
     parse_ui_resource_uri, validate_ui_resource_declaration, validate_ui_resource_message,
-    validate_ui_resources,
+    validate_ui_resource_message_for_extension, validate_ui_resources,
 };
 pub use state::{ExtensionStateLevel, ExtensionStateStatus};

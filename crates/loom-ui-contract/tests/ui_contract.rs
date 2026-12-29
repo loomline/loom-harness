@@ -136,6 +136,7 @@ fn document_serde_and_handle_roundtrip() {
                 total: Some(3),
             },
         ],
+        actions: Vec::new(),
     };
     validate_ui_document(&doc).unwrap();
     let encoded = serde_json::to_value(&doc).unwrap();
@@ -177,6 +178,7 @@ fn document_validation_edge_cases() {
                 default: None,
             },
         ],
+        actions: Vec::new(),
     };
     let err = validate_ui_document(&dup).unwrap_err();
     assert_eq!(err.reason, REASON_INVALID_UI_DOCUMENT);
@@ -191,6 +193,7 @@ fn document_validation_edge_cases() {
                 label: "A".into(),
                 default: None,
             }],
+            actions: Vec::new(),
         };
         assert_eq!(
             validate_ui_document(&doc).unwrap_err().reason,
@@ -211,6 +214,7 @@ fn document_validation_edge_cases() {
                 text: "hi".into(),
                 link: Some(bad_link.into()),
             }],
+            actions: Vec::new(),
         };
         assert_eq!(
             validate_ui_document(&doc).unwrap_err().reason,
@@ -231,6 +235,7 @@ fn document_validation_edge_cases() {
     let deep = UiDocument {
         title: None,
         body: vec![nested],
+        actions: Vec::new(),
     };
     assert_eq!(
         validate_ui_document(&deep).unwrap_err().reason,
@@ -246,6 +251,7 @@ fn document_validation_edge_cases() {
                 link: None,
             })
             .collect(),
+        actions: Vec::new(),
     };
     assert_eq!(
         validate_ui_document(&many).unwrap_err().reason,
@@ -269,6 +275,7 @@ fn document_validation_edge_cases() {
                 options,
                 default,
             }],
+            actions: Vec::new(),
         };
         assert_eq!(
             validate_ui_document(&doc).unwrap_err().reason,
@@ -288,6 +295,7 @@ fn document_validation_edge_cases() {
                 })
                 .collect(),
         }],
+        actions: Vec::new(),
     };
     assert_eq!(
         validate_ui_document(&long_list).unwrap_err().reason,
@@ -303,6 +311,7 @@ fn document_validation_edge_cases() {
                 current,
                 total,
             }],
+            actions: Vec::new(),
         };
         assert_eq!(
             validate_ui_document(&doc).unwrap_err().reason,
@@ -319,6 +328,7 @@ fn document_validation_edge_cases() {
                 link: None,
             })
             .collect(),
+        actions: Vec::new(),
     };
     assert!(serde_json::to_vec(&huge).unwrap().len() > MAX_UI_DOCUMENT_BYTES);
     assert_eq!(
@@ -338,16 +348,19 @@ fn values_and_response_validation_edge_cases() {
     validate_ui_response(&ExtensionUiResponse {
         action: ExtensionUiAction::Submitted,
         values: ok,
+        action_id: None,
     })
     .unwrap();
 
-    // Non-scalar values rejected.
+    // Objects rejected; arrays of non-strings rejected.
     for bad in [json!([1, 2]), json!({"a": 1})] {
         let mut map = BTreeMap::new();
         map.insert("k".into(), bad);
         let err = validate_ui_values(&map).unwrap_err();
         assert_eq!(err.reason, REASON_INVALID_UI_VALUES);
-        assert_eq!(err.path.as_deref(), Some("values.k"));
+        assert!(
+            err.path.as_deref() == Some("values.k") || err.path.as_deref() == Some("values.k[0]")
+        );
     }
 
     // Bad key syntax.
@@ -517,12 +530,16 @@ fn resource_uri_parsing_and_declaration_validation() {
         parse_ui_resource_uri("ui://my-ext/panel/main").unwrap(),
         ("my-ext", "panel/main")
     );
+    assert_eq!(
+        parse_ui_resource_uri("ui://123/panel").unwrap(),
+        ("123", "panel")
+    );
     for bad in [
         "https://ext/panel",
         "ui://ext",
         "ui://ext/",
         "ui:///panel",
-        "ui://123/panel",
+        "ui://bad.ext/panel",
         "ui://bad ext/panel",
         "ui://ext/a\nb",
     ] {
@@ -851,6 +868,7 @@ fn markdown_node_and_multiline_editor_slots_validate_bounds() {
         body: vec![UiNode::Markdown {
             text: "# Heading\n\n- item".into(),
         }],
+        actions: Vec::new(),
     };
     validate_ui_document(&doc).unwrap();
     let encoded = serde_json::to_value(&doc).unwrap();
@@ -863,6 +881,7 @@ fn markdown_node_and_multiline_editor_slots_validate_bounds() {
         body: vec![UiNode::Markdown {
             text: "x".repeat(MAX_UI_TEXT_BYTES + 1),
         }],
+        actions: Vec::new(),
     };
     let err = validate_ui_document(&oversized_doc).unwrap_err();
     assert_eq!(err.reason, REASON_INVALID_UI_DOCUMENT);

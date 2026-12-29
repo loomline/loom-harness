@@ -71,6 +71,7 @@ fn sample_document(title: &str) -> UiDocument {
             label: "Proceed?".into(),
             default: Some(false),
         }],
+        actions: Vec::new(),
     }
 }
 

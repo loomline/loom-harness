@@ -452,6 +452,15 @@ fn builtin_registry() -> HashMap<String, Arc<MethodHandler>> {
     );
     register(
         &mut registry,
+        methods::EXTENSION_UI_RESOURCE_MESSAGE,
+        |state, request| async move {
+            super::session::resource_message_extension_ui(&state, &request)
+                .await
+                .map(MethodOutcome::Result)
+        },
+    );
+    register(
+        &mut registry,
         methods::FILES_SEARCH,
         |state, request| async move {
             super::files::file_search(&state, &request)

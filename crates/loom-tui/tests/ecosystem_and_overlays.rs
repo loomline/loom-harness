@@ -126,6 +126,7 @@ fn extension_ui_renders_markdown_and_secret_reveal_toggle() {
             body: vec![UiNode::Markdown {
                 text: "# Title\n\n- **bold** item".to_string(),
             }],
+            actions: Vec::new(),
         },
     }));
     let scene = compose(&mut state, Rect::new(0, 0, 80, 24), &Theme::dark());
@@ -157,6 +158,7 @@ fn extension_ui_renders_markdown_and_secret_reveal_toggle() {
                 secret: true,
                 multiline: false,
             }],
+            actions: Vec::new(),
         },
     }));
     let scene = compose(&mut state, Rect::new(0, 0, 80, 24), &Theme::dark());
@@ -238,6 +240,7 @@ fn extension_ui_form_enter_advances_focus_and_ctrl_s_submits() {
                 ],
                 submit_label: None,
             }],
+            actions: Vec::new(),
         },
     }));
 
@@ -296,6 +299,7 @@ fn extension_ui_form_enter_advances_focus_and_ctrl_s_submits() {
                 ],
                 submit_label: None,
             }],
+            actions: Vec::new(),
         },
     }));
     let effects = press(

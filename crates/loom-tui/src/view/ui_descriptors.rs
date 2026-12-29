@@ -123,6 +123,9 @@ pub(crate) fn slot_lines(
 }
 
 /// One line containing all descriptors in `slot`, or `None` when empty.
+///
+/// For [`UiSlot::Widget`], declared `ui://` resources append their plain-text
+/// `fallback_text` so terminal users still observe rich resources.
 pub(crate) fn slot_line(
     state: &AppState,
     slot: UiSlot,
@@ -142,6 +145,23 @@ pub(crate) fn slot_line(
             spans.push(Span::styled(" · ", theme.footer));
         }
         spans.push(Span::styled(label, level_style(descriptor.level, theme)));
+    }
+    if slot == UiSlot::Widget {
+        for resource in &state.ui_resources {
+            let fallback = sanitize_inline(&resource.fallback_text);
+            let fallback = fallback.trim();
+            if fallback.is_empty() {
+                continue;
+            }
+            let label = match resource.title.as_deref().map(sanitize_inline) {
+                Some(title) if !title.trim().is_empty() => format!("{}: {fallback}", title.trim()),
+                _ => fallback.to_string(),
+            };
+            if !spans.is_empty() {
+                spans.push(Span::styled(" · ", theme.footer));
+            }
+            spans.push(Span::styled(label, theme.dim));
+        }
     }
     if spans.is_empty() {
         return None;

@@ -24,6 +24,7 @@ fn prompt_document(title: &str) -> UiDocument {
             text: "Confirm action".into(),
             link: None,
         }],
+        actions: Vec::new(),
     }
 }
 

@@ -23,6 +23,12 @@ pub const MAX_UI_TEXT_BYTES: usize = 4096;
 pub const MAX_UI_ID_BYTES: usize = 64;
 /// Maximum number of strings in a select `options` list.
 pub const MAX_UI_OPTIONS: usize = 64;
+/// Maximum number of entries in a multi-select response array.
+pub const MAX_UI_MULTI_SELECT_VALUES: usize = MAX_UI_OPTIONS;
+/// Maximum number of explicit action buttons on a UI document.
+pub const MAX_UI_ACTIONS: usize = 16;
+/// Maximum byte length of a code or diff block body.
+pub const MAX_UI_CODE_BYTES: usize = 32 * 1024;
 /// Maximum number of entries in a list node.
 pub const MAX_UI_LIST_ITEMS: usize = 128;
 /// Maximum number of keys in a response `values` map.
@@ -35,6 +41,26 @@ pub const REASON_INVALID_UI_DOCUMENT: &str = "invalid_ui_document";
 /// Structured reason for malformed UI response values.
 pub const REASON_INVALID_UI_VALUES: &str = "invalid_ui_values";
 
+/// Visual emphasis hint for a [`UiAction`] button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiActionStyle {
+    #[default]
+    Default,
+    Primary,
+    Danger,
+}
+
+/// Explicit action button attached to a [`UiDocument`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiAction {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub style: UiActionStyle,
+}
+
 /// Declarative UI request shown to the user. `body` is a bounded tree of
 /// nodes; interactive nodes carry unique ids that map to response values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +69,8 @@ pub struct UiDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub body: Vec<UiNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<UiAction>,
 }
 
 /// One declarative UI node. The `type` tag selects the variant.
@@ -57,6 +85,16 @@ pub enum UiNode {
     Markdown {
         text: String,
     },
+    Code {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+        code: String,
+    },
+    Diff {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        diff: String,
+    },
     Row {
         children: Vec<UiNode>,
     },
@@ -66,6 +104,13 @@ pub enum UiNode {
         options: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default: Option<String>,
+    },
+    MultiSelect {
+        id: String,
+        label: String,
+        options: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        default: Vec<String>,
     },
     Confirm {
         id: String,
@@ -122,10 +167,12 @@ pub enum ExtensionUiAction {
 }
 
 /// Client response to an extension UI request. `values` maps interactive node
-/// ids to scalar JSON values.
+/// ids to scalar JSON values or bounded string arrays (for `multi_select`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtensionUiResponse {
     pub action: ExtensionUiAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
     #[serde(default)]
     pub values: BTreeMap<String, JsonValue>,
 }
@@ -242,6 +289,41 @@ impl DocValidator {
                     REASON_INVALID_UI_DOCUMENT,
                 )?;
             }
+            UiNode::Code { language, code } => {
+                if let Some(language) = language {
+                    check_text(
+                        language,
+                        &format!("{path}.language"),
+                        MAX_UI_ID_BYTES,
+                        REASON_INVALID_UI_DOCUMENT,
+                    )?;
+                }
+                check_text(
+                    code,
+                    &format!("{path}.code"),
+                    MAX_UI_CODE_BYTES,
+                    REASON_INVALID_UI_DOCUMENT,
+                )?;
+            }
+            UiNode::Diff {
+                path: diff_path,
+                diff,
+            } => {
+                if let Some(diff_path) = diff_path {
+                    check_text(
+                        diff_path,
+                        &format!("{path}.path"),
+                        MAX_UI_TEXT_BYTES,
+                        REASON_INVALID_UI_DOCUMENT,
+                    )?;
+                }
+                check_text(
+                    diff,
+                    &format!("{path}.diff"),
+                    MAX_UI_CODE_BYTES,
+                    REASON_INVALID_UI_DOCUMENT,
+                )?;
+            }
             UiNode::Row { children } => {
                 for (index, child) in children.iter().enumerate() {
                     self.node(child, &format!("{path}.children[{index}]"), depth + 1)?;
@@ -283,6 +365,59 @@ impl DocValidator {
                         format!("{path}.default"),
                         "select default must match one of the options",
                     ));
+                }
+            }
+            UiNode::MultiSelect {
+                id,
+                label,
+                options,
+                default,
+            } => {
+                check_unique_id(id, &format!("{path}.id"), &mut self.ids)?;
+                check_text(
+                    label,
+                    &format!("{path}.label"),
+                    MAX_UI_TEXT_BYTES,
+                    REASON_INVALID_UI_DOCUMENT,
+                )?;
+                if options.is_empty() || options.len() > MAX_UI_OPTIONS {
+                    return Err(UiContractError::invalid(
+                        REASON_INVALID_UI_DOCUMENT,
+                        format!("{path}.options"),
+                        format!("multi_select must have 1..={MAX_UI_OPTIONS} options"),
+                    ));
+                }
+                for (index, option) in options.iter().enumerate() {
+                    check_text(
+                        option,
+                        &format!("{path}.options[{index}]"),
+                        MAX_UI_TEXT_BYTES,
+                        REASON_INVALID_UI_DOCUMENT,
+                    )?;
+                }
+                if default.len() > MAX_UI_MULTI_SELECT_VALUES {
+                    return Err(UiContractError::invalid(
+                        REASON_INVALID_UI_DOCUMENT,
+                        format!("{path}.default"),
+                        format!("multi_select default exceeds {MAX_UI_MULTI_SELECT_VALUES} items"),
+                    ));
+                }
+                let mut seen_defaults = HashSet::new();
+                for (index, value) in default.iter().enumerate() {
+                    if !options.iter().any(|option| option == value) {
+                        return Err(UiContractError::invalid(
+                            REASON_INVALID_UI_DOCUMENT,
+                            format!("{path}.default[{index}]"),
+                            "multi_select default entries must match declared options",
+                        ));
+                    }
+                    if !seen_defaults.insert(value.as_str()) {
+                        return Err(UiContractError::invalid(
+                            REASON_INVALID_UI_DOCUMENT,
+                            format!("{path}.default[{index}]"),
+                            format!("duplicate multi_select default: {value}"),
+                        ));
+                    }
                 }
             }
             UiNode::Confirm { id, label, .. } => {
@@ -437,11 +572,48 @@ pub fn validate_ui_document(document: &UiDocument) -> Result<(), UiContractError
     for (index, node) in document.body.iter().enumerate() {
         validator.node(node, &format!("body[{index}]"), 1)?;
     }
+    if document.actions.len() > MAX_UI_ACTIONS {
+        return Err(UiContractError::invalid(
+            REASON_INVALID_UI_DOCUMENT,
+            "actions",
+            format!("document exceeds {MAX_UI_ACTIONS} actions"),
+        ));
+    }
+    let mut action_ids = HashSet::new();
+    for (index, action) in document.actions.iter().enumerate() {
+        check_id_syntax(
+            &action.id,
+            &format!("actions[{index}].id"),
+            "action id",
+            REASON_INVALID_UI_DOCUMENT,
+        )?;
+        if !action_ids.insert(action.id.as_str()) {
+            return Err(UiContractError::invalid(
+                REASON_INVALID_UI_DOCUMENT,
+                format!("actions[{index}].id"),
+                format!("duplicate action id: {}", action.id),
+            ));
+        }
+        check_text(
+            &action.label,
+            &format!("actions[{index}].label"),
+            MAX_UI_TEXT_BYTES,
+            REASON_INVALID_UI_DOCUMENT,
+        )?;
+        if action.label.trim().is_empty() {
+            return Err(UiContractError::invalid(
+                REASON_INVALID_UI_DOCUMENT,
+                format!("actions[{index}].label"),
+                "action label must not be empty",
+            ));
+        }
+    }
     Ok(())
 }
 
 /// Validates response values: bounded key count, id-shaped keys, scalar JSON
-/// values, bounded string lengths, and bounded total serialized size.
+/// values or bounded string arrays (for `multi_select`), bounded string
+/// lengths, and bounded total serialized size.
 pub fn validate_ui_values(values: &BTreeMap<String, JsonValue>) -> Result<(), UiContractError> {
     if values.len() > MAX_UI_VALUES {
         return Err(UiContractError::invalid(
@@ -458,11 +630,36 @@ pub fn validate_ui_values(values: &BTreeMap<String, JsonValue>) -> Result<(), Ui
             JsonValue::String(text) => {
                 check_text(text, &path, MAX_UI_VALUE_BYTES, REASON_INVALID_UI_VALUES)?;
             }
-            JsonValue::Array(_) | JsonValue::Object(_) => {
+            JsonValue::Array(items) => {
+                if items.len() > MAX_UI_MULTI_SELECT_VALUES {
+                    return Err(UiContractError::invalid(
+                        REASON_INVALID_UI_VALUES,
+                        &path,
+                        format!("array value exceeds {MAX_UI_MULTI_SELECT_VALUES} entries"),
+                    ));
+                }
+                for (index, item) in items.iter().enumerate() {
+                    let item_path = format!("{path}[{index}]");
+                    let Some(text) = item.as_str() else {
+                        return Err(UiContractError::invalid(
+                            REASON_INVALID_UI_VALUES,
+                            &item_path,
+                            "array value entries must be strings",
+                        ));
+                    };
+                    check_text(
+                        text,
+                        &item_path,
+                        MAX_UI_VALUE_BYTES,
+                        REASON_INVALID_UI_VALUES,
+                    )?;
+                }
+            }
+            JsonValue::Object(_) => {
                 return Err(UiContractError::invalid(
                     REASON_INVALID_UI_VALUES,
                     &path,
-                    "value must be a scalar (string, bool, number, or null)",
+                    "value must be a scalar or string array",
                 ));
             }
         }
@@ -484,7 +681,111 @@ pub fn validate_ui_values(values: &BTreeMap<String, JsonValue>) -> Result<(), Ui
     Ok(())
 }
 
-/// Validates a complete extension UI response (action and scalar values).
+fn collect_multi_select_options<'a>(
+    nodes: &'a [UiNode],
+    out: &mut BTreeMap<&'a str, &'a [String]>,
+) {
+    for node in nodes {
+        match node {
+            UiNode::MultiSelect { id, options, .. } => {
+                out.insert(id.as_str(), options.as_slice());
+            }
+            UiNode::Row { children } => collect_multi_select_options(children, out),
+            UiNode::Form { fields, .. } => collect_multi_select_options(fields, out),
+            UiNode::Text { .. }
+            | UiNode::Markdown { .. }
+            | UiNode::Code { .. }
+            | UiNode::Diff { .. }
+            | UiNode::Select { .. }
+            | UiNode::Confirm { .. }
+            | UiNode::Input { .. }
+            | UiNode::List { .. }
+            | UiNode::Progress { .. } => {}
+        }
+    }
+}
+
+/// Validates response values against `document`'s declared `multi_select`
+/// options (and rejects arrays for non-`multi_select` keys).
+pub fn validate_ui_values_for_document(
+    document: &UiDocument,
+    values: &BTreeMap<String, JsonValue>,
+) -> Result<(), UiContractError> {
+    validate_ui_values(values)?;
+    let mut multi_selects = BTreeMap::new();
+    collect_multi_select_options(&document.body, &mut multi_selects);
+    for (key, value) in values {
+        let Some(items) = value.as_array() else {
+            continue;
+        };
+        let path = format!("values.{key}");
+        let Some(options) = multi_selects.get(key.as_str()) else {
+            return Err(UiContractError::invalid(
+                REASON_INVALID_UI_VALUES,
+                &path,
+                "array values are only allowed for multi_select nodes",
+            ));
+        };
+        let mut seen = HashSet::new();
+        for (index, item) in items.iter().enumerate() {
+            let text = item.as_str().expect("checked by validate_ui_values");
+            if !options.iter().any(|option| option == text) {
+                return Err(UiContractError::invalid(
+                    REASON_INVALID_UI_VALUES,
+                    format!("{path}[{index}]"),
+                    format!("multi_select value is not in declared options: {text}"),
+                ));
+            }
+            if !seen.insert(text) {
+                return Err(UiContractError::invalid(
+                    REASON_INVALID_UI_VALUES,
+                    format!("{path}[{index}]"),
+                    format!("duplicate multi_select value: {text}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a complete extension UI response (optional `action_id` syntax and
+/// value bounds).
 pub fn validate_ui_response(response: &ExtensionUiResponse) -> Result<(), UiContractError> {
+    if let Some(action_id) = &response.action_id {
+        check_id_syntax(
+            action_id,
+            "action_id",
+            "action_id",
+            REASON_INVALID_UI_VALUES,
+        )?;
+    }
     validate_ui_values(&response.values)
+}
+
+/// Validates a complete extension UI response against `document`'s declared
+/// `actions` and `multi_select` options.
+pub fn validate_ui_response_for_document(
+    document: &UiDocument,
+    response: &ExtensionUiResponse,
+) -> Result<(), UiContractError> {
+    if let Some(action_id) = &response.action_id {
+        check_id_syntax(
+            action_id,
+            "action_id",
+            "action_id",
+            REASON_INVALID_UI_VALUES,
+        )?;
+        if !document
+            .actions
+            .iter()
+            .any(|action| action.id == *action_id)
+        {
+            return Err(UiContractError::invalid(
+                REASON_INVALID_UI_VALUES,
+                "action_id",
+                format!("unknown action_id: {action_id}"),
+            ));
+        }
+    }
+    validate_ui_values_for_document(document, &response.values)
 }

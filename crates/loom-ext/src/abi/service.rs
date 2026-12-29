@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use loom_core::{AgentInput, CancellationToken, ErrorKind, LoomError};
 use loom_ui_contract::{
     ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiDescriptor, UiDocument,
-    UiRenderDescriptor, UiRenderKind, UiResourceDeclaration,
+    UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, UiResourceMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -514,6 +514,19 @@ pub trait UiBrokerBackend: Send + Sync {
             service: "ui:resource".to_string(),
         })
     }
+
+    async fn send_resource_message(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        _generation: u64,
+        _uri: &str,
+        _message: UiResourceMessage,
+    ) -> Result<(), ServiceError> {
+        Err(ServiceError::ServiceUnavailable {
+            service: "ui:resource_message".to_string(),
+        })
+    }
 }
 
 /// Optional UI mediation service backed by shared `loom-ui-contract` types.
@@ -564,6 +577,31 @@ pub trait UiService: Send + Sync {
         extension_id: &str,
         uri: &str,
     ) -> Result<(), ServiceError>;
+
+    async fn send_resource_message(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        _generation: u64,
+        _uri: &str,
+        _message: UiResourceMessage,
+    ) -> Result<(), ServiceError> {
+        Err(ServiceError::ServiceUnavailable {
+            service: "ui:resource_message".to_string(),
+        })
+    }
+
+    async fn take_resource_messages(
+        &self,
+        _scope: &AbiExecutionScope,
+        _extension_id: &str,
+        _generation: u64,
+        _uri: &str,
+    ) -> Result<Vec<UiResourceMessage>, ServiceError> {
+        Err(ServiceError::ServiceUnavailable {
+            service: "ui:resource_message".to_string(),
+        })
+    }
 
     async fn set_descriptor(
         &self,

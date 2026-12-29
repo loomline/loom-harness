@@ -10,7 +10,7 @@ use crate::descriptors::MAX_UI_DESCRIPTOR_BYTES;
 use crate::document::{MAX_UI_ID_BYTES, MAX_UI_TEXT_BYTES};
 use crate::error::UiContractError;
 use crate::validate::{
-    check_collection_bytes, check_identifier, check_required_text, check_structured_content,
+    check_collection_bytes, check_extension_id, check_required_text, check_structured_content,
     check_text,
 };
 
@@ -176,7 +176,7 @@ pub fn parse_ui_resource_uri(uri: &str) -> Result<(&str, &str), UiContractError>
             "resource uri must include a path after ui://<extension>/",
         ));
     };
-    check_identifier(authority, "uri", reason)?;
+    check_extension_id(authority, "uri", reason)?;
     if path.is_empty() {
         return Err(UiContractError::invalid(
             reason,
@@ -231,7 +231,7 @@ pub fn validate_ui_resource_declaration(
     declaration: &UiResourceDeclaration,
 ) -> Result<(), UiContractError> {
     let reason = REASON_INVALID_UI_RESOURCE;
-    check_identifier(&declaration.extension, "extension", reason)?;
+    check_extension_id(&declaration.extension, "extension", reason)?;
     let (authority, _path) = parse_ui_resource_uri(&declaration.uri)?;
     if authority != declaration.extension {
         return Err(UiContractError::invalid(
@@ -289,7 +289,44 @@ pub fn validate_ui_resources(resources: &[UiResourceDeclaration]) -> Result<(), 
 
 /// Validates one bounded resource JSON-RPC message: JSON-RPC 2.0 version,
 /// request/response shape, allowlisted methods, id shape, and total size.
+///
+/// Without an owning extension id, all `ext/*` methods are rejected.
 pub fn validate_ui_resource_message(message: &UiResourceMessage) -> Result<(), UiContractError> {
+    validate_ui_resource_message_inner(None, message)
+}
+
+/// Validates one bounded resource JSON-RPC message on behalf of
+/// `owner_extension`: in addition to `ui/initialize`, `tools/call`, and
+/// `ui/notifications/*`, permits `ext/<owner_extension>/*` and strictly
+/// rejects cross-extension `ext/<other>/*` calls.
+pub fn validate_ui_resource_message_for_extension(
+    owner_extension: &str,
+    message: &UiResourceMessage,
+) -> Result<(), UiContractError> {
+    check_extension_id(owner_extension, "extension", REASON_INVALID_UI_RESOURCE)?;
+    validate_ui_resource_message_inner(Some(owner_extension), message)
+}
+
+fn is_allowed_ext_method(owner_extension: &str, method: &str) -> bool {
+    let Some(rest) = method.strip_prefix("ext/") else {
+        return false;
+    };
+    let Some((target_ext, submethod)) = rest.split_once('/') else {
+        return false;
+    };
+    target_ext == owner_extension
+        && !submethod.is_empty()
+        && !submethod.starts_with('/')
+        && !submethod.contains("//")
+        && !submethod
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+fn validate_ui_resource_message_inner(
+    owner_extension: Option<&str>,
+    message: &UiResourceMessage,
+) -> Result<(), UiContractError> {
     let reason = REASON_INVALID_UI_RESOURCE;
     if message.jsonrpc != "2.0" {
         return Err(UiContractError::invalid(
@@ -330,9 +367,11 @@ pub fn validate_ui_resource_message(message: &UiResourceMessage) -> Result<(), U
         }
     }
     if let Some(method) = &message.method {
+        let allowed_ext = owner_extension.is_some_and(|owner| is_allowed_ext_method(owner, method));
         let allowed = method == "ui/initialize"
             || method == "tools/call"
-            || method.starts_with("ui/notifications/");
+            || method.starts_with("ui/notifications/")
+            || allowed_ext;
         if !allowed {
             return Err(UiContractError::invalid(
                 reason,

@@ -92,6 +92,7 @@ pub(crate) fn spawn_reconnect_task(
 ) {
     tasks.spawn(async move {
         let mut delay = backoff.initial;
+        let mut attempt: u32 = 0;
         loop {
             match reconnect_once(&*reconnector).await {
                 Ok((client, events)) => {
@@ -102,7 +103,13 @@ pub(crate) fn spawn_reconnect_task(
                     }));
                     return;
                 }
-                Err(_) => {
+                Err(detail) => {
+                    attempt = attempt.saturating_add(1);
+                    let _ = tx.send(ShellOutcome::ReconnectFailed {
+                        connection_id: connection_id.clone(),
+                        attempt,
+                        detail,
+                    });
                     tokio::time::sleep(delay).await;
                     delay = next_backoff(delay, backoff.max);
                 }
@@ -164,6 +171,23 @@ impl Shell {
         let reconnector = connection.reconnect.clone()?;
         connection.reconnecting = true;
         Some((reconnector, connection.reconnect_backoff))
+    }
+
+    /// Record one failed reconnect backoff attempt on all tabs belonging to `connection_id`.
+    pub(crate) fn apply_reconnect_failed(
+        &mut self,
+        connection_id: &str,
+        attempt: u32,
+        detail: String,
+    ) {
+        for tab in &mut self.tabs {
+            if tab.connection_id != connection_id {
+                continue;
+            }
+            tab.disconnected = true;
+            tab.state.record_reconnect_failure(attempt, detail.clone());
+        }
+        self.refresh_tab_bar();
     }
 
     /// Install a fresh client for a connection and return one resubscribe

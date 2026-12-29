@@ -344,6 +344,7 @@ async fn fixtures_integrate_session_store_ui_backend_and_provider() {
     broker.push_response(ExtensionUiResponse {
         action: ExtensionUiAction::Submitted,
         values,
+        action_id: None,
     });
     let handle = broker
         .show(
@@ -359,6 +360,7 @@ async fn fixtures_integrate_session_store_ui_backend_and_provider() {
                         label: "Proceed?".to_string(),
                         default: Some(false),
                     }],
+                    actions: Vec::new(),
                 },
             },
             CancellationToken::new(),

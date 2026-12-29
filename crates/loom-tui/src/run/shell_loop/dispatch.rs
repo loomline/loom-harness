@@ -173,6 +173,15 @@ impl Runner<'_> {
                 self.coalescer.request(self.start.elapsed());
             }
             ShellOutcome::Reconnected(outcome) => self.handle_reconnected(outcome).await?,
+            ShellOutcome::ReconnectFailed {
+                connection_id,
+                attempt,
+                detail,
+            } => {
+                self.shell
+                    .apply_reconnect_failed(&connection_id, attempt, detail);
+                self.coalescer.request_immediate(self.start.elapsed());
+            }
             ShellOutcome::Resubscribed(outcome) => self.handle_resubscribed(*outcome).await?,
         }
         Ok(())

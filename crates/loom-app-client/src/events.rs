@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use loom_protocol::ui::{ExtensionUiCloseParams, ExtensionUiShowParams, ExtensionUiUpdateParams};
+use loom_protocol::ui::{
+    ExtensionUiCloseParams, ExtensionUiResourceMessageParams, ExtensionUiShowParams,
+    ExtensionUiUpdateParams,
+};
 use loom_protocol::{RpcError, SessionEventParams};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -22,6 +25,8 @@ pub enum ClientEvent {
     ExtensionUiUpdate(ExtensionUiUpdateParams),
     /// A decoded `extension/ui/close` notification.
     ExtensionUiClose(ExtensionUiCloseParams),
+    /// A decoded `extension/ui/resource_message` notification.
+    ExtensionUiResourceMessage(ExtensionUiResourceMessageParams),
     /// Any other notification emitted by the server.
     Notification {
         method: String,

@@ -136,6 +136,11 @@ pub(crate) enum ShellOutcome {
     },
     Unsubscribe(UnsubscribeOutcome),
     Reconnected(ReconnectedOutcome),
+    ReconnectFailed {
+        connection_id: String,
+        attempt: u32,
+        detail: String,
+    },
     Resubscribed(Box<ResubscribeOutcome>),
 }
 

@@ -358,6 +358,7 @@ fn method_names_are_listed_for_feature_detection() {
         methods::EXTENSION_LIST,
         methods::EXTENSION_RELOAD,
         methods::EXTENSION_UI_RESOLVE,
+        methods::EXTENSION_UI_RESOURCE_MESSAGE,
         methods::SESSION_UNSUBSCRIBE,
         methods::SESSION_SET_THINKING,
         methods::SESSION_TREE,
@@ -383,7 +384,7 @@ fn method_names_are_listed_for_feature_detection() {
     }
     assert!(methods::ALL.contains(&methods::COMMAND_COMPLETE));
     assert!(methods::ALL.contains(&methods::SESSION_DEQUEUE_INPUT));
-    assert_eq!(methods::ALL.len(), 48);
+    assert_eq!(methods::ALL.len(), 49);
 }
 
 #[test]

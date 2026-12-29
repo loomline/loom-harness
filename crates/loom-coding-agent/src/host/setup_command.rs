@@ -155,6 +155,7 @@ pub(crate) async fn run_setup_wizard(
                     default: Some(options[default_index].clone()),
                 },
             ],
+            actions: Vec::new(),
         };
     let handle1 = broker
         .show(ExtensionUiRequest {
@@ -240,6 +241,7 @@ pub(crate) async fn run_setup_wizard(
             fields,
             submit_label: Some("Check & Save".to_string()),
         }],
+        actions: Vec::new(),
     };
     let handle2 = broker
         .show(ExtensionUiRequest {
@@ -295,6 +297,7 @@ pub(crate) async fn run_setup_wizard(
                     default: Some(false),
                 },
             ],
+            actions: Vec::new(),
         };
         let handle3 = broker
             .show(ExtensionUiRequest {
