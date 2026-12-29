@@ -12,6 +12,8 @@
 #[cfg(feature = "app-server")]
 pub mod app_server;
 #[cfg(feature = "app-server")]
+mod app_server_approval;
+#[cfg(feature = "app-server")]
 mod app_server_complete;
 #[cfg(feature = "app-server")]
 mod app_server_model_switch;

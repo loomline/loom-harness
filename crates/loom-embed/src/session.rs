@@ -279,26 +279,64 @@ impl EmbeddedSession {
         self.drive_settled(reason, error).await;
         let mut wake_queue = VecDeque::from(self.drain_wake_agent_inputs());
         let mut remaining = MAX_SETTLED_WAKE_TURNS;
+        let mut wake_failure: Option<LoomError> = None;
         while remaining > 0 && !cancel.is_cancelled() {
             let Some(wake_input) = wake_queue.pop_front() else {
                 break;
             };
             remaining -= 1;
+            let mut wake_event_error: Option<LoomError> = None;
+            let mut forward_wake = |event: &AgentEvent| {
+                if let AgentEvent::Error { error, .. } = event {
+                    wake_event_error.get_or_insert_with(|| error.clone());
+                }
+                on_event(event);
+            };
             let wake_result = self
                 .session
-                .run_wake_turn(wake_input, cancel.clone(), on_event)
+                .run_wake_turn(wake_input, cancel.clone(), &mut forward_wake)
                 .await;
             let (wake_reason, wake_error) = match &wake_result {
+                Ok(AgentEndReason::Error) => {
+                    let error = wake_event_error.unwrap_or_else(|| {
+                        LoomError::new(
+                            loom_core::ErrorKind::Internal,
+                            "embedded wake continuation turn ended with error",
+                        )
+                    });
+                    tracing::warn!(error = %error, "embedded wake continuation turn ended with error");
+                    wake_failure.get_or_insert_with(|| error.clone());
+                    (Some(AgentEndReason::Error), Some(error))
+                }
                 Ok(reason) => (Some(reason.clone()), None),
                 Err(error) => {
                     tracing::warn!(error = %error, "embedded wake continuation turn failed");
+                    wake_failure.get_or_insert_with(|| error.clone());
                     (Some(AgentEndReason::Error), Some(error.clone()))
                 }
             };
             self.drive_settled(wake_reason, wake_error).await;
+            if wake_failure.is_some() {
+                break;
+            }
             wake_queue.extend(self.drain_wake_agent_inputs());
         }
-        result
+        if wake_failure.is_none() && !cancel.is_cancelled() && !wake_queue.is_empty() {
+            let error = LoomError::new(
+                loom_core::ErrorKind::BudgetExhausted,
+                format!(
+                    "settled wake continuation limit ({MAX_SETTLED_WAKE_TURNS}) exceeded with {} pending wake input(s)",
+                    wake_queue.len()
+                ),
+            )
+            .with_retryable(false);
+            tracing::warn!(error = %error, "embedded wake continuation limit exhausted");
+            wake_failure = Some(error);
+        }
+        match (result, wake_failure) {
+            (Ok(_), Some(error)) => Err(error),
+            (primary, _) => primary,
+        }
     }
 
     async fn drive_settled(&mut self, reason: Option<AgentEndReason>, error: Option<LoomError>) {

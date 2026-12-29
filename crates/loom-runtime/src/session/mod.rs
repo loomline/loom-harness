@@ -748,30 +748,6 @@ impl RuntimeSession {
         is_allowed_permission_mode(mode, &self.custom_permission_modes)
     }
 
-    /// Whether the session has no active turn, jobs, tasks, or queued extension work.
-    pub fn is_session_idle(&self) -> bool {
-        let turn_idle = self
-            .active_cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none();
-        #[cfg(feature = "extensions")]
-        let ext_idle = self
-            .composite_host
-            .as_ref()
-            .is_none_or(|host| host.is_idle(&self.session_id));
-        #[cfg(not(feature = "extensions"))]
-        let ext_idle = true;
-        #[cfg(feature = "tasks")]
-        let tasks_idle = self
-            .task_registry
-            .as_ref()
-            .is_none_or(|registry| registry.active_count(&self.session_id) == 0);
-        #[cfg(not(feature = "tasks"))]
-        let tasks_idle = true;
-        turn_idle && ext_idle && tasks_idle
-    }
-
     /// Turn-boundary model switch slot wired into the underlying agent loop.
     pub fn model_switch_slot(&self) -> loom_core::ModelSwitchSlot {
         self.model_switch_slot.clone()

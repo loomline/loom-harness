@@ -42,6 +42,11 @@ use crate::ui_bridge::ExtUiBrokerAdapter;
 #[cfg(feature = "app-server")]
 pub type ServerConfigHook = Arc<dyn Fn(ServerConfig) -> ServerConfig + Send + Sync>;
 
+/// Factory constructing per-session [`RuntimeHooks`] for each session built or
+/// resumed by [`EmbeddingBuilder`].
+#[cfg(feature = "app-server")]
+pub type HooksFactory = Arc<dyn Fn(&loom_app_server::BackendRequest) -> RuntimeHooks + Send + Sync>;
+
 /// No-op resource loader used by [`EmbeddingBuilder::in_memory`] so pure
 /// in-memory sessions never probe the filesystem for skills, prompts, or themes.
 struct EmptyResourceLoader;
@@ -181,6 +186,14 @@ pub struct EmbeddingBuilder {
     task_registry: Option<Arc<loom_tasks::TaskRegistry>>,
     pub(crate) hooks: RuntimeHooks,
     #[cfg(feature = "app-server")]
+    pub(crate) hooks_factory: Option<HooksFactory>,
+    #[cfg(feature = "app-server")]
+    pub(crate) approval_recorder: Option<Arc<dyn loom_app_server::ApprovalRecorder>>,
+    #[cfg(feature = "app-server")]
+    pub(crate) active_subagents: Option<loom_runtime::app_server::ActiveSubagentCounter>,
+    #[cfg(feature = "app-server")]
+    pub(crate) subsession_control: Option<Arc<dyn loom_app_server::SubsessionControl>>,
+    #[cfg(feature = "app-server")]
     ui_broker: Option<Arc<dyn UiBrokerBackend>>,
     #[cfg(feature = "app-server")]
     host_ui_broker: Option<Arc<dyn HostUiBroker>>,
@@ -242,6 +255,14 @@ impl EmbeddingBuilder {
             #[cfg(feature = "tasks")]
             task_registry: None,
             hooks: RuntimeHooks::default(),
+            #[cfg(feature = "app-server")]
+            hooks_factory: None,
+            #[cfg(feature = "app-server")]
+            approval_recorder: None,
+            #[cfg(feature = "app-server")]
+            active_subagents: None,
+            #[cfg(feature = "app-server")]
+            subsession_control: None,
             #[cfg(feature = "app-server")]
             ui_broker: None,
             #[cfg(feature = "app-server")]
@@ -420,6 +441,55 @@ impl EmbeddingBuilder {
     /// built from this builder.
     pub fn with_hooks(mut self, hooks: RuntimeHooks) -> Self {
         self.hooks = hooks;
+        self
+    }
+
+    /// Installs a per-session [`RuntimeHooks`] factory used when creating or
+    /// resuming sessions through [`Self::session_factory`],
+    /// [`Self::serve_app_server`], [`Self::build_session`], or
+    /// [`Self::resume_session`].
+    #[cfg(feature = "app-server")]
+    pub fn with_hooks_factory<F>(mut self, factory: F) -> Self
+    where
+        F: Fn(&loom_app_server::BackendRequest) -> RuntimeHooks + Send + Sync + 'static,
+    {
+        self.hooks_factory = Some(Arc::new(factory));
+        self
+    }
+
+    /// Installs an [`loom_app_server::ApprovalRecorder`] forwarded to every
+    /// [`loom_runtime::RuntimeSessionBackend`] created by
+    /// [`Self::session_factory`].
+    #[cfg(feature = "app-server")]
+    pub fn with_approval_recorder(
+        mut self,
+        recorder: Arc<dyn loom_app_server::ApprovalRecorder>,
+    ) -> Self {
+        self.approval_recorder = Some(recorder);
+        self
+    }
+
+    /// Installs an [`loom_runtime::app_server::ActiveSubagentCounter`] forwarded to every
+    /// [`loom_runtime::RuntimeSessionBackend`] created by
+    /// [`Self::session_factory`].
+    #[cfg(feature = "app-server")]
+    pub fn with_active_subagents_counter(
+        mut self,
+        counter: loom_runtime::app_server::ActiveSubagentCounter,
+    ) -> Self {
+        self.active_subagents = Some(counter);
+        self
+    }
+
+    /// Installs a [`loom_app_server::SubsessionControl`] handle forwarded to
+    /// every [`loom_runtime::RuntimeSessionBackend`] created by
+    /// [`Self::session_factory`].
+    #[cfg(feature = "app-server")]
+    pub fn with_subsession_control(
+        mut self,
+        control: Arc<dyn loom_app_server::SubsessionControl>,
+    ) -> Self {
+        self.subsession_control = Some(control);
         self
     }
 
@@ -919,8 +989,23 @@ impl EmbeddingBuilder {
         {
             apply_persisted_model(&mut config, &catalog, &existing);
         }
-        let env_keys = self
-            .hooks
+        #[cfg(feature = "app-server")]
+        let hooks = if let Some(factory) = &self.hooks_factory {
+            let req = loom_app_server::BackendRequest {
+                session_id: session_id.map(str::to_string),
+                model: config.model.clone(),
+                cwd: (!self.workspace.as_os_str().is_empty())
+                    .then(|| self.workspace.display().to_string()),
+                profile: None,
+                capabilities: self.server_capabilities.clone().unwrap_or_default(),
+            };
+            factory(&req)
+        } else {
+            self.hooks.clone()
+        };
+        #[cfg(not(feature = "app-server"))]
+        let hooks = self.hooks.clone();
+        let env_keys = hooks
             .env_keys
             .clone()
             .unwrap_or_else(|| EnvKeys::new("", "", ""));
@@ -935,7 +1020,7 @@ impl EmbeddingBuilder {
         let resolved = resolve_model(&config, &catalog, &env_keys, "", &env)?;
         config.model = Some(resolved.model.clone());
         config.provider = Some(resolved.provider.clone());
-        Ok((paths, config, resolved, options, self.hooks.clone()))
+        Ok((paths, config, resolved, options, hooks))
     }
 
     /// Creates a new session with all configured injectables.

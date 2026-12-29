@@ -308,6 +308,38 @@ impl RuntimeSession {
         scope
     }
 
+    /// Whether the session has no active turn, jobs, tasks, or queued background work.
+    pub fn is_session_idle(&self) -> bool {
+        let turn_idle = self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+        #[cfg(feature = "extensions")]
+        let ext_idle = self
+            .composite_host
+            .as_ref()
+            .is_none_or(|host| host.is_idle(&self.session_id));
+        #[cfg(not(feature = "extensions"))]
+        let ext_idle = true;
+        #[cfg(feature = "tasks")]
+        let tasks_idle = self
+            .task_registry
+            .as_ref()
+            .is_none_or(|registry| registry.active_count(&self.session_id) == 0);
+        #[cfg(not(feature = "tasks"))]
+        let tasks_idle = true;
+        let bg_idle = self
+            .hook_config
+            .background_input_hook
+            .as_ref()
+            .is_none_or(|hook| {
+                let summary = hook.summary();
+                summary.active == 0 && summary.queued == 0
+            });
+        turn_idle && ext_idle && tasks_idle && bg_idle
+    }
+
     pub fn background_work_summary(&self) -> BackgroundWorkSummary {
         let host = self
             .hook_config
@@ -469,13 +501,13 @@ impl RuntimeSession {
     pub fn take_wake_inputs(&self) -> Vec<WakeInput> {
         let mut inputs = self.take_extension_wake_inputs();
         if let Some(hook) = &self.hook_config.background_input_hook {
-            inputs.extend(hook.take_wake_inputs());
+            inputs.extend(hook.take_wake_inputs(&self.session_id));
         }
         #[cfg(feature = "tasks")]
         if let Some(registry) = &self.task_registry {
             inputs.extend(
                 registry
-                    .take_wake_inputs()
+                    .take_wake_inputs(&self.session_id)
                     .into_iter()
                     .map(|wake| WakeInput {
                         input: wake.input,

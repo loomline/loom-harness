@@ -357,11 +357,32 @@ impl ExtensionUiShared {
 
     async fn emit(&self, session_id: &str, method: &str, params: serde_json::Value) -> bool {
         let notification = Notification::new(method).with_params(params);
-        if let Some(ownership) = &self.ownership
-            && ownership.subscriber_count(session_id) > 0
-        {
-            ownership.broadcast(session_id, notification).await;
-            return true;
+        let is_modal_event = matches!(
+            method,
+            methods::EXTENSION_UI_SHOW | methods::EXTENSION_UI_UPDATE | methods::EXTENSION_UI_CLOSE
+        );
+        if let Some(ownership) = &self.ownership {
+            if ownership.subscriber_count(session_id) > 0 {
+                if is_modal_event {
+                    ownership
+                        .broadcast_filtered(session_id, notification, |caps| {
+                            caps.supports_interactive_modal()
+                        })
+                        .await;
+                } else {
+                    ownership.broadcast(session_id, notification).await;
+                }
+                return true;
+            }
+            // Keep pending prompts alive while a runtime is detached under
+            // `GracePeriod` or `KeepAlive`; reconnecting clients receive the
+            // authoritative state via `snapshot.pending_extension_ui`.
+            if self
+                .prompt_runtime(session_id)
+                .is_some_and(|runtime| !runtime.is_closed())
+            {
+                return true;
+            }
         }
         if self.outbound_close.is_cancelled() {
             return false;

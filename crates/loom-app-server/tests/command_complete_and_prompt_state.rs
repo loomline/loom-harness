@@ -474,16 +474,6 @@ async fn rejected_suspension_prepare_leaves_sibling_pending_interactions_intact(
             },
         )
         .unwrap();
-    store
-        .append(
-            &session_id,
-            EntryKind::PendingInteraction {
-                interaction: PendingInteraction::user_input("ix-sibling", "keep me pending")
-                    .with_session_id(&session_id),
-            },
-        )
-        .unwrap();
-
     let settled_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let settled_for_factory = Arc::clone(&settled_calls);
     let store_for_factory = store.clone();
@@ -511,6 +501,17 @@ async fn rejected_suspension_prepare_leaves_sibling_pending_interactions_intact(
     let _ = client
         .call("session/load", json!({ "session_id": session_id }))
         .await;
+    // Append the sibling ephemeral interaction while the runtime is live so it
+    // represents an active concurrent prompt rather than a stale crash leftover.
+    store
+        .append(
+            &session_id,
+            EntryKind::PendingInteraction {
+                interaction: PendingInteraction::user_input("ix-sibling", "keep me pending")
+                    .with_session_id(&session_id),
+            },
+        )
+        .unwrap();
     let err = client
         .call_err(
             "interaction/resolve",

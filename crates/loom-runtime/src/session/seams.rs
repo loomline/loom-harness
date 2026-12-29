@@ -44,9 +44,10 @@ pub trait BackgroundInputHook: Send + Sync {
         BackgroundWorkSummary::default()
     }
 
-    /// Drain host-owned wake inputs for the next wake turns.
+    /// Drain host-owned wake inputs for the given `session_id` for the next
+    /// wake turns.
     #[cfg(feature = "app-server")]
-    fn take_wake_inputs(&self) -> Vec<WakeInput> {
+    fn take_wake_inputs(&self, _session_id: &str) -> Vec<WakeInput> {
         Vec::new()
     }
 

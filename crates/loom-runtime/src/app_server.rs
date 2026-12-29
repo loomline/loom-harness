@@ -5,14 +5,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_app_server::{
     ApprovalRecorder, BackendFactory, BackendRequest, ChildEventSerializer, ExtensionUiBroker,
-    ModelSwitchHandle, RememberedApproval, SessionBackend, SteerSink, WakeInput,
+    ModelSwitchHandle, SessionBackend, SteerSink, WakeInput,
 };
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, InteractionKind,
-    LoomError, ModelProvider, PendingInteraction, PermissionBroker, PermissionMode,
-    PermissionRequest, UserInputBroker,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
+    PermissionBroker, PermissionMode, UserInputBroker,
 };
-use loom_policy::PermissionRule;
 use loom_protocol::results::{
     CommandInfo, CommandRunResult, ExtensionInfo, ModelSummary, ResourceDiagnosticInfo,
     ResourceReloadResult, ThemeDescriptor,
@@ -172,98 +170,7 @@ fn model_list_summaries_impl(
         .collect()
 }
 
-/// Default runtime approval recorder for protocol `approved_always`
-/// resolutions. It builds an annotation-scoped allow rule matcher that the
-/// app-server keeps for the session connection; hosts that persist approvals
-/// across processes inject a different recorder through
-/// [`RuntimeSessionBackend::with_approval_recorder`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct RuntimeApprovalRecorder;
-
-impl RuntimeApprovalRecorder {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-struct PermissionRuleApproval {
-    rules: Vec<PermissionRule>,
-}
-
-impl RememberedApproval for PermissionRuleApproval {
-    fn matches(&self, request: &PermissionRequest) -> bool {
-        let engine = loom_policy::PolicyEngine::with_rules(
-            PermissionMode::new(PermissionMode::DONT_ASK),
-            self.rules.clone(),
-        );
-        matches!(
-            loom_core::PermissionPolicy::evaluate(&engine, request),
-            loom_core::PermissionDecision::Allow
-        )
-    }
-}
-
-impl ApprovalRecorder for RuntimeApprovalRecorder {
-    fn remember_tool_approval(
-        &self,
-        interaction: &PendingInteraction,
-    ) -> Result<Arc<dyn RememberedApproval>, LoomError> {
-        let InteractionKind::ToolApproval {
-            tool_name,
-            arguments,
-            annotations,
-            ..
-        } = &interaction.kind
-        else {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                "only tool approvals can be remembered",
-            ));
-        };
-        let request = PermissionRequest::new(
-            &interaction.id,
-            tool_name,
-            arguments.clone(),
-            PermissionMode::new(PermissionMode::DEFAULT),
-            false,
-        )
-        .with_annotations(annotations.clone());
-        let rules = crate::permission::scoped_always_allow_rules_checked(&request, None, &[])
-            .map_err(|reason| {
-                LoomError::new(
-                    ErrorKind::InvalidRequest,
-                    format!(
-                        "no scoped always-allow rule available for tool `{tool_name}`: {reason}"
-                    ),
-                )
-                .with_retryable(false)
-            })?;
-        Ok(Arc::new(PermissionRuleApproval { rules }))
-    }
-
-    fn always_allow_unavailable_reason(&self, interaction: &PendingInteraction) -> Option<String> {
-        let InteractionKind::ToolApproval {
-            tool_name,
-            arguments,
-            annotations,
-            ..
-        } = &interaction.kind
-        else {
-            return Some("only tool approvals can be remembered".to_string());
-        };
-        let request = PermissionRequest::new(
-            &interaction.id,
-            tool_name,
-            arguments.clone(),
-            PermissionMode::new(PermissionMode::DEFAULT),
-            false,
-        )
-        .with_annotations(annotations.clone());
-        crate::permission::scoped_always_allow_rules_checked(&request, None, &[])
-            .err()
-            .map(|reason| reason.to_string())
-    }
-}
+pub use crate::app_server_approval::RuntimeApprovalRecorder;
 
 /// Hook returning the count of active subagents owned by a session id.
 pub type ActiveSubagentCounter = Arc<dyn Fn(&str) -> usize + Send + Sync>;
@@ -287,9 +194,17 @@ impl RuntimeSessionBackend {
         let completer_aliases = Arc::new(std::sync::RwLock::new(
             crate::app_server_complete::build_alias_map(&session.command_infos()),
         ));
+        let mut recorder = RuntimeApprovalRecorder::new();
+        if !session.workspace().as_os_str().is_empty() {
+            recorder = recorder.with_workspace_root(session.workspace().to_path_buf());
+        }
+        if !session.hook_config.protected_paths.is_empty() {
+            recorder =
+                recorder.with_protected_paths(session.hook_config.protected_paths.iter().cloned());
+        }
         Self {
             session,
-            approval_recorder: Some(Arc::new(RuntimeApprovalRecorder::new())),
+            approval_recorder: Some(Arc::new(recorder)),
             active_subagents: None,
             subsession_control: None,
             applied_model_switch: Arc::new(std::sync::Mutex::new(None)),

@@ -1,6 +1,6 @@
 //! Durable `TaskNotification` persistence and session wake delivery.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use loom_artifacts::BlobStore;
@@ -32,7 +32,7 @@ struct TaskNotificationsInner {
     store: Mutex<Arc<dyn SessionStore>>,
     blob_store: Mutex<Option<Arc<dyn BlobStore>>>,
     owner_session_id: Mutex<Option<String>>,
-    wake_queue: Mutex<VecDeque<TaskWakeInput>>,
+    wake_queues: Mutex<HashMap<String, VecDeque<TaskWakeInput>>>,
     waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     max_chars: usize,
 }
@@ -48,7 +48,7 @@ impl TaskNotifications {
                 store: Mutex::new(store),
                 blob_store: Mutex::new(None),
                 owner_session_id: Mutex::new(None),
-                wake_queue: Mutex::new(VecDeque::new()),
+                wake_queues: Mutex::new(HashMap::new()),
                 waker: Mutex::new(None),
                 max_chars,
             }),
@@ -135,14 +135,15 @@ impl TaskNotifications {
             },
         )?;
 
-        let is_owner = self
-            .inner
-            .owner_session_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_deref()
-            == Some(session_id);
-        if is_owner {
+        let should_queue = {
+            let owner = self
+                .inner
+                .owner_session_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            owner.is_none() || owner.as_deref() == Some(session_id)
+        };
+        if should_queue {
             let framed = task_notification_message(&notification_kind, task_id, &bounded_text);
             let wake_input = TaskWakeInput {
                 input: AgentInput::text(framed),
@@ -151,9 +152,11 @@ impl TaskNotifications {
                 queue_only: false,
             };
             self.inner
-                .wake_queue
+                .wake_queues
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .entry(session_id.to_string())
+                .or_default()
                 .push_back(wake_input);
             let waker = self
                 .inner
@@ -168,28 +171,32 @@ impl TaskNotifications {
         Ok(artifact_ref)
     }
 
-    pub fn take_wake_inputs(&self) -> Vec<TaskWakeInput> {
-        self.inner
-            .wake_queue
+    pub fn take_wake_inputs(&self, session_id: &str) -> Vec<TaskWakeInput> {
+        let mut queues = self
+            .inner
+            .wake_queues
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect()
+            .unwrap_or_else(|e| e.into_inner());
+        queues
+            .remove(session_id)
+            .map(|queue| queue.into_iter().collect())
+            .unwrap_or_default()
     }
 
-    pub fn clear_wake_inputs(&self) {
+    pub fn clear_wake_inputs(&self, session_id: &str) {
         self.inner
-            .wake_queue
+            .wake_queues
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .remove(session_id);
     }
 
-    pub fn pending_wake_count(&self) -> usize {
+    pub fn pending_wake_count(&self, session_id: &str) -> usize {
         self.inner
-            .wake_queue
+            .wake_queues
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .len()
+            .get(session_id)
+            .map_or(0, VecDeque::len)
     }
 }

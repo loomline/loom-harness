@@ -14,14 +14,24 @@ use loom_policy::PermissionRule;
 
 use crate::config;
 
-struct PermissionRuleMatcher(Vec<PermissionRule>);
+struct PermissionRuleMatcher {
+    rules: Vec<PermissionRule>,
+    workspace_root: Option<PathBuf>,
+    protected_paths: Vec<String>,
+}
 
 impl RememberedApproval for PermissionRuleMatcher {
     fn matches(&self, request: &PermissionRequest) -> bool {
-        let engine = loom_policy::PolicyEngine::with_rules(
+        let mut engine = loom_policy::PolicyEngine::with_rules(
             loom_core::PermissionMode::new(loom_core::PermissionMode::DONT_ASK),
-            self.0.clone(),
+            self.rules.clone(),
         );
+        if let Some(root) = &self.workspace_root {
+            engine = engine.with_workspace_root(root.clone());
+        }
+        if !self.protected_paths.is_empty() {
+            engine = engine.with_protected_paths(self.protected_paths.iter().cloned());
+        }
         matches!(
             loom_core::PermissionPolicy::evaluate(&engine, request),
             loom_core::PermissionDecision::Allow
@@ -35,6 +45,8 @@ impl RememberedApproval for PermissionRuleMatcher {
 pub struct CodingApprovalRecorder {
     user_config_path: Arc<Mutex<PathBuf>>,
     pending_rules: Arc<Mutex<Vec<PermissionRule>>>,
+    workspace_root: Option<PathBuf>,
+    protected_paths: Vec<String>,
 }
 
 impl CodingApprovalRecorder {
@@ -45,6 +57,8 @@ impl CodingApprovalRecorder {
         Self {
             user_config_path: Arc::new(Mutex::new(user_config_path.into())),
             pending_rules,
+            workspace_root: None,
+            protected_paths: Vec::new(),
         }
     }
 
@@ -57,7 +71,22 @@ impl CodingApprovalRecorder {
         Self {
             user_config_path,
             pending_rules,
+            workspace_root: None,
+            protected_paths: Vec::new(),
         }
+    }
+
+    pub fn with_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
+        self
+    }
+
+    pub fn with_protected_paths(
+        mut self,
+        paths: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.protected_paths = paths.into_iter().map(Into::into).collect();
+        self
     }
 
     pub fn pending_rules(&self) -> Arc<Mutex<Vec<PermissionRule>>> {
@@ -97,16 +126,18 @@ impl ApprovalRecorder for CodingApprovalRecorder {
             false,
         )
         .with_annotations(annotations.clone());
-        let rules = crate::permission::scoped_always_allow_rules_checked(&request, None, &[])
-            .map_err(|reason| {
-                LoomError::new(
-                    ErrorKind::InvalidRequest,
-                    format!(
-                        "no scoped always-allow rule available for tool `{tool_name}`: {reason}"
-                    ),
-                )
-                .with_retryable(false)
-            })?;
+        let rules = crate::permission::scoped_always_allow_rules_checked(
+            &request,
+            self.workspace_root.as_deref(),
+            &self.protected_paths,
+        )
+        .map_err(|reason| {
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("no scoped always-allow rule available for tool `{tool_name}`: {reason}"),
+            )
+            .with_retryable(false)
+        })?;
         let mut pending = self
             .pending_rules
             .lock()
@@ -120,7 +151,11 @@ impl ApprovalRecorder for CodingApprovalRecorder {
             }
         }
         drop(pending);
-        Ok(Arc::new(PermissionRuleMatcher(rules)))
+        Ok(Arc::new(PermissionRuleMatcher {
+            rules,
+            workspace_root: self.workspace_root.clone(),
+            protected_paths: self.protected_paths.clone(),
+        }))
     }
 
     fn remember_tool_approval_with_scope(
@@ -150,18 +185,25 @@ impl ApprovalRecorder for CodingApprovalRecorder {
                     false,
                 )
                 .with_annotations(annotations.clone());
-                let rules =
-                    crate::permission::scoped_always_allow_rules_checked(&request, None, &[])
-                        .map_err(|reason| {
-                            LoomError::new(
+                let rules = crate::permission::scoped_always_allow_rules_checked(
+                    &request,
+                    self.workspace_root.as_deref(),
+                    &self.protected_paths,
+                )
+                .map_err(|reason| {
+                    LoomError::new(
                         ErrorKind::InvalidRequest,
                         format!(
                             "no scoped always-allow rule available for tool `{tool_name}`: {reason}"
                         ),
                     )
                     .with_retryable(false)
-                        })?;
-                Ok(Arc::new(PermissionRuleMatcher(rules)))
+                })?;
+                Ok(Arc::new(PermissionRuleMatcher {
+                    rules,
+                    workspace_root: self.workspace_root.clone(),
+                    protected_paths: self.protected_paths.clone(),
+                }))
             }
             loom_core::GrantScope::RuleAmendment { .. }
             | loom_core::GrantScope::Persistent { .. } => self.remember_tool_approval(interaction),
@@ -192,8 +234,12 @@ impl ApprovalRecorder for CodingApprovalRecorder {
             false,
         )
         .with_annotations(annotations.clone());
-        crate::permission::scoped_always_allow_rules_checked(&request, None, &[])
-            .err()
-            .map(|reason| reason.to_string())
+        crate::permission::scoped_always_allow_rules_checked(
+            &request,
+            self.workspace_root.as_deref(),
+            &self.protected_paths,
+        )
+        .err()
+        .map(|reason| reason.to_string())
     }
 }

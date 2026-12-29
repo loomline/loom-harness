@@ -91,7 +91,7 @@ impl BackgroundInputHook for RecordingBackground {
         }
     }
 
-    fn take_wake_inputs(&self) -> Vec<WakeInput> {
+    fn take_wake_inputs(&self, _session_id: &str) -> Vec<WakeInput> {
         self.wake
             .lock()
             .unwrap()

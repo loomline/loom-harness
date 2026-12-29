@@ -54,7 +54,7 @@ async fn try_load(
         // holding `runtime.shared.state`.
         state.ensure_subscribed_for_runtime(&runtime).await;
         runtime
-            .snapshot_locked(&mut runtime_state)
+            .snapshot_locked_for_client(&mut runtime_state, &state.extension_ui.capabilities())
             .map_err(map_session_error)?
     };
     let value = to_value(SessionLoadResult { snapshot })?;
@@ -162,7 +162,7 @@ async fn try_subscribe(
     // holding `runtime.shared.state`.
     state.ensure_subscribed_for_runtime(&runtime).await;
     let snapshot = runtime
-        .snapshot_locked(&mut runtime_state)
+        .snapshot_locked_for_client(&mut runtime_state, &state.extension_ui.capabilities())
         .map_err(map_session_error)?;
     let replay = replay_events(&runtime_state, log_epoch, after_seq);
     let mut replayed = replay.is_some();
@@ -275,10 +275,12 @@ pub(in crate::handlers) async fn unsubscribe(
         }
         runtime
     };
-    state.detach_subscriber(&params.session_id).await;
+    // Close pending extension UI before detaching the last subscriber so the
+    // unsubscribing client still receives `extension/ui/close`.
     if let Some(ui) = &runtime.extension_ui {
         ui.close_session(&params.session_id, "unsubscribed").await;
     }
+    state.detach_subscriber(&params.session_id).await;
     {
         let mut uploads = state.uploads.lock().await;
         crate::attachments::remove_session_uploads(&mut uploads, &params.session_id);

@@ -100,6 +100,19 @@ impl SessionRuntime {
     /// `store.load()` could only suppress entries persisted concurrently
     /// between drain and load before existing subscribers received them live.
     pub fn snapshot_locked(&self, state: &mut RuntimeState) -> Result<Snapshot, LoomError> {
+        let capabilities = self
+            .extension_ui
+            .as_ref()
+            .map(|ui| ui.capabilities())
+            .unwrap_or_else(ClientUiCapabilities::none);
+        self.snapshot_locked_for_client(state, &capabilities)
+    }
+
+    pub fn snapshot_locked_for_client(
+        &self,
+        state: &mut RuntimeState,
+        capabilities: &ClientUiCapabilities,
+    ) -> Result<Snapshot, LoomError> {
         let session = self.shared.store.load(&self.shared.session_id)?;
         let mut entries = session.project_client_entries()?;
         crate::translate::sanitize_projected_messages(&mut entries);
@@ -156,11 +169,6 @@ impl SessionRuntime {
             })
             .collect();
         let extension_states = extension_state_snapshots(&session)?;
-        let capabilities = self
-            .extension_ui
-            .as_ref()
-            .map(|ui| ui.capabilities())
-            .unwrap_or_else(ClientUiCapabilities::none);
         let pending_extension_ui = if capabilities.supports_interactive_modal() {
             self.extension_ui
                 .as_ref()
@@ -170,12 +178,16 @@ impl SessionRuntime {
             Vec::new()
         };
         let (ui_descriptors, ui_render_descriptors) = filter_descriptors_for_client(
-            &capabilities,
+            capabilities,
             state.ui_descriptors.clone(),
             state.ui_render_descriptors.clone(),
         );
-        let ui_resources =
-            merged_ui_resources(state, self.extension_ui.as_ref(), &self.shared.session_id);
+        let ui_resources = merged_ui_resources_for_client(
+            state,
+            self.extension_ui.as_ref(),
+            &self.shared.session_id,
+            capabilities,
+        );
         let tasks = self
             .shared
             .task_control()
@@ -555,13 +567,25 @@ pub(crate) fn merged_ui_resources(
     let capabilities = extension_ui
         .map(|ui| ui.capabilities())
         .unwrap_or_else(ClientUiCapabilities::none);
+    merged_ui_resources_for_client(state, extension_ui, session_id, &capabilities)
+}
+
+pub(crate) fn merged_ui_resources_for_client(
+    state: &RuntimeState,
+    extension_ui: Option<&Arc<ExtensionUiShared>>,
+    session_id: &str,
+    capabilities: &ClientUiCapabilities,
+) -> Vec<UiResourceDeclaration> {
+    if !capabilities.supports_resources() {
+        return Vec::new();
+    }
     let mut ui_resources = state.ui_resources.clone();
     if let Some(extension_ui) = extension_ui {
         ui_resources.extend(extension_ui.ui_resources(session_id));
     }
     ui_resources.sort_by(|left, right| left.uri.cmp(&right.uri));
     ui_resources.dedup_by(|left, right| left.uri == right.uri);
-    filter_resources_for_client(&capabilities, ui_resources)
+    filter_resources_for_client(capabilities, ui_resources)
 }
 
 /// Emits a full `ui_resources` replacement event when the client negotiated

@@ -190,15 +190,19 @@ impl BackgroundInputHook for CodingBackgroundInputHook {
 
     fn summary(&self) -> BackgroundWorkSummary {
         let task_registry = self.state.task_registry();
+        let session_id = self.state.session_id();
         BackgroundWorkSummary {
             active: self.state.subagent().background_active_count()
-                + task_registry.active_count(&self.state.session_id()),
+                + task_registry.active_count(&session_id),
             queued: self.state.notifications().pending_wake_count()
-                + task_registry.pending_wake_count(),
+                + task_registry.pending_wake_count(&session_id),
         }
     }
 
-    fn take_wake_inputs(&self) -> Vec<loom_app_server::WakeInput> {
+    fn take_wake_inputs(&self, session_id: &str) -> Vec<loom_app_server::WakeInput> {
+        if session_id != self.state.session_id() {
+            return Vec::new();
+        }
         self.state.notifications().take_wake_inputs()
     }
 

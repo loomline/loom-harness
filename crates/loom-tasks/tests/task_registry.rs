@@ -403,7 +403,8 @@ async fn notification_spills_at_6k_and_wakes_only_owner() {
         .await
         .unwrap();
     assert_eq!(wake_count.load(Ordering::SeqCst), 0);
-    assert!(notifications.take_wake_inputs().is_empty());
+    assert!(notifications.take_wake_inputs(&other).is_empty());
+    assert!(notifications.take_wake_inputs(&owner).is_empty());
 
     let other_session = store.load(&other).unwrap();
     let other_entry = other_session
@@ -428,7 +429,38 @@ async fn notification_spills_at_6k_and_wakes_only_owner() {
         .await
         .unwrap();
     assert_eq!(wake_count.load(Ordering::SeqCst), 1);
-    assert_eq!(registry.take_wake_inputs().len(), 1);
+    assert!(registry.take_wake_inputs(&other).is_empty());
+    assert_eq!(registry.take_wake_inputs(&owner).len(), 1);
+}
+
+#[tokio::test]
+async fn shared_registry_isolates_wake_queues_across_sessions() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let s1 = store.create().unwrap().id;
+    let s2 = store.create().unwrap().id;
+    let notifications = TaskNotifications::new(Arc::clone(&store));
+    let backend = Arc::new(ClosureBackend::new(|_spec, _cancel, output| {
+        let handle = ScriptedTaskHandle::new(output, false);
+        handle.finish(TaskOutcome::Exited(TaskExit::code(0)));
+        Box::pin(async move { Ok(Box::new(handle) as Box<dyn RunningTask>) })
+    }));
+    let registry = TaskRegistry::new(backend)
+        .with_notifications(notifications)
+        .with_clocks(TaskClocks {
+            spawn_yield_ms: 200,
+            ..TaskClocks::default()
+        });
+    registry.spawn(spec_for(&s1, "t-s1", "one")).await.unwrap();
+    registry.spawn(spec_for(&s2, "t-s2", "two")).await.unwrap();
+    assert_eq!(registry.pending_wake_count(&s1), 1);
+    assert_eq!(registry.pending_wake_count(&s2), 1);
+    let w1 = registry.take_wake_inputs(&s1);
+    assert_eq!(w1.len(), 1);
+    assert_eq!(registry.pending_wake_count(&s1), 0);
+    assert_eq!(registry.pending_wake_count(&s2), 1);
+    let w2 = registry.take_wake_inputs(&s2);
+    assert_eq!(w2.len(), 1);
+    assert_eq!(registry.pending_wake_count(&s2), 0);
 }
 
 struct DenyInputAuthorizer;

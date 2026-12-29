@@ -4,11 +4,15 @@ use std::sync::Arc;
 
 use loom_app_server::{BackendCapabilities, BackendFactory, ServerConfig, serve};
 use loom_artifacts::file::FileBlobStore;
-use loom_core::LoomError;
+use loom_core::{ErrorKind, LoomError};
 use loom_protocol::WorkspaceInfo;
 use loom_providers::ModelCatalog;
+use loom_runtime::catalog::{EnvKeys, resolve_requested_model};
 use loom_runtime::services::DEFAULT_SESSIONS_SUBDIR;
-use loom_runtime::{app_server_factory, model_list_summaries, try_build_catalog_with_base};
+use loom_runtime::{
+    RuntimeSession, RuntimeSessionBackend, SessionServices, apply_persisted_model,
+    model_list_summaries, try_build_catalog_with_base,
+};
 use loom_session::FileSessionStore;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -16,23 +20,96 @@ use crate::builder::{EmbeddingBuilder, ExtensionHostOption};
 
 impl EmbeddingBuilder {
     /// Backend factory for the app-server protocol using the builder's
-    /// explicit paths, config, session options, hooks, and provider override.
-    /// Fails closed when no state dir name was supplied on workspace-backed
-    /// builders.
+    /// explicit paths, config, session options, hooks (or per-session hooks
+    /// factory), approval recorder, active subagent counter, subsession
+    /// control handle, and provider override. Fails closed when no state dir
+    /// name was supplied on workspace-backed builders.
     pub fn session_factory(&self) -> Result<BackendFactory, LoomError> {
         let paths = self.session_paths()?;
         let config = self.effective_config();
         let options = self.session_options();
         let hooks = self.hooks.clone();
+        let hooks_factory = self.hooks_factory.clone();
         let provider = self.provider.clone();
+        let approval_recorder = self.approval_recorder.clone();
+        let active_subagents = self.active_subagents.clone();
+        let subsession_control = self.subsession_control.clone();
         Ok(Arc::new(move |request| {
-            app_server_factory(
-                paths.clone(),
-                config.clone(),
-                options.clone(),
-                hooks.clone(),
-                provider.clone(),
-            )(request)
+            let session_hooks = match &hooks_factory {
+                Some(factory) => factory(&request),
+                None => hooks.clone(),
+            };
+            let mut session_config = config.clone();
+            let services = SessionServices::new(paths.clone(), options.clone());
+            let catalog = try_build_catalog_with_base(
+                &session_config,
+                services.base_model_catalog().clone(),
+            )?;
+            let env_store = services.api_key_store();
+            let env_keys = session_hooks
+                .env_keys
+                .clone()
+                .unwrap_or_else(|| EnvKeys::new("", "", ""));
+            let env = |key: &str| {
+                if key.is_empty() {
+                    None
+                } else {
+                    env_store.get(key)
+                }
+            };
+            if request.model.is_none()
+                && let Some(session_id) = request.session_id.as_deref()
+                && let Ok(existing) = services.session_store().load(session_id)
+            {
+                apply_persisted_model(&mut session_config, &catalog, &existing);
+            }
+            let resolved = resolve_requested_model(
+                &mut session_config,
+                &catalog,
+                &env_keys,
+                "",
+                request.model.as_deref(),
+                &env,
+            )?;
+            let session = match request.session_id {
+                Some(session_id) => RuntimeSession::resume(
+                    paths.clone(),
+                    session_config,
+                    resolved,
+                    session_id,
+                    provider.clone(),
+                    options.clone(),
+                    session_hooks,
+                ),
+                None => RuntimeSession::new(
+                    paths.clone(),
+                    session_config,
+                    resolved,
+                    provider.clone(),
+                    options.clone(),
+                    session_hooks,
+                ),
+            }
+            .map_err(|error| {
+                if error.kind == ErrorKind::Session
+                    && error.message.starts_with("session not found")
+                {
+                    LoomError::new(ErrorKind::NotFound, error.message)
+                } else {
+                    error
+                }
+            })?;
+            let mut backend = RuntimeSessionBackend::new(session);
+            if let Some(recorder) = &approval_recorder {
+                backend = backend.with_approval_recorder(Arc::clone(recorder));
+            }
+            if let Some(counter) = &active_subagents {
+                backend = backend.with_active_subagents_counter(Arc::clone(counter));
+            }
+            if let Some(control) = &subsession_control {
+                backend = backend.with_subsession_control(Arc::clone(control));
+            }
+            Ok(Box::new(backend))
         }))
     }
 

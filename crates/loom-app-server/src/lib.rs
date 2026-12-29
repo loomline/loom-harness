@@ -21,6 +21,7 @@ pub mod facets;
 pub mod handlers;
 pub mod journal;
 pub mod ownership;
+mod ownership_timers;
 pub mod runtime;
 pub mod search;
 pub mod server;
@@ -46,6 +47,7 @@ pub use facets::{
 };
 pub use handlers::{MethodHandler, MethodOutcome};
 pub use ownership::SessionOwnershipRegistry;
+pub use ownership_timers::{DEFAULT_IDLE_RUNTIME_TTL, SessionDetachPolicy};
 pub use server::{
     LiveSessionDecorator, ServerConfig, SessionListDecorator, TriggerProvider, serve,
 };

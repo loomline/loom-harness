@@ -43,7 +43,7 @@ pub(super) async fn get_registered(
 async fn create_runtime(
     state: &ConnectionState,
     mut backend: Box<dyn SessionBackend>,
-    _load_stale: bool,
+    load_stale: bool,
 ) -> Result<Arc<SessionRuntime>, loom_core::LoomError> {
     let session_id = backend.session_id();
     let store: Arc<dyn SessionStore> = backend.store();
@@ -116,6 +116,9 @@ async fn create_runtime(
         task_shared.emit_task_updated_sync(task);
     }));
     shared.set_extension_content_drainer(backend.extension_content_drainer());
+    if load_stale {
+        let _ = crate::runtime::resolve_stale_pending(shared.store.as_ref(), &session_id)?;
+    }
     if let Ok(loaded) = shared.store.load(&session_id)
         && let Ok(pending) = loom_session::pending_interactions(&loaded)
     {
@@ -151,9 +154,14 @@ async fn create_runtime(
     // descriptors are enabled so multi-client fan-out and resolution stay
     // independent of the connection that created the session.
     let extension_ui = if extension_ui_enabled {
+        // Do not pin the creating connection's `outbound` sender inside a
+        // runtime-owned UI broker: the runtime can outlive the creating
+        // connection under `GracePeriod` / `KeepAlive`, and fan-out always
+        // goes through `ownership`.
+        let (runtime_ui_tx, _runtime_ui_rx) = tokio::sync::mpsc::channel(1);
         let runtime_ui = Arc::new(
             ExtensionUiShared::new(
-                state.outbound.clone(),
+                runtime_ui_tx,
                 loom_core::CancellationToken::new(),
                 state.config.extension_ui_timeout,
             )
@@ -283,6 +291,11 @@ pub(in crate::handlers) async fn load_or_get(
         if runtime.shared.is_deleting() {
             return Err(RpcError::session_not_found(session_id));
         }
+        if let Some(ttl) = state.config.idle_runtime_ttl {
+            state
+                .ownership
+                .refresh_idle_reclaim_if_scheduled(session_id, ttl);
+        }
         return Ok(runtime.clone());
     }
     if state.ownership.is_deleting(session_id).await {
@@ -300,7 +313,12 @@ pub(in crate::handlers) async fn load_or_get(
         .await
         .map_err(map_session_error)?;
     let actual_id = runtime.shared.session_id.clone();
-    sessions.insert(actual_id, runtime.clone());
+    sessions.insert(actual_id.clone(), runtime.clone());
+    if let Some(ttl) = state.config.idle_runtime_ttl
+        && state.ownership.subscriber_count(&actual_id) == 0
+    {
+        state.ownership.schedule_idle_reclaim(&actual_id, ttl);
+    }
     Ok(runtime)
 }
 

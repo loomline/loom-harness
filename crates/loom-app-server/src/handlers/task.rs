@@ -68,11 +68,14 @@ pub(super) async fn task_stop(
     let Some(control) = runtime.shared.task_control() else {
         return Err(RpcError::method_not_found(methods::TASK_STOP));
     };
+    let before_rev = runtime.shared.task_event_rev(&params.task_id);
     let task = control
         .stop_task(&params.task_id, params.reason)
         .await
         .map_err(|err| map_loom_error(err, error_codes::INTERNAL_ERROR))?;
-    if let Some(ref descriptor) = task {
+    if let Some(ref descriptor) = task
+        && runtime.shared.task_event_rev(&descriptor.id) == before_rev
+    {
         runtime.shared.emit_task_updated_sync(descriptor.clone());
     }
     to_value(TaskStopResult { task })

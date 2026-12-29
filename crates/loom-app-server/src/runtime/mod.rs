@@ -131,6 +131,9 @@ pub struct RuntimeShared {
     /// `active_work_updated` emissions.
     cached_background_tasks: std::sync::atomic::AtomicUsize,
     cached_subagents: std::sync::atomic::AtomicUsize,
+    /// Per-task emission counter so `task/stop` skips duplicate `TaskUpdated`
+    /// emissions when a `TaskEventSink` already reported the state change.
+    task_event_revisions: std::sync::Mutex<HashMap<String, u64>>,
     /// Optional lock-free handle draining client-visible extension content
     /// updates while a turn holds the backend lock.
     extension_content_drainer: std::sync::RwLock<Option<crate::backend::ExtensionContentDrainer>>,
@@ -329,6 +332,7 @@ impl RuntimeShared {
             last_seq: AtomicU64::new(seq),
             cached_background_tasks: std::sync::atomic::AtomicUsize::new(0),
             cached_subagents: std::sync::atomic::AtomicUsize::new(0),
+            task_event_revisions: std::sync::Mutex::new(HashMap::new()),
             extension_content_drainer: std::sync::RwLock::new(None),
             subsession_idempotency: SubsessionIdempotency::default(),
             routing_to_subsession: tokio::sync::watch::channel(0).0,
@@ -462,11 +466,48 @@ impl RuntimeShared {
                 let _ = journal.record_async(params.clone()).await;
             }
         }
-        let value = serde_json::to_value(&params).expect("session event params serialize");
-        let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
         if transient {
+            let value = serde_json::to_value(&params).expect("session event params serialize");
+            let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
             self.ownership
                 .broadcast_transient(&self.session_id, notification);
+        } else if matches!(
+            params.event,
+            SessionEvent::UiDescriptors { .. } | SessionEvent::UiResources { .. }
+        ) {
+            self.ownership
+                .broadcast_per_subscriber(&self.session_id, |caps| {
+                    let filtered_event = match &params.event {
+                        SessionEvent::UiDescriptors {
+                            descriptors,
+                            render_descriptors,
+                        } => {
+                            let (descriptors, render_descriptors) =
+                                crate::extension_ui::filter_descriptors_for_client(
+                                    caps,
+                                    descriptors.clone(),
+                                    render_descriptors.clone(),
+                                );
+                            SessionEvent::UiDescriptors {
+                                descriptors,
+                                render_descriptors,
+                            }
+                        }
+                        SessionEvent::UiResources { ui_resources } => SessionEvent::UiResources {
+                            ui_resources: crate::extension_ui::filter_resources_for_client(
+                                caps,
+                                ui_resources.clone(),
+                            ),
+                        },
+                        other => other.clone(),
+                    };
+                    let mut per_client = params.clone();
+                    per_client.event = filtered_event;
+                    let value =
+                        serde_json::to_value(&per_client).expect("session event params serialize");
+                    Notification::new(methods::SESSION_EVENT).with_params(value)
+                })
+                .await;
         } else if bubble_to_parent
             && let Some(parent_id) = self.parent_session_id()
             && parent_id != self.session_id
@@ -477,10 +518,14 @@ impl RuntimeShared {
                     | SessionEvent::SubsessionUpdated { .. }
             )
         {
+            let value = serde_json::to_value(&params).expect("session event params serialize");
+            let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
             self.ownership
                 .broadcast_to_sessions(&self.session_id, &parent_id, notification)
                 .await;
         } else {
+            let value = serde_json::to_value(&params).expect("session event params serialize");
+            let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
             self.ownership
                 .broadcast(&self.session_id, notification)
                 .await;
@@ -829,9 +874,27 @@ impl RuntimeShared {
             .broadcast_transient(&self.session_id, notification);
     }
 
+    /// Current emission revision for `task_id`.
+    pub fn task_event_rev(&self, task_id: &str) -> u64 {
+        self.task_event_revisions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(task_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Emits a transient `task_updated` event followed by `active_work_updated`
     /// with refreshed active task counts.
     pub fn emit_task_updated_sync(&self, task: loom_protocol::tasks::TaskDescriptor) {
+        {
+            let mut revs = self
+                .task_event_revisions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = revs.entry(task.id.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+        }
         let background_tasks = self
             .task_control()
             .map(|control| {

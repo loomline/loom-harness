@@ -286,6 +286,8 @@ pub struct SessionOwnershipRegistry {
     /// Serializes child-event persistence/forwarding with `session/history`
     /// snapshots across every connection sharing this registry.
     child_event_sync: Arc<StdMutex<()>>,
+    /// Per-session grace-period and idle cold-load reclamation timers.
+    timers: Arc<crate::ownership_timers::SessionTimers>,
 }
 
 impl Default for SessionOwnershipRegistry {
@@ -306,6 +308,7 @@ impl SessionOwnershipRegistry {
             send_timeout: DEFAULT_BROADCAST_SEND_TIMEOUT,
             child_event_seqs: Arc::new(StdMutex::new(HashMap::new())),
             child_event_sync: Arc::new(StdMutex::new(())),
+            timers: Arc::new(crate::ownership_timers::SessionTimers::default()),
         }
     }
 
@@ -341,7 +344,49 @@ impl SessionOwnershipRegistry {
     }
 
     pub async fn remove(&self, session_id: &str) -> Option<Arc<SessionRuntime>> {
+        self.timers.cancel(session_id);
         self.owners.lock().await.remove(session_id)
+    }
+
+    pub(crate) fn take_timer_if_matching(&self, session_id: &str, token: u64) -> bool {
+        self.timers.take_if_matching(session_id, token)
+    }
+
+    /// Cancels any pending detach or idle-reclamation timer for `session_id`.
+    pub fn cancel_detach_timer(&self, session_id: &str) {
+        self.timers.cancel(session_id);
+    }
+
+    /// Schedules teardown of `session_id` after `duration` if no subscriber
+    /// re-attaches before the deadline.
+    pub fn schedule_grace_teardown(self: &Arc<Self>, session_id: &str, duration: Duration) {
+        crate::ownership_timers::spawn_reclaim_timer(
+            Arc::clone(self),
+            session_id.to_string(),
+            duration,
+            false,
+            &self.timers,
+        );
+    }
+
+    /// Schedules reclamation of a cold-loaded unsubscribed runtime after `ttl`
+    /// if it still has zero subscribers and no active turn/compaction.
+    pub fn schedule_idle_reclaim(self: &Arc<Self>, session_id: &str, ttl: Duration) {
+        crate::ownership_timers::spawn_reclaim_timer(
+            Arc::clone(self),
+            session_id.to_string(),
+            ttl,
+            true,
+            &self.timers,
+        );
+    }
+
+    /// Extends an already-scheduled idle-reclamation timer without creating
+    /// one for runtimes kept alive by `SessionDetachPolicy::KeepAlive`.
+    pub fn refresh_idle_reclaim_if_scheduled(self: &Arc<Self>, session_id: &str, ttl: Duration) {
+        if self.timers.has_timer(session_id) && self.subscriber_count(session_id) == 0 {
+            self.schedule_idle_reclaim(session_id, ttl);
+        }
     }
 
     pub async fn all_runtimes(&self) -> Vec<Arc<SessionRuntime>> {
@@ -482,6 +527,7 @@ impl SessionOwnershipRegistry {
                 ui_capabilities,
             },
         );
+        self.timers.cancel(session_id);
         id
     }
 
@@ -673,16 +719,33 @@ impl SessionOwnershipRegistry {
         targets: Vec<(String, u64, SubscriberHandle)>,
         notification: Notification,
     ) {
+        let prepared = targets
+            .into_iter()
+            .map(|(session_id, id, sub)| {
+                (
+                    session_id,
+                    id,
+                    sub,
+                    Outbound::Notification(notification.clone()),
+                )
+            })
+            .collect();
+        self.deliver_prepared_targets(prepared).await;
+    }
+
+    async fn deliver_prepared_targets(
+        &self,
+        targets: Vec<(String, u64, SubscriberHandle, Outbound)>,
+    ) {
         let mut dead: Vec<(String, u64)> = Vec::new();
         let mut backpressured: Vec<(String, u64, SubscriberHandle, Outbound)> = Vec::new();
         // Pass 1: deliver to every ready subscriber immediately so one stalled
         // reader cannot delay healthy subscribers.
-        for (session_id, id, sub) in targets {
+        for (session_id, id, sub, message) in targets {
             if sub.close.is_cancelled() || sub.outbound.is_closed() {
                 dead.push((session_id, id));
                 continue;
             }
-            let message = Outbound::Notification(notification.clone());
             match sub.outbound.try_send(message) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(unsent)) => {
@@ -718,6 +781,18 @@ impl SessionOwnershipRegistry {
     /// delivering to ready subscribers first, bounding backpressure waits, and
     /// pruning closed, cancelled, or stalled subscribers.
     pub async fn broadcast(&self, session_id: &str, notification: Notification) {
+        self.broadcast_filtered(session_id, notification, |_| true)
+            .await;
+    }
+
+    /// Fans out `notification` only to live subscribers whose negotiated
+    /// [`ClientUiCapabilities`] satisfy `filter`.
+    pub async fn broadcast_filtered(
+        &self,
+        session_id: &str,
+        notification: Notification,
+        filter: impl Fn(&ClientUiCapabilities) -> bool,
+    ) {
         let targets: Vec<(String, u64, SubscriberHandle)> = {
             let map = self
                 .subscribers
@@ -726,12 +801,43 @@ impl SessionOwnershipRegistry {
             match map.get(session_id) {
                 Some(subs) => subs
                     .iter()
+                    .filter(|(_, h)| filter(&h.ui_capabilities))
                     .map(|(id, h)| (session_id.to_string(), *id, h.clone()))
                     .collect(),
                 None => return,
             }
         };
         self.deliver_durable_targets(targets, notification).await;
+    }
+
+    /// Fans out a per-subscriber tailored notification (preserving monotonic
+    /// durable `seq` while stripping UI payloads for non-UI clients).
+    pub async fn broadcast_per_subscriber(
+        &self,
+        session_id: &str,
+        build: impl Fn(&ClientUiCapabilities) -> Notification,
+    ) {
+        let targets: Vec<(String, u64, SubscriberHandle, Outbound)> = {
+            let map = self
+                .subscribers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match map.get(session_id) {
+                Some(subs) => subs
+                    .iter()
+                    .map(|(id, h)| {
+                        (
+                            session_id.to_string(),
+                            *id,
+                            h.clone(),
+                            Outbound::Notification(build(&h.ui_capabilities)),
+                        )
+                    })
+                    .collect(),
+                None => return,
+            }
+        };
+        self.deliver_prepared_targets(targets).await;
     }
 
     /// Fans out `notification` to live subscribers of `primary` and `secondary`

@@ -592,3 +592,93 @@ async fn injected_user_input_slot_observes_backend_broker() {
     backend.set_user_input_broker(None);
     assert!(slot.lock().unwrap().is_none());
 }
+
+#[test]
+fn runtime_approval_recorder_rejects_protected_paths_and_escaping_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let secret_outside = outside.join("secret.txt");
+    std::fs::write(&secret_outside, "secret").unwrap();
+    let inside_ok = workspace.join("ok.txt");
+    std::fs::write(&inside_ok, "ok").unwrap();
+    let protected_file = workspace.join("secrets/key.pem");
+    std::fs::create_dir_all(protected_file.parent().unwrap()).unwrap();
+    std::fs::write(&protected_file, "key").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret_outside, workspace.join("escape_link")).unwrap();
+    }
+
+    let recorder = RuntimeApprovalRecorder::new()
+        .with_workspace_root(&workspace)
+        .with_protected_paths(["secrets/**"]);
+
+    let make_interaction = |id: &str, path: &str, read_only: bool| {
+        let mut annotations = ToolAnnotations::default().with_file_edit_hint(!read_only);
+        annotations.read_only_hint = read_only;
+        PendingInteraction::tool_approval(id, "call-1", "file_op", json!({ "path": path }), None)
+            .with_tool_annotations(annotations)
+    };
+
+    // Allowed normal workspace file produces a scoped approval that still
+    // matches the file.
+    let ok_interaction = make_interaction("int-ok", "ok.txt", false);
+    let approval = recorder.remember_tool_approval(&ok_interaction).unwrap();
+    assert!(approval.matches(&PermissionRequest::new(
+        "c2",
+        "file_op",
+        json!({ "path": "ok.txt" }),
+        PermissionMode::default(),
+        false,
+    )));
+
+    // Protected path is rejected for both remember and availability reason.
+    let protected = make_interaction("int-prot", "secrets/key.pem", false);
+    assert!(recorder.remember_tool_approval(&protected).is_err());
+    assert!(
+        recorder
+            .always_allow_unavailable_reason(&protected)
+            .is_some()
+    );
+
+    // Path traversal outside workspace is rejected.
+    let traversal = make_interaction("int-trav", "../outside/secret.txt", false);
+    assert!(recorder.remember_tool_approval(&traversal).is_err());
+    assert!(
+        recorder
+            .always_allow_unavailable_reason(&traversal)
+            .is_some()
+    );
+
+    // Symlink escaping workspace is rejected for both mutating and read-only.
+    #[cfg(unix)]
+    {
+        let mut_link = make_interaction("int-sym-w", "escape_link", false);
+        assert!(recorder.remember_tool_approval(&mut_link).is_err());
+        assert!(
+            recorder
+                .always_allow_unavailable_reason(&mut_link)
+                .is_some()
+        );
+
+        let ro_link = make_interaction("int-sym-r", "escape_link", true);
+        assert!(recorder.remember_tool_approval(&ro_link).is_err());
+        assert!(recorder.always_allow_unavailable_reason(&ro_link).is_some());
+
+        // Even after a valid rule was recorded for `ok.txt`, replacing it with
+        // a symlink escaping workspace must stop `matches()` from allowing it.
+        std::fs::remove_file(&inside_ok).unwrap();
+        std::os::unix::fs::symlink(&secret_outside, &inside_ok).unwrap();
+        assert!(!approval.matches(&PermissionRequest::new(
+            "c3",
+            "file_op",
+            json!({ "path": "ok.txt" }),
+            PermissionMode::default(),
+            false,
+        )));
+    }
+}

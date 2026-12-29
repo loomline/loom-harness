@@ -622,10 +622,16 @@ fn start_host_session(session: RuntimeSession, state: CodingHostState) -> Coding
     } else {
         None
     };
-    let recorder = Arc::new(CodingApprovalRecorder::with_shared_path(
-        state.user_config_path_shared(),
-        state.pending_approval_rules(),
-    ));
+    let recorder = Arc::new(
+        CodingApprovalRecorder::with_shared_path(
+            state.user_config_path_shared(),
+            state.pending_approval_rules(),
+        )
+        .with_workspace_root(session.workspace().to_path_buf())
+        .with_protected_paths(crate::permission::coding_protected_paths(
+            session.services().config_dir(),
+        )),
+    );
     let backend = RuntimeSessionBackend::new(session).with_approval_recorder(recorder);
     CodingHostSession {
         backend,
@@ -819,10 +825,16 @@ impl CodingHostSession {
 
     pub fn approval_recorder(&self) -> Arc<dyn ApprovalRecorder> {
         self.backend.approval_recorder().unwrap_or_else(|| {
-            Arc::new(CodingApprovalRecorder::with_shared_path(
-                self.state.user_config_path_shared(),
-                self.state.pending_approval_rules(),
-            ))
+            Arc::new(
+                CodingApprovalRecorder::with_shared_path(
+                    self.state.user_config_path_shared(),
+                    self.state.pending_approval_rules(),
+                )
+                .with_workspace_root(self.backend.session().workspace().to_path_buf())
+                .with_protected_paths(crate::permission::coding_protected_paths(
+                    self.backend.session().services().config_dir(),
+                )),
+            )
         })
     }
 

@@ -259,24 +259,10 @@ async fn loading_session_resolves_stale_pending_user_input_without_events() {
     let loaded = client
         .call("session/load", json!({"session_id": session.id}))
         .await;
-    assert_eq!(
-        loaded["snapshot"]["pending_interactions"][0]["id"],
-        stale_id
-    );
+    assert_eq!(loaded["snapshot"]["pending_interactions"], json!([]));
     assert_eq!(loaded["snapshot"]["seq"], 0);
     assert_no_pending_events(&mut client, &session.id).await;
 
-    let resolved = client
-        .call(
-            "interaction/resolve",
-            json!({
-                "session_id": session.id,
-                "interaction_id": stale_id,
-                "resolution": {"type": "answered", "answer": "a.rs"}
-            }),
-        )
-        .await;
-    assert_eq!(resolved["status"], "resolved");
     let already = client
         .call(
             "interaction/resolve",

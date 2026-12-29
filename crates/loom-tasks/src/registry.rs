@@ -496,19 +496,19 @@ impl TaskRegistry {
         self.inner.notifications.as_ref()
     }
 
-    pub fn take_wake_inputs(&self) -> Vec<TaskWakeInput> {
+    pub fn take_wake_inputs(&self, session_id: &str) -> Vec<TaskWakeInput> {
         self.inner
             .notifications
             .as_ref()
-            .map(TaskNotifications::take_wake_inputs)
+            .map(|n| n.take_wake_inputs(session_id))
             .unwrap_or_default()
     }
 
-    pub fn pending_wake_count(&self) -> usize {
+    pub fn pending_wake_count(&self, session_id: &str) -> usize {
         self.inner
             .notifications
             .as_ref()
-            .map_or(0, TaskNotifications::pending_wake_count)
+            .map_or(0, |n| n.pending_wake_count(session_id))
     }
 
     /// Spawn a detached task with its own independent [`CancellationToken`].

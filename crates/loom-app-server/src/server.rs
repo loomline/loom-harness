@@ -21,6 +21,7 @@ use crate::board::{ArtifactListProvider, BoardProvider};
 use crate::extension_ui::{DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiShared};
 use crate::handlers::{self, MethodHandler, MethodOutcome};
 use crate::ownership::SessionOwnershipRegistry;
+pub use crate::ownership_timers::{DEFAULT_IDLE_RUNTIME_TTL, SessionDetachPolicy};
 use crate::runtime::SessionRuntime;
 
 /// Source of model summaries for `model/list` when no session runtime is
@@ -96,6 +97,11 @@ pub struct ServerConfig {
     pub ownership: Arc<SessionOwnershipRegistry>,
     /// Optional timeout applied to pending approval and user-input interactions.
     pub interaction_timeout: Option<Duration>,
+    /// Policy governing runtime lifetime when the last subscriber disconnects.
+    pub detach_policy: SessionDetachPolicy,
+    /// Optional idle TTL for runtimes cold-loaded via `load_or_get` with zero
+    /// subscribers (for example `task/list`, `model/list`, or `ext/*`).
+    pub idle_runtime_ttl: Option<Duration>,
 }
 
 impl ServerConfig {
@@ -124,7 +130,21 @@ impl ServerConfig {
             method_gates: std::collections::BTreeMap::new(),
             ownership: Arc::new(SessionOwnershipRegistry::new()),
             interaction_timeout: None,
+            detach_policy: SessionDetachPolicy::default(),
+            idle_runtime_ttl: Some(DEFAULT_IDLE_RUNTIME_TTL),
         }
+    }
+
+    /// Sets the policy governing runtime lifetime when its last subscriber disconnects.
+    pub fn with_detach_policy(mut self, policy: SessionDetachPolicy) -> Self {
+        self.detach_policy = policy;
+        self
+    }
+
+    /// Sets the idle reclamation TTL for cold-loaded unsubscribed runtimes.
+    pub fn with_idle_runtime_ttl(mut self, ttl: Option<Duration>) -> Self {
+        self.idle_runtime_ttl = ttl;
+        self
     }
 
     /// Shares a server-level [`SessionOwnershipRegistry`] across connections.
@@ -676,65 +696,29 @@ async fn shutdown(state: &Arc<ConnectionState>) {
     let mut runtimes: Vec<Arc<SessionRuntime>> = Vec::new();
     for (session_id, sub_id) in subscribed {
         let remaining = state.ownership.remove_subscriber(&session_id, sub_id);
-        if remaining == 0
-            && let Some(runtime) = state.ownership.remove(&session_id).await
-        {
-            runtimes.push(runtime);
-        } else if remaining > 0 {
+        if remaining == 0 {
+            match state.config.detach_policy {
+                SessionDetachPolicy::Immediate => {
+                    if let Some(runtime) = state.ownership.remove(&session_id).await {
+                        runtimes.push(runtime);
+                    }
+                }
+                SessionDetachPolicy::GracePeriod(duration) => {
+                    state
+                        .ownership
+                        .schedule_grace_teardown(&session_id, duration);
+                }
+                SessionDetachPolicy::KeepAlive => {}
+            }
+        } else {
             state
                 .ownership
                 .sync_runtime_ui_capabilities(&session_id)
                 .await;
         }
     }
-    let mut tasks = Vec::new();
-    for runtime in &runtimes {
-        {
-            let mut runtime_state = runtime.shared.state.lock().await;
-            runtime_state.follow_ups.clear();
-            runtime_state.clear_tracked_follow_ups();
-            if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
-                compact_cancel.cancel();
-            }
-            if let Some(active) = runtime_state.active.as_mut() {
-                active.cancel.cancel();
-                active.accepting_steer = false;
-                if let Some(task) = active.task.take() {
-                    tasks.push(task);
-                }
-            }
-            runtime.shared.sync_user_input_pending(&runtime_state);
-        }
-        if let Some(ui) = &runtime.extension_ui {
-            ui.close_session(&runtime.shared.session_id, "connection_closed")
-                .await;
-        }
-        let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
-    }
     state.extension_ui.close_all("connection_closed").await;
-    // Await (bounded) or abort in-flight turn tasks so no background work
-    // outlives the connection and keeps mutating storage after serve returns.
-    for mut task in tasks {
-        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut task)
-            .await
-            .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
-    }
-    let mut background = Vec::new();
-    for runtime in runtimes {
-        runtime.shared.mark_deleted();
-        runtime.shared.close_journal();
-        if let Ok(mut tasks) = runtime.background_tasks.lock() {
-            background.append(&mut tasks);
-        }
-    }
-    for task in background {
-        task.abort();
-        let _ = task.await;
-    }
+    crate::ownership_timers::teardown_runtimes(runtimes).await;
 }
 
 fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
