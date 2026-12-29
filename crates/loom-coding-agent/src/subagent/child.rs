@@ -579,6 +579,8 @@ impl SubagentHost {
         self.register_child_wake_callback(child_session_id);
         let (middlewares, model_handles) = child_runtime_middlewares(
             &context,
+            child_session_id,
+            Some(system_prompt.render()),
             scoped_blob_store,
             effective_context_budget,
             Some(child_skill_cache),
@@ -597,6 +599,7 @@ impl SubagentHost {
             &child_params,
             &child_compaction_cfg,
         );
+        model_handles.set_projector(Arc::clone(&request_wiring.projector));
         let child_rewrite_gate_hooks = child_hooks.clone();
         child_hooks.add_with_registration(
             request_wiring.request_hook,

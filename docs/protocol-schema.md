@@ -45,10 +45,11 @@ handshake and capabilities (`InitializeParams`, `InitializeCapabilities`,
 `ClientUiCapabilities`, `WorkspaceInfo`), snapshots and session info
 (`SessionLoadResult`, `SessionSubscribeResult`, `Snapshot`, `SnapshotMessage`,
 `ActiveTurn`, `SessionInfo` including optional `last_error: FailureRecord`,
-`SessionUsageSummary`, `ThemeDescriptor`, `Usage`, `ContextUsage`),
+`SessionUsageSummary`, `ThemeDescriptor`, `Usage`, `ContextUsage` — `prompt_tokens`/`context_window` plus optional `u64` fields `cache_read_input_tokens`, `cache_creation_input_tokens`, `session_cache_read_tokens`, `session_prompt_tokens`, `prev_prompt_tokens`, `missed_cache_tokens`, and `session_missed_cache_tokens`),
 transcript and events (`Message`, `Role`, `ContentBlock::ToolResult` with
 optional `synthetic` and `failure: ToolFailure`, `MessageDelta`, `ToolUpdate`,
-`TruncatedOutput`, `SessionEvent`,
+`TruncatedOutput`, `SessionEvent` including durable `ContextEpochSwitched` and
+`CacheMissDiagnostic`,
 `SessionEventParams`, reason/trigger/outcome enums, `StopReason`,
 `CompactionTrigger`, `CompactionOutcome`, `RetryOutcome`,
 `InteractionResolution`), extension state

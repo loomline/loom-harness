@@ -1,6 +1,6 @@
 use loom_core::{
-    CancellationToken, ContentBlock, MediaKind, MediaSource, Message, ModelParams, ModelRequest,
-    Role,
+    CancellationToken, ContentBlock, ContextTrust, MediaKind, MediaSource, Message,
+    MessageProvenance, ModelParams, ModelRequest, Role,
 };
 use loom_providers::{
     OpenAiChatCompat, build_openai_chat_request, build_openai_chat_request_with_compat,
@@ -111,10 +111,17 @@ fn assistant_after_tool_result_inserts_separator_across_s2_to_s3_boundary_only_w
         ..OpenAiChatCompat::openai_default()
     };
 
-    // 1a. Text-only S3 with `supports_developer_role = true` emits `developer`
-    //     without inserting a synthetic assistant separator.
+    // 1a. Trusted text-only S3 with `supports_developer_role = true` emits
+    //     `developer` without inserting a synthetic assistant separator.
     let mut with_s3 = request(s2.clone());
-    with_s3.ephemeral_tail = vec![Message::user("[s3] active goal")];
+    with_s3.ephemeral_tail =
+        vec![
+            Message::user("[s3] active goal").with_provenance(MessageProvenance {
+                source: "runtime:goal".into(),
+                trust: ContextTrust::Trusted,
+                kind: "reminder".into(),
+            }),
+        ];
     let body_dev = build_openai_chat_request_with_compat(&with_s3, &compat_dev_enabled).unwrap();
     let roles_dev: Vec<&str> = body_dev["messages"]
         .as_array()
@@ -125,14 +132,68 @@ fn assistant_after_tool_result_inserts_separator_across_s2_to_s3_boundary_only_w
     assert_eq!(
         roles_dev,
         vec!["user", "assistant", "tool", "developer"],
-        "developer-role S3 must not insert synthetic assistant separator: {body_dev}"
+        "trusted developer-role S3 must not insert synthetic assistant separator: {body_dev}"
     );
     assert_eq!(
         body_dev["messages"][3]["content"],
         json!("[s3] active goal")
     );
 
-    // 1b. Text-only S3 with `supports_developer_role = false` falls back to
+    // 1b. Untrusted text-only S3 with `supports_developer_role = true` falls
+    //     back to `user` and inserts the assistant separator after `tool`.
+    let mut untrusted_s3 = request(s2.clone());
+    untrusted_s3.ephemeral_tail =
+        vec![
+            Message::user("[s3] untrusted note").with_provenance(MessageProvenance {
+                source: "ext:memory".into(),
+                trust: ContextTrust::Untrusted,
+                kind: "retrieval".into(),
+            }),
+        ];
+    let body_untrusted =
+        build_openai_chat_request_with_compat(&untrusted_s3, &compat_dev_enabled).unwrap();
+    let roles_untrusted: Vec<&str> = body_untrusted["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|msg| msg["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles_untrusted,
+        vec!["user", "assistant", "tool", "assistant", "user"],
+        "untrusted S3 must fall back to user with assistant separator: {body_untrusted}"
+    );
+    assert_eq!(body_untrusted["messages"][3]["content"], json!(""));
+    assert_eq!(
+        body_untrusted["messages"][4]["content"],
+        json!("[s3] untrusted note")
+    );
+
+    // 1c. Unattributed (provenance: None) text-only S3 with
+    //     `supports_developer_role = true` fails closed to `user` with the
+    //     assistant separator after `tool`.
+    let mut unattributed_s3 = request(s2.clone());
+    unattributed_s3.ephemeral_tail = vec![Message::user("[s3] unattributed note")];
+    let body_unattributed =
+        build_openai_chat_request_with_compat(&unattributed_s3, &compat_dev_enabled).unwrap();
+    let roles_unattributed: Vec<&str> = body_unattributed["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|msg| msg["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles_unattributed,
+        vec!["user", "assistant", "tool", "assistant", "user"],
+        "unattributed S3 must fall back to user with assistant separator: {body_unattributed}"
+    );
+    assert_eq!(body_unattributed["messages"][3]["content"], json!(""));
+    assert_eq!(
+        body_unattributed["messages"][4]["content"],
+        json!("[s3] unattributed note")
+    );
+
+    // 1d. Text-only S3 with `supports_developer_role = false` falls back to
     //     `user` and inserts the assistant separator after `tool`.
     let body = build_openai_chat_request_with_compat(&with_s3, &compat_user_fallback).unwrap();
     let roles: Vec<&str> = body["messages"]
@@ -149,7 +210,7 @@ fn assistant_after_tool_result_inserts_separator_across_s2_to_s3_boundary_only_w
     assert_eq!(body["messages"][3]["content"], json!(""));
     assert_eq!(body["messages"][4]["content"], json!("[s3] active goal"));
 
-    // 1c. Media-bearing S3 with `supports_developer_role = true` falls back to
+    // 1e. Media-bearing S3 with `supports_developer_role = true` falls back to
     //     `user` and inserts the assistant separator after `tool`.
     let mut media_s3 = request(s2.clone());
     media_s3.ephemeral_tail = vec![Message::new(

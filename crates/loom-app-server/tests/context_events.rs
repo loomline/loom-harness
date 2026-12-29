@@ -238,3 +238,94 @@ async fn app_server_journals_context_epoch_switched_and_enriches_context_usage()
     drop(client);
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn flush_context_events_preserves_order_when_racing_with_backend_flush() {
+    use loom_app_server::runtime::RuntimeShared;
+    use loom_app_server::server::Outbound;
+    use tokio::sync::Notify;
+
+    let tmp = TempDir::new().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(tmp.path().join("sessions")));
+    let session = store.create().unwrap();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(64);
+    let shared = Arc::new(RuntimeShared::new(
+        session.id.clone(),
+        Arc::clone(&store),
+        out_tx,
+        64,
+    ));
+
+    let backend_events = Arc::new(Mutex::new(Vec::<SessionEvent>::new()));
+    let drain_events = Arc::clone(&backend_events);
+    let first_drain_entered = Arc::new(Notify::new());
+    let drain_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let entered_clone = Arc::clone(&first_drain_entered);
+    let calls_clone = Arc::clone(&drain_calls);
+    shared.set_context_event_drainer(Some(Arc::new(move || {
+        let call = calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let drained = std::mem::take(&mut *drain_events.lock().unwrap());
+        if call == 0 {
+            entered_clone.notify_one();
+            // Brief window so a racing `flush_backend_updates_locked`-style
+            // task interleaves ahead of epoch 1 if `self.state` is not held
+            // across drain + emit.
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(40) {
+                std::hint::spin_loop();
+            }
+        }
+        drained
+    })));
+
+    let epoch_event = |epoch_id: u64| SessionEvent::ContextEpochSwitched {
+        epoch_id,
+        reason: "microcompact".into(),
+        tokens_before_est: 100,
+        tokens_after_est: 50,
+        saved_tokens_est: 50,
+        compacted_batches: 1,
+        omitted_media_delta: 0,
+        invalidated_prefix_tokens_est: 20,
+    };
+
+    backend_events.lock().unwrap().push(epoch_event(1));
+    let shared_flush = Arc::clone(&shared);
+    let flush_task = tokio::spawn(async move {
+        shared_flush.flush_context_events().await;
+    });
+
+    first_drain_entered.notified().await;
+    // Mirror `flush_backend_updates_locked`: acquire `state`, drain, emit_locked.
+    backend_events.lock().unwrap().push(epoch_event(2));
+    let mut state = shared.state.lock().await;
+    if let Some(drainer) = shared.context_event_drainer() {
+        for event in drainer() {
+            shared.emit_locked(&mut state, event).await;
+        }
+    }
+    drop(state);
+
+    flush_task.await.unwrap();
+
+    let mut observed = Vec::new();
+    while let Ok(msg) = out_rx.try_recv() {
+        if let Outbound::Notification(notification) = msg
+            && let Some(event) = notification
+                .params
+                .as_ref()
+                .and_then(|p| p.get("event"))
+                .cloned()
+            && let Ok(SessionEvent::ContextEpochSwitched { epoch_id, .. }) =
+                serde_json::from_value::<SessionEvent>(event)
+        {
+            observed.push(epoch_id);
+        }
+    }
+    assert_eq!(
+        observed,
+        vec![1, 2],
+        "flush_context_events must hold state lock across drain and emit to preserve seq order"
+    );
+}

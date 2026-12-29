@@ -875,25 +875,48 @@ impl RuntimeSession {
             }
         }
 
-        let (prompt, sections, tools) = match self.prompt_capture.snapshot() {
+        let final_reason =
+            end_reason.ok_or_else(|| LoomError::session("agent stream ended without agent_end"))?;
+        let captured = self.prompt_capture.snapshot();
+        let provider_accepted = captured
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.tools.is_some());
+        let skip_fallback_snapshot = final_reason == AgentEndReason::Cancelled
+            && !provider_accepted
+            && loom_session::latest_prompt_snapshot(&store.load(&session_id)?)?.is_none();
+        #[cfg_attr(not(feature = "extensions"), allow(unused_variables))]
+        let prompt = match captured {
             Some(captured) => {
                 let tools = captured.tools.unwrap_or_else(|| {
                     tool_names_from_definitions(&self.toolkit.active_definitions())
                 });
-                (captured.prompt, captured.sections, tools)
+                if !skip_fallback_snapshot {
+                    record_prompt_snapshot(
+                        store.as_ref(),
+                        &session_id,
+                        &captured.prompt,
+                        &captured.sections,
+                        &tools,
+                    )?;
+                }
+                captured.prompt
             }
             None => {
-                let definitions = self.toolkit.active_definitions();
-                (
-                    self.system_prompt.render(),
-                    self.system_prompt.sections.clone(),
-                    tool_names_from_definitions(&definitions),
-                )
+                let prompt = self.system_prompt.render();
+                if !skip_fallback_snapshot {
+                    let definitions = self.toolkit.active_definitions();
+                    let tools = tool_names_from_definitions(&definitions);
+                    record_prompt_snapshot(
+                        store.as_ref(),
+                        &session_id,
+                        &prompt,
+                        &self.system_prompt.sections,
+                        &tools,
+                    )?;
+                }
+                prompt
             }
         };
-        record_prompt_snapshot(store.as_ref(), &session_id, &prompt, &sections, &tools)?;
-        let final_reason =
-            end_reason.ok_or_else(|| LoomError::session("agent stream ended without agent_end"))?;
         let (invocation_error, invocation_error_source) = if matches!(
             final_reason,
             AgentEndReason::Error | AgentEndReason::Cancelled

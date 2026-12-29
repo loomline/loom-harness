@@ -20,6 +20,7 @@ pub(crate) fn coding_config_from_runtime(base: &Config, runtime: &RuntimeConfig)
         params: runtime.params.clone(),
         thinking: runtime.thinking.clone(),
         prompt_cache: runtime.prompt_cache,
+        cache_retention: runtime.cache_retention,
         models: runtime.models.clone(),
         providers: runtime.providers.clone(),
         compaction: runtime.compaction.clone(),

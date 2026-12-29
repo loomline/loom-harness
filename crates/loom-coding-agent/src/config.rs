@@ -84,6 +84,9 @@ pub struct Config {
     /// Opt into provider prompt caching when the catalog does not declare it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<bool>,
+    /// Explicit provider prompt-cache retention policy (`none`, `short`, `long`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_retention: Option<loom_providers::CacheRetention>,
     #[serde(default)]
     pub models: BTreeMap<String, ModelOverride>,
     /// Named provider backends; each provider's models join the catalog under
@@ -320,7 +323,7 @@ impl Config {
             params: self.params.clone(),
             thinking: self.thinking.clone(),
             prompt_cache: self.prompt_cache,
-            cache_retention: None,
+            cache_retention: self.cache_retention,
             models: self.models.clone(),
             providers: self.providers.clone(),
             compaction: self.compaction.clone(),
@@ -377,6 +380,7 @@ impl Config {
             params: merged.params,
             thinking: merged.thinking,
             prompt_cache: merged.prompt_cache,
+            cache_retention: merged.cache_retention,
             models: merged.models,
             providers: merged.providers,
             compaction: merged.compaction,

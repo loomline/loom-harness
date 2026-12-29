@@ -1378,6 +1378,8 @@ Every session event is one notification:
 | `themes_changed` | optional `themes` (`Vec<ThemeDescriptor>`) | Transient notification emitted when the session's available UI themes change (never persisted or replayed) |
 | `ui_prompt_state_changed` | `active_count`, `depth`, `waiting_for_input` | Transient notification carrying the authoritative active extension UI prompt wait state (never persisted or replayed) |
 | `subsession_updated` | `descriptor` | Lifecycle update for one tracked child `SubsessionDescriptor` |
+| `context_epoch_switched` | `epoch_id` (`u64`), `reason` (`String`), `tokens_before_est` (`usize`), `tokens_after_est` (`usize`), `saved_tokens_est` (`usize`), `compacted_batches` (`usize`), `omitted_media_delta` (`i64`), `invalidated_prefix_tokens_est` (`usize`) | Durable observability event emitted when request projection switches to a new non-initial context epoch (e.g. microcompact, system prompt change, tool schema change, or prefix divergence) |
+| `cache_miss_diagnostic` | `context_epoch` (`u64`), `missed_tokens` (`u64`), `prev_prompt_tokens` (`u64`), `curr_prompt_tokens` (`u64`), `cache_read_tokens` (`u64`), optional `epoch_switch_reason` (`Option<String>`), optional `idle_gap_secs` (`Option<u64>`), `model_changed` (`bool`, default `false`) | Durable diagnostic event emitted when a main model call misses at least the diagnostic threshold of previously cached prompt tokens |
 | `custom` | optional `data` | Opaque host-defined event payload |
 
 `message_delta.delta` is block-indexed:
@@ -1534,12 +1536,16 @@ not leak into the next turn.
 - `ui_render_descriptors` entries may carry optional `slots: UiRenderSlots {
   header?, summary?, body?, detail? }` overrides merged over default frontend
   renderer chrome.
-- `context` (`ContextUsage`: `prompt_tokens`, `context_window`) reports the
-  latest context-window usage from the backend's latest usage record. It
-  appears in `info.context` and on `message_end` (assistant), `turn_end`, and
-  successful manual `compaction_end` events when both usage and window are
-  known; the runtime also updates `info.context` from those events. It is
-  distinct from the snapshot `usage` lifetime totals below.
+- `context` (`ContextUsage`: `prompt_tokens`, `context_window`, plus optional
+  `cache_read_input_tokens`, `cache_creation_input_tokens`,
+  `session_cache_read_tokens`, `session_prompt_tokens`, `prev_prompt_tokens`,
+  `missed_cache_tokens`, and `session_missed_cache_tokens` — all `Option<u64>`,
+  omitted when `None`) reports the latest context-window and prompt-cache usage
+  from the backend's latest usage record. It appears in `info.context` and on
+  `message_end` (assistant), `turn_end`, and successful manual `compaction_end`
+  events when both usage and window are known; the runtime also updates
+  `info.context` from those events. It is distinct from the snapshot `usage`
+  lifetime totals below.
 - `usage` is the backend's session usage summary when available:
   aggregate input/output/cache-read/cache-creation tokens across the session's
   current branch, plus `cost_usd` when the backend can price them (the coding

@@ -61,6 +61,10 @@ pub(crate) struct ChildModelHandles {
     pub(crate) provider_name: Arc<RwLock<String>>,
     pub(crate) rewrite_state: Arc<RwLock<loom_runtime::LiveModelRewriteState>>,
     pub(crate) context_budget: Option<usize>,
+    pub(crate) projector: Arc<RwLock<Option<Arc<loom_runtime::RuntimeRequestProjector>>>>,
+    pub(crate) system_prompt: Option<String>,
+    pub(crate) toolkit: loom_core::Toolkit,
+    pub(crate) budget: Option<Arc<loom_subagent::RolloutBudget>>,
 }
 
 pub(crate) fn build_child_model_catalog(
@@ -91,6 +95,10 @@ pub(crate) fn build_child_model_catalog(
 impl ChildModelHandles {
     pub(crate) fn rewrite_state(&self) -> Arc<RwLock<loom_runtime::LiveModelRewriteState>> {
         Arc::clone(&self.rewrite_state)
+    }
+
+    pub(crate) fn set_projector(&self, projector: Arc<loom_runtime::RuntimeRequestProjector>) {
+        *self.projector.write().unwrap_or_else(|e| e.into_inner()) = Some(projector);
     }
 
     pub(crate) fn apply_model_change(
@@ -149,19 +157,20 @@ impl ChildModelHandles {
         let mut next_runtime_config = runtime;
         next_runtime_config.model = Some(model.to_string());
         next_runtime_config.provider = Some(effective_provider.clone());
+        let next_resolved = config::ResolvedModel {
+            model: model.to_string(),
+            provider: effective_provider.clone(),
+            base_url: None,
+            params: next_params.clone(),
+            info: model_info.clone(),
+        };
         *self
             .rewrite_state
             .write()
             .unwrap_or_else(|e| e.into_inner()) = loom_runtime::LiveModelRewriteState {
-            config: next_runtime_config,
+            config: next_runtime_config.clone(),
             catalog,
-            resolved: config::ResolvedModel {
-                model: model.to_string(),
-                provider: effective_provider,
-                base_url: None,
-                params: next_params,
-                info: model_info.clone(),
-            },
+            resolved: next_resolved.clone(),
         };
         *self
             .media_capabilities
@@ -173,26 +182,57 @@ impl ChildModelHandles {
             &mut next_compaction,
             self.context_budget,
         );
+        if let Some(projector) = self
+            .projector
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            projector.clear_epoch_anchor();
+            let mut budget = next_compaction.context_budget();
+            if let Some(max_tokens) = next_params.max_tokens {
+                budget = budget.with_max_output_tokens(Some(max_tokens as usize));
+            }
+            let input_limit = budget.input_limit();
+            let soft_limit = budget.soft_limit();
+            projector.set_input_limit_tokens((input_limit > 0).then_some(input_limit));
+            projector.set_soft_limit_tokens((soft_limit > 0).then_some(soft_limit));
+        }
         *self
             .compaction_config
             .write()
             .unwrap_or_else(|e| e.into_inner()) = next_compaction;
         if let Some((provider, params)) = target_provider {
             let retry_config = self.config.retry.resolved();
+            let resolved = config::ResolvedModel {
+                model: model.to_string(),
+                provider: effective_provider,
+                base_url: None,
+                params: params.clone(),
+                info: model_info,
+            };
+            let prompt_cache_key =
+                loom_runtime::effective_prompt_cache(&next_runtime_config, &resolved)
+                    .then(|| loom_runtime::deterministic_session_cache_key(child_session_id));
+            let cache_prefix = loom_runtime::SummarizerCachePrefix {
+                tools: self.toolkit.active_definitions(),
+                system: self.system_prompt.clone(),
+                prompt_cache_key,
+            };
             let new_summarizer: Arc<dyn Summarizer> = match &self.services {
-                Some(services) => {
-                    let resolved = config::ResolvedModel {
-                        model: model.to_string(),
-                        provider: provider_name,
-                        base_url: None,
-                        params,
-                        info: model_info,
-                    };
-                    services.summarizer(provider, &resolved, None, None, Some(retry_config))
-                }
+                Some(services) => services.summarizer_with_cache_prefix(
+                    provider,
+                    &resolved,
+                    self.budget.clone(),
+                    None,
+                    Some(retry_config),
+                    Some(cache_prefix),
+                ),
                 None => Arc::new(
                     crate::compaction::ProviderSummarizer::new(provider, model.to_string(), params)
-                        .with_retry(retry_config),
+                        .with_budget(self.budget.clone())
+                        .with_retry(retry_config)
+                        .with_cache_prefix(cache_prefix),
                 ),
             };
             *self.summarizer.write().unwrap_or_else(|e| e.into_inner()) = new_summarizer;
@@ -635,6 +675,7 @@ impl SubagentHost {
         compaction_config: Arc<RwLock<CompactionConfig>>,
         summarizer: Arc<RwLock<Arc<dyn Summarizer>>>,
         context_budget: Option<usize>,
+        system_prompt: Option<String>,
     ) -> ChildModelHandles {
         let catalog = build_child_model_catalog(
             &context.config,
@@ -673,6 +714,10 @@ impl SubagentHost {
             provider_name: Arc::new(RwLock::new(context.provider_name.clone())),
             rewrite_state,
             context_budget,
+            projector: Arc::new(RwLock::new(None)),
+            system_prompt,
+            toolkit: context.toolkit.clone(),
+            budget: context.budget.clone(),
         }
     }
 }

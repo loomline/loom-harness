@@ -716,8 +716,146 @@ async fn summarizer_warm_cache_prefix_preserves_tools_system_key_and_skips_cache
         Some(cache_key.as_str())
     );
     assert!(request.skip_cache_write);
-    let body = join_text(&request.messages[0]);
-    assert!(body.contains("visible answer"), "{body}");
-    assert!(body.contains("summarize conversations"), "{body}");
-    assert!(!body.contains("SECRET_REASONING_TRACE"), "{body}");
+    assert_eq!(request.messages.len(), 3);
+    assert_eq!(request.params.tool_choice, Some(ToolChoice::None));
+    assert_eq!(join_text(&request.messages[0]), "question");
+    assert_eq!(join_text(&request.messages[1]), "visible answer");
+    assert!(
+        !request.messages[1]
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Thinking { .. })),
+        "thinking blocks must be stripped from warm-cache prefix"
+    );
+    let instruction = join_text(&request.messages[2]);
+    assert!(
+        instruction.contains("summarize conversations"),
+        "{instruction}"
+    );
+    assert!(
+        instruction.contains("Do not call any tools"),
+        "{instruction}"
+    );
+}
+
+#[tokio::test]
+async fn summarizer_warm_prefix_anchors_anthropic_cache_breakpoint_before_instruction() {
+    use loom_core::ToolDefinition;
+    use loom_providers::{CacheRetention, build_anthropic_messages_request_with_retention};
+    use loom_runtime::SummarizerCachePrefix;
+
+    let provider = response_provider(
+        vec![ContentBlock::text("warm summary")],
+        Some(StopReason::EndTurn),
+        None,
+    );
+    let tools = vec![ToolDefinition {
+        name: "search".to_string(),
+        description: "search docs".to_string(),
+        parameters: json!({"type": "object"}),
+    }];
+    let live_system = "LIVE SYSTEM PROMPT PREFIX".to_string();
+    let summarizer = ProviderSummarizer::new(
+        provider.clone(),
+        "claude-sonnet-4-5",
+        ModelParams::default(),
+    )
+    .with_cache_prefix(SummarizerCachePrefix {
+        tools: tools.clone(),
+        system: Some(live_system.clone()),
+        prompt_cache_key: Some("session-abc".to_string()),
+    });
+
+    let messages = vec![
+        Message::user("find the bug"),
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                thinking: "INTERNAL_THOUGHT".to_string(),
+                signature: Some("sig".to_string()),
+            },
+            ContentBlock::text("calling search"),
+            ContentBlock::tool_call("call_1", "search", json!({"q": "bug"})),
+        ]),
+        Message::tool_results(vec![ContentBlock::tool_result(
+            "call_1",
+            Some("search".to_string()),
+            vec![ContentBlock::text("found in lib.rs:10")],
+            false,
+        )]),
+        Message::assistant_text("I see the bug in lib.rs:10."),
+    ];
+    let summary = summarizer.summarize(&messages).await.unwrap();
+    assert_eq!(summary, "warm summary");
+
+    let captured = &provider.requests()[0];
+    assert_eq!(captured.messages.len(), 5);
+    assert!(captured.skip_cache_write);
+    assert_eq!(captured.system.as_deref(), Some(live_system.as_str()));
+    assert_eq!(captured.tools, tools);
+
+    let body =
+        build_anthropic_messages_request_with_retention(captured, CacheRetention::Short, None)
+            .expect("valid anthropic request");
+
+    let wire_msgs = body["messages"].as_array().expect("messages array");
+    assert_eq!(wire_msgs.len(), 5);
+    assert!(
+        !wire_msgs[1]["content"]
+            .to_string()
+            .contains("INTERNAL_THOUGHT"),
+        "thinking block must not appear in wire request"
+    );
+    assert!(
+        wire_msgs[2]["content"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .get("cache_control")
+            .is_some(),
+        "skip_cache_write must place cache_control on last user-role S2 conversation message (matching live cache anchor): {wire_msgs:#?}"
+    );
+    assert!(
+        wire_msgs[3]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|block| block.get("cache_control").is_none()),
+        "assistant message after warm cache anchor must NOT carry cache_control: {wire_msgs:#?}"
+    );
+    assert!(
+        wire_msgs[4]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|block| block.get("cache_control").is_none()),
+        "trailing summarization instruction must NOT carry cache_control: {wire_msgs:#?}"
+    );
+    assert_eq!(body["tool_choice"], json!({"type": "none"}));
+
+    // Invalid prefix (unclosed ToolCall) cleanly falls back to flattened single message.
+    let fallback_provider = response_provider(
+        vec![ContentBlock::text("fallback summary")],
+        Some(StopReason::EndTurn),
+        None,
+    );
+    let fallback = ProviderSummarizer::new(
+        fallback_provider.clone(),
+        "claude-sonnet-4-5",
+        ModelParams::default(),
+    )
+    .with_cache_prefix(SummarizerCachePrefix {
+        tools,
+        system: Some(live_system),
+        prompt_cache_key: None,
+    });
+    let unclosed = vec![
+        Message::user("hi"),
+        Message::assistant(vec![ContentBlock::tool_call("orphan", "search", json!({}))]),
+    ];
+    assert_eq!(
+        fallback.summarize(&unclosed).await.unwrap(),
+        "fallback summary"
+    );
+    assert_eq!(fallback_provider.requests()[0].messages.len(), 1);
 }

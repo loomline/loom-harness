@@ -404,11 +404,12 @@ fn count_cache_controls_in_value(value: &Value) -> usize {
 }
 
 fn count_total_cache_breakpoints(body: &Map<String, Value>) -> usize {
-    ["system", "tools", "messages"]
-        .into_iter()
-        .filter_map(|key| body.get(key))
-        .map(count_cache_controls_in_value)
-        .sum()
+    usize::from(body.contains_key("cache_control"))
+        + ["system", "tools", "messages"]
+            .into_iter()
+            .filter_map(|key| body.get(key))
+            .map(count_cache_controls_in_value)
+            .sum::<usize>()
 }
 
 fn strip_cache_controls_in_value(value: &mut Value, remaining: &mut usize) {
@@ -441,8 +442,9 @@ fn strip_cache_controls_in_value(value: &mut Value, remaining: &mut usize) {
 
 /// Ensure the final wire body (after `merge_extra`) never exceeds Anthropic's
 /// 4-breakpoint limit. Excess markers are stripped oldest-first from
-/// `messages`, then `tools`, then `system`, preserving `system`, `tools`, and
-/// the most recent message breakpoints whenever possible.
+/// `messages`, then `tools`, then `system`, then top-level `cache_control`,
+/// preserving `system`, `tools`, and the most recent message breakpoints
+/// whenever possible.
 fn enforce_max_cache_breakpoints(body: &mut Map<String, Value>) {
     let total = count_total_cache_breakpoints(body);
     if total <= MAX_CACHE_BREAKPOINTS {
@@ -457,6 +459,9 @@ fn enforce_max_cache_breakpoints(body: &mut Map<String, Value>) {
         if let Some(value) = body.get_mut(section) {
             strip_cache_controls_in_value(value, &mut remaining);
         }
+    }
+    if remaining > 0 && body.remove("cache_control").is_some() {
+        remaining -= 1;
     }
     tracing::warn!(
         total_breakpoints = total,

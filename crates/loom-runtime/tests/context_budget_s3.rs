@@ -97,6 +97,14 @@ fn prov(source: &str, kind: &str) -> MessageProvenance {
     }
 }
 
+fn trusted_prov(source: &str, kind: &str) -> MessageProvenance {
+    MessageProvenance {
+        source: source.to_string(),
+        trust: ContextTrust::Trusted,
+        kind: kind.to_string(),
+    }
+}
+
 fn text_of(msg: &Message) -> String {
     msg.content
         .iter()
@@ -449,12 +457,12 @@ async fn s3_budget_gate_enforces_five_step_hierarchy_and_records_context_report_
         .with_priority(ContextItem::PRIORITY_RETRIEVAL),
         ContextItem::new(
             vec![ContentBlock::text(tokens_text(1_400, 'p'))],
-            prov("host:plan", "plan_context"),
+            trusted_prov("host:plan", "plan_context"),
         )
         .with_priority(ContextItem::PRIORITY_PLAN),
         ContextItem::new(
             vec![ContentBlock::text(tokens_text(900, 'g'))],
-            prov("ext:goal", "goal_objective"),
+            trusted_prov("ext:goal", "goal_objective"),
         )
         .with_priority(ContextItem::PRIORITY_GOAL),
     ];
@@ -489,7 +497,7 @@ async fn s3_budget_gate_enforces_five_step_hierarchy_and_records_context_report_
     assert_eq!(
         text_of(&req.ephemeral_tail[1]),
         format!(
-            "[context-item source=\"ext:goal\" trust=\"untrusted\" kind=\"goal_objective\"]\n{}\n[/context-item]",
+            "[context-item source=\"ext:goal\" trust=\"trusted\" kind=\"goal_objective\"]\n{}\n[/context-item]",
             tokens_text(900, 'g')
         ),
         "goal_objective body must be preserved verbatim inside its provenance envelope"
@@ -497,7 +505,7 @@ async fn s3_budget_gate_enforces_five_step_hierarchy_and_records_context_report_
     let plan_text = text_of(&req.ephemeral_tail[0]);
     assert!(
         plan_text.starts_with(
-            "[context-item source=\"host:plan\" trust=\"untrusted\" kind=\"plan_context\"]\n"
+            "[context-item source=\"host:plan\" trust=\"trusted\" kind=\"plan_context\"]\n"
         ),
         "plan_context must carry its provenance header: {plan_text}"
     );
@@ -537,7 +545,7 @@ async fn s3_budget_gate_caps_retrieval_to_600_token_sub_budget() {
         .with_priority(ContextItem::PRIORITY_RETRIEVAL),
         ContextItem::new(
             vec![ContentBlock::text(tokens_text(200, 'g'))],
-            prov("ext:goal", "goal_objective"),
+            trusted_prov("ext:goal", "goal_objective"),
         )
         .with_priority(ContextItem::PRIORITY_GOAL),
     ];
@@ -562,7 +570,7 @@ async fn s3_budget_gate_caps_retrieval_to_600_token_sub_budget() {
     assert_eq!(
         text_of(&req.ephemeral_tail[1]),
         format!(
-            "[context-item source=\"ext:goal\" trust=\"untrusted\" kind=\"goal_objective\"]\n{}\n[/context-item]",
+            "[context-item source=\"ext:goal\" trust=\"trusted\" kind=\"goal_objective\"]\n{}\n[/context-item]",
             tokens_text(200, 'g')
         ),
         "goal stays intact inside provenance envelope"
@@ -915,12 +923,12 @@ async fn over_budget_plan_item_compresses_to_one_line_summary_preserving_trailin
     let items = vec![
         ContextItem::new(
             vec![ContentBlock::text(multiline_plan)],
-            prov("host:plan", "plan_context"),
+            trusted_prov("host:plan", "plan_context"),
         )
         .with_priority(ContextItem::PRIORITY_PLAN),
         ContextItem::new(
             vec![ContentBlock::text(tokens_text(1_600, 'g'))],
-            prov("ext:goal", "goal_objective"),
+            trusted_prov("ext:goal", "goal_objective"),
         )
         .with_priority(ContextItem::PRIORITY_GOAL),
     ];

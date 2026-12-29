@@ -129,25 +129,26 @@ fn formatted_s3_provenance_envelopes_render_identically_across_all_three_provide
     assert_eq!(cache_breakpoint_count(&anthropic), 3);
 
     // 2. OpenAI Chat Completions API (openai_default has supports_developer_role = true).
+    // Untrusted S3 must fail closed to `user`; only explicit Trusted S3 emits `developer`.
     let openai_chat = build_openai_chat_request(&req).unwrap();
     let chat_messages = openai_chat["messages"].as_array().unwrap();
-    // system + user + assistant(tool_call) + tool(result) + 2 S3 developer messages = 6.
+    // system + user + assistant(tool_call) + tool(result) + untrusted(user) + trusted(developer) = 6.
     assert_eq!(chat_messages.len(), 6, "{chat_messages:?}");
     assert_eq!(chat_messages[3]["role"], "tool");
     assert_eq!(chat_messages[3]["content"], "[package]\nname = \"demo\"");
-    assert_eq!(chat_messages[4]["role"], "developer");
+    assert_eq!(chat_messages[4]["role"], "user");
     assert_eq!(chat_messages[4]["content"], expected_untrusted);
     assert_eq!(chat_messages[5]["role"], "developer");
     assert_eq!(chat_messages[5]["content"], expected_trusted);
 
-    // 3. OpenAI Responses API.
+    // 3. OpenAI Responses API: untrusted S3 emits `user`; only Trusted S3 emits `developer`.
     let openai_responses = build_openai_responses_request(&req).unwrap();
     let input = openai_responses["input"].as_array().unwrap();
-    // user + function_call + function_call_output + 2 S3 developer messages = 5.
+    // user + function_call + function_call_output + untrusted(user) + trusted(developer) = 5.
     assert_eq!(input.len(), 5, "{input:?}");
     assert_eq!(input[2]["type"], "function_call_output");
     assert_eq!(input[2]["output"], "[package]\nname = \"demo\"");
-    assert_eq!(input[3]["role"], "developer");
+    assert_eq!(input[3]["role"], "user");
     assert_eq!(input[3]["content"][0]["text"], expected_untrusted);
     assert_eq!(input[4]["role"], "developer");
     assert_eq!(input[4]["content"][0]["text"], expected_trusted);
@@ -179,6 +180,24 @@ fn formatted_s3_provenance_envelopes_render_identically_across_all_three_provide
             && anthropic_s3_texts[1].contains("trust=\"trusted\"")
             && anthropic_s3_texts[1].contains("kind=\"loop_guard\"")
     );
+}
+
+#[test]
+fn unattributed_s3_ephemeral_tail_fails_closed_to_user_on_openai_providers() {
+    let req = request_with_s3_envelopes(
+        vec![Message::user("hello")],
+        vec![Message::user("unattributed s3 payload")],
+    );
+
+    let chat = build_openai_chat_request(&req).unwrap();
+    let chat_msgs = chat["messages"].as_array().unwrap();
+    assert_eq!(chat_msgs[2]["role"], "user");
+    assert_eq!(chat_msgs[2]["content"], "unattributed s3 payload");
+
+    let responses = build_openai_responses_request(&req).unwrap();
+    let input = responses["input"].as_array().unwrap();
+    assert_eq!(input[1]["role"], "user");
+    assert_eq!(input[1]["content"][0]["text"], "unattributed s3 payload");
 }
 
 #[test]

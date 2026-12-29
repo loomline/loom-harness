@@ -15,7 +15,7 @@ use loom_core::{
     ModelRequest, ProjectionInput, RequestProjector, Toolkit,
 };
 use loom_session::{
-    DEFAULT_MEDIA_HYSTERESIS_SLACK, EntryId, EntryKind, MicroCompactionConfig, SessionStore,
+    DEFAULT_MEDIA_HYSTERESIS_SLACK, MicroCompactionConfig, SessionStore,
     limit_context_media_with_hysteresis, microcompact_tool_batches_with_positions,
 };
 
@@ -29,7 +29,8 @@ use super::projector_commit::{
     PendingCallContext, ProjectionCommitMiddleware, StagedProjection, commit_staged_into_ledger,
 };
 use super::projector_overrides::{
-    align_message_entry_ids, apply_frozen_overrides, capture_microcompact_overrides,
+    SessionAnchors, align_message_entry_ids, apply_frozen_overrides,
+    capture_microcompact_overrides, inspect_session_anchors,
 };
 use super::projector_policy::{
     MicrocompactEvalInput, allow_microcompact_outcome, estimate_invalidated_cached_tokens,
@@ -48,13 +49,6 @@ pub type ClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 fn default_clock() -> ClockFn {
     Arc::new(Instant::now)
-}
-
-struct SessionAnchors {
-    leaf_id: Option<EntryId>,
-    path_ids: Vec<EntryId>,
-    latest_compaction_id: Option<EntryId>,
-    effective_entries: Vec<(Option<EntryId>, Message)>,
 }
 
 /// Reader callback supplying aggregate [`HookDispatchSummary`] counters.
@@ -526,10 +520,7 @@ impl RuntimeRequestProjector {
             )
         };
         *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
-        if matches!(
-            report.epoch_switch_reason,
-            Some(EpochSwitchReason::DurableCompaction | EpochSwitchReason::BranchSwitch)
-        ) {
+        if report.epoch_switch_reason == Some(EpochSwitchReason::DurableCompaction) {
             self.cache_tracker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -712,6 +703,14 @@ impl RuntimeRequestProjector {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset(reason);
+        if let Some(report) = self
+            .last_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            report.s3_estimated_tokens = 0;
+        }
     }
 
     /// Synchronize the ledger's tracked leaf id with the current session store
@@ -734,44 +733,7 @@ impl RuntimeRequestProjector {
     }
 
     fn inspect_session_anchors(&self) -> SessionAnchors {
-        let empty = || SessionAnchors {
-            leaf_id: None,
-            path_ids: Vec::new(),
-            latest_compaction_id: None,
-            effective_entries: Vec::new(),
-        };
-        let Some(store) = &self.store else {
-            return empty();
-        };
-        let session_id = self
-            .session_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let Ok(session) = store.load(&session_id) else {
-            return empty();
-        };
-        let Ok(path) = session.current_path() else {
-            return SessionAnchors {
-                leaf_id: session.leaf,
-                path_ids: Vec::new(),
-                latest_compaction_id: None,
-                effective_entries: Vec::new(),
-            };
-        };
-        let path_ids: Vec<EntryId> = path.iter().map(|entry| entry.id.clone()).collect();
-        let latest_compaction_id = path
-            .iter()
-            .rev()
-            .find(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
-            .map(|entry| entry.id.clone());
-        let effective_entries = session.project_entries().unwrap_or_default();
-        SessionAnchors {
-            leaf_id: session.leaf,
-            path_ids,
-            latest_compaction_id,
-            effective_entries,
-        }
+        inspect_session_anchors(self.store.as_deref(), &self.session_id)
     }
 }
 
@@ -786,12 +748,6 @@ impl RequestProjector for RuntimeRequestProjector {
         let max_images = self.max_context_images.load(Ordering::SeqCst);
         let media_slack = self.media_hysteresis_slack.load(Ordering::SeqCst);
         let s0_estimated_tokens = estimate_s0_tokens(input.system_prompt, input.tools);
-        let current_s3_tokens = self
-            .last_report
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map_or(0, |report| report.s3_estimated_tokens);
         let compactability_configured = self.tool_compactability_configured.load(Ordering::SeqCst);
         let compactability_map = self
             .tool_compactability
@@ -918,6 +874,15 @@ impl RequestProjector for RuntimeRequestProjector {
             }
         }
 
+        let current_s3_tokens = if epoch_switch_reason.is_some() {
+            0
+        } else {
+            self.last_report
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or(0, |report| report.s3_estimated_tokens)
+        };
         let tokens_before_mc_est =
             s0_estimated_tokens.saturating_add(estimate_messages_tokens(input.messages));
         let mut compacted_batches = 0usize;

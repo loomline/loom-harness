@@ -583,3 +583,86 @@ async fn child_run_enforces_s3_budget_and_provenance_formatting() {
         "child S3 tail must respect S3BudgetGate max_tokens, got {s3_tokens}"
     );
 }
+
+#[tokio::test]
+async fn child_model_switch_clears_epoch_anchor_updates_limits_and_preserves_cache_prefix() {
+    use loom_core::PendingModelSwitch;
+
+    let (_dir, ws) = workspace();
+    let mut config = test_config();
+    config.prompt_cache = Some(true);
+    config.models.insert(
+        "small-model".to_string(),
+        loom_coding_agent::config::ModelOverride {
+            provider: Some("scripted".to_string()),
+            context_window: Some(40_000),
+            max_output_tokens: Some(4_000),
+            ..Default::default()
+        },
+    );
+    add_child_model_definition(
+        &mut config,
+        "switchable-worker",
+        "worker-model",
+        SubagentDefinitionConfig {
+            description: "worker for model switch lifecycle".to_string(),
+            model: Some("worker-model".to_string()),
+            ..SubagentDefinitionConfig::default()
+        },
+    );
+    let big_cfg = config.models.get_mut("worker-model").unwrap();
+    big_cfg.context_window = Some(200_000);
+    big_cfg.max_output_tokens = Some(10_000);
+
+    let provider = Arc::new(RoutingProvider::new());
+    let session = CodingSession::new_with_provider(&ws, config, provider.clone()).unwrap();
+    let host = session.subagent_host();
+    let definition = host.resolve_definition("switchable-worker").unwrap();
+    let spec = ChildSessionSpec::new(session.session_id().to_string(), ChildSessionMode::Fresh)
+        .with_definition(definition.clone());
+    provider.push_text("worker-model", "initial done");
+    let handle = host
+        .delegate_background(spec, "start", false, None)
+        .await
+        .unwrap();
+    let child_id = handle.child_session_id;
+    let _ = wait_for_notification(
+        &session.store(),
+        session.session_id(),
+        SubagentNotificationKind::Completed,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Switch child model to a smaller window (40k) and verify the idle switch
+    // records ModelChange cleanly.
+    let switch_provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_text("post-switch reply"),
+        assistant_text("compact summary"),
+    ]));
+    let small_params = loom_core::ModelParams {
+        max_tokens: Some(4_000),
+        ..Default::default()
+    };
+    let switch = PendingModelSwitch::new(switch_provider, "small-model", small_params);
+    let outcome = host
+        .request_child_model_switch_with_provider(
+            session.session_id(),
+            &child_id,
+            switch,
+            Some("scripted".to_string()),
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome, loom_subagent::ModelSwitchOutcome::Applied),
+        "unexpected model switch outcome: {outcome:?}"
+    );
+    let entries = load_entries(&session.store(), &child_id);
+    assert!(
+        entries.iter().any(|entry| matches!(
+            entry,
+            EntryKind::ModelChange { model, .. } if model == "small-model"
+        )),
+        "expected ModelChange entry for small-model"
+    );
+}

@@ -313,6 +313,8 @@ pub(crate) fn apply_context_budget_ceiling(
 /// `context_budget`, child `SkillLoadCache`, and scoped blob store.
 pub(crate) fn child_runtime_middlewares(
     context: &SubagentContext,
+    child_session_id: &str,
+    system_prompt: Option<String>,
     scoped_blob_store: Arc<dyn BlobStore>,
     context_budget: Option<usize>,
     skill_load_cache: Option<Arc<dyn SkillLoadCache>>,
@@ -348,31 +350,29 @@ pub(crate) fn child_runtime_middlewares(
     apply_context_budget_ceiling(&mut initial_compaction, context_budget);
     let compaction_cfg = Arc::new(std::sync::RwLock::new(initial_compaction));
     let retry_config = context.config.retry.resolved();
+    let resolved = crate::config::ResolvedModel {
+        model: context.model.clone(),
+        provider: context.provider_name.clone(),
+        base_url: None,
+        params: context.params.clone(),
+        info: model_info.clone(),
+    };
+    let prompt_cache_key = loom_runtime::effective_prompt_cache(&runtime, &resolved)
+        .then(|| loom_runtime::deterministic_session_cache_key(child_session_id));
     let cache_prefix = loom_runtime::SummarizerCachePrefix {
         tools: context.toolkit.active_definitions(),
-        system: None,
-        prompt_cache_key: Some(loom_runtime::deterministic_session_cache_key(
-            &context.session_id,
-        )),
+        system: system_prompt.clone(),
+        prompt_cache_key,
     };
     let summarizer: Arc<dyn Summarizer> = match &context.services {
-        Some(services) => {
-            let resolved = crate::config::ResolvedModel {
-                model: context.model.clone(),
-                provider: context.provider_name.clone(),
-                base_url: None,
-                params: context.params.clone(),
-                info: model_info.clone(),
-            };
-            services.summarizer_with_cache_prefix(
-                context.provider.clone(),
-                &resolved,
-                context.budget.clone(),
-                None,
-                Some(retry_config),
-                Some(cache_prefix),
-            )
-        }
+        Some(services) => services.summarizer_with_cache_prefix(
+            context.provider.clone(),
+            &resolved,
+            context.budget.clone(),
+            None,
+            Some(retry_config),
+            Some(cache_prefix),
+        ),
         None => Arc::new(
             ProviderSummarizer::new(
                 context.provider.clone(),
@@ -391,6 +391,7 @@ pub(crate) fn child_runtime_middlewares(
         Arc::clone(&compaction_cfg),
         Arc::clone(&shared_summarizer),
         context_budget,
+        system_prompt,
     );
     let blob_store = scoped_blob_store;
     // Mirrors `session_build::runtime_middlewares` order with child-bound
@@ -517,6 +518,11 @@ pub(crate) fn child_request_wiring(
             .is_middleware("compaction"),
     );
     projector.set_staged_commit(true);
+    if let Ok(session) = context.store.load(child_session_id)
+        && let Ok(tracker) = loom_session::cache_miss_tracker(&session)
+    {
+        projector.seed_cache_tracker(tracker);
+    }
     let model_info = context
         .model_info
         .clone()
@@ -661,170 +667,5 @@ pub(crate) async fn forward_child_lifecycle(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use loom_core::{
-        Agent, AgentInput, CancellationToken, Hook, HookPoint, HookRegistration, HookRegistry,
-        Message, ModelEvent, PermissionMode, Toolkit,
-    };
-    use loom_session::{EntryKind, SessionStore};
-    use loom_testing::{MemoryBlobStore, MemorySessionStore, ScriptedProvider};
-
-    struct AuditClaimHook;
-
-    #[async_trait::async_trait]
-    impl Hook for AuditClaimHook {
-        async fn compact_summary(
-            &self,
-            _messages: &[Message],
-        ) -> Result<Option<String>, LoomError> {
-            Ok(Some("shared-child-summary".to_string()))
-        }
-    }
-
-    #[tokio::test]
-    async fn child_runtime_middlewares_shares_hook_registry_audit_with_child_agent() {
-        let dir = tempfile::tempdir().unwrap();
-        let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
-        let created = store.create().unwrap();
-        let child_id = created.id.clone();
-        for msg in [
-            Message::user("old child turn prompt ".repeat(20)),
-            Message::assistant_text("old child turn reply ".repeat(20)),
-            Message::user("recent child turn prompt"),
-            Message::assistant_text("recent child turn reply"),
-        ] {
-            store
-                .append(&child_id, EntryKind::Message { message: msg })
-                .unwrap();
-        }
-        let provider: Arc<dyn ModelProvider> =
-            Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
-                Message::assistant_text("child done"),
-            )]]));
-        let mut config = crate::config::Config {
-            model: Some("test-model".to_string()),
-            provider: Some("openai".to_string()),
-            compaction: Some(crate::config::CompactionSettings {
-                reserve_ratio: Some(0.0),
-                keep_turns: Some(1),
-                keep_recent_tokens: None,
-            }),
-            ..crate::config::Config::default()
-        };
-        config.models.insert(
-            "test-model".to_string(),
-            crate::config::ModelOverride {
-                provider: Some("openai".to_string()),
-                context_window: Some(64),
-                max_output_tokens: Some(32),
-                ..Default::default()
-            },
-        );
-        let context = SubagentContext {
-            workspace: dir.path().to_path_buf(),
-            services: None,
-            store: Arc::clone(&store),
-            provider: Arc::clone(&provider),
-            provider_name: "openai".to_string(),
-            model: "test-model".to_string(),
-            params: ModelParams::default(),
-            config,
-            session_id: child_id.clone(),
-            permission_snapshot: crate::permission::CodingPermissionSnapshot::new(
-                PermissionMode::BYPASS.into(),
-                Vec::new(),
-                crate::permission::PlanModeState::new(dir.path(), &child_id),
-            ),
-            resources_snapshot: loom_resources::ResourceSnapshotHandle::from_resource_set(
-                Arc::new(loom_resources::ResourceSet::default()),
-            ),
-            skills_config: loom_runtime::SkillsRuntimeConfig::default(),
-            skill_allowlist: None,
-            skill_tool_excluded: false,
-            toolkit: Toolkit::new(Vec::new(), Vec::new()),
-            hooks: HookRegistry::new(),
-            middlewares: Vec::new(),
-            context_hook: None,
-            provider_resolver: None,
-            notifications: None,
-            budget: None,
-            extension_definitions: Vec::new(),
-            model_info: None,
-            builtin_tool_names: std::collections::HashSet::new(),
-            extension_hooks: HookRegistry::new(),
-            extension_set: None,
-            mcp_servers_snapshot: None,
-            user_mcp_servers: None,
-            parent_prompt_sections: None,
-            resolved_rules: Vec::new(),
-        };
-
-        let child_hooks = HookRegistry::new();
-        let _sub = child_hooks.register(
-            Arc::new(AuditClaimHook),
-            HookRegistration::new("shared-child-hook"),
-        );
-        let (middlewares, _handles) = child_runtime_middlewares(
-            &context,
-            Arc::new(MemoryBlobStore::new()),
-            None,
-            None,
-            child_hooks.clone(),
-        );
-        let mut builder = Agent::builder(provider, "test-model".to_string())
-            .hooks(child_hooks.clone())
-            .permission_mode(PermissionMode::BYPASS.into());
-        for mw in middlewares {
-            builder = builder.middleware(mw);
-        }
-        let agent = builder.build();
-        let initial = store.load(&child_id).unwrap().project().unwrap();
-        let (mut stream, _steer) = agent
-            .start(
-                initial,
-                AgentInput::text("trigger child compact"),
-                CancellationToken::new(),
-            )
-            .unwrap();
-        while futures::StreamExt::next(&mut stream).await.is_some() {}
-
-        let summary = child_hooks.dispatch_summary();
-        assert!(
-            summary
-                .dispatches_by_point
-                .get(HookPoint::TurnStart.as_str())
-                .copied()
-                .unwrap_or(0)
-                >= 1,
-            "shared child HookRegistry must observe Agent turn.start: {summary:?}"
-        );
-        assert!(
-            summary
-                .dispatches_by_point
-                .get(HookPoint::CompactBefore.as_str())
-                .copied()
-                .unwrap_or(0)
-                >= 1,
-            "shared child HookRegistry must observe CompactionMiddleware compact.before: {summary:?}"
-        );
-        assert!(
-            summary
-                .dispatches_by_point
-                .get(HookPoint::CompactSummary.as_str())
-                .copied()
-                .unwrap_or(0)
-                >= 1,
-            "shared child HookRegistry must observe CodingCompactionHandler compact.summary: {summary:?}"
-        );
-        assert!(
-            summary
-                .dispatches_by_point
-                .get(HookPoint::CompactAfter.as_str())
-                .copied()
-                .unwrap_or(0)
-                >= 1,
-            "shared child HookRegistry must observe CompactionMiddleware compact.after: {summary:?}"
-        );
-    }
-}
+#[path = "derive_runtime_tests.rs"]
+mod tests;

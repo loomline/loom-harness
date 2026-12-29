@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::task::Poll;
@@ -321,22 +321,12 @@ fn plan_with_token_budget(
     if total_tokens <= keep_recent_tokens {
         return None;
     }
-    // Index ToolResult positions per call_id so a cut is never placed inside an
-    // unresolved `ToolCall -> ToolResult` span, while unclosed/abandoned calls
-    // with no matching later ToolResult do not freeze all subsequent cuts.
-    let mut result_indices: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (idx, (_, msg)) in effective.iter().enumerate() {
-        if msg.role == Role::Tool {
-            for block in &msg.content {
-                if let ContentBlock::ToolResult { tool_call_id, .. } = block {
-                    result_indices
-                        .entry(tool_call_id.as_str())
-                        .or_default()
-                        .push(idx);
-                }
-            }
-        }
-    }
+    // Bound each open `ToolCall -> ToolResult` span to the contiguous
+    // tool-response region immediately following the Assistant message (any
+    // `Role::Tool` or non-turn `Role::User` context). Stopping at the next
+    // real user turn or assistant message prevents an abandoned call from
+    // locking out cuts at a later reused call id, while recording the last
+    // matching result protects multi-result spans with interleaved context.
     let mut max_open_result_idx: Option<usize> = None;
     let mut valid_cuts: Vec<usize> = Vec::new();
     for (index, (entry_id, message)) in effective.iter().enumerate() {
@@ -349,12 +339,34 @@ fn plan_with_token_budget(
             valid_cuts.push(index);
         }
         if message.role == Role::Assistant {
-            for block in &message.content {
-                if let ContentBlock::ToolCall { id, .. } = block
-                    && let Some(positions) = result_indices.get(id.as_str())
-                    && let Some(&end) = positions.iter().find(|&&pos| pos > index)
-                {
-                    max_open_result_idx = Some(max_open_result_idx.map_or(end, |cur| cur.max(end)));
+            let call_ids: HashSet<&str> = message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolCall { id, .. } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if !call_ids.is_empty() {
+                for (pos, (pos_entry_id, pos_msg)) in effective.iter().enumerate().skip(index + 1) {
+                    if pos_msg.role == Role::Tool {
+                        let matches_call = pos_msg.content.iter().any(|block| match block {
+                            ContentBlock::ToolResult { tool_call_id, .. } => {
+                                call_ids.contains(tool_call_id.as_str())
+                            }
+                            _ => false,
+                        });
+                        if matches_call {
+                            max_open_result_idx =
+                                Some(max_open_result_idx.map_or(pos, |cur| cur.max(pos)));
+                        }
+                    } else if pos_msg.role == Role::User
+                        && is_non_turn_user_context(pos_entry_id.as_ref(), pos_msg, non_turn_ids)
+                    {
+                        continue;
+                    } else {
+                        break;
+                    }
                 }
             }
         }

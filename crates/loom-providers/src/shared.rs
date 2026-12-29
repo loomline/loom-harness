@@ -5,8 +5,8 @@ use std::time::Duration;
 use futures::future::Either;
 use futures::{Stream, StreamExt};
 use loom_core::{
-    CancellationToken, ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, Message, Role,
-    StopReason,
+    CancellationToken, ContentBlock, ContextTrust, ErrorKind, ErrorPhase, LoomError, MediaKind,
+    Message, Role, StopReason,
 };
 use serde_json::{Value, json};
 
@@ -418,6 +418,16 @@ pub(crate) fn join_text_blocks_iter<'a>(
         }
     }
     out
+}
+
+/// True only when an S3 ephemeral message carries explicit
+/// `ContextTrust::Trusted` provenance. Unattributed (`None`) and untrusted
+/// messages fail closed to `"user"`.
+pub(crate) fn is_trusted_ephemeral(message: &Message) -> bool {
+    message
+        .provenance
+        .as_ref()
+        .is_some_and(|p| p.trust == ContextTrust::Trusted)
 }
 
 /// True when an assistant message was produced by a different provider or

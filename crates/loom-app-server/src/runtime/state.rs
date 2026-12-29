@@ -270,8 +270,15 @@ impl super::RuntimeShared {
         let Some(drainer) = self.context_event_drainer() else {
             return;
         };
+        if self.is_deleted() || self.is_unsubscribed() {
+            return;
+        }
+        let mut state = self.state.lock().await;
+        if self.is_deleted() || self.is_unsubscribed() {
+            return;
+        }
         for event in drainer() {
-            self.emit(event).await;
+            self.emit_locked(&mut state, event).await;
         }
     }
 

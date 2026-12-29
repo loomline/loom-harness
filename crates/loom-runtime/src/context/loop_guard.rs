@@ -387,10 +387,11 @@ impl FailureLoopState {
         };
         let meta_aligned = ephemeral_tail_meta.len() == ephemeral_tail.len();
         let delivered = ephemeral_tail.iter().enumerate().any(|(idx, msg)| {
-            let prov_ok = msg
-                .provenance
-                .as_ref()
-                .is_some_and(|p| p.source == LOOP_GUARD_SOURCE && p.kind == LOOP_GUARD_KIND);
+            let prov_ok = msg.provenance.as_ref().is_some_and(|p| {
+                p.trust == ContextTrust::Trusted
+                    && p.source == LOOP_GUARD_SOURCE
+                    && p.kind == LOOP_GUARD_KIND
+            });
             if !prov_ok {
                 return false;
             }
@@ -398,7 +399,11 @@ impl FailureLoopState {
                 && !ephemeral_tail_meta[idx]
                     .provenance
                     .as_ref()
-                    .is_some_and(|p| p.source == LOOP_GUARD_SOURCE && p.kind == LOOP_GUARD_KIND)
+                    .is_some_and(|p| {
+                        p.trust == ContextTrust::Trusted
+                            && p.source == LOOP_GUARD_SOURCE
+                            && p.kind == LOOP_GUARD_KIND
+                    })
             {
                 return false;
             }

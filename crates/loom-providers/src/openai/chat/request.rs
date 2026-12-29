@@ -8,8 +8,8 @@ pub use super::compat::{MaxTokensField, OpenAiChatCompat};
 use crate::catalog::{ModelCapabilities, StructuredOutputSupport};
 use crate::params::{insert_openai_tool_choice, insert_stop_openai, insert_top_p, merge_extra};
 use crate::shared::{
-    ensure_json_object, join_text_blocks, join_text_blocks_iter, json_f32, media_kind_label,
-    outbound_blocks, reasoning_effort, text_of_block, unsupported_media,
+    ensure_json_object, is_trusted_ephemeral, join_text_blocks, join_text_blocks_iter, json_f32,
+    media_kind_label, outbound_blocks, reasoning_effort, text_of_block, unsupported_media,
 };
 use crate::spec::CacheRetention;
 
@@ -310,26 +310,6 @@ fn append_openai_ephemeral_tail(
     if input.is_empty() {
         return Ok(());
     }
-    if compat.supports_developer_role {
-        for message in input {
-            if message.role == Role::User && !has_media_block(&message.content) {
-                let content = openai_user_content(&message.content, compat.cache_control_format)?;
-                if !is_empty_openai_content(&content) {
-                    messages.push(json!({"role": "developer", "content": content}));
-                }
-            } else {
-                append_openai_messages(
-                    std::slice::from_ref(message),
-                    provider_name,
-                    model,
-                    compat,
-                    thinking_enabled,
-                    messages,
-                )?;
-            }
-        }
-        return Ok(());
-    }
 
     let mut pending_text_blocks: Vec<ContentBlock> = Vec::new();
     let flush_pending =
@@ -347,7 +327,14 @@ fn append_openai_ephemeral_tail(
         };
 
     for message in input {
-        if message.role == Role::User && !has_media_block(&message.content) {
+        let text_only_user = message.role == Role::User && !has_media_block(&message.content);
+        if text_only_user && compat.supports_developer_role && is_trusted_ephemeral(message) {
+            flush_pending(&mut pending_text_blocks, messages)?;
+            let content = openai_user_content(&message.content, compat.cache_control_format)?;
+            if !is_empty_openai_content(&content) {
+                messages.push(json!({"role": "developer", "content": content}));
+            }
+        } else if text_only_user {
             for block in &message.content {
                 if let Some(text) = text_of_block(block)
                     && !text.trim().is_empty()

@@ -317,3 +317,97 @@ async fn epoch_switch_event_and_cache_miss_diagnostic_emit_with_attribution() {
         Some(EpochSwitchReason::SystemPromptChanged)
     );
 }
+
+#[tokio::test]
+async fn unsummarized_switch_leaf_keeps_projector_and_session_cache_telemetry_aligned() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let config = loom_runtime::RuntimeConfig {
+        model: Some("gpt-4o-mini".to_string()),
+        provider: Some("openai".to_string()),
+        permission_mode: Some("bypass".to_string()),
+        ..Default::default()
+    };
+    let catalog = loom_providers::ModelCatalog::default();
+    let resolved = loom_runtime::resolve_model(
+        &config,
+        &catalog,
+        &loom_runtime::EnvKeys::new("", "", ""),
+        "gpt-4o-mini",
+        &|_| None,
+    )
+    .unwrap();
+
+    let u1 = Usage {
+        input_tokens: 10_000,
+        output_tokens: 20,
+        cache_read_input_tokens: Some(40_000),
+        cache_creation_input_tokens: Some(0),
+        ..Default::default()
+    };
+    let u2 = Usage {
+        input_tokens: 30_000,
+        output_tokens: 20,
+        cache_read_input_tokens: Some(10_000),
+        cache_creation_input_tokens: Some(0),
+        ..Default::default()
+    };
+    let u3 = Usage {
+        input_tokens: 20_000,
+        output_tokens: 20,
+        cache_read_input_tokens: Some(25_000),
+        cache_creation_input_tokens: Some(0),
+        ..Default::default()
+    };
+    let msg_with = |text: &str, usage: Usage| {
+        let mut msg = Message::assistant_text(text);
+        msg.usage = Some(usage);
+        msg
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(msg_with("branch a", u1))],
+        vec![ModelEvent::Message(msg_with("branch b", u2))],
+        vec![ModelEvent::Message(msg_with("branch c", u3))],
+    ]));
+    let mut session = loom_runtime::RuntimeSession::new(
+        loom_runtime::SessionPaths::new(dir.path(), ".loom").with_config_dir(dir.path()),
+        config,
+        resolved,
+        Some(provider),
+        loom_runtime::SessionOptions::new()
+            .with_session_store(Arc::clone(&store))
+            .without_extensions(),
+        loom_runtime::RuntimeHooks::new(),
+    )
+    .unwrap();
+
+    session
+        .run_turn("first", loom_core::CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    let leaf_after_first = store.load(session.session_id()).unwrap().leaf.unwrap();
+
+    session
+        .run_turn("second", loom_core::CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+
+    // Unsummarized switch_leaf back to leaf_after_first MUST preserve the
+    // Main usage baseline (50k) instead of resetting cache_tracker.
+    session.switch_leaf(&leaf_after_first, false).await.unwrap();
+    let mid_tel = session.request_projector().cache_telemetry();
+    assert_eq!(mid_tel.session_prompt_tokens, 50_000);
+    assert_eq!(mid_tel.session_cache_read_tokens, 40_000);
+    assert_eq!(mid_tel.prev_prompt_tokens, None);
+
+    session
+        .run_turn("third", loom_core::CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+
+    let proj_tel = session.request_projector().cache_telemetry();
+    let sess_usage = session.status().unwrap().context_usage.unwrap();
+    assert_eq!(proj_tel.prev_prompt_tokens, Some(50_000));
+    assert_eq!(sess_usage.prev_prompt_tokens, proj_tel.prev_prompt_tokens);
+    assert_eq!(sess_usage.missed_cache_tokens, proj_tel.missed_cache_tokens);
+}

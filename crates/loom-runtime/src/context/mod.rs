@@ -14,6 +14,7 @@ mod projector_policy;
 pub mod provenance;
 pub mod report;
 pub mod s3_budget;
+mod s3_budget_meta;
 mod s3_compress;
 
 pub use capability_health::{

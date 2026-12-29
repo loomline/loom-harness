@@ -425,6 +425,22 @@ impl RuntimeSession {
         Ok(outcome)
     }
 
+    fn summarizer_cache_prefix(&self) -> crate::SummarizerCachePrefix {
+        let system = self
+            .prompt_capture
+            .snapshot()
+            .map(|captured| captured.prompt)
+            .unwrap_or_else(|| self.system_prompt.render());
+        let prompt_cache_key =
+            crate::provider::effective_prompt_cache(&self.config, &self.resolved)
+                .then(|| crate::context::deterministic_session_cache_key(&self.session_id));
+        crate::SummarizerCachePrefix {
+            tools: self.toolkit.active_definitions(),
+            system: Some(system),
+            prompt_cache_key,
+        }
+    }
+
     pub async fn compact(&mut self, force: bool) -> Result<Option<SessionEntry>, LoomError> {
         self.compact_with_cancel(force, CancellationToken::new())
             .await
@@ -559,14 +575,7 @@ impl RuntimeSession {
             } else {
                 let compaction_config = self.config.compaction_config(&self.resolved.info);
                 let max_output_tokens = compaction_config.max_output_tokens;
-                let prompt_cache_key =
-                    crate::provider::effective_prompt_cache(&self.config, &self.resolved)
-                        .then(|| crate::context::deterministic_session_cache_key(&self.session_id));
-                let cache_prefix = crate::SummarizerCachePrefix {
-                    tools: self.toolkit.active_definitions(),
-                    system: Some(self.system_prompt.render()),
-                    prompt_cache_key,
-                };
+                let cache_prefix = self.summarizer_cache_prefix();
                 let summarizer = self.services.summarizer_with_cache_prefix(
                     Arc::clone(&self.provider),
                     &self.resolved,
@@ -696,6 +705,11 @@ impl RuntimeSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .reset_streaks();
             self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
+            super::context_controls::seed_projector_cache(
+                &self.request_projector,
+                self.store.as_ref(),
+                &self.session_id,
+            );
             self.restore_activation_from_store_and_rebuild()?;
             #[cfg(feature = "extensions")]
             if let Some(controller) = &self.extension_controller {
@@ -719,14 +733,7 @@ impl RuntimeSession {
             }
             return Ok(summary_text(outcome.summary_entry));
         }
-        let prompt_cache_key =
-            crate::provider::effective_prompt_cache(&self.config, &self.resolved)
-                .then(|| crate::context::deterministic_session_cache_key(&self.session_id));
-        let cache_prefix = crate::SummarizerCachePrefix {
-            tools: self.toolkit.active_definitions(),
-            system: Some(self.system_prompt.render()),
-            prompt_cache_key,
-        };
+        let cache_prefix = self.summarizer_cache_prefix();
         let summarizer = self.services.summarizer_with_cache_prefix(
             Arc::clone(&self.provider),
             &self.resolved,
@@ -759,6 +766,11 @@ impl RuntimeSession {
             .unwrap_or_else(|e| e.into_inner())
             .reset_streaks();
         self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
+        super::context_controls::seed_projector_cache(
+            &self.request_projector,
+            self.store.as_ref(),
+            &self.session_id,
+        );
         self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]
         if let Some(controller) = &self.extension_controller {
@@ -811,14 +823,7 @@ impl RuntimeSession {
         if let Some(controller) = &self.extension_controller {
             controller.jobs.cancel_session(&self.session_id).await;
         }
-        let prompt_cache_key =
-            crate::provider::effective_prompt_cache(&self.config, &self.resolved)
-                .then(|| crate::context::deterministic_session_cache_key(&self.session_id));
-        let cache_prefix = crate::SummarizerCachePrefix {
-            tools: self.toolkit.active_definitions(),
-            system: Some(self.system_prompt.render()),
-            prompt_cache_key,
-        };
+        let cache_prefix = self.summarizer_cache_prefix();
         let summarizer = self.services.summarizer_with_cache_prefix(
             Arc::clone(&self.provider),
             &self.resolved,
@@ -851,6 +856,11 @@ impl RuntimeSession {
             .unwrap_or_else(|e| e.into_inner())
             .reset_streaks();
         self.reset_context_epoch(EpochSwitchReason::BranchSwitch);
+        super::context_controls::seed_projector_cache(
+            &self.request_projector,
+            self.store.as_ref(),
+            &self.session_id,
+        );
         self.restore_activation_from_store_and_rebuild()?;
         #[cfg(feature = "extensions")]
         if let Some(controller) = &self.extension_controller {

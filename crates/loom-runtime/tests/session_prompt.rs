@@ -295,3 +295,126 @@ async fn capture_on_accept_ignores_metadata_events_on_failed_turn() {
     assert_ne!(snapshot.prompt, "REJECTED_SYSTEM_PROMPT");
     assert!(snapshot.prompt.contains("base role"));
 }
+
+#[tokio::test]
+async fn manual_compaction_passes_post_hook_system_prompt_to_summarizer() {
+    struct PostHookSystemSuffix;
+
+    #[async_trait::async_trait]
+    impl loom_core::Hook for PostHookSystemSuffix {
+        async fn on_system_prompt(
+            &self,
+            sections: &mut Vec<PromptSection>,
+        ) -> Result<(), loom_core::LoomError> {
+            sections.push(PromptSection::new(
+                "hook_extra",
+                "Hook Extra",
+                "POST_HOOK_CACHE_PREFIX_SENTINEL",
+            ));
+            Ok(())
+        }
+    }
+
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(loom_core::Message::assistant_text(
+            "turn 1 reply ".repeat(40),
+        ))],
+        vec![ModelEvent::Message(loom_core::Message::assistant_text(
+            "turn 2 reply",
+        ))],
+        vec![ModelEvent::Message(loom_core::Message::assistant_text(
+            "compacted summary",
+        ))],
+    ]));
+    let hooks = RuntimeHooks::new()
+        .with_prompt_parts(PromptParts::new().with_role(PromptSection::new(
+            "role",
+            "Role",
+            "base role",
+        )))
+        .with_hook(Arc::new(PostHookSystemSuffix));
+    let mut config = bypass_config("gpt-4o-mini");
+    config.compaction = Some(loom_runtime::CompactionSettings {
+        reserve_ratio: Some(0.0),
+        keep_turns: Some(1),
+        keep_recent_tokens: None,
+    });
+    let mut session = env.start(config, "gpt-4o-mini", Some(provider.clone()), hooks);
+
+    session
+        .run_turn(
+            "hello one",
+            loom_core::CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    session
+        .run_turn(
+            "hello two",
+            loom_core::CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let compact_entry = session.compact(true).await.unwrap();
+    assert!(compact_entry.is_some());
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    let turn_system = requests[0].system.as_deref().unwrap();
+    let compact_system = requests[2].system.as_deref().unwrap();
+    assert!(
+        turn_system.contains("POST_HOOK_CACHE_PREFIX_SENTINEL"),
+        "{turn_system}"
+    );
+    assert_eq!(
+        compact_system, turn_system,
+        "manual compaction must reuse exact post-hook rendered system prompt"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_turn_one_before_provider_acceptance_skips_fallback_prompt_snapshot() {
+    struct MutateBeforeSendHook;
+
+    #[async_trait::async_trait]
+    impl loom_core::Hook for MutateBeforeSendHook {
+        async fn before_provider_request(
+            &self,
+            request: &mut loom_core::ModelRequest,
+        ) -> Result<loom_core::Verdict, loom_core::LoomError> {
+            request.system = Some("MUTATED_BY_BEFORE_SEND".to_string());
+            Ok(loom_core::Verdict::Continue)
+        }
+    }
+
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let hooks = RuntimeHooks::new()
+        .with_prompt_parts(PromptParts::new().with_role(PromptSection::new(
+            "role",
+            "Role",
+            "base role",
+        )))
+        .with_hook(Arc::new(MutateBeforeSendHook));
+    let mut session = env.start(
+        bypass_config("gpt-4o-mini"),
+        "gpt-4o-mini",
+        Some(provider),
+        hooks,
+    );
+
+    let cancel = loom_core::CancellationToken::new();
+    cancel.cancel();
+    let reason = session
+        .run_turn("hello", cancel, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Cancelled);
+    assert!(
+        session.latest_prompt_snapshot().unwrap().is_none(),
+        "cancelling turn 1 before provider acceptance must leave latest_prompt_snapshot None"
+    );
+}

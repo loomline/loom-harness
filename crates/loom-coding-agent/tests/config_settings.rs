@@ -765,3 +765,36 @@ toggle_tools = "ctrl+k"
     assert_eq!(error.kind, ErrorKind::Config);
     assert!(error.message.contains("unknown field"), "{error}");
 }
+
+#[test]
+fn top_level_cache_retention_round_trips_merges_and_forwards_to_runtime_config() {
+    use loom_providers::CacheRetention;
+
+    assert_eq!(Config::default().cache_retention, None);
+    assert_eq!(Config::default().runtime_config().cache_retention, None);
+
+    let parsed = parse("cache_retention = \"long\"\n");
+    assert_eq!(parsed.cache_retention, Some(CacheRetention::Long));
+    assert_eq!(
+        parsed.runtime_config().cache_retention,
+        Some(CacheRetention::Long)
+    );
+
+    let serialized = toml::to_string(&parsed).unwrap();
+    let reparsed: Config = toml::from_str(&serialized).unwrap();
+    assert_eq!(reparsed.cache_retention, Some(CacheRetention::Long));
+
+    let user = parse("cache_retention = \"short\"\n");
+    let overlay_none = parse("");
+    assert_eq!(
+        user.merged_with(&overlay_none).cache_retention,
+        Some(CacheRetention::Short),
+        "omitted overlay must preserve user cache_retention"
+    );
+    let overlay_override = parse("cache_retention = \"none\"\n");
+    assert_eq!(
+        user.merged_with(&overlay_override).cache_retention,
+        Some(CacheRetention::None),
+        "explicit overlay must win over user cache_retention"
+    );
+}

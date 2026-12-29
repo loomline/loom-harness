@@ -1,7 +1,7 @@
 use futures::StreamExt;
 use loom_core::{
-    CancellationToken, ContentBlock, Message, ModelParams, ModelProvider, ModelRequest, Role,
-    ToolDefinition,
+    CancellationToken, ContentBlock, ContextTrust, Message, MessageProvenance, ModelParams,
+    ModelProvider, ModelRequest, Role, ToolDefinition,
 };
 use loom_providers::{
     ANTHROPIC_EXTENDED_CACHE_TTL_BETA, AnthropicMessagesProvider, CacheRetention, OpenAiChatCompat,
@@ -340,6 +340,22 @@ fn anthropic_prompt_cache_anchors_earlier_s2_user_when_s2_ends_with_assistant() 
     assert_eq!(cache_breakpoint_count(&body), 2);
 }
 
+fn trusted_s3_user(text: &str) -> Message {
+    Message::user(text).with_provenance(MessageProvenance {
+        source: "runtime:test".into(),
+        trust: ContextTrust::Trusted,
+        kind: "reminder".into(),
+    })
+}
+
+fn untrusted_s3_user(text: &str) -> Message {
+    Message::user(text).with_provenance(MessageProvenance {
+        source: "ext:test".into(),
+        trust: ContextTrust::Untrusted,
+        kind: "retrieval".into(),
+    })
+}
+
 #[test]
 fn openai_chat_and_responses_encode_ephemeral_tail_and_prompt_cache_key() {
     let mut req = request_with_system(
@@ -350,27 +366,40 @@ fn openai_chat_and_responses_encode_ephemeral_tail_and_prompt_cache_key() {
         ],
         vec![],
     );
-    req.ephemeral_tail = vec![Message::user("s3 ephemeral reminder")];
+    req.ephemeral_tail = vec![
+        trusted_s3_user("s3 trusted reminder"),
+        untrusted_s3_user("s3 untrusted note"),
+        Message::user("s3 unattributed note"),
+    ];
     req.prompt_cache_key = Some("session:abc-123".into());
 
     let chat = build_openai_chat_request(&req).unwrap();
     assert_eq!(chat["prompt_cache_key"], "session:abc-123");
     let chat_msgs = chat["messages"].as_array().unwrap();
-    assert_eq!(chat_msgs.len(), 4, "{chat_msgs:?}");
+    assert_eq!(chat_msgs.len(), 5, "{chat_msgs:?}");
     assert_eq!(chat_msgs[0]["role"], "system");
     assert_eq!(chat_msgs[1]["content"], "s2 user");
     assert_eq!(chat_msgs[2]["content"], "s2 reply");
     assert_eq!(chat_msgs[3]["role"], "developer");
-    assert_eq!(chat_msgs[3]["content"], "s3 ephemeral reminder");
+    assert_eq!(chat_msgs[3]["content"], "s3 trusted reminder");
+    assert_eq!(chat_msgs[4]["role"], "user");
+    assert_eq!(
+        chat_msgs[4]["content"],
+        "s3 untrusted note\ns3 unattributed note"
+    );
 
     let responses = build_openai_responses_request(&req).unwrap();
     assert_eq!(responses["prompt_cache_key"], "session:abc-123");
     let input = responses["input"].as_array().unwrap();
-    assert_eq!(input.len(), 3, "{input:?}");
+    assert_eq!(input.len(), 5, "{input:?}");
     assert_eq!(input[0]["content"][0]["text"], "s2 user");
     assert_eq!(input[1]["content"][0]["text"], "s2 reply");
     assert_eq!(input[2]["role"], "developer");
-    assert_eq!(input[2]["content"][0]["text"], "s3 ephemeral reminder");
+    assert_eq!(input[2]["content"][0]["text"], "s3 trusted reminder");
+    assert_eq!(input[3]["role"], "user");
+    assert_eq!(input[3]["content"][0]["text"], "s3 untrusted note");
+    assert_eq!(input[4]["role"], "user");
+    assert_eq!(input[4]["content"][0]["text"], "s3 unattributed note");
 
     // Empty or None prompt_cache_key must be omitted.
     req.prompt_cache_key = None;
@@ -410,20 +439,25 @@ fn openai_ephemeral_tail_falls_back_to_user_on_media_or_disabled_developer_role(
         vec![],
     );
     req.ephemeral_tail = vec![
-        Message::user("first reminder"),
-        Message::user("   "),
-        Message::user("second reminder"),
+        trusted_s3_user("first reminder"),
+        trusted_s3_user("   "),
+        trusted_s3_user("second reminder"),
         Message::new(
             Role::User,
             vec![
                 ContentBlock::text("attached"),
                 ContentBlock::image("image/png", "AAAA"),
             ],
-        ),
+        )
+        .with_provenance(MessageProvenance {
+            source: "runtime:test".into(),
+            trust: ContextTrust::Trusted,
+            kind: "reminder".into(),
+        }),
     ];
 
-    // Native OpenAI Chat (supports_developer_role = true): text-only S3 items
-    // emit as `developer`, whitespace-only is dropped, media falls back to `user`.
+    // Native OpenAI Chat (supports_developer_role = true): trusted text-only S3
+    // items emit as `developer`, whitespace-only is dropped, media falls back to `user`.
     let chat_dev = build_openai_chat_request(&req).unwrap();
     let msgs_dev = chat_dev["messages"].as_array().unwrap();
     assert_eq!(msgs_dev.len(), 5, "{msgs_dev:?}");
@@ -761,6 +795,50 @@ fn anthropic_enforces_four_breakpoint_cap_after_merging_extra() {
     );
     assert!(
         body["messages"][2]["content"][1]
+            .get("cache_control")
+            .is_some()
+    );
+}
+
+#[test]
+fn anthropic_enforces_four_breakpoint_cap_including_top_level_cache_control() {
+    let mut req = sample_request();
+    let mut extra = serde_json::Map::new();
+    extra.insert("cache_control".into(), json!({"type": "ephemeral"}));
+    extra.insert(
+        "messages".into(),
+        json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "m0", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "m1", "cache_control": {"type": "ephemeral"}}
+            ]},
+            {"role": "assistant", "content": [{"type": "text", "text": "a0"}]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "m2", "cache_control": {"type": "ephemeral"}}
+            ]}
+        ]),
+    );
+    req.params.extra = Some(extra);
+
+    let body =
+        build_anthropic_messages_request_with_retention(&req, CacheRetention::Short, None).unwrap();
+    // 1 top-level + 1 system + 1 tools + 3 messages = 6 before enforcement -> capped at 4.
+    assert_eq!(cache_breakpoint_count(&body), 4, "{body}");
+    assert!(body.get("cache_control").is_some());
+    assert!(body["system"][0].get("cache_control").is_some());
+    assert!(body["tools"][0].get("cache_control").is_some());
+    assert!(
+        body["messages"][0]["content"][0]
+            .get("cache_control")
+            .is_none()
+    );
+    assert!(
+        body["messages"][0]["content"][1]
+            .get("cache_control")
+            .is_none()
+    );
+    assert!(
+        body["messages"][2]["content"][0]
             .get("cache_control")
             .is_some()
     );

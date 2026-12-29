@@ -6,11 +6,59 @@
 //! other's body or recovery handle.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use loom_core::{ContentBlock, Message};
-use loom_session::EntryId;
+use loom_session::{EntryId, EntryKind, SessionStore};
 
 use super::ledger::{CompactedView, FrozenOverrideKey};
+
+pub(crate) struct SessionAnchors {
+    pub(crate) leaf_id: Option<EntryId>,
+    pub(crate) path_ids: Vec<EntryId>,
+    pub(crate) latest_compaction_id: Option<EntryId>,
+    pub(crate) effective_entries: Vec<(Option<EntryId>, Message)>,
+}
+
+pub(crate) fn inspect_session_anchors(
+    store: Option<&dyn SessionStore>,
+    session_id: &Mutex<String>,
+) -> SessionAnchors {
+    let empty = || SessionAnchors {
+        leaf_id: None,
+        path_ids: Vec::new(),
+        latest_compaction_id: None,
+        effective_entries: Vec::new(),
+    };
+    let Some(store) = store else {
+        return empty();
+    };
+    let session_id = session_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Ok(session) = store.load(&session_id) else {
+        return empty();
+    };
+    let Ok(path) = session.current_path() else {
+        return SessionAnchors {
+            leaf_id: session.leaf,
+            path_ids: Vec::new(),
+            latest_compaction_id: None,
+            effective_entries: Vec::new(),
+        };
+    };
+    let path_ids: Vec<EntryId> = path.iter().map(|entry| entry.id.clone()).collect();
+    let latest_compaction_id = path
+        .iter()
+        .rev()
+        .find(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+        .map(|entry| entry.id.clone());
+    let effective_entries = session.project_entries().unwrap_or_default();
+    SessionAnchors {
+        leaf_id: session.leaf,
+        path_ids,
+        latest_compaction_id,
+        effective_entries,
+    }
+}
 
 /// Align each message in `messages` with its backing canonical [`EntryId`] from
 /// `Session::project_entries()`, matching forward in chronological order so

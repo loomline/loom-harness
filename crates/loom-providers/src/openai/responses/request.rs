@@ -5,8 +5,8 @@ use super::DEFAULT_PROVIDER_NAME;
 use crate::catalog::{ModelCapabilities, StructuredOutputSupport};
 use crate::params::{insert_responses_tool_choice, insert_top_p, merge_extra};
 use crate::shared::{
-    ensure_json_object, json_f32, media_kind_label, outbound_blocks, reasoning_effort,
-    unsupported_media,
+    ensure_json_object, is_trusted_ephemeral, json_f32, media_kind_label, outbound_blocks,
+    reasoning_effort, unsupported_media,
 };
 use crate::spec::CacheRetention;
 
@@ -176,8 +176,9 @@ fn append_responses_messages(
 }
 
 /// Append S3 ephemeral tail items strictly after S1+S2 so prefix caching
-/// remains anchored. Text-only S3 items project as `"role": "developer"`;
-/// media-bearing S3 items fall back to `"role": "user"`.
+/// remains anchored. Only text-only S3 items with explicit
+/// `ContextTrust::Trusted` provenance project as `"role": "developer"`;
+/// untrusted, unattributed, or media-bearing S3 items fall back to `"role": "user"`.
 fn append_responses_ephemeral_tail(
     ephemeral_tail: &[Message],
     provider_name: &str,
@@ -190,7 +191,11 @@ fn append_responses_ephemeral_tail(
                 .content
                 .iter()
                 .any(|block| matches!(block, ContentBlock::Media { .. }));
-            let role = if has_media { "user" } else { "developer" };
+            let role = if !has_media && is_trusted_ephemeral(message) {
+                "developer"
+            } else {
+                "user"
+            };
             if let Some(item) = responses_user_item(&message.content, role)? {
                 input.push(item);
             }

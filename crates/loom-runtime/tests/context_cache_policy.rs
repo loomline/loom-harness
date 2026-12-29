@@ -531,3 +531,70 @@ fn projector_media_hysteresis_preserves_epoch_anchor_until_high_water_and_piggyb
         2
     );
 }
+
+#[test]
+fn reset_epoch_clears_stale_s3_estimate_before_next_pressure_check() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let session_id = store.create().unwrap().id;
+    let specs = [read_tool_spec()];
+
+    let mut messages = vec![Message::user("start")];
+    store
+        .append(
+            &session_id,
+            EntryKind::Message {
+                message: messages[0].clone(),
+            },
+        )
+        .unwrap();
+    append_batch(
+        &store,
+        &session_id,
+        &mut messages,
+        "c-0",
+        &"M".repeat(8_000),
+    );
+    for i in 1..=5 {
+        append_batch(&store, &session_id, &mut messages, &format!("c-{i}"), "ok");
+    }
+
+    let projector = RuntimeRequestProjector::new(
+        Arc::clone(&store),
+        Arc::new(Mutex::new(session_id.clone())),
+        5,
+    )
+    .with_soft_limit_tokens(Some(3_000))
+    .with_microcompact_config(
+        MicroCompactionConfig {
+            keep_batches: 5,
+            max_tool_result_chars: 200,
+            min_savings_tokens: 500,
+            ..MicroCompactionConfig::default()
+        }
+        .with_auto_pressure_enabled(true),
+    );
+
+    project(&projector, &messages, &specs);
+    projector.record_s3_stats(S3GateStats {
+        estimated_tokens: 1_500,
+        sources: vec!["ext:large".to_string()],
+        trimmed_count: 0,
+        dropped_count: 0,
+    });
+    assert_eq!(projector.last_report().unwrap().s3_estimated_tokens, 1_500);
+
+    // DurableCompaction reset clears stale S3 estimate so the next projection
+    // (~2,020 tokens < soft_limit 3,000) does NOT trip pressure microcompact.
+    projector.reset_epoch(EpochSwitchReason::DurableCompaction);
+    assert_eq!(projector.last_report().unwrap().s3_estimated_tokens, 0);
+    project(&projector, &messages, &specs);
+    let after = projector.last_report().unwrap();
+    assert_eq!(
+        after.epoch_switch_reason,
+        Some(EpochSwitchReason::DurableCompaction)
+    );
+    assert_eq!(
+        after.microcompacted_count, 0,
+        "stale pre-reset S3 estimate must not trigger post-reset microcompaction"
+    );
+}

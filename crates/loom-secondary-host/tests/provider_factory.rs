@@ -244,7 +244,20 @@ fn secondary_host_configures_anthropic_1h_ttl_and_openai_compat_without_coding_a
         model: "test-model".into(),
         system: Some("stable system".into()),
         messages: vec![Message::user("hello")],
-        ephemeral_tail: vec![Message::user("ephemeral tail")],
+        ephemeral_tail: vec![
+            Message::user("trusted ephemeral tail").with_provenance(loom_core::MessageProvenance {
+                source: "host:policy".into(),
+                trust: loom_core::ContextTrust::Trusted,
+                kind: "policy".into(),
+            }),
+            Message::user("untrusted ephemeral tail").with_provenance(
+                loom_core::MessageProvenance {
+                    source: "tool:read".into(),
+                    trust: loom_core::ContextTrust::Untrusted,
+                    kind: "error_evidence".into(),
+                },
+            ),
+        ],
         prompt_cache_key: Some("session:sec-host".into()),
         ..Default::default()
     };
@@ -271,7 +284,12 @@ fn secondary_host_configures_anthropic_1h_ttl_and_openai_compat_without_coding_a
     assert_eq!(openai_body["messages"][2]["role"], "developer");
     assert_eq!(
         openai_body["messages"][2]["content"],
-        serde_json::json!([{"type": "text", "text": "ephemeral tail"}])
+        serde_json::json!([{"type": "text", "text": "trusted ephemeral tail"}])
+    );
+    assert_eq!(openai_body["messages"][3]["role"], "user");
+    assert_eq!(
+        openai_body["messages"][3]["content"],
+        serde_json::json!([{"type": "text", "text": "untrusted ephemeral tail"}])
     );
     // Keep constant referenced to confirm harness exports the beta flag cleanly.
     assert_eq!(

@@ -14,7 +14,7 @@ use loom_core::observability::{redact_json, redact_text};
 use loom_core::{
     CancellationToken, ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, MediaSource,
     Message, ModelEvent, ModelParams, ModelProvider, ModelRequest, RetryConfig, Role, StopReason,
-    ToolDefinition, ToolFailure, retry_with_backoff,
+    ToolChoice, ToolDefinition, ToolFailure, retry_with_backoff,
 };
 use loom_session::Summarizer;
 use loom_subagent::RolloutBudget;
@@ -100,10 +100,73 @@ pub struct ProviderSummarizer {
     skip_cache_write: bool,
 }
 
+/// Project `messages` as a valid provider conversation prefix (with
+/// `ContentBlock::Thinking` stripped) so warm-cache summarization hits the live
+/// session's conversation prefix instead of flattening everything into a single
+/// uncacheable user message. Returns `None` when the slice cannot form a valid
+/// provider turn sequence (empty, starts with non-user, contains `Role::System`,
+/// strips an assistant turn to empty, or leaves any `ToolCall` unmatched).
+fn project_warm_prefix_messages(messages: &[Message]) -> Option<Vec<Message>> {
+    if messages.is_empty() || messages[0].role != Role::User {
+        return None;
+    }
+    let mut projected = Vec::with_capacity(messages.len());
+    let mut pending_tool_calls: HashSet<String> = HashSet::new();
+
+    for message in messages {
+        match message.role {
+            Role::System => return None,
+            Role::User => {
+                if !pending_tool_calls.is_empty() {
+                    return None;
+                }
+                projected.push(message.clone());
+            }
+            Role::Assistant => {
+                if !pending_tool_calls.is_empty() {
+                    return None;
+                }
+                let content: Vec<ContentBlock> = message
+                    .content
+                    .iter()
+                    .filter(|block| !matches!(block, ContentBlock::Thinking { .. }))
+                    .cloned()
+                    .collect();
+                if content.is_empty() {
+                    return None;
+                }
+                for block in &content {
+                    if let ContentBlock::ToolCall { id, .. } = block {
+                        pending_tool_calls.insert(id.clone());
+                    }
+                }
+                let mut cloned = message.clone();
+                cloned.content = content;
+                projected.push(cloned);
+            }
+            Role::Tool => {
+                for block in &message.content {
+                    if let ContentBlock::ToolResult { tool_call_id, .. } = block {
+                        pending_tool_calls.remove(tool_call_id);
+                    }
+                }
+                projected.push(message.clone());
+            }
+        }
+    }
+
+    if !pending_tool_calls.is_empty() || projected.is_empty() {
+        return None;
+    }
+    Some(projected)
+}
+
 /// Summarization is a plain text completion: tool selection, structured
 /// output, stop sequences, and provider-specific extras from the main agent
 /// request can break or truncate it, so only sampling controls pass through.
-fn summarizer_params(params: &ModelParams) -> ModelParams {
+/// When tools are attached for warm prefix caching, `tool_choice` is forced to
+/// `None` so the model answers with summary text instead of calling tools.
+fn summarizer_params(params: &ModelParams, has_tools: bool) -> ModelParams {
     ModelParams {
         max_tokens: params.max_tokens,
         temperature: params.temperature,
@@ -111,7 +174,7 @@ fn summarizer_params(params: &ModelParams) -> ModelParams {
         response_schema: None,
         top_p: params.top_p,
         stop: None,
-        tool_choice: None,
+        tool_choice: has_tools.then_some(ToolChoice::None),
         extra: None,
     }
 }
@@ -284,19 +347,40 @@ impl ProviderSummarizer {
             }
             _ => base_prompt.to_string(),
         };
-        let user_prompt = render_transcript(messages);
-        let params = summarizer_params(&self.params);
+        let params = summarizer_params(&self.params, !self.tools.is_empty());
         let base_attempt = loom_core::ModelAttemptContext::from_cancel(cancel.clone());
-        let (req_system, req_user) = match self
+        let system_prefix = self
             .system_prefix
             .as_deref()
-            .filter(|prefix| !prefix.trim().is_empty())
+            .filter(|prefix| !prefix.trim().is_empty());
+        let warm_prefix_configured = system_prefix.is_some() || !self.tools.is_empty();
+        let (req_system, req_messages) = if warm_prefix_configured
+            && let Some(mut prefix_messages) = project_warm_prefix_messages(messages)
         {
-            Some(prefix) => (
-                prefix.to_string(),
-                format!("{user_prompt}\n\n---\n\n{system}"),
-            ),
-            None => (system, user_prompt),
+            let (req_sys, instruction_msg) = match system_prefix {
+                Some(prefix) => (
+                    prefix.to_string(),
+                    format!(
+                        "{system}\n\nDo not call any tools. Reply with the structured summary text only."
+                    ),
+                ),
+                None => (
+                    system,
+                    "Summarize the conversation above following the system instructions. Do not call any tools. Reply with the structured summary text only."
+                        .to_string(),
+                ),
+            };
+            prefix_messages.push(Message::user(instruction_msg));
+            (req_sys, prefix_messages)
+        } else {
+            let user_prompt = render_transcript(messages);
+            match system_prefix {
+                Some(prefix) => (
+                    prefix.to_string(),
+                    vec![Message::user(format!("{user_prompt}\n\n---\n\n{system}"))],
+                ),
+                None => (system, vec![Message::user(user_prompt)]),
+            }
         };
         let result = retry_with_backoff(&self.retry, cancel, |retry_attempt| {
             let mut attempt = base_attempt.clone();
@@ -306,7 +390,7 @@ impl ProviderSummarizer {
             let request = ModelRequest {
                 model: self.model.clone(),
                 system: Some(req_system.clone()),
-                messages: vec![Message::user(req_user.clone())],
+                messages: req_messages.clone(),
                 tools: self.tools.clone(),
                 params: params.clone(),
                 prompt_cache_key: self.prompt_cache_key.clone(),

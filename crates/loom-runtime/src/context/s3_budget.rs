@@ -25,7 +25,7 @@ use loom_compaction::{
     estimate_messages_tokens,
 };
 use loom_core::{
-    ContentBlock, ContextItem, EphemeralItemMeta, Hook, LoomError, Message, MessageProvenance,
+    ContextItem, ContextTrust, EphemeralItemMeta, Hook, LoomError, Message, MessageProvenance,
     ModelRequest, Verdict, normalize_ephemeral_tail_with_meta,
 };
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,7 @@ use super::error_evidence::PRIORITY_ERROR_EVIDENCE;
 use super::loop_guard::PRIORITY_LOOP_GUARD;
 use super::projector::RuntimeRequestProjector;
 use super::provenance::{ProvenanceFormatter, format_unformatted_s2_message};
+use super::s3_budget_meta::{content_blocks_digest, reconcile_ephemeral_meta};
 use super::s3_compress::{
     compress_plan_blocks_to_tokens, compress_plan_message_to_formatted_tokens,
     formatted_message_tokens, truncate_blocks_to_tokens, truncate_message_to_formatted_tokens,
@@ -174,7 +175,10 @@ impl S3BudgetGate {
                 .zip(matched)
                 .map(|(msg, item_meta)| {
                     let (priority, dedupe_key) = match item_meta {
-                        Some((m, _)) => (m.priority, m.dedupe_key),
+                        Some((m, _)) => (
+                            clamp_priority_for_trust(m.priority, msg.provenance.as_ref()),
+                            m.dedupe_key,
+                        ),
                         None => (priority_for_provenance(msg.provenance.as_ref()), None),
                     };
                     EphemeralItemMeta {
@@ -204,7 +208,7 @@ impl S3BudgetGate {
             .map(|(original_index, (msg, item_meta))| {
                 let (priority, explicit_dedupe, explicit_tokens) = match item_meta {
                     Some((m, content_unchanged)) => (
-                        m.priority,
+                        clamp_priority_for_trust(m.priority, msg.provenance.as_ref()),
                         m.dedupe_key,
                         if content_unchanged {
                             m.estimated_tokens
@@ -214,6 +218,7 @@ impl S3BudgetGate {
                     ),
                     None => (priority_for_provenance(msg.provenance.as_ref()), None, None),
                 };
+                let trusted = is_trusted(msg.provenance.as_ref());
                 let category = classify_entry(priority, msg.provenance.as_ref());
                 let dedupe_key =
                     explicit_dedupe.or_else(|| singleton_dedupe_key(msg.provenance.as_ref()));
@@ -227,6 +232,7 @@ impl S3BudgetGate {
                 S3Entry {
                     original_index,
                     priority,
+                    trusted,
                     category,
                     dedupe_key,
                     content_digest,
@@ -328,7 +334,8 @@ impl S3BudgetGate {
             .into_iter()
             .enumerate()
             .map(|(original_index, item)| {
-                let priority = item.priority;
+                let trusted = is_trusted(Some(&item.provenance));
+                let priority = clamp_priority_for_trust(item.priority, Some(&item.provenance));
                 let category = classify_entry(priority, Some(&item.provenance));
                 let dedupe_key = item
                     .dedupe_key
@@ -340,6 +347,7 @@ impl S3BudgetGate {
                 S3Entry {
                     original_index,
                     priority,
+                    trusted,
                     category,
                     dedupe_key,
                     content_digest,
@@ -372,97 +380,32 @@ impl S3BudgetGate {
     }
 }
 
-/// Match each message in `ephemeral_tail` against preserved
-/// [`EphemeralItemMeta`] entries, returning `(meta, content_unchanged)` per
-/// message even if earlier hooks filtered, reordered, edited, or appended to
-/// `ephemeral_tail`.
-fn reconcile_ephemeral_meta(
-    messages: &[Message],
-    meta: &[EphemeralItemMeta],
-) -> Vec<Option<(EphemeralItemMeta, bool)>> {
-    if meta.is_empty() {
-        return vec![None; messages.len()];
-    }
-    let mut used = vec![false; meta.len()];
-    let mut matched = vec![None; messages.len()];
-    let digests: Vec<String> = messages
-        .iter()
-        .map(|msg| content_blocks_digest(&msg.content))
-        .collect();
-
-    // Pass 1: exact same-index match on `(content_digest, provenance)`.
-    if meta.len() == messages.len() {
-        for i in 0..messages.len() {
-            if meta[i].content_digest == digests[i] && meta[i].provenance == messages[i].provenance
-            {
-                used[i] = true;
-                matched[i] = Some((meta[i].clone(), true));
-            }
-        }
-    }
-
-    // Pass 2: exact `(content_digest, provenance)` match anywhere (handles
-    // hooks that filtered or reordered `ephemeral_tail`).
-    for i in 0..messages.len() {
-        if matched[i].is_some() {
-            continue;
-        }
-        if let Some(meta_idx) = meta.iter().enumerate().position(|(idx, m)| {
-            !used[idx] && m.content_digest == digests[i] && m.provenance == messages[i].provenance
-        }) {
-            used[meta_idx] = true;
-            matched[i] = Some((meta[meta_idx].clone(), true));
-        }
-    }
-
-    // Pass 3: same-index provenance match when a hook edited message content in
-    // place (keep priority + dedupe_key, invalidate stale `estimated_tokens`).
-    if meta.len() == messages.len() {
-        for i in 0..messages.len() {
-            if matched[i].is_none() && !used[i] && meta[i].provenance == messages[i].provenance {
-                used[i] = true;
-                matched[i] = Some((meta[i].clone(), false));
-            }
-        }
-    }
-
-    // Pass 4: when sibling items were added, removed, or dropped by
-    // normalization (`meta.len() != messages.len()`), match any remaining
-    // message whose provenance uniquely matches a single unused metadata entry
-    // (preserving explicit `priority` and `dedupe_key` while invalidating stale
-    // `estimated_tokens`).
-    for i in 0..messages.len() {
-        if matched[i].is_some() {
-            continue;
-        }
-        let Some(prov) = messages[i].provenance.as_ref() else {
-            continue;
-        };
-        let matching_msgs = (0..messages.len())
-            .filter(|&j| matched[j].is_none() && messages[j].provenance.as_ref() == Some(prov))
-            .count();
-        let matching_metas: Vec<usize> = meta
-            .iter()
-            .enumerate()
-            .filter(|(idx, m)| !used[*idx] && m.provenance.as_ref() == Some(prov))
-            .map(|(idx, _)| idx)
-            .collect();
-        if matching_msgs == 1 && matching_metas.len() == 1 {
-            let meta_idx = matching_metas[0];
-            used[meta_idx] = true;
-            matched[i] = Some((meta[meta_idx].clone(), false));
-        }
-    }
-
-    matched
-}
-
 /// Derive a deterministic, provider-safe prompt-cache routing key from
 /// `session_id` alone (never `context_epoch`) so prefix-cache routing stays
 /// sticky across microcompact and durable compaction epochs.
 pub fn deterministic_session_cache_key(session_id: &str) -> String {
     let digest = sha256_hex(session_id.as_bytes());
     format!("session-{}", &digest[..32])
+}
+
+fn is_trusted(provenance: Option<&MessageProvenance>) -> bool {
+    provenance.is_some_and(|p| p.trust == ContextTrust::Trusted)
+}
+
+/// Fail-closed priority clamp: untrusted or unprovenanced S3 items may never
+/// exceed [`ContextItem::PRIORITY_DEFAULT`] (50), preventing them from
+/// entering protected Plan / ErrorEvidence / LoopGuard / Goal tiers.
+fn clamp_priority_for_trust(priority: u8, provenance: Option<&MessageProvenance>) -> u8 {
+    if is_trusted(provenance) {
+        priority
+    } else {
+        priority.min(ContextItem::PRIORITY_DEFAULT)
+    }
+}
+
+fn namespaced_dedupe_key(trusted: bool, key: &str) -> String {
+    let prefix = if trusted { "trusted" } else { "untrusted" };
+    format!("{prefix}:{key}")
 }
 
 /// Derive an implicit singleton deduplication key only for status kinds where
@@ -485,17 +428,25 @@ fn singleton_dedupe_key(provenance: Option<&MessageProvenance>) -> Option<String
     is_singleton.then(|| format!("{}:{}", prov.source, prov.kind))
 }
 
-/// Derive S3 priority from a message's provenance `kind`.
+/// Derive S3 priority from a message's provenance `kind`. Protected tiers
+/// (`Goal`, `ErrorEvidence`, `Plan`, `LoopGuard`) require
+/// [`ContextTrust::Trusted`]; untrusted items cap at
+/// [`ContextItem::PRIORITY_DEFAULT`].
 pub fn priority_for_provenance(provenance: Option<&MessageProvenance>) -> u8 {
     let Some(prov) = provenance else {
         return ContextItem::PRIORITY_DEFAULT;
     };
+    let trusted = prov.trust == ContextTrust::Trusted;
     match prov.kind.as_str() {
         "goal_objective" | "goal_reminder" | "goal" | "next_step" | "blocker"
-        | "recovery_handle" => ContextItem::PRIORITY_GOAL,
-        "error_evidence" => PRIORITY_ERROR_EVIDENCE,
-        "plan_context" | "plan" => ContextItem::PRIORITY_PLAN,
-        "loop_guard" => PRIORITY_LOOP_GUARD,
+        | "recovery_handle"
+            if trusted =>
+        {
+            ContextItem::PRIORITY_GOAL
+        }
+        "error_evidence" if trusted => PRIORITY_ERROR_EVIDENCE,
+        "plan_context" | "plan" if trusted => ContextItem::PRIORITY_PLAN,
+        "loop_guard" if trusted => PRIORITY_LOOP_GUARD,
         "retrieval" | "semantic_memory" | "external_reference" => ContextItem::PRIORITY_RETRIEVAL,
         "reminder" | "extension_reminder" | "nudge" => ContextItem::PRIORITY_REMINDER,
         _ => ContextItem::PRIORITY_DEFAULT,
@@ -512,13 +463,14 @@ enum S3Category {
 }
 
 fn classify_entry(priority: u8, provenance: Option<&MessageProvenance>) -> S3Category {
+    let trusted = is_trusted(provenance);
     if priority < ContextItem::PRIORITY_RETRIEVAL {
         return S3Category::LowReminder;
     }
-    if priority >= 90 {
+    if trusted && priority >= 90 {
         return S3Category::GoalOrError;
     }
-    if priority >= 70 {
+    if trusted && priority >= 70 {
         return S3Category::Plan;
     }
     let kind = provenance.map(|prov| prov.kind.as_str()).unwrap_or("");
@@ -527,19 +479,21 @@ fn classify_entry(priority: u8, provenance: Option<&MessageProvenance>) -> S3Cat
     {
         return S3Category::Retrieval;
     }
-    if matches!(
-        kind,
-        "goal_objective"
-            | "goal_reminder"
-            | "goal"
-            | "next_step"
-            | "blocker"
-            | "error_evidence"
-            | "recovery_handle"
-    ) {
+    if trusted
+        && matches!(
+            kind,
+            "goal_objective"
+                | "goal_reminder"
+                | "goal"
+                | "next_step"
+                | "blocker"
+                | "error_evidence"
+                | "recovery_handle"
+        )
+    {
         return S3Category::GoalOrError;
     }
-    if matches!(kind, "plan_context" | "plan") {
+    if trusted && matches!(kind, "plan_context" | "plan") {
         return S3Category::Plan;
     }
     S3Category::Standard
@@ -548,6 +502,7 @@ fn classify_entry(priority: u8, provenance: Option<&MessageProvenance>) -> S3Cat
 struct S3Entry<T> {
     original_index: usize,
     priority: u8,
+    trusted: bool,
     category: S3Category,
     dedupe_key: Option<String>,
     content_digest: String,
@@ -692,24 +647,31 @@ fn category_tokens<T>(entries: &[S3Entry<T>], category: S3Category) -> usize {
 }
 
 fn prefer_candidate<T>(candidate: &S3Entry<T>, existing: &S3Entry<T>) -> bool {
-    (candidate.priority, candidate.original_index) > (existing.priority, existing.original_index)
+    (
+        candidate.trusted,
+        candidate.priority,
+        candidate.original_index,
+    ) > (existing.trusted, existing.priority, existing.original_index)
 }
 
 fn deduplicate_entries<T>(entries: Vec<S3Entry<T>>) -> Vec<S3Entry<T>> {
-    // Pass 1: deduplicate by explicit dedupe_key or `(source, kind)`.
+    // Pass 1: deduplicate by explicit dedupe_key or `(source, kind)`,
+    // namespaced by trust tier so untrusted items can never collide with or
+    // evict trusted runtime/goal/plan singletons.
     let mut by_key: HashMap<String, usize> = HashMap::new();
     let mut alive = vec![true; entries.len()];
     for (idx, entry) in entries.iter().enumerate() {
         if let Some(key) = &entry.dedupe_key {
-            if let Some(&prev_idx) = by_key.get(key) {
+            let scoped_key = namespaced_dedupe_key(entry.trusted, key);
+            if let Some(&prev_idx) = by_key.get(&scoped_key) {
                 if prefer_candidate(entry, &entries[prev_idx]) {
                     alive[prev_idx] = false;
-                    by_key.insert(key.clone(), idx);
+                    by_key.insert(scoped_key, idx);
                 } else {
                     alive[idx] = false;
                 }
             } else {
-                by_key.insert(key.clone(), idx);
+                by_key.insert(scoped_key, idx);
             }
         }
     }
@@ -1090,11 +1052,6 @@ fn trim_single_tier_to_budget<T, FTrunc, FMeasure, FTokens>(
             .expect("entries is non-empty");
         entries.remove(drop_idx);
     }
-}
-
-fn content_blocks_digest(blocks: &[ContentBlock]) -> String {
-    let bytes = serde_json::to_vec(blocks).unwrap_or_default();
-    sha256_hex(&bytes)
 }
 
 /// Internal runtime hook installed last in `Agent`'s hook chain by

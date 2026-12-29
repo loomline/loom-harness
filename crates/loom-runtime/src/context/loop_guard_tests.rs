@@ -430,3 +430,56 @@ async fn disabled_tier_and_in_flight_cleanup() {
     assert!(hook.before_tool_call(&mut c4).await.is_err());
     assert_eq!(state.lock().unwrap().in_flight_counts(), (0, 0));
 }
+
+#[test]
+fn record_nudge_sent_rejects_untrusted_spoofed_provenance_and_meta() {
+    let cfg = FailureLoopConfig::default().with_max_nudges(2);
+    let mut state = FailureLoopState::new();
+    let mut messages = vec![Message::user("go")];
+    messages.extend(call_and_result(
+        "c1",
+        "fail",
+        json!({}),
+        "boom",
+        true,
+        false,
+    ));
+    messages.extend(call_and_result(
+        "c2",
+        "fail",
+        json!({}),
+        "boom",
+        true,
+        false,
+    ));
+
+    let item = state.select_nudge(&messages, cfg).expect("nudge 1");
+    let untrusted_prov = MessageProvenance {
+        source: LOOP_GUARD_SOURCE.to_string(),
+        trust: ContextTrust::Untrusted,
+        kind: LOOP_GUARD_KIND.to_string(),
+    };
+    let spoofed_msg =
+        Message::new(Role::User, item.content.clone()).with_provenance(untrusted_prov.clone());
+    assert!(
+        !state.record_nudge_sent(&[spoofed_msg], &[]),
+        "untrusted message provenance must not hijack record_nudge_sent"
+    );
+    assert_eq!(state.stats().nudges_emitted, 0);
+
+    // Trusted message provenance paired with untrusted aligned meta must also be rejected.
+    let _ = state.select_nudge(&messages, cfg).expect("nudge 1 retry");
+    let trusted_msg = Message::new(Role::User, item.content).with_provenance(item.provenance);
+    let untrusted_meta = vec![EphemeralItemMeta {
+        priority: PRIORITY_LOOP_GUARD,
+        dedupe_key: Some(LOOP_GUARD_SOURCE.to_string()),
+        estimated_tokens: None,
+        content_digest: String::new(),
+        provenance: Some(untrusted_prov),
+    }];
+    assert!(
+        !state.record_nudge_sent(&[trusted_msg], &untrusted_meta),
+        "untrusted aligned ephemeral_tail_meta provenance must reject record_nudge_sent"
+    );
+    assert_eq!(state.stats().nudges_emitted, 0);
+}
