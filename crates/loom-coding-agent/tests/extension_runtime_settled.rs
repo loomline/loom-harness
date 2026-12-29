@@ -270,7 +270,7 @@ async fn settled_continuation_from_unprivileged_package_is_refused() {
     write_package(
         &workspace,
         "limited",
-        "name = \"limited\"\nversion = \"0.1.0\"\nrequires = [\"event:subscribe\"]\n",
+        "name = \"limited\"\nversion = \"0.1.0\"\nrequires = [\"event:subscribe\", \"state:write\"]\n",
         r#"
 loom.on("agent_settled", function(ev)
   return {
@@ -283,6 +283,12 @@ loom.on("agent_settled", function(ev)
     },
   }
 end)
+loom.on("extension_input_result", function(ev)
+  loom.set_state{
+    key = "last_result",
+    value = { outcome = ev.outcome, reason = ev.reason },
+  }
+end)
 "#,
     );
     write_script(
@@ -291,7 +297,7 @@ end)
         r#"
 loom.on("extension_input_result", function(ev)
   loom.set_state{
-    key = "last_result",
+    key = "sibling_result",
     value = { outcome = ev.outcome, reason = ev.reason },
   }
 end)
@@ -309,9 +315,16 @@ end)
     assert!(extension_inputs(&session).is_empty());
 
     let update = wait_state_update(&session, "last_result").await;
-    assert_eq!(update.extension, "listener");
+    assert_eq!(update.extension, "limited");
     assert_eq!(update.value["outcome"], "refused");
     assert_eq!(update.value["reason"], "capability_denied");
+    assert!(
+        !session
+            .take_extension_state_updates()
+            .iter()
+            .any(|u| u.key == "sibling_result"),
+        "capability refusal must target only the refusing extension"
+    );
     assert!(session.take_extension_errors().is_empty());
 }
 

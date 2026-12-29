@@ -23,16 +23,17 @@ use crate::thread_bridge::{ActiveCancelSlotGuard, create_sandboxed_lua};
 
 use super::{ActiveVmCall, INSTRUCTION_HOOK_INTERVAL, ScriptLoadOutcome, VmCommand};
 
-/// Returns true only for notification commands that may safely execute
-/// re-entrantly while the VM thread is parked inside `router_pump`.
+/// Returns true for commands that may safely execute re-entrantly while the VM
+/// thread is parked inside `router_pump` (which is only entered by re-entrant
+/// router bridges such as nested `ctx.execute_tool`).
 fn is_reentrant_safe(command: &VmCommand) -> bool {
     match command {
-        VmCommand::Shutdown | VmCommand::ClearEphemeral => true,
+        VmCommand::Shutdown | VmCommand::ClearEphemeral | VmCommand::Tool { .. } => true,
         VmCommand::Invoke { callback_key, .. } => {
             callback_key.starts_with("lifecycle:extension_input_result:")
+                || callback_key.starts_with("hook:")
         }
         VmCommand::ExecuteScript { .. }
-        | VmCommand::Tool { .. }
         | VmCommand::Command { .. }
         | VmCommand::StreamProvider { .. } => false,
     }

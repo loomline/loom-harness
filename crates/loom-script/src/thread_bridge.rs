@@ -191,6 +191,7 @@ where
     handle.spawn(async move {
         let outcome = match shutdown_cancel {
             Some(token) => tokio::select! {
+                biased;
                 result = future => result,
                 () = token.cancelled() => Err(LoomError::cancel()),
             },
