@@ -859,3 +859,178 @@ async fn summarizer_warm_prefix_anchors_anthropic_cache_breakpoint_before_instru
     );
     assert_eq!(fallback_provider.requests()[0].messages.len(), 1);
 }
+
+#[tokio::test]
+async fn warm_prefix_falls_back_to_flattened_transcript_on_malformed_tool_sequences() {
+    use loom_core::{Role, ToolDefinition};
+    use loom_runtime::SummarizerCachePrefix;
+
+    let tools = vec![ToolDefinition {
+        name: "search".to_string(),
+        description: "search docs".to_string(),
+        parameters: json!({"type": "object"}),
+    }];
+    let live_system = "LIVE SYSTEM PROMPT PREFIX".to_string();
+
+    let cases: Vec<(&str, Vec<Message>)> = vec![
+        (
+            "orphan tool result",
+            vec![
+                Message::user("hi"),
+                Message::tool_results(vec![ContentBlock::tool_result(
+                    "orphan",
+                    Some("search".to_string()),
+                    vec![ContentBlock::text("stale result")],
+                    false,
+                )]),
+            ],
+        ),
+        (
+            "mismatched tool call id",
+            vec![
+                Message::user("hi"),
+                Message::assistant(vec![ContentBlock::tool_call("c1", "search", json!({}))]),
+                Message::tool_results(vec![ContentBlock::tool_result(
+                    "c2",
+                    Some("search".to_string()),
+                    vec![ContentBlock::text("wrong id")],
+                    false,
+                )]),
+            ],
+        ),
+        (
+            "blank tool call id",
+            vec![
+                Message::user("hi"),
+                Message::assistant(vec![ContentBlock::tool_call("   ", "search", json!({}))]),
+                Message::tool_results(vec![ContentBlock::tool_result(
+                    "   ",
+                    Some("search".to_string()),
+                    vec![ContentBlock::text("result")],
+                    false,
+                )]),
+            ],
+        ),
+        (
+            "blank tool call name",
+            vec![
+                Message::user("hi"),
+                Message::assistant(vec![ContentBlock::tool_call("c1", "  ", json!({}))]),
+                Message::tool_results(vec![ContentBlock::tool_result(
+                    "c1",
+                    Some("  ".to_string()),
+                    vec![ContentBlock::text("result")],
+                    false,
+                )]),
+            ],
+        ),
+        (
+            "duplicate open tool call id",
+            vec![
+                Message::user("hi"),
+                Message::assistant(vec![
+                    ContentBlock::tool_call("dup", "search", json!({})),
+                    ContentBlock::tool_call("dup", "search", json!({})),
+                ]),
+                Message::tool_results(vec![ContentBlock::tool_result(
+                    "dup",
+                    Some("search".to_string()),
+                    vec![ContentBlock::text("result")],
+                    false,
+                )]),
+            ],
+        ),
+        (
+            "user message carrying tool result",
+            vec![Message::new(
+                Role::User,
+                vec![
+                    ContentBlock::text("hi"),
+                    ContentBlock::tool_result(
+                        "c1",
+                        Some("search".to_string()),
+                        vec![ContentBlock::text("unexpected")],
+                        false,
+                    ),
+                ],
+            )],
+        ),
+        (
+            "user message carrying tool call",
+            vec![Message::new(
+                Role::User,
+                vec![ContentBlock::tool_call("c1", "search", json!({}))],
+            )],
+        ),
+        (
+            "assistant message carrying tool result",
+            vec![
+                Message::user("hi"),
+                Message::assistant(vec![ContentBlock::tool_result(
+                    "c1",
+                    Some("search".to_string()),
+                    vec![ContentBlock::text("unexpected")],
+                    false,
+                )]),
+            ],
+        ),
+        (
+            "tool message carrying non-tool-result block",
+            vec![
+                Message::user("hi"),
+                Message::assistant(vec![ContentBlock::tool_call("c1", "search", json!({}))]),
+                Message::new(
+                    Role::Tool,
+                    vec![
+                        ContentBlock::tool_result(
+                            "c1",
+                            Some("search".to_string()),
+                            vec![ContentBlock::text("ok")],
+                            false,
+                        ),
+                        ContentBlock::text("stray text"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            "empty tool message",
+            vec![
+                Message::user("hi"),
+                Message::assistant(vec![ContentBlock::tool_call("c1", "search", json!({}))]),
+                Message::new(Role::Tool, Vec::new()),
+            ],
+        ),
+    ];
+
+    for (label, messages) in cases {
+        let provider = response_provider(
+            vec![ContentBlock::text("fallback summary")],
+            Some(StopReason::EndTurn),
+            None,
+        );
+        let summarizer = ProviderSummarizer::new(
+            provider.clone(),
+            "claude-sonnet-4-5",
+            ModelParams::default(),
+        )
+        .with_cache_prefix(SummarizerCachePrefix {
+            tools: tools.clone(),
+            system: Some(live_system.clone()),
+            prompt_cache_key: None,
+        });
+        assert_eq!(
+            summarizer.summarize(&messages).await.unwrap(),
+            "fallback summary",
+            "case `{label}` must summarize cleanly via fallback"
+        );
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "case `{label}`");
+        assert_eq!(
+            requests[0].messages.len(),
+            1,
+            "case `{label}` must fall back to a single flattened user message"
+        );
+        assert_eq!(requests[0].messages[0].role, Role::User, "case `{label}`");
+    }
+}

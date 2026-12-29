@@ -105,7 +105,9 @@ pub struct ProviderSummarizer {
 /// session's conversation prefix instead of flattening everything into a single
 /// uncacheable user message. Returns `None` when the slice cannot form a valid
 /// provider turn sequence (empty, starts with non-user, contains `Role::System`,
-/// strips an assistant turn to empty, or leaves any `ToolCall` unmatched).
+/// strips an assistant turn to empty, carries misplaced tool call/result blocks,
+/// contains blank or duplicate open `ToolCall` ids/names, or leaves any
+/// `ToolCall` or `ToolResult` unmatched).
 fn project_warm_prefix_messages(messages: &[Message]) -> Option<Vec<Message>> {
     if messages.is_empty() || messages[0].role != Role::User {
         return None;
@@ -118,6 +120,14 @@ fn project_warm_prefix_messages(messages: &[Message]) -> Option<Vec<Message>> {
             Role::System => return None,
             Role::User => {
                 if !pending_tool_calls.is_empty() {
+                    return None;
+                }
+                if message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolResult { .. } | ContentBlock::ToolCall { .. }
+                    )
+                }) {
                     return None;
                 }
                 projected.push(message.clone());
@@ -136,8 +146,16 @@ fn project_warm_prefix_messages(messages: &[Message]) -> Option<Vec<Message>> {
                     return None;
                 }
                 for block in &content {
-                    if let ContentBlock::ToolCall { id, .. } = block {
-                        pending_tool_calls.insert(id.clone());
+                    match block {
+                        ContentBlock::ToolResult { .. } => return None,
+                        ContentBlock::ToolCall { id, name, .. }
+                            if id.trim().is_empty()
+                                || name.trim().is_empty()
+                                || !pending_tool_calls.insert(id.clone()) =>
+                        {
+                            return None;
+                        }
+                        _ => {}
                     }
                 }
                 let mut cloned = message.clone();
@@ -145,9 +163,15 @@ fn project_warm_prefix_messages(messages: &[Message]) -> Option<Vec<Message>> {
                 projected.push(cloned);
             }
             Role::Tool => {
+                if pending_tool_calls.is_empty() || message.content.is_empty() {
+                    return None;
+                }
                 for block in &message.content {
-                    if let ContentBlock::ToolResult { tool_call_id, .. } = block {
-                        pending_tool_calls.remove(tool_call_id);
+                    let ContentBlock::ToolResult { tool_call_id, .. } = block else {
+                        return None;
+                    };
+                    if !pending_tool_calls.remove(tool_call_id) {
+                        return None;
                     }
                 }
                 projected.push(message.clone());

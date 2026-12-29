@@ -969,6 +969,7 @@ impl RuntimeSession {
             self.live_scoped_contributions = prepared.live_scoped_contributions;
         }
         self.agent = prepared.agent;
+        self.prompt_capture.reset();
         self.sync_after_rebuild();
         #[cfg(feature = "extensions")]
         let committed_contributions = self

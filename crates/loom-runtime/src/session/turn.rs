@@ -820,6 +820,9 @@ impl RuntimeSession {
             self.sync_capability_health();
         }
         loop_result?;
+        // Snapshot the prompt actually sent during this turn before a lazy MCP
+        // rebuild resets `prompt_capture` for subsequent turns.
+        let captured = self.prompt_capture.snapshot();
         // Persist activations BEFORE `rebuild_agent()` updates
         // `self.activated_groups`/`self.activated_tools` from the toolkit.
         self.sync_toolkit_activation()?;
@@ -877,7 +880,6 @@ impl RuntimeSession {
 
         let final_reason =
             end_reason.ok_or_else(|| LoomError::session("agent stream ended without agent_end"))?;
-        let captured = self.prompt_capture.snapshot();
         let provider_accepted = captured
             .as_ref()
             .is_some_and(|snapshot| snapshot.tools.is_some());

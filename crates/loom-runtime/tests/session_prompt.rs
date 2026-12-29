@@ -418,3 +418,162 @@ async fn cancelling_turn_one_before_provider_acceptance_skips_fallback_prompt_sn
         "cancelling turn 1 before provider acceptance must leave latest_prompt_snapshot None"
     );
 }
+
+#[tokio::test]
+async fn session_reset_switch_and_rebuild_clear_stale_post_hook_prompt_for_compaction() {
+    use loom_session::SessionStore;
+
+    struct ConditionalHookSection {
+        enabled: Arc<std::sync::atomic::AtomicBool>,
+        sentinel: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl loom_core::Hook for ConditionalHookSection {
+        async fn on_system_prompt(
+            &self,
+            sections: &mut Vec<PromptSection>,
+        ) -> Result<(), loom_core::LoomError> {
+            if self.enabled.load(Ordering::SeqCst) {
+                sections.push(PromptSection::new(
+                    "hook_extra",
+                    "Hook Extra",
+                    self.sentinel,
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sentinel = "STALE_SESSION_A_POST_HOOK_SENTINEL";
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(loom_core::Message::assistant_text(
+            "session A turn 1",
+        ))],
+        vec![ModelEvent::Message(loom_core::Message::assistant_text(
+            "session B summary after reset",
+        ))],
+        vec![ModelEvent::Message(loom_core::Message::assistant_text(
+            "session B turn 1",
+        ))],
+        vec![ModelEvent::Message(loom_core::Message::assistant_text(
+            "session C summary after switch",
+        ))],
+        vec![ModelEvent::Message(loom_core::Message::assistant_text(
+            "session C turn 1",
+        ))],
+        vec![ModelEvent::Message(loom_core::Message::assistant_text(
+            "session C summary after rebuild",
+        ))],
+    ]));
+    let hooks = RuntimeHooks::new()
+        .with_prompt_parts(PromptParts::new().with_role(PromptSection::new(
+            "role",
+            "Role",
+            "base role",
+        )))
+        .with_hook(Arc::new(ConditionalHookSection {
+            enabled: Arc::clone(&enabled),
+            sentinel,
+        }));
+    let mut config = bypass_config("gpt-4o-mini");
+    config.compaction = Some(loom_runtime::CompactionSettings {
+        reserve_ratio: Some(0.0),
+        keep_turns: Some(1),
+        keep_recent_tokens: None,
+    });
+    let mut session = env.start(config, "gpt-4o-mini", Some(provider.clone()), hooks);
+
+    let seed_two_turns = |store: &dyn SessionStore, session_id: &str| {
+        for msg in [
+            loom_core::Message::user("older prompt ".repeat(20)),
+            loom_core::Message::assistant_text("older reply ".repeat(20)),
+            loom_core::Message::user("recent prompt"),
+            loom_core::Message::assistant_text("recent reply"),
+        ] {
+            store
+                .append(
+                    session_id,
+                    loom_session::EntryKind::Message { message: msg },
+                )
+                .unwrap();
+        }
+    };
+
+    // 1. Run turn on Session A with sentinel, then reset to Session B.
+    session
+        .run_turn("hello A", loom_core::CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert!(
+        provider.requests()[0]
+            .system
+            .as_deref()
+            .unwrap()
+            .contains(sentinel)
+    );
+    enabled.store(false, Ordering::SeqCst);
+    let session_b_id = session.reset_to_new_session().unwrap();
+    let active_store = session.store();
+    seed_two_turns(active_store.as_ref(), &session_b_id);
+    assert!(session.compact(true).await.unwrap().is_some());
+    let requests = provider.requests();
+    let reset_compact_sys = requests[1].system.as_deref().unwrap();
+    assert!(
+        !reset_compact_sys.contains(sentinel),
+        "compact after reset_to_new_session must not leak previous session prompt: {reset_compact_sys}"
+    );
+    assert!(reset_compact_sys.contains("base role"));
+
+    // 2. Run turn on Session B with sentinel, then switch to Session C.
+    enabled.store(true, Ordering::SeqCst);
+    session
+        .run_turn("hello B", loom_core::CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert!(
+        provider.requests()[2]
+            .system
+            .as_deref()
+            .unwrap()
+            .contains(sentinel)
+    );
+    enabled.store(false, Ordering::SeqCst);
+    let session_c_id = env.store.create().unwrap().id;
+    seed_two_turns(env.store.as_ref(), &session_c_id);
+    session.switch_session(&session_c_id).await.unwrap();
+    assert!(session.compact(true).await.unwrap().is_some());
+    let requests = provider.requests();
+    let switch_compact_sys = requests[3].system.as_deref().unwrap();
+    assert!(
+        !switch_compact_sys.contains(sentinel),
+        "compact after switch_session must not leak previous session prompt: {switch_compact_sys}"
+    );
+    assert!(switch_compact_sys.contains("base role"));
+
+    // 3. Run turn on Session C with sentinel, then rebuild agent before compacting.
+    enabled.store(true, Ordering::SeqCst);
+    session
+        .run_turn("hello C", loom_core::CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert!(
+        provider.requests()[4]
+            .system
+            .as_deref()
+            .unwrap()
+            .contains(sentinel)
+    );
+    enabled.store(false, Ordering::SeqCst);
+    session.set_thinking_level("low").unwrap();
+    assert!(session.compact(true).await.unwrap().is_some());
+    let requests = provider.requests();
+    let rebuild_compact_sys = requests[5].system.as_deref().unwrap();
+    assert!(
+        !rebuild_compact_sys.contains(sentinel),
+        "compact after rebuild_agent must not leak pre-rebuild post-hook prompt: {rebuild_compact_sys}"
+    );
+    assert!(rebuild_compact_sys.contains("base role"));
+}

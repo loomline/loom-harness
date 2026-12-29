@@ -586,9 +586,10 @@ async fn child_run_enforces_s3_budget_and_provenance_formatting() {
 
 #[tokio::test]
 async fn child_model_switch_clears_epoch_anchor_updates_limits_and_preserves_cache_prefix() {
-    use loom_core::PendingModelSwitch;
+    use loom_core::{ModelEvent, PendingModelSwitch};
 
     let (_dir, ws) = workspace();
+    std::fs::write(ws.join("note.txt"), "switch checkpoint").unwrap();
     let mut config = test_config();
     config.prompt_cache = Some(true);
     config.models.insert(
@@ -620,31 +621,54 @@ async fn child_model_switch_clears_epoch_anchor_updates_limits_and_preserves_cac
     let definition = host.resolve_definition("switchable-worker").unwrap();
     let spec = ChildSessionSpec::new(session.session_id().to_string(), ChildSessionMode::Fresh)
         .with_definition(definition.clone());
-    provider.push_text("worker-model", "initial done");
+
+    // Pre-switch turn reports 100k input tokens (below worker-model's 189,488
+    // limit, well above small-model's 35,488 limit). Clearing the epoch anchor
+    // on switch prevents a spurious compaction on the post-switch turn.
+    provider.gate_next("worker-model");
+    provider.push(
+        "worker-model",
+        vec![ModelEvent::Message(Message {
+            provenance: None,
+            provider: None,
+            model: None,
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_call(
+                "call_read_note",
+                "read",
+                json!({"path": "note.txt"}),
+            )],
+            stop_reason: Some(StopReason::ToolUse),
+            usage: Some(Usage {
+                input_tokens: 100_000,
+                output_tokens: 20,
+                ..Default::default()
+            }),
+        })],
+    );
     let handle = host
         .delegate_background(spec, "start", false, None)
         .await
         .unwrap();
     let child_id = handle.child_session_id;
-    let _ = wait_for_notification(
-        &session.store(),
-        session.session_id(),
-        SubagentNotificationKind::Completed,
-        Duration::from_secs(5),
-    )
-    .await;
+    assert!(
+        subagent_support::wait_until(Duration::from_secs(5), || {
+            provider.requests_for("worker-model").len() == 1
+        })
+        .await,
+        "child should start pre-switch turn on worker-model"
+    );
 
-    // Switch child model to a smaller window (40k) and verify the idle switch
-    // records ModelChange cleanly.
-    let switch_provider = Arc::new(ScriptedProvider::new(vec![
-        assistant_text("post-switch reply"),
-        assistant_text("compact summary"),
-    ]));
+    // Queue model switch while the child is running; it must apply cleanly at
+    // the turn boundary and execute the post-switch turn on small-model.
+    let switch_provider = Arc::new(ScriptedProvider::new(vec![assistant_text(
+        "post-switch reply",
+    )]));
     let small_params = loom_core::ModelParams {
         max_tokens: Some(4_000),
         ..Default::default()
     };
-    let switch = PendingModelSwitch::new(switch_provider, "small-model", small_params);
+    let switch = PendingModelSwitch::new(switch_provider.clone(), "small-model", small_params);
     let outcome = host
         .request_child_model_switch_with_provider(
             session.session_id(),
@@ -653,10 +677,47 @@ async fn child_model_switch_clears_epoch_anchor_updates_limits_and_preserves_cac
             Some("scripted".to_string()),
         )
         .unwrap();
-    assert!(
-        matches!(outcome, loom_subagent::ModelSwitchOutcome::Applied),
-        "unexpected model switch outcome: {outcome:?}"
+    assert_eq!(outcome, loom_subagent::ModelSwitchOutcome::Queued);
+
+    provider.release_gate("worker-model");
+    let completed = wait_for_notification(
+        &session.store(),
+        session.session_id(),
+        SubagentNotificationKind::Completed,
+        Duration::from_secs(5),
+    )
+    .await;
+    match completed {
+        EntryKind::SubagentNotification { text, .. } => {
+            assert!(
+                text.contains("post-switch reply"),
+                "expected post-switch reply in completion notification: {text}"
+            );
+        }
+        other => panic!("unexpected notification: {other:?}"),
+    }
+
+    let worker_reqs = provider.requests_for("worker-model");
+    assert_eq!(worker_reqs.len(), 1);
+    let switch_reqs = switch_provider.requests();
+    assert_eq!(
+        switch_reqs.len(),
+        1,
+        "post-switch turn must run once on switched provider without spurious compaction"
     );
+    assert_eq!(switch_reqs[0].model, "small-model");
+    assert_eq!(switch_reqs[0].params.max_tokens, Some(4_000));
+    assert_eq!(
+        switch_reqs[0].system, worker_reqs[0].system,
+        "post-switch turn must preserve system cache prefix"
+    );
+    let expected_key = loom_runtime::deterministic_session_cache_key(&child_id);
+    assert_eq!(
+        switch_reqs[0].prompt_cache_key.as_deref(),
+        Some(expected_key.as_str()),
+        "post-switch turn must preserve session prompt_cache_key"
+    );
+
     let entries = load_entries(&session.store(), &child_id);
     assert!(
         entries.iter().any(|entry| matches!(
@@ -664,5 +725,11 @@ async fn child_model_switch_clears_epoch_anchor_updates_limits_and_preserves_cac
             EntryKind::ModelChange { model, .. } if model == "small-model"
         )),
         "expected ModelChange entry for small-model"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| matches!(entry, EntryKind::Compaction { .. })),
+        "stale 100k pre-switch usage anchor must be cleared and not trigger spurious compaction"
     );
 }

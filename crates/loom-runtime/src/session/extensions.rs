@@ -959,6 +959,7 @@ impl RuntimeSession {
             return Err(error);
         }
         if session_id != old_id {
+            self.prompt_capture.reset();
             self.request_projector.reset_for_session_switch();
             super::context_controls::seed_projector_cache(
                 &self.request_projector,

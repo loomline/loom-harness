@@ -268,14 +268,14 @@ impl RuntimeRequestProjector {
             && !self.compaction_middleware_disabled.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn input_limit_tokens(&self) -> Option<usize> {
+    pub fn input_limit_tokens(&self) -> Option<usize> {
         *self
             .input_limit_tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn soft_limit_tokens(&self) -> Option<usize> {
+    pub fn soft_limit_tokens(&self) -> Option<usize> {
         *self
             .soft_limit_tokens
             .lock()

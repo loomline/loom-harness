@@ -295,10 +295,30 @@ async fn child_model_change_clears_anchor_updates_limits_and_preserves_cache_pre
             },
         )),
     );
+    // 40_000 - (4_000 + 512) = 35_488; floor(35_488 * 0.85) = 30_164.
     assert_eq!(projector.anchor_state_for_pressure(), AnchorState::Cleared);
     let updated_compaction = handles.compaction_config.read().unwrap().clone();
     assert_eq!(updated_compaction.context_window, 40_000);
-    assert!(projector.last_report().is_some());
+    assert_eq!(projector.input_limit_tokens(), Some(35_488));
+    assert_eq!(projector.soft_limit_tokens(), Some(30_164));
+
+    let small_params = ModelParams {
+        max_tokens: Some(4_000),
+        ..Default::default()
+    };
+    let _ = projector
+        .project(&loom_core::ProjectionInput {
+            messages: &[Message::user("after switch")],
+            system_prompt: &loom_core::SystemPrompt::default(),
+            tools: &[],
+            tool_specs: &[],
+            params: &small_params,
+            compaction_attempt: 0,
+        })
+        .unwrap();
+    let report = projector.last_report().expect("projection report present");
+    assert_eq!(report.input_limit, Some(35_488));
+    assert_eq!(report.soft_limit, Some(30_164));
 
     let expected_key = loom_runtime::deterministic_session_cache_key(&child_id);
     let summarizer = handles.summarizer.read().unwrap().clone();

@@ -308,6 +308,7 @@ impl RuntimeSession {
         self.steer_router.reset();
         let _ = self.model_switch_slot.take();
         self.settled_wake_continuations = 0;
+        self.prompt_capture.reset();
         self.request_projector.reset_for_session_switch();
         self.set_last_trigger("user");
         #[cfg(feature = "extensions")]
