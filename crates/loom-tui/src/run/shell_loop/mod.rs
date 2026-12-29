@@ -34,7 +34,7 @@ use super::shell::{Shell, ShellEventResult, TabEffects, UnsubscribeOutcome};
 use super::{
     FRAME_INTERVAL, RunOptions, TICK_INTERVAL, WORKER_SHUTDOWN_TIMEOUT, drain_copy_requests,
 };
-use scheduler::EffectScheduler;
+pub(super) use scheduler::EffectScheduler;
 
 const CLOSING_SESSION_TEXT: &str = "Closing session... press Ctrl+C or Ctrl+D to exit";
 const INLINE_RESIZE_DEBOUNCE: Duration = Duration::from_millis(60);
@@ -101,6 +101,10 @@ pub(super) struct EffectRequest {
     pub(super) connection_id: String,
     pub(super) session_id: String,
     pub(super) workspace: Option<std::path::PathBuf>,
+    /// Connection generation stamped when the request was queued. Non-control
+    /// lane requests from an older generation are cancelled rather than racing
+    /// ahead of resubscribe on the replacement client.
+    pub(super) connection_gen: Option<u64>,
     pub(super) effect: Effect,
 }
 
@@ -131,6 +135,7 @@ pub(crate) enum ShellOutcome {
     OpenTab {
         origin_tab_id: u64,
         connection_id: String,
+        target_session_id: Option<String>,
         read_only: bool,
         result: Result<OpenedSession, ClientError>,
     },
@@ -768,11 +773,20 @@ impl Runner<'_> {
         self.dispatch_effects(tab_id, effects)
     }
 
+    fn apply_burst_paste_active(&mut self, text: &str) -> Result<(), TuiError> {
+        let Some(tab) = self.shell.active_tab_mut() else {
+            return Ok(());
+        };
+        let tab_id = tab.id;
+        let effects = tab.state.handle_burst_paste(text);
+        self.dispatch_effects(tab_id, effects)
+    }
+
     fn apply_paste_burst_action(&mut self, action: PasteBurstAction) -> Result<(), TuiError> {
         match action {
             PasteBurstAction::Buffered => Ok(()),
             PasteBurstAction::PassThrough(key) => self.dispatch_active_key(key),
-            PasteBurstAction::FlushPaste(text) => self.apply_term_active(TermInput::Paste(text)),
+            PasteBurstAction::FlushPaste(text) => self.apply_burst_paste_active(&text),
             PasteBurstAction::FlushKeys(keys) => {
                 for key in keys {
                     self.dispatch_active_key(key)?;
@@ -780,7 +794,7 @@ impl Runner<'_> {
                 Ok(())
             }
             PasteBurstAction::FlushPasteThenKey(text, key) => {
-                self.apply_term_active(TermInput::Paste(text))?;
+                self.apply_burst_paste_active(&text)?;
                 self.dispatch_active_key(key)
             }
             PasteBurstAction::FlushKeysThenKey(keys, key) => {

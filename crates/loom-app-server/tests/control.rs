@@ -442,10 +442,6 @@ async fn control_methods_refuse_while_turn_is_active() {
             "session/set_model",
             json!({"session_id": session_id, "model": "control-b"}),
         ),
-        (
-            "session/set_permission_mode",
-            json!({"session_id": session_id, "mode": "default"}),
-        ),
         ("session/fork", json!({"session_id": session_id})),
         (
             "session/set_name",

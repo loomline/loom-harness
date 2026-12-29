@@ -114,6 +114,7 @@ async fn create_runtime(
     );
     shared.sync_from_backend(backend.as_ref());
     shared.set_model_switch_handle(backend.model_switch_handle());
+    shared.set_permission_mode_switch_handle(backend.permission_mode_switch_handle());
     shared.set_command_completer(backend.command_completer());
     shared.set_subsession_control(backend.subsession_control());
     shared.set_task_control(backend.task_control());

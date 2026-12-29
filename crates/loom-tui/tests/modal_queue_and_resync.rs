@@ -359,6 +359,7 @@ fn failed_child_approval_requeued_behind_parent_modal_reappears_when_parent_clos
 
     // Failed resolve for the child approval must queue behind the active parent modal.
     state.apply_rpc(RpcOutcome::Resolved {
+        session_id: state.session_id.clone(),
         interaction_id: "child-1".to_string(),
         result: Err(rpc_error()),
     });

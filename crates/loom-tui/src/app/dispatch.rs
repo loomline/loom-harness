@@ -89,6 +89,46 @@ impl AppState {
         key: KeyStroke,
         action: Option<Action>,
     ) -> DispatchOutcome {
+        if let Some(super::modals::Modal::Approval {
+            interaction,
+            feedback: None,
+            guard_until,
+            ..
+        }) = self.modals.top()
+            && !guard_until.is_some_and(|until| Instant::now() < until)
+            && super::modal_keys::plain_char(key).is_some_and(|c| c.eq_ignore_ascii_case(&'g'))
+            && let Some(target_desc) = super::permission_modes::quick_switch_target(
+                &self.capabilities,
+                self.info.permission_mode.as_deref(),
+                interaction,
+            )
+        {
+            let target_id = target_desc.id.clone();
+            let interaction_id = interaction.id.clone();
+            let session_id = interaction.session_id.clone();
+            let invocation_id = interaction.invocation_id.clone();
+            let operation_id = interaction.operation_id.clone();
+            let attempt = interaction.attempt;
+            let argument_digest = interaction.argument_digest.clone();
+            if let Some(modal) = self.modals.pop() {
+                self.cleanup_closed_modal(&modal);
+            }
+            self.advance_interaction_queue();
+            return DispatchOutcome::Handled(vec![
+                Effect::SetPermissionMode(target_id),
+                Effect::ResolveInteraction {
+                    session_id,
+                    interaction_id,
+                    resolution: loom_app_client::InteractionResolution::approved_with_scope(
+                        loom_app_client::GrantScope::Once,
+                    ),
+                    invocation_id,
+                    operation_id,
+                    attempt,
+                    argument_digest,
+                },
+            ]);
+        }
         let width = self.modal_content_width();
         let approval_recorder = self.capabilities.approval_recorder;
         let now = Instant::now();
@@ -233,6 +273,10 @@ impl AppState {
                 DispatchOutcome::Handled(Vec::new())
             }
             Some(Action::PaletteAccept) => {
+                if self.should_submit_exact_mode_completion(key) {
+                    self.command_completion.reset();
+                    return DispatchOutcome::Declined;
+                }
                 if self.command_completion.accept_selected(&mut self.composer) {
                     self.vim.note_non_vim_edit(self.composer.editor_mut());
                     self.sync_palette();
@@ -522,7 +566,7 @@ impl AppState {
             Action::Cancel => {
                 if self.close_side_panel() {
                     Vec::new()
-                } else if self.running {
+                } else if self.session_busy() {
                     vec![Effect::Cancel]
                 } else {
                     self.persistent_alert = None;
@@ -650,12 +694,37 @@ impl AppState {
                 }
             }
             Action::Complete => Vec::new(),
+            Action::CyclePermissionMode => {
+                if !self.method_supported(loom_app_client::methods::SESSION_SET_PERMISSION_MODE) {
+                    return Vec::new();
+                }
+                match super::permission_modes::next_cycle_mode(
+                    &self.capabilities,
+                    self.info.permission_mode.as_deref(),
+                ) {
+                    Some(next) => vec![Effect::SetPermissionMode(next)],
+                    None => Vec::new(),
+                }
+            }
             Action::HistorySearch => self.open_history_search(),
             Action::RemoveLastAttachment => {
                 self.remove_last_attachment();
                 Vec::new()
             }
-            Action::PasteClipboardImage => vec![Effect::PasteClipboardImage],
+            Action::PasteClipboardImage => {
+                if !self.capabilities.attachments
+                    || !self
+                        .capabilities
+                        .media
+                        .contains(&loom_app_client::MediaKind::Image)
+                {
+                    self.status_hint =
+                        Some("image attachments are not supported by this server".to_string());
+                    Vec::new()
+                } else {
+                    vec![Effect::PasteClipboardImage]
+                }
+            }
             Action::ToggleVim => {
                 let enabled = self.vim.toggle();
                 self.mark_preferences_dirty();
@@ -730,10 +799,14 @@ impl AppState {
             self.command_completion.reset();
             return self.file_search.reset();
         }
-        // Tier 3: cancel an active running turn.
-        if self.running {
+        // Tier 3: cancel an active running turn, compaction, or server command.
+        if self.session_busy() {
             self.disarm_quit();
-            self.status_hint = Some("cancelling turn...".to_string());
+            self.status_hint = Some(if self.running {
+                "cancelling turn...".to_string()
+            } else {
+                "cancelling...".to_string()
+            });
             return vec![Effect::Cancel];
         }
         // Tier 4: double-tap quit within QUIT_ARM_TIMEOUT.
@@ -863,142 +936,5 @@ fn plain_escape(key: KeyStroke) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::app::state::{QUIT_ARM_HINT, QUIT_ARM_TIMEOUT};
-    use crate::selection::SelectionPoint;
-    use crate::term::TerminalMode;
-    use crate::theme::Theme;
-    use loom_app_client::{Message, SessionInfo, SessionStatus, Snapshot, SnapshotMessage};
-    use std::time::Duration;
-
-    fn test_state(messages: Vec<SnapshotMessage>) -> AppState {
-        let mut state = AppState::from_snapshot(&Snapshot {
-            session_id: "s1".to_string(),
-            log_epoch: 1,
-            seq: 1,
-            commit_seq: Default::default(),
-            writer_epoch: 0,
-            branch_id: None,
-            head: None,
-            status: SessionStatus::Idle,
-            pause_reason: None,
-            resumable: false,
-            subsession: None,
-            subsessions: Vec::new(),
-            active_turn: None,
-            active_work: None,
-            tasks: Vec::new(),
-            info: SessionInfo::default(),
-            messages,
-            history_cursor: None,
-            pending_interactions: Vec::new(),
-            pending_ui_prompt_count: 0,
-            pending_extension_ui: Vec::new(),
-            usage: None,
-            extension_states: Vec::new(),
-            ui_descriptors: Vec::new(),
-            ui_render_descriptors: Vec::new(),
-            ui_resources: Vec::new(),
-            themes: Vec::new(),
-            queued_inputs: Vec::new(),
-            diagnostics: Vec::new(),
-        });
-        state.terminal_mode = TerminalMode::Fullscreen;
-        state
-    }
-
-    #[test]
-    fn ctrl_c_tier_order_copies_selection_clears_draft_cancels_then_arms_quit() {
-        let mut state = test_state(vec![SnapshotMessage {
-            entry_id: None,
-            message: Message::user("hello world"),
-        }]);
-        let theme = Theme::dark();
-        let _ = state.transcript.render_rows(80, 24, &theme, state.options);
-        let cell_id = state.transcript.cells()[0].id();
-        state.selection.set_range(
-            SelectionPoint {
-                cell_id,
-                line_index: 0,
-                char_offset: 0,
-            },
-            SelectionPoint {
-                cell_id,
-                line_index: 0,
-                char_offset: 5,
-            },
-        );
-        state.composer.set_text("draft");
-        state.running = true;
-
-        let t0 = Instant::now();
-        // Tier 1: copy & clear selection without touching draft or running turn.
-        let tier1 = state.handle_ctrl_c_at(t0);
-        assert!(matches!(tier1.as_slice(), [Effect::CopySelection(text)] if !text.is_empty()));
-        assert!(state.selection.is_empty());
-        assert_eq!(state.status_hint.as_deref(), Some("copied selection"));
-        assert_eq!(state.composer.expanded_text(), "draft");
-        assert!(state.running);
-
-        // Tier 2: clear composer draft before cancelling active turn.
-        let tier2 = state.handle_ctrl_c_at(t0);
-        assert!(tier2.is_empty());
-        assert!(state.composer.is_empty());
-        assert!(state.running);
-        assert!(!state.quit_armed);
-
-        // Tier 3: cancel active running turn before arming quit.
-        let tier3 = state.handle_ctrl_c_at(t0);
-        assert_eq!(tier3, vec![Effect::Cancel]);
-        assert_eq!(state.status_hint.as_deref(), Some("cancelling turn..."));
-        assert!(!state.quit_armed);
-        assert!(!state.quit);
-
-        // Tier 4: arm quit, expire after QUIT_ARM_TIMEOUT -> re-arm, then confirm inside window.
-        state.running = false;
-        assert!(state.handle_ctrl_c_at(t0).is_empty());
-        assert!(state.quit_armed);
-        assert_eq!(state.quit_armed_at, Some(t0));
-        assert_eq!(state.status_hint.as_deref(), Some(QUIT_ARM_HINT));
-
-        let expired = t0 + QUIT_ARM_TIMEOUT;
-        assert!(state.handle_ctrl_c_at(expired).is_empty());
-        assert!(state.quit_armed);
-        assert_eq!(state.quit_armed_at, Some(expired));
-        assert!(!state.quit);
-
-        let within = expired + QUIT_ARM_TIMEOUT - Duration::from_millis(1);
-        assert_eq!(state.handle_ctrl_c_at(within), vec![Effect::Quit]);
-        assert!(state.quit);
-    }
-
-    #[test]
-    fn ctrl_c_in_select_mode_copies_non_empty_selection_and_exits() {
-        let mut state = test_state(vec![SnapshotMessage {
-            entry_id: None,
-            message: Message::user("select me"),
-        }]);
-        let theme = Theme::dark();
-        let _ = state.transcript.render_rows(80, 24, &theme, state.options);
-        let cell_id = state.transcript.cells()[0].id();
-        let anchor = SelectionPoint {
-            cell_id,
-            line_index: 0,
-            char_offset: 0,
-        };
-        let head = SelectionPoint {
-            cell_id,
-            line_index: 0,
-            char_offset: 6,
-        };
-        state.select_mode.enter(Some(head));
-        state.selection.set_range(anchor, head);
-
-        let effects = state.handle_key(KeyStroke::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert!(matches!(effects.as_slice(), [Effect::CopySelection(text)] if !text.is_empty()));
-        assert!(!state.select_mode.is_active());
-        assert!(state.selection.is_empty());
-        assert_eq!(state.status_hint.as_deref(), Some("copied selection"));
-    }
-}
+#[path = "dispatch_tests.rs"]
+mod tests;

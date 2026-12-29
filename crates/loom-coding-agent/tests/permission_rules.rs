@@ -139,15 +139,15 @@ async fn run_repl_commands(session: CodingSession, lines: &[&str]) -> String {
 async fn configured_allow_rule_executes_matching_bash_without_broker() {
     let (_dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![
-        assistant_call("call_git", "bash", json!({"command": "git --version"})),
-        assistant_call("call_echo", "bash", json!({"command": "echo other"})),
+        assistant_call("call_mkdir", "bash", json!({"command": "mkdir -p ok_dir"})),
+        assistant_call("call_touch", "bash", json!({"command": "touch other.txt"})),
         assistant_text("done"),
     ]));
     let mut config = config_with_mode("default");
     config.permissions.rules = vec![PermissionRuleConfig {
         action: "allow".to_string(),
         tool: "bash".to_string(),
-        command: Some("git *".to_string()),
+        command: Some("mkdir *".to_string()),
         ..PermissionRuleConfig::default()
     }];
     let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
@@ -159,13 +159,14 @@ async fn configured_allow_rule_executes_matching_bash_without_broker() {
     let results = tool_results(&session);
     assert_eq!(results.len(), 2);
     assert!(!results[0].1, "{}", results[0].2);
-    assert!(results[0].2.contains("git version"), "{}", results[0].2);
+    assert!(workspace.join("ok_dir").is_dir());
     assert!(results[1].1, "{}", results[1].2);
     assert!(
         results[1].2.contains("tool `bash` requires approval"),
         "{}",
         results[1].2
     );
+    assert!(!workspace.join("other.txt").exists());
 }
 
 #[tokio::test]
@@ -288,9 +289,9 @@ async fn repl_always_allow_persists_rule_and_skips_second_prompt() {
     let (dir, workspace) = make_workspace();
     let user_config = dir.path().join("nested").join("loom").join("config.toml");
     let provider = Arc::new(ScriptedProvider::new(vec![
-        assistant_call("call_one", "bash", json!({"command": "echo hi"})),
+        assistant_call("call_one", "bash", json!({"command": "touch marker.txt"})),
         assistant_text("first done"),
-        assistant_call("call_two", "bash", json!({"command": "echo hi"})),
+        assistant_call("call_two", "bash", json!({"command": "touch marker.txt"})),
         assistant_text("second done"),
     ]));
     let mut session =
@@ -306,8 +307,8 @@ async fn repl_always_allow_persists_rule_and_skips_second_prompt() {
         "second identical call must not prompt:\n{output}"
     );
     assert!(output.contains("[y/N/a]"), "{output}");
-    assert!(output.contains("(approved)"), "{output}");
-    assert!(output.contains("hi"), "{output}");
+    assert!(output.contains("(approved"), "{output}");
+    assert!(workspace.join("marker.txt").exists());
     assert!(
         !output.contains("(failed to persist permission rule:"),
         "{output}"
@@ -321,11 +322,14 @@ async fn repl_always_allow_persists_rule_and_skips_second_prompt() {
     assert_eq!(persisted.permissions.rules[0].tool, "bash");
     assert_eq!(
         persisted.permissions.rules[0].command.as_deref(),
-        Some("echo hi")
+        Some("touch marker.txt")
     );
     assert_eq!(
         permission_rules(&persisted).unwrap(),
-        vec![PermissionRule::new("bash", PermissionDecision::allow()).with_command("echo hi")]
+        vec![
+            PermissionRule::new("bash", PermissionDecision::allow())
+                .with_command("touch marker.txt")
+        ]
     );
     assert_eq!(provider.requests().len(), 4);
 
@@ -347,7 +351,7 @@ async fn repl_always_allow_persist_failure_keeps_call_approved() {
     std::fs::write(&blocker, "not a directory").unwrap();
     let user_config = blocker.join("config.toml");
     let provider = Arc::new(ScriptedProvider::new(vec![
-        assistant_call("call_one", "bash", json!({"command": "echo hi"})),
+        assistant_call("call_one", "bash", json!({"command": "touch marker.txt"})),
         assistant_text("done"),
     ]));
     let mut session =
@@ -360,9 +364,9 @@ async fn repl_always_allow_persist_failure_keeps_call_approved() {
         output.contains("(failed to persist permission rule:"),
         "{output}"
     );
-    assert!(output.contains("(approved)"), "{output}");
+    assert!(output.contains("(approved"), "{output}");
     assert!(
-        output.contains("hi"),
+        workspace.join("marker.txt").exists(),
         "current call stays approved:\n{output}"
     );
     assert!(!output.contains("(denied)"), "{output}");
@@ -373,8 +377,8 @@ async fn repl_always_allow_skips_prompt_for_matching_call_in_same_turn() {
     let (dir, workspace) = make_workspace();
     let user_config = dir.path().join("loom").join("config.toml");
     let provider = Arc::new(ScriptedProvider::new(vec![
-        assistant_call("call_one", "bash", json!({"command": "echo hi"})),
-        assistant_call("call_two", "bash", json!({"command": "echo hi"})),
+        assistant_call("call_one", "bash", json!({"command": "touch marker.txt"})),
+        assistant_call("call_two", "bash", json!({"command": "touch marker.txt"})),
         assistant_text("done"),
     ]));
     let mut session =
@@ -394,6 +398,6 @@ async fn repl_always_allow_skips_prompt_for_matching_call_in_same_turn() {
     assert_eq!(persisted.permissions.rules[0].tool, "bash");
     assert_eq!(
         persisted.permissions.rules[0].command.as_deref(),
-        Some("echo hi")
+        Some("touch marker.txt")
     );
 }

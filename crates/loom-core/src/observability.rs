@@ -89,11 +89,17 @@ impl ObservabilityRecord {
                     crate::permission::PermissionDecision::Allow => {
                         crate::permission::PermissionDecision::Allow
                     }
-                    crate::permission::PermissionDecision::Ask { reason } => {
-                        crate::permission::PermissionDecision::Ask {
-                            reason: redact_text(&reason),
-                        }
-                    }
+                    crate::permission::PermissionDecision::Ask {
+                        reason,
+                        approval_mode,
+                        execution_scope,
+                        execution_scope_label,
+                    } => crate::permission::PermissionDecision::Ask {
+                        reason: redact_text(&reason),
+                        approval_mode,
+                        execution_scope,
+                        execution_scope_label: execution_scope_label.map(|s| redact_text(&s)),
+                    },
                     crate::permission::PermissionDecision::Deny { reason } => {
                         crate::permission::PermissionDecision::Deny {
                             reason: redact_text(&reason),
@@ -461,6 +467,12 @@ fn redact_approval_reason(
         },
         ApprovalReason::PolicyRule { rule_id, source } => ApprovalReason::PolicyRule {
             rule_id,
+            source: redact_text(&source),
+        },
+        ApprovalReason::PolicyMessage { detail } => ApprovalReason::PolicyMessage {
+            detail: redact_text(&detail),
+        },
+        ApprovalReason::HookAsk { source } => ApprovalReason::HookAsk {
             source: redact_text(&source),
         },
         other => other,

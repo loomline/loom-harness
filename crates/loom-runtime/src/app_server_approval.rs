@@ -1,25 +1,75 @@
-//! Default runtime approval recorder for protocol `approved_always`
-//! resolutions, scoped by tool annotations, optional workspace root, and
-//! host-configured protected paths.
+//! Default runtime approval recorder and lock-free mid-turn permission mode
+//! switch handle for protocol sessions.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use loom_app_server::{ApprovalRecorder, RememberedApproval};
-use loom_core::{
-    ErrorKind, InteractionKind, LoomError, PendingInteraction, PermissionMode, PermissionRequest,
+use loom_app_server::{
+    ApprovalRecorder, ApprovalScopePlan, PermissionModeSwitchHandle, RememberedApproval,
 };
-use loom_policy::PermissionRule;
+use loom_core::{
+    ApprovalMode, ErrorKind, GrantScope, InteractionKind, LoomError, PendingInteraction,
+    PermissionMode, PermissionRequest,
+};
+use loom_policy::{PermissionRule, PolicyEngine, suggest_prefix_rules_or_exact};
+use loom_session::SessionStore;
 
-/// Default runtime approval recorder for protocol `approved_always`
-/// resolutions. It builds an annotation-scoped allow rule matcher that the
-/// app-server keeps for the session connection; hosts that persist approvals
-/// across processes inject a different recorder through
-/// [`crate::RuntimeSessionBackend::with_approval_recorder`].
-#[derive(Debug, Default, Clone)]
+use crate::session::build_policy::{LivePermissionHandle, is_allowed_permission_mode};
+
+/// Lock-free handle wired into [`crate::RuntimeSessionBackend`] so
+/// `session/set_permission_mode` succeeds immediately even while a turn or
+/// approval holds the backend lock.
+pub(crate) struct SessionPermissionModeSwitchHandle {
+    pub(crate) live: LivePermissionHandle,
+    pub(crate) store: Arc<dyn SessionStore>,
+    pub(crate) session_id_shared: Arc<std::sync::Mutex<String>>,
+    pub(crate) custom_modes: Vec<String>,
+}
+
+impl PermissionModeSwitchHandle for SessionPermissionModeSwitchHandle {
+    fn set_permission_mode(&self, mode: &str) -> Result<String, LoomError> {
+        let trimmed = mode.trim();
+        if !is_allowed_permission_mode(trimmed, &self.custom_modes) {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown permission mode: {trimmed}"),
+            ));
+        }
+        let session_id = self
+            .session_id_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.live.set_mode_atomic(
+            PermissionMode::new(trimmed),
+            self.store.as_ref(),
+            &session_id,
+        )?;
+        Ok(trimmed.to_string())
+    }
+}
+
+/// Default runtime approval recorder for protocol approvals, scoped by tool
+/// annotations, optional workspace root, host-configured protected paths, and
+/// optional live policy handle for simulation and immediate session/persistent
+/// grant updates.
+#[derive(Default, Clone)]
 pub struct RuntimeApprovalRecorder {
     workspace_root: Option<PathBuf>,
     protected_paths: Vec<String>,
+    live: Option<LivePermissionHandle>,
+    destination_label: Option<String>,
+}
+
+impl std::fmt::Debug for RuntimeApprovalRecorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeApprovalRecorder")
+            .field("workspace_root", &self.workspace_root)
+            .field("protected_paths", &self.protected_paths)
+            .field("has_live", &self.live.is_some())
+            .field("destination_label", &self.destination_label)
+            .finish()
+    }
 }
 
 impl RuntimeApprovalRecorder {
@@ -39,6 +89,54 @@ impl RuntimeApprovalRecorder {
         self.protected_paths = paths.into_iter().map(Into::into).collect();
         self
     }
+
+    pub fn with_destination_label(mut self, label: impl Into<String>) -> Self {
+        self.destination_label = Some(label.into());
+        self
+    }
+
+    pub(crate) fn with_live_permissions(mut self, live: LivePermissionHandle) -> Self {
+        self.live = Some(live);
+        self
+    }
+
+    fn build_engine(&self) -> PolicyEngine {
+        if let Some(live) = &self.live {
+            return live.engine();
+        }
+        let mut engine = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT));
+        if let Some(root) = &self.workspace_root {
+            engine = engine.with_workspace_root(root.clone());
+        }
+        if !self.protected_paths.is_empty() {
+            engine = engine.with_protected_paths(self.protected_paths.iter().cloned());
+        }
+        engine
+    }
+
+    fn destination(&self) -> String {
+        if let Some(label) = &self.destination_label {
+            return label.clone();
+        }
+        if self
+            .live
+            .as_ref()
+            .and_then(LivePermissionHandle::grant_store)
+            .is_some()
+        {
+            "project".to_string()
+        } else {
+            "session".to_string()
+        }
+    }
+}
+
+struct NoopRememberedApproval;
+
+impl RememberedApproval for NoopRememberedApproval {
+    fn matches(&self, _request: &PermissionRequest) -> bool {
+        false
+    }
 }
 
 struct PermissionRuleApproval {
@@ -49,7 +147,10 @@ struct PermissionRuleApproval {
 
 impl RememberedApproval for PermissionRuleApproval {
     fn matches(&self, request: &PermissionRequest) -> bool {
-        let mut engine = loom_policy::PolicyEngine::with_rules(
+        if request.approval_mode == ApprovalMode::UserOnce {
+            return false;
+        }
+        let mut engine = PolicyEngine::with_rules(
             PermissionMode::new(PermissionMode::DONT_ASK),
             self.rules.clone(),
         );
@@ -59,18 +160,62 @@ impl RememberedApproval for PermissionRuleApproval {
         if !self.protected_paths.is_empty() {
             engine = engine.with_protected_paths(self.protected_paths.iter().cloned());
         }
+        let mut eval_req = request.clone();
+        eval_req.mode = PermissionMode::new(PermissionMode::DONT_ASK);
+        eval_req.is_read_only = false;
+        eval_req.annotations.read_only_hint = false;
         matches!(
-            loom_core::PermissionPolicy::evaluate(&engine, request),
+            loom_core::PermissionPolicy::evaluate(&engine, &eval_req),
             loom_core::PermissionDecision::Allow
         )
     }
 }
 
 impl ApprovalRecorder for RuntimeApprovalRecorder {
+    fn suggest_approval_scopes(&self, request: &PermissionRequest) -> ApprovalScopePlan {
+        if request.approval_mode == ApprovalMode::UserOnce {
+            return ApprovalScopePlan::once_only(Some(
+                "Requires single-use human confirmation".to_string(),
+            ));
+        }
+        let engine = self.build_engine();
+        match suggest_prefix_rules_or_exact(request, &engine, &[]) {
+            Ok(suggestion) => {
+                let summary = suggestion.labels.join(" && ");
+                let mut scopes = vec![
+                    GrantScope::Once,
+                    GrantScope::Session {
+                        key: summary.clone(),
+                    },
+                ];
+                if self
+                    .live
+                    .as_ref()
+                    .and_then(LivePermissionHandle::grant_store)
+                    .is_some()
+                {
+                    scopes.push(GrantScope::Persistent {
+                        rule: summary,
+                        destination: self.destination(),
+                    });
+                }
+                ApprovalScopePlan::with_scopes(scopes, suggestion.labels)
+            }
+            Err(reason) => ApprovalScopePlan::once_only(Some(reason.to_string())),
+        }
+    }
+
     fn remember_tool_approval(
         &self,
         interaction: &PendingInteraction,
     ) -> Result<Arc<dyn RememberedApproval>, LoomError> {
+        if interaction.approval_mode == ApprovalMode::UserOnce {
+            return Err(LoomError::new(
+                ErrorKind::Permission,
+                "single-use approval cannot create a reusable rule",
+            )
+            .with_retryable(false));
+        }
         let InteractionKind::ToolApproval {
             tool_name,
             arguments,
@@ -90,19 +235,112 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
             PermissionMode::new(PermissionMode::DEFAULT),
             false,
         )
-        .with_annotations(annotations.clone());
-        let rules = crate::permission::scoped_always_allow_rules_checked(
-            &request,
-            self.workspace_root.as_deref(),
-            &self.protected_paths,
-        )
-        .map_err(|reason| {
-            LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!("no scoped always-allow rule available for tool `{tool_name}`: {reason}"),
+        .with_annotations(annotations.clone())
+        .with_execution_scope(
+            interaction.execution_scope.clone().unwrap_or_default(),
+            interaction.execution_scope_label.clone(),
+        );
+        let engine = self.build_engine();
+        let rules = match suggest_prefix_rules_or_exact(&request, &engine, &[]) {
+            Ok(suggestion) => suggestion.rules,
+            Err(_) => crate::permission::scoped_always_allow_rules_checked(
+                &request,
+                self.workspace_root.as_deref(),
+                &self.protected_paths,
             )
-            .with_retryable(false)
-        })?;
+            .map_err(|reason| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "no scoped always-allow rule available for tool `{tool_name}`: {reason}"
+                    ),
+                )
+                .with_retryable(false)
+            })?,
+        };
+        Ok(Arc::new(PermissionRuleApproval {
+            rules,
+            workspace_root: self.workspace_root.clone(),
+            protected_paths: self.protected_paths.clone(),
+        }))
+    }
+
+    fn remember_tool_approval_with_scope(
+        &self,
+        interaction: &PendingInteraction,
+        scope: &GrantScope,
+    ) -> Result<Arc<dyn RememberedApproval>, LoomError> {
+        if interaction.approval_mode == ApprovalMode::UserOnce {
+            return Err(LoomError::new(
+                ErrorKind::Permission,
+                "single-use approval cannot create a reusable rule",
+            )
+            .with_retryable(false));
+        }
+        let InteractionKind::ToolApproval {
+            tool_name,
+            arguments,
+            annotations,
+            ..
+        } = &interaction.kind
+        else {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "only tool approvals can be remembered",
+            ));
+        };
+        let mut request = PermissionRequest::new(
+            &interaction.id,
+            tool_name,
+            arguments.clone(),
+            PermissionMode::new(PermissionMode::DEFAULT),
+            false,
+        )
+        .with_annotations(annotations.clone());
+        if let Some(exec_scope) = &interaction.execution_scope {
+            request = request.with_execution_scope(
+                exec_scope.clone(),
+                interaction.execution_scope_label.clone(),
+            );
+        }
+        let engine = self.build_engine();
+        let rules = match suggest_prefix_rules_or_exact(&request, &engine, &[]) {
+            Ok(suggestion) => suggestion.rules,
+            Err(_) => crate::permission::scoped_always_allow_rules_checked(
+                &request,
+                self.workspace_root.as_deref(),
+                &self.protected_paths,
+            )
+            .map_err(|reason| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "no scoped always-allow rule available for tool `{tool_name}`: {reason}"
+                    ),
+                )
+                .with_retryable(false)
+            })?,
+        };
+        if let Some(live) = &self.live {
+            match scope {
+                GrantScope::Session { .. } => {
+                    let cache = live.session_grants();
+                    let fp = live.policy_fingerprint();
+                    let exec_scope = interaction.execution_scope.as_deref();
+                    for rule in &rules {
+                        cache.insert_rule(rule.clone(), exec_scope, &fp);
+                    }
+                    // RuntimePermissionPolicy is the single authoritative evaluator
+                    // enforcing (policy_fingerprint, execution_scope) isolation.
+                    return Ok(Arc::new(NoopRememberedApproval));
+                }
+                GrantScope::Persistent { .. } | GrantScope::RuleAmendment { .. } => {
+                    live.add_persistent_rules(&rules)?;
+                    return Ok(Arc::new(NoopRememberedApproval));
+                }
+                GrantScope::Once | GrantScope::Deny { .. } => {}
+            }
+        }
         Ok(Arc::new(PermissionRuleApproval {
             rules,
             workspace_root: self.workspace_root.clone(),
@@ -111,6 +349,9 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
     }
 
     fn always_allow_unavailable_reason(&self, interaction: &PendingInteraction) -> Option<String> {
+        if interaction.approval_mode == ApprovalMode::UserOnce {
+            return Some("Requires single-use human confirmation".to_string());
+        }
         let InteractionKind::ToolApproval {
             tool_name,
             arguments,
@@ -128,12 +369,40 @@ impl ApprovalRecorder for RuntimeApprovalRecorder {
             false,
         )
         .with_annotations(annotations.clone());
-        crate::permission::scoped_always_allow_rules_checked(
-            &request,
-            self.workspace_root.as_deref(),
-            &self.protected_paths,
+        let engine = self.build_engine();
+        suggest_prefix_rules_or_exact(&request, &engine, &[])
+            .err()
+            .map(|reason| reason.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::ToolAnnotations;
+    use serde_json::json;
+
+    #[test]
+    fn remembered_rule_approval_never_matches_unrelated_readonly_tool() {
+        let approval = PermissionRuleApproval {
+            rules: vec![
+                PermissionRule::new("run_cmd", loom_core::PermissionDecision::allow())
+                    .with_command("cargo test *"),
+            ],
+            workspace_root: None,
+            protected_paths: Vec::new(),
+        };
+        let readonly_req = PermissionRequest::new(
+            "call-ro",
+            "read_file",
+            json!({"path": ".env"}),
+            PermissionMode::new(PermissionMode::DEFAULT),
+            true,
         )
-        .err()
-        .map(|reason| reason.to_string())
+        .with_annotations(ToolAnnotations {
+            read_only_hint: true,
+            ..ToolAnnotations::default()
+        });
+        assert!(!approval.matches(&readonly_req));
     }
 }

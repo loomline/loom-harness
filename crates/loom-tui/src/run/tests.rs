@@ -318,6 +318,7 @@ fn welcome_builder_refreshes_welcome_on_snapshot_and_state_changes() {
     // RpcOutcome::Refreshed refreshes welcome from the refreshed snapshot.
     let mut refreshed = minimal_snapshot();
     refreshed.session_id = state.session_id.clone();
+    refreshed.seq = 2;
     refreshed.info.model = Some("claude-sonnet-4-5".to_string());
     refreshed.info.provider = Some("anthropic".to_string());
     let _ = state.apply_rpc(RpcOutcome::Refreshed(Ok(
@@ -391,7 +392,7 @@ async fn attach_file_rejects_oversized_sparse_file_via_metadata_without_reading(
 
     let outcome = execute_effect(Effect::AttachFile { path }, &client, "session-1").await;
     match outcome {
-        RpcOutcome::Attachment { name, result } => {
+        RpcOutcome::Attachment { name, result, .. } => {
             assert_eq!(name, "huge.bin");
             match result {
                 Err(ClientError::Transport(message)) => {
@@ -510,6 +511,7 @@ async fn attach_file_resolves_relative_path_against_workspace() {
         RpcOutcome::Attachment {
             name,
             result: Ok(committed),
+            ..
         } => {
             assert_eq!(name, "clip.mp3");
             assert_eq!(committed.attachment_ref.media_type, "audio/mpeg");
@@ -569,7 +571,7 @@ async fn attach_file_read_failure_reports_transport_error_without_server_call() 
     )
     .await;
     match outcome {
-        RpcOutcome::Attachment { name, result } => {
+        RpcOutcome::Attachment { name, result, .. } => {
             assert_eq!(
                 name,
                 missing

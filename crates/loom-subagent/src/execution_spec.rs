@@ -330,7 +330,7 @@ pub fn enforce_child_broker_grant(
         return decision;
     }
     match decision {
-        PermissionDecision::Ask { reason } => PermissionDecision::deny(format!(
+        PermissionDecision::Ask { reason, .. } => PermissionDecision::deny(format!(
             "child session `{child_session_id}` has no granted approval broker: {reason}"
         )),
         other => other,

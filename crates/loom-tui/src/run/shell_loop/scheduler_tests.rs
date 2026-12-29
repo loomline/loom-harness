@@ -47,6 +47,7 @@ fn request(tab_id: u64, session_id: &str, effect: Effect) -> EffectRequest {
         connection_id: CONNECTION.to_string(),
         session_id: session_id.to_string(),
         workspace: None,
+        connection_gen: None,
         effect,
     }
 }
@@ -254,4 +255,68 @@ async fn effects_queued_for_a_removed_client_report_their_own_failure_outcome() 
         matches!(history.outcome, RpcOutcome::History { result: Err(_), .. }),
         "history loading must be released on the error path"
     );
+}
+
+#[tokio::test]
+async fn publish_reconnected_client_never_exposes_client_before_gen_update() {
+    let mut fx = fixture().await;
+    let (client2, _events2, mut peer2) = connect_pair().await;
+    fx.scheduler.set_connection_gen(CONNECTION, 1).await;
+    fx.clients.write().await.clear();
+
+    let gens = fx.scheduler.connection_gens_for_test();
+    {
+        let gen_guard = gens.write().await;
+        let mut publish = std::pin::pin!(crate::run::reconnect::publish_reconnected_client(
+            &fx.scheduler,
+            &fx.clients,
+            CONNECTION,
+            2,
+            client2,
+        ));
+        let waker = futures_util_noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            publish.as_mut().poll(&mut cx).is_pending(),
+            "publish must await generation lock before inserting replacement client"
+        );
+        assert!(
+            !fx.clients.read().await.contains_key(CONNECTION),
+            "replacement client must not be inserted while generation update is pending"
+        );
+        drop(gen_guard);
+        publish.await;
+    }
+    assert!(fx.clients.read().await.contains_key(CONNECTION));
+    assert_eq!(gens.read().await.get(CONNECTION).copied(), Some(2));
+
+    let mut stale_req = request(1, "s1", prompt("old-gen"));
+    stale_req.connection_gen = Some(1);
+    fx.scheduler.submit(stale_req);
+    let outcome = next_outcome(&mut fx.outcomes).await;
+    match outcome.outcome {
+        RpcOutcome::Prompt {
+            result: Err(error), ..
+        } => {
+            assert!(
+                error.to_string().contains("stale generation"),
+                "expected stale generation error, got {error}"
+            );
+        }
+        other => panic!("expected stale generation prompt error, got {other:?}"),
+    }
+    assert_no_request(&mut peer2).await;
+}
+
+fn futures_util_noop_waker() -> std::task::Waker {
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+    unsafe fn clone(_: *const ()) -> RawWaker {
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    unsafe fn wake(_: *const ()) {}
+    unsafe fn wake_by_ref(_: *const ()) {}
+    unsafe fn drop_waker(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+    // SAFETY: vtable functions are no-ops and do not dereference the null data pointer.
+    unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
 }

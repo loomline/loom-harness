@@ -886,6 +886,7 @@ impl RuntimeSession {
     }
 
     fn apply_switch_session(&mut self, session_id: &str) -> Result<(), LoomError> {
+        self.permission_mode = self.live_permission_mode();
         let old_id = self.session_id.clone();
         let target_session = self.store.load(session_id)?;
         let new_branch_id = if target_session.branch_id.is_empty() {

@@ -197,7 +197,16 @@ impl Transcript {
                 }
                 true
             }
-            SessionEvent::AgentEnd { .. } => self.flush_reveal(),
+            SessionEvent::AgentEnd { reason } => {
+                let mut changed = self.flush_reveal();
+                let note = match reason {
+                    loom_app_client::AgentEndReason::Cancelled => "cancelled",
+                    loom_app_client::AgentEndReason::Error => "error",
+                    _ => "interrupted",
+                };
+                changed |= self.finalize_in_flight_cells(note);
+                changed
+            }
             SessionEvent::AgentStart
             | SessionEvent::StateChanged { .. }
             | SessionEvent::TurnStart { .. }
@@ -597,6 +606,64 @@ impl Transcript {
         }
     }
 
+    fn finalize_in_flight_cells(&mut self, note: &str) -> bool {
+        let mut changed = false;
+        if let Some(active) = self.active.take()
+            && let Some(cell) = self.cells.get_mut(active.cell_index)
+        {
+            cell.set_finalized(true);
+            cell.invalidate();
+            changed = true;
+        }
+        let start = self.committed_cell_count.min(self.cells.len());
+        for cell in &mut self.cells[start..] {
+            match &mut cell.kind {
+                CellKind::Tool {
+                    status,
+                    is_error,
+                    output,
+                    progress,
+                    started_at,
+                    ..
+                } if *status == ToolStatus::Running => {
+                    *status = ToolStatus::Done;
+                    *is_error = true;
+                    *progress = None;
+                    *started_at = None;
+                    if output.is_empty() {
+                        *output = note.to_string();
+                    }
+                    cell.set_finalized(true);
+                    cell.invalidate();
+                    changed = true;
+                }
+                CellKind::ActivityGroup { entries, .. } => {
+                    let mut group_changed = false;
+                    for entry in entries.iter_mut() {
+                        if let super::cell::ActivityEntry::Tool { tool, .. } = entry
+                            && tool.status == ToolStatus::Running
+                        {
+                            tool.status = ToolStatus::Done;
+                            tool.is_error = true;
+                            tool.progress = None;
+                            tool.started_at = None;
+                            if tool.output.is_empty() {
+                                tool.output = note.to_string();
+                            }
+                            group_changed = true;
+                        }
+                    }
+                    if group_changed {
+                        activity_group::update_group_state(cell);
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+
     fn apply_message_end(&mut self, message_id: &str, message: &loom_app_client::Message) -> bool {
         if !matches!(message.role, Role::System)
             && let Some(kind) = descriptors::message_cell_kind(message, &self.render_descriptors)
@@ -643,6 +710,20 @@ impl Transcript {
                     );
                 }
                 self.reconcile_streamed_tool_calls(taken, &message.content);
+                if matches!(
+                    message.stop_reason,
+                    Some(
+                        loom_app_client::StopReason::Cancelled | loom_app_client::StopReason::Error
+                    )
+                ) {
+                    let note =
+                        if message.stop_reason == Some(loom_app_client::StopReason::Cancelled) {
+                            "cancelled"
+                        } else {
+                            "error"
+                        };
+                    self.finalize_in_flight_cells(note);
+                }
                 true
             }
             Role::Tool | Role::System => false,

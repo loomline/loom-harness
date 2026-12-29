@@ -62,6 +62,7 @@ pub(crate) struct ResubscribeRequest {
 #[derive(Default)]
 pub(crate) struct ResubscribeApplied {
     pub effects: Vec<TabEffects>,
+    pub unsubscribe_tasks: Vec<super::shell::UnsubscribeTask>,
     pub changed: bool,
     pub restart_reconnect: bool,
 }
@@ -308,6 +309,17 @@ impl Shell {
             return applied;
         }
         let Some(tab_index) = self.tab_index_by_id(tab_id) else {
+            if result.is_ok() {
+                applied
+                    .unsubscribe_tasks
+                    .push(super::shell::UnsubscribeTask {
+                        connection_id,
+                        session_id,
+                        is_watcher: false,
+                        wait_on_busy: false,
+                        cancel: false,
+                    });
+            }
             applied.effects = self.finish_resubscribe(connection_index);
             applied.changed = !applied.effects.is_empty();
             return applied;
@@ -315,6 +327,17 @@ impl Shell {
         if self.tabs[tab_index].connection_id != connection_id
             || self.tabs[tab_index].state.session_id != session_id
         {
+            if result.is_ok() {
+                applied
+                    .unsubscribe_tasks
+                    .push(super::shell::UnsubscribeTask {
+                        connection_id: connection_id.clone(),
+                        session_id,
+                        is_watcher: false,
+                        wait_on_busy: false,
+                        cancel: false,
+                    });
+            }
             if self.tabs[tab_index].connection_id == connection_id {
                 let tab = &mut self.tabs[tab_index];
                 tab.resubscribing = false;
@@ -345,10 +368,13 @@ impl Shell {
                 tab.resubscribing = false;
                 // The subscribe snapshot is authoritative for the cursor and
                 // transcript regardless of whether the server also replayed
-                // events; adopt it before applying buffered live events.
-                // Buffered events stay queued while a switch on this tab is
-                // still outstanding; they may belong to its target session.
-                let mut effects = tab.state.apply_resync(&result.snapshot);
+                // events; when `replayed: false`, bypass `is_stale_snapshot`
+                // and reset the cursor directly to the snapshot.
+                let mut effects = if result.replayed {
+                    tab.state.apply_resync(&result.snapshot)
+                } else {
+                    tab.state.apply_authoritative_resync(&result.snapshot)
+                };
                 effects.extend(tab.drain_buffered_if_settled());
                 tab.disconnected = false;
                 tab.state.mark_reconnected();
@@ -375,6 +401,11 @@ impl Shell {
                     let tab = &mut self.tabs[tab_index];
                     tab.resubscribing = false;
                     tab.buffered_events.clear();
+                    tab.state.running = false;
+                    if tab.state.status != loom_app_client::SessionStatus::Killed {
+                        tab.state.status = loom_app_client::SessionStatus::Idle;
+                    }
+                    tab.state.set_activity(crate::app::Activity::Idle);
                     tab.state.report_error("resubscribe", &error);
                     applied
                         .effects
@@ -459,6 +490,11 @@ impl super::shell_loop::Runner<'_> {
         let routed = self.shell.handle_connection_event(&connection_id, event);
         self.apply_shell_event_result(routed)?;
         if immediate {
+            if let Some(conn) = self.shell.connection(&connection_id) {
+                self.effects
+                    .set_connection_gen(&connection_id, conn.generation)
+                    .await;
+            }
             if reconnectable {
                 self.ensure_reconnect(&connection_id);
             } else {
@@ -499,10 +535,21 @@ impl super::shell_loop::Runner<'_> {
         else {
             return Ok(());
         };
-        self.clients
-            .write()
-            .await
-            .insert(connection_id.clone(), client.clone());
+        if let Some(conn) = self.shell.connection(&connection_id) {
+            publish_reconnected_client(
+                &self.effects,
+                &self.clients,
+                &connection_id,
+                conn.generation,
+                client.clone(),
+            )
+            .await;
+        } else {
+            self.clients
+                .write()
+                .await
+                .insert(connection_id.clone(), client.clone());
+        }
         let tx = self.event_tx.clone();
         self.forwarders.spawn(async move {
             super::shell_loop::forward_connection_events(connection_id, &mut events, tx).await;
@@ -528,6 +575,9 @@ impl super::shell_loop::Runner<'_> {
         for batch in applied.effects {
             self.dispatch_effects(batch.tab_id, batch.effects)?;
         }
+        for task in applied.unsubscribe_tasks {
+            self.spawn_unsubscribe(task);
+        }
         if applied.changed {
             self.coalescer.request(self.start.elapsed());
         }
@@ -536,6 +586,22 @@ impl super::shell_loop::Runner<'_> {
         }
         Ok(())
     }
+}
+
+pub(super) async fn publish_reconnected_client(
+    effects: &super::shell_loop::EffectScheduler,
+    clients: &tokio::sync::RwLock<std::collections::HashMap<String, AppClient>>,
+    connection_id: &str,
+    generation: u64,
+    client: AppClient,
+) {
+    // Publish the new generation before making the replacement client visible
+    // so queued pre-disconnect lane requests never fire against it.
+    effects.set_connection_gen(connection_id, generation).await;
+    clients
+        .write()
+        .await
+        .insert(connection_id.to_string(), client);
 }
 
 pub(super) async fn apply_resubscribed_outcome(

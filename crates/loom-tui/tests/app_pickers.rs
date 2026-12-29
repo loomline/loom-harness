@@ -481,19 +481,19 @@ fn permission_mode_picker_navigation_and_selection() {
     let effects = press(&mut state, key(KeyCode::Enter));
     assert_eq!(
         effects,
-        vec![Effect::SetPermissionMode("bypass".to_string())]
+        vec![Effect::SetPermissionMode("guarded".to_string())]
     );
     assert!(state.modals.is_empty());
 
-    let mut state = permission_state(3);
+    let mut state = permission_state(4);
     press(&mut state, key(KeyCode::Down));
     match state.modals.top() {
-        Some(Modal::PermissionModePicker { selected, .. }) => assert_eq!(*selected, 3),
+        Some(Modal::PermissionModePicker { selected, .. }) => assert_eq!(*selected, 4),
         other => panic!("expected permission picker, got {other:?}"),
     }
     press(&mut state, key(KeyCode::Up));
     match state.modals.top() {
-        Some(Modal::PermissionModePicker { selected, .. }) => assert_eq!(*selected, 2),
+        Some(Modal::PermissionModePicker { selected, .. }) => assert_eq!(*selected, 3),
         other => panic!("expected permission picker, got {other:?}"),
     }
     assert!(press(&mut state, key(KeyCode::Esc)).is_empty());
@@ -511,6 +511,8 @@ fn permission_mode_picker_descriptors_digit_jump_and_high_risk_confirm() {
             risk: Some(PermissionModeRisk::Low),
             badge: Some("From settings".to_string()),
             disabled_reason: None,
+            aliases: Vec::new(),
+            cycle_eligible: true,
         },
         PermissionModeDescriptor {
             id: "bypass".to_string(),
@@ -519,6 +521,8 @@ fn permission_mode_picker_descriptors_digit_jump_and_high_risk_confirm() {
             risk: Some(PermissionModeRisk::High),
             badge: None,
             disabled_reason: None,
+            aliases: Vec::new(),
+            cycle_eligible: false,
         },
     ];
     let mut state = new_state();

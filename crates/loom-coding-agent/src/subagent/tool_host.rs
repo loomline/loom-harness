@@ -25,10 +25,11 @@ use super::{SubagentContext, SubagentHost};
 fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
     match mode.as_str() {
         PermissionMode::BYPASS => 0,
-        PermissionMode::ACCEPT_EDITS => 1,
-        PermissionMode::DEFAULT => 2,
-        PermissionMode::DONT_ASK => 3,
-        _ => 3,
+        PermissionMode::GUARDED => 1,
+        PermissionMode::ACCEPT_EDITS => 2,
+        PermissionMode::DEFAULT => 3,
+        PermissionMode::DONT_ASK => 4,
+        _ => 4,
     }
 }
 
@@ -499,9 +500,9 @@ impl SubagentToolHost for SubagentHost {
         mut definition: SubagentDefinition,
     ) -> Result<SubagentDefinition, LoomError> {
         let caller = self.context_for(caller_session_id)?;
-        let parent_mode = caller.permission_snapshot.mode();
+        let parent_mode = caller.permission_snapshot.effective_mode();
         if let Some(child_mode) = &definition.permission_mode
-            && mode_restrictiveness(child_mode) < mode_restrictiveness(parent_mode)
+            && mode_restrictiveness(child_mode) < mode_restrictiveness(&parent_mode)
         {
             return Err(LoomError::new(
                 ErrorKind::Permission,
@@ -512,7 +513,7 @@ impl SubagentToolHost for SubagentHost {
             ));
         }
         if definition.permission_mode.is_none() {
-            definition.permission_mode = Some(parent_mode.clone());
+            definition.permission_mode = Some(parent_mode);
         }
         if caller.permission_snapshot.is_plan_mode() && !definition.read_only {
             return Err(LoomError::new(

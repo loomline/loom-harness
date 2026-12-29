@@ -276,7 +276,7 @@ pub(crate) async fn assemble_model_request(
                     .with_retryable(false)
                     .with_phase(ErrorPhase::Setup))
                 }
-                Either::Left((Ok(PermissionDecision::Ask { reason }), _)) => {
+                Either::Left((Ok(PermissionDecision::Ask { reason, .. }), _)) => {
                     Err(model_call_denied(&format!("approval required: {reason}")))
                 }
                 Either::Left((Err(error), _)) => Err(model_call_denied(&error.message)),

@@ -79,7 +79,11 @@ async fn default_mode_asks_for_bash_and_write_and_broker_allow_executes() {
             "write",
             json!({"path": "notes.txt", "content": "hello"}),
         ),
-        assistant_call("call_bash", "bash", json!({"command": "echo hi-from-bash"})),
+        assistant_call(
+            "call_bash",
+            "bash",
+            json!({"command": "touch bash-ran.txt"}),
+        ),
         assistant_text("done"),
     ]));
     let mut session =
@@ -106,7 +110,7 @@ async fn default_mode_asks_for_bash_and_write_and_broker_allow_executes() {
         results[0].2
     );
     assert!(!results[1].1, "{}", results[1].2);
-    assert!(results[1].2.contains("hi-from-bash"), "{}", results[1].2);
+    assert!(workspace.join("bash-ran.txt").exists());
 
     let requests = broker.requests();
     assert_eq!(requests.len(), 2);
@@ -165,7 +169,7 @@ async fn default_mode_without_broker_fails_closed_with_approval_required() {
             "write",
             json!({"path": "notes.txt", "content": "hello"}),
         ),
-        assistant_call("call_bash", "bash", json!({"command": "echo nope"})),
+        assistant_call("call_bash", "bash", json!({"command": "touch nope.txt"})),
         assistant_text("done"),
     ]));
     let mut session =
@@ -241,7 +245,7 @@ async fn accept_edits_allows_write_without_broker_but_asks_bash() {
             "write",
             json!({"path": "notes.txt", "content": "hello"}),
         ),
-        assistant_call("call_bash", "bash", json!({"command": "echo nope"})),
+        assistant_call("call_bash", "bash", json!({"command": "touch nope.txt"})),
         assistant_text("done"),
     ]));
     let mut session =

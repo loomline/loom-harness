@@ -2,7 +2,7 @@ mod common;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use common::{TestEnv, create_session, spawn_server, upload};
+use common::{TestEnv, create_session, spawn_server_with, upload};
 use serde_json::{Value, json};
 
 fn with_bytes(base: &Value, bytes: usize) -> Value {
@@ -14,7 +14,12 @@ fn with_bytes(base: &Value, bytes: usize) -> Value {
 #[tokio::test]
 async fn artifact_read_uses_stored_length_not_client_ref_bytes() {
     let env = TestEnv::new(vec![]);
-    let (mut client, _handle) = spawn_server(&env);
+    let config = env
+        .server_config()
+        .with_attachment_processor(std::sync::Arc::new(
+            loom_app_server::PassthroughAttachmentProcessor,
+        ));
+    let (mut client, _handle) = spawn_server_with(&env, config, 64 * 1024);
     client.initialize().await;
     let session_id = create_session(&mut client).await;
     let committed = upload(

@@ -54,6 +54,33 @@ pub trait ApprovalRecorder: Send + Sync {
     fn always_allow_unavailable_reason(&self, _interaction: &PendingInteraction) -> Option<String> {
         None
     }
+
+    /// Computes selectable approval scopes, rule preview strings, and any
+    /// unavailability reason for `request`. Defaults to checking
+    /// [`Self::always_allow_unavailable_reason`] for backward compatibility.
+    fn suggest_approval_scopes(
+        &self,
+        request: &PermissionRequest,
+    ) -> crate::permission_control::ApprovalScopePlan {
+        if request.approval_mode == loom_core::ApprovalMode::UserOnce {
+            return crate::permission_control::ApprovalScopePlan::once_only(Some(
+                "Requires single-use human confirmation".to_string(),
+            ));
+        }
+        let probe = PendingInteraction::tool_approval(
+            &request.call_id,
+            &request.call_id,
+            &request.tool_name,
+            request.arguments.clone(),
+            None,
+        )
+        .with_tool_annotations(request.annotations.clone())
+        .with_approval_mode(request.approval_mode);
+        if let Some(reason) = self.always_allow_unavailable_reason(&probe) {
+            return crate::permission_control::ApprovalScopePlan::once_only(Some(reason));
+        }
+        crate::permission_control::ApprovalScopePlan::default()
+    }
 }
 
 /// Result of applying a model switch through a lock-free [`ModelSwitchHandle`].
@@ -469,6 +496,21 @@ impl BackendCapabilities {
     }
 
     /// True when `mode` is in the advertised permission mode list.
+    /// Resolves a canonical permission mode id or declared alias
+    /// (case-insensitive) against [`Self::permission_mode_descriptors`].
+    pub fn resolve_permission_mode(
+        &self,
+        input: &str,
+    ) -> Option<&loom_protocol::PermissionModeDescriptor> {
+        let needle = input.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.permission_mode_descriptors
+            .iter()
+            .find(|desc| desc.matches_input(needle))
+    }
+
     pub fn allows_permission_mode(&self, mode: &str) -> bool {
         !mode.trim().is_empty() && self.permission_modes.iter().any(|item| item == mode)
     }
@@ -1044,6 +1086,14 @@ pub trait SessionBackend: Send {
     /// Optional lock-free handle allowing `session/set_model` while a turn
     /// holds the backend lock or while the session is paused.
     fn model_switch_handle(&self) -> Option<Arc<dyn ModelSwitchHandle>> {
+        None
+    }
+
+    /// Optional lock-free handle allowing `session/set_permission_mode` while
+    /// a turn or approval holds the backend lock.
+    fn permission_mode_switch_handle(
+        &self,
+    ) -> Option<Arc<dyn crate::permission_control::PermissionModeSwitchHandle>> {
         None
     }
 

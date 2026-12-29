@@ -557,7 +557,7 @@ impl RuntimeSession {
                 )
                 .with_retryable(false)),
             ),
-            PermissionDecision::Ask { reason } => (
+            PermissionDecision::Ask { reason, .. } => (
                 "ask_unbrokered_denied",
                 Err(LoomError::new(
                     ErrorKind::Permission,

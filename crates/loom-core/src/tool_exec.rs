@@ -19,7 +19,9 @@ use crate::hooks::{HookRegistry, ToolCallContext, ToolCallPayload, ToolGate};
 use crate::message::ToolResult;
 use crate::middleware::MiddlewareRegistry;
 use crate::observability::SPAN_TOOL_CALL;
-use crate::permission::{PermissionBroker, PermissionDecision, PermissionRequest};
+use crate::permission::{
+    ApprovalMode, ApprovalReason, PermissionBroker, PermissionDecision, PermissionRequest,
+};
 use crate::tool::{
     ExecutionMode, Tool, ToolAnnotations, ToolContext, ToolOrigin, ToolUpdateSender,
 };
@@ -142,7 +144,7 @@ async fn await_broker(
             PermissionDecision::Deny { reason } => BrokerOutcome::Deny(reason),
             PermissionDecision::UserRejected { reason } => BrokerOutcome::UserRejected(reason),
             PermissionDecision::TimedOut { reason } => BrokerOutcome::TimedOut(reason),
-            PermissionDecision::Ask { reason } => BrokerOutcome::Ask(reason),
+            PermissionDecision::Ask { reason, .. } => BrokerOutcome::Ask(reason),
         },
         Either::Left((Err(error), _)) => BrokerOutcome::Failed(error),
         Either::Right((_, _)) => BrokerOutcome::Cancelled,
@@ -498,7 +500,7 @@ pub(crate) async fn preflight_tool_call(
         }
     };
     let origin = origins.get(&ctx.tool_name).cloned();
-    let request = permission_request(
+    let mut request = permission_request(
         &ctx,
         config,
         is_read_only,
@@ -531,7 +533,7 @@ pub(crate) async fn preflight_tool_call(
         }
         None => PermissionDecision::Allow,
     };
-    let ask_reason = match (hook_ask, policy_decision) {
+    let ask_plan = match (hook_ask, policy_decision) {
         (_, PermissionDecision::Deny { reason }) => {
             cancel_guard.disarm();
             return PreflightOutcome::Result {
@@ -554,17 +556,72 @@ pub(crate) async fn preflight_tool_call(
             Some(hook_reason),
             PermissionDecision::Ask {
                 reason: policy_reason,
+                approval_mode,
+                execution_scope,
+                execution_scope_label,
             },
-        ) => Some(format!("{hook_reason}; {policy_reason}")),
-        (Some(hook_reason), PermissionDecision::Allow) => Some(hook_reason),
-        (None, PermissionDecision::Ask { reason }) => Some(reason),
+        ) => {
+            let combined = format!("{hook_reason}; {policy_reason}");
+            Some((
+                ApprovalReason::PolicyMessage {
+                    detail: combined.clone(),
+                },
+                combined,
+                approval_mode,
+                execution_scope,
+                execution_scope_label,
+            ))
+        }
+        (Some(hook_reason), PermissionDecision::Allow) => Some((
+            ApprovalReason::HookAsk {
+                source: hook_reason.clone(),
+            },
+            hook_reason,
+            ApprovalMode::Standard,
+            None,
+            None,
+        )),
+        (
+            None,
+            PermissionDecision::Ask {
+                reason,
+                approval_mode,
+                execution_scope,
+                execution_scope_label,
+            },
+        ) => Some((
+            ApprovalReason::PolicyMessage {
+                detail: reason.clone(),
+            },
+            reason,
+            approval_mode,
+            execution_scope,
+            execution_scope_label,
+        )),
         (None, PermissionDecision::Allow) => None,
     };
-    if let Some(reason) = ask_reason {
+    if let Some((
+        reason_record,
+        reason_text,
+        approval_mode,
+        execution_scope,
+        execution_scope_label,
+    )) = ask_plan
+    {
+        if request.reason.is_none() {
+            request.reason = Some(reason_record);
+        }
+        request.approval_mode = approval_mode;
+        if execution_scope.is_some() {
+            request.execution_scope = execution_scope;
+        }
+        if execution_scope_label.is_some() {
+            request.execution_scope_label = execution_scope_label;
+        }
         let Some(broker) = &config.permission_broker else {
             cancel_guard.disarm();
             return PreflightOutcome::Result {
-                result: approval_required(&reason),
+                result: approval_required(&reason_text),
             };
         };
         if let Err(outcome) = broker_decision(broker, &request, &tool_cancel).await {

@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use loom_core::{
-    ApprovalAuditEvent, ErrorKind, LoomError, PermissionDecision, PermissionPolicy,
+    ApprovalAuditEvent, ApprovalMode, ErrorKind, LoomError, PermissionDecision, PermissionPolicy,
     PermissionRequest,
 };
-use loom_policy::{PermissionRule, is_protected_path, resolve_path_with_symlinks};
+use loom_policy::{PermissionRule, PolicyEngine, is_protected_path, resolve_path_with_symlinks};
 use serde::{Deserialize, Serialize};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -467,6 +467,8 @@ pub struct SessionGrantKey {
     pub resolved_paths: Vec<PathBuf>,
     pub extension_generation: Option<u64>,
     pub policy_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_scope: Option<String>,
 }
 
 fn canonical_resolved_path(raw: &str, workspace_root: Option<&Path>) -> PathBuf {
@@ -495,6 +497,20 @@ impl SessionGrantKey {
         request: &PermissionRequest,
         workspace_root: Option<&Path>,
         policy_fingerprint: impl Into<String>,
+    ) -> Option<Self> {
+        Self::from_request_with_scope(
+            request,
+            workspace_root,
+            policy_fingerprint,
+            request.execution_scope.as_deref(),
+        )
+    }
+
+    pub fn from_request_with_scope(
+        request: &PermissionRequest,
+        workspace_root: Option<&Path>,
+        policy_fingerprint: impl Into<String>,
+        execution_scope: Option<&str>,
     ) -> Option<Self> {
         let mut canonical_command: Option<Vec<String>> = None;
         if let Some(cmd_key) = request.annotations.shell_command_arg.as_deref()
@@ -550,18 +566,33 @@ impl SessionGrantKey {
             resolved_paths,
             extension_generation: request.extension_generation,
             policy_fingerprint: policy_fingerprint.into(),
+            execution_scope: execution_scope.map(str::to_string),
         })
     }
 }
 
-/// In-memory session-scoped approval cache keyed by [`SessionGrantKey`].
+#[derive(Debug, Clone, PartialEq)]
+struct SessionScopedRule {
+    rule: PermissionRule,
+    policy_fingerprint: String,
+    execution_scope: Option<String>,
+}
+
+#[derive(Default)]
+struct SessionGrantCacheState {
+    keys: HashSet<SessionGrantKey>,
+    rules: Vec<SessionScopedRule>,
+}
+
+/// In-memory session-scoped approval cache keyed by `(policy_fingerprint,
+/// execution_scope)` plus request identity or scoped prefix rules.
 ///
-/// Never overrides a current policy `Deny` decision, never authorizes a
-/// protected path write, and never authorizes an outside-workspace `workdir`
-/// escalation.
+/// Never overrides a current policy `Deny` decision, never bypasses
+/// `ApprovalMode::UserOnce`, never authorizes a protected path write, and never
+/// authorizes an outside-workspace `workdir` escalation.
 #[derive(Clone, Default)]
 pub struct SessionGrantCache {
-    keys: Arc<Mutex<HashSet<SessionGrantKey>>>,
+    state: Arc<Mutex<SessionGrantCacheState>>,
 }
 
 impl SessionGrantCache {
@@ -570,14 +601,46 @@ impl SessionGrantCache {
     }
 
     pub fn insert(&self, key: SessionGrantKey) {
-        self.keys
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .keys
             .insert(key);
     }
 
+    /// Insert a scoped `Allow` rule (for example `cargo test *`) valid for
+    /// this session only while `(policy_fingerprint, execution_scope)` matches.
+    pub fn insert_rule(
+        &self,
+        rule: PermissionRule,
+        execution_scope: Option<&str>,
+        policy_fingerprint: impl Into<String>,
+    ) {
+        if !matches!(rule.decision, PermissionDecision::Allow) {
+            return;
+        }
+        let entry = SessionScopedRule {
+            rule,
+            policy_fingerprint: policy_fingerprint.into(),
+            execution_scope: execution_scope.map(str::to_string),
+        };
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.rules.contains(&entry) {
+            guard.rules.push(entry);
+        }
+    }
+
+    pub fn rule_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rules
+            .len()
+    }
+
     pub fn len(&self) -> usize {
-        self.keys.lock().unwrap_or_else(|e| e.into_inner()).len()
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.keys.len() + guard.rules.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -585,7 +648,9 @@ impl SessionGrantCache {
     }
 
     pub fn clear(&self) {
-        self.keys.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.keys.clear();
+        guard.rules.clear();
     }
 
     pub fn allows(
@@ -596,10 +661,38 @@ impl SessionGrantCache {
         protected_paths: &[String],
         policy_fingerprint: &str,
     ) -> bool {
-        if matches!(
-            current_policy.evaluate(request),
-            PermissionDecision::Deny { .. }
-        ) {
+        self.allows_with_scope(
+            request,
+            current_policy,
+            request.execution_scope.as_deref(),
+            workspace_root,
+            protected_paths,
+            policy_fingerprint,
+        )
+    }
+
+    pub fn allows_with_scope(
+        &self,
+        request: &PermissionRequest,
+        current_policy: &dyn PermissionPolicy,
+        execution_scope: Option<&str>,
+        workspace_root: Option<&Path>,
+        protected_paths: &[String],
+        policy_fingerprint: &str,
+    ) -> bool {
+        if request.approval_mode == ApprovalMode::UserOnce {
+            return false;
+        }
+        let decision = current_policy.evaluate(request);
+        if matches!(decision, PermissionDecision::Deny { .. })
+            || matches!(
+                decision,
+                PermissionDecision::Ask {
+                    approval_mode: ApprovalMode::UserOnce,
+                    ..
+                }
+            )
+        {
             return false;
         }
         if let Some(ws) = workspace_root
@@ -626,14 +719,44 @@ impl SessionGrantCache {
                 return false;
             }
         }
-        let Some(key) = SessionGrantKey::from_request(request, workspace_root, policy_fingerprint)
-        else {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = SessionGrantKey::from_request_with_scope(
+            request,
+            workspace_root,
+            policy_fingerprint,
+            execution_scope,
+        ) && guard.keys.contains(&key)
+        {
+            return true;
+        }
+        let matching_rules: Vec<PermissionRule> = guard
+            .rules
+            .iter()
+            .filter(|entry| {
+                entry.policy_fingerprint == policy_fingerprint
+                    && entry.execution_scope.as_deref() == execution_scope
+            })
+            .map(|entry| entry.rule.clone())
+            .collect();
+        drop(guard);
+        if matching_rules.is_empty() {
             return false;
-        };
-        self.keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&key)
+        }
+        let mut eval_req = request.clone();
+        eval_req.mode = loom_core::PermissionMode::new(loom_core::PermissionMode::DONT_ASK);
+        eval_req.is_read_only = false;
+        eval_req.annotations.read_only_hint = false;
+        let mut engine = PolicyEngine::with_rules(
+            loom_core::PermissionMode::new(loom_core::PermissionMode::DONT_ASK),
+            matching_rules,
+        );
+        if let Some(ws) = workspace_root {
+            engine = engine.with_workspace_root(ws.to_path_buf());
+        }
+        if !protected_paths.is_empty() {
+            engine = engine.with_protected_paths(protected_paths.iter().cloned());
+        }
+        matches!(engine.evaluate(&eval_req), PermissionDecision::Allow)
     }
 }
 

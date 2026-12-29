@@ -74,12 +74,18 @@ pub(super) async fn attachment_commit(
 ) -> Result<Value, RpcError> {
     let params: AttachmentCommitParams = parse_params(request)?;
     let mut uploads = state.uploads.lock().await;
-    let result = crate::attachments::commit(
+    let (result, owner_session_id) = crate::attachments::commit(
         &mut uploads,
         state.config.blob_store.as_ref(),
+        state.config.attachment_processor.as_ref(),
         &params.upload_id,
     )
     .await?;
+    state.ownership.record_attachment_owner(
+        result.attachment_ref.artifact_ref.id.clone(),
+        result.attachment_ref.sha256.clone(),
+        owner_session_id,
+    );
     to_value(result)
 }
 

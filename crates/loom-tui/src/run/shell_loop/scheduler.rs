@@ -44,6 +44,7 @@ type Clients = Arc<RwLock<HashMap<String, AppClient>>>;
 /// Runs effects for every tab under the ordering contract in the module docs.
 pub(in crate::run) struct EffectScheduler {
     clients: Clients,
+    connection_gens: Arc<RwLock<HashMap<String, u64>>>,
     outcome_tx: mpsc::UnboundedSender<OutcomeEnvelope>,
     lanes: HashMap<u64, mpsc::UnboundedSender<EffectRequest>>,
     tasks: JoinSet<()>,
@@ -56,19 +57,35 @@ impl EffectScheduler {
     ) -> Self {
         Self {
             clients,
+            connection_gens: Arc::new(RwLock::new(HashMap::new())),
             outcome_tx,
             lanes: HashMap::new(),
             tasks: JoinSet::new(),
         }
     }
 
+    /// Record the current generation for `connection_id` so pre-disconnect
+    /// lane requests cannot fire against a replacement client before resubscribe.
+    pub(in crate::run) async fn set_connection_gen(&self, connection_id: &str, generation: u64) {
+        self.connection_gens
+            .write()
+            .await
+            .insert(connection_id.to_string(), generation);
+    }
+
+    #[cfg(test)]
+    pub(super) fn connection_gens_for_test(&self) -> Arc<RwLock<HashMap<String, u64>>> {
+        self.connection_gens.clone()
+    }
+
     /// Start or enqueue one effect request.
     pub(in crate::run) fn submit(&mut self, request: EffectRequest) {
         if is_control_effect(&request.effect) {
             let clients = self.clients.clone();
+            let gens = self.connection_gens.clone();
             let tx = self.outcome_tx.clone();
             self.tasks.spawn(async move {
-                let envelope = run_request(&clients, request).await;
+                let envelope = run_request(&clients, &gens, request, true).await;
                 let _ = tx.send(envelope);
             });
             return;
@@ -117,10 +134,11 @@ impl EffectScheduler {
     fn spawn_lane(&mut self) -> mpsc::UnboundedSender<EffectRequest> {
         let (lane_tx, mut lane_rx) = mpsc::unbounded_channel::<EffectRequest>();
         let clients = self.clients.clone();
+        let gens = self.connection_gens.clone();
         let tx = self.outcome_tx.clone();
         self.tasks.spawn(async move {
             while let Some(request) = lane_rx.recv().await {
-                let envelope = run_request(&clients, request).await;
+                let envelope = run_request(&clients, &gens, request, false).await;
                 if tx.send(envelope).is_err() {
                     break;
                 }
@@ -142,11 +160,16 @@ fn is_control_effect(effect: &Effect) -> bool {
     )
 }
 
-async fn run_request(clients: &Clients, request: EffectRequest) -> OutcomeEnvelope {
+async fn run_request(
+    clients: &Clients,
+    connection_gens: &Arc<RwLock<HashMap<String, u64>>>,
+    request: EffectRequest,
+    is_control: bool,
+) -> OutcomeEnvelope {
     // Resolve the client at execution time so a request queued before a
-    // reconnect uses the replacement client. A disconnect removes the client
-    // while requests are still queued; each must still report its own
-    // variant so switch counters and loading flags are released.
+    // reconnect uses the replacement client only when its stamped connection
+    // generation still matches. Stale non-control lane requests fail fast
+    // instead of firing before resubscribe completes.
     let connection_id = request.connection_id.clone();
     let read_only_open = matches!(
         &request.effect,
@@ -154,6 +177,25 @@ async fn run_request(clients: &Clients, request: EffectRequest) -> OutcomeEnvelo
             target: crate::app::SessionTarget::ReadOnly(_)
         }
     );
+    if !is_control && let Some(expected_gen) = request.connection_gen {
+        let current_gen = connection_gens.read().await.get(&connection_id).copied();
+        if let Some(current_gen) = current_gen
+            && current_gen != expected_gen
+        {
+            return OutcomeEnvelope {
+                tab_id: request.tab_id,
+                connection_id: connection_id.clone(),
+                read_only_open,
+                outcome: failure_outcome(
+                    request.effect,
+                    &request.session_id,
+                    ClientError::Protocol(format!(
+                        "connection reconnecting: {connection_id} (stale generation)"
+                    )),
+                ),
+            };
+        }
+    }
     let client = clients.read().await.get(&connection_id).cloned();
     let outcome = match client {
         Some(client) => {

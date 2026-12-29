@@ -178,9 +178,7 @@ async fn shared_ownership_fans_out_resolves_authoritatively_and_reconnects() {
     hooks.permission_overlay = Some(Arc::new(PermissionOverlayFn::new(
         |request: &loom_core::PermissionRequest, base, _has_rule| {
             if request.tool_name == "guarded_op" {
-                PermissionDecision::Ask {
-                    reason: "confirm guarded_op".to_string(),
-                }
+                PermissionDecision::ask("confirm guarded_op")
             } else {
                 base
             }

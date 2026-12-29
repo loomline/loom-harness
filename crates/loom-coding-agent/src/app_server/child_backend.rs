@@ -13,13 +13,14 @@ use loom_core::{
 };
 use loom_protocol::SessionInfo;
 use loom_protocol::params::StreamingBehavior;
-use loom_protocol::results::{CancelStatus, ModelSummary, SessionPromptResult};
+use loom_protocol::results::{CancelStatus, CommandInfo, ModelSummary, SessionPromptResult};
 use loom_protocol::subsession::SubsessionDescriptor;
 use loom_protocol::triggers::TriggerGroup;
 use loom_providers::ModelCatalog;
 use loom_session::{EntryKind, SessionStore};
 use loom_subagent::{
     ChildPhase, ChildRunSpec, ChildState, PauseReason, SendInputOutcome, SubagentDefinition,
+    is_agent_input_empty, split_agent_input,
 };
 
 use crate::config::Config;
@@ -52,18 +53,6 @@ fn session_killed_error(child_session_id: &str) -> LoomError {
         format!("child session `{child_session_id}` has been killed"),
     )
     .with_details(serde_json::json!({ "reason": "session_killed" }))
-}
-
-fn input_to_text(input: &AgentInput) -> String {
-    input
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            loom_core::ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn resolve_model_provider(
@@ -337,8 +326,7 @@ struct ChildSteerSink {
 
 impl SteerSink for ChildSteerSink {
     fn steer(&self, input: AgentInput) -> bool {
-        let text = input_to_text(&input);
-        if text.trim().is_empty() {
+        if is_agent_input_empty(&input) {
             return false;
         }
         let Some(host) = self
@@ -348,8 +336,13 @@ impl SteerSink for ChildSteerSink {
         else {
             return false;
         };
-        host.send_message_with_steer(&self.parent_session_id, &self.child_session_id, &text, true)
-            .is_ok()
+        host.send_agent_input_with_steer(
+            &self.parent_session_id,
+            &self.child_session_id,
+            input,
+            true,
+        )
+        .is_ok()
     }
 }
 
@@ -446,18 +439,17 @@ impl SubsessionControl for CodingSubsessionControl {
         if self.is_child_killed(child_session_id) {
             return Err(session_killed_error(child_session_id));
         }
-        let text = input_to_text(&input);
-        if text.trim().is_empty() {
+        if is_agent_input_empty(&input) {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
                 "child input must not be empty",
             ));
         }
         let steer = matches!(behavior, StreamingBehavior::Steer);
-        let outcome = self.host.send_message_with_steer(
+        let outcome = self.host.send_agent_input_with_steer(
             &self.parent_session_id,
             child_session_id,
-            &text,
+            input,
             steer,
         )?;
         let queued = matches!(
@@ -565,7 +557,7 @@ impl ChildCodingSessionBackend {
 
     fn child_run_spec(
         &self,
-        prompt: String,
+        input: AgentInput,
         host: &SubagentHost,
     ) -> Result<ChildRunSpec, LoomError> {
         let session = self.store.load(&self.child_session_id)?;
@@ -586,6 +578,7 @@ impl ChildCodingSessionBackend {
             .max_turns
             .unwrap_or(host.runtime().limits().max_turns);
         let timeout_ms = definition.timeout_ms.filter(|&ms| ms > 0);
+        let (prompt, extra_content) = split_agent_input(&input);
         Ok(ChildRunSpec {
             child_session_id: self.child_session_id.clone(),
             definition,
@@ -594,6 +587,7 @@ impl ChildCodingSessionBackend {
             max_turns,
             timeout_ms,
             context_manifest: meta.context_manifest,
+            extra_content,
         })
     }
 }
@@ -774,6 +768,18 @@ impl SessionBackend for ChildCodingSessionBackend {
         }))
     }
 
+    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
+        // Expose only commands actually supported on promoted child sessions so
+        // `/model` opens the model picker instead of falling through to
+        // `command/run`.
+        Ok(
+            crate::commands::coding_command_infos(&self.config.disabled_builtins())
+                .into_iter()
+                .filter(|cmd| cmd.name == "model")
+                .collect(),
+        )
+    }
+
     fn list_triggers(&self, prefix: Option<&str>, query: Option<&str>) -> Vec<TriggerGroup> {
         trigger_groups_for_session(&self.registry, &self.parent_session_id, prefix, query)
     }
@@ -796,8 +802,7 @@ impl SessionBackend for ChildCodingSessionBackend {
                 ),
             )
         })?;
-        let text = input_to_text(&input);
-        if text.trim().is_empty() {
+        if is_agent_input_empty(&input) {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
                 "child input must not be empty",
@@ -810,16 +815,16 @@ impl SessionBackend for ChildCodingSessionBackend {
             .child_status(&self.child_session_id)
             .is_some_and(|s| s.state.is_running())
         {
-            host.send_message_with_steer(
+            host.send_agent_input_with_steer(
                 &self.parent_session_id,
                 &self.child_session_id,
-                &text,
+                input,
                 false,
             )?;
             return Ok(AgentEndReason::Completed);
         }
 
-        let spec = self.child_run_spec(text, &host)?;
+        let spec = self.child_run_spec(input, &host)?;
         let child_name = self
             .store
             .load(&self.child_session_id)

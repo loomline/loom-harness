@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use loom_core::{PermissionDecision, PermissionPolicy, PermissionRequest};
+use loom_core::{ApprovalMode, PermissionDecision, PermissionPolicy, PermissionRequest};
 
 use crate::engine::{PermissionRule, PolicyEngine, evaluate_policy};
+use crate::readonly_shell::ReadOnlyShellPolicy;
 
 /// Immutable snapshot of a [`PolicyEngine`]'s mode and rules used as the
 /// parent side of a narrowed child policy.
@@ -19,6 +20,7 @@ pub struct PolicySnapshot {
     rules: Vec<PermissionRule>,
     workspace_root: Option<PathBuf>,
     protected_paths: Vec<String>,
+    readonly_shell: Option<ReadOnlyShellPolicy>,
 }
 
 impl PolicySnapshot {
@@ -28,6 +30,7 @@ impl PolicySnapshot {
             rules,
             workspace_root: None,
             protected_paths: Vec::new(),
+            readonly_shell: None,
         }
     }
 
@@ -42,6 +45,15 @@ impl PolicySnapshot {
     ) -> Self {
         self.protected_paths = paths.into_iter().map(Into::into).collect();
         self
+    }
+
+    pub fn with_readonly_shell_classifier(mut self, policy: ReadOnlyShellPolicy) -> Self {
+        self.readonly_shell = Some(policy);
+        self
+    }
+
+    pub fn readonly_shell_classifier(&self) -> Option<&ReadOnlyShellPolicy> {
+        self.readonly_shell.as_ref()
     }
 
     pub fn workspace_root(&self) -> Option<&Path> {
@@ -86,13 +98,14 @@ impl PermissionPolicy for PolicySnapshot {
             false,
             self.workspace_root.as_deref(),
             &self.protected_paths,
+            self.readonly_shell.as_ref(),
         )
     }
 }
 
 impl PolicyEngine {
-    /// Capture the current mode, rules, workspace root, and protected paths as
-    /// an immutable snapshot.
+    /// Capture the current mode, rules, workspace root, protected paths, and
+    /// optional read-only shell classifier as an immutable snapshot.
     pub fn snapshot(&self) -> PolicySnapshot {
         let mut snapshot = PolicySnapshot::new(self.mode().clone(), self.rules().to_vec());
         if let Some(root) = self.workspace_root() {
@@ -100,6 +113,9 @@ impl PolicyEngine {
         }
         if !self.protected_paths().is_empty() {
             snapshot = snapshot.with_protected_paths(self.protected_paths().iter().cloned());
+        }
+        if let Some(classifier) = self.readonly_shell_classifier() {
+            snapshot = snapshot.with_readonly_shell_classifier(classifier.clone());
         }
         snapshot
     }
@@ -178,6 +194,31 @@ pub fn intersect_decisions(
             | PermissionDecision::UserRejected { .. }
             | PermissionDecision::TimedOut { .. }),
         ) => deny,
+        (
+            PermissionDecision::Ask {
+                reason,
+                approval_mode: parent_mode,
+                execution_scope: parent_scope,
+                execution_scope_label: parent_label,
+            },
+            PermissionDecision::Ask {
+                approval_mode: child_mode,
+                execution_scope: child_scope,
+                execution_scope_label: child_label,
+                ..
+            },
+        ) => PermissionDecision::Ask {
+            reason,
+            approval_mode: if parent_mode == ApprovalMode::UserOnce
+                || child_mode == ApprovalMode::UserOnce
+            {
+                ApprovalMode::UserOnce
+            } else {
+                ApprovalMode::Standard
+            },
+            execution_scope: parent_scope.or(child_scope),
+            execution_scope_label: parent_label.or(child_label),
+        },
         (ask @ PermissionDecision::Ask { .. }, _) => ask,
         (_, ask @ PermissionDecision::Ask { .. }) => ask,
         (PermissionDecision::Allow, PermissionDecision::Allow) => PermissionDecision::allow(),

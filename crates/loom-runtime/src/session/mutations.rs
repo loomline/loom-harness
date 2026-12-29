@@ -129,8 +129,10 @@ impl RuntimeSession {
         if added == 0 {
             return Ok(0);
         }
-        let previous = std::mem::replace(&mut self.permission_rules, candidate);
+        let previous = std::mem::replace(&mut self.permission_rules, candidate.clone());
+        self.live_permissions.set_rules(candidate);
         if let Err(error) = self.rebuild_agent() {
+            self.live_permissions.set_rules(previous.clone());
             self.permission_rules = previous;
             self.refresh_extension_scope();
             return Err(error);

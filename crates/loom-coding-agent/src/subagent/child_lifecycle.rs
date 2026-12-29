@@ -8,8 +8,8 @@ use loom_core::{ErrorKind, LoomError, ModelSwitchSlot, PendingModelSwitch, Permi
 use loom_providers::ModelCapabilities;
 use loom_session::{CompactionConfig, EntryKind, SessionStore, Summarizer};
 use loom_subagent::{
-    ChildApprovalCleanupHook, ChildServiceGrants, ChildState, ChildWakeCallback,
-    ModelSwitchOutcome, NarrowedChildApprovalGuard,
+    ChildApprovalCleanupHook, ChildServiceGrants, ChildState, ModelSwitchOutcome,
+    NarrowedChildApprovalGuard,
 };
 
 use crate::config;
@@ -473,61 +473,64 @@ impl SubagentHost {
             .request_model_switch(caller_session_id, child_session_id, switch)
     }
 
-    /// Register a [`ChildWakeCallback`] so authorized messages or model
-    /// switches targeting an `Idle` or `Paused(QuotaExhausted)` foreground
-    /// child wake/resume it on the host runtime.
+    /// Register a [`loom_subagent::ChildInputWakeCallback`] so authorized
+    /// messages (including media blocks) or model switches targeting an `Idle`
+    /// or `Paused(QuotaExhausted)` foreground child wake/resume it on the host
+    /// runtime.
     pub(crate) fn register_child_wake_callback(&self, child_session_id: &str) {
         let weak = Arc::downgrade(&self.inner);
-        let callback: ChildWakeCallback = Arc::new(move |id: &str, text: &str| {
-            let inner = weak
-                .upgrade()
-                .ok_or_else(|| LoomError::new(ErrorKind::Internal, "subagent host unavailable"))?;
-            let host = super::host_from_inner(inner);
-            let child_id = id.to_string();
-            let prompt = text.to_string();
-            let handle = tokio::runtime::Handle::try_current().map_err(|_| {
-                LoomError::new(
-                    ErrorKind::Internal,
-                    "cannot wake child without an active tokio runtime",
-                )
-            })?;
-            handle.spawn(async move {
-                let Ok(root) = host.context() else {
-                    return;
-                };
-                let Ok(session) = root.store.load(&child_id) else {
-                    return;
-                };
-                let Some(meta) = child_metadata(&session) else {
-                    return;
-                };
-                let definition = meta
-                    .definition_spec
-                    .unwrap_or_else(|| loom_subagent::SubagentDefinition::named("subagent"));
-                let depth = meta.depth.unwrap_or(1);
-                let max_turns = definition
-                    .max_turns
-                    .unwrap_or(host.runtime().limits().max_turns);
-                let timeout_ms = definition.timeout_ms.filter(|&ms| ms > 0);
-                let spec = loom_subagent::ChildRunSpec {
-                    child_session_id: child_id.clone(),
-                    definition,
-                    depth,
-                    prompt,
-                    max_turns,
-                    timeout_ms,
-                    context_manifest: meta.context_manifest,
-                };
-                let cancel = loom_core::CancellationToken::new();
-                let _ = host
-                    .resume_child_with_worktree_deferred(&spec, cancel, None)
-                    .await;
+        let callback: loom_subagent::ChildInputWakeCallback =
+            Arc::new(move |id: &str, input: &loom_core::AgentInput| {
+                let inner = weak.upgrade().ok_or_else(|| {
+                    LoomError::new(ErrorKind::Internal, "subagent host unavailable")
+                })?;
+                let host = super::host_from_inner(inner);
+                let child_id = id.to_string();
+                let (prompt, extra_content) = loom_subagent::split_agent_input(input);
+                let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+                    LoomError::new(
+                        ErrorKind::Internal,
+                        "cannot wake child without an active tokio runtime",
+                    )
+                })?;
+                handle.spawn(async move {
+                    let Ok(root) = host.context() else {
+                        return;
+                    };
+                    let Ok(session) = root.store.load(&child_id) else {
+                        return;
+                    };
+                    let Some(meta) = child_metadata(&session) else {
+                        return;
+                    };
+                    let definition = meta
+                        .definition_spec
+                        .unwrap_or_else(|| loom_subagent::SubagentDefinition::named("subagent"));
+                    let depth = meta.depth.unwrap_or(1);
+                    let max_turns = definition
+                        .max_turns
+                        .unwrap_or(host.runtime().limits().max_turns);
+                    let timeout_ms = definition.timeout_ms.filter(|&ms| ms > 0);
+                    let spec = loom_subagent::ChildRunSpec {
+                        child_session_id: child_id.clone(),
+                        definition,
+                        depth,
+                        prompt,
+                        max_turns,
+                        timeout_ms,
+                        context_manifest: meta.context_manifest,
+                        extra_content,
+                    };
+                    let cancel = loom_core::CancellationToken::new();
+                    let _ = host
+                        .resume_child_with_worktree_deferred(&spec, cancel, None)
+                        .await;
+                });
+                Ok(true)
             });
-            Ok(true)
-        });
         self.inner
             .runtime
-            .register_wake_callback(child_session_id, callback);
+            .register_input_wake_callback(child_session_id, callback);
     }
 
     /// Return the diff summary (and any cleanup warning) captured when

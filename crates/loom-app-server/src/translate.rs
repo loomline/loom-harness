@@ -89,9 +89,9 @@ pub struct Translator {
     agent_end_emitted: bool,
     context_window: Option<u64>,
     cache_tracker: loom_session::CacheMissTracker,
-    /// When false (parent sessions), caller prompt and steer echoes are dropped
-    /// because the app-server synthesizes them; hook-injected user messages
-    /// emitted after assistant start or turn end are still forwarded live.
+    /// When false (parent sessions), the initial caller prompt echo is dropped
+    /// because the app-server synthesizes it; delivered steers and hook-injected
+    /// user messages are forwarded live once the agent loop consumes them.
     /// Child event forwarding sets this true so all child user inputs appear.
     include_user_messages: bool,
     user_phase: UserMessagePhase,
@@ -166,7 +166,7 @@ impl Translator {
     }
 
     fn should_emit_user_message(&self) -> bool {
-        self.include_user_messages || self.user_phase == UserMessagePhase::HookInjected
+        self.include_user_messages || self.user_phase != UserMessagePhase::InitialPrompt
     }
 
     pub fn translate(&mut self, event: &AgentEvent) -> Vec<SessionEvent> {

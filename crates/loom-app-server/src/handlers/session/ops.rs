@@ -27,7 +27,7 @@ use crate::runtime::{
     ActiveTurnState, QueuedTurn, SessionRuntime, apply_context_info, merge_runtime_info_identity,
 };
 use crate::server::ConnectionState;
-use crate::turn::{activate_turn_locked, emit_user_message_locked};
+use crate::turn::activate_turn_locked;
 
 fn map_subsession_error(session_id: &str, error: loom_core::LoomError) -> RpcError {
     if error
@@ -95,6 +95,8 @@ async fn find_subsession_control(
 
 async fn build_prompt_input(
     state: &Arc<ConnectionState>,
+    session_id: &str,
+    parent_session_id: Option<&str>,
     content: &[PromptContent],
 ) -> Result<AgentInput, RpcError> {
     let mut blocks = Vec::with_capacity(content.len());
@@ -109,6 +111,24 @@ async fn build_prompt_input(
                     return Err(RpcError::unsupported_media(format!(
                         "media kind is not supported: {:?}",
                         attachment.kind
+                    )));
+                }
+                if let Some(ref_sha) = attachment.artifact_ref.sha256.as_deref()
+                    && !ref_sha.eq_ignore_ascii_case(&attachment.sha256)
+                {
+                    return Err(RpcError::attachment_error(
+                        "attachment sha256 does not match artifact ref",
+                    ));
+                }
+                if !state.ownership.is_attachment_authorized(
+                    &attachment.artifact_ref.id,
+                    &attachment.sha256,
+                    session_id,
+                    parent_session_id,
+                ) {
+                    return Err(RpcError::attachment_error(format!(
+                        "attachment {} does not belong to session {session_id}",
+                        attachment.artifact_ref.id
                     )));
                 }
                 state
@@ -160,7 +180,13 @@ async fn prompt_via_subsession_control(
     parent_runtime: Arc<SessionRuntime>,
     control: Arc<dyn SubsessionControl>,
 ) -> Result<(), RpcError> {
-    let input = build_prompt_input(state, &params.content).await?;
+    let input = build_prompt_input(
+        state,
+        &params.session_id,
+        Some(parent_runtime.shared.session_id.as_str()),
+        &params.content,
+    )
+    .await?;
     let value =
         prompt_via_subsession_control_with_input(params, parent_runtime, control, input).await?;
     state.send_result(request_id.clone(), value).await;
@@ -314,7 +340,13 @@ async fn try_prompt(
     };
     let subsession_control = find_subsession_control(state, &params.session_id).await;
     super::super::subsession::ensure_not_killed(&runtime)?;
-    let input = build_prompt_input(state, &params.content).await?;
+    let input = build_prompt_input(
+        state,
+        &params.session_id,
+        runtime.shared.parent_session_id().as_deref(),
+        &params.content,
+    )
+    .await?;
     let shared = runtime.shared.clone();
     // Hold the runtime state lock across the routing decision, response,
     // user-message events, and turn activation so wrapper routing and
@@ -378,6 +410,11 @@ async fn try_prompt(
         if runtime_state.compacting {
             return Err(RpcError::invalid_state(
                 "cannot prompt while compaction is in progress",
+            ));
+        }
+        if runtime_state.branch_op_cancel.is_some() {
+            return Err(RpcError::invalid_state(
+                "cannot prompt while switching leaf or forking",
             ));
         }
         if runtime_state.active.is_none() {
@@ -490,7 +527,6 @@ async fn try_prompt(
             }
             state.send_result(request_id.clone(), value).await;
             shared.emit_queued_inputs_locked(&mut runtime_state).await;
-            emit_user_message_locked(&shared, &mut runtime_state, &turn_id, &input, false).await;
         } else {
             let follow_up_id = Uuid::new_v4().simple().to_string();
             runtime_state.enqueue_tracked_follow_up(
@@ -580,26 +616,33 @@ pub(in crate::handlers) async fn cancel(
         {
             let mut child_state = child_runtime.shared.state.lock().await;
             if !child_runtime.shared.is_unsubscribed() {
+                let mut queue_changed = false;
                 if !child_state.follow_ups.is_empty() {
                     child_state.follow_ups.clear();
-                    let changed = child_state.clear_tracked_follow_ups();
-                    child_runtime.shared.sync_user_input_pending(&child_state);
-                    if changed {
-                        child_runtime
-                            .shared
-                            .emit_queued_inputs_locked(&mut child_state)
-                            .await;
-                    }
+                    queue_changed |= child_state.clear_tracked_follow_ups();
                 }
                 if let Some(active) = child_state.active.as_mut() {
+                    active.accepting_steer = false;
+                    active.pending_steers.clear();
                     active.cancel.cancel();
+                    queue_changed |= child_state.clear_tracked_steers();
                     status = CancelStatus::Cancelling;
                 } else if let Some(compact_cancel) = child_state.compact_cancel.as_ref() {
                     compact_cancel.cancel();
                     status = CancelStatus::Cancelling;
+                } else if let Some(branch_op_cancel) = child_state.branch_op_cancel.as_ref() {
+                    branch_op_cancel.cancel();
+                    status = CancelStatus::Cancelling;
                 } else if let Some(command_cancel) = child_state.command_cancel.as_ref() {
                     command_cancel.cancel();
                     status = CancelStatus::Cancelling;
+                }
+                child_runtime.shared.sync_user_input_pending(&child_state);
+                if queue_changed {
+                    child_runtime
+                        .shared
+                        .emit_queued_inputs_locked(&mut child_state)
+                        .await;
                 }
             }
         }
@@ -627,29 +670,37 @@ pub(in crate::handlers) async fn cancel(
         if runtime.shared.is_unsubscribed() {
             return Err(RpcError::session_not_found(&params.session_id));
         }
+        let mut queue_changed = false;
         if !runtime_state.follow_ups.is_empty() {
             runtime_state.follow_ups.clear();
-            let changed = runtime_state.clear_tracked_follow_ups();
-            runtime.shared.sync_user_input_pending(&runtime_state);
-            if changed {
-                runtime
-                    .shared
-                    .emit_queued_inputs_locked(&mut runtime_state)
-                    .await;
-            }
+            queue_changed |= runtime_state.clear_tracked_follow_ups();
         }
-        if let Some(active) = runtime_state.active.as_mut() {
+        let cancelled = if let Some(active) = runtime_state.active.as_mut() {
+            active.accepting_steer = false;
+            active.pending_steers.clear();
             active.cancel.cancel();
+            queue_changed |= runtime_state.clear_tracked_steers();
             Some(CancelStatus::Cancelling)
         } else if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
             compact_cancel.cancel();
+            Some(CancelStatus::Cancelling)
+        } else if let Some(branch_op_cancel) = runtime_state.branch_op_cancel.as_ref() {
+            branch_op_cancel.cancel();
             Some(CancelStatus::Cancelling)
         } else if let Some(command_cancel) = runtime_state.command_cancel.as_ref() {
             command_cancel.cancel();
             Some(CancelStatus::Cancelling)
         } else {
             None
+        };
+        runtime.shared.sync_user_input_pending(&runtime_state);
+        if queue_changed {
+            runtime
+                .shared
+                .emit_queued_inputs_locked(&mut runtime_state)
+                .await;
         }
+        cancelled
     };
     let status = match status {
         Some(status) => status,
@@ -700,6 +751,11 @@ pub(in crate::handlers) async fn compact(
         }
         if runtime_state.compacting {
             return Err(RpcError::invalid_state("compaction already in progress"));
+        }
+        if runtime_state.branch_op_cancel.is_some() {
+            return Err(RpcError::invalid_state(
+                "cannot compact while switching leaf or forking",
+            ));
         }
         runtime_state.compacting = true;
         runtime_state.compact_cancel = Some(cancel.clone());

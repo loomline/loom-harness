@@ -356,16 +356,22 @@ fn tree_fork_error_keeps_picker_and_success_closes_it() {
     );
     assert!(
         state
-            .apply_rpc(RpcOutcome::Fork(Err(rpc_error())))
+            .apply_rpc(RpcOutcome::Fork {
+                session_id: state.session_id.clone(),
+                result: Err(rpc_error()),
+            })
             .is_empty()
     );
     assert!(matches!(state.modals.top(), Some(Modal::TreePicker { .. })));
     assert!(render(&mut state).contains("fork: rpc error (-32000): boom"));
 
-    let effects = state.apply_rpc(RpcOutcome::Fork(Ok(SessionForkResult {
-        session_id: "forked".to_string(),
-        leaf: Some("bs1".to_string()),
-    })));
+    let effects = state.apply_rpc(RpcOutcome::Fork {
+        session_id: state.session_id.clone(),
+        result: Ok(SessionForkResult {
+            session_id: "forked".to_string(),
+            leaf: Some("bs1".to_string()),
+        }),
+    });
     assert_eq!(effects, vec![Effect::ReloadTranscript]);
     assert!(state.modals.is_empty());
 }
@@ -474,13 +480,30 @@ fn stale_tree_and_switch_outcomes_are_ignored() {
     assert!(!render(&mut state).contains("switch leaf"));
     assert!(matches!(state.modals.top(), Some(Modal::TreePicker { .. })));
 
+    // Switch error with open picker surfaces inside the modal error slot.
+    let mut state = open_tree_state();
+    state.apply_rpc(RpcOutcome::SwitchLeaf {
+        session_id: SESSION.to_string(),
+        result: Err(rpc_error()),
+    });
+    match state.modals.top() {
+        Some(Modal::TreePicker { error, .. }) => {
+            assert!(
+                error.as_deref().is_some_and(|m| m.contains("switch leaf")),
+                "expected switch leaf error in open tree picker, got {error:?}"
+            );
+        }
+        other => panic!("expected open tree picker, got {other:?}"),
+    }
+
+    // Switch error after the picker closed is reported to the transcript.
     let mut state = open_tree_state();
     assert!(press(&mut state, key(KeyCode::Esc)).is_empty());
     state.apply_rpc(RpcOutcome::SwitchLeaf {
         session_id: SESSION.to_string(),
         result: Err(rpc_error()),
     });
-    assert!(!render(&mut state).contains("switch leaf"));
+    assert!(render(&mut state).contains("switch leaf"));
 
     // Switch success for another session is ignored; embedded mismatch too.
     let mut state = open_tree_state();

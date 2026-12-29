@@ -9,7 +9,7 @@
 
 pub mod activation;
 pub mod build;
-mod build_policy;
+pub(crate) mod build_policy;
 mod capture;
 pub mod commands;
 pub mod compaction;
@@ -160,6 +160,7 @@ pub struct RuntimeSession {
     pub(crate) compaction_middlewares: Arc<Mutex<Vec<std::sync::Weak<dyn Middleware>>>>,
     pub(crate) permission_mode: PermissionMode,
     pub(crate) permission_rules: Vec<PermissionRule>,
+    pub(crate) live_permissions: build_policy::LivePermissionHandle,
     pub(crate) permission_broker: Option<Arc<dyn PermissionBroker>>,
     #[cfg(feature = "extensions")]
     pub(crate) extension_controller: Option<Arc<RuntimeExtensionController>>,
@@ -572,6 +573,18 @@ impl RuntimeSession {
             &permission_mode,
             &HookRegistry::new(),
         );
+        let live_permissions = build_policy::LivePermissionHandle::new(
+            build_policy::LivePermissionPolicyState::new(
+                permission_mode.clone(),
+                permission_rules.clone(),
+                workspace.clone(),
+                hook_config.protected_paths.clone(),
+                hook_config.readonly_shell_classifier.clone(),
+            ),
+            hook_config.session_grants.clone().unwrap_or_default(),
+            hook_config.permission_overlay.clone(),
+            hook_config.grant_store.clone(),
+        );
         let mut session = Self {
             workspace,
             config,
@@ -602,6 +615,7 @@ impl RuntimeSession {
             compaction_middlewares: Arc::new(Mutex::new(Vec::new())),
             permission_mode,
             permission_rules,
+            live_permissions,
             permission_broker,
             #[cfg(feature = "extensions")]
             extension_controller,
@@ -660,6 +674,7 @@ impl RuntimeSession {
             let (groups, tools) = activation::read_persisted_activation(&existing);
             session.activated_groups = groups;
             session.activated_tools = tools;
+            session.restore_permission_mode_from_session(&existing);
             session.error_evidence.reload_from_session(&existing);
         }
         session.rebuild_agent()?;

@@ -399,3 +399,59 @@ fn ask_user_wizard_left_right_edit_free_text_while_tab_steps_questions() {
         other => panic!("expected wizard modal, got {other:?}"),
     }
 }
+
+#[test]
+fn ask_user_wizard_multi_select_blocks_empty_confirm_until_selected_or_typed() {
+    let interaction = PendingInteraction::new(
+        "int-wiz-multi",
+        InteractionKind::UserInput {
+            prompt: "Pick items".to_string(),
+            options: Vec::new(),
+            option_descriptions: Vec::new(),
+            multi_select: false,
+            questions: vec![UserInputQuestion {
+                header: "Features".to_string(),
+                prompt: "Choose one or more".to_string(),
+                options: vec!["Alpha".to_string(), "Beta".to_string()],
+                option_descriptions: Vec::new(),
+                multi_select: true,
+            }],
+        },
+    );
+    let mut state = new_state();
+    state.modals.push(modal_for_interaction(&interaction));
+
+    // Enter with nothing toggled and empty composer must not advance.
+    press(&mut state, key(KeyCode::Enter));
+    match state.modals.top() {
+        Some(Modal::AskUser {
+            wizard: Some(wiz), ..
+        }) => assert_eq!(
+            wiz.step, 0,
+            "empty multi_select confirm must stay on step 0"
+        ),
+        other => panic!("expected wizard modal, got {other:?}"),
+    }
+
+    // Space selects option 0, then Enter advances to the Review step (step 1).
+    press(&mut state, key(KeyCode::Char(' ')));
+    press(&mut state, key(KeyCode::Enter));
+    match state.modals.top() {
+        Some(Modal::AskUser {
+            wizard: Some(wiz), ..
+        }) => assert_eq!(wiz.step, 1, "selected multi_select confirm must advance"),
+        other => panic!("expected wizard modal, got {other:?}"),
+    }
+
+    // Free-text only in multi_select also allows advancing.
+    let mut state = new_state();
+    state.modals.push(modal_for_interaction(&interaction));
+    type_text(&mut state, "custom choice");
+    press(&mut state, key(KeyCode::Enter));
+    match state.modals.top() {
+        Some(Modal::AskUser {
+            wizard: Some(wiz), ..
+        }) => assert_eq!(wiz.step, 1, "typed multi_select confirm must advance"),
+        other => panic!("expected wizard modal, got {other:?}"),
+    }
+}

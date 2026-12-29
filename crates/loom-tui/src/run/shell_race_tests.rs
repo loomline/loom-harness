@@ -424,3 +424,72 @@ async fn orphan_open_after_tab_close_unsubscribes_unless_read_only_or_shown_else
         "session shown in another tab must stay subscribed"
     );
 }
+
+#[tokio::test]
+async fn pending_open_extension_ui_show_then_close_does_not_resurrect_modal() {
+    let (client, _events, _peer) = connect_client().await;
+    let mut shell = Shell::new(vec![runtime("conn-a", client)], Vec::new());
+
+    shell.register_pending_open("conn-a", "sess-new");
+    let _ = shell.handle_connection_event("conn-a", show_ui("sess-new", "req-ephemeral"));
+    let _ = shell.handle_connection_event("conn-a", update_ui("req-ephemeral", "Updated"));
+    let _ = shell.handle_connection_event("conn-a", close_ui("req-ephemeral"));
+
+    let buffered = shell.take_pending_open("conn-a", "sess-new");
+    let mut state = AppState::from_snapshot(&snapshot("sess-new", 1, 1));
+    for notification in buffered {
+        match notification {
+            super::pending_open::PendingOpenNotification::Session(params) => {
+                let _ = state.handle_session_event(&params);
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiShow(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiShow(params));
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiUpdate(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiUpdate(params));
+            }
+        }
+    }
+    assert!(
+        !state.modals.has_extension_ui("req-ephemeral"),
+        "closed extension UI must not be resurrected when pending open buffer replays"
+    );
+    assert!(state.pending_extension_ui.is_empty());
+}
+
+#[tokio::test]
+async fn pending_open_extension_ui_show_then_update_replays_updated_document() {
+    let (client, _events, _peer) = connect_client().await;
+    let mut shell = Shell::new(vec![runtime("conn-a", client)], Vec::new());
+
+    shell.register_pending_open("conn-a", "sess-new");
+    let _ = shell.handle_connection_event("conn-a", show_ui("sess-new", "req-live"));
+    let _ = shell.handle_connection_event("conn-a", update_ui("req-live", "Live Title"));
+
+    let buffered = shell.take_pending_open("conn-a", "sess-new");
+    let mut state = AppState::from_snapshot(&snapshot("sess-new", 1, 1));
+    for notification in buffered {
+        match notification {
+            super::pending_open::PendingOpenNotification::Session(params) => {
+                let _ = state.handle_session_event(&params);
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiShow(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiShow(params));
+            }
+            super::pending_open::PendingOpenNotification::ExtensionUiUpdate(params) => {
+                let _ = state.handle_client_event(ClientEvent::ExtensionUiUpdate(params));
+            }
+        }
+    }
+    match state.modals.top() {
+        Some(crate::app::Modal::ExtensionUi {
+            request_id,
+            document,
+            ..
+        }) => {
+            assert_eq!(request_id, "req-live");
+            assert_eq!(document.title.as_deref(), Some("Live Title"));
+        }
+        other => panic!("expected updated ExtensionUi modal, got {other:?}"),
+    }
+}

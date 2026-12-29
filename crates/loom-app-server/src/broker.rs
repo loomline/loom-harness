@@ -46,11 +46,16 @@ impl PermissionBroker for ProtocolPermissionBroker {
             request.call_id.clone(),
             request.tool_name.clone(),
             request.arguments.clone(),
-            request.reason.as_ref().map(|r| format!("{r:?}")),
+            request.reason.as_ref().map(format_approval_reason_text),
         )
         .with_tool_annotations(request.annotations.clone())
         .with_session_id(&self.shared.session_id)
         .with_argument_digest(digest)
+        .with_approval_mode(request.approval_mode)
+        .with_execution_scope(
+            request.execution_scope.clone(),
+            request.execution_scope_label.clone(),
+        )
         .with_suggestions(request.suggestions.clone());
         if let Some(parent_session_id) = self.shared.parent_session_id() {
             interaction = interaction.with_parent_session_id(parent_session_id);
@@ -69,14 +74,24 @@ impl PermissionBroker for ProtocolPermissionBroker {
         // interaction lock so resolution paths cannot miss the waiter or
         // observe a resolution before the pending event.
         let interaction_lock = self.shared.interaction_lock.lock().await;
-        if interaction.scope_options.is_empty() {
+        if request.approval_mode == loom_core::ApprovalMode::UserOnce {
+            interaction = interaction
+                .with_scope_options(vec![loom_core::GrantScope::Once])
+                .with_suggestions(Vec::new())
+                .with_always_allow_unavailable_reason("Requires single-use human confirmation");
+        } else if interaction.scope_options.is_empty() {
             let recorder = self.shared.state.lock().await.approval_recorder.clone();
-            if let Some(recorder) = recorder
-                && recorder
-                    .always_allow_unavailable_reason(&interaction)
-                    .is_some()
-            {
-                interaction = interaction.with_scope_options(vec![loom_core::GrantScope::Once]);
+            if let Some(recorder) = recorder {
+                let plan = recorder.suggest_approval_scopes(request);
+                if !plan.scope_options.is_empty() {
+                    interaction = interaction.with_scope_options(plan.scope_options);
+                }
+                if !plan.suggestions.is_empty() {
+                    interaction = interaction.with_suggestions(plan.suggestions);
+                }
+                if let Some(reason) = plan.always_allow_unavailable_reason {
+                    interaction = interaction.with_always_allow_unavailable_reason(reason);
+                }
             }
         }
         let deadline = self
@@ -85,10 +100,11 @@ impl PermissionBroker for ProtocolPermissionBroker {
             .map(|timeout| Instant::now() + timeout);
         {
             let mut state = self.shared.state.lock().await;
-            if state
-                .remembered_approvals
-                .iter()
-                .any(|approval| approval.matches(request))
+            if request.approval_mode != loom_core::ApprovalMode::UserOnce
+                && state
+                    .remembered_approvals
+                    .iter()
+                    .any(|approval| approval.matches(request))
             {
                 return PermissionDecision::allow();
             }
@@ -378,6 +394,25 @@ fn input_result_from_resolution(resolution: &InteractionResolution) -> Result<St
     }
 }
 
+fn format_approval_reason_text(reason: &loom_core::ApprovalReason) -> String {
+    match reason {
+        loom_core::ApprovalReason::PolicyRule { rule_id, source } => {
+            format!("policy rule {rule_id} ({source})")
+        }
+        loom_core::ApprovalReason::PolicyMessage { detail } => detail.clone(),
+        loom_core::ApprovalReason::DangerousCommand { detail } => {
+            format!("dangerous command: {detail}")
+        }
+        loom_core::ApprovalReason::WorkdirOutsideWorkspace { workdir } => {
+            format!("workdir outside workspace: {workdir}")
+        }
+        loom_core::ApprovalReason::ProtectedPath { path } => format!("protected path: {path}"),
+        loom_core::ApprovalReason::HookAsk { source } => format!("hook ask ({source})"),
+        loom_core::ApprovalReason::ToolRequested => "tool requested confirmation".to_string(),
+        loom_core::ApprovalReason::HostPolicy => "host policy".to_string(),
+    }
+}
+
 pub fn decision_from_resolution(resolution: &InteractionResolution) -> PermissionDecision {
     match resolution {
         InteractionResolution::Approved {
@@ -523,9 +558,11 @@ pub async fn resolve_interaction_authoritative(
                         "approved_always is only valid for tool approvals",
                     ));
                 }
-                if shared.is_narrowed_child() {
-                    // Narrowed child sessions never persist always-allow grants to
-                    // the global recorder; clamp to a single-use approval.
+                if shared.is_narrowed_child()
+                    || pending_interaction.approval_mode == loom_core::ApprovalMode::UserOnce
+                {
+                    // Narrowed child sessions and UserOnce approvals never
+                    // create reusable grants; clamp to a single-use approval.
                     effective_resolution = InteractionResolution::approved();
                 } else {
                     let recorder = {
@@ -567,7 +604,10 @@ pub async fn resolve_interaction_authoritative(
                     loom_core::GrantScope::Session { .. }
                     | loom_core::GrantScope::RuleAmendment { .. }
                     | loom_core::GrantScope::Persistent { .. } => {
-                        if shared.is_narrowed_child() {
+                        if shared.is_narrowed_child()
+                            || pending_interaction.approval_mode
+                                == loom_core::ApprovalMode::UserOnce
+                        {
                             effective_resolution = InteractionResolution::approved_with_scope(
                                 loom_core::GrantScope::Once,
                             );

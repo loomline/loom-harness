@@ -24,7 +24,7 @@ use super::composer::{
 };
 use super::file_palette::compose_file_palette;
 use super::footer::footer_line_with_composer;
-use super::modal::{compose_floating_modal, compose_modal};
+use super::modal::{compose_floating_modal, compose_modal_with_quick_switch};
 use super::palette::compose_palette;
 use super::queued_inputs::{queued_inputs_lines, queued_inputs_row_count};
 use super::side_panel::{compose_side_panel, split_transcript};
@@ -273,13 +273,23 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         if max_modal_h > 0 {
             let dock_bounds = Rect::new(body.x, body.y, body.width, max_modal_h);
             if let Some(modal) = state.modals.top()
-                && let Some(ms) = compose_modal(
+                && let Some(ms) = compose_modal_with_quick_switch(
                     dock_bounds,
                     modal,
                     modal
                         .interaction()
                         .and_then(|interaction| state.interaction_queue_position(&interaction.id)),
                     state.capabilities.approval_recorder,
+                    modal
+                        .interaction()
+                        .and_then(|interaction| {
+                            crate::app::permission_modes::quick_switch_target(
+                                &state.capabilities,
+                                state.info.permission_mode.as_deref(),
+                                interaction,
+                            )
+                        })
+                        .map(|desc| desc.label.as_deref().unwrap_or(desc.id.as_str())),
                     state.transcript.tool_renderers(),
                     theme,
                 )

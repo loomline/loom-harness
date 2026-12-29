@@ -98,11 +98,15 @@ pub struct RuntimeConfig {
     pub extension_runtime: ExtensionRuntimeSettings,
 }
 
-/// `[permissions]`: ordered permission rules from a host-owned config layer.
+/// `[permissions]`: ordered permission rules and optional classifier settings
+/// from a host-owned config layer.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct PermissionsSettings {
     #[serde(default)]
     pub rules: Vec<PermissionRuleConfig>,
+    /// Host opt-in toggle for the fail-closed read-only shell classifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readonly_shell: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]

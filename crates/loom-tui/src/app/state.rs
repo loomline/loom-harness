@@ -1039,6 +1039,8 @@ impl AppState {
     /// Reconcile the active modal and waiting queue against an authoritative
     /// snapshot while preserving the active modal (and any local selection or
     /// feedback draft) when that interaction is still pending on the server.
+    /// Child-owned approvals live independently from parent-only snapshots and
+    /// are never wiped by a same-session parent resync/reload.
     pub(crate) fn reconcile_interaction_queue(&mut self, snapshot: &Snapshot) {
         self.pending = PendingInteractions::from_snapshot(snapshot);
         if let Some(active_id) = self.modals.active_interaction_id().map(str::to_string) {
@@ -1046,7 +1048,7 @@ impl AppState {
                 if let Some(modal) = self.modals.interaction_modal_mut(&active_id) {
                     modal.replace_interaction(updated);
                 }
-            } else {
+            } else if !self.child_pending_approvals.contains_key(&active_id) {
                 self.modals.remove_interaction(&active_id);
             }
         }
@@ -1062,10 +1064,21 @@ impl AppState {
                 {
                     retained.push_back(updated);
                 }
+            } else if super::subsessions::is_child_interaction(&self.session_id, &queued)
+                || self.child_pending_approvals.contains_key(&queued.id)
+            {
+                if self.modals.has_interaction(&queued.id) {
+                    continue;
+                }
+                if !retained
+                    .iter()
+                    .any(|item: &PendingInteraction| item.id == queued.id)
+                {
+                    retained.push_back(queued);
+                }
             }
         }
         self.interaction_queue = retained;
-        self.child_pending_approvals.clear();
         for interaction in &snapshot.pending_interactions {
             if super::subsessions::is_child_interaction(&self.session_id, interaction) {
                 self.record_child_pending_approval(interaction);

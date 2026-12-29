@@ -205,7 +205,7 @@ fn symlink_escapes_and_direct_symlink_writes_are_blocked_or_escalated() {
             json!({ "path": "src/file_link" }),
             false
         )),
-        PermissionDecision::Ask { ref reason } if reason.contains("symlink")
+        PermissionDecision::Ask { ref reason, .. } if reason.contains("symlink")
     ));
     let accept_edits = PolicyEngine::new(PermissionMode::new(PermissionMode::ACCEPT_EDITS))
         .with_workspace_root(&ws);
@@ -218,7 +218,7 @@ fn symlink_escapes_and_direct_symlink_writes_are_blocked_or_escalated() {
     .with_annotations(ToolAnnotations::default().with_file_edit_hint(true));
     assert!(matches!(
         accept_edits.evaluate(&edit_req),
-        PermissionDecision::Ask { ref reason } if reason.contains("symlink")
+        PermissionDecision::Ask { ref reason, .. } if reason.contains("symlink")
     ));
 }
 
@@ -254,7 +254,7 @@ fn protected_paths_escalate_ordinary_allows_and_accept_edits_but_deny_wins_in_by
             json!({ "path": ".git/config" }),
             false
         )),
-        PermissionDecision::Ask { ref reason } if reason.contains("protected path")
+        PermissionDecision::Ask { ref reason, .. } if reason.contains("protected path")
     ));
     assert!(matches!(
         ordinary_allow.evaluate(&request(
@@ -263,7 +263,7 @@ fn protected_paths_escalate_ordinary_allows_and_accept_edits_but_deny_wins_in_by
             json!({ "path": "policy/rules.toml" }),
             false
         )),
-        PermissionDecision::Ask { ref reason } if reason.contains("protected path")
+        PermissionDecision::Ask { ref reason, .. } if reason.contains("protected path")
     ));
 
     let accept_edits = PolicyEngine::new(PermissionMode::new(PermissionMode::ACCEPT_EDITS))
@@ -278,7 +278,7 @@ fn protected_paths_escalate_ordinary_allows_and_accept_edits_but_deny_wins_in_by
     .with_annotations(ToolAnnotations::default().with_file_edit_hint(true));
     assert!(matches!(
         accept_edits.evaluate(&edit_git),
-        PermissionDecision::Ask { ref reason } if reason.contains("protected path")
+        PermissionDecision::Ask { ref reason, .. } if reason.contains("protected path")
     ));
 
     // Managed allow may approve protected paths.
@@ -479,7 +479,7 @@ fn policy_snapshot_and_narrowed_policy_preserve_workspace_root_and_protected_pat
             json!({ "path": "config/settings.toml" }),
             false
         )),
-        PermissionDecision::Ask { ref reason } if reason.contains("protected path")
+        PermissionDecision::Ask { ref reason, .. } if reason.contains("protected path")
     ));
 }
 

@@ -77,7 +77,7 @@ fn shell_command_arg_annotation_drives_dangerous_command_heuristic() {
             json!({ "cmd": "rm -rf /" }),
             shell.clone()
         )),
-        PermissionDecision::ask("dangerous command: recursive removal of root or home")
+        PermissionDecision::ask_user_once("dangerous command: recursive removal of root or home")
     );
     // Without the annotation the `command` key is what the heuristic inspects.
     assert_eq!(
@@ -101,7 +101,7 @@ fn shell_command_arg_annotation_drives_dangerous_command_heuristic() {
             json!({ "cmd": "sudo ls" }),
             read_only_shell
         )),
-        PermissionDecision::ask("dangerous command: privilege escalation via sudo")
+        PermissionDecision::ask_user_once("dangerous command: privilege escalation via sudo")
     );
 
     let allowing = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT)).with_rule(
@@ -114,7 +114,7 @@ fn shell_command_arg_annotation_drives_dangerous_command_heuristic() {
             json!({ "cmd": "ls;sudo id" }),
             shell.clone()
         )),
-        PermissionDecision::ask("dangerous command: privilege escalation via sudo")
+        PermissionDecision::ask_user_once("dangerous command: privilege escalation via sudo")
     );
 }
 

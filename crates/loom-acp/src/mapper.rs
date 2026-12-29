@@ -394,6 +394,7 @@ fn format_approval_reason(reason: &ApprovalReason) -> String {
         ApprovalReason::PolicyRule { rule_id, source } => {
             format!("policy rule {rule_id} ({source})")
         }
+        ApprovalReason::PolicyMessage { detail } => detail.clone(),
         ApprovalReason::DangerousCommand { detail } => format!("dangerous command: {detail}"),
         ApprovalReason::WorkdirOutsideWorkspace { workdir } => {
             format!("workdir outside workspace: {workdir}")

@@ -127,10 +127,9 @@ async fn pending_user_input_flag_tracks_follow_ups_and_pending_steers() {
 
     turn_release.notify_one();
     let events = collect_agent_ends(&mut client, 2).await;
-    assert_eq!(
-        user_texts(&events),
-        vec!["base", "early steer", "queued later"]
-    );
+    // Steers are no longer eagerly synthesized on submit; this mock backend
+    // records delivered steers in `env.hooks.steers` without echoing MessageEnd.
+    assert_eq!(user_texts(&events), vec!["base", "queued later"]);
     assert_eq!(assistant_texts(&events), vec!["base reply", "queued reply"]);
     env.hooks.wait_pending_flag(false).await;
 }

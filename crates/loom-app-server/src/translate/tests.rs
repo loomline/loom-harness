@@ -949,22 +949,26 @@ mod custom_and_structured_tests {
             "before_settle user message_end must be emitted: {settle_end:?}"
         );
 
-        // Turn 2 pre-assistant steer must remain filtered.
+        // Turn 2 pre-assistant steer is emitted live once consumed by the loop.
         translator.translate(&AgentEvent::TurnStart { turn: 2 });
         let steer = Message::user("user steer");
-        assert!(
+        assert!(matches!(
             translator
                 .translate(&AgentEvent::MessageStart {
                     message: steer.clone(),
                 })
-                .is_empty()
-        );
-        assert!(
+                .as_slice(),
+            [SessionEvent::MessageStart {
+                role: Role::User,
+                ..
+            }]
+        ));
+        assert!(matches!(
             translator
                 .translate(&AgentEvent::MessageEnd { message: steer })
-                .is_empty(),
-            "turn 2 steer must stay filtered"
-        );
+                .as_slice(),
+            [SessionEvent::MessageEnd { message, .. }] if message.role == Role::User
+        ));
 
         // Turn 2 post-assistant hook injection must be emitted.
         translator.translate(&AgentEvent::MessageStart {

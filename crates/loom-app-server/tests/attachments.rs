@@ -117,12 +117,30 @@ async fn attachment_begin_validation_errors() {
         )
         .await;
     assert_eq!(bad_mime["code"], -32007);
+    let zero_bytes = client
+        .call_err(
+            "attachment/begin",
+            begin_params(&session_id, "u-empty", "a.png", "image/png", 0, 1, &sha),
+        )
+        .await;
+    assert_eq!(zero_bytes["code"], -32007);
+    assert!(
+        zero_bytes["message"]
+            .as_str()
+            .unwrap()
+            .contains("must not be empty")
+    );
 }
 
 #[tokio::test]
 async fn staging_chunks_commit_idempotency_and_abort() {
     let env = TestEnv::new(vec![]);
-    let (mut client, _handle) = spawn_server(&env);
+    let config = env
+        .server_config()
+        .with_attachment_processor(std::sync::Arc::new(
+            loom_app_server::PassthroughAttachmentProcessor,
+        ));
+    let (mut client, _handle) = spawn_server_with(&env, config, 64 * 1024);
     client.initialize().await;
     let sha = sha256_hex(b"abc");
     let session_id = create_session(&mut client).await;
@@ -285,7 +303,12 @@ async fn staging_chunks_commit_idempotency_and_abort() {
 #[tokio::test]
 async fn commit_checks_assembled_size_and_digest_and_infers_media_kind() {
     let env = TestEnv::new(vec![]);
-    let (mut client, _handle) = spawn_server(&env);
+    let config = env
+        .server_config()
+        .with_attachment_processor(std::sync::Arc::new(
+            loom_app_server::PassthroughAttachmentProcessor,
+        ));
+    let (mut client, _handle) = spawn_server_with(&env, config, 64 * 1024);
     client.initialize().await;
     let session_id = create_session(&mut client).await;
 
@@ -368,7 +391,11 @@ async fn commit_checks_assembled_size_and_digest_and_infers_media_kind() {
 #[tokio::test]
 async fn artifact_read_slices_clamps_and_maps_storage_errors() {
     let env = TestEnv::new(vec![]);
-    let mut config = env.server_config();
+    let mut config = env
+        .server_config()
+        .with_attachment_processor(std::sync::Arc::new(
+            loom_app_server::PassthroughAttachmentProcessor,
+        ));
     config.max_artifact_read_bytes = 4;
     let (mut client, _handle) = spawn_server_with(&env, config, 64 * 1024);
     client.initialize().await;
@@ -474,7 +501,7 @@ async fn prompt_attachment_builds_media_block_and_validates_blob() {
     let (mut client, _handle) = spawn_server(&env);
     client.initialize().await;
     let session_id = create_session(&mut client).await;
-    let bytes = b"\x89PNG fake image bytes";
+    let bytes = b"\x89PNG\r\n\x1a\nfake image bytes";
     let committed = upload(
         &mut client,
         &session_id,
@@ -596,4 +623,94 @@ async fn prompt_attachment_builds_media_block_and_validates_blob() {
         )
         .await;
     assert_eq!(unregistered["code"], -32002);
+}
+
+#[tokio::test]
+async fn default_processor_rejects_unsupported_mime_and_spoofed_headers() {
+    let env = TestEnv::new(vec![]);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    for (upload_id, name, mime, bytes) in [
+        ("bad-md", "notes.md", "text/markdown", b"# hello".as_slice()),
+        ("bad-txt", "notes.txt", "text/plain", b"hello".as_slice()),
+        (
+            "bad-bin",
+            "blob.bin",
+            "application/octet-stream",
+            b"\x00\x01\x02".as_slice(),
+        ),
+        (
+            "spoof-png",
+            "fake.png",
+            "image/png",
+            b"# not actually a png".as_slice(),
+        ),
+        (
+            "spoof-pdf",
+            "fake.pdf",
+            "application/pdf",
+            b"not actually a pdf".as_slice(),
+        ),
+    ] {
+        let sha = sha256_hex(bytes);
+        client
+            .call(
+                "attachment/begin",
+                begin_params(&session_id, upload_id, name, mime, bytes.len(), 1, &sha),
+            )
+            .await;
+        client
+            .call(
+                "attachment/chunk",
+                json!({
+                    "upload_id": upload_id,
+                    "chunk_index": 0,
+                    "data_base64": STANDARD.encode(bytes)
+                }),
+            )
+            .await;
+        let err = client
+            .call_err("attachment/commit", json!({"upload_id": upload_id}))
+            .await;
+        assert_eq!(err["code"], -32007, "expected rejection for {upload_id}");
+    }
+}
+
+#[tokio::test]
+async fn prompt_rejects_attachment_owned_by_another_session() {
+    let env = TestEnv::new(vec![]);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_a = create_session(&mut client).await;
+    let session_b = create_session(&mut client).await;
+    let bytes = b"\x89PNG\r\n\x1a\nowned-by-a";
+    let committed = upload(
+        &mut client,
+        &session_a,
+        "img-a",
+        "a.png",
+        "image/png",
+        bytes,
+    )
+    .await;
+
+    let err = client
+        .call_err(
+            "session/prompt",
+            json!({
+                "session_id": session_b,
+                "content": [prompt_attachment_content(&committed)],
+                "streaming_behavior": "follow_up"
+            }),
+        )
+        .await;
+    assert_eq!(err["code"], -32007);
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not belong to session")
+    );
 }

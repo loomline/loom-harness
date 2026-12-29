@@ -15,6 +15,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
 
+use crate::attachment_processor::{AttachmentProcessor, DefaultAttachmentProcessor};
 use crate::attachments::Upload;
 use crate::backend::{BackendCapabilities, BackendFactory, MethodGate};
 use crate::board::{ArtifactListProvider, BoardProvider};
@@ -47,6 +48,8 @@ pub type TriggerProvider =
 #[derive(Clone)]
 pub struct ServerConfig {
     pub blob_store: Arc<dyn BlobStore>,
+    /// Injectable validation/normalization hook called during `attachment/commit`.
+    pub attachment_processor: Arc<dyn AttachmentProcessor>,
     pub max_frame_bytes: usize,
     pub outbound_capacity: usize,
     pub max_artifact_read_bytes: usize,
@@ -108,6 +111,7 @@ impl ServerConfig {
     pub fn new(blob_store: Arc<dyn BlobStore>) -> Self {
         Self {
             blob_store,
+            attachment_processor: Arc::new(DefaultAttachmentProcessor::new()),
             max_frame_bytes: loom_protocol::DEFAULT_MAX_FRAME_BYTES,
             outbound_capacity: 1024,
             max_artifact_read_bytes: 1024 * 1024,
@@ -144,6 +148,12 @@ impl ServerConfig {
     /// Sets the idle reclamation TTL for cold-loaded unsubscribed runtimes.
     pub fn with_idle_runtime_ttl(mut self, ttl: Option<Duration>) -> Self {
         self.idle_runtime_ttl = ttl;
+        self
+    }
+
+    /// Installs a custom [`AttachmentProcessor`] invoked during `attachment/commit`.
+    pub fn with_attachment_processor(mut self, processor: Arc<dyn AttachmentProcessor>) -> Self {
+        self.attachment_processor = processor;
         self
     }
 

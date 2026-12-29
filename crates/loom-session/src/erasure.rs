@@ -576,6 +576,7 @@ fn redact_entry_kind(kind: EntryKind) -> EntryKind {
         },
         EntryKind::BranchHead { branch_id, head } => EntryKind::BranchHead { branch_id, head },
         EntryKind::ModelChange { .. }
+        | EntryKind::PermissionMode { .. }
         | EntryKind::Usage { .. }
         | EntryKind::SecurityErasure { .. } => EntryKind::Custom {
             namespace: Some("security_erasure".to_string()),

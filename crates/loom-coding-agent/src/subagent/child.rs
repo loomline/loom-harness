@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 
@@ -10,11 +10,11 @@ use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind,
     HookRegistration, LoomError, Message, ModelSwitchSlot, PromptSection, Role, ToolDefinition,
 };
-use loom_session::{EntryKind, SessionStore, record_prompt_snapshot, record_usage};
+use loom_session::{EntryKind, record_prompt_snapshot, record_usage};
 use loom_subagent::{
     ChildAgentRunner, ChildBrokerGatedPolicy, ChildContextManifest, ChildFinalizeContext,
     ChildRunResult, ChildRunSpec, ChildSessionHandle, ChildSessionLauncher, ChildSessionSpec,
-    ScopedHandlePolicy, SubagentProgress, narrow_context_budget,
+    SubagentProgress, narrow_context_budget,
 };
 use serde_json::json;
 
@@ -31,17 +31,16 @@ use super::skills::{
     update_self_prompt_sections,
 };
 use super::spawn::child_metadata;
-use super::worktree::{format_worktree_diff, worktree_diff_summary, worktree_path_for};
 use super::{HostInner, SubagentContext, SubagentHost, host_from_inner};
 
 const SUBAGENT_PROMPT: &str = "Complete the delegated task and return a concise final answer.";
 const SUBAGENT_PROMPT_LEAF: &str =
     "Complete the delegated task and return a concise final answer; you cannot delegate further.";
 
-enum WorktreeChoice {
-    Flag(bool),
-    FromChildMetadata,
-}
+use super::child_helpers::{
+    WorktreeChoice, append_child_entry, assistant_text, child_run_result, resolve_worktree,
+    synthetic_tool_result,
+};
 
 #[derive(Clone, Copy)]
 enum ChildFinalization {
@@ -164,6 +163,14 @@ impl ChildAgentRunner for HostChildRunner {
 
     fn steer_child(&self, child_session_id: &str, input: &str) -> Result<bool, LoomError> {
         upgrade_host(&self.inner)?.steer_child(child_session_id, input)
+    }
+
+    fn steer_child_input(
+        &self,
+        child_session_id: &str,
+        input: &loom_core::AgentInput,
+    ) -> Result<bool, LoomError> {
+        upgrade_host(&self.inner)?.steer_child_input(child_session_id, input.clone())
     }
 
     fn finalize_child(&self, context: ChildFinalizeContext<'_>) -> Option<String> {
@@ -412,6 +419,18 @@ impl SubagentHost {
             spec.context_manifest.as_ref().or(persisted_manifest),
             resume,
         );
+        // Authorize artifact-backed media carried directly on the caller-validated
+        // turn input so the live turn can read it via `scoped_blob_store` before
+        // `seed_policy_from_child_session` runs on a future resume.
+        for block in &spec.extra_content {
+            if let ContentBlock::Media {
+                source: loom_core::MediaSource::Artifact(artifact),
+                ..
+            } = block
+            {
+                handle_policy.allow_handle(ContextHandleRef::Blob(artifact.id.clone()));
+            }
+        }
         let super::derive::DerivedChildRun {
             mut context,
             preloaded_skills,
@@ -458,6 +477,7 @@ impl SubagentHost {
             Some(block) => format!("{block}\n\n{base_prompt}"),
             None => base_prompt,
         };
+        let user_input = spec.agent_input_with_prompt(effective_prompt);
         let child_workspace = context.workspace.clone();
         let definitions: Vec<ToolDefinition> = context
             .toolkit
@@ -558,7 +578,7 @@ impl SubagentHost {
             Arc::new(context.permission_snapshot.clone()),
             allow_broker,
         ));
-        let permission_mode = context.permission_snapshot.mode().clone();
+        let permission_mode = context.permission_snapshot.effective_mode();
         let child_provider = context.provider.clone();
         let child_provider_name = context.provider_name.clone();
         let child_model = context.model.clone();
@@ -684,7 +704,7 @@ impl SubagentHost {
             child_session_id,
             &handle_policy,
             EntryKind::Message {
-                message: Message::user(effective_prompt.as_str()),
+                message: user_input.to_user_message(),
             },
         )?;
 
@@ -696,8 +716,7 @@ impl SubagentHost {
             &child_workspace,
             &child_model,
         );
-        let (mut stream, core_steer) =
-            agent.start(agent_context, effective_prompt.as_str(), cancel)?;
+        let (mut stream, core_steer) = agent.start(agent_context, user_input.clone(), cancel)?;
         steer_router.attach(core_steer);
         let mut tool_results: Vec<ContentBlock> = Vec::new();
         let mut result_ids: HashSet<String> = HashSet::new();
@@ -705,7 +724,7 @@ impl SubagentHost {
         let mut last_assistant_text = String::new();
         let mut end_reason: Option<AgentEndReason> = None;
         let mut stream_error: Option<LoomError> = None;
-        let mut user_phase = if effective_prompt.is_empty() {
+        let mut user_phase = if user_input.is_empty() {
             ChildUserMessagePhase::HookInjected
         } else {
             ChildUserMessagePhase::InitialPrompt
@@ -901,42 +920,7 @@ impl SubagentHost {
                 },
             )?;
         }
-        let synthetic_result = match end_reason {
-            Some(AgentEndReason::Cancelled) => loom_core::ToolResult::synthetic_error_kind(
-                ErrorKind::Cancelled,
-                "tool call cancelled",
-            )
-            .with_origin(loom_core::FailureOrigin::Harness)
-            .with_side_effect(loom_core::SideEffectState::Unknown)
-            .with_hint("outcome unknown; verify current state before retrying"),
-            Some(AgentEndReason::Error) => loom_core::ToolResult::synthetic_error_kind(
-                ErrorKind::Internal,
-                "tool call aborted: agent run ended with error",
-            )
-            .with_origin(loom_core::FailureOrigin::Harness)
-            .with_side_effect(loom_core::SideEffectState::Unknown)
-            .with_hint("outcome unknown; verify current state before retrying"),
-            Some(AgentEndReason::MaxTurns) => loom_core::ToolResult::synthetic_error_kind(
-                ErrorKind::BudgetExhausted,
-                "tool call not completed: maximum turns reached",
-            )
-            .with_origin(loom_core::FailureOrigin::Harness)
-            .with_side_effect(loom_core::SideEffectState::Unknown)
-            .with_hint("outcome unknown; verify current state before retrying"),
-            Some(AgentEndReason::Suspended) => loom_core::ToolResult::synthetic_error_kind(
-                ErrorKind::Conflict,
-                "tool call suspended awaiting resolution",
-            )
-            .with_origin(loom_core::FailureOrigin::Harness)
-            .with_side_effect(loom_core::SideEffectState::NotStarted),
-            Some(AgentEndReason::Completed) | None => loom_core::ToolResult::synthetic_error_kind(
-                ErrorKind::Internal,
-                "tool call ended without a result",
-            )
-            .with_origin(loom_core::FailureOrigin::Harness)
-            .with_side_effect(loom_core::SideEffectState::Unknown)
-            .with_hint("outcome unknown; verify current state before retrying"),
-        };
+        let synthetic_result = synthetic_tool_result(end_reason.as_ref());
         let synthetic: Vec<ContentBlock> = pending_calls
             .into_iter()
             .filter(|(id, _)| !result_ids.contains(id))
@@ -958,110 +942,4 @@ impl SubagentHost {
             stream_error,
         })
     }
-}
-
-fn resolve_worktree(
-    parent_context: &SubagentContext,
-    metadata: &super::spawn::ChildMetadata,
-    child_session_id: &str,
-    worktree: &WorktreeChoice,
-) -> Result<Option<PathBuf>, LoomError> {
-    let path = match worktree {
-        WorktreeChoice::Flag(true) => Some(worktree_path_for(
-            &parent_context.workspace,
-            child_session_id,
-        )?),
-        WorktreeChoice::Flag(false) => None,
-        WorktreeChoice::FromChildMetadata => {
-            if let Some(path) = &metadata.worktree_path {
-                Some(path.clone())
-            } else if metadata.worktree {
-                Some(worktree_path_for(
-                    &parent_context.workspace,
-                    child_session_id,
-                )?)
-            } else {
-                None
-            }
-        }
-    };
-    if let Some(path) = &path
-        && !path.is_dir()
-    {
-        return Err(LoomError::new(
-            ErrorKind::ToolError,
-            format!("worktree does not exist: {}", path.display()),
-        ));
-    }
-    Ok(path)
-}
-
-fn child_run_result(
-    worktree_path: Option<&Path>,
-    max_turns: usize,
-    last_assistant_text: String,
-    end_reason: Option<AgentEndReason>,
-    stream_error: Option<LoomError>,
-    include_diff: bool,
-) -> Result<ChildRunResult, LoomError> {
-    if let Some(error) = stream_error {
-        return Err(error);
-    }
-    match end_reason {
-        Some(AgentEndReason::Completed) => {
-            let diff_summary = match worktree_path {
-                Some(path) if include_diff => {
-                    worktree_diff_summary(path).map(|diff| Some(format_worktree_diff(path, &diff)))
-                }
-                _ => Ok(None),
-            };
-            diff_summary.map(|diff_summary| ChildRunResult {
-                final_text: last_assistant_text,
-                diff_summary,
-                envelope: None,
-                spilled_artifact: None,
-                spilled_original_chars: None,
-            })
-        }
-        Some(AgentEndReason::Cancelled) => Err(LoomError::cancel()),
-        Some(AgentEndReason::MaxTurns) => Err(LoomError::new(
-            ErrorKind::ToolError,
-            format!("subagent exceeded max turns ({max_turns})"),
-        )),
-        Some(AgentEndReason::Error) => Err(LoomError::new(
-            ErrorKind::ToolError,
-            "subagent ended with error",
-        )),
-        Some(AgentEndReason::Suspended) => Err(LoomError::new(
-            ErrorKind::ToolError,
-            "subagent suspended awaiting resolution",
-        )),
-        None => Err(LoomError::new(
-            ErrorKind::ToolError,
-            "subagent stream ended without agent_end",
-        )),
-    }
-}
-
-fn append_child_entry(
-    store: &dyn SessionStore,
-    child_session_id: &str,
-    policy: &ScopedHandlePolicy,
-    kind: EntryKind,
-) -> Result<(), LoomError> {
-    let entry = store.append(child_session_id, kind)?;
-    policy.allow_handle(ContextHandleRef::SessionEntry(entry.id));
-    Ok(())
-}
-
-fn assistant_text(message: &Message) -> String {
-    message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }

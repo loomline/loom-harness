@@ -288,6 +288,8 @@ pub struct SessionOwnershipRegistry {
     child_event_sync: Arc<StdMutex<()>>,
     /// Per-session grace-period and idle cold-load reclamation timers.
     timers: Arc<crate::ownership_timers::SessionTimers>,
+    /// Committed `(artifact_id, sha256) -> owner session_id` sets.
+    attachment_owners: StdMutex<crate::attachment_processor::AttachmentOwnership>,
 }
 
 impl Default for SessionOwnershipRegistry {
@@ -309,7 +311,46 @@ impl SessionOwnershipRegistry {
             child_event_seqs: Arc::new(StdMutex::new(HashMap::new())),
             child_event_sync: Arc::new(StdMutex::new(())),
             timers: Arc::new(crate::ownership_timers::SessionTimers::default()),
+            attachment_owners: StdMutex::new(
+                crate::attachment_processor::AttachmentOwnership::default(),
+            ),
         }
+    }
+
+    /// Records `owner_session_id` as an authorized owner of a committed attachment.
+    pub fn record_attachment_owner(
+        &self,
+        artifact_id: String,
+        sha256: String,
+        owner_session_id: String,
+    ) {
+        self.attachment_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(artifact_id, sha256, owner_session_id);
+    }
+
+    /// Returns `true` when `(artifact_id, sha256)` belongs to `session_id` or
+    /// its `parent_session_id`.
+    pub fn is_attachment_authorized(
+        &self,
+        artifact_id: &str,
+        sha256: &str,
+        session_id: &str,
+        parent_session_id: Option<&str>,
+    ) -> bool {
+        self.attachment_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_authorized(artifact_id, sha256, session_id, parent_session_id)
+    }
+
+    /// Drops `session_id` from all tracked attachment ownership sets.
+    pub fn remove_session_attachments(&self, session_id: &str) {
+        self.attachment_owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_session(session_id);
     }
 
     /// Shared forwarded child-event sequence map (see the field docs).
@@ -442,6 +483,17 @@ impl SessionOwnershipRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(session_id)
             .cloned()
+    }
+
+    /// Returns all registered child `RuntimeShared` handles owned by `parent_session_id`.
+    pub fn child_shareds_for_parent(&self, parent_session_id: &str) -> Vec<Arc<RuntimeShared>> {
+        self.child_shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .filter(|shared| shared.parent_session_id().as_deref() == Some(parent_session_id))
+            .cloned()
+            .collect()
     }
 
     /// Resolves the [`RuntimeShared`] for `session_id`, checking direct owners

@@ -18,8 +18,10 @@ use crate::definition::SubagentDefinition;
 use crate::isolation::ChildJobGuard;
 use crate::runner::{
     ChildAgentRunner, ChildRunEndKind, ChildRunResult, ChildRunSpec, invoke_finalize_child,
+    split_agent_input,
 };
 use crate::semaphore::{ActivePermitSlot, Permit, acquire_cancellable};
+use loom_core::AgentInput;
 
 use super::{
     BackgroundAttempt, BackgroundChildRun, RuntimeInner, SubAgentEventSink, state_for_result,
@@ -152,7 +154,7 @@ impl Drop for FinishCleanup {
                 child.pending_resumes.clear();
                 return;
             };
-            let Some(text) = child.pending_resumes.pop_front() else {
+            let Some(next_input) = child.pending_resumes.pop_front() else {
                 return;
             };
             child.run_seq = child.run_seq.wrapping_add(1);
@@ -164,9 +166,9 @@ impl Drop for FinishCleanup {
             child.stop_requested = false;
             child.stop_mode = None;
             child.cancel = Some(cancel.clone());
-            Some((setup, run_id, cancel, text))
+            Some((setup, run_id, cancel, next_input))
         };
-        let Some((setup, run_id, cancel, text)) = next else {
+        let Some((setup, run_id, cancel, next_input)) = next else {
             return;
         };
         let spawner = self.inner.spawner.clone();
@@ -187,7 +189,8 @@ impl Drop for FinishCleanup {
         let spawned = std::panic::catch_unwind(AssertUnwindSafe(move || {
             if let Some(spawner) = spawner {
                 spawner.spawn(Box::pin(async move {
-                    run_background_attempt(run, text, cancel, BackgroundAttempt::Resume).await;
+                    run_background_attempt(run, next_input, cancel, BackgroundAttempt::Resume)
+                        .await;
                 }));
             }
         }));
@@ -461,7 +464,7 @@ impl Drop for BackgroundRun {
 
 pub(super) async fn run_background_attempt(
     mut run: BackgroundRun,
-    prompt: String,
+    input: AgentInput,
     cancel: CancellationToken,
     attempt: BackgroundAttempt,
 ) {
@@ -493,6 +496,7 @@ pub(super) async fn run_background_attempt(
     let result = if cancel.is_cancelled() {
         Err(LoomError::cancel())
     } else {
+        let (prompt, extra_content) = split_agent_input(&input);
         let run_spec = ChildRunSpec {
             child_session_id: run.child_session_id.clone(),
             definition: run.setup.spec.definition.clone(),
@@ -501,6 +505,7 @@ pub(super) async fn run_background_attempt(
             max_turns: run.setup.max_turns,
             timeout_ms: run.setup.timeout_ms,
             context_manifest: run.setup.spec.context_manifest.clone(),
+            extra_content,
         };
         let runner = run.setup.runner.clone();
         let progress = run

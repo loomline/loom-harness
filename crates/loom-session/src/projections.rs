@@ -121,6 +121,20 @@ pub fn replay_branch_state(
     Ok((state, revision))
 }
 
+/// Return the latest `EntryKind::PermissionMode` recorded along the active
+/// branch path (`current_path`), ignoring entries on sibling branches and
+/// preserving state across compaction boundaries.
+pub fn latest_permission_mode(session: &Session) -> Result<Option<String>, LoomError> {
+    let path = session.current_path()?;
+    Ok(path.into_iter().rev().find_map(|entry| match &entry.kind {
+        EntryKind::PermissionMode { mode } => {
+            let trimmed = mode.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    }))
+}
+
 fn apply_state_operation(
     map: &mut BTreeMap<StateKey, Value>,
     key: &StateKey,

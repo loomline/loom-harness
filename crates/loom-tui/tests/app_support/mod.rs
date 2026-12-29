@@ -23,6 +23,11 @@ pub const SESSION: &str = "session-1";
 /// steering and approval recording to match default `loom-app-server`.
 pub fn test_capabilities() -> ServerCapabilities {
     ServerCapabilities {
+        attachments: true,
+        media: vec![
+            loom_app_client::MediaKind::Image,
+            loom_app_client::MediaKind::File,
+        ],
         methods: loom_app_client::methods::ALL
             .iter()
             .map(|method| method.to_string())

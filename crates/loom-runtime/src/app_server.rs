@@ -194,7 +194,8 @@ impl RuntimeSessionBackend {
         let completer_aliases = Arc::new(std::sync::RwLock::new(
             crate::app_server_complete::build_alias_map(&session.command_infos()),
         ));
-        let mut recorder = RuntimeApprovalRecorder::new();
+        let mut recorder =
+            RuntimeApprovalRecorder::new().with_live_permissions(session.live_permissions.clone());
         if !session.workspace().as_os_str().is_empty() {
             recorder = recorder.with_workspace_root(session.workspace().to_path_buf());
         }
@@ -410,6 +411,19 @@ impl SessionBackend for RuntimeSessionBackend {
         }))
     }
 
+    fn permission_mode_switch_handle(
+        &self,
+    ) -> Option<Arc<dyn loom_app_server::PermissionModeSwitchHandle>> {
+        Some(Arc::new(
+            crate::app_server_approval::SessionPermissionModeSwitchHandle {
+                live: self.session.live_permissions.clone(),
+                store: self.session.store(),
+                session_id_shared: self.session.session_id_shared(),
+                custom_modes: self.session.custom_permission_modes.clone(),
+            },
+        ))
+    }
+
     fn subsession_control(&self) -> Option<Arc<dyn loom_app_server::SubsessionControl>> {
         self.subsession_control.clone()
     }
@@ -496,7 +510,7 @@ impl SessionBackend for RuntimeSessionBackend {
             "active_provider".to_string(),
             serde_json::Value::String(active_provider.to_string()),
         );
-        info.permission_mode = Some(self.session.permission_mode().as_str().to_string());
+        info.permission_mode = Some(self.session.live_permission_mode().as_str().to_string());
         info.thinking_level = self.session.thinking_level().map(str::to_string);
         if let Some(response_model) = self.session.latest_response_model().ok().flatten() {
             info.metadata.insert(

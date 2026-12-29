@@ -91,13 +91,6 @@ fn host_ui_descriptors(session: &CodingSession) -> Vec<UiDescriptor> {
     } else if let Some(model) = response_model.or(info.model) {
         descriptors.push(host_descriptor("model", model));
     }
-    if let Some(mode) = info.permission_mode {
-        let mut descriptor = host_descriptor("permission", mode.clone());
-        if mode == loom_core::PermissionMode::BYPASS {
-            descriptor.level = Some(loom_protocol::ui_descriptors::UiDescriptorLevel::Error);
-        }
-        descriptors.push(descriptor);
-    }
     if let Some(level) = info.thinking_level {
         descriptors.push(host_descriptor("thinking", format!("thinking: {level}")));
     }
@@ -427,6 +420,14 @@ impl SessionBackend for CodingSessionBackend {
             self.running.clone(),
             self.paused.clone(),
         )))
+    }
+
+    fn permission_mode_switch_handle(
+        &self,
+    ) -> Option<Arc<dyn loom_app_server::PermissionModeSwitchHandle>> {
+        self.session
+            .runtime_backend()
+            .permission_mode_switch_handle()
     }
 
     fn subsession_control(&self) -> Option<Arc<dyn loom_app_server::SubsessionControl>> {

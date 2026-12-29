@@ -644,6 +644,10 @@ fn close_tab_confirm_triggers_for_draft_and_approval_and_accepts_quick_keys() {
         attempt: None,
         argument_digest: None,
         reason: None,
+        approval_mode: loom_app_client::ApprovalMode::Standard,
+        always_allow_unavailable_reason: None,
+        execution_scope: None,
+        execution_scope_label: None,
         remaining_timeout_ms: None,
         suggestions: Vec::new(),
         scope_options: Vec::new(),
@@ -904,6 +908,7 @@ fn rename_success_refreshes_open_session_picker() {
         current_session: Some(state.session_id.clone()),
     });
     let effects = state.apply_rpc(RpcOutcome::Mutation {
+        session_id: state.session_id.clone(),
         label: "rename",
         result: Ok(()),
     });
@@ -912,6 +917,7 @@ fn rename_success_refreshes_open_session_picker() {
     // Without an open picker, a rename mutation stays quiet.
     let mut state = new_state();
     let effects = state.apply_rpc(RpcOutcome::Mutation {
+        session_id: state.session_id.clone(),
         label: "rename",
         result: Ok(()),
     });

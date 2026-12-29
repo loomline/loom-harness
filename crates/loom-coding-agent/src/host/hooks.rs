@@ -443,6 +443,13 @@ pub(crate) fn build_runtime_hooks(
     let workspace = state.workspace().to_path_buf();
 
     let mut hooks = RuntimeHooks::new();
+    if config.permissions.readonly_shell.unwrap_or(true) {
+        hooks = hooks.with_readonly_shell_classifier(loom_policy::ReadOnlyShellPolicy::default());
+    }
+    hooks = hooks.with_grant_store(crate::permission_modes::project_grant_store(
+        &workspace,
+        &prompt_config_dir,
+    ));
     let policy_state = state.clone();
     hooks.provider_policy = Some(Arc::new(move |resolved: &crate::config::ResolvedModel| {
         policy_state

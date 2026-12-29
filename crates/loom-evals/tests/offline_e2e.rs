@@ -212,9 +212,7 @@ async fn multi_turn_approval_suspension_correlation_and_recovery_e2e() {
     hooks.permission_overlay = Some(Arc::new(PermissionOverlayFn::new(
         |request: &loom_core::PermissionRequest, base, _has_rule| {
             if request.tool_name == "echo_op" {
-                PermissionDecision::Ask {
-                    reason: "approve echo_op".to_string(),
-                }
+                PermissionDecision::ask("approve echo_op")
             } else {
                 base
             }

@@ -14,7 +14,7 @@ use crate::attachments::try_build_input;
 use crate::ext_commands::{self, OpOutcome};
 use crate::frontend::render::Renderer;
 use crate::frontend::repl_ui::{self, ReplUiPump, UiCommand};
-use crate::permission::always_allow_rule;
+use crate::permission::scoped_always_allow_rules_checked;
 use crate::session::CodingSession;
 
 use crate::frontend::cli_args::command_names;
@@ -349,34 +349,49 @@ fn answer_approval(
     out: &Rc<RefCell<impl Write>>,
     approval: ApprovalRequest,
     answer: &str,
-) -> Option<PermissionRule> {
+) -> Vec<PermissionRule> {
     let normalized = answer.trim().to_ascii_lowercase();
     if normalized.starts_with('y') {
         let _ = approval.respond_to.send(PermissionDecision::allow());
         writeln_out(out, "(approved)");
-        None
+        Vec::new()
     } else if normalized == "a" || normalized == "always" {
-        let rule = always_allow_rule(
-            &approval.request.tool_name,
-            &approval.request.arguments,
-            &approval.request.annotations,
-        );
-        let _ = approval.respond_to.send(PermissionDecision::allow());
-        if rule.is_some() {
-            writeln_out(out, "(approved)");
-        } else {
+        if approval.request.approval_mode == loom_core::ApprovalMode::UserOnce {
+            let _ = approval.respond_to.send(PermissionDecision::allow());
             writeln_out(
                 out,
-                "(approved once; no scoped always-allow rule available)",
+                "(approved once; single-use approval cannot create a reusable rule)",
             );
+            return Vec::new();
         }
-        rule
+        let rules = scoped_always_allow_rules_checked(&approval.request, None, &[]);
+        let _ = approval.respond_to.send(PermissionDecision::allow());
+        match rules {
+            Ok(rules) if !rules.is_empty() => {
+                writeln_out(out, &format!("(approved; saved {} rule(s))", rules.len()));
+                rules
+            }
+            Ok(_) => {
+                writeln_out(
+                    out,
+                    "(approved once; no scoped always-allow rule available)",
+                );
+                Vec::new()
+            }
+            Err(reason) => {
+                writeln_out(
+                    out,
+                    &format!("(approved once; no scoped always-allow rule: {reason})"),
+                );
+                Vec::new()
+            }
+        }
     } else {
         let _ = approval
             .respond_to
             .send(PermissionDecision::deny("denied by user"));
         writeln_out(out, "(denied)");
-        None
+        Vec::new()
     }
 }
 
@@ -599,9 +614,7 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                                 } else {
                                 match pending_prompts.pop_front() {
                                     Some(PendingPrompt::Approval(approval)) => {
-                                        if let Some(rule) = answer_approval(&out, *approval, &line) {
-                                            new_rules.push(rule);
-                                        }
+                                        new_rules.extend(answer_approval(&out, *approval, &line));
                                     }
                                     Some(PendingPrompt::UserInput(request)) => {
                                         let _ = request.respond_to.send(Ok(line));

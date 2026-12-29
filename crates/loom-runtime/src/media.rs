@@ -16,9 +16,15 @@ use base64::engine::general_purpose::STANDARD;
 use loom_artifacts::BlobStore;
 use loom_core::middleware::ModelCallNext;
 use loom_core::{
-    ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaSource, Message, Middleware, ModelEvent,
-    ModelRequest, ModelStream,
+    AgentInput, ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, MediaSource, Message,
+    Middleware, ModelEvent, ModelRequest, ModelStream, Role,
 };
+use loom_providers::{
+    ANTHROPIC_MEDIA_LIMITS, MediaLimits, OPENAI_MEDIA_LIMITS, WireApi, validate_request_media,
+};
+
+use crate::catalog::{ResolvedModel, effective_provider_api};
+use crate::config::RuntimeConfig;
 
 /// Default maximum decoded artifact size dereferenced into inline base64
 /// (20 MiB, matching the largest built-in adapter image limit).
@@ -97,6 +103,131 @@ fn resolve_blocks<'a>(
                 }
                 ContentBlock::ToolResult { content, .. } => {
                     resolve_blocks(content, store, max_bytes).await?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Resolve the media constraints matching the active provider wire protocol.
+pub fn media_limits_for_provider(config: &RuntimeConfig, resolved: &ResolvedModel) -> MediaLimits {
+    match effective_provider_api(config, &resolved.provider) {
+        WireApi::AnthropicMessages => ANTHROPIC_MEDIA_LIMITS,
+        WireApi::OpenAiChat | WireApi::OpenAiResponses => OPENAI_MEDIA_LIMITS,
+        WireApi::Custom(_) => MediaLimits {
+            max_image_bytes: DEFAULT_MAX_MEDIA_BYTES,
+            pdf_supported: true,
+        },
+    }
+}
+
+/// Validate incoming prompt media BEFORE committing `EntryKind::Message` to
+/// the session log so unreadable, empty, oversized, or unsupported media can
+/// never poison the session history.
+///
+/// Reuses [`loom_providers::validate_request_media`] for kind/MIME/source
+/// checks without base64-encoding full artifact payloads into memory.
+pub async fn preflight_validate_input_media(
+    input: &AgentInput,
+    store: &dyn BlobStore,
+    limits: MediaLimits,
+) -> Result<(), LoomError> {
+    if input.is_empty() {
+        return Ok(());
+    }
+    preflight_validate_blocks(&input.content, store, limits).await
+}
+
+fn preflight_validate_blocks<'a>(
+    blocks: &'a [ContentBlock],
+    store: &'a dyn BlobStore,
+    limits: MediaLimits,
+) -> Pin<Box<dyn Future<Output = Result<(), LoomError>> + Send + 'a>> {
+    Box::pin(async move {
+        for block in blocks {
+            match block {
+                ContentBlock::Media {
+                    kind,
+                    media_type,
+                    source,
+                    name,
+                } => match source {
+                    MediaSource::Artifact(artifact) => {
+                        let stub = ModelRequest {
+                            messages: vec![Message::new(
+                                Role::User,
+                                vec![ContentBlock::Media {
+                                    kind: *kind,
+                                    media_type: media_type.clone(),
+                                    source: MediaSource::Base64 {
+                                        data: "AA==".to_string(),
+                                    },
+                                    name: name.clone(),
+                                }],
+                            )],
+                            ..ModelRequest::default()
+                        };
+                        validate_request_media(&stub, limits)?;
+                        let max_bytes = match kind {
+                            MediaKind::Image => limits.max_image_bytes,
+                            _ => DEFAULT_MAX_MEDIA_BYTES,
+                        };
+                        if artifact.bytes == 0 {
+                            return Err(LoomError::new(
+                                ErrorKind::UnsupportedMedia,
+                                format!("media artifact for {media_type} is empty (0 bytes)"),
+                            )
+                            .with_phase(ErrorPhase::Setup));
+                        }
+                        if artifact.bytes > max_bytes {
+                            return Err(LoomError::new(
+                                ErrorKind::UnsupportedMedia,
+                                format!(
+                                    "media artifact for {media_type} exceeds maximum size of {max_bytes} bytes"
+                                ),
+                            )
+                            .with_phase(ErrorPhase::Setup));
+                        }
+                        let read_limit = max_bytes.saturating_add(1);
+                        let bytes = store.read(artifact, 0, read_limit).await.map_err(|err| {
+                            LoomError::new(
+                                ErrorKind::UnsupportedMedia,
+                                format!(
+                                    "media artifact {} for {media_type} could not be read: {}",
+                                    artifact.id, err.message
+                                ),
+                            )
+                            .with_phase(ErrorPhase::Setup)
+                        })?;
+                        if bytes.is_empty() {
+                            return Err(LoomError::new(
+                                ErrorKind::UnsupportedMedia,
+                                format!("media artifact for {media_type} is empty (0 bytes)"),
+                            )
+                            .with_phase(ErrorPhase::Setup));
+                        }
+                        if bytes.len() > max_bytes {
+                            return Err(LoomError::new(
+                                ErrorKind::UnsupportedMedia,
+                                format!(
+                                    "media artifact for {media_type} exceeds maximum size of {max_bytes} bytes"
+                                ),
+                            )
+                            .with_phase(ErrorPhase::Setup));
+                        }
+                    }
+                    MediaSource::Base64 { .. } | MediaSource::Url { .. } => {
+                        let req = ModelRequest {
+                            messages: vec![Message::new(Role::User, vec![block.clone()])],
+                            ..ModelRequest::default()
+                        };
+                        validate_request_media(&req, limits)?;
+                    }
+                },
+                ContentBlock::ToolResult { content, .. } => {
+                    preflight_validate_blocks(content, store, limits).await?;
                 }
                 _ => {}
             }

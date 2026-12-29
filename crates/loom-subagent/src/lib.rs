@@ -27,7 +27,8 @@ mod tools;
 mod workflow;
 
 pub use approval::{
-    ChildApprovalCleanupHook, ChildKillCleanupHook, ChildWakeCallback, NarrowedChildApprovalGuard,
+    ChildApprovalCleanupHook, ChildInputWakeCallback, ChildKillCleanupHook, ChildWakeCallback,
+    NarrowedChildApprovalGuard,
 };
 pub use budget::{
     BoundedSubagentPayload, DEFAULT_SUBAGENT_RETURN_BUDGET_CHARS, ReturnBudget, RolloutBudget,
@@ -95,7 +96,7 @@ pub use reconciliation::{
 };
 pub use runner::{
     ChildAgentRunner, ChildFinalizeContext, ChildRunEndKind, ChildRunResult, ChildRunSpec,
-    SubagentProgress,
+    SubagentProgress, is_agent_input_empty, split_agent_input,
 };
 pub use runtime::{
     BackgroundHandle, ModelSwitchOutcome, ParentBlobStoreResolver, ParentSpillObserver,

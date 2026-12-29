@@ -79,12 +79,12 @@ pub use triggers::{TriggerGroup, TriggerItem, TriggerKind, TriggerListParams, Tr
 /// Re-exported core contract types so protocol-only clients (such as the
 /// terminal frontend) do not need a direct `loom-core` dependency.
 pub use loom_core::{
-    AgentEndReason, ApprovalReason, ArtifactRef, CommitSeq, CompactionOutcome, CompactionTrigger,
-    ContentBlock, ContextTrust, ErrorDisposition, ErrorKind, ErrorPhase, ErrorVisibility,
-    ExecutionFrame, ExecutionRef, FailureOrigin, FailureRecord, GrantScope, InteractionKind,
-    InteractionResolution, LoomError, MediaKind, MediaSource, Message, MessageProvenance,
-    OperationKind, PendingInteraction, PermissionMode, RetryOutcome, Role, SideEffectState,
-    StopReason, ToolFailure, ToolResult, Usage, UserInputQuestion,
+    AgentEndReason, ApprovalMode, ApprovalReason, ArtifactRef, CommitSeq, CompactionOutcome,
+    CompactionTrigger, ContentBlock, ContextTrust, ErrorDisposition, ErrorKind, ErrorPhase,
+    ErrorVisibility, ExecutionFrame, ExecutionRef, FailureOrigin, FailureRecord, GrantScope,
+    InteractionKind, InteractionResolution, LoomError, MediaKind, MediaSource, Message,
+    MessageProvenance, OperationKind, PendingInteraction, PermissionMode, RetryOutcome, Role,
+    SideEffectState, StopReason, ToolFailure, ToolResult, Usage, UserInputQuestion,
 };
 pub use schema::{protocol_schema, protocol_schema_json};
 pub use ui::{

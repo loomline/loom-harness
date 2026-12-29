@@ -29,11 +29,12 @@ const DEFAULT_DELEGATION_TOOL_NAMES: [&str; 1] = [DELEGATE_TOOL_NAME];
 pub(crate) fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
     match mode.as_str() {
         PermissionMode::BYPASS => 0,
-        PermissionMode::ACCEPT_EDITS => 1,
-        PermissionMode::DEFAULT => 2,
-        PermissionMode::DONT_ASK => 3,
+        PermissionMode::GUARDED => 1,
+        PermissionMode::ACCEPT_EDITS => 2,
+        PermissionMode::DEFAULT => 3,
+        PermissionMode::DONT_ASK => 4,
         // Unknown modes fail closed when composing effective metadata.
-        _ => 3,
+        _ => 4,
     }
 }
 

@@ -34,7 +34,7 @@ pub(crate) fn footer_line_with_composer(
     if state.search.is_active() {
         return super::search::search_footer_line(state, width, theme);
     }
-    let left = footer_left_segments(state, theme);
+    let left = footer_left_segments_with_composer(state, composer_visible, theme);
     let right = footer_right_segments(state, composer_visible, theme);
     Line::from(compose_prioritized_footer(&left, &right, width, theme))
 }
@@ -87,7 +87,11 @@ pub(crate) fn history_search_footer_cursor(state: &AppState, width: usize) -> Op
 /// - `High`: `⚠ N` diagnostics badge, Vim mode, host footer descriptors (model/permission/plan/thinking).
 /// - `Normal`: footer metadata, extension states, `PgUp: older history`.
 /// - `Low`: brand label, session id, scroll percentage.
-pub(crate) fn footer_left_segments(state: &AppState, theme: &Theme) -> Vec<FooterSegment> {
+pub(crate) fn footer_left_segments_with_composer(
+    state: &AppState,
+    composer_visible: bool,
+    theme: &Theme,
+) -> Vec<FooterSegment> {
     let mut segs = Vec::new();
     if let Some(brand) = state
         .welcome
@@ -252,6 +256,32 @@ pub(crate) fn footer_left_segments(state: &AppState, theme: &Theme) -> Vec<Foote
     }
     for (label, style) in super::ui_descriptors::footer_descriptor_segments(state, theme) {
         segs.push(FooterSegment::text(FooterTier::High, label, style));
+    }
+    if let Some(mode_id) = state.info.permission_mode.as_deref()
+        && !state.ui_descriptors.values().any(|desc| {
+            desc.slot == loom_app_client::UiSlot::Footer && desc.id.contains("permission")
+        })
+    {
+        let risk = state
+            .capabilities
+            .permission_mode_descriptors
+            .iter()
+            .find(|desc| desc.id == mode_id)
+            .and_then(|desc| desc.risk);
+        // When the composer is visible, High-risk modes are already prominently
+        // displayed on the composer top border (`! <label> · high risk`); avoid
+        // duplicating them in the single-row footer where they crowd out
+        // extension status and context usage on 80–100 col terminals.
+        if !(composer_visible && risk == Some(loom_app_client::PermissionModeRisk::High)) {
+            let label =
+                crate::app::permission_modes::mode_display_label(&state.capabilities, mode_id);
+            let style = match risk {
+                Some(loom_app_client::PermissionModeRisk::High) => theme.error,
+                Some(loom_app_client::PermissionModeRisk::Medium) => theme.warning,
+                Some(loom_app_client::PermissionModeRisk::Low) | None => theme.footer,
+            };
+            segs.push(FooterSegment::text(FooterTier::High, label, style));
+        }
     }
     segs
 }

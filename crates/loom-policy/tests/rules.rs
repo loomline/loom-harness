@@ -591,7 +591,7 @@ fn dangerous_command_escalation_is_unchanged_with_glob_rules() {
             json!({ "command": "ls -la && rm -rf /" }),
             false
         )),
-        PermissionDecision::ask("dangerous command: recursive removal of root or home")
+        PermissionDecision::ask_user_once("dangerous command: recursive removal of root or home")
     );
     assert_eq!(
         engine.evaluate(&request(
@@ -640,7 +640,7 @@ fn dangerous_commands_with_attached_operators_still_ask() {
             json!({ "command": "ls;sudo id" }),
             false
         )),
-        PermissionDecision::ask("dangerous command: privilege escalation via sudo")
+        PermissionDecision::ask_user_once("dangerous command: privilege escalation via sudo")
     );
     assert_eq!(
         engine.evaluate(&request(
@@ -649,7 +649,7 @@ fn dangerous_commands_with_attached_operators_still_ask() {
             json!({ "command": "rm -rf /&&echo hi" }),
             false
         )),
-        PermissionDecision::ask("dangerous command: recursive removal of root or home")
+        PermissionDecision::ask_user_once("dangerous command: recursive removal of root or home")
     );
 }
 

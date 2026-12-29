@@ -4,6 +4,7 @@ mod background;
 mod background_tracker;
 pub mod builtins;
 mod child;
+mod child_helpers;
 mod child_lifecycle;
 mod derive;
 mod derive_runtime;
@@ -833,6 +834,16 @@ impl SubagentHost {
         child_session_id: &str,
         input: &str,
     ) -> Result<bool, LoomError> {
+        self.steer_child_input(child_session_id, loom_core::AgentInput::text(input))
+    }
+
+    /// Queue a full [`loom_core::AgentInput`] (text and media blocks) as steer
+    /// input into a running child agent registered for `child_session_id`.
+    pub(crate) fn steer_child_input(
+        &self,
+        child_session_id: &str,
+        input: loom_core::AgentInput,
+    ) -> Result<bool, LoomError> {
         let handle = self
             .inner
             .steers
@@ -842,7 +853,26 @@ impl SubagentHost {
             .cloned();
         match handle {
             Some(handle) => {
-                handle.steer(input.to_string());
+                let active_policy = self
+                    .inner
+                    .contexts
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .child_handle_policies
+                    .get(child_session_id)
+                    .map(|(_, policy)| policy.clone());
+                if let Some(policy) = active_policy {
+                    for block in &input.content {
+                        if let loom_core::ContentBlock::Media {
+                            source: loom_core::MediaSource::Artifact(artifact),
+                            ..
+                        } = block
+                        {
+                            policy.allow_handle(ContextHandleRef::Blob(artifact.id.clone()));
+                        }
+                    }
+                }
+                handle.steer(input);
                 Ok(true)
             }
             None => Ok(false),

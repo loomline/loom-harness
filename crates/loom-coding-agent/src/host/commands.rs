@@ -60,32 +60,16 @@ struct ModeCommandHandler {
     state: CodingHostState,
 }
 
-/// Map user-facing permission tier aliases to canonical `PermissionMode` names.
-fn resolve_permission_mode_alias(input: &str) -> &str {
-    match input.trim().to_ascii_lowercase().as_str() {
-        "auto" => PermissionMode::ACCEPT_EDITS,
-        "turbo" => PermissionMode::BYPASS,
-        "request-review" | "review" => PermissionMode::DEFAULT,
-        _ => input.trim(),
-    }
+/// Map user-facing permission tier aliases to canonical `PermissionMode` names
+/// using the single-source-of-truth descriptor table.
+fn resolve_permission_mode_alias(input: &str) -> String {
+    crate::permission_modes::resolve_coding_permission_mode(input)
+        .map(|desc| desc.id)
+        .unwrap_or_else(|| input.trim().to_string())
 }
 
-fn describe_permission_mode(mode: &PermissionMode) -> &'static str {
-    match mode.as_str() {
-        PermissionMode::DEFAULT => {
-            "Request Review / Default — auto-allow safe read-only calls; prompt for edits, shell, and outside-workspace access (logical boundary, no OS sandbox)"
-        }
-        PermissionMode::ACCEPT_EDITS => {
-            "Auto — auto-allow workspace file edits and safe calls; prompt for dangerous or outside-workspace operations (logical boundary + heuristic, no OS sandbox)"
-        }
-        PermissionMode::BYPASS => {
-            "Turbo — disable approval prompts for all tools (high risk; use only in isolated environments)"
-        }
-        PermissionMode::DONT_ASK => {
-            "Don't Ask — fail-closed deny any call that would require approval (headless/CI)"
-        }
-        _ => "custom permission mode",
-    }
+fn describe_permission_mode(mode: &PermissionMode) -> String {
+    crate::permission_modes::describe_coding_permission_mode(mode)
 }
 
 #[async_trait]
@@ -104,20 +88,20 @@ impl RuntimeCommandHandler for ModeCommandHandler {
                 ""
             };
             return Ok(CommandExecutionOutcome::new(format!(
-                "permission mode: {current}{suffix}\n  {}\n\ntiers: default | auto (accept-edits) | turbo (bypass) | request-review | dont-ask",
+                "permission mode: {current}{suffix}\n  {}\n\ntiers: default | accept-edits (auto) | guarded (safe-auto) | dont-ask (ci) | bypass (turbo)",
                 describe_permission_mode(current)
             )));
         }
         let resolved = resolve_permission_mode_alias(arg);
-        if !PermissionMode::BUILTIN_MODES.contains(&resolved) {
+        if !PermissionMode::BUILTIN_MODES.contains(&resolved.as_str()) {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
                 format!(
-                    "unknown permission mode: {arg} (expected: default, auto/accept-edits, turbo/bypass, request-review, dont-ask)"
+                    "unknown permission mode: {arg} (expected: default, accept-edits/auto, guarded/safe-auto, dont-ask/ci, bypass/turbo)"
                 ),
             ));
         }
-        let mode = PermissionMode::new(resolved);
+        let mode = PermissionMode::new(resolved.clone());
         ctx.set_permission_mode(mode.clone())?;
         Ok(CommandExecutionOutcome::new(format!(
             "permission mode set to {resolved}\n  {}",
@@ -603,7 +587,10 @@ mod tests {
         assert!(
             describe_permission_mode(&PermissionMode::new("default")).contains("no OS sandbox")
         );
-        assert!(describe_permission_mode(&PermissionMode::new("accept-edits")).contains("Auto"));
+        assert!(
+            describe_permission_mode(&PermissionMode::new("accept-edits")).contains("Accept Edits")
+        );
+        assert!(describe_permission_mode(&PermissionMode::new("guarded")).contains("Guarded"));
         assert!(describe_permission_mode(&PermissionMode::new("bypass")).contains("Turbo"));
         assert!(describe_permission_mode(&PermissionMode::new("dont-ask")).contains("Don't Ask"));
     }

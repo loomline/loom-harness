@@ -103,8 +103,9 @@ pub use observability::{
     is_sensitive_key, redact_json, redact_text,
 };
 pub use permission::{
-    ApprovalAuditEvent, ApprovalReason, ConfirmationOutcome, DecisionSource, GrantScope,
-    PermissionBroker, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest,
+    ApprovalAuditEvent, ApprovalMode, ApprovalReason, ConfirmationOutcome, DecisionSource,
+    GrantScope, PermissionBroker, PermissionDecision, PermissionMode, PermissionPolicy,
+    PermissionRequest,
 };
 pub use projector::{
     DEFAULT_MAX_COMPACTION_REPROJECTIONS, IdentityRequestProjector, ProjectionInput,

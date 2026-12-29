@@ -469,7 +469,7 @@ async fn repl_mode_and_plan_commands() {
 async fn repl_approval_allow_persists_pending_and_resolved_entries() {
     let (_dir, workspace) = make_workspace();
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![
-        assistant_call("call_bash", "bash", json!({"command": "echo hi"})),
+        assistant_call("call_bash", "bash", json!({"command": "touch marker.txt"})),
         assistant_text("done"),
     ]));
     let (session_id, output) = run_repl_lines(
@@ -481,14 +481,17 @@ async fn repl_approval_allow_persists_pending_and_resolved_entries() {
     .await;
 
     assert!(
-        output.contains("approve tool bash {\"command\":\"echo hi\"}? [y/N/a]"),
+        output.contains("approve tool bash {\"command\":\"touch marker.txt\"}? [y/N/a]"),
         "missing approval prompt:\n{output}"
     );
     assert!(
         output.contains("(approved)"),
         "missing approval confirmation:\n{output}"
     );
-    assert!(output.contains("hi"), "bash output missing:\n{output}");
+    assert!(
+        workspace.join("marker.txt").exists(),
+        "bash output missing:\n{output}"
+    );
 
     let (loaded, entries) = load_entries(&workspace, &session_id);
     let ((pending_index, pending), (resolved_index, resolution)) = interaction_entries(&entries);
@@ -502,7 +505,7 @@ async fn repl_approval_allow_persists_pending_and_resolved_entries() {
         } => {
             assert_eq!(call_id, "call_bash");
             assert_eq!(tool_name, "bash");
-            assert_eq!(arguments, &json!({"command": "echo hi"}));
+            assert_eq!(arguments, &json!({"command": "touch marker.txt"}));
         }
         other => panic!("unexpected interaction kind: {other:?}"),
     }
@@ -515,7 +518,6 @@ async fn repl_approval_allow_persists_pending_and_resolved_entries() {
     let results = results_from_messages(&loaded.project().unwrap());
     assert_eq!(results.len(), 1);
     assert!(!results[0].1, "{}", results[0].2);
-    assert!(results[0].2.contains("hi"), "{}", results[0].2);
 }
 
 #[tokio::test]
@@ -568,7 +570,7 @@ async fn repl_approval_deny_resolves_interaction_and_blocks_tool() {
 async fn repl_approval_eof_denies_with_no_input_available() {
     let (_dir, workspace) = make_workspace();
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![
-        assistant_call("call_bash", "bash", json!({"command": "echo hi"})),
+        assistant_call("call_bash", "bash", json!({"command": "touch marker.txt"})),
         assistant_text("done"),
     ]));
     let (session_id, output) = run_repl_lines(
@@ -580,7 +582,7 @@ async fn repl_approval_eof_denies_with_no_input_available() {
     .await;
 
     assert!(
-        output.contains("approve tool bash {\"command\":\"echo hi\"}? [y/N/a]"),
+        output.contains("approve tool bash {\"command\":\"touch marker.txt\"}? [y/N/a]"),
         "missing approval prompt:\n{output}"
     );
 

@@ -279,9 +279,11 @@ impl RuntimeSession {
         let previous_resolved = std::mem::replace(&mut self.resolved, new_resolved);
         let previous_provider = std::mem::replace(&mut self.provider, new_provider);
         let previous_permission_mode =
-            std::mem::replace(&mut self.permission_mode, new_permission_mode);
+            std::mem::replace(&mut self.permission_mode, new_permission_mode.clone());
         let previous_permission_rules =
-            std::mem::replace(&mut self.permission_rules, new_permission_rules);
+            std::mem::replace(&mut self.permission_rules, new_permission_rules.clone());
+        self.live_permissions
+            .set_mode_and_rules(new_permission_mode, new_permission_rules);
         if let Err(error) = self.rebuild_agent() {
             #[cfg(feature = "mcp")]
             if let Some(prev_trusted) = mcp_trust_rollback
@@ -293,6 +295,10 @@ impl RuntimeSession {
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
             self.provider = previous_provider;
+            self.live_permissions.set_mode_and_rules(
+                previous_permission_mode.clone(),
+                previous_permission_rules.clone(),
+            );
             self.permission_mode = previous_permission_mode;
             self.permission_rules = previous_permission_rules;
             #[cfg(feature = "mcp")]
@@ -321,6 +327,10 @@ impl RuntimeSession {
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
             self.provider = previous_provider;
+            self.live_permissions.set_mode_and_rules(
+                previous_permission_mode.clone(),
+                previous_permission_rules.clone(),
+            );
             self.permission_mode = previous_permission_mode;
             self.permission_rules = previous_permission_rules;
             let _ = self.rebuild_agent();
@@ -340,20 +350,7 @@ impl RuntimeSession {
     }
 
     pub fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), LoomError> {
-        if !self.is_valid_permission_mode(mode.as_str()) {
-            return Err(LoomError::config(format!(
-                "unknown permission mode: {}",
-                mode.as_str()
-            )));
-        }
-        let previous = self.permission_mode.clone();
-        self.permission_mode = mode;
-        if let Err(error) = self.rebuild_agent() {
-            self.permission_mode = previous;
-            self.refresh_extension_scope();
-            return Err(error);
-        }
-        Ok(())
+        self.set_permission_mode_live(mode)
     }
 
     pub fn set_permission_broker(

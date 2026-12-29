@@ -330,6 +330,8 @@ impl AppState {
         let load_triggers = self.method_supported(methods::TRIGGER_LIST);
         let loading = load_sessions || load_triggers;
         let mut modal = SubsessionsModalState::new(&self.subsessions, profiles, loading);
+        modal.fork_supported =
+            self.subsession.is_none() && self.method_supported(methods::SESSION_FORK);
         self.seed_inspector_tasks(&mut modal);
         self.modals.push(Modal::Subsessions(modal));
         let mut effects = self.file_search.reset();
@@ -439,6 +441,26 @@ impl AppState {
             return effects;
         }
         let text = self.composer.expanded_text();
+        if let Some((cmd, prefix)) =
+            crate::command_complete::parse_command_completion_context(&text)
+        {
+            let is_mode_cmd = self.commands.iter().any(|entry| {
+                matches!(
+                    entry.action,
+                    Some(loom_app_client::CommandAction {
+                        kind: loom_app_client::CommandActionKind::PickPermissionMode,
+                        ..
+                    })
+                ) && (entry.name.eq_ignore_ascii_case(&cmd)
+                    || entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(&cmd)))
+            });
+            if is_mode_cmd {
+                let items =
+                    super::permission_modes::mode_completion_items(&self.capabilities, &prefix);
+                self.command_completion.apply_local(&cmd, &prefix, items);
+                return effects;
+            }
+        }
         let complete_supported = self.method_supported(methods::COMMAND_COMPLETE);
         if let Some((command, prefix)) =
             self.command_completion

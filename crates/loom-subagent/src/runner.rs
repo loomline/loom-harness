@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use loom_core::ArtifactRef;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
+use loom_core::{AgentInput, ArtifactRef, ContentBlock};
 use serde::{Deserialize, Serialize};
 
 use crate::definition::SubagentDefinition;
@@ -74,9 +74,30 @@ impl ChildRunResult {
     }
 }
 
+/// Split an [`AgentInput`] into joined text content and non-text blocks (such
+/// as `ContentBlock::Media`).
+pub fn split_agent_input(input: &AgentInput) -> (String, Vec<ContentBlock>) {
+    let mut texts = Vec::new();
+    let mut extra = Vec::new();
+    for block in &input.content {
+        match block {
+            ContentBlock::Text { text } => texts.push(text.as_str()),
+            other => extra.push(other.clone()),
+        }
+    }
+    (texts.join("\n"), extra)
+}
+
+/// Returns `true` when `input` has neither non-whitespace text nor any
+/// non-text content blocks (such as media).
+pub fn is_agent_input_empty(input: &AgentInput) -> bool {
+    let (text, extra) = split_agent_input(input);
+    text.trim().is_empty() && extra.is_empty()
+}
+
 /// Resolved inputs for one child run, assembled by the runtime from the
 /// definition and call site.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChildRunSpec {
     pub child_session_id: String,
     pub definition: SubagentDefinition,
@@ -86,6 +107,10 @@ pub struct ChildRunSpec {
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_manifest: Option<ChildContextManifest>,
+    /// Additional non-text content blocks (such as validated
+    /// `ContentBlock::Media`) carried alongside `prompt`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_content: Vec<ContentBlock>,
 }
 
 impl ChildRunSpec {
@@ -105,12 +130,29 @@ impl ChildRunSpec {
             max_turns,
             timeout_ms,
             context_manifest: None,
+            extra_content: Vec::new(),
         }
     }
 
     pub fn with_context_manifest(mut self, manifest: ChildContextManifest) -> Self {
         self.context_manifest = Some(manifest);
         self
+    }
+
+    pub fn with_extra_content(mut self, extra_content: Vec<ContentBlock>) -> Self {
+        self.extra_content = extra_content;
+        self
+    }
+
+    /// Assemble a full [`AgentInput`] combining `effective_prompt` (when
+    /// non-empty) with any `extra_content` blocks carried on this spec.
+    pub fn agent_input_with_prompt(&self, effective_prompt: String) -> AgentInput {
+        let mut content = Vec::with_capacity(self.extra_content.len() + 1);
+        if !effective_prompt.is_empty() || self.extra_content.is_empty() {
+            content.push(ContentBlock::text(effective_prompt));
+        }
+        content.extend(self.extra_content.iter().cloned());
+        AgentInput::new(content)
     }
 
     /// Render the initial user prompt for a fresh (non-resume) child run.
@@ -195,6 +237,18 @@ pub trait ChildAgentRunner: Send + Sync {
     /// was queued, `false` when the child cannot be steered.
     fn steer_child(&self, _child_session_id: &str, _input: &str) -> Result<bool, LoomError> {
         Ok(false)
+    }
+
+    /// Queue a full [`AgentInput`] (text and media blocks) as steer input into
+    /// a running child. Defaults to forwarding the extracted text to
+    /// [`Self::steer_child`] for runners that only accept text.
+    fn steer_child_input(
+        &self,
+        child_session_id: &str,
+        input: &AgentInput,
+    ) -> Result<bool, LoomError> {
+        let (text, _extra) = split_agent_input(input);
+        self.steer_child(child_session_id, &text)
     }
 
     /// Finalize host-owned resources for one child run.

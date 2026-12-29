@@ -194,10 +194,18 @@ fn history_search_filters_cycles_accepts_and_restores_draft_on_escape() {
 fn drag_and_drop_file_paste_emits_attach_file_while_multiline_inserts_text() {
     let dir = tempfile::tempdir().expect("tempdir");
     let file = dir.path().join("diagram.png");
-    std::fs::write(&file, b"png").expect("write");
+    std::fs::write(&file, b"\x89PNG\r\n\x1a\npng").expect("write");
     let path_str = file.to_string_lossy().into_owned();
 
     let mut state = empty_state();
+    state.set_capabilities(loom_app_client::ServerCapabilities {
+        attachments: true,
+        media: vec![
+            loom_app_client::MediaKind::Image,
+            loom_app_client::MediaKind::File,
+        ],
+        ..loom_app_client::ServerCapabilities::default()
+    });
     let effects = state.handle_term(TermInput::Paste(path_str.clone()));
     assert_eq!(effects, vec![Effect::AttachFile { path: file.clone() }]);
     assert!(state.composer.is_empty());
@@ -252,6 +260,14 @@ fn per_chip_attachment_removal_uses_backspace_when_empty_and_alt_backspace_alway
 #[test]
 fn ctrl_v_emits_clipboard_image_effect_and_status_hint_avoids_error_notice() {
     let mut state = empty_state();
+    state.set_capabilities(loom_app_client::ServerCapabilities {
+        attachments: true,
+        media: vec![
+            loom_app_client::MediaKind::Image,
+            loom_app_client::MediaKind::File,
+        ],
+        ..loom_app_client::ServerCapabilities::default()
+    });
     let effects = state.handle_term(ctrl('v'));
     assert_eq!(effects, vec![Effect::PasteClipboardImage]);
 
@@ -263,6 +279,7 @@ fn ctrl_v_emits_clipboard_image_effect_and_status_hint_avoids_error_notice() {
         attachment_ref: chip("clipboard.png").attachment,
     };
     state.apply_rpc(RpcOutcome::Attachment {
+        session_id: "s-ergonomics".to_string(),
         name: "clipboard.png".to_string(),
         result: Ok(committed),
     });

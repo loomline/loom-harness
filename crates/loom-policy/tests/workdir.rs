@@ -84,7 +84,7 @@ fn out_of_workspace_workdir_escalates_allow_to_ask_unless_explicitly_scoped() {
         Some(outside.to_str().unwrap()),
     ));
     assert!(
-        matches!(escalated, PermissionDecision::Ask { ref reason } if reason.contains("outside workspace")),
+        matches!(escalated, PermissionDecision::Ask { ref reason, .. } if reason.contains("outside workspace")),
         "expected escalation to ask, got {escalated:?}"
     );
     // `..` traversal must also escalate.
@@ -141,7 +141,7 @@ fn sensitive_workdir_escalates_destructive_relative_commands() {
     ] {
         let decision = engine.evaluate(&bash_req("default", cmd, Some(workdir)));
         assert!(
-            matches!(decision, PermissionDecision::Ask { ref reason } if reason.contains("sensitive working directory")),
+            matches!(decision, PermissionDecision::Ask { ref reason, .. } if reason.contains("sensitive working directory")),
             "{cmd} in {workdir} should escalate, got {decision:?}"
         );
     }

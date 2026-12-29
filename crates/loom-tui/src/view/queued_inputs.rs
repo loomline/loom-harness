@@ -163,6 +163,7 @@ mod tests {
                 text: "inline queued".to_string(),
                 behavior: StreamingBehavior::FollowUp,
                 attachment_count: 1,
+                attachments: Vec::new(),
                 created_at_ms: 1_700_000_000_000,
             }],
             diagnostics: Vec::new(),

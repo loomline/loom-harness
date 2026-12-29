@@ -208,6 +208,7 @@ fn run_spec(child_session_id: &str, definition: &SubagentDefinition) -> ChildRun
         max_turns: 3,
         timeout_ms: None,
         context_manifest: None,
+        extra_content: Vec::new(),
     }
 }
 

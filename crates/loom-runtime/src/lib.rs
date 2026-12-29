@@ -174,6 +174,7 @@ pub use services::{
     SessionOptions, SessionServices, SystemClock, UserInputSlot, options_api_key_store,
     session_services,
 };
+pub use session::build_policy::LivePermissionSource;
 pub use session::{
     CacheClearingCompactionHandler, CommandContext, CommandExecution, CommandExecutionOutcome,
     CommandHandler, CommandHandlerFn, CommandRegistry, CommandSpec, ContextUsage,

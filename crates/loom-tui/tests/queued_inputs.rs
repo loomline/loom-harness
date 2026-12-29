@@ -19,6 +19,7 @@ fn item(id: &str, text: &str, behavior: StreamingBehavior) -> QueuedInputItem {
         text: text.to_string(),
         behavior,
         attachment_count: 0,
+        attachments: Vec::new(),
         created_at_ms: 1_700_000_000_000,
     }
 }

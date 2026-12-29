@@ -1,7 +1,9 @@
 //! Async runner wiring [`AppState`], the app client, and the terminal session.
 
+mod attach;
 mod clipboard_attach;
 mod effects;
+mod pending_open;
 mod reconnect;
 mod shell;
 mod shell_loop;

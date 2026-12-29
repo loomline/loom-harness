@@ -61,9 +61,13 @@ pub enum PermissionModeRisk {
     High,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Optional UI metadata describing a permission mode advertised by the server.
 /// Clients fall back to raw mode ids when descriptors are absent.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionModeDescriptor {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +80,39 @@ pub struct PermissionModeDescriptor {
     pub badge: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default = "default_true")]
+    pub cycle_eligible: bool,
+}
+
+impl Default for PermissionModeDescriptor {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: None,
+            description: None,
+            risk: None,
+            badge: None,
+            disabled_reason: None,
+            aliases: Vec::new(),
+            cycle_eligible: true,
+        }
+    }
+}
+
+impl PermissionModeDescriptor {
+    /// True when `input` matches this descriptor's canonical `id` or any
+    /// declared alias (case-insensitive).
+    pub fn matches_input(&self, input: &str) -> bool {
+        let needle = input.trim();
+        !needle.is_empty()
+            && (self.id.eq_ignore_ascii_case(needle)
+                || self
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(needle)))
+    }
 }
 
 /// Streaming capabilities advertised by the server; absent flags mean false.

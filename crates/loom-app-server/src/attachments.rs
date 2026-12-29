@@ -12,6 +12,7 @@ use loom_protocol::results::{
     AttachmentRef,
 };
 
+use crate::attachment_processor::AttachmentProcessor;
 use crate::error::storage_error;
 
 pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
@@ -134,6 +135,9 @@ pub fn begin(
             "total_chunks must be between 1 and {MAX_ATTACHMENT_CHUNKS}"
         )));
     }
+    if params.total_bytes == 0 {
+        return Err(RpcError::attachment_error("attachment must not be empty"));
+    }
     if params.total_bytes > MAX_ATTACHMENT_BYTES {
         return Err(RpcError::attachment_error(format!(
             "attachment exceeds maximum size of {MAX_ATTACHMENT_BYTES} bytes"
@@ -226,15 +230,19 @@ pub fn chunk(
 pub async fn commit(
     uploads: &mut HashMap<String, Upload>,
     blob_store: &dyn BlobStore,
+    processor: &dyn AttachmentProcessor,
     upload_id: &str,
-) -> Result<AttachmentCommitResult, RpcError> {
+) -> Result<(AttachmentCommitResult, String), RpcError> {
     let upload = uploads
         .get_mut(upload_id)
         .ok_or_else(|| RpcError::attachment_error(format!("unknown upload_id: {upload_id}")))?;
     if let Some(attachment_ref) = &upload.committed {
-        return Ok(AttachmentCommitResult {
-            attachment_ref: attachment_ref.clone(),
-        });
+        return Ok((
+            AttachmentCommitResult {
+                attachment_ref: attachment_ref.clone(),
+            },
+            upload.session_id.clone(),
+        ));
     }
     let mut bytes = Vec::with_capacity(upload.total_bytes);
     for (index, slot) in upload.chunks.iter().enumerate() {
@@ -256,20 +264,28 @@ pub async fn commit(
             "attachment sha256 does not match declared digest",
         ));
     }
-    let artifact_ref = blob_store.put(bytes).await.map_err(storage_error)?;
+    let processed = processor.process(&upload.mime, bytes)?;
+    let stored_bytes = processed.bytes.len();
+    let stored_sha256 = sha256_hex(&processed.bytes);
+    let stored_mime = processed.mime;
+    let artifact_ref = blob_store
+        .put(processed.bytes)
+        .await
+        .map_err(storage_error)?;
     let attachment_ref = AttachmentRef {
         artifact_ref,
         name: upload.name.clone(),
-        media_type: upload.mime.clone(),
-        bytes: upload.total_bytes,
-        sha256: upload.sha256.clone(),
-        kind: media_kind_from_mime(&upload.mime),
+        media_type: stored_mime.clone(),
+        bytes: stored_bytes,
+        sha256: stored_sha256,
+        kind: media_kind_from_mime(&stored_mime),
     };
+    let owner_session_id = upload.session_id.clone();
     upload.committed = Some(attachment_ref.clone());
     // The committed blob lives in the blob store; drop the raw staging chunks
     // so a committed upload does not retain the full payload in memory.
     upload.chunks.clear();
-    Ok(AttachmentCommitResult { attachment_ref })
+    Ok((AttachmentCommitResult { attachment_ref }, owner_session_id))
 }
 
 #[cfg(test)]
@@ -283,15 +299,15 @@ mod tests {
     #[tokio::test]
     async fn commit_drops_staged_chunks_and_session_cleanup_removes_uploads() {
         let mut uploads = HashMap::new();
-        let bytes = b"abc";
+        let bytes = b"\x89PNG\r\n\x1a\nabc";
         let digest = sha(bytes);
         begin(
             &mut uploads,
             &AttachmentBeginParams {
                 upload_id: "u1".to_string(),
                 session_id: "session-a".to_string(),
-                name: "a.txt".to_string(),
-                mime: "text/plain".to_string(),
+                name: "a.png".to_string(),
+                mime: "image/png".to_string(),
                 total_bytes: bytes.len(),
                 total_chunks: 1,
                 sha256: digest.clone(),
@@ -317,7 +333,11 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         let store = loom_artifacts::FileBlobStore::for_dir(dir.path());
-        let committed = commit(&mut uploads, &store, "u1").await.unwrap();
+        let processor = crate::attachment_processor::DefaultAttachmentProcessor::new();
+        let (committed, owner) = commit(&mut uploads, &store, &processor, "u1")
+            .await
+            .unwrap();
+        assert_eq!(owner, "session-a");
         assert_eq!(committed.attachment_ref.sha256, digest);
         assert!(
             uploads["u1"].chunks.is_empty(),
@@ -347,6 +367,9 @@ mod tests {
         assert_eq!(begin(&mut uploads, &params).unwrap_err().code, -32007);
         params.name = "a.txt".to_string();
         params.mime = "plain".to_string();
+        assert_eq!(begin(&mut uploads, &params).unwrap_err().code, -32007);
+        params.mime = "image/png".to_string();
+        params.total_bytes = 0;
         assert_eq!(begin(&mut uploads, &params).unwrap_err().code, -32007);
     }
 }

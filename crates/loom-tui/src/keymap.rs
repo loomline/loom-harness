@@ -787,6 +787,11 @@ pub fn default_bindings() -> Vec<KeyBinding> {
             KeyStroke::new(KeyCode::Char('g'), ctrl),
             Action::OpenExternalEditor,
         ),
+        KeyBinding::action(
+            Context::Composer,
+            KeyStroke::new(KeyCode::BackTab, none),
+            Action::CyclePermissionMode,
+        ),
         // Transcript bindings.
         KeyBinding::action(
             Context::Transcript,

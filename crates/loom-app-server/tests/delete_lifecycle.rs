@@ -409,7 +409,10 @@ async fn delete_rejects_prompt_that_was_reading_an_attachment() {
         entered: Arc::new(Notify::new()),
         release: Arc::new(Notify::new()),
     });
-    let (mut client, _handle) = env.spawn_with_config(ServerConfig::new(gated.clone()));
+    let (mut client, _handle) = env.spawn_with_config(
+        ServerConfig::new(gated.clone())
+            .with_attachment_processor(Arc::new(loom_app_server::PassthroughAttachmentProcessor)),
+    );
     client.initialize().await;
     let session_id = client.call("session/create", json!({})).await["session_id"]
         .as_str()

@@ -106,6 +106,32 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   `PlanExtension` (`builtins/plan_ext/`) must serialize async state+UI sync on
   `sync_lock`, confine writes against `..` + symlinks + `O_NOFOLLOW`, and reset
   session state cleanly across `new_session` / `switch_session`.
+- **Permission matchers, read-only shell & live mode switch `[hits: 1]`**:
+  Evaluate secondary rule matchers (`SessionGrantCache::allows_with_scope`,
+  `PermissionRuleApproval::matches`, `PermissionRuleMatcher::matches`) on a
+  cloned request with `mode = DONT_ASK`, `is_read_only = false`, and
+  `annotations.read_only_hint = false` so mode/read-only fallbacks never bypass
+  explicit `Ask` rules. Gate `ProtocolPermissionBroker::remembered_approvals`
+  on `approval_mode != UserOnce`, return `NoopRememberedApproval` when
+  `RuntimeApprovalRecorder` records into `self.live` so `(policy_fingerprint,
+  execution_scope)` stays authoritative, and evaluate `LivePermissionSource`
+  subagent checks via `PolicySnapshot` (`widen_ask = false`). Classify compound
+  read-only shell segments from raw slices (`is_read_only`), allowlist wrapper
+  flags (`time`), and reject GNU/git bundled short flags, late flags, and
+  unambiguous long prefixes (`git grep -nO`/`--op*`, `git diff-* --output`,
+  `sort --out*`/`--compress*`, `sed` post-positional `-*`). Serialize
+  `set_mode_atomic` + `SessionInfo` updates, sync `RuntimeSession.permission_mode`
+  on rebuild/switch, pass live `state.mode` to overlays, and delegate
+  `permission_mode_switch_handle` on wrapper backends (`CodingSessionBackend`).
+- **Branch ops, child steer media & TUI reconnect fencing `[hits: 1]`**:
+  Reject `session/compact` and `session/unsubscribe` while `branch_op_cancel`
+  is set; avoid eager `emit_user_message_locked` on wake steers; authorize
+  `MediaSource::Artifact` handles in `SubagentHost::steer_child_input`; run
+  `collect_pending_child_interactions` after `ensure_subscribed_for_runtime`
+  (before parent `shared.state` lock); publish `EffectScheduler::set_connection_gen`
+  before inserting replacement clients; buffer `ExtensionUiUpdate`/`Close` in
+  `PendingOpenBuffers`; carry `session_id` on every `RpcOutcome` and preserve
+  approval correlation fields on quick-switch actions.
 
 ## Trait Wrapper Delegation Parity
 

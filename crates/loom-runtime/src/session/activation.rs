@@ -97,6 +97,8 @@ impl RuntimeSession {
     /// `switch_leaf` or `fork`.
     pub(crate) fn restore_activation_from_store_and_rebuild(&mut self) -> Result<(), LoomError> {
         let session = self.load_session()?;
+        let prev_mode = self.live_permission_mode();
+        self.restore_permission_mode_from_session(&session);
         let (groups, tools) = read_persisted_activation(&session);
         let old_groups = std::mem::replace(&mut self.activated_groups, groups);
         let old_tools = std::mem::replace(&mut self.activated_tools, tools);
@@ -116,6 +118,8 @@ impl RuntimeSession {
             true,
         );
         if let Err(error) = self.rebuild_agent() {
+            self.permission_mode = prev_mode.clone();
+            self.live_permissions.set_mode(prev_mode);
             self.activated_groups = old_groups;
             self.activated_tools = old_tools;
             #[cfg(feature = "extensions")]

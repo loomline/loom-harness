@@ -649,6 +649,7 @@ async fn child_approval_bubbles_with_attribution_and_clamps_approved_always() {
             max_turns: 4,
             timeout_ms: None,
             context_manifest: None,
+            extra_content: Vec::new(),
         };
         run_host
             .resume_child_with_worktree(&run_spec, loom_core::CancellationToken::new(), None)

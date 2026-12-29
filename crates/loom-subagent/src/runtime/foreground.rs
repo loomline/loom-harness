@@ -324,6 +324,7 @@ impl SubagentRuntime {
             max_turns,
             timeout_ms,
             context_manifest: context_manifest.clone(),
+            extra_content: Vec::new(),
         };
         let run_result = {
             let run = AssertUnwindSafe(runner.run_child(

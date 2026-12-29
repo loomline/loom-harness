@@ -278,7 +278,7 @@ fn config_permission_rules_and_extension_accessors() {
     assert_eq!(rules[0].command.as_deref(), Some("cat *"));
     assert!(matches!(
         rules[1].decision,
-        loom_core::PermissionDecision::Ask { ref reason } if reason.contains("bash")
+        loom_core::PermissionDecision::Ask { ref reason, .. } if reason.contains("bash")
     ));
     assert_eq!(
         rules[2].decision,

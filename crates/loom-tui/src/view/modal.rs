@@ -119,17 +119,20 @@ pub(crate) fn compose_floating_modal(
         modal,
         queue_position,
         approval_recorder,
+        None,
         tool_renderers,
         theme,
     )
 }
 
-/// Compose the topmost modal centered over `area`.
-pub(crate) fn compose_modal(
+/// Compose the topmost modal centered over `area`, optionally displaying a
+/// quick-switch permission-mode hint inside standard approval modals.
+pub(crate) fn compose_modal_with_quick_switch(
     area: Rect,
     modal: &Modal,
     queue_position: Option<(usize, usize)>,
     approval_recorder: bool,
+    quick_switch_label: Option<&str>,
     tool_renderers: &ToolRendererRegistry,
     theme: &Theme,
 ) -> Option<ModalScene> {
@@ -142,6 +145,7 @@ pub(crate) fn compose_modal(
         modal,
         queue_position,
         approval_recorder,
+        quick_switch_label,
         tool_renderers,
         theme,
     )
@@ -155,6 +159,7 @@ fn compose_modal_with_bounds(
     modal: &Modal,
     queue_position: Option<(usize, usize)>,
     approval_recorder: bool,
+    quick_switch_label: Option<&str>,
     tool_renderers: &ToolRendererRegistry,
     theme: &Theme,
 ) -> Option<ModalScene> {
@@ -185,6 +190,7 @@ fn compose_modal_with_bounds(
             modal,
             queue_position,
             approval_recorder,
+            quick_switch_label,
             tool_renderers,
             content_width,
             body_cap,
@@ -254,6 +260,7 @@ fn build_modal(
     modal: &Modal,
     queue_position: Option<(usize, usize)>,
     approval_recorder: bool,
+    quick_switch_label: Option<&str>,
     tool_renderers: &ToolRendererRegistry,
     width: usize,
     body_cap: usize,
@@ -290,6 +297,7 @@ fn build_modal(
                 cached_args.as_ref(),
                 guard_active,
                 approval_recorder,
+                quick_switch_label,
                 tool_renderers,
                 queue_position,
                 width,
@@ -485,6 +493,7 @@ fn format_approval_reason(reason: &ApprovalReason) -> String {
         ApprovalReason::PolicyRule { rule_id, source } => {
             format!("policy rule {rule_id} ({source})")
         }
+        ApprovalReason::PolicyMessage { detail } => detail.clone(),
         ApprovalReason::DangerousCommand { detail } => format!("dangerous command: {detail}"),
         ApprovalReason::WorkdirOutsideWorkspace { workdir } => {
             format!("workdir outside workspace: {workdir}")
@@ -544,6 +553,7 @@ fn approval_view(
     cached_args: Option<&(usize, Vec<String>)>,
     guard_active: bool,
     approval_recorder: bool,
+    quick_switch_label: Option<&str>,
     tool_renderers: &ToolRendererRegistry,
     queue_position: Option<(usize, usize)>,
     width: usize,
@@ -638,6 +648,18 @@ fn approval_view(
             theme.warning,
         ));
     }
+    if let Some(scope_label) = interaction
+        .execution_scope_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        header.extend(wrap_text_line(
+            &format!("scope: {}", sanitize_inline(scope_label)),
+            width,
+            theme.dim,
+        ));
+    }
     if let Some(timeout_ms) = interaction.remaining_timeout_ms {
         header.extend(wrap_text_line(
             &format!("timeout: {}", format_remaining_timeout(timeout_ms)),
@@ -659,6 +681,30 @@ fn approval_view(
         let scope_labels: Vec<String> = scopes.iter().map(format_grant_scope).collect();
         header.extend(wrap_text_line(
             &format!("scopes: {}", sanitize_inline(&scope_labels.join(", "))),
+            width,
+            theme.dim,
+        ));
+    }
+    let has_reusable_scope = scopes.iter().any(|s| {
+        matches!(
+            s,
+            GrantScope::Session { .. }
+                | GrantScope::Persistent { .. }
+                | GrantScope::RuleAmendment { .. }
+        )
+    });
+    if !has_reusable_scope
+        && let Some(unavail) = interaction
+            .always_allow_unavailable_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        header.extend(wrap_text_line(&sanitize_inline(unavail), width, theme.dim));
+    }
+    if let Some(target_label) = quick_switch_label {
+        header.extend(wrap_text_line(
+            &format!("g: Switch to {} & allow", sanitize_inline(target_label)),
             width,
             theme.dim,
         ));

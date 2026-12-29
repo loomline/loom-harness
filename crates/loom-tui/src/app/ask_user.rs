@@ -441,7 +441,10 @@ fn wizard_key(
             Some(Action::ModalConfirm) => {
                 if index == other_index {
                     step.selected_option = None;
-                } else {
+                } else if !multi_select
+                    || !step.multi_selected.is_empty()
+                    || !step.composer.expanded_text().trim().is_empty()
+                {
                     wiz.step = (step_idx + 1).min(total);
                 }
                 return ModalKeyOutcome::None;

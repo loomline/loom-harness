@@ -90,6 +90,13 @@ impl Runner<'_> {
         let client = self.shell.connection_client(&connection_id);
         let tx = self.shell_tx.clone();
         let read_only = matches!(target, SessionTarget::ReadOnly(_));
+        let target_session_id = match &target {
+            SessionTarget::Resume(sid) | SessionTarget::ReadOnly(sid) => {
+                self.shell.register_pending_open(&connection_id, sid);
+                Some(sid.clone())
+            }
+            _ => None,
+        };
         self.pending_opens += 1;
         self.open_tasks.spawn(async move {
             let result = match client {
@@ -101,13 +108,14 @@ impl Runner<'_> {
             let _ = tx.send(ShellOutcome::OpenTab {
                 origin_tab_id,
                 connection_id,
+                target_session_id,
                 read_only,
                 result,
             });
         });
     }
 
-    pub(super) fn spawn_unsubscribe(&mut self, task: UnsubscribeTask) {
+    pub(in crate::run) fn spawn_unsubscribe(&mut self, task: UnsubscribeTask) {
         let client = self.shell.unsubscribe_client(&task.connection_id);
         let tx = self.shell_tx.clone();
         self.pending_unsubscribes += 1;
@@ -156,13 +164,19 @@ impl Runner<'_> {
             ShellOutcome::OpenTab {
                 origin_tab_id,
                 connection_id,
+                target_session_id,
                 read_only,
                 result,
             } => {
                 self.pending_opens = self.pending_opens.saturating_sub(1);
                 match result {
                     Ok(opened) => self.add_tab_from_opened(&connection_id, opened, read_only)?,
-                    Err(error) => self.report_open_tab_error(origin_tab_id, error)?,
+                    Err(error) => {
+                        if let Some(sid) = target_session_id {
+                            self.shell.release_pending_open(&connection_id, &sid);
+                        }
+                        self.report_open_tab_error(origin_tab_id, error)?;
+                    }
                 }
             }
             ShellOutcome::Unsubscribe(outcome) => {
@@ -196,11 +210,13 @@ impl Runner<'_> {
         let session_id = opened.session_id.clone();
         self.shell.drop_watcher(connection_id, &session_id);
         if let Some(index) = self.shell.tab_for_session(connection_id, &session_id) {
+            self.shell.release_pending_open(connection_id, &session_id);
             self.shell.set_active(index);
             self.coalescer.request_immediate(self.start.elapsed());
             return Ok(());
         }
         let Some(connection) = self.shell.connection(connection_id) else {
+            self.shell.release_pending_open(connection_id, &session_id);
             return Ok(());
         };
         let workspace = connection.workspace.clone();
@@ -237,7 +253,33 @@ impl Runner<'_> {
             buffered_events: Default::default(),
             copy_requests: VecDeque::new(),
         });
+        let buffered = self.shell.take_pending_open(connection_id, &session_id);
         self.shell.set_active(new_index);
+        let mut replay_effects = Vec::new();
+        for notification in buffered {
+            match notification {
+                crate::run::pending_open::PendingOpenNotification::Session(params) => {
+                    replay_effects.extend(
+                        self.shell.tabs[new_index]
+                            .state
+                            .handle_session_event(&params),
+                    );
+                }
+                crate::run::pending_open::PendingOpenNotification::ExtensionUiShow(params) => {
+                    replay_effects.extend(self.shell.tabs[new_index].state.handle_client_event(
+                        loom_app_client::ClientEvent::ExtensionUiShow(params),
+                    ));
+                }
+                crate::run::pending_open::PendingOpenNotification::ExtensionUiUpdate(params) => {
+                    replay_effects.extend(self.shell.tabs[new_index].state.handle_client_event(
+                        loom_app_client::ClientEvent::ExtensionUiUpdate(params),
+                    ));
+                }
+            }
+        }
+        if !replay_effects.is_empty() {
+            self.dispatch_effects(tab_id, replay_effects)?;
+        }
         self.coalescer.request_immediate(self.start.elapsed());
         Ok(())
     }
@@ -374,6 +416,7 @@ impl Runner<'_> {
                     };
                     if let Some(error) = self.shell.tab_effect_error(tab_id, &connection_id) {
                         let outcome = RpcOutcome::Attachment {
+                            session_id: session_id.clone(),
                             name: "clipboard.png".to_string(),
                             result: Err(error),
                         };
@@ -400,6 +443,7 @@ impl Runner<'_> {
                                 .await
                             }
                             None => RpcOutcome::Attachment {
+                                session_id: session_id.clone(),
                                 name: "clipboard.png".to_string(),
                                 result: Err(ClientError::Protocol(format!(
                                     "connection unavailable: {connection_id}"
@@ -558,11 +602,16 @@ impl Runner<'_> {
             .and_then(|index| self.shell.tabs[index].state.workspace.as_deref())
             .filter(|workspace| !workspace.is_empty())
             .map(PathBuf::from);
+        let connection_gen = self
+            .shell
+            .connection(&connection_id)
+            .map(|connection| connection.generation);
         self.effects.submit(EffectRequest {
             tab_id,
             connection_id,
             session_id,
             workspace,
+            connection_gen,
             effect,
         });
         Ok(())

@@ -2,7 +2,7 @@
 
 use loom_core::AgentInput;
 use loom_protocol::params::StreamingBehavior;
-use loom_protocol::results::QueuedInputItem;
+use loom_protocol::results::{AttachmentRef, QueuedInputItem};
 
 use super::state::RuntimeState;
 
@@ -33,10 +33,30 @@ pub fn build_queued_input_item(
     let message = input.to_user_message();
     let mut text = String::new();
     let mut attachment_count = 0usize;
+    let mut attachments = Vec::new();
     for block in &message.content {
         match block {
             loom_core::ContentBlock::Text { text: part } => {
                 text.push_str(part);
+            }
+            loom_core::ContentBlock::Media {
+                kind,
+                media_type,
+                source: loom_core::MediaSource::Artifact(artifact_ref),
+                name,
+            } => {
+                attachment_count += 1;
+                attachments.push(AttachmentRef {
+                    artifact_ref: artifact_ref.clone(),
+                    name: name.clone().unwrap_or_else(|| "attachment".to_string()),
+                    media_type: media_type.clone(),
+                    bytes: artifact_ref.bytes,
+                    sha256: artifact_ref
+                        .sha256
+                        .clone()
+                        .unwrap_or_else(|| artifact_ref.id.clone()),
+                    kind: *kind,
+                });
             }
             loom_core::ContentBlock::Media { .. } => {
                 attachment_count += 1;
@@ -49,6 +69,7 @@ pub fn build_queued_input_item(
         text,
         behavior,
         attachment_count,
+        attachments,
         created_at_ms,
     }
 }

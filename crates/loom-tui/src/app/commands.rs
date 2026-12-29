@@ -234,6 +234,8 @@ impl AppState {
                 | "theme"
                 | "dequeue"
                 | "tasks"
+                | "diagnostics"
+                | "warnings"
                 | "help"
                 | "quit"
         );
@@ -662,7 +664,11 @@ impl AppState {
                 }
             }
             CommandActionKind::Attach => {
-                if trimmed.is_empty() {
+                if !self.capabilities.attachments || self.capabilities.media.is_empty() {
+                    self.transcript
+                        .push_error("attachments are not supported by this server".to_string());
+                    Vec::new()
+                } else if trimmed.is_empty() {
                     self.transcript.push_error(usage(hint));
                     Vec::new()
                 } else {
@@ -711,7 +717,44 @@ impl AppState {
                     return Vec::new();
                 }
                 if !trimmed.is_empty() {
-                    return vec![Effect::SetPermissionMode(trimmed.to_string())];
+                    let Some(target_id) =
+                        super::permission_modes::resolve_mode_id(&self.capabilities, trimmed)
+                    else {
+                        let available = if !self.capabilities.permission_modes.is_empty() {
+                            self.capabilities.permission_modes.join(", ")
+                        } else {
+                            "none".to_string()
+                        };
+                        self.transcript.push_error(format!(
+                            "unknown permission mode: {trimmed} (expected: {available})"
+                        ));
+                        return Vec::new();
+                    };
+                    if let Some(desc) = super::permission_modes::resolve_mode_descriptor(
+                        &self.capabilities,
+                        &target_id,
+                    ) {
+                        if let Some(disabled) = &desc.disabled_reason {
+                            self.transcript.push_notice(
+                                format!("permission mode `{}` is disabled: {disabled}", desc.id),
+                                NoticeLevel::Warning,
+                            );
+                            return Vec::new();
+                        }
+                        if desc.risk == Some(loom_app_client::PermissionModeRisk::High)
+                            && self.info.permission_mode.as_deref() != Some(desc.id.as_str())
+                        {
+                            self.modals.push(
+                                super::permission_modes::high_risk_confirmation_modal(
+                                    &self.capabilities,
+                                    self.info.permission_mode.clone(),
+                                    &desc.id,
+                                ),
+                            );
+                            return Vec::new();
+                        }
+                    }
+                    return vec![Effect::SetPermissionMode(target_id)];
                 }
                 if self.capabilities.permission_modes.is_empty() {
                     self.transcript

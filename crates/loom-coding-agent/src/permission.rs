@@ -13,7 +13,9 @@ const PLAN_WRITE_DENIED: &str =
 /// Upper bound on plan bytes embedded in the system prompt.
 pub const PLAN_MAX_BYTES: usize = 64 * 1024;
 
-pub(crate) use loom_runtime::{always_allow_rule, scoped_always_allow_rules_checked};
+#[cfg(test)]
+pub(crate) use loom_runtime::always_allow_rule;
+pub(crate) use loom_runtime::scoped_always_allow_rules_checked;
 
 /// Default authority-bearing protected path patterns for `loom-coding-agent`:
 /// `.git`, `.loom`, and the host's user config directory when known.
@@ -587,6 +589,8 @@ pub struct CodingPermissionSnapshot {
     base: PolicySnapshot,
     plan: PlanModeState,
     restrictions: Vec<Arc<dyn PermissionPolicy>>,
+    restricted_modes: Vec<PermissionMode>,
+    live_source: Option<loom_runtime::LivePermissionSource>,
     mode: PermissionMode,
     child_worktree_hook: Option<ChildWorktreeAccessHook>,
 }
@@ -594,11 +598,12 @@ pub struct CodingPermissionSnapshot {
 pub(crate) fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
     match mode.as_str() {
         PermissionMode::BYPASS => 0,
-        PermissionMode::ACCEPT_EDITS => 1,
-        PermissionMode::DEFAULT => 2,
-        PermissionMode::DONT_ASK => 3,
+        PermissionMode::GUARDED => 1,
+        PermissionMode::ACCEPT_EDITS => 2,
+        PermissionMode::DEFAULT => 3,
+        PermissionMode::DONT_ASK => 4,
         // Unknown modes fail closed when composing effective metadata.
-        _ => 3,
+        _ => 4,
     }
 }
 
@@ -611,9 +616,21 @@ impl CodingPermissionSnapshot {
             base,
             plan,
             restrictions: Vec::new(),
+            restricted_modes: Vec::new(),
+            live_source: None,
             mode,
             child_worktree_hook: None,
         }
+    }
+
+    /// Bind this snapshot to the parent session's live permission source so
+    /// newly spawned subagents immediately inherit mid-turn mode switches,
+    /// `Session` grants, and newly persisted rules without waiting for the
+    /// next `run_turn`.
+    pub fn with_live_source(mut self, source: loom_runtime::LivePermissionSource) -> Self {
+        self.mode = source.mode();
+        self.live_source = Some(source);
+        self
     }
 
     pub fn with_child_worktree_hook(mut self, hook: ChildWorktreeAccessHook) -> Self {
@@ -646,6 +663,22 @@ impl CodingPermissionSnapshot {
         &self.mode
     }
 
+    /// Effective mode after applying the live parent mode (when bound) and
+    /// any narrower child definition modes.
+    pub fn effective_mode(&self) -> PermissionMode {
+        let mut current = self
+            .live_source
+            .as_ref()
+            .map(loom_runtime::LivePermissionSource::mode)
+            .unwrap_or_else(|| self.mode.clone());
+        for restricted in &self.restricted_modes {
+            if mode_restrictiveness(restricted) > mode_restrictiveness(&current) {
+                current = restricted.clone();
+            }
+        }
+        current
+    }
+
     /// Whether the plan-mode flag shared with the parent is active.
     pub fn is_plan_mode(&self) -> bool {
         self.plan.is_active()
@@ -668,6 +701,13 @@ impl CodingPermissionSnapshot {
     /// snapshot still prevents widening.
     pub fn narrowed_by_mode(&self, mode: Option<&PermissionMode>) -> Self {
         let mut narrowed = self.clone();
+        if self.live_source.is_some() {
+            if let Some(mode) = mode {
+                narrowed.restricted_modes.push(mode.clone());
+            }
+            narrowed.mode = narrowed.effective_mode();
+            return narrowed;
+        }
         let Some(mode) = mode else {
             return narrowed;
         };
@@ -690,39 +730,73 @@ impl PermissionPolicy for CodingPermissionSnapshot {
     fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
         let ws = self.base.workspace_root().or(Some(self.plan.workspace()));
         let access = check_child_worktree_access(ws, self.child_worktree_hook.as_ref(), request);
-        let base = match &access {
-            ChildWorktreeAccess::ConflictRunning { child_session_id } => {
-                return worktree_conflict_denial(child_session_id);
-            }
-            ChildWorktreeAccess::Allowed { child_session_id } => {
-                let eval_root = ws.map(|root| {
-                    let wt_dir = crate::config::workspace_layout(root)
-                        .state_dir()
-                        .join("worktrees")
-                        .join(child_session_id);
-                    if wt_dir.starts_with(root) {
-                        root.to_path_buf()
-                    } else {
-                        wt_dir
-                    }
-                });
-                evaluate_protected_without_loom(
-                    self.base.mode(),
-                    self.base.rules(),
-                    eval_root.as_deref(),
-                    self.base.protected_paths(),
-                    request,
-                    true,
-                )
-            }
-            ChildWorktreeAccess::NotOwned => self.base.evaluate(request),
+        let (base, has_matching_rule) = if let Some(source) = &self.live_source {
+            let live_mode = source.mode();
+            let live_rules = source.rules();
+            let base = match &access {
+                ChildWorktreeAccess::ConflictRunning { child_session_id } => {
+                    return worktree_conflict_denial(child_session_id);
+                }
+                ChildWorktreeAccess::Allowed { child_session_id } => {
+                    let eval_root = ws.map(|root| {
+                        let wt_dir = crate::config::workspace_layout(root)
+                            .state_dir()
+                            .join("worktrees")
+                            .join(child_session_id);
+                        if wt_dir.starts_with(root) {
+                            root.to_path_buf()
+                        } else {
+                            wt_dir
+                        }
+                    });
+                    evaluate_protected_without_loom(
+                        &live_mode,
+                        &live_rules,
+                        eval_root.as_deref(),
+                        self.base.protected_paths(),
+                        request,
+                        true,
+                    )
+                }
+                ChildWorktreeAccess::NotOwned => source.evaluate_in_mode(&live_mode, request),
+            };
+            (base, source.has_matching_rule(request))
+        } else {
+            let base = match &access {
+                ChildWorktreeAccess::ConflictRunning { child_session_id } => {
+                    return worktree_conflict_denial(child_session_id);
+                }
+                ChildWorktreeAccess::Allowed { child_session_id } => {
+                    let eval_root = ws.map(|root| {
+                        let wt_dir = crate::config::workspace_layout(root)
+                            .state_dir()
+                            .join("worktrees")
+                            .join(child_session_id);
+                        if wt_dir.starts_with(root) {
+                            root.to_path_buf()
+                        } else {
+                            wt_dir
+                        }
+                    });
+                    evaluate_protected_without_loom(
+                        self.base.mode(),
+                        self.base.rules(),
+                        eval_root.as_deref(),
+                        self.base.protected_paths(),
+                        request,
+                        true,
+                    )
+                }
+                ChildWorktreeAccess::NotOwned => self.base.evaluate(request),
+            };
+            (base, self.base.has_matching_rule(request))
         };
-        let mut decision = apply_plan_overlay(
-            base,
-            self.base.has_matching_rule(request),
-            &self.plan,
-            request,
-        );
+        let mut decision = apply_plan_overlay(base, has_matching_rule, &self.plan, request);
+        if let Some(source) = &self.live_source {
+            for mode in &self.restricted_modes {
+                decision = intersect_decisions(decision, source.evaluate_in_mode(mode, request));
+            }
+        }
         for restriction in &self.restrictions {
             decision = intersect_decisions(decision, restriction.evaluate(request));
         }

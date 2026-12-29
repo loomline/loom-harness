@@ -32,6 +32,51 @@ pub(in crate::handlers) async fn load(
     }
 }
 
+async fn collect_pending_child_interactions(
+    state: &ConnectionState,
+    parent_session_id: &str,
+) -> Vec<loom_core::PendingInteraction> {
+    let children = state.ownership.child_shareds_for_parent(parent_session_id);
+    let mut out = Vec::new();
+    for child in children {
+        let Ok(child_session) = child.store.load(&child.session_id) else {
+            continue;
+        };
+        let Ok(pending) = loom_session::pending_interactions(&child_session) else {
+            continue;
+        };
+        for interaction in pending {
+            let interaction = if interaction.session_id.is_none() {
+                interaction.with_session_id(&child.session_id)
+            } else {
+                interaction
+            };
+            let interaction = if interaction.parent_session_id.is_none() {
+                interaction.with_parent_session_id(parent_session_id)
+            } else {
+                interaction
+            };
+            out.push(interaction);
+        }
+    }
+    out
+}
+
+fn merge_child_pending_interactions(
+    snapshot: &mut loom_protocol::Snapshot,
+    child_pending: Vec<loom_core::PendingInteraction>,
+) {
+    for interaction in child_pending {
+        if !snapshot
+            .pending_interactions
+            .iter()
+            .any(|existing| existing.id == interaction.id)
+        {
+            snapshot.pending_interactions.push(interaction);
+        }
+    }
+}
+
 async fn try_load(
     state: &Arc<ConnectionState>,
     request: &Request,
@@ -40,23 +85,29 @@ async fn try_load(
     let params: SessionLoadParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
     let pause = runtime.pause_active_turn().await;
-    let snapshot = {
+    if runtime.shared.is_unsubscribed() {
+        return Err(RpcError::session_not_found(&params.session_id));
+    }
+    // Register the subscriber before collecting child pending interactions and
+    // before building the snapshot so approvals persisted after subscribe
+    // registration are either captured below or delivered live.
+    state.ensure_subscribed_for_runtime(&runtime).await;
+    let child_pending = collect_pending_child_interactions(state, &params.session_id).await;
+    let mut snapshot = {
         let mut runtime_state = runtime.shared.state.lock().await;
         if runtime.shared.is_unsubscribed() {
+            drop(runtime_state);
+            state.detach_subscriber(&params.session_id).await;
             return Err(RpcError::session_not_found(&params.session_id));
         }
         let _ = runtime
             .flush_backend_updates_locked(&mut runtime_state)
             .await;
-        // Register the subscriber before building the snapshot so the first
-        // snapshot served to a UI-capable client reflects its UI capabilities.
-        // Use the runtime directly to avoid acquiring `ownership.owners` while
-        // holding `runtime.shared.state`.
-        state.ensure_subscribed_for_runtime(&runtime).await;
         runtime
             .snapshot_locked_for_client(&mut runtime_state, &state.extension_ui.capabilities())
             .map_err(map_session_error)?
     };
+    merge_child_pending_interactions(&mut snapshot, child_pending);
     let value = to_value(SessionLoadResult { snapshot })?;
     state.send_result(request_id.clone(), value).await;
     drop(pause);
@@ -144,26 +195,30 @@ async fn try_subscribe(
     };
     let runtime = load_or_get(state, &session_id).await?;
     let shared = runtime.shared.clone();
-    // Pause the active turn (draining its queued events first), flush pending
-    // backend updates to existing subscribers, take the snapshot, and attach
-    // this connection while holding the emit lock so no later message_end can
-    // duplicate messages already in the snapshot.
+    // Pause the active turn (draining its queued events first), attach this
+    // connection, collect pending child interactions while no parent state lock
+    // is held, then flush pending backend updates and take the snapshot so no
+    // child approval persisted after subscribe registration or parent
+    // message_end can be missed or duplicated.
     let pause = runtime.pause_active_turn().await;
+    if shared.is_unsubscribed() {
+        return Err(RpcError::session_not_found(&session_id));
+    }
+    state.ensure_subscribed_for_runtime(&runtime).await;
+    let child_pending = collect_pending_child_interactions(state, &session_id).await;
     let mut runtime_state = shared.state.lock().await;
     if shared.is_unsubscribed() {
+        drop(runtime_state);
+        state.detach_subscriber(&session_id).await;
         return Err(RpcError::session_not_found(&session_id));
     }
     let _ = runtime
         .flush_backend_updates_locked(&mut runtime_state)
         .await;
-    // Register the subscriber before building the snapshot so the first
-    // snapshot served to a UI-capable client reflects its UI capabilities.
-    // Use the runtime directly to avoid acquiring `ownership.owners` while
-    // holding `runtime.shared.state`.
-    state.ensure_subscribed_for_runtime(&runtime).await;
-    let snapshot = runtime
+    let mut snapshot = runtime
         .snapshot_locked_for_client(&mut runtime_state, &state.extension_ui.capabilities())
         .map_err(map_session_error)?;
+    merge_child_pending_interactions(&mut snapshot, child_pending);
     let replay = replay_events(&runtime_state, log_epoch, after_seq);
     let mut replayed = replay.is_some();
     let mut replay_params = replay.unwrap_or_default();
@@ -265,6 +320,11 @@ pub(in crate::handlers) async fn unsubscribe(
             if runtime_state.compacting {
                 return Err(RpcError::invalid_state(
                     "cannot unsubscribe while compaction is in progress",
+                ));
+            }
+            if runtime_state.branch_op_cancel.is_some() {
+                return Err(RpcError::invalid_state(
+                    "cannot unsubscribe while switching leaf or forking",
                 ));
             }
             runtime_state.follow_ups.clear();

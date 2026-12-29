@@ -126,6 +126,7 @@ pub struct RebuildView<'a> {
     pub store: &'a Arc<dyn SessionStore>,
     pub permission_mode: &'a loom_core::PermissionMode,
     pub permission_rules: &'a [PermissionRule],
+    pub live_permissions: super::build_policy::LivePermissionSource,
     pub resources: &'a ResourceSet,
     pub resource_snapshot: &'a ResourceSnapshotHandle,
     pub tools: &'a [Arc<dyn Tool>],

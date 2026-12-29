@@ -585,16 +585,36 @@ pub enum RpcOutcome {
         result: Result<ArtifactReadResult, ClientError>,
     },
     /// Result of [`Effect::LoadModels`].
-    Models(Result<ModelListResult, ClientError>),
+    Models {
+        /// Session whose model catalog was requested.
+        session_id: String,
+        /// Model list or error.
+        result: Result<ModelListResult, ClientError>,
+    },
     /// Result of a mutation effect after discarding the typed result.
     Mutation {
+        /// Session current when the mutation was queued.
+        session_id: String,
         /// Short label used in error notices, for example `"set model"`.
         label: &'static str,
         /// Success or transport/RPC failure.
         result: Result<(), ClientError>,
     },
+    /// Result of [`Effect::SetPermissionMode`], carrying the originating
+    /// session id and effective canonical mode id.
+    PermissionModeSet {
+        /// Session whose permission mode was updated when the effect was queued.
+        session_id: String,
+        /// Effective canonical mode id or transport/RPC failure.
+        result: Result<String, ClientError>,
+    },
     /// Result of [`Effect::Fork`].
-    Fork(Result<SessionForkResult, ClientError>),
+    Fork {
+        /// Session targeted by the fork request.
+        session_id: String,
+        /// Success or transport/RPC failure.
+        result: Result<SessionForkResult, ClientError>,
+    },
     /// Result of [`Effect::LoadTree`].
     Tree {
         /// Session whose tree was requested when the effect was queued.
@@ -618,6 +638,8 @@ pub enum RpcOutcome {
     },
     /// Result of [`Effect::ResolveInteraction`].
     Resolved {
+        /// Session that owned the interaction request when queued.
+        session_id: String,
         /// Interaction that was resolved.
         interaction_id: String,
         /// Success or failure.
@@ -695,6 +717,8 @@ pub enum RpcOutcome {
     },
     /// Result of [`Effect::AttachFile`].
     Attachment {
+        /// Session that owned the attachment request when it was queued.
+        session_id: String,
         /// Display name for the completed chip.
         name: String,
         /// Success or failure.

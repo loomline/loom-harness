@@ -253,6 +253,8 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("risk", reference("PermissionModeRisk")),
                 ("badge", string()),
                 ("disabled_reason", string()),
+                ("aliases", array(string())),
+                ("cycle_eligible", boolean()),
             ],
         ),
     );
@@ -790,6 +792,10 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("attempt", non_negative_integer()),
                 ("argument_digest", string()),
                 ("reason", any()),
+                ("approval_mode", enum_strings(&["standard", "user_once"])),
+                ("always_allow_unavailable_reason", string()),
+                ("execution_scope", string()),
+                ("execution_scope_label", string()),
                 ("suggestions", array(string())),
                 ("scope_options", array(any())),
                 ("remaining_timeout_ms", non_negative_integer()),
@@ -883,6 +889,32 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
         ),
     );
     add(
+        "ArtifactRef",
+        object(
+            &["id", "location", "bytes"],
+            vec![
+                ("id", string()),
+                ("location", string()),
+                ("bytes", non_negative_integer()),
+                ("sha256", string()),
+            ],
+        ),
+    );
+    add(
+        "AttachmentRef",
+        object(
+            &["ref", "name", "media_type", "bytes", "sha256", "kind"],
+            vec![
+                ("ref", reference("ArtifactRef")),
+                ("name", string()),
+                ("media_type", string()),
+                ("bytes", non_negative_integer()),
+                ("sha256", string()),
+                ("kind", enum_strings(&["image", "audio", "video", "file"])),
+            ],
+        ),
+    );
+    add(
         "QueuedInputItem",
         object(
             &[
@@ -897,6 +929,7 @@ pub(super) fn add_definitions(defs: &mut Map<String, Value>) {
                 ("text", string()),
                 ("behavior", enum_strings(&["steer", "follow_up"])),
                 ("attachment_count", non_negative_integer()),
+                ("attachments", array(reference("AttachmentRef"))),
                 ("created_at_ms", non_negative_integer()),
             ],
         ),

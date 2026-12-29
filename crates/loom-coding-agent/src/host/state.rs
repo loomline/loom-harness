@@ -806,14 +806,15 @@ impl CodingHostState {
             config,
             session_id: session.session_id().to_string(),
             permission_snapshot: CodingPermissionSnapshot::new(
-                session.permission_mode().clone(),
+                session.live_permission_mode(),
                 session.permission_rules().to_vec(),
                 self.plan(),
             )
             .with_workspace_root(self.inner.workspace.clone())
             .with_protected_paths(crate::permission::coding_protected_paths(Some(
                 self.inner.services.config_dir(),
-            ))),
+            )))
+            .with_live_source(session.live_permission_source()),
             resources_snapshot: session.resource_snapshot_handle(),
             skills_config: session.skills_config().clone(),
             skill_allowlist: None,
@@ -922,14 +923,15 @@ impl CodingHostState {
             config,
             session_id: self.session_id(),
             permission_snapshot: CodingPermissionSnapshot::new(
-                view.permission_mode.clone(),
+                view.live_permissions.mode(),
                 view.permission_rules.to_vec(),
                 self.plan(),
             )
             .with_workspace_root(self.inner.workspace.clone())
             .with_protected_paths(crate::permission::coding_protected_paths(Some(
                 self.inner.services.config_dir(),
-            ))),
+            )))
+            .with_live_source(view.live_permissions.clone()),
             resources_snapshot: view.resource_snapshot.clone(),
             skills_config,
             skill_allowlist: None,

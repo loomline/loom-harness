@@ -301,7 +301,9 @@ async fn upload_round_trips_through_real_server() {
     let server = tokio::spawn(serve(
         server_reader,
         server_writer,
-        ServerConfig::new(blobs.clone()).with_store(store),
+        ServerConfig::new(blobs.clone())
+            .with_attachment_processor(Arc::new(loom_app_server::PassthroughAttachmentProcessor))
+            .with_store(store),
         factory,
     ));
     let (client, events) = connect_stream(client_io, ClientConfig::new("upload-client", "0.1.0"))

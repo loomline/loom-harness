@@ -11,7 +11,6 @@ use loom_core::{
     Tool, ToolGroup, ToolOrigin,
 };
 use loom_ext::abi::AbiExecutionScope;
-use loom_policy::PolicyEngine;
 
 use crate::catalog::ResolvedModel;
 use crate::config::RuntimeConfig;
@@ -209,13 +208,7 @@ pub(crate) fn compaction_middleware_resolver(
 
 impl RuntimeSession {
     pub(crate) fn current_permission_policy(&self) -> RuntimePermissionPolicy {
-        let mut engine =
-            PolicyEngine::with_rules(self.permission_mode.clone(), self.permission_rules.clone())
-                .with_workspace_root(self.workspace.clone());
-        if !self.hook_config.protected_paths.is_empty() {
-            engine = engine.with_protected_paths(self.hook_config.protected_paths.iter().cloned());
-        }
-        RuntimePermissionPolicy::new(engine, self.hook_config.permission_overlay.clone())
+        self.live_permissions.policy()
     }
 
     pub(crate) fn refresh_extension_scope(&self) {
@@ -391,6 +384,7 @@ impl RuntimeSession {
         &mut self,
         candidate_snapshot: Option<Arc<loom_resources::ResourceSnapshot>>,
     ) -> Result<(), LoomError> {
+        self.permission_mode = self.live_permission_mode();
         let prepared = self.prepare_agent_rebuild(AgentRebuildOverrides {
             candidate_snapshot,
             ..Default::default()
@@ -843,6 +837,7 @@ impl RuntimeSession {
             store: &self.store,
             permission_mode: &self.permission_mode,
             permission_rules: &self.permission_rules,
+            live_permissions: self.live_permissions.source(),
             resources: effective_resources.as_ref(),
             resource_snapshot: &candidate_handle,
             tools: &tools,
@@ -985,6 +980,7 @@ impl RuntimeSession {
             store: &self.store,
             permission_mode: &self.permission_mode,
             permission_rules: &self.permission_rules,
+            live_permissions: self.live_permissions.source(),
             resources: &self.resources,
             resource_snapshot: &self.resource_snapshot,
             tools: &self.tools,

@@ -116,6 +116,17 @@ impl CommandCompletionState {
         Some(key)
     }
 
+    /// Populate completion results locally without issuing an RPC request.
+    pub fn apply_local(&mut self, command: &str, prefix: &str, items: Vec<TriggerItem>) {
+        self.open = !items.is_empty();
+        self.command = command.to_string();
+        self.prefix = prefix.to_string();
+        self.last_requested = Some((command.to_string(), prefix.to_string()));
+        self.items = items;
+        self.truncated = false;
+        self.selected = 0;
+    }
+
     /// Apply an async `command/complete` response, discarding stale responses.
     pub fn apply_result(
         &mut self,

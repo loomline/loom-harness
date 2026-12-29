@@ -141,6 +141,9 @@ impl SessionCursor {
                     got: params.seq,
                 };
             }
+            if params.seq < self.seq {
+                return CursorAdvance::Duplicate;
+            }
             return CursorAdvance::Transient;
         }
         if params.seq <= self.seq {

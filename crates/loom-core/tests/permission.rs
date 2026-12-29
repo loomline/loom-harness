@@ -270,11 +270,12 @@ impl Hook for CountingAfterHook {
 fn permission_mode_serde_default_and_conversions() {
     assert_eq!(PermissionMode::DEFAULT, "default");
     assert_eq!(PermissionMode::ACCEPT_EDITS, "accept-edits");
+    assert_eq!(PermissionMode::GUARDED, "guarded");
     assert_eq!(PermissionMode::BYPASS, "bypass");
     assert_eq!(PermissionMode::DONT_ASK, "dont-ask");
     assert_eq!(
         PermissionMode::BUILTIN_MODES,
-        ["default", "accept-edits", "bypass", "dont-ask"]
+        ["default", "accept-edits", "guarded", "dont-ask", "bypass"]
     );
 
     let default = PermissionMode::default();
@@ -305,8 +306,28 @@ fn permission_decision_and_request_serde() {
     assert_eq!(
         PermissionDecision::ask("confirm"),
         PermissionDecision::Ask {
-            reason: "confirm".into()
+            reason: "confirm".into(),
+            approval_mode: loom_core::ApprovalMode::Standard,
+            execution_scope: None,
+            execution_scope_label: None,
         }
+    );
+    let user_once = PermissionDecision::ask_user_once("danger")
+        .with_execution_scope(Some("sandbox:seatbelt".into()), Some("Sandbox".into()));
+    let user_once_json = serde_json::to_value(&user_once).unwrap();
+    assert_eq!(
+        user_once_json,
+        json!({
+            "type": "ask",
+            "reason": "danger",
+            "approval_mode": "user_once",
+            "execution_scope": "sandbox:seatbelt",
+            "execution_scope_label": "Sandbox",
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<PermissionDecision>(user_once_json).unwrap(),
+        user_once
     );
     assert_eq!(
         PermissionDecision::deny("blocked"),
@@ -459,7 +480,13 @@ fn policy_ask_with_broker_allow_executes_and_broker_sees_request() {
     let policy_reqs = policy.requests();
     let broker_reqs = broker.requests();
     assert_eq!(policy_reqs.len(), 1);
-    assert_eq!(policy_reqs, broker_reqs);
+    assert_eq!(broker_reqs.len(), 1);
+    assert_eq!(policy_reqs[0].reason, None);
+    let mut expected_broker_req = policy_reqs[0].clone();
+    expected_broker_req.reason = Some(loom_core::ApprovalReason::PolicyMessage {
+        detail: "needs approval".into(),
+    });
+    assert_eq!(broker_reqs[0], expected_broker_req);
     assert_eq!(policy_reqs[0].call_id, "call-1");
     assert_eq!(policy_reqs[0].tool_name, "echo");
     assert_eq!(policy_reqs[0].arguments, json!({"x": 2}));
@@ -922,4 +949,113 @@ fn no_policy_preserves_existing_tool_execution_behavior() {
     assert!(!result.is_error);
     assert_eq!(result_text(&result), "plain result");
     assert_completed(&events);
+}
+
+#[test]
+fn tool_exec_populates_reason_approval_mode_and_execution_scope_for_broker() {
+    struct ScopePolicy {
+        decision: PermissionDecision,
+    }
+    impl PermissionPolicy for ScopePolicy {
+        fn evaluate(&self, _request: &PermissionRequest) -> PermissionDecision {
+            self.decision.clone()
+        }
+    }
+    struct CapturingBroker {
+        captured: Arc<Mutex<Option<PermissionRequest>>>,
+    }
+    #[async_trait]
+    impl PermissionBroker for CapturingBroker {
+        async fn request_approval(&self, request: &PermissionRequest) -> PermissionDecision {
+            *self.captured.lock().unwrap() = Some(request.clone());
+            PermissionDecision::allow()
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(None));
+    let policy = Arc::new(ScopePolicy {
+        decision: PermissionDecision::ask_user_once("dangerous command: rm -rf /")
+            .with_execution_scope(Some("remote:ssh:prod-1".into()), Some("SSH prod-1".into())),
+    });
+    let broker = Arc::new(CapturingBroker {
+        captured: Arc::clone(&captured),
+    });
+    let provider = provider_with_call("call-1", "plain", json!({"k": "v"}));
+    let agent = Agent::builder(provider, "m")
+        .tool(Arc::new(PlainTool))
+        .permission_policy(policy)
+        .permission_broker(broker)
+        .build();
+
+    let events = run_all(&agent, "go");
+    assert_completed(&events);
+
+    let req = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("broker must receive permission request");
+    assert_eq!(
+        req.reason,
+        Some(loom_core::ApprovalReason::PolicyMessage {
+            detail: "dangerous command: rm -rf /".into(),
+        })
+    );
+    assert_eq!(req.approval_mode, loom_core::ApprovalMode::UserOnce);
+    assert_eq!(req.execution_scope.as_deref(), Some("remote:ssh:prod-1"));
+    assert_eq!(req.execution_scope_label.as_deref(), Some("SSH prod-1"));
+}
+
+#[test]
+fn tool_exec_populates_hook_ask_reason_for_broker() {
+    struct AskHook;
+    #[async_trait]
+    impl loom_core::Hook for AskHook {
+        async fn before_tool_call(
+            &self,
+            _payload: &mut loom_core::ToolCallPayload,
+        ) -> Result<loom_core::ToolGate, loom_core::LoomError> {
+            Ok(loom_core::ToolGate::Ask {
+                reason: "hook requires review".into(),
+            })
+        }
+    }
+    struct CapturingBroker {
+        captured: Arc<Mutex<Option<PermissionRequest>>>,
+    }
+    #[async_trait]
+    impl PermissionBroker for CapturingBroker {
+        async fn request_approval(&self, request: &PermissionRequest) -> PermissionDecision {
+            *self.captured.lock().unwrap() = Some(request.clone());
+            PermissionDecision::allow()
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(None));
+    let mut hooks = loom_core::HookRegistry::new();
+    hooks.add(Arc::new(AskHook));
+    let provider = provider_with_call("call-1", "plain", json!({"k": "v"}));
+    let agent = Agent::builder(provider, "m")
+        .tool(Arc::new(PlainTool))
+        .hooks(hooks)
+        .permission_broker(Arc::new(CapturingBroker {
+            captured: Arc::clone(&captured),
+        }))
+        .build();
+
+    let events = run_all(&agent, "go");
+    assert_completed(&events);
+
+    let req = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("broker must receive permission request");
+    assert_eq!(
+        req.reason,
+        Some(loom_core::ApprovalReason::HookAsk {
+            source: "hook requires review".into(),
+        })
+    );
+    assert_eq!(req.approval_mode, loom_core::ApprovalMode::Standard);
 }

@@ -224,6 +224,7 @@ reason = "blocked"
     assert_eq!(
         parsed.permissions,
         PermissionsSettings {
+            readonly_shell: None,
             rules: vec![
                 PermissionRuleConfig {
                     action: "allow".to_string(),

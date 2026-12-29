@@ -77,8 +77,8 @@ pub use microcompact::{
     microcompact_messages, microcompact_tool_batches, microcompact_tool_batches_with_positions,
 };
 pub use projections::{
-    AuditProjection, ClientProjection, ModelProjection, project_audit, project_client,
-    project_model, replay_branch_state,
+    AuditProjection, ClientProjection, ModelProjection, latest_permission_mode, project_audit,
+    project_client, project_model, replay_branch_state,
 };
 pub use prompt::{PromptSnapshotRecord, latest_prompt_snapshot, record_prompt_snapshot};
 pub use session::{

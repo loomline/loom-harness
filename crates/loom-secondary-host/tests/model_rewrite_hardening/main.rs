@@ -503,12 +503,54 @@ async fn runtime_session_rechecks_redacting_and_once_model_request_hooks_and_enf
     );
 }
 
+struct DigestlessBlobStore {
+    id: String,
+    bytes: Vec<u8>,
+}
+
+#[async_trait]
+impl BlobStore for DigestlessBlobStore {
+    async fn put(&self, _data: Vec<u8>) -> Result<ArtifactRef, LoomError> {
+        Ok(ArtifactRef {
+            id: self.id.clone(),
+            location: format!("mem://{}", self.id),
+            bytes: self.bytes.len(),
+            sha256: None,
+        })
+    }
+
+    async fn read(
+        &self,
+        reference: &ArtifactRef,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>, LoomError> {
+        if reference.id != self.id {
+            return Err(LoomError::new(ErrorKind::NotFound, "not found"));
+        }
+        let start = offset.min(self.bytes.len());
+        let end = start.saturating_add(limit).min(self.bytes.len());
+        Ok(self.bytes[start..end].to_vec())
+    }
+
+    async fn len(&self, reference: &ArtifactRef) -> Result<u64, LoomError> {
+        if reference.id != self.id {
+            return Err(LoomError::new(ErrorKind::NotFound, "not found"));
+        }
+        Ok(self.bytes.len() as u64)
+    }
+}
+
 #[tokio::test]
 async fn runtime_session_fails_closed_on_digestless_artifact_and_tampered_artifact_with_message_insert()
  {
     let env = HostEnv::new();
 
     // 1. ArtifactRef with sha256: None and non-hex id fails closed on Base64 deref.
+    let digestless_blob: Arc<dyn BlobStore> = Arc::new(DigestlessBlobStore {
+        id: "blob-custom-1".to_string(),
+        bytes: b"PNG".to_vec(),
+    });
     let digestless_artifact = ArtifactRef {
         id: "blob-custom-1".to_string(),
         location: "mem://blob-custom-1".to_string(),
@@ -522,7 +564,9 @@ async fn runtime_session_fails_closed_on_digestless_artifact_and_tampered_artifa
         hardening_config(),
         "base-model",
         Some(provider_digestless.clone()),
-        env.options().without_extensions(),
+        env.options()
+            .with_blob_store(digestless_blob)
+            .without_extensions(),
         RuntimeHooks::new().with_extra_middleware(Arc::new(MutatingMiddleware {
             name: "deref-digestless",
             mutate: Arc::new(|req| {

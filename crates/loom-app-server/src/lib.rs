@@ -11,6 +11,7 @@
 // the protocol surface for no practical gain.
 #![allow(clippy::result_large_err)]
 
+pub mod attachment_processor;
 pub mod attachments;
 pub mod backend;
 pub mod board;
@@ -22,6 +23,7 @@ pub mod handlers;
 pub mod journal;
 pub mod ownership;
 mod ownership_timers;
+pub mod permission_control;
 pub mod runtime;
 pub mod search;
 pub mod server;
@@ -29,6 +31,10 @@ pub mod task_control;
 pub mod translate;
 pub mod turn;
 
+pub use attachment_processor::{
+    AttachmentOwnership, AttachmentProcessor, DefaultAttachmentProcessor,
+    PassthroughAttachmentProcessor, ProcessedAttachment,
+};
 pub use backend::{
     ApprovalRecorder, BackendCapabilities, BackendFactory, BackendRequest, ChildEventSerializer,
     CommandCompleter, CompactReport, ContextEventDrainer, ExtensionContentDrainer, MethodGate,
@@ -48,6 +54,7 @@ pub use facets::{
 pub use handlers::{MethodHandler, MethodOutcome};
 pub use ownership::SessionOwnershipRegistry;
 pub use ownership_timers::{DEFAULT_IDLE_RUNTIME_TTL, SessionDetachPolicy};
+pub use permission_control::{ApprovalScopePlan, PermissionModeSwitchHandle};
 pub use server::{
     LiveSessionDecorator, ServerConfig, SessionListDecorator, TriggerProvider, serve,
 };

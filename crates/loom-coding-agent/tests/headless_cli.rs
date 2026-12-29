@@ -104,7 +104,7 @@ fn model_and_permission_mode_forms() {
     let repl_model = parse(&["--model", "claude-sonnet-4-5"]).unwrap();
     assert_eq!(repl_model.model.as_deref(), Some("claude-sonnet-4-5"));
 
-    for mode in ["default", "accept-edits", "bypass", "dont-ask"] {
+    for mode in ["default", "accept-edits", "guarded", "dont-ask", "bypass"] {
         let parsed = parse(&["--print", "hi", "--permission-mode", mode]).unwrap();
         assert_eq!(parsed.permission_mode.as_deref(), Some(mode));
         let parsed_eq = parse(&[&format!("--permission-mode={mode}"), "--print=hi"]).unwrap();

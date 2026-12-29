@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod media;
 pub mod packages;
 pub mod permission;
+pub(crate) mod permission_modes;
 pub mod prompt;
 pub mod session;
 mod session_build;

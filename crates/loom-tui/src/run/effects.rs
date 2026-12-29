@@ -1,8 +1,13 @@
 //! Effect execution against an [`AppClient`] and MIME inference for attachments.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use loom_app_client::{AppClient, ClientError, MAX_ATTACHMENT_BYTES, methods};
+use loom_app_client::{AppClient, ClientError, methods};
+
+pub use super::attach::mime_for_path;
+#[cfg(test)]
+pub use super::attach::resolve_attachment_path;
+use super::attach::{attach_file, attachment_name};
 
 use crate::app::{
     ARTIFACT_PREVIEW_BYTES, Effect, OpenedSession, RpcOutcome, SUBAGENT_HISTORY_LIMIT,
@@ -165,12 +170,14 @@ pub(crate) async fn execute_effect_with_workspace(
             result: client.session_dequeue_input(&target, &input_id).await,
         },
         Effect::Cancel => RpcOutcome::Mutation {
+            session_id: session_id.to_string(),
             label: "cancel",
             result: client.session_cancel(session_id).await.map(|_| ()),
         },
         Effect::CancelSession(target) => {
             let parent = (target != session_id).then_some(session_id);
             RpcOutcome::Mutation {
+                session_id: session_id.to_string(),
                 label: "cancel subsession",
                 result: client
                     .session_cancel_with_parent(&target, parent)
@@ -179,6 +186,7 @@ pub(crate) async fn execute_effect_with_workspace(
             }
         }
         Effect::Compact { instructions } => RpcOutcome::Mutation {
+            session_id: session_id.to_string(),
             label: "compact",
             result: client
                 .session_compact_with_instructions(session_id, instructions)
@@ -186,6 +194,7 @@ pub(crate) async fn execute_effect_with_workspace(
                 .map(|_| ()),
         },
         Effect::SetModel { model, provider } => RpcOutcome::Mutation {
+            session_id: session_id.to_string(),
             label: "set model",
             result: client
                 .session_set_model_with_provider(session_id, &model, provider.as_deref())
@@ -193,37 +202,41 @@ pub(crate) async fn execute_effect_with_workspace(
                 .map(|_| ()),
         },
         Effect::SetThinking(level) => RpcOutcome::Mutation {
+            session_id: session_id.to_string(),
             label: "set thinking",
             result: client
                 .session_set_thinking(session_id, &level)
                 .await
                 .map(|_| ()),
         },
-        Effect::SetPermissionMode(mode) => RpcOutcome::Mutation {
-            label: "set permission mode",
+        Effect::SetPermissionMode(mode) => RpcOutcome::PermissionModeSet {
+            session_id: session_id.to_string(),
             result: client
                 .session_set_permission_mode(session_id, &mode)
                 .await
-                .map(|_| ()),
+                .map(|result| result.mode),
         },
         Effect::Rename {
             session_id: target,
             name,
         } => RpcOutcome::Mutation {
+            session_id: session_id.to_string(),
             label: "rename",
             result: client.session_set_name(&target, &name).await.map(|_| ()),
         },
-        Effect::Fork(from) => {
-            RpcOutcome::Fork(client.session_fork(session_id, from.as_deref()).await)
-        }
+        Effect::Fork(from) => RpcOutcome::Fork {
+            session_id: session_id.to_string(),
+            result: client.session_fork(session_id, from.as_deref()).await,
+        },
         Effect::ForkWithProfile {
             from_entry_id,
             profile,
-        } => RpcOutcome::Fork(
-            client
+        } => RpcOutcome::Fork {
+            session_id: session_id.to_string(),
+            result: client
                 .session_fork_with_profile(session_id, from_entry_id.as_deref(), profile.as_deref())
                 .await,
-        ),
+        },
         Effect::LoadTree => RpcOutcome::Tree {
             session_id: session_id.to_string(),
             result: client.session_tree(session_id).await,
@@ -341,7 +354,10 @@ pub(crate) async fn execute_effect_with_workspace(
                 result,
             }
         }
-        Effect::LoadModels => RpcOutcome::Models(client.model_list(Some(session_id)).await),
+        Effect::LoadModels => RpcOutcome::Models {
+            session_id: session_id.to_string(),
+            result: client.model_list(Some(session_id)).await,
+        },
         Effect::ResolveInteraction {
             interaction_id,
             session_id: target_session_id,
@@ -353,6 +369,7 @@ pub(crate) async fn execute_effect_with_workspace(
         } => {
             let effective_session = target_session_id.unwrap_or_else(|| session_id.to_string());
             RpcOutcome::Resolved {
+                session_id: session_id.to_string(),
                 interaction_id: interaction_id.clone(),
                 result: client
                     .interaction_resolve_params(loom_app_client::InteractionResolveParams {
@@ -547,34 +564,43 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
             result: Err(error),
         },
         Effect::Cancel => RpcOutcome::Mutation {
+            session_id: session_id.to_string(),
             label: "cancel",
             result: Err(error),
         },
         Effect::CancelSession(_) => RpcOutcome::Mutation {
+            session_id: session_id.to_string(),
             label: "cancel subsession",
             result: Err(error),
         },
         Effect::Compact { .. } => RpcOutcome::Mutation {
+            session_id: session_id.to_string(),
             label: "compact",
             result: Err(error),
         },
         Effect::SetModel { .. } => RpcOutcome::Mutation {
+            session_id: session_id.to_string(),
             label: "set model",
             result: Err(error),
         },
         Effect::SetThinking(_) => RpcOutcome::Mutation {
+            session_id: session_id.to_string(),
             label: "set thinking",
             result: Err(error),
         },
-        Effect::SetPermissionMode(_) => RpcOutcome::Mutation {
-            label: "set permission mode",
+        Effect::SetPermissionMode(_) => RpcOutcome::PermissionModeSet {
+            session_id: session_id.to_string(),
             result: Err(error),
         },
         Effect::Rename { .. } => RpcOutcome::Mutation {
+            session_id: session_id.to_string(),
             label: "rename",
             result: Err(error),
         },
-        Effect::Fork(_) | Effect::ForkWithProfile { .. } => RpcOutcome::Fork(Err(error)),
+        Effect::Fork(_) | Effect::ForkWithProfile { .. } => RpcOutcome::Fork {
+            session_id: session_id.to_string(),
+            result: Err(error),
+        },
         Effect::LoadTree => RpcOutcome::Tree {
             session_id: session_id.to_string(),
             result: Err(error),
@@ -619,8 +645,12 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
             artifact_id: entry.artifact_id,
             result: Err(error),
         },
-        Effect::LoadModels => RpcOutcome::Models(Err(error)),
+        Effect::LoadModels => RpcOutcome::Models {
+            session_id: session_id.to_string(),
+            result: Err(error),
+        },
         Effect::ResolveInteraction { interaction_id, .. } => RpcOutcome::Resolved {
+            session_id: session_id.to_string(),
             interaction_id,
             result: Err(error),
         },
@@ -684,6 +714,7 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
             result: Err(error),
         },
         Effect::AttachFile { path } => RpcOutcome::Attachment {
+            session_id: session_id.to_string(),
             name: attachment_name(&path),
             result: Err(error),
         },
@@ -712,148 +743,6 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
             context: "effect",
             error,
         },
-    }
-}
-
-/// Resolve an attachment path against `workspace` when `path` is relative.
-pub fn resolve_attachment_path(path: &Path, workspace: Option<&Path>) -> PathBuf {
-    if path.is_relative()
-        && let Some(workspace) = workspace
-        && !workspace.as_os_str().is_empty()
-    {
-        return workspace.join(path);
-    }
-    path.to_path_buf()
-}
-
-async fn open_attachment_file(path: &Path) -> std::io::Result<tokio::fs::File> {
-    let mut opts = tokio::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
-    opts.open(path).await
-}
-
-async fn attach_file(
-    client: &AppClient,
-    session_id: &str,
-    path: PathBuf,
-    workspace: Option<&Path>,
-) -> RpcOutcome {
-    use tokio::io::AsyncReadExt as _;
-
-    let resolved = resolve_attachment_path(&path, workspace);
-    let name = attachment_name(&resolved);
-    let mime = mime_for_path(&resolved);
-    // Open first (non-blocking on Unix so a FIFO/device never hangs open) and
-    // inspect metadata on the opened handle to eliminate metadata-to-open TOCTOU.
-    let file = match open_attachment_file(&resolved).await {
-        Ok(file) => file,
-        Err(error) => {
-            return RpcOutcome::Attachment {
-                name,
-                result: Err(ClientError::Transport(format!(
-                    "read {}: {error}",
-                    resolved.display()
-                ))),
-            };
-        }
-    };
-    let metadata = match file.metadata().await {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            return RpcOutcome::Attachment {
-                name,
-                result: Err(ClientError::Transport(format!(
-                    "read {}: {error}",
-                    resolved.display()
-                ))),
-            };
-        }
-    };
-    if !metadata.is_file() {
-        return RpcOutcome::Attachment {
-            name,
-            result: Err(ClientError::Transport(format!(
-                "read {}: not a regular file",
-                resolved.display()
-            ))),
-        };
-    }
-    if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
-        return RpcOutcome::Attachment {
-            name,
-            result: Err(ClientError::Transport(format!(
-                "attachment {} exceeds maximum size of {MAX_ATTACHMENT_BYTES} bytes ({} bytes)",
-                resolved.display(),
-                metadata.len()
-            ))),
-        };
-    }
-    let mut bytes = Vec::new();
-    let max_read = (MAX_ATTACHMENT_BYTES as u64).saturating_add(1);
-    if let Err(error) = file.take(max_read).read_to_end(&mut bytes).await {
-        return RpcOutcome::Attachment {
-            name,
-            result: Err(ClientError::Transport(format!(
-                "read {}: {error}",
-                resolved.display()
-            ))),
-        };
-    }
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return RpcOutcome::Attachment {
-            name,
-            result: Err(ClientError::Transport(format!(
-                "attachment {} exceeds maximum size of {MAX_ATTACHMENT_BYTES} bytes",
-                resolved.display()
-            ))),
-        };
-    }
-    let result = client
-        .upload_attachment(session_id, &name, mime, &bytes)
-        .await;
-    RpcOutcome::Attachment { name, result }
-}
-
-fn attachment_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "attachment".to_string())
-}
-
-/// Infer a media type from a file path's extension.
-///
-/// Unknown or missing extensions map to `application/octet-stream`. Matching
-/// is case-insensitive.
-pub fn mime_for_path(path: &Path) -> &'static str {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase);
-    match extension.as_deref() {
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("mp3") => "audio/mpeg",
-        Some("wav") => "audio/wav",
-        Some("ogg") => "audio/ogg",
-        Some("m4a") => "audio/mp4",
-        Some("flac") => "audio/flac",
-        Some("aac") => "audio/aac",
-        Some("opus") => "audio/opus",
-        Some("mp4") => "video/mp4",
-        Some("webm") => "video/webm",
-        Some("mov") => "video/quicktime",
-        Some("mkv") => "video/x-matroska",
-        Some("avi") => "video/x-msvideo",
-        Some("pdf") => "application/pdf",
-        Some("txt") => "text/plain",
-        Some("md") => "text/markdown",
-        Some("json") => "application/json",
-        _ => "application/octet-stream",
     }
 }
 

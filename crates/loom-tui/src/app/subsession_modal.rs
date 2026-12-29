@@ -173,6 +173,9 @@ pub struct SubsessionsModalState {
     pub active_tab: InspectorTab,
     /// True when the server advertised `capabilities.tasks`.
     pub tasks_enabled: bool,
+    /// True when forking the active session is supported (false for child
+    /// sessions or servers that do not advertise `session/fork`).
+    pub fork_supported: bool,
     /// Owning root session id for task RPCs and resume routing.
     pub root_session_id: String,
     /// Background task inspector tab state.
@@ -203,6 +206,7 @@ impl SubsessionsModalState {
             error: None,
             active_tab: InspectorTab::Agents,
             tasks_enabled: false,
+            fork_supported: true,
             root_session_id: String::new(),
             tasks: TasksTabState::default(),
         }
@@ -581,6 +585,11 @@ pub(crate) fn subsessions_modal_key(
                                 return ModalKeyOutcome::None;
                             }
                             'f' => {
+                                if !state.fork_supported {
+                                    state.error =
+                                        Some("fork is not supported in this session".to_string());
+                                    return ModalKeyOutcome::None;
+                                }
                                 if state.profiles.is_empty() {
                                     return ModalKeyOutcome::CloseWith(Effect::ForkWithProfile {
                                         from_entry_id: None,

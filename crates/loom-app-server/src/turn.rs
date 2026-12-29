@@ -328,9 +328,6 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
                 false
             };
             if accepted {
-                if !entry_backed {
-                    emit_user_message_locked(&shared, &mut state, &turn_id, &input, false).await;
-                }
                 continue;
             }
         }
@@ -448,13 +445,16 @@ async fn run_turn_task(
         let mut on_event = |event: &AgentEvent| {
             let _ = tx.send(event.clone());
         };
+        let run_cancel = cancel.clone();
         let run_fut = async {
             match execution {
                 TurnExecution::Prompt(input) => {
-                    backend.run_turn(input, cancel, &mut on_event).await
+                    backend.run_turn(input, run_cancel, &mut on_event).await
                 }
                 TurnExecution::Wake(input) => {
-                    backend.run_wake_turn(input, cancel, &mut on_event).await
+                    backend
+                        .run_wake_turn(input, run_cancel, &mut on_event)
+                        .await
                 }
                 TurnExecution::ResumeSuspension {
                     interaction_id,
@@ -480,7 +480,7 @@ async fn run_turn_task(
                         .resume_suspension(
                             &interaction_id,
                             resolution,
-                            cancel,
+                            run_cancel,
                             Some(prep_tx),
                             &mut on_event,
                         )
@@ -599,6 +599,7 @@ async fn run_turn_task(
         }
         residual_steers.extend(backend.drain_undelivered_steers());
         let should_promote = !residual_steers.is_empty()
+            && !cancel.is_cancelled()
             && matches!(
                 &result,
                 Ok(AgentEndReason::Completed | AgentEndReason::MaxTurns)
@@ -701,10 +702,11 @@ async fn run_turn_task(
             state.context_window = context_window;
             merge_runtime_info_identity(&mut state, &mut info);
             shared.update_info_locked(&mut state, info).await;
-            let should_promote_follow_ups = matches!(
-                &result,
-                Ok(AgentEndReason::Completed | AgentEndReason::MaxTurns)
-            );
+            let should_promote_follow_ups = !cancel.is_cancelled()
+                && matches!(
+                    &result,
+                    Ok(AgentEndReason::Completed | AgentEndReason::MaxTurns)
+                );
             let is_current = state
                 .active
                 .as_ref()
@@ -844,7 +846,6 @@ mod tests {
     };
 
     use crate::backend::{SessionBackend, SteerSink, WakeInput};
-    use crate::server::Outbound;
 
     struct WakeBackend {
         session_id: String,
@@ -934,14 +935,12 @@ mod tests {
         let steered = steers.lock().unwrap().clone();
         assert_eq!(steered.len(), 1);
         assert!(format!("{:?}", steered[0]).contains("wake steer"));
-        let mut serialized = Vec::new();
-        while let Ok(Outbound::Notification(notification)) = rx.try_recv() {
-            serialized.push(serde_json::to_string(&notification).unwrap());
-        }
-        assert_eq!(serialized.len(), 2);
-        assert!(serialized[0].contains("message_start"));
-        assert!(serialized[1].contains("wake steer"));
+        assert!(
+            rx.try_recv().is_err(),
+            "wake steer must wait for Translator emission instead of emitting eagerly"
+        );
         let state = shared.state.lock().await;
+        assert!(state.pending_user_messages.is_empty());
         assert_eq!(
             state.active.as_ref().expect("active turn").turn_id,
             "turn-1"
@@ -1064,3 +1063,7 @@ mod tests {
         assert!(state.follow_ups.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "turn_tests.rs"]
+mod wake_tests;

@@ -160,6 +160,9 @@ pub(crate) async fn teardown_runtimes(runtimes: Vec<Arc<SessionRuntime>>) {
             if let Some(command_cancel) = runtime_state.command_cancel.as_ref() {
                 command_cancel.cancel();
             }
+            if let Some(branch_op_cancel) = runtime_state.branch_op_cancel.as_ref() {
+                branch_op_cancel.cancel();
+            }
             if let Some(active) = runtime_state.active.as_mut() {
                 active.cancel.cancel();
                 active.accepting_steer = false;
@@ -233,6 +236,7 @@ pub(crate) fn spawn_reclaim_timer(
                 if rt_state.active.is_some()
                     || rt_state.compacting
                     || rt_state.command_cancel.is_some()
+                    || rt_state.branch_op_cancel.is_some()
                 {
                     drop(rt_state);
                     drop(owners);

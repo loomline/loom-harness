@@ -64,7 +64,7 @@ async fn initialize_handshake_sequence_and_capabilities() {
     assert!(result.get("workspace").is_none());
     assert_eq!(
         result["capabilities"]["permission_modes"],
-        json!(["default", "accept-edits", "bypass", "dont-ask"])
+        json!(["default", "accept-edits", "guarded", "dont-ask", "bypass"])
     );
     let methods = result["capabilities"]["methods"]
         .as_array()

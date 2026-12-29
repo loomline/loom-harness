@@ -138,7 +138,7 @@ fn dangerous_commands_ask_even_when_root_is_allowed_or_tool_is_mutating() {
             json!({ "command": "rm -rf /" }),
             false
         )),
-        PermissionDecision::ask("dangerous command: recursive removal of root or home")
+        PermissionDecision::ask_user_once("dangerous command: recursive removal of root or home")
     );
     let accept = PolicyEngine::new(PermissionMode::new(PermissionMode::ACCEPT_EDITS));
     assert_eq!(
@@ -148,7 +148,7 @@ fn dangerous_commands_ask_even_when_root_is_allowed_or_tool_is_mutating() {
             json!({ "command": "sudo ls" }),
             false
         )),
-        PermissionDecision::ask("dangerous command: privilege escalation via sudo")
+        PermissionDecision::ask_user_once("dangerous command: privilege escalation via sudo")
     );
 }
 
@@ -202,7 +202,7 @@ fn explicit_rules_override_fallback_and_first_match_wins() {
             json!({ "command": "ls -la && rm -rf /" }),
             false
         )),
-        PermissionDecision::ask("dangerous command: recursive removal of root or home")
+        PermissionDecision::ask_user_once("dangerous command: recursive removal of root or home")
     );
     // In dont-ask mode the escalated dangerous command becomes a deny.
     let dont_ask = PolicyEngine::with_rules(

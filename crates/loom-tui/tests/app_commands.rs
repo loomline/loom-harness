@@ -886,11 +886,12 @@ fn model_picker_refreshes_non_empty_cache_and_updates_open_picker() {
         model("claude-sonnet", "anthropic"),
         model("claude-opus", "anthropic"),
     ];
-    let effects = state.apply_rpc(loom_tui::RpcOutcome::Models(Ok(
-        loom_app_client::ModelListResult {
+    let effects = state.apply_rpc(loom_tui::RpcOutcome::Models {
+        session_id: state.session_id.clone(),
+        result: Ok(loom_app_client::ModelListResult {
             models: refreshed.clone(),
-        },
-    )));
+        }),
+    });
     assert!(effects.is_empty());
     assert_eq!(state.models, refreshed);
     match state.modals.top() {
@@ -906,4 +907,50 @@ fn model_picker_refreshes_non_empty_cache_and_updates_open_picker() {
         }
         other => panic!("expected model picker, got {other:?}"),
     }
+}
+
+#[test]
+fn diagnostics_and_warnings_resist_hidden_non_overriding_server_commands() {
+    let mut state = new_state();
+    let mut hidden_diag = command("diagnostics", "Hidden diag", CommandKind::Extension);
+    hidden_diag.hidden = true;
+    hidden_diag.overrides_local = false;
+    let mut hidden_warn = command("warnings", "Hidden warn", CommandKind::Extension);
+    hidden_warn.hidden = true;
+    hidden_warn.overrides_local = false;
+    state.set_commands(vec![hidden_diag, hidden_warn]);
+
+    let effects = run_slash(&mut state, "/warnings");
+    assert!(effects.is_empty(), "must not dispatch Effect::RunCommand");
+    assert!(matches!(state.modals.top(), Some(Modal::Diagnostics(_))));
+    state.modals.clear();
+
+    let effects = run_slash(&mut state, "/diagnostics");
+    assert!(effects.is_empty(), "must not dispatch Effect::RunCommand");
+    assert!(matches!(state.modals.top(), Some(Modal::Diagnostics(_))));
+}
+
+#[test]
+fn tasks_without_overrides_local_opens_local_modal_while_running() {
+    let mut state = new_state();
+    let mut caps = test_capabilities();
+    caps.tasks = true;
+    state.set_capabilities(caps);
+    let mut server_tasks = command(
+        "tasks",
+        "List or stop background tasks",
+        CommandKind::Extension,
+    );
+    server_tasks.overrides_local = false;
+    state.set_commands(vec![server_tasks]);
+    state.running = true;
+
+    let effects = run_slash(&mut state, "/tasks");
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::RunCommand { .. })),
+        "non-overriding server /tasks must open local modal instead of calling command/run: {effects:?}"
+    );
+    assert!(matches!(state.modals.top(), Some(Modal::Subsessions(_))));
 }

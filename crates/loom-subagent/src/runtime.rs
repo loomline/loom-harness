@@ -13,7 +13,9 @@ use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 use loom_core::{HookEvent, HookRegistry};
 
-use crate::approval::{ChildApprovalCleanupHook, ChildKillCleanupHook, ChildWakeCallback};
+use crate::approval::{
+    ChildApprovalCleanupHook, ChildInputWakeCallback, ChildKillCleanupHook, ChildWakeCallback,
+};
 use crate::budget::{ReturnBudget, RolloutBudget};
 use crate::contracts::{
     ChildNotificationSink, ChildPhase, ChildSessionLauncher, ChildSessionSpec, ChildState,
@@ -22,11 +24,13 @@ use crate::contracts::{
 use crate::gate_hooks::SubagentGateHook;
 use crate::isolation::ChildJobGuard;
 use crate::messaging::ChildCapabilityProfile;
+use crate::runner::split_agent_input;
 use crate::runner::{ChildAgentRunner, ChildRunResult, SubagentProgress};
 use crate::semaphore::{ActivePermitSlot, Semaphore};
 use crate::settings::{
     DEFAULT_MAX_BACKGROUND_CHILDREN, DEFAULT_SUBAGENT_MAX_DEPTH, HARD_MAX_SUBAGENT_DEPTH,
 };
+use loom_core::AgentInput;
 
 mod background;
 mod control;
@@ -176,7 +180,7 @@ struct RuntimeInner {
     kill_cleanup_hooks: Mutex<Vec<ChildKillCleanupHook>>,
     peer_grants: Mutex<HashSet<(String, String)>>,
     model_switch_slots: Mutex<HashMap<String, ModelSwitchSlot>>,
-    wake_callbacks: Mutex<HashMap<String, ChildWakeCallback>>,
+    wake_callbacks: Mutex<HashMap<String, ChildInputWakeCallback>>,
     return_budget: Mutex<ReturnBudget>,
     parent_blob_store_resolver: Mutex<Option<ParentBlobStoreResolver>>,
     parent_spill_observers: Mutex<Vec<ParentSpillObserver>>,
@@ -213,7 +217,7 @@ struct TrackedChild {
     finishing: bool,
     cancel: Option<CancellationToken>,
     setup: Option<BackgroundChildRun>,
-    pending_resumes: VecDeque<String>,
+    pending_resumes: VecDeque<AgentInput>,
     /// Registered only for cold resume; retained until the first resume runs.
     resumable: bool,
 }
@@ -230,7 +234,7 @@ enum SendAction {
         run_id: u64,
         cancel: CancellationToken,
     },
-    WakeCallback(ChildWakeCallback),
+    WakeCallback(ChildInputWakeCallback),
     QueuedPending,
 }
 
@@ -387,6 +391,20 @@ impl SubagentRuntime {
     /// Register an external wake callback for an `Idle` or `Paused` child
     /// session (used when waking outside a spawner-backed runner).
     pub fn register_wake_callback(&self, child_session_id: &str, callback: ChildWakeCallback) {
+        let adapted: ChildInputWakeCallback = Arc::new(move |id, input| {
+            let (text, _extra) = split_agent_input(input);
+            callback(id, &text)
+        });
+        self.register_input_wake_callback(child_session_id, adapted);
+    }
+
+    /// Register an external wake callback receiving the full [`AgentInput`]
+    /// (text and validated media blocks).
+    pub fn register_input_wake_callback(
+        &self,
+        child_session_id: &str,
+        callback: ChildInputWakeCallback,
+    ) {
         self.inner
             .wake_callbacks
             .lock()

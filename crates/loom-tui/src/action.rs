@@ -42,6 +42,8 @@ pub enum Action {
     PasteClipboardImage,
     /// Complete the current token or path.
     Complete,
+    /// Cycle to the next `cycle_eligible` permission mode.
+    CyclePermissionMode,
     /// Toggle tool output visibility.
     ToggleTools,
     /// Toggle expansion of the focused or most recent collapsible cell.
@@ -151,6 +153,7 @@ impl Action {
         Self::RemoveLastAttachment,
         Self::PasteClipboardImage,
         Self::Complete,
+        Self::CyclePermissionMode,
         Self::ToggleTools,
         Self::ToggleFocusedCell,
         Self::InspectToolArtifact,
@@ -214,6 +217,7 @@ impl Action {
             Self::RemoveLastAttachment => "remove_last_attachment",
             Self::PasteClipboardImage => "paste_clipboard_image",
             Self::Complete => "complete",
+            Self::CyclePermissionMode => "cycle_permission_mode",
             Self::ToggleTools => "toggle_tools",
             Self::ToggleFocusedCell => "toggle_focused_cell",
             Self::InspectToolArtifact => "inspect_tool_artifact",

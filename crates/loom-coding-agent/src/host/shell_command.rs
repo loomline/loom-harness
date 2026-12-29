@@ -223,6 +223,7 @@ fn evaluate_shell_permission(inputs: ShellPermissionInputs<'_>) -> ShellPermissi
         Some(overlay) => overlay.overlay(&request, base_decision.clone(), has_matching_rule),
         None => base_decision.clone(),
     };
+    let overlay_escalated = inputs.overlay.is_some() && effective != base_decision;
     match effective {
         PermissionDecision::Allow => ShellPermissionOutcome::Allow,
         PermissionDecision::Deny { reason }
@@ -230,7 +231,7 @@ fn evaluate_shell_permission(inputs: ShellPermissionInputs<'_>) -> ShellPermissi
         | PermissionDecision::TimedOut { reason } => {
             ShellPermissionOutcome::Deny(LoomError::new(ErrorKind::Permission, reason))
         }
-        PermissionDecision::Ask { reason } => {
+        PermissionDecision::Ask { reason, .. } => {
             if inputs.mode.as_str() == PermissionMode::DONT_ASK {
                 return ShellPermissionOutcome::Deny(LoomError::new(ErrorKind::Permission, reason));
             }
@@ -239,10 +240,6 @@ fn evaluate_shell_permission(inputs: ShellPermissionInputs<'_>) -> ShellPermissi
                     && rule.matches_in_workspace(&request, Some(inputs.workspace))
             });
             let dangerous = dangerous_command_reason(&request.arguments).is_some();
-            let overlay_escalated = inputs.overlay.is_some()
-                && PermissionDecision::Ask {
-                    reason: reason.clone(),
-                } != base_decision;
             if explicit_ask_rule || dangerous || overlay_escalated {
                 ShellPermissionOutcome::Ask {
                     reason,
@@ -298,7 +295,7 @@ async fn authorize_shell_command(
                 | PermissionDecision::TimedOut { reason } => {
                     Err(LoomError::new(ErrorKind::Permission, reason))
                 }
-                PermissionDecision::Ask { reason } => Err(LoomError::new(
+                PermissionDecision::Ask { reason, .. } => Err(LoomError::new(
                     ErrorKind::Permission,
                     format!("shell command approval unresolved: {reason}"),
                 )),

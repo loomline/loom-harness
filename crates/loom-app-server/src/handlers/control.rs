@@ -44,10 +44,77 @@ pub(super) async fn ensure_idle(
     message: &str,
 ) -> Result<(), RpcError> {
     let state = runtime.shared.state.lock().await;
-    if state.active.is_some() || state.compacting {
+    if state.active.is_some() || state.compacting || state.branch_op_cancel.is_some() {
         return Err(RpcError::invalid_state(message));
     }
     Ok(())
+}
+
+struct BranchOpCancelGuard {
+    shared: Arc<crate::runtime::RuntimeShared>,
+    token: loom_core::CancellationToken,
+    cleared: bool,
+}
+
+impl BranchOpCancelGuard {
+    async fn begin(runtime: &Arc<SessionRuntime>, busy_message: &str) -> Result<Self, RpcError> {
+        let token = loom_core::CancellationToken::new();
+        let mut state = runtime.shared.state.lock().await;
+        if state.active.is_some() || state.compacting || state.branch_op_cancel.is_some() {
+            return Err(RpcError::invalid_state(busy_message));
+        }
+        state.branch_op_cancel = Some(token.clone());
+        Ok(Self {
+            shared: Arc::clone(&runtime.shared),
+            token,
+            cleared: false,
+        })
+    }
+
+    async fn clear(mut self) {
+        self.cleared = true;
+        let mut state = self.shared.state.lock().await;
+        if state
+            .branch_op_cancel
+            .as_ref()
+            .is_some_and(|existing| existing.same_token(&self.token))
+        {
+            state.branch_op_cancel = None;
+        }
+    }
+}
+
+impl Drop for BranchOpCancelGuard {
+    fn drop(&mut self) {
+        if self.cleared {
+            return;
+        }
+        self.cleared = true;
+        if let Ok(mut state) = self.shared.state.try_lock() {
+            if state
+                .branch_op_cancel
+                .as_ref()
+                .is_some_and(|existing| existing.same_token(&self.token))
+            {
+                state.branch_op_cancel = None;
+            }
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let shared = Arc::clone(&self.shared);
+            let token = self.token.clone();
+            handle.spawn(async move {
+                let mut state = shared.state.lock().await;
+                if state
+                    .branch_op_cancel
+                    .as_ref()
+                    .is_some_and(|existing| existing.same_token(&token))
+                {
+                    state.branch_op_cancel = None;
+                }
+            });
+        }
+    }
 }
 
 async fn emit_control_updates(
@@ -393,52 +460,72 @@ pub(super) async fn session_set_permission_mode(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionSetPermissionModeParams = parse_params(request)?;
-    if !state
+    let target_mode = if let Some(desc) = state
+        .config
+        .capabilities
+        .resolve_permission_mode(&params.mode)
+    {
+        if let Some(disabled) = &desc.disabled_reason {
+            return Err(RpcError::invalid_params(format!(
+                "permission mode `{}` is disabled: {disabled}",
+                desc.id
+            )));
+        }
+        desc.id.clone()
+    } else if state
         .config
         .capabilities
         .allows_permission_mode(&params.mode)
     {
+        params.mode.trim().to_string()
+    } else {
         return Err(RpcError::invalid_params(format!(
             "unknown permission mode: {}",
             params.mode
         )));
-    }
+    };
     let runtime = load_or_get(state, &params.session_id).await?;
     ensure_not_killed(&runtime)?;
-    ensure_idle(
-        &runtime,
-        "cannot change permission mode while a turn is running",
-    )
-    .await?;
-    let mut backend = runtime.backend.lock().await;
-    ensure_not_killed_locked(&runtime, backend.as_ref())?;
-    ensure_idle(
-        &runtime,
-        "cannot change permission mode while a turn is running",
-    )
-    .await?;
-    backend
-        .set_permission_mode(&params.mode)
-        .await
-        .map_err(map_backend_error)?;
-    let effective_mode = backend
-        .session_info()
-        .permission_mode
-        .unwrap_or_else(|| params.mode.clone());
-    let extension_updates = backend.take_extension_state_updates();
-    let content_updates = backend.take_extension_content_updates();
-    let ui_updates = backend.take_ui_descriptor_updates();
-    drop(backend);
-    emit_control_updates(&runtime, extension_updates, content_updates, ui_updates).await;
-    {
+    // Prefer the lock-free mid-turn handle so mode switches succeed while a
+    // turn or approval holds the backend lock.
+    let effective_mode = if let Some(handle) = runtime.shared.permission_mode_switch_handle() {
+        let _mode_guard = runtime.shared.permission_mode_switch_lock.lock().await;
+        let effective = handle
+            .set_permission_mode(&target_mode)
+            .map_err(map_backend_error)?;
         let mut runtime_state = runtime.shared.state.lock().await;
         let mut info = runtime_state.info.clone();
-        info.permission_mode = Some(effective_mode.clone());
+        info.permission_mode = Some(effective.clone());
         runtime
             .shared
             .update_info_locked(&mut runtime_state, info)
             .await;
-    }
+        effective
+    } else {
+        let mut backend = runtime.backend.lock().await;
+        ensure_not_killed_locked(&runtime, backend.as_ref())?;
+        backend
+            .set_permission_mode(&target_mode)
+            .await
+            .map_err(map_backend_error)?;
+        let effective = backend
+            .session_info()
+            .permission_mode
+            .unwrap_or_else(|| target_mode.clone());
+        let extension_updates = backend.take_extension_state_updates();
+        let content_updates = backend.take_extension_content_updates();
+        let ui_updates = backend.take_ui_descriptor_updates();
+        drop(backend);
+        emit_control_updates(&runtime, extension_updates, content_updates, ui_updates).await;
+        let mut runtime_state = runtime.shared.state.lock().await;
+        let mut info = runtime_state.info.clone();
+        info.permission_mode = Some(effective.clone());
+        runtime
+            .shared
+            .update_info_locked(&mut runtime_state, info)
+            .await;
+        effective
+    };
     to_value(SessionSetPermissionModeResult {
         session_id: runtime.shared.session_id.clone(),
         mode: effective_mode,
@@ -646,47 +733,57 @@ pub(super) async fn session_switch_leaf(
         &runtime.shared.session_id,
         params.expected_revision,
     )?;
-    let busy = "cannot switch leaf while a turn or compaction is running";
-    ensure_idle(&runtime, busy).await?;
-    let mut backend = runtime.backend.lock().await;
-    ensure_not_killed_locked(&runtime, backend.as_ref())?;
-    ensure_idle(&runtime, busy).await?;
-    let summary = backend
-        .switch_leaf(&params.entry_id, params.summarize)
-        .await
-        .map_err(map_backend_error)?;
-    let info = backend.session_info();
-    let context_window = backend.context_window();
-    let context_usage = backend.context_usage();
-    let extension_updates = backend.take_extension_state_updates();
-    let content_updates = backend.take_extension_content_updates();
-    let ui_updates = backend.take_ui_descriptor_updates();
-    drop(backend);
-    let session = refresh_state_after_leaf_change(
-        &runtime,
-        info,
-        context_window,
-        context_usage,
-        extension_updates,
-        content_updates,
-        ui_updates,
-    )
-    .await?;
-    let value = to_value(SessionSwitchLeafResult {
-        session_id: runtime.shared.session_id.clone(),
-        leaf: session.leaf,
-        summary,
-    })?;
-    if let Some(key) = params.client_request_id {
-        runtime
-            .shared
-            .state
-            .lock()
-            .await
-            .idempotency
-            .insert(key, value.clone());
+    let busy = "cannot switch leaf while a turn, compaction, or branch operation is running";
+    let guard = BranchOpCancelGuard::begin(&runtime, busy).await?;
+    let cancel = guard.token.clone();
+    let result = async {
+        let mut backend = runtime.backend.lock().await;
+        ensure_not_killed_locked(&runtime, backend.as_ref())?;
+        let summary = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(RpcError::invalid_state("switch leaf cancelled"));
+            }
+            res = backend.switch_leaf(&params.entry_id, params.summarize) => {
+                res.map_err(map_backend_error)?
+            }
+        };
+        let info = backend.session_info();
+        let context_window = backend.context_window();
+        let context_usage = backend.context_usage();
+        let extension_updates = backend.take_extension_state_updates();
+        let content_updates = backend.take_extension_content_updates();
+        let ui_updates = backend.take_ui_descriptor_updates();
+        drop(backend);
+        let session = refresh_state_after_leaf_change(
+            &runtime,
+            info,
+            context_window,
+            context_usage,
+            extension_updates,
+            content_updates,
+            ui_updates,
+        )
+        .await?;
+        let value = to_value(SessionSwitchLeafResult {
+            session_id: runtime.shared.session_id.clone(),
+            leaf: session.leaf,
+            summary,
+        })?;
+        if let Some(key) = params.client_request_id {
+            runtime
+                .shared
+                .state
+                .lock()
+                .await
+                .idempotency
+                .insert(key, value.clone());
+        }
+        Ok(value)
     }
-    Ok(value)
+    .await;
+    guard.clear().await;
+    result
 }
 
 pub(super) async fn session_fork(
@@ -706,44 +803,55 @@ pub(super) async fn session_fork(
         &runtime.shared.session_id,
         params.expected_revision,
     )?;
-    ensure_idle(&runtime, "cannot fork while a turn is running").await?;
-    let mut backend = runtime.backend.lock().await;
-    ensure_idle(&runtime, "cannot fork while a turn is running").await?;
-    backend
-        .fork_with_profile(params.from_entry_id, params.profile)
-        .await
-        .map_err(map_backend_error)?;
-    let info = backend.session_info();
-    let context_window = backend.context_window();
-    let context_usage = backend.context_usage();
-    let extension_updates = backend.take_extension_state_updates();
-    let content_updates = backend.take_extension_content_updates();
-    let ui_updates = backend.take_ui_descriptor_updates();
-    drop(backend);
-    let session = refresh_state_after_leaf_change(
-        &runtime,
-        info,
-        context_window,
-        context_usage,
-        extension_updates,
-        content_updates,
-        ui_updates,
-    )
-    .await?;
-    let value = to_value(SessionForkResult {
-        session_id: runtime.shared.session_id.clone(),
-        leaf: session.leaf,
-    })?;
-    if let Some(key) = params.client_request_id {
-        runtime
-            .shared
-            .state
-            .lock()
-            .await
-            .idempotency
-            .insert(key, value.clone());
+    let busy = "cannot fork while a turn, compaction, or branch operation is running";
+    let guard = BranchOpCancelGuard::begin(&runtime, busy).await?;
+    let cancel = guard.token.clone();
+    let result = async {
+        let mut backend = runtime.backend.lock().await;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(RpcError::invalid_state("fork cancelled"));
+            }
+            res = backend.fork_with_profile(params.from_entry_id, params.profile) => {
+                res.map_err(map_backend_error)?;
+            }
+        }
+        let info = backend.session_info();
+        let context_window = backend.context_window();
+        let context_usage = backend.context_usage();
+        let extension_updates = backend.take_extension_state_updates();
+        let content_updates = backend.take_extension_content_updates();
+        let ui_updates = backend.take_ui_descriptor_updates();
+        drop(backend);
+        let session = refresh_state_after_leaf_change(
+            &runtime,
+            info,
+            context_window,
+            context_usage,
+            extension_updates,
+            content_updates,
+            ui_updates,
+        )
+        .await?;
+        let value = to_value(SessionForkResult {
+            session_id: runtime.shared.session_id.clone(),
+            leaf: session.leaf,
+        })?;
+        if let Some(key) = params.client_request_id {
+            runtime
+                .shared
+                .state
+                .lock()
+                .await
+                .idempotency
+                .insert(key, value.clone());
+        }
+        Ok(value)
     }
-    Ok(value)
+    .await;
+    guard.clear().await;
+    result
 }
 
 pub(super) async fn session_set_name(
@@ -851,6 +959,9 @@ pub(super) async fn session_delete(
                 if let Some(command_cancel) = runtime_state.command_cancel.as_ref() {
                     command_cancel.cancel();
                 }
+                if let Some(branch_op_cancel) = runtime_state.branch_op_cancel.as_ref() {
+                    branch_op_cancel.cancel();
+                }
                 let task = match runtime_state.active.take() {
                     Some(active) => {
                         active.cancel.cancel();
@@ -882,6 +993,9 @@ pub(super) async fn session_delete(
         let mut uploads = state.uploads.lock().await;
         crate::attachments::remove_session_uploads(&mut uploads, &params.session_id);
     }
+    state
+        .ownership
+        .remove_session_attachments(&params.session_id);
     if let Some(runtime) = runtime {
         // Resolve pending interactions while suppression is still off and
         // subscribers are still attached so `interaction_resolved` reaches

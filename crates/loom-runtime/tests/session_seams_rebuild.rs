@@ -268,6 +268,7 @@ fn permission_rules_from_config_start_the_session_and_new_rules_add_on_top() -> 
     let env = TestEnv::new();
     let mut config = bypass_config("model-a");
     config.permissions = loom_runtime::PermissionsSettings {
+        readonly_shell: None,
         rules: vec![loom_runtime::PermissionRuleConfig {
             action: "allow".to_string(),
             tool: "configured".to_string(),

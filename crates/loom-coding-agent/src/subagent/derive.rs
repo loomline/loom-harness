@@ -395,7 +395,7 @@ pub(crate) fn derive_child_context_for_run(
         .with_trigger("subagent")
         .with_host_metadata(
             "permission_mode",
-            serde_json::Value::String(permission_snapshot.mode().as_str().to_string()),
+            serde_json::Value::String(permission_snapshot.effective_mode().as_str().to_string()),
         )
         .with_host_metadata(
             "plan_mode",
@@ -594,7 +594,7 @@ pub(crate) fn derive_child_context_for_run(
     // structural derivation only; the returned policy is discarded because
     // CodingPermissionSnapshot owns the live plan state and plan-file overlay.
     let parent_permission = SubagentPermissionSnapshot::new(
-        parent.permission_snapshot.mode().clone(),
+        parent.permission_snapshot.effective_mode(),
         Vec::new(),
         parent.permission_snapshot.is_plan_mode(),
     )

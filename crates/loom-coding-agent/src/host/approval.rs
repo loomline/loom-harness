@@ -22,6 +22,9 @@ struct PermissionRuleMatcher {
 
 impl RememberedApproval for PermissionRuleMatcher {
     fn matches(&self, request: &PermissionRequest) -> bool {
+        if request.approval_mode == loom_core::ApprovalMode::UserOnce {
+            return false;
+        }
         let mut engine = loom_policy::PolicyEngine::with_rules(
             loom_core::PermissionMode::new(loom_core::PermissionMode::DONT_ASK),
             self.rules.clone(),
@@ -32,8 +35,12 @@ impl RememberedApproval for PermissionRuleMatcher {
         if !self.protected_paths.is_empty() {
             engine = engine.with_protected_paths(self.protected_paths.iter().cloned());
         }
+        let mut eval_req = request.clone();
+        eval_req.mode = loom_core::PermissionMode::new(loom_core::PermissionMode::DONT_ASK);
+        eval_req.is_read_only = false;
+        eval_req.annotations.read_only_hint = false;
         matches!(
-            loom_core::PermissionPolicy::evaluate(&engine, request),
+            loom_core::PermissionPolicy::evaluate(&engine, &eval_req),
             loom_core::PermissionDecision::Allow
         )
     }
@@ -241,5 +248,36 @@ impl ApprovalRecorder for CodingApprovalRecorder {
         )
         .err()
         .map(|reason| reason.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::ToolAnnotations;
+    use serde_json::json;
+
+    #[test]
+    fn remembered_rule_matcher_never_matches_unrelated_readonly_tool() {
+        let matcher = PermissionRuleMatcher {
+            rules: vec![
+                PermissionRule::new("bash", loom_core::PermissionDecision::allow())
+                    .with_command("cargo test *"),
+            ],
+            workspace_root: None,
+            protected_paths: Vec::new(),
+        };
+        let readonly_req = PermissionRequest::new(
+            "call-ro",
+            "read",
+            json!({"path": ".env"}),
+            loom_core::PermissionMode::new(loom_core::PermissionMode::DEFAULT),
+            true,
+        )
+        .with_annotations(ToolAnnotations {
+            read_only_hint: true,
+            ..ToolAnnotations::default()
+        });
+        assert!(!matcher.matches(&readonly_req));
     }
 }

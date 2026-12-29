@@ -2,7 +2,7 @@
 
 use loom_app_client::{ClientError, SessionDequeueInputResult, methods};
 
-use super::effects::Effect;
+use super::effects::{AttachmentChip, Effect};
 use super::state::AppState;
 
 impl AppState {
@@ -47,11 +47,25 @@ impl AppState {
         };
         self.queued_inputs.retain(|entry| entry.id != item.id);
         if self.composer.is_empty() {
-            self.composer.set_text(&item.text);
+            if !item.text.is_empty() {
+                self.composer.set_text(&item.text);
+            }
         } else if !item.text.is_empty() {
             let existing = self.composer.expanded_text();
             self.composer
                 .set_text(&format!("{}\n{existing}", item.text));
+        }
+        if !item.attachments.is_empty() {
+            let mut restored: Vec<AttachmentChip> = item
+                .attachments
+                .into_iter()
+                .map(|attachment| AttachmentChip {
+                    name: attachment.name.clone(),
+                    attachment,
+                })
+                .collect();
+            restored.append(&mut self.attachments);
+            self.attachments = restored;
         }
         self.vim.note_non_vim_edit(self.composer.editor_mut());
         self.status_hint = Some("restored queued input".to_string());

@@ -144,10 +144,20 @@ pub fn merge_commands(
     let local_names: Vec<String> = builtins
         .iter()
         .filter(|command| command.local)
-        .map(|command| command.name.to_ascii_lowercase())
+        .flat_map(|command| {
+            std::iter::once(command.name.to_ascii_lowercase()).chain(
+                command
+                    .aliases
+                    .iter()
+                    .map(|alias| alias.to_ascii_lowercase()),
+            )
+        })
         .collect();
     let mut merged = builtins;
     for mut command in server {
+        let collides_local_name = local_names
+            .iter()
+            .any(|local| local.eq_ignore_ascii_case(&command.name));
         if !command.overrides_local && !command.aliases.is_empty() {
             command.aliases.retain(|alias| {
                 !local_names
@@ -160,6 +170,9 @@ pub fn merge_commands(
                 !existing.name.eq_ignore_ascii_case(&command.name)
                     || (existing.local && !command.overrides_local)
             });
+            continue;
+        }
+        if collides_local_name && !command.overrides_local {
             continue;
         }
         match merged

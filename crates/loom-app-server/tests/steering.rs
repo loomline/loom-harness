@@ -190,14 +190,12 @@ async fn steer_targets_active_turn_and_follow_ups_queue_in_order() {
         })
         .map(|turn| (turn, String::new()))
         .collect();
-    assert_eq!(user_starts.len(), 4);
+    // Steers are no longer eagerly synthesized on submit; only the loop's
+    // consumed steer events emit MessageStart/MessageEnd(User).
+    assert_eq!(user_starts.len(), 3);
     assert_eq!(user_starts[0].0, first_turn);
-    assert_eq!(
-        user_starts[1].0, first_turn,
-        "accepted steer inputs synthesize a user message pair for the active turn"
-    );
-    assert_eq!(user_starts[2].0, second_turn);
-    assert_eq!(user_starts[3].0, third_turn);
+    assert_eq!(user_starts[1].0, second_turn);
+    assert_eq!(user_starts[2].0, third_turn);
 
     let user_texts: Vec<String> = events
         .iter()
@@ -211,10 +209,7 @@ async fn steer_targets_active_turn_and_follow_ups_queue_in_order() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        user_texts,
-        vec!["first", "steer me", "follow one", "follow two"]
-    );
+    assert_eq!(user_texts, vec!["first", "follow one", "follow two"]);
 
     let assistant_texts: Vec<String> = events
         .iter()
@@ -241,9 +236,9 @@ async fn steer_targets_active_turn_and_follow_ups_queue_in_order() {
         .call("session/load", json!({"session_id": session_id}))
         .await;
     assert_eq!(load["snapshot"]["status"], "idle");
-    // The synthesized steer message_end is covered by the snapshot seq, so the
-    // snapshot keeps it even though this scripted backend never stored it.
-    assert_eq!(load["snapshot"]["messages"].as_array().unwrap().len(), 7);
+    // Steers are no longer synthesized eagerly on submit, so only the 3 user
+    // prompts and 3 assistant messages are in the snapshot.
+    assert_eq!(load["snapshot"]["messages"].as_array().unwrap().len(), 6);
 }
 
 struct ClosingSteerSink {

@@ -404,3 +404,48 @@ fn palette_discovers_commands_by_canonical_name_and_surviving_aliases() {
     assert!(palette.matches()[0].local);
     assert!(palette.matches().iter().any(|cmd| cmd.name == "ns:help"));
 }
+
+#[test]
+fn merge_protects_local_builtin_aliases_from_non_overriding_server_commands() {
+    let mut alias_collider =
+        SlashCommand::server("ns:alerts", "Server alerts", CommandKind::Extension);
+    alias_collider.aliases = vec!["warnings".to_string(), "alerts".to_string()];
+
+    let name_collider = SlashCommand::server("warnings", "Server warnings", CommandKind::Extension);
+
+    let merged = merge_commands(builtin_commands(), vec![alias_collider, name_collider]);
+
+    let ns_alerts = merged
+        .iter()
+        .find(|cmd| cmd.name == "ns:alerts")
+        .expect("server command stays under canonical name");
+    assert!(
+        !ns_alerts
+            .aliases
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("warnings")),
+        "colliding builtin alias must be stripped when overrides_local is false"
+    );
+    assert!(
+        ns_alerts
+            .aliases
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("alerts")),
+        "non-colliding alias must be preserved"
+    );
+    assert!(
+        !merged.iter().any(|cmd| cmd.name == "warnings"),
+        "server command named after a local builtin alias must not shadow it"
+    );
+    let diagnostics = merged
+        .iter()
+        .find(|cmd| cmd.name == "diagnostics")
+        .expect("local diagnostics preserved");
+    assert!(diagnostics.local);
+    assert!(
+        diagnostics
+            .aliases
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("warnings"))
+    );
+}

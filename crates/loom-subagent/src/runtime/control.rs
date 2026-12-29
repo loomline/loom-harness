@@ -5,9 +5,9 @@ use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
 
-use loom_core::HookEvent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
+use loom_core::{AgentInput, HookEvent};
 
 use crate::contracts::{
     ChildNotificationSink, ChildPhase, ChildSessionLauncher, ChildSessionSpec, ChildState,
@@ -17,7 +17,7 @@ use crate::definition::SubagentDefinition;
 use crate::gate_hooks::{run_resume_gates_sync, run_spawn_gates};
 use crate::isolation::ChildJobGuard;
 use crate::messaging::ChildCapabilityProfile;
-use crate::runner::{ChildAgentRunner, SubagentProgress};
+use crate::runner::{ChildAgentRunner, SubagentProgress, is_agent_input_empty, split_agent_input};
 use crate::semaphore::acquire_cancellable;
 
 use super::background::{BackgroundRun, emit_background, run_background_attempt};
@@ -202,7 +202,13 @@ impl SubagentRuntime {
         let task_prompt = prompt.to_string();
         let spawned = std::panic::catch_unwind(AssertUnwindSafe(move || {
             spawner.spawn(Box::pin(async move {
-                run_background_attempt(run, task_prompt, cancel, BackgroundAttempt::Initial).await;
+                run_background_attempt(
+                    run,
+                    AgentInput::text(task_prompt),
+                    cancel,
+                    BackgroundAttempt::Initial,
+                )
+                .await;
             }));
         }));
         if spawned.is_err() {
@@ -327,8 +333,18 @@ impl SubagentRuntime {
         child_session_id: &str,
         text: &str,
     ) -> Result<SendInputOutcome, LoomError> {
+        self.send_agent_input_with_outcome(child_session_id, AgentInput::text(text))
+    }
+
+    /// Send a full [`AgentInput`] (text and media blocks) to a tracked child
+    /// and report how it was consumed.
+    pub fn send_agent_input_with_outcome(
+        &self,
+        child_session_id: &str,
+        input: AgentInput,
+    ) -> Result<SendInputOutcome, LoomError> {
         validate_limits(&self.inner.limits)?;
-        if text.trim().is_empty() {
+        if is_agent_input_empty(&input) {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
                 "child input must not be empty",
@@ -337,11 +353,13 @@ impl SubagentRuntime {
         if self.inner.shutdown.load(Ordering::SeqCst) {
             return Err(shutdown_error());
         }
-        let mut action = self.prepare_send_action(child_session_id, text)?;
+        let (text, _extra) = split_agent_input(&input);
+        let mut action = self.prepare_send_action(child_session_id, &text)?;
         if let SendAction::Steer(runner) = &action {
             let runner = runner.clone();
+            let input_for_steer = input.clone();
             let steered = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                runner.steer_child(child_session_id, text)
+                runner.steer_child_input(child_session_id, &input_for_steer)
             }));
             match steered {
                 Ok(Ok(true)) => return Ok(SendInputOutcome::Steered),
@@ -353,23 +371,23 @@ impl SubagentRuntime {
                     ));
                 }
                 Ok(Ok(false)) => {
-                    action = self.prepare_resend_action(child_session_id, text)?;
+                    action = self.prepare_resend_action(child_session_id, &input)?;
                 }
             }
         }
-        self.dispatch_send_action(child_session_id, text, action)
+        self.dispatch_send_action(child_session_id, input, action)
     }
 
     fn dispatch_send_action(
         &self,
         child_session_id: &str,
-        text: &str,
+        input: AgentInput,
         action: SendAction,
     ) -> Result<SendInputOutcome, LoomError> {
         match action {
             SendAction::QueuedPending => Ok(SendInputOutcome::Resumed),
             SendAction::WakeCallback(callback) => {
-                callback(child_session_id, text)?;
+                callback(child_session_id, &input)?;
                 Ok(SendInputOutcome::Resumed)
             }
             SendAction::Resume {
@@ -396,11 +414,9 @@ impl SubagentRuntime {
                     *setup,
                     None,
                 );
-                let task_text = text.to_string();
                 let spawned = std::panic::catch_unwind(AssertUnwindSafe(move || {
                     spawner.spawn(Box::pin(async move {
-                        run_background_attempt(run, task_text, cancel, BackgroundAttempt::Resume)
-                            .await;
+                        run_background_attempt(run, input, cancel, BackgroundAttempt::Resume).await;
                     }));
                 }));
                 if spawned.is_err() {
@@ -493,7 +509,7 @@ impl SubagentRuntime {
     fn prepare_resend_action(
         &self,
         child_session_id: &str,
-        text: &str,
+        input: &AgentInput,
     ) -> Result<SendAction, LoomError> {
         let resume_spec = {
             let children = self.inner.lock_children();
@@ -519,13 +535,14 @@ impl SubagentRuntime {
             }
         };
         if let Some(spec) = &resume_spec {
+            let (text, _extra) = split_agent_input(input);
             let (gate_hooks, gate_gen) = self.inner.gate_hooks_snapshot();
             run_resume_gates_sync(
                 &gate_hooks,
                 gate_gen,
                 child_session_id,
                 spec,
-                text,
+                &text,
                 &self.inner.shutdown_cancel,
             )?;
         }
@@ -549,7 +566,7 @@ impl SubagentRuntime {
             if self.inner.spawner.is_none() {
                 return Err(spawner_missing_error());
             }
-            child.pending_resumes.push_back(text.to_string());
+            child.pending_resumes.push_back(input.clone());
             return Ok(SendAction::QueuedPending);
         }
         if child.cancel.is_some() {
@@ -758,18 +775,29 @@ impl SubagentRuntime {
         child_session_id: &str,
         text: &str,
     ) -> Result<SendInputOutcome, LoomError> {
+        self.queue_agent_input_with_outcome(child_session_id, AgentInput::text(text))
+    }
+
+    /// Queue a full [`AgentInput`] (text and media blocks) for delivery at the
+    /// next safe boundary when a child is running, or resume/wake it
+    /// immediately when `Idle`, `Paused`, or error-terminal.
+    pub fn queue_agent_input_with_outcome(
+        &self,
+        child_session_id: &str,
+        input: AgentInput,
+    ) -> Result<SendInputOutcome, LoomError> {
         validate_limits(&self.inner.limits)?;
-        if text.trim().is_empty() {
+        if is_agent_input_empty(&input) {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
                 "child input must not be empty",
             ));
         }
-        let action = self.prepare_resend_action(child_session_id, text)?;
+        let action = self.prepare_resend_action(child_session_id, &input)?;
         if matches!(action, SendAction::QueuedPending) {
             return Ok(SendInputOutcome::Queued);
         }
-        self.dispatch_send_action(child_session_id, text, action)
+        self.dispatch_send_action(child_session_id, input, action)
     }
 
     /// Stop `child_session_id` and its descendants using [`StopMode::Kill`].

@@ -174,3 +174,61 @@ pub async fn build_input(line: &str, workspace: &Path, store: &dyn BlobStore) ->
         Err(error) => AgentInput::text(format!("error: {error}")),
     }
 }
+
+/// App-server attachment processor for `loom-coding-agent`.
+///
+/// Normalizes uploaded images (magic-byte sniffing, corrupt/spoof rejection,
+/// `<=2048px` downscaling, `<=5 MiB` re-encoding) via
+/// [`loom_tools::image::process_image_bytes`] and validates PDF headers while
+/// rejecting unsupported MIME types before blobs reach the store.
+#[derive(Debug, Clone, Default)]
+pub struct CodingAttachmentProcessor;
+
+impl CodingAttachmentProcessor {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl loom_app_server::AttachmentProcessor for CodingAttachmentProcessor {
+    fn process(
+        &self,
+        mime: &str,
+        bytes: Vec<u8>,
+    ) -> Result<loom_app_server::ProcessedAttachment, loom_protocol::jsonrpc::RpcError> {
+        use loom_protocol::jsonrpc::RpcError;
+
+        if bytes.is_empty() {
+            return Err(RpcError::attachment_error("attachment must not be empty"));
+        }
+        let normalized = mime.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp" => {
+                let processed = loom_tools::image::process_image_bytes(
+                    &bytes,
+                    None,
+                    &loom_tools::image::ImageProcessingConfig::default(),
+                )
+                .map_err(|err| RpcError::attachment_error(format!("invalid image: {err}")))?;
+                Ok(loom_app_server::ProcessedAttachment {
+                    mime: processed.media_type,
+                    bytes: processed.bytes,
+                })
+            }
+            "application/pdf" => {
+                if !bytes.starts_with(b"%PDF-") {
+                    return Err(RpcError::attachment_error(
+                        "attachment content does not match declared media type application/pdf",
+                    ));
+                }
+                Ok(loom_app_server::ProcessedAttachment {
+                    mime: normalized,
+                    bytes,
+                })
+            }
+            _ => Err(RpcError::attachment_error(format!(
+                "unsupported attachment media type: {mime}"
+            ))),
+        }
+    }
+}

@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LoomError;
-use crate::permission::{ApprovalReason, GrantScope};
+use crate::permission::{ApprovalMode, ApprovalReason, GrantScope};
 use crate::tool::ToolAnnotations;
 
 fn annotations_are_empty(annotations: &ToolAnnotations) -> bool {
@@ -80,6 +80,14 @@ pub struct PendingInteraction {
     pub argument_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<ApprovalReason>,
+    #[serde(default, skip_serializing_if = "ApprovalMode::is_standard")]
+    pub approval_mode: ApprovalMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always_allow_unavailable_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_scope_label: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggestions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -101,6 +109,10 @@ impl PendingInteraction {
             attempt: None,
             argument_digest: None,
             reason: None,
+            approval_mode: ApprovalMode::Standard,
+            always_allow_unavailable_reason: None,
+            execution_scope: None,
+            execution_scope_label: None,
             suggestions: Vec::new(),
             scope_options: Vec::new(),
             remaining_timeout_ms: None,
@@ -141,6 +153,22 @@ impl PendingInteraction {
 
     pub fn with_reason(mut self, reason: ApprovalReason) -> Self {
         self.reason = Some(reason);
+        self
+    }
+
+    pub fn with_approval_mode(mut self, approval_mode: ApprovalMode) -> Self {
+        self.approval_mode = approval_mode;
+        self
+    }
+
+    pub fn with_always_allow_unavailable_reason(mut self, reason: impl Into<String>) -> Self {
+        self.always_allow_unavailable_reason = Some(reason.into());
+        self
+    }
+
+    pub fn with_execution_scope(mut self, scope: Option<String>, label: Option<String>) -> Self {
+        self.execution_scope = scope;
+        self.execution_scope_label = label;
         self
     }
 

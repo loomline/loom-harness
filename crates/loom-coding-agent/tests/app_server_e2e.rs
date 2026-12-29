@@ -465,7 +465,7 @@ async fn attachment_prompt_resolves_artifact_for_vision_model_and_reads_back() {
     );
     client.initialize().await;
     let session_id = create_session(&mut client).await;
-    let bytes: &[u8] = b"\x89PNG tiny image bytes";
+    let bytes: &[u8] = b"\x89PNG\r\n\x1a\ntiny image bytes";
     let committed = upload(
         &mut client,
         &session_id,

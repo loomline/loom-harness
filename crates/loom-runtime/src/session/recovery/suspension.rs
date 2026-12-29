@@ -573,7 +573,7 @@ impl RuntimeSession {
                     )
                     .with_retryable(false));
                 }
-                PermissionDecision::Ask { reason } if is_unbrokered_ask => {
+                PermissionDecision::Ask { reason, .. } if is_unbrokered_ask => {
                     return Err(LoomError::new(
                         ErrorKind::Permission,
                         format!(

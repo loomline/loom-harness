@@ -1,6 +1,8 @@
+mod handles;
 mod input_queue;
 mod snapshot;
 mod state;
+mod ui_prompts;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::Path;
@@ -46,12 +48,32 @@ pub(crate) use state::{
 };
 use state::{event_context, trim_journal};
 
-/// Process-global epoch source; every newly registered session runtime gets a
-/// unique epoch so clients can detect a restarted server (and reset journals).
-static NEXT_LOG_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Process-global epoch source; lazily seeded from wall-clock nanoseconds
+/// (clamped to a non-zero 52-bit safe integer) so restarting a server without
+/// a durable journal never collides on `log_epoch = 1`.
+static NEXT_LOG_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn next_log_epoch() -> u64 {
-    NEXT_LOG_EPOCH.fetch_add(1, Ordering::SeqCst)
+    loop {
+        let current = NEXT_LOG_EPOCH.load(Ordering::SeqCst);
+        if current == 0 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            let seed = (nanos % (1u64 << 52)).max(1);
+            if NEXT_LOG_EPOCH
+                .compare_exchange(0, seed, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return seed;
+            }
+            continue;
+        }
+        return NEXT_LOG_EPOCH
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+    }
 }
 
 pub(crate) fn now_unix_ms() -> u64 {
@@ -119,6 +141,12 @@ pub struct RuntimeShared {
     child_subsessions: std::sync::RwLock<Vec<SubsessionDescriptor>>,
     /// Optional lock-free model switch handle exposed by the backend.
     model_switch_handle: std::sync::RwLock<Option<Arc<dyn ModelSwitchHandle>>>,
+    /// Optional lock-free mid-turn permission mode switch handle exposed by the backend.
+    permission_mode_switch_handle:
+        std::sync::RwLock<Option<Arc<dyn crate::permission_control::PermissionModeSwitchHandle>>>,
+    /// Serializes concurrent `session/set_permission_mode` handle calls with
+    /// `SessionInfo` / `StateChanged` publication.
+    pub(crate) permission_mode_switch_lock: tokio::sync::Mutex<()>,
     /// Optional lock-free command completion handle exposed by the backend.
     command_completer: std::sync::RwLock<Option<Arc<dyn crate::backend::CommandCompleter>>>,
     /// Optional lock-free parent-hosted subsession control handle.
@@ -300,6 +328,7 @@ impl RuntimeShared {
                 compacting: false,
                 compact_cancel: None,
                 command_cancel: None,
+                branch_op_cancel: None,
                 commands: None,
                 resource_diagnostics: None,
                 extensions: None,
@@ -330,6 +359,8 @@ impl RuntimeShared {
             subsession: std::sync::RwLock::new(None),
             child_subsessions: std::sync::RwLock::new(Vec::new()),
             model_switch_handle: std::sync::RwLock::new(None),
+            permission_mode_switch_handle: std::sync::RwLock::new(None),
+            permission_mode_switch_lock: tokio::sync::Mutex::new(()),
             command_completer: std::sync::RwLock::new(None),
             subsession_control: std::sync::RwLock::new(None),
             task_control: std::sync::RwLock::new(None),
@@ -780,34 +811,6 @@ impl RuntimeShared {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = descriptors;
     }
 
-    pub fn model_switch_handle(&self) -> Option<Arc<dyn ModelSwitchHandle>> {
-        self.model_switch_handle
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    pub fn set_model_switch_handle(&self, handle: Option<Arc<dyn ModelSwitchHandle>>) {
-        *self
-            .model_switch_handle
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
-    }
-
-    pub fn command_completer(&self) -> Option<Arc<dyn crate::backend::CommandCompleter>> {
-        self.command_completer
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    pub fn set_command_completer(&self, handle: Option<Arc<dyn crate::backend::CommandCompleter>>) {
-        *self
-            .command_completer
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
-    }
-
     pub fn subsession_control(&self) -> Option<Arc<dyn crate::backend::SubsessionControl>> {
         self.subsession_control
             .read()
@@ -959,174 +962,6 @@ impl RuntimeShared {
             .extension_content_drainer
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = drainer;
-    }
-
-    pub async fn has_interaction_waiter(&self, interaction_id: &str) -> bool {
-        let state = self.state.lock().await;
-        state.waiters.contains_key(interaction_id)
-            || state.input_waiters.contains_key(interaction_id)
-    }
-
-    pub fn pending_ui_prompt_count(&self) -> usize {
-        self.pending_ui_prompt_ids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
-    }
-
-    pub fn seed_pending_ui_prompts(&self, ids: impl IntoIterator<Item = String>) {
-        let mut set = self
-            .pending_ui_prompt_ids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for id in ids {
-            set.insert(id);
-        }
-    }
-
-    async fn register_ui_prompt_locked(&self, state: &mut RuntimeState, id: String) {
-        let next_count = {
-            let mut set = self
-                .pending_ui_prompt_ids
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if set.insert(id) {
-                Some(set.len())
-            } else {
-                None
-            }
-        };
-        if let Some(active_count) = next_count {
-            self.emit_raw_locked(
-                state,
-                SessionEvent::UiPromptStateChanged {
-                    active_count,
-                    depth: active_count,
-                    waiting_for_input: active_count > 0,
-                },
-                false,
-            )
-            .await;
-        }
-    }
-
-    async fn unregister_ui_prompt_locked(&self, state: &mut RuntimeState, id: &str) {
-        let next_count = {
-            let mut set = self
-                .pending_ui_prompt_ids
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if set.remove(id) {
-                Some(set.len())
-            } else {
-                None
-            }
-        };
-        if let Some(active_count) = next_count {
-            self.emit_raw_locked(
-                state,
-                SessionEvent::UiPromptStateChanged {
-                    active_count,
-                    depth: active_count,
-                    waiting_for_input: active_count > 0,
-                },
-                false,
-            )
-            .await;
-        }
-    }
-
-    pub async fn open_ui_prompt(&self, id: String) -> bool {
-        if self.is_deleted() || self.is_deleting() || self.is_unsubscribed() {
-            return false;
-        }
-        let mut state = self.state.lock().await;
-        if self.is_deleted() || self.is_deleting() || self.is_unsubscribed() {
-            return false;
-        }
-        self.register_ui_prompt_locked(&mut state, id).await;
-        true
-    }
-
-    pub async fn close_ui_prompt(&self, id: &str) {
-        if self.is_deleted() || self.is_unsubscribed() {
-            return;
-        }
-        let mut state = self.state.lock().await;
-        if self.is_deleted() || self.is_unsubscribed() {
-            return;
-        }
-        self.unregister_ui_prompt_locked(&mut state, id).await;
-    }
-
-    /// Synchronously removes a tracked UI prompt ID without emitting an async
-    /// event. Used by cancellation `Drop` guards to prevent orphaned entries
-    /// when a `show` future is dropped mid-await.
-    pub fn unregister_ui_prompt_sync(&self, id: &str) -> Option<usize> {
-        let mut set = self
-            .pending_ui_prompt_ids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if set.remove(id) {
-            Some(set.len())
-        } else {
-            None
-        }
-    }
-
-    /// Reconciles tracked `interaction:*` UI prompt IDs against the persisted
-    /// session store and live in-memory waiters, removing stale entries (for
-    /// example cold-loaded suspensions abandoned at turn start) and emitting
-    /// `UiPromptStateChanged` when the active count drops.
-    pub async fn reconcile_interaction_ui_prompts(&self) {
-        if self.is_deleted() || self.is_unsubscribed() {
-            return;
-        }
-        let Ok(session) = self.store.load(&self.session_id) else {
-            return;
-        };
-        let mut live_ids: BTreeSet<String> = BTreeSet::new();
-        if let Ok(ephemeral) = loom_session::pending_ephemeral_interactions(&session) {
-            for interaction in ephemeral {
-                live_ids.insert(format!("interaction:{}", interaction.id));
-            }
-        }
-        if let Ok(suspensions) = loom_session::pending_suspensions(&session) {
-            for (_, req) in suspensions {
-                live_ids.insert(format!("interaction:{}", req.interaction_id()));
-            }
-        }
-        let mut state = self.state.lock().await;
-        if self.is_deleted() || self.is_unsubscribed() {
-            return;
-        }
-        for id in state.waiters.keys() {
-            live_ids.insert(format!("interaction:{id}"));
-        }
-        for id in state.input_waiters.keys() {
-            live_ids.insert(format!("interaction:{id}"));
-        }
-        let next_count = {
-            let mut set = self
-                .pending_ui_prompt_ids
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let before = set.len();
-            set.retain(|id| !id.starts_with("interaction:") || live_ids.contains(id));
-            (set.len() != before).then_some(set.len())
-        };
-        if let Some(active_count) = next_count {
-            self.emit_raw_locked(
-                &mut state,
-                SessionEvent::UiPromptStateChanged {
-                    active_count,
-                    depth: active_count,
-                    waiting_for_input: active_count > 0,
-                },
-                false,
-            )
-            .await;
-        }
     }
 
     /// Refreshes cached subsession/lifecycle metadata from a locked backend.

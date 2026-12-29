@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use loom_core::{PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest};
+use loom_core::{
+    ApprovalMode, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::command_rules::{
-    all_subcommands_match, command_matches_for_allow, command_matches_for_restrict,
-    has_compound_syntax,
+    all_subcommands_match_or_readonly, command_matches_for_allow_with_env,
+    command_matches_for_restrict, has_compound_syntax,
 };
 use crate::danger::{
     annotated_command, annotated_workdir, dangerous_command_reason_for_with_workdir,
@@ -15,6 +17,7 @@ use crate::path_match::{
     is_outside_workspace, is_protected_path, is_target_symlink, normalize_workdir_path,
     normalize_workdir_pattern, path_matches_rule, strip_leading_escaped_dot_slash,
 };
+use crate::readonly_shell::ReadOnlyShellPolicy;
 
 /// Authority source of a [`PermissionRule`].
 ///
@@ -142,6 +145,15 @@ impl PermissionRule {
         request: &PermissionRequest,
         workspace_root: Option<&Path>,
     ) -> bool {
+        self.matches_in_workspace_with_env(request, workspace_root, &[])
+    }
+
+    pub(crate) fn matches_in_workspace_with_env(
+        &self,
+        request: &PermissionRequest,
+        workspace_root: Option<&Path>,
+        extra_safe_env: &[String],
+    ) -> bool {
         let is_allow = matches!(self.decision, PermissionDecision::Allow);
         if !self.matches_non_command(request, workspace_root, is_allow) {
             return false;
@@ -154,7 +166,7 @@ impl PermissionRule {
                 return false;
             };
             if is_allow {
-                if !command_matches_for_allow(pattern, command) {
+                if !command_matches_for_allow_with_env(pattern, command, extra_safe_env) {
                     return false;
                 }
             } else if !command_matches_for_restrict(pattern, command) {
@@ -212,6 +224,7 @@ pub struct PolicyEngine {
     rules: Vec<PermissionRule>,
     workspace_root: Option<PathBuf>,
     protected_paths: Vec<String>,
+    readonly_shell: Option<ReadOnlyShellPolicy>,
 }
 
 impl PolicyEngine {
@@ -221,6 +234,7 @@ impl PolicyEngine {
             rules: Vec::new(),
             workspace_root: None,
             protected_paths: Vec::new(),
+            readonly_shell: None,
         }
     }
 
@@ -230,6 +244,7 @@ impl PolicyEngine {
             rules,
             workspace_root: None,
             protected_paths: Vec::new(),
+            readonly_shell: None,
         }
     }
 
@@ -249,6 +264,23 @@ impl PolicyEngine {
     ) -> Self {
         self.protected_paths = paths.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// Enable the opt-in fail-closed read-only shell classifier. Disabled by
+    /// default in [`PolicyEngine::new`] and [`PolicyEngine::with_rules`].
+    pub fn with_readonly_shell_classifier(mut self, policy: ReadOnlyShellPolicy) -> Self {
+        self.readonly_shell = Some(policy);
+        self
+    }
+
+    /// Disable the read-only shell classifier on this engine.
+    pub fn without_readonly_shell_classifier(mut self) -> Self {
+        self.readonly_shell = None;
+        self
+    }
+
+    pub fn readonly_shell_classifier(&self) -> Option<&ReadOnlyShellPolicy> {
+        self.readonly_shell.as_ref()
     }
 
     pub fn protected_paths(&self) -> &[String] {
@@ -286,6 +318,7 @@ fn fallback_for(
     mode: &PermissionMode,
     request: &PermissionRequest,
     workspace_root: Option<&Path>,
+    readonly_shell: Option<&ReadOnlyShellPolicy>,
 ) -> PermissionDecision {
     let mode_name = mode.as_str();
     if mode_name == PermissionMode::BYPASS {
@@ -297,22 +330,34 @@ fn fallback_for(
         request.annotations.workdir_arg.as_deref(),
         workspace_root,
     ) {
-        return PermissionDecision::ask(format!("dangerous command: {reason}"));
+        return PermissionDecision::ask_user_once(format!("dangerous command: {reason}"));
     }
     if request.is_read_only || request.annotations.read_only_hint {
         return PermissionDecision::allow();
     }
-    let ask_reason = format!("tool `{}` requires approval", request.tool_name);
+    let is_readonly_shell = readonly_shell
+        .is_some_and(|classifier| classifier.is_request_read_only(request, workspace_root));
     if mode_name == PermissionMode::DONT_ASK {
         return PermissionDecision::deny(format!(
             "tool `{}` requires approval (dont-ask mode)",
             request.tool_name
         ));
     }
+    if is_readonly_shell
+        && matches!(
+            mode_name,
+            PermissionMode::DEFAULT | PermissionMode::ACCEPT_EDITS | PermissionMode::GUARDED
+        )
+    {
+        return PermissionDecision::allow();
+    }
+    if mode_name == PermissionMode::GUARDED {
+        return PermissionDecision::allow();
+    }
     if mode_name == PermissionMode::ACCEPT_EDITS && request.annotations.file_edit_hint {
         return PermissionDecision::allow();
     }
-    PermissionDecision::ask(ask_reason)
+    PermissionDecision::ask(format!("tool `{}` requires approval", request.tool_name))
 }
 
 fn apply_mode(
@@ -321,10 +366,20 @@ fn apply_mode(
     widen_ask: bool,
 ) -> PermissionDecision {
     match decision {
-        PermissionDecision::Ask { reason } => match mode.as_str() {
+        PermissionDecision::Ask {
+            reason,
+            approval_mode,
+            execution_scope,
+            execution_scope_label,
+        } => match mode.as_str() {
             PermissionMode::BYPASS if widen_ask => PermissionDecision::allow(),
             PermissionMode::DONT_ASK => PermissionDecision::deny(reason),
-            _ => PermissionDecision::ask(reason),
+            _ => PermissionDecision::Ask {
+                reason,
+                approval_mode,
+                execution_scope,
+                execution_scope_label,
+            },
         },
         other => other,
     }
@@ -347,10 +402,36 @@ fn request_path_arg(request: &PermissionRequest) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Evaluate a rule list and mode fallback using `deny > ask > allow` precedence
-/// across all sources. `widen_ask` is true for live engine evaluation (bypass
-/// turns an explicit `Ask` into `Allow`) and false for snapshots used as parent
-/// policies, where an ask must never widen.
+fn escalate_to_ask(
+    decision: PermissionDecision,
+    reason: String,
+    approval_mode: ApprovalMode,
+) -> PermissionDecision {
+    match decision {
+        PermissionDecision::Allow => PermissionDecision::ask_with_mode(reason, approval_mode),
+        PermissionDecision::Ask {
+            reason: existing_reason,
+            approval_mode: existing_mode,
+            execution_scope,
+            execution_scope_label,
+        } if approval_mode == ApprovalMode::UserOnce && existing_mode != ApprovalMode::UserOnce => {
+            PermissionDecision::Ask {
+                reason: existing_reason,
+                approval_mode: ApprovalMode::UserOnce,
+                execution_scope,
+                execution_scope_label,
+            }
+        }
+        other => other,
+    }
+}
+
+/// Evaluate a rule list and mode fallback using strict precedence:
+/// `Deny > (protected/symlink/outside-workspace/dangerous) > Ask > Allow > mode fallback`.
+///
+/// `widen_ask` is true for live engine evaluation (bypass turns an explicit
+/// `Ask` into `Allow`) and false for snapshots used as parent policies, where
+/// an ask must never widen.
 pub(crate) fn evaluate_policy(
     mode: &PermissionMode,
     rules: &[PermissionRule],
@@ -358,11 +439,15 @@ pub(crate) fn evaluate_policy(
     widen_ask: bool,
     workspace_root: Option<&Path>,
     protected_paths: &[String],
+    readonly_shell: Option<&ReadOnlyShellPolicy>,
 ) -> PermissionDecision {
     let mut best_deny: Option<&PermissionRule> = None;
     let mut best_ask: Option<&PermissionRule> = None;
     let mut best_allow: Option<&PermissionRule> = None;
     let mut compound_allow_candidates: Vec<&PermissionRule> = Vec::new();
+    let extra_safe_env = readonly_shell
+        .map(|classifier| classifier.extra_safe_env_vars.as_slice())
+        .unwrap_or(&[]);
     let command = annotated_command(
         &request.arguments,
         request.annotations.shell_command_arg.as_deref(),
@@ -374,17 +459,17 @@ pub(crate) fn evaluate_policy(
             PermissionDecision::Deny { .. }
             | PermissionDecision::UserRejected { .. }
             | PermissionDecision::TimedOut { .. } => {
-                if rule.matches_in_workspace(request, workspace_root) {
+                if rule.matches_in_workspace_with_env(request, workspace_root, extra_safe_env) {
                     pick_higher(&mut best_deny, rule);
                 }
             }
             PermissionDecision::Ask { .. } => {
-                if rule.matches_in_workspace(request, workspace_root) {
+                if rule.matches_in_workspace_with_env(request, workspace_root, extra_safe_env) {
                     pick_higher(&mut best_ask, rule);
                 }
             }
             PermissionDecision::Allow => {
-                if rule.matches_in_workspace(request, workspace_root) {
+                if rule.matches_in_workspace_with_env(request, workspace_root, extra_safe_env) {
                     pick_higher(&mut best_allow, rule);
                 } else if is_compound
                     && rule.command.is_some()
@@ -396,13 +481,20 @@ pub(crate) fn evaluate_policy(
         }
     }
 
-    // Any matching Deny wins unconditionally, even in bypass mode.
+    // Any matching Deny wins unconditionally, even in guarded and bypass modes.
     if let Some(deny) = best_deny {
         return deny.decision.clone();
     }
 
     // Compound commands may be allowed only if every subcommand matches at
-    // least one applicable Allow rule.
+    // least one applicable Allow rule (or is proven read-only when the opt-in
+    // classifier is enabled for this mode).
+    let readonly_for_compound = readonly_shell.filter(|_| {
+        matches!(
+            mode.as_str(),
+            PermissionMode::DEFAULT | PermissionMode::ACCEPT_EDITS | PermissionMode::GUARDED
+        )
+    });
     if best_allow.is_none()
         && let Some(cmd) = command
         && is_compound
@@ -412,7 +504,13 @@ pub(crate) fn evaluate_policy(
             .iter()
             .filter_map(|r| r.command.as_deref())
             .collect();
-        if all_subcommands_match(cmd, &patterns) {
+        if all_subcommands_match_or_readonly(
+            cmd,
+            &patterns,
+            readonly_for_compound,
+            workspace_root,
+            extra_safe_env,
+        ) {
             for candidate in compound_allow_candidates {
                 pick_higher(&mut best_allow, candidate);
             }
@@ -422,15 +520,21 @@ pub(crate) fn evaluate_policy(
     let matched_rule = best_ask.or(best_allow);
     let decision = matched_rule
         .map(|rule| rule.decision.clone())
-        .unwrap_or_else(|| fallback_for(mode, request, workspace_root));
+        .unwrap_or_else(|| fallback_for(mode, request, workspace_root, readonly_shell));
 
     let is_bypass = mode.as_str() == PermissionMode::BYPASS;
+    let is_guarded = mode.as_str() == PermissionMode::GUARDED;
     let is_mutating = !request.is_read_only && !request.annotations.read_only_hint;
     let matched_managed_allow =
         best_ask.is_none() && best_allow.is_some_and(|rule| rule.source == RuleSource::Managed);
+    let boundary_mode = if is_guarded {
+        ApprovalMode::UserOnce
+    } else {
+        ApprovalMode::Standard
+    };
 
     // A broad allow rule must not wave through a dangerous command: the
-    // heuristic escalates any remaining Allow unless a rule explicitly denies.
+    // heuristic escalates to UserOnce Ask unless a rule explicitly denies.
     // Bypass mode deliberately skips the heuristic.
     let decision = if !is_bypass
         && let Some(reason) = dangerous_command_reason_for_with_workdir(
@@ -439,36 +543,34 @@ pub(crate) fn evaluate_policy(
             request.annotations.workdir_arg.as_deref(),
             workspace_root,
         ) {
-        match decision {
-            PermissionDecision::Allow => {
-                PermissionDecision::ask(format!("dangerous command: {reason}"))
-            }
-            other => other,
-        }
+        escalate_to_ask(
+            decision,
+            format!("dangerous command: {reason}"),
+            ApprovalMode::UserOnce,
+        )
     } else {
         decision
     };
 
     // Protected authority-bearing paths and mutating calls targeting symlinks
-    // directly escalate to Ask unless a Managed allow rule or bypass applies.
+    // escalate to Ask (UserOnce in guarded mode) unless a Managed allow rule
+    // or bypass applies.
     let decision = if !is_bypass
         && is_mutating
         && let Some(raw_path) = request_path_arg(request)
     {
         if !matched_managed_allow && is_protected_path(raw_path, workspace_root, protected_paths) {
-            match decision {
-                PermissionDecision::Allow => PermissionDecision::ask(format!(
-                    "protected path `{raw_path}` requires approval"
-                )),
-                other => other,
-            }
+            escalate_to_ask(
+                decision,
+                format!("protected path `{raw_path}` requires approval"),
+                boundary_mode,
+            )
         } else if is_target_symlink(raw_path, workspace_root) {
-            match decision {
-                PermissionDecision::Allow => {
-                    PermissionDecision::ask(format!("target path `{raw_path}` is a symlink"))
-                }
-                other => other,
-            }
+            escalate_to_ask(
+                decision,
+                format!("target path `{raw_path}` is a symlink"),
+                boundary_mode,
+            )
         } else {
             decision
         }
@@ -477,24 +579,24 @@ pub(crate) fn evaluate_policy(
     };
 
     // In non-bypass modes, a path escaping `workspace_root` escalates Allow
-    // to Ask unless an Allow rule explicitly matched an outside absolute path.
+    // to Ask (UserOnce in guarded mode).
     let decision = if !is_bypass
         && let Some(ws_root) = workspace_root
         && let Some(raw_path) = request_path_arg(request)
         && is_outside_workspace(raw_path, ws_root)
     {
-        match decision {
-            PermissionDecision::Allow => {
-                PermissionDecision::ask(format!("path `{raw_path}` is outside workspace root"))
-            }
-            other => other,
-        }
+        escalate_to_ask(
+            decision,
+            format!("path `{raw_path}` is outside workspace root"),
+            boundary_mode,
+        )
     } else {
         decision
     };
 
-    // In non-bypass modes, a workdir outside `workspace_root` escalates an
-    // Allow to Ask unless the matching allow rule explicitly scoped `workdir`.
+    // In non-bypass modes, a workdir outside `workspace_root` escalates to Ask
+    // (UserOnce in guarded mode) unless the matching rule explicitly scoped
+    // `workdir`.
     let decision = if !is_bypass
         && let Some(ws_root) = workspace_root
         && let Some(raw_workdir) = annotated_workdir(
@@ -502,14 +604,13 @@ pub(crate) fn evaluate_policy(
             request.annotations.workdir_arg.as_deref(),
         )
         && is_outside_workspace(raw_workdir, ws_root)
-        && matched_rule.is_none_or(|rule| rule.workdir.is_none())
+        && (is_guarded || matched_rule.is_none_or(|rule| rule.workdir.is_none()))
     {
-        match decision {
-            PermissionDecision::Allow => PermissionDecision::ask(format!(
-                "working directory `{raw_workdir}` is outside workspace root"
-            )),
-            other => other,
-        }
+        escalate_to_ask(
+            decision,
+            format!("working directory `{raw_workdir}` is outside workspace root"),
+            boundary_mode,
+        )
     } else {
         decision
     };
@@ -526,6 +627,7 @@ impl PermissionPolicy for PolicyEngine {
             true,
             self.workspace_root.as_deref(),
             &self.protected_paths,
+            self.readonly_shell.as_ref(),
         )
     }
 }

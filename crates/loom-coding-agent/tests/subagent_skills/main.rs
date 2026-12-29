@@ -144,6 +144,7 @@ pub(crate) fn resume_spec(
         max_turns: 4,
         timeout_ms: None,
         context_manifest: None,
+        extra_content: Vec::new(),
     }
 }
 

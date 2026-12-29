@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use loom_core::{ErrorKind, LoomError};
+use loom_core::{AgentInput, ErrorKind, LoomError};
 use loom_session::{EntryKind, SubagentNotificationKind};
 use loom_subagent::{
     BackgroundHandle, ChildSessionMode, ChildSessionSpec, ParentChildRecord, SendInputOutcome,
-    SubAgentEvent, SubAgentEventSink, SubagentProgress,
+    SubAgentEvent, SubAgentEventSink, SubagentProgress, is_agent_input_empty, split_agent_input,
 };
 
 use super::notifications::{notification_sink, notifications_for_context};
@@ -190,7 +190,25 @@ impl SubagentHost {
         text: &str,
         steer: bool,
     ) -> Result<SendInputOutcome, LoomError> {
-        if text.trim().is_empty() {
+        self.send_agent_input_with_steer(
+            caller_session_id,
+            child_session_id,
+            AgentInput::text(text),
+            steer,
+        )
+    }
+
+    /// Queue or steer a full [`AgentInput`] (text and validated media blocks)
+    /// into a child session owned by `caller_session_id`, cold-resuming
+    /// persisted finished children.
+    pub(crate) fn send_agent_input_with_steer(
+        &self,
+        caller_session_id: &str,
+        child_session_id: &str,
+        input: AgentInput,
+        steer: bool,
+    ) -> Result<SendInputOutcome, LoomError> {
+        if is_agent_input_empty(&input) {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
                 "child input must not be empty",
@@ -203,7 +221,8 @@ impl SubagentHost {
             && let Some(meta) = child_metadata(&caller_session)
             && meta.parent_session_id.as_deref() == Some(child_session_id)
         {
-            self.report_to_parent(caller_session_id, text)?;
+            let (text, _extra) = split_agent_input(&input);
+            self.report_to_parent(caller_session_id, &text)?;
             return Ok(SendInputOutcome::Queued);
         }
         // Authorized peer messaging within the same session tree (enforces
@@ -217,9 +236,9 @@ impl SubagentHost {
         {
             let runtime = self.runtime();
             return if steer {
-                runtime.send_input_with_outcome(child_session_id, text)
+                runtime.send_agent_input_with_outcome(child_session_id, input)
             } else {
-                runtime.queue_input_with_outcome(child_session_id, text)
+                runtime.queue_agent_input_with_outcome(child_session_id, input)
             };
         }
         // Validate ownership through the shared store before resolving caller
@@ -231,7 +250,7 @@ impl SubagentHost {
         } else {
             self.context_for(caller_session_id)?
         };
-        self.send_input_with_context(&context, caller_session_id, child_session_id, text, steer)
+        self.send_input_with_context(&context, caller_session_id, child_session_id, input, steer)
     }
 
     fn send_message_with_context(
@@ -246,7 +265,7 @@ impl SubagentHost {
             context,
             caller_session_id,
             child_session_id,
-            text,
+            AgentInput::text(text),
             steer,
         )? {
             SendInputOutcome::Queued | SendInputOutcome::Steered => Ok(SendMessageOutcome::Sent),
@@ -259,10 +278,10 @@ impl SubagentHost {
         context: &SubagentContext,
         caller_session_id: &str,
         child_session_id: &str,
-        text: &str,
+        input: AgentInput,
         steer: bool,
     ) -> Result<SendInputOutcome, LoomError> {
-        if text.trim().is_empty() {
+        if is_agent_input_empty(&input) {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
                 "child input must not be empty",
@@ -276,9 +295,9 @@ impl SubagentHost {
             self.cold_resume(context, link, caller_session_id, child_session_id)?;
         }
         if steer {
-            runtime.send_input_with_outcome(child_session_id, text)
+            runtime.send_agent_input_with_outcome(child_session_id, input)
         } else {
-            runtime.queue_input_with_outcome(child_session_id, text)
+            runtime.queue_agent_input_with_outcome(child_session_id, input)
         }
     }
 

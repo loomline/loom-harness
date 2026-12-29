@@ -327,6 +327,15 @@ impl RuntimeSession {
                 .map(|controller| (Arc::clone(controller), self.session_id.clone())),
         );
         self.apply_runtime_model_selection().await?;
+        if matches!(mode, TurnMode::Prompt) {
+            let limits = crate::media::media_limits_for_provider(&self.config, &self.resolved);
+            crate::media::preflight_validate_input_media(
+                &input,
+                self.services.blob_store().as_ref(),
+                limits,
+            )
+            .await?;
+        }
         self.refresh_extension_scope();
         #[cfg(feature = "mcp")]
         {

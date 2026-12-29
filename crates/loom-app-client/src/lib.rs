@@ -97,9 +97,9 @@ pub use loom_protocol::ui_descriptors::{
 pub use loom_protocol::{DEFAULT_MAX_FRAME_BYTES, RpcError, error_codes, methods};
 
 pub use loom_core::{
-    AgentEndReason, ApprovalReason, ArtifactRef, CommitSeq, CompactionOutcome, CompactionTrigger,
-    ContentBlock, ContextTrust, ErrorKind, ExecutionFrame, ExecutionRef, GrantScope,
-    InteractionKind, InteractionResolution, LoomError, MediaKind, MediaSource, Message,
+    AgentEndReason, ApprovalMode, ApprovalReason, ArtifactRef, CommitSeq, CompactionOutcome,
+    CompactionTrigger, ContentBlock, ContextTrust, ErrorKind, ExecutionFrame, ExecutionRef,
+    GrantScope, InteractionKind, InteractionResolution, LoomError, MediaKind, MediaSource, Message,
     MessageProvenance, OperationKind, PendingInteraction, PermissionMode, RetryOutcome, Role,
     StopReason, ToolResult, Usage, UserInputQuestion,
 };

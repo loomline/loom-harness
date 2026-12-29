@@ -406,6 +406,8 @@ pub struct RuntimeState {
     pub compact_cancel: Option<CancellationToken>,
     /// Cancellation token for the in-flight `command/run`, if any.
     pub command_cancel: Option<CancellationToken>,
+    /// Cancellation token for an in-flight `session/fork` or `session/switch_leaf`.
+    pub branch_op_cancel: Option<CancellationToken>,
     pub commands: Option<Result<Vec<CommandInfo>, LoomError>>,
     pub resource_diagnostics: Option<Vec<ResourceDiagnosticInfo>>,
     pub extensions: Option<Result<(u64, Vec<ExtensionInfo>), LoomError>>,

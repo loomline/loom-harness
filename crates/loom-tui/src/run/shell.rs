@@ -14,6 +14,7 @@ use crate::app::{AppState, Effect, OpenedSession, TabBarState, TabSummary};
 use crate::mouse::MouseSettings;
 use crate::notify::NotificationSettings;
 
+use super::pending_open::{PendingOpenBuffers, PendingOpenNotification};
 use super::reconnect::{ReconnectBackoff, Reconnector};
 use super::tab_sync::EventBuffer;
 use super::{RunOptions, apply_run_options};
@@ -104,6 +105,7 @@ pub(crate) struct Shell {
     pub active: usize,
     next_tab_id: u64,
     detach_watchers: BTreeMap<(String, String), DetachWatcher>,
+    pending_open_buffers: PendingOpenBuffers,
 }
 
 impl Shell {
@@ -115,9 +117,27 @@ impl Shell {
             active: 0,
             next_tab_id,
             detach_watchers: BTreeMap::new(),
+            pending_open_buffers: PendingOpenBuffers::default(),
         };
         shell.sync_active_flags();
         shell
+    }
+
+    pub(crate) fn register_pending_open(&mut self, connection_id: &str, session_id: &str) {
+        self.pending_open_buffers
+            .register(connection_id, session_id);
+    }
+
+    pub(crate) fn take_pending_open(
+        &mut self,
+        connection_id: &str,
+        session_id: &str,
+    ) -> Vec<PendingOpenNotification> {
+        self.pending_open_buffers.take(connection_id, session_id)
+    }
+
+    pub(crate) fn release_pending_open(&mut self, connection_id: &str, session_id: &str) {
+        self.pending_open_buffers.release(connection_id, session_id);
     }
 
     pub(crate) fn next_tab_id(&mut self) -> u64 {
@@ -658,6 +678,9 @@ impl Shell {
                 .buffered_events
                 .push_session(params.clone());
         }
+        let _ = self
+            .pending_open_buffers
+            .buffer_session(connection_id, &params);
     }
 
     fn route_extension_ui_show(
@@ -667,6 +690,8 @@ impl Shell {
         result: &mut ShellEventResult,
     ) {
         let Some(index) = self.tab_for_session(connection_id, &params.session_id) else {
+            self.pending_open_buffers
+                .buffer_extension_ui_show(connection_id, &params);
             // A request for a session no tab shows yet may target a tab that
             // is switching to it; hold it like the session's events so it is
             // shown once the switch lands instead of timing out unanswered.
@@ -698,6 +723,8 @@ impl Shell {
         params: ExtensionUiUpdateParams,
         result: &mut ShellEventResult,
     ) {
+        self.pending_open_buffers
+            .buffer_extension_ui_update(connection_id, &params);
         let active = self.active;
         let indices: Vec<usize> = self
             .tabs
@@ -727,6 +754,8 @@ impl Shell {
         params: ExtensionUiCloseParams,
         result: &mut ShellEventResult,
     ) {
+        self.pending_open_buffers
+            .buffer_extension_ui_close(connection_id, &params);
         let active = self.active;
         let indices: Vec<usize> = self
             .tabs

@@ -121,6 +121,10 @@ pub enum EntryKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<String>,
     },
+    /// Branch-scoped active permission mode change.
+    PermissionMode {
+        mode: String,
+    },
     Compaction {
         summary: String,
         /// Last entry (inclusive, ancestor on the path) replaced by this summary.

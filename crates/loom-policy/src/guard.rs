@@ -108,7 +108,7 @@ impl Tool for GuardedTool {
                 ErrorKind::ApprovalTimeout,
                 format!("approval timed out: {reason}"),
             ),
-            PermissionDecision::Ask { reason } => ToolResult::error_kind(
+            PermissionDecision::Ask { reason, .. } => ToolResult::error_kind(
                 ErrorKind::Permission,
                 format!("tool call denied: approval required: {reason}"),
             ),

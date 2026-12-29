@@ -567,6 +567,8 @@ pub struct QueuedInputItem {
     pub text: String,
     pub behavior: crate::params::StreamingBehavior,
     pub attachment_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentRef>,
     pub created_at_ms: u64,
 }
 

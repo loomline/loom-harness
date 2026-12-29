@@ -130,7 +130,7 @@ impl PermissionBroker for ChannelPermissionBroker {
             match response.await {
                 Ok(PermissionDecision::Allow) => PermissionDecision::Allow,
                 // A broker cannot bounce an Ask back to the caller; fail closed.
-                Ok(PermissionDecision::Ask { reason }) => PermissionDecision::deny(reason),
+                Ok(PermissionDecision::Ask { reason, .. }) => PermissionDecision::deny(reason),
                 Ok(
                     decision @ (PermissionDecision::Deny { .. }
                     | PermissionDecision::UserRejected { .. }
@@ -146,7 +146,7 @@ impl PermissionBroker for ChannelPermissionBroker {
             PermissionDecision::Deny { reason }
             | PermissionDecision::UserRejected { reason }
             | PermissionDecision::TimedOut { reason }
-            | PermissionDecision::Ask { reason } => {
+            | PermissionDecision::Ask { reason, .. } => {
                 InteractionResolution::denied(Some(reason.clone()))
             }
         };

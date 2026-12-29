@@ -279,8 +279,15 @@ async fn app_server_exposes_generic_command_actions_footer_descriptors_and_metad
         .filter(|descriptor| descriptor["extension"] == "host" && descriptor["slot"] == "footer")
         .filter_map(|descriptor| descriptor["text"].as_str())
         .collect();
+    assert_eq!(snapshot["info"]["permission_mode"], json!("bypass"));
     assert!(footer_texts.contains(&"test-model"), "{footer_texts:?}");
-    assert!(footer_texts.contains(&"bypass"), "{footer_texts:?}");
+    assert!(
+        !descriptors
+            .iter()
+            .any(|descriptor| descriptor["extension"] == "host"
+                && descriptor["id"] == "permission"),
+        "host permission descriptor must not shadow TUI mode labels: {descriptors:?}"
+    );
     client
         .call(
             "session/set_thinking",
@@ -297,37 +304,140 @@ async fn app_server_exposes_generic_command_actions_footer_descriptors_and_metad
         .events_until(|params| {
             matches!(
                 &params.event,
-                SessionEvent::UiDescriptors { descriptors, .. }
-                    if descriptors.iter().any(|descriptor| {
-                        descriptor.extension == "host"
-                            && descriptor.id == "permission"
-                            && descriptor.text == "default"
-                    })
+                SessionEvent::StateChanged { info }
+                    if info.permission_mode.as_deref() == Some("default")
             )
         })
         .await;
-    let updated = events
+    assert!(
+        events.iter().any(|params| matches!(
+            &params.event,
+            SessionEvent::UiDescriptors { descriptors, .. }
+                if descriptors.iter().any(|descriptor| {
+                    descriptor.extension == "host"
+                        && descriptor.id == "thinking"
+                        && descriptor.text == "thinking: high"
+                })
+                && !descriptors.iter().any(|descriptor| {
+                    descriptor.extension == "host" && descriptor.id == "permission"
+                })
+        )),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn coding_backend_switches_permission_mode_while_approval_holds_turn_lock() {
+    use loom_app_server::{
+        BackendCapabilities, BackendRequest, ServerConfig, SessionOwnershipRegistry,
+    };
+    use loom_coding_agent::app_server::{SubagentHostRegistry, app_server_factory_with_registry};
+    use loom_coding_agent::session::SessionOptions;
+    use loom_core::{Message, ModelEvent};
+    use loom_session::FileSessionStore;
+    use std::sync::Arc;
+
+    let (dir, ws) = workspace();
+    let cfg_dir = dir.path().join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let provider = Arc::new(loom_testing::ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            loom_core::ContentBlock::ToolCall {
+                id: "call-1".to_string(),
+                name: "bash".to_string(),
+                arguments: json!({"command": "mkdir -p approval_probe"}),
+                arguments_error: None,
+            },
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let store: Arc<dyn loom_session::SessionStore> =
+        Arc::new(FileSessionStore::new(dir.path().join("sessions")));
+    let blobs: Arc<dyn loom_artifacts::BlobStore> = Arc::new(loom_testing::MemoryBlobStore::new());
+    let ownership = Arc::new(SessionOwnershipRegistry::new());
+    let registry = SubagentHostRegistry::new()
+        .with_ownership(ownership.clone())
+        .with_store(store.clone());
+    let mut cfg = test_config();
+    cfg.provider = Some("openai".to_string());
+    cfg.model = Some("test-model".to_string());
+    cfg.permission_mode = Some("default".to_string());
+    let options = SessionOptions::new()
+        .with_config_dir(&cfg_dir)
+        .with_session_store(store.clone())
+        .with_blob_store(blobs.clone())
+        .without_extensions();
+    let factory =
+        app_server_factory_with_registry(ws.clone(), cfg, Some(provider), options, registry);
+    let _ = BackendRequest::default();
+    let server_config = ServerConfig::new(blobs)
+        .with_store(store)
+        .with_ownership(ownership)
+        .with_capabilities(BackendCapabilities::default());
+    let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+    let (read, write) = tokio::io::split(server_io);
+    let _server = tokio::spawn(async move { serve(read, write, server_config, factory).await });
+    let mut client = Client::new(client_io);
+    client.initialize().await;
+
+    let session_id = client.call("session/create", json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client
+        .call("session/subscribe", json!({"session_id": session_id}))
+        .await;
+    client
+        .call(
+            "session/prompt",
+            json!({
+                "session_id": session_id,
+                "streaming_behavior": "follow_up",
+                "content": [{"type": "text", "text": "run echo"}],
+            }),
+        )
+        .await;
+
+    // Wait for pending approval (which holds backend.lock()).
+    let events = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.events_until(|params| {
+            matches!(&params.event, SessionEvent::InteractionPending { .. })
+        }),
+    )
+    .await
+    .expect("expected pending approval for mutating command");
+    let interaction_id = events
         .iter()
         .rev()
         .find_map(|params| match &params.event {
-            SessionEvent::UiDescriptors { descriptors, .. } => Some(descriptors),
+            SessionEvent::InteractionPending { interaction } => Some(interaction.id.clone()),
             _ => None,
         })
-        .expect("ui_descriptors event");
-    assert!(
-        updated.iter().any(|descriptor| {
-            descriptor.extension == "host"
-                && descriptor.id == "permission"
-                && descriptor.text == "default"
-        }),
-        "{updated:?}"
-    );
-    assert!(
-        updated.iter().any(|descriptor| {
-            descriptor.extension == "host"
-                && descriptor.id == "thinking"
-                && descriptor.text == "thinking: high"
-        }),
-        "{updated:?}"
-    );
+        .expect("interaction_pending");
+
+    // Mid-turn mode switch must complete immediately without blocking on backend.lock().
+    let switched = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.call(
+            "session/set_permission_mode",
+            json!({"session_id": session_id, "mode": "guarded"}),
+        ),
+    )
+    .await
+    .expect("session/set_permission_mode must not block on backend lock");
+    assert_eq!(switched["mode"], json!("guarded"));
+
+    // Resolve the approval so the turn finishes cleanly.
+    client
+        .call(
+            "interaction/resolve",
+            json!({
+                "session_id": session_id,
+                "interaction_id": interaction_id,
+                "resolution": {"type": "denied", "reason": "done"},
+            }),
+        )
+        .await;
+    let _ = client.until_agent_end().await;
 }

@@ -165,6 +165,13 @@ pub struct RuntimeHooks {
     /// Host-supplied protected authority-bearing path glob patterns passed to
     /// [`loom_policy::PolicyEngine::with_protected_paths`].
     pub protected_paths: Vec<String>,
+    /// Opt-in fail-closed read-only shell classifier (disabled by default).
+    pub readonly_shell_classifier: Option<loom_policy::ReadOnlyShellPolicy>,
+    /// Optional persistent monotonic [`crate::permission_grants::GrantStore`].
+    pub grant_store: Option<Arc<dyn crate::permission_grants::GrantStore>>,
+    /// Optional shared [`crate::permission_grants::SessionGrantCache`] (for
+    /// sharing live session grants with subagents or secondary hosts).
+    pub session_grants: Option<crate::permission_grants::SessionGrantCache>,
     /// Host policy checked before building a config-configured provider.
     pub provider_policy: Option<ProviderPolicy>,
     pub default_permission_mode: Option<String>,
@@ -306,6 +313,9 @@ impl Default for RuntimeHooks {
             permission_overlay: None,
             permission_broker: None,
             protected_paths: Vec::new(),
+            readonly_shell_classifier: None,
+            grant_store: None,
+            session_grants: None,
             provider_policy: None,
             default_permission_mode: Some(PermissionMode::DEFAULT.to_string()),
             custom_permission_modes: Vec::new(),
@@ -444,6 +454,40 @@ impl RuntimeHooks {
         paths: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         self.protected_paths = paths.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Enable the opt-in fail-closed read-only shell classifier.
+    pub fn with_readonly_shell_classifier(
+        mut self,
+        policy: loom_policy::ReadOnlyShellPolicy,
+    ) -> Self {
+        self.readonly_shell_classifier = Some(policy);
+        self
+    }
+
+    /// Disable the read-only shell classifier.
+    pub fn without_readonly_shell_classifier(mut self) -> Self {
+        self.readonly_shell_classifier = None;
+        self
+    }
+
+    /// Attach a persistent monotonic [`crate::permission_grants::GrantStore`].
+    pub fn with_grant_store(
+        mut self,
+        store: Arc<dyn crate::permission_grants::GrantStore>,
+    ) -> Self {
+        self.grant_store = Some(store);
+        self
+    }
+
+    /// Share an existing [`crate::permission_grants::SessionGrantCache`] with
+    /// this session.
+    pub fn with_session_grants(
+        mut self,
+        cache: crate::permission_grants::SessionGrantCache,
+    ) -> Self {
+        self.session_grants = Some(cache);
         self
     }
 

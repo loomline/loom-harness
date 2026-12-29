@@ -77,6 +77,7 @@ fn entry_kind_name(kind: &EntryKind) -> &'static str {
     match kind {
         EntryKind::Message { .. } => "message",
         EntryKind::ModelChange { .. } => "model_change",
+        EntryKind::PermissionMode { .. } => "permission_mode",
         EntryKind::Compaction { .. } => "compaction",
         EntryKind::Custom { .. } => "custom",
         EntryKind::CustomMessage { .. } => "custom_message",
@@ -117,6 +118,7 @@ fn entry_label(entry: &SessionEntry) -> Option<String> {
     let label = match &entry.kind {
         EntryKind::Message { message } => message_preview(message),
         EntryKind::ModelChange { model, .. } => format!("model: {model}"),
+        EntryKind::PermissionMode { mode } => format!("mode: {mode}"),
         EntryKind::Compaction { summary, .. } => summary.clone(),
         EntryKind::Custom { data, namespace } => data
             .get("name")

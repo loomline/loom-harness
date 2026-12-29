@@ -16,13 +16,15 @@ pub struct PermissionMode(String);
 impl PermissionMode {
     pub const DEFAULT: &str = "default";
     pub const ACCEPT_EDITS: &str = "accept-edits";
+    pub const GUARDED: &str = "guarded";
     pub const BYPASS: &str = "bypass";
     pub const DONT_ASK: &str = "dont-ask";
-    pub const BUILTIN_MODES: [&str; 4] = [
+    pub const BUILTIN_MODES: [&str; 5] = [
         Self::DEFAULT,
         Self::ACCEPT_EDITS,
-        Self::BYPASS,
+        Self::GUARDED,
         Self::DONT_ASK,
+        Self::BYPASS,
     ];
 
     pub fn new(mode: impl Into<String>) -> Self {
@@ -58,11 +60,33 @@ impl From<String> for PermissionMode {
     }
 }
 
+/// Controls whether an approval request can be satisfied by or create a
+/// reusable grant. `UserOnce` requires direct human confirmation for a single
+/// call only and must not be bypassed by cached or persistent allow rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    #[default]
+    Standard,
+    UserOnce,
+}
+
+impl ApprovalMode {
+    pub fn is_standard(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+
+    pub fn is_user_once(&self) -> bool {
+        matches!(self, Self::UserOnce)
+    }
+}
+
 /// Structured, host-computed reason explaining why a call requires approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApprovalReason {
     PolicyRule { rule_id: String, source: String },
+    PolicyMessage { detail: String },
     DangerousCommand { detail: String },
     WorkdirOutsideWorkspace { workdir: String },
     ProtectedPath { path: String },
@@ -156,6 +180,12 @@ pub struct PermissionRequest {
     pub extension_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<ApprovalReason>,
+    #[serde(default, skip_serializing_if = "ApprovalMode::is_standard")]
+    pub approval_mode: ApprovalMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_scope_label: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggestions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,6 +214,9 @@ impl PermissionRequest {
             origin: None,
             extension_generation: None,
             reason: None,
+            approval_mode: ApprovalMode::Standard,
+            execution_scope: None,
+            execution_scope_label: None,
             suggestions: Vec::new(),
             policy_fingerprint: None,
         }
@@ -217,6 +250,22 @@ impl PermissionRequest {
         self
     }
 
+    pub fn with_approval_mode(mut self, approval_mode: ApprovalMode) -> Self {
+        self.approval_mode = approval_mode;
+        self
+    }
+
+    pub fn with_execution_scope(mut self, scope: impl Into<String>, label: Option<String>) -> Self {
+        self.execution_scope = Some(scope.into());
+        self.execution_scope_label = label;
+        self
+    }
+
+    pub fn with_execution_scope_label(mut self, label: impl Into<String>) -> Self {
+        self.execution_scope_label = Some(label.into());
+        self
+    }
+
     pub fn with_suggestions(mut self, suggestions: Vec<String>) -> Self {
         self.suggestions = suggestions;
         self
@@ -236,6 +285,12 @@ pub enum PermissionDecision {
     Allow,
     Ask {
         reason: String,
+        #[serde(default, skip_serializing_if = "ApprovalMode::is_standard")]
+        approval_mode: ApprovalMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_scope_label: Option<String>,
     },
     Deny {
         reason: String,
@@ -256,8 +311,46 @@ impl PermissionDecision {
     }
 
     pub fn ask(reason: impl Into<String>) -> Self {
+        Self::ask_with_mode(reason, ApprovalMode::Standard)
+    }
+
+    pub fn ask_user_once(reason: impl Into<String>) -> Self {
+        Self::ask_with_mode(reason, ApprovalMode::UserOnce)
+    }
+
+    pub fn ask_with_mode(reason: impl Into<String>, approval_mode: ApprovalMode) -> Self {
         Self::Ask {
             reason: reason.into(),
+            approval_mode,
+            execution_scope: None,
+            execution_scope_label: None,
+        }
+    }
+
+    pub fn with_approval_mode(mut self, mode: ApprovalMode) -> Self {
+        if let Self::Ask { approval_mode, .. } = &mut self {
+            *approval_mode = mode;
+        }
+        self
+    }
+
+    pub fn with_execution_scope(mut self, scope: Option<String>, label: Option<String>) -> Self {
+        if let Self::Ask {
+            execution_scope,
+            execution_scope_label,
+            ..
+        } = &mut self
+        {
+            *execution_scope = scope;
+            *execution_scope_label = label;
+        }
+        self
+    }
+
+    pub fn approval_mode(&self) -> Option<ApprovalMode> {
+        match self {
+            Self::Ask { approval_mode, .. } => Some(*approval_mode),
+            _ => None,
         }
     }
 

@@ -846,6 +846,9 @@ fn reload_cancels_pending_requests_for_current_session() {
     state.handle_client_event(show(REQUEST, rich_document()));
     let _ = state.take_notifications();
 
+    // Same-session reload reconciles pending extension UI against the snapshot:
+    // a request absent from `snapshot.pending_extension_ui` is closed, while
+    // one still present is preserved (tested in `sync_cancel_and_tools.rs`).
     let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(SessionLoadResult {
         snapshot: snapshot(),
     })));
@@ -854,9 +857,7 @@ fn reload_cancels_pending_requests_for_current_session() {
         .into_iter()
         .filter(|effect| !matches!(effect, Effect::RefreshCommands | Effect::LoadModels))
         .collect();
-    let (session_id, request_id, _) = cancelled(resolve_effects);
-    assert_eq!(session_id, SESSION);
-    assert_eq!(request_id, REQUEST);
+    assert!(resolve_effects.is_empty());
     assert!(state.modals.is_empty());
 
     state.handle_client_event(update(REQUEST, rich_document()));

@@ -520,13 +520,13 @@ impl AppState {
                 vec![Effect::ReloadTranscript]
             }
             Err(error) => {
-                if self
-                    .modals
-                    .iter()
-                    .any(|modal| matches!(modal, Modal::TreePicker { .. }))
-                {
-                    self.report_error("switch leaf", &error);
+                let message = format!("switch leaf: {error}");
+                for modal in self.modals.iter_mut() {
+                    if let Modal::TreePicker { error: slot, .. } = modal {
+                        *slot = Some(message.clone());
+                    }
                 }
+                self.report_error("switch leaf", &error);
                 Vec::new()
             }
         }

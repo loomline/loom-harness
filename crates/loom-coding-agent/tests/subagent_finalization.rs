@@ -428,6 +428,7 @@ async fn child_events_are_forwarded_after_persistence_exactly_once() {
         max_turns: 3,
         timeout_ms: None,
         context_manifest: None,
+        extra_content: Vec::new(),
     };
     let result = host
         .run_child_with_worktree(&spec, false, CancellationToken::new(), None)

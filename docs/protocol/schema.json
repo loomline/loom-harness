@@ -73,6 +73,67 @@
       },
       "type": "object"
     },
+    "ArtifactRef": {
+      "properties": {
+        "bytes": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "location",
+        "bytes"
+      ],
+      "type": "object"
+    },
+    "AttachmentRef": {
+      "properties": {
+        "bytes": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "enum": [
+            "image",
+            "audio",
+            "video",
+            "file"
+          ],
+          "type": "string"
+        },
+        "media_type": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "ref": {
+          "$ref": "#/definitions/ArtifactRef"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref",
+        "name",
+        "media_type",
+        "bytes",
+        "sha256",
+        "kind"
+      ],
+      "type": "object"
+    },
     "BoardAdjacencyEdgeDto": {
       "properties": {
         "count": {
@@ -1792,12 +1853,28 @@
     },
     "PendingInteraction": {
       "properties": {
+        "always_allow_unavailable_reason": {
+          "type": "string"
+        },
+        "approval_mode": {
+          "enum": [
+            "standard",
+            "user_once"
+          ],
+          "type": "string"
+        },
         "argument_digest": {
           "type": "string"
         },
         "attempt": {
           "minimum": 0,
           "type": "integer"
+        },
+        "execution_scope": {
+          "type": "string"
+        },
+        "execution_scope_label": {
+          "type": "string"
         },
         "id": {
           "type": "string"
@@ -1842,8 +1919,17 @@
     },
     "PermissionModeDescriptor": {
       "properties": {
+        "aliases": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "badge": {
           "type": "string"
+        },
+        "cycle_eligible": {
+          "type": "boolean"
         },
         "description": {
           "type": "string"
@@ -1882,6 +1968,12 @@
         "attachment_count": {
           "minimum": 0,
           "type": "integer"
+        },
+        "attachments": {
+          "items": {
+            "$ref": "#/definitions/AttachmentRef"
+          },
+          "type": "array"
         },
         "behavior": {
           "enum": [

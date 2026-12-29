@@ -462,6 +462,7 @@ fn protocol_diagnostics_prune_by_origin_regardless_of_source() {
     // Refreshing with only runtime:warn prunes ext:broken regardless of source,
     // while keeping the client-originated diagnostic.
     let mut next_snap = base_snapshot();
+    next_snap.seq = 3;
     next_snap.diagnostics = vec![snap.diagnostics[1].clone()];
     state.apply_rpc(loom_tui::app::RpcOutcome::Refreshed(Ok(
         loom_app_client::SessionLoadResult {

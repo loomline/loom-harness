@@ -31,7 +31,7 @@ fn permission_rule_toml(rule: &PermissionRule) -> String {
     let mut entry = toml::map::Map::new();
     let (action, reason) = match &rule.decision {
         PermissionDecision::Allow => ("allow", None),
-        PermissionDecision::Ask { reason } => ("ask", Some(reason.as_str())),
+        PermissionDecision::Ask { reason, .. } => ("ask", Some(reason.as_str())),
         PermissionDecision::Deny { reason }
         | PermissionDecision::UserRejected { reason }
         | PermissionDecision::TimedOut { reason } => ("deny", Some(reason.as_str())),

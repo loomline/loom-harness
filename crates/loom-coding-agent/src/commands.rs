@@ -302,7 +302,7 @@ pub(crate) fn coding_command_infos(disabled: &BuiltinDisableSet) -> Vec<CommandI
             output_action: command.output_action,
             action: command.action,
             hidden: false,
-            overrides_local: true,
+            overrides_local: command.name != "tasks",
             aliases: Vec::new(),
             has_completions: false,
             keybinding_hint: None,
