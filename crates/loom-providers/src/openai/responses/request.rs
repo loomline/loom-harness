@@ -8,6 +8,7 @@ use crate::shared::{
     ensure_json_object, json_f32, media_kind_label, outbound_blocks, reasoning_effort,
     unsupported_media,
 };
+use crate::spec::CacheRetention;
 
 /// Responses API rejects `max_output_tokens` values below this minimum.
 const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: u32 = 16;
@@ -28,13 +29,32 @@ pub fn build_openai_responses_request_with_capabilities(
     request: &ModelRequest,
     capabilities: Option<&ModelCapabilities>,
 ) -> Result<Value, LoomError> {
-    build_openai_responses_request_for_provider(request, capabilities, DEFAULT_PROVIDER_NAME)
+    build_openai_responses_request_with_options(request, capabilities, CacheRetention::Short, false)
+}
+
+/// Build a Responses API request body honoring effective model capabilities,
+/// [`CacheRetention`], and endpoint `prompt_cache_retention` support.
+pub fn build_openai_responses_request_with_options(
+    request: &ModelRequest,
+    capabilities: Option<&ModelCapabilities>,
+    cache_retention: CacheRetention,
+    supports_prompt_cache_retention: bool,
+) -> Result<Value, LoomError> {
+    build_openai_responses_request_for_provider(
+        request,
+        capabilities,
+        DEFAULT_PROVIDER_NAME,
+        cache_retention,
+        supports_prompt_cache_retention,
+    )
 }
 
 pub(crate) fn build_openai_responses_request_for_provider(
     request: &ModelRequest,
     capabilities: Option<&ModelCapabilities>,
     provider_name: &str,
+    cache_retention: CacheRetention,
+    supports_prompt_cache_retention: bool,
 ) -> Result<Value, LoomError> {
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
@@ -43,7 +63,7 @@ pub(crate) fn build_openai_responses_request_for_provider(
     // items carried in the transcript instead of server-side response storage.
     body.insert("store".into(), Value::Bool(false));
     if let Some(system) = &request.system
-        && !system.is_empty()
+        && !system.trim().is_empty()
     {
         body.insert("instructions".into(), Value::String(system.clone()));
     }
@@ -89,22 +109,13 @@ pub(crate) fn build_openai_responses_request_for_provider(
     }
 
     let mut input = Vec::new();
-    for message in request.all_messages() {
-        match message.role {
-            // Canonical system prompt travels in `instructions`; legacy
-            // Role::System entries are dropped to avoid double-sending it.
-            Role::System => {}
-            Role::User => {
-                if let Some(item) = responses_user_item(&message.content)? {
-                    input.push(item);
-                }
-            }
-            Role::Assistant => {
-                map_responses_assistant(message, provider_name, &request.model, &mut input)
-            }
-            Role::Tool => map_responses_tool_results(&message.content, &mut input)?,
-        }
-    }
+    append_responses_messages(&request.messages, provider_name, &request.model, &mut input)?;
+    append_responses_ephemeral_tail(
+        &request.ephemeral_tail,
+        provider_name,
+        &request.model,
+        &mut input,
+    )?;
     body.insert("input".into(), Value::Array(input));
 
     if !request.tools.is_empty() {
@@ -123,12 +134,17 @@ pub(crate) fn build_openai_responses_request_for_provider(
         body.insert("tools".into(), Value::Array(tools));
     }
 
-    if let Some(cache_key) = request
-        .prompt_cache_key
-        .as_deref()
-        .filter(|key| !key.is_empty())
-    {
-        body.insert("prompt_cache_key".into(), json!(cache_key));
+    if cache_retention != CacheRetention::None {
+        if let Some(cache_key) = request
+            .prompt_cache_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+        {
+            body.insert("prompt_cache_key".into(), json!(cache_key));
+        }
+        if cache_retention == CacheRetention::Long && supports_prompt_cache_retention {
+            body.insert("prompt_cache_retention".into(), json!("24h"));
+        }
     }
 
     merge_extra(&mut body, request.params.extra.as_ref());
@@ -136,14 +152,63 @@ pub(crate) fn build_openai_responses_request_for_provider(
     Ok(Value::Object(body))
 }
 
-fn responses_user_item(blocks: &[ContentBlock]) -> Result<Option<Value>, LoomError> {
+fn append_responses_messages(
+    messages: &[Message],
+    provider_name: &str,
+    model: &str,
+    input: &mut Vec<Value>,
+) -> Result<(), LoomError> {
+    for message in messages {
+        match message.role {
+            // Canonical system prompt travels in `instructions`; legacy
+            // Role::System entries are dropped to avoid double-sending it.
+            Role::System => {}
+            Role::User => {
+                if let Some(item) = responses_user_item(&message.content, "user")? {
+                    input.push(item);
+                }
+            }
+            Role::Assistant => map_responses_assistant(message, provider_name, model, input),
+            Role::Tool => map_responses_tool_results(&message.content, input)?,
+        }
+    }
+    Ok(())
+}
+
+/// Append S3 ephemeral tail items strictly after S1+S2 so prefix caching
+/// remains anchored. Text-only S3 items project as `"role": "developer"`;
+/// media-bearing S3 items fall back to `"role": "user"`.
+fn append_responses_ephemeral_tail(
+    ephemeral_tail: &[Message],
+    provider_name: &str,
+    model: &str,
+    input: &mut Vec<Value>,
+) -> Result<(), LoomError> {
+    for message in ephemeral_tail {
+        if message.role == Role::User {
+            let has_media = message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Media { .. }));
+            let role = if has_media { "user" } else { "developer" };
+            if let Some(item) = responses_user_item(&message.content, role)? {
+                input.push(item);
+            }
+        } else {
+            append_responses_messages(std::slice::from_ref(message), provider_name, model, input)?;
+        }
+    }
+    Ok(())
+}
+
+fn responses_user_item(blocks: &[ContentBlock], role: &str) -> Result<Option<Value>, LoomError> {
     let mut parts = Vec::new();
     for block in blocks {
         match block {
-            ContentBlock::Text { text } => {
+            ContentBlock::Text { text } if !text.trim().is_empty() => {
                 parts.push(json!({"type": "input_text", "text": text}));
             }
-            ContentBlock::Hint { hint } => {
+            ContentBlock::Hint { hint } if !hint.trim().is_empty() => {
                 parts.push(json!({"type": "input_text", "text": hint}));
             }
             ContentBlock::Media {
@@ -160,7 +225,7 @@ fn responses_user_item(blocks: &[ContentBlock]) -> Result<Option<Value>, LoomErr
     if parts.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(json!({"role": "user", "content": parts})))
+        Ok(Some(json!({"role": role, "content": parts})))
     }
 }
 
@@ -190,8 +255,8 @@ fn map_responses_assistant(message: &Message, provider: &str, model: &str, input
     let mut texts = Vec::new();
     for block in &blocks {
         match block {
-            ContentBlock::Text { text } => texts.push(text.clone()),
-            ContentBlock::Hint { hint } => texts.push(hint.clone()),
+            ContentBlock::Text { text } if !text.trim().is_empty() => texts.push(text.clone()),
+            ContentBlock::Hint { hint } if !hint.trim().is_empty() => texts.push(hint.clone()),
             _ => {}
         }
     }
@@ -266,8 +331,8 @@ fn collect_tool_output(
 ) -> Result<(), LoomError> {
     for block in blocks {
         match block {
-            ContentBlock::Text { text } => texts.push(text.clone()),
-            ContentBlock::Hint { hint } => texts.push(hint.clone()),
+            ContentBlock::Text { text } if !text.trim().is_empty() => texts.push(text.clone()),
+            ContentBlock::Hint { hint } if !hint.trim().is_empty() => texts.push(hint.clone()),
             ContentBlock::Media {
                 kind,
                 media_type,

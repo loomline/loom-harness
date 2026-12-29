@@ -645,6 +645,8 @@ async fn secondary_host_observes_enriched_context_report_and_controls_hard_input
         output_tokens: 10,
         cache_read_input_tokens: Some(600),
         cache_creation_input_tokens: Some(200),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         reasoning_tokens: None,
         budget_units: None,
     });

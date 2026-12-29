@@ -37,6 +37,7 @@ fn provider_config(kind: &str) -> RuntimeConfig {
             base_url: Some("http://provider.example".into()),
             api_key_env: Some("CUSTOM_API_KEY".into()),
             prompt_cache: None,
+            cache_retention: None,
             api: None,
             request_flavor: None,
             compat: None,
@@ -420,6 +421,7 @@ fn configured_openai_without_base_url_leaves_compat_for_lazy_openai_default() {
             base_url: None,
             api_key_env: None,
             prompt_cache: None,
+            cache_retention: None,
             api: None,
             request_flavor: None,
             compat: None,
@@ -724,4 +726,142 @@ fn anthropic_messages_api_without_kind_defaults_max_tokens_in_selection_hook() {
     .expect("session builds after selecting api=anthropic-messages provider");
     assert_eq!(session.resolved_model().provider, "anth");
     assert_eq!(session.resolved_model().params.max_tokens, Some(12_345));
+}
+
+#[test]
+fn effective_cache_retention_precedence_and_wires_anthropic_and_openai_providers() {
+    use loom_runtime::{CacheRetention, effective_cache_retention};
+
+    let mut anth = resolved("anthropic", "claude-sonnet-4-5", None);
+    let openai_chat = resolved("openai", "gpt-4o", None);
+    let mut openai_resp = resolved("openai-responses", "gpt-4.1", None);
+    openai_resp.info.api = Some(WireApi::OpenAiResponses);
+
+    // 1. Catalog prompt_caching maps false -> None and true -> Short.
+    let empty_cfg = RuntimeConfig::default();
+    assert_eq!(
+        effective_cache_retention(&empty_cfg, &anth),
+        CacheRetention::None
+    );
+    anth.info.effective.prompt_caching = true;
+    assert_eq!(
+        effective_cache_retention(&empty_cfg, &anth),
+        CacheRetention::Short
+    );
+    assert_eq!(
+        effective_cache_retention(&empty_cfg, &openai_chat),
+        CacheRetention::None
+    );
+
+    // 2. Global prompt_cache=false maps to None; explicit cache_retention wins.
+    let mut global_off = RuntimeConfig {
+        prompt_cache: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(
+        effective_cache_retention(&global_off, &anth),
+        CacheRetention::None
+    );
+    global_off.cache_retention = Some(CacheRetention::Long);
+    assert_eq!(
+        effective_cache_retention(&global_off, &anth),
+        CacheRetention::Long
+    );
+
+    // 3. Provider-level override beats global config (including TOML parsing).
+    let parsed: RuntimeConfig = toml::from_str(
+        r#"
+cache_retention = "long"
+
+[providers.openai]
+kind = "openai"
+cache_retention = "none"
+
+[providers.anthropic]
+kind = "anthropic"
+prompt_cache = false
+"#,
+    )
+    .expect("RuntimeConfig parses cache_retention TOML");
+    assert_eq!(
+        effective_cache_retention(&parsed, &anth),
+        CacheRetention::None
+    );
+    assert_eq!(
+        effective_cache_retention(&parsed, &openai_chat),
+        CacheRetention::None
+    );
+    assert_eq!(
+        effective_cache_retention(&parsed, &openai_resp),
+        CacheRetention::Long
+    );
+
+    // 4. build_provider forwards resolved cache_retention to ALL three wire APIs.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut factory = ProviderFactory::new();
+    for api in [
+        WireApi::AnthropicMessages,
+        WireApi::OpenAiChat,
+        WireApi::OpenAiResponses,
+    ] {
+        factory.register(Arc::new(
+            SpyAdapter::new(api, Arc::clone(&seen)).with_default_api_key_env("TEST_KEY"),
+        ));
+    }
+    let factory = Arc::new(factory);
+    let keys = MemoryApiKeyStore::new();
+    keys.insert("TEST_KEY", "sk-test");
+
+    let mut wire_cfg = RuntimeConfig {
+        cache_retention: Some(CacheRetention::Long),
+        ..Default::default()
+    };
+    wire_cfg.providers.insert(
+        "anthropic".into(),
+        ProviderSettings {
+            kind: "anthropic".into(),
+            cache_retention: Some(CacheRetention::Long),
+            ..Default::default()
+        },
+    );
+    wire_cfg.providers.insert(
+        "openai".into(),
+        ProviderSettings {
+            kind: "openai".into(),
+            cache_retention: Some(CacheRetention::None),
+            ..Default::default()
+        },
+    );
+    wire_cfg.providers.insert(
+        "openai-responses".into(),
+        ProviderSettings {
+            kind: "openai-responses".into(),
+            cache_retention: Some(CacheRetention::Long),
+            ..Default::default()
+        },
+    );
+
+    for model in [&anth, &openai_chat, &openai_resp] {
+        build_provider(
+            &wire_cfg,
+            model,
+            ProviderBuildRequest::from_keys(&keys).with_factory(Arc::clone(&factory)),
+        )
+        .unwrap();
+    }
+
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(
+        recorded[0].cache_retention().unwrap(),
+        Some(CacheRetention::Long)
+    );
+    assert_eq!(
+        recorded[1].cache_retention().unwrap(),
+        Some(CacheRetention::None)
+    );
+    assert_eq!(
+        recorded[2].cache_retention().unwrap(),
+        Some(CacheRetention::Long)
+    );
 }

@@ -230,6 +230,7 @@ async fn openai_compat_matrix_controls_wire_payload_and_stream_rules() {
         tool_result_name: true,
         assistant_after_tool_result: true,
         cache_control_format: true,
+        supports_prompt_cache_retention: false,
         thinking_format: Some("enable_thinking".to_string()),
     };
 
@@ -291,7 +292,11 @@ async fn openai_compat_matrix_controls_wire_payload_and_stream_rules() {
         body["messages"][5]["content"][0]["cache_control"],
         json!({"type": "ephemeral"})
     );
-    assert_eq!(body["messages"][6]["content"], "ephemeral");
+    // Under `cache_control_format = true`, all user messages use canonical array form.
+    assert_eq!(
+        body["messages"][6]["content"],
+        json!([{"type": "text", "text": "ephemeral"}])
+    );
 
     // Sanity check builder matches directly.
     let direct = build_openai_chat_request_with_compat(&req, &compat).unwrap();

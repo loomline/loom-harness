@@ -30,16 +30,16 @@ impl WireAdapter for AnthropicMessagesAdapter {
     }
 
     fn validate(&self, config: &ProviderConfig) -> Result<(), LoomError> {
-        let _ = config.prompt_cache()?;
+        let _ = config.resolved_cache_retention()?;
         Ok(())
     }
 
     fn build(&self, spec: &ProviderSpec) -> Result<Arc<dyn ModelProvider>, LoomError> {
         let core = ProviderCore::from_spec("anthropic", DEFAULT_BASE_URL, spec)?;
-        let prompt_cache = spec.config.prompt_cache()?;
+        let retention = spec.config.resolved_cache_retention()?;
         let mut provider = AnthropicMessagesProvider::from_core(core);
-        if let Some(enabled) = prompt_cache {
-            provider = provider.with_prompt_cache(enabled);
+        if let Some(retention) = retention {
+            provider = provider.with_cache_retention(retention);
         }
         Ok(Arc::new(provider))
     }

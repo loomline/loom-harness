@@ -11,6 +11,8 @@ fn usage(input: u64, output: u64) -> Usage {
         output_tokens: output,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         reasoning_tokens: None,
         budget_units: None,
     }
@@ -22,6 +24,8 @@ fn usage_with_units(input: u64, output: u64, units: f64) -> Usage {
         output_tokens: output,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         reasoning_tokens: None,
         budget_units: Some(units),
     }
@@ -78,6 +82,8 @@ fn weighted_cost_charges_output_and_non_cached_input() {
         output_tokens: 20,
         cache_read_input_tokens: Some(900),
         cache_creation_input_tokens: Some(50),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         reasoning_tokens: None,
         budget_units: None,
     };

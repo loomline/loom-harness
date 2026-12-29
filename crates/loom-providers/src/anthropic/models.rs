@@ -35,6 +35,7 @@ impl AnthropicMessagesProvider {
                         output_per_million: Some(15.0),
                         cache_read_per_million: Some(0.3),
                         cache_write_per_million: Some(3.75),
+                        cache_write_1h_per_million: Some(6.0),
                     },
                 ),
             )
@@ -50,6 +51,7 @@ impl AnthropicMessagesProvider {
                         output_per_million: Some(5.0),
                         cache_read_per_million: Some(0.1),
                         cache_write_per_million: Some(1.25),
+                        cache_write_1h_per_million: Some(2.0),
                     },
                 ),
             )
@@ -65,6 +67,7 @@ impl AnthropicMessagesProvider {
                         output_per_million: Some(75.0),
                         cache_read_per_million: Some(1.5),
                         cache_write_per_million: Some(18.75),
+                        cache_write_1h_per_million: Some(30.0),
                     },
                 ),
             )

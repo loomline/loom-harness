@@ -13,9 +13,9 @@ use loom_core::{
     ProviderHeaderContext,
 };
 use loom_providers::{
-    ApiKeyStore, EnvApiKeyStore, OpenAiChatCompat, ProviderAuthSpec, ProviderConfig,
-    ProviderFactory, ProviderRequestContext, ProviderResponseObserver, ProviderSpec,
-    RequestHeaderHook, WireApi,
+    ApiKeyStore, CacheRetention, EnvApiKeyStore, OpenAiChatCompat, ProviderAuthSpec,
+    ProviderConfig, ProviderFactory, ProviderRequestContext, ProviderResponseObserver,
+    ProviderSpec, RequestHeaderHook, WireApi,
 };
 
 use crate::catalog::ResolvedModel;
@@ -335,16 +335,42 @@ fn base_url_override(request: &ProviderBuildRequest<'_>) -> Option<String> {
     trimmed_non_empty(value.as_deref())
 }
 
+/// Resolve effective [`CacheRetention`] for `resolved` under `config`:
+/// provider-specific override > global config > model catalog capability
+/// default. At each layer, explicit `cache_retention` takes precedence over
+/// legacy boolean `prompt_cache` (`false` -> `None`, `true` -> `Short`).
+pub fn effective_cache_retention(
+    config: &RuntimeConfig,
+    resolved: &ResolvedModel,
+) -> CacheRetention {
+    let from_bool = |enabled: bool| {
+        if enabled {
+            CacheRetention::Short
+        } else {
+            CacheRetention::None
+        }
+    };
+    if let Some(settings) = config.providers.get(&resolved.provider)
+        && let Some(retention) = settings
+            .cache_retention
+            .or_else(|| settings.prompt_cache.map(from_bool))
+    {
+        return retention;
+    }
+    if let Some(retention) = config
+        .cache_retention
+        .or_else(|| config.prompt_cache.map(from_bool))
+    {
+        return retention;
+    }
+    from_bool(resolved.info.effective_capabilities().prompt_caching)
+}
+
 /// Resolve whether prompt caching is enabled for `resolved` under `config`:
 /// provider-specific override > global `config.prompt_cache` > model catalog
 /// capability default.
 pub fn effective_prompt_cache(config: &RuntimeConfig, resolved: &ResolvedModel) -> bool {
-    config
-        .providers
-        .get(&resolved.provider)
-        .and_then(|settings| settings.prompt_cache)
-        .or(config.prompt_cache)
-        .unwrap_or(resolved.info.effective_capabilities().prompt_caching)
+    effective_cache_retention(config, resolved) != CacheRetention::None
 }
 
 /// Build a provider through [`ProviderFactory`] using config-defined provider
@@ -362,7 +388,7 @@ pub fn build_provider(
         .unwrap_or_else(|| Arc::new(ProviderFactory::builtin()));
     let env_base_url = base_url_override(&request);
     let header_hook = request.header_hook.clone();
-    let effective_prompt_cache = effective_prompt_cache(config, resolved);
+    let effective_cache_retention = effective_cache_retention(config, resolved);
     let model_caps = resolved.info.effective_capabilities().clone();
 
     let (api, base_url, auth, compat_override) = if let Some(settings) =
@@ -445,8 +471,11 @@ pub fn build_provider(
     if let Some(base_url) = base_url {
         provider_config = provider_config.with_base_url(base_url);
     }
-    if api == WireApi::AnthropicMessages {
-        provider_config = provider_config.with_prompt_cache(effective_prompt_cache);
+    if matches!(
+        api,
+        WireApi::AnthropicMessages | WireApi::OpenAiChat | WireApi::OpenAiResponses
+    ) {
+        provider_config = provider_config.with_cache_retention(effective_cache_retention);
     }
     if let Some(compat) = compat_override {
         provider_config = provider_config.with_openai_chat_compat(&compat);

@@ -510,6 +510,42 @@ pub(crate) fn ensure_header(headers: &mut Vec<(String, String)>, name: &str, val
     }
 }
 
+/// Merge comma-separated header tokens into a single header entry, preserving
+/// existing tokens in order and deduplicating case-sensitively.
+pub(crate) fn merge_csv_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut existing_indices = Vec::new();
+    for (idx, (existing_name, existing_value)) in headers.iter().enumerate() {
+        if existing_name.eq_ignore_ascii_case(name) {
+            existing_indices.push(idx);
+            for raw in existing_value.split(',') {
+                let token = raw.trim();
+                if !token.is_empty() && !tokens.iter().any(|item| item == token) {
+                    tokens.push(token.to_string());
+                }
+            }
+        }
+    }
+    for raw in value.split(',') {
+        let token = raw.trim();
+        if !token.is_empty() && !tokens.iter().any(|item| item == token) {
+            tokens.push(token.to_string());
+        }
+    }
+    if tokens.is_empty() {
+        return;
+    }
+    let joined = tokens.join(",");
+    if let Some(&first_idx) = existing_indices.first() {
+        headers[first_idx] = (name.to_string(), joined);
+        for &idx in existing_indices.iter().skip(1).rev() {
+            headers.remove(idx);
+        }
+    } else {
+        headers.push((name.to_string(), joined));
+    }
+}
+
 /// Apply a resolved header list to a request builder.
 pub(crate) fn apply_headers(
     mut request: reqwest::RequestBuilder,

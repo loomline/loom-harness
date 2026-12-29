@@ -162,6 +162,8 @@ pub fn usage(input_tokens: u64, output_tokens: u64) -> Usage {
         output_tokens,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         reasoning_tokens: None,
         budget_units: None,
     }

@@ -121,6 +121,10 @@ pub struct ModelRequest {
     /// Optional deterministic prompt-cache routing key for providers that
     /// support cache-key routing (for example OpenAI Chat and Responses).
     pub prompt_cache_key: Option<String>,
+    /// Advisory hint asking providers that support explicit cache breakpoints
+    /// to avoid writing a new cache entry for a one-shot trailing prompt (for
+    /// example compaction summarization) while still reading any warm prefix.
+    pub skip_cache_write: bool,
     pub tools: Vec<ToolDefinition>,
     pub params: ModelParams,
     /// Single cancellation and attempt-identity carrier for this model request.
@@ -150,6 +154,13 @@ impl ModelRequest {
     /// Replace the cancellation token on this request's attempt context.
     pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
         self.attempt.cancel = cancel;
+        self
+    }
+
+    /// Hint providers with explicit cache breakpoints to skip writing a new
+    /// cache entry for the trailing prompt while keeping prior prefix reads.
+    pub fn with_skip_cache_write(mut self, skip: bool) -> Self {
+        self.skip_cache_write = skip;
         self
     }
 }

@@ -70,6 +70,7 @@ fn repeated_agent_rebuilds_revoke_previous_scoped_leases() {
             base_url: Some("http://localhost:1".to_string()),
             api_key_env: Some("TEST_KEY".to_string()),
             prompt_cache: None,
+            cache_retention: None,
             api: None,
             request_flavor: None,
             compat: None,

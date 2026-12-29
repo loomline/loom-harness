@@ -320,6 +320,7 @@ impl Config {
             params: self.params.clone(),
             thinking: self.thinking.clone(),
             prompt_cache: self.prompt_cache,
+            cache_retention: None,
             models: self.models.clone(),
             providers: self.providers.clone(),
             compaction: self.compaction.clone(),

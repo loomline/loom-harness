@@ -193,6 +193,7 @@ pub(crate) async fn assemble_model_request(
         ephemeral_tail,
         ephemeral_tail_meta,
         prompt_cache_key: None,
+        skip_cache_write: false,
         tools: args.tool_definitions.to_vec(),
         params: args.params.clone(),
         attempt: args.attempt.clone(),

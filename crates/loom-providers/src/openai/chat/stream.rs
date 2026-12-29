@@ -189,11 +189,25 @@ impl OpenAiState {
     }
 
     fn usage(&self) -> Usage {
+        // Without a reported `prompt_tokens` denominator we cannot normalize
+        // OpenAI's inclusive cache counts into exclusive `input_tokens`; omit
+        // cache fields rather than emitting a bogus 100% cache hit ratio.
+        let (cache_read_input_tokens, cache_creation_input_tokens) =
+            if self.raw_prompt_tokens.is_some() {
+                (
+                    self.cache_read_input_tokens,
+                    self.cache_creation_input_tokens,
+                )
+            } else {
+                (None, None)
+            };
         Usage {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
-            cache_read_input_tokens: self.cache_read_input_tokens,
-            cache_creation_input_tokens: self.cache_creation_input_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             budget_units: self.budget_units,
             reasoning_tokens: self.reasoning_tokens,
         }
@@ -340,10 +354,16 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
             .and_then(|details| details.get("cache_write_tokens"))
             .and_then(Value::as_u64);
         if let Some(cached) = cached {
-            state.cache_read_input_tokens = Some(cached);
+            state.cache_read_input_tokens =
+                Some(state.cache_read_input_tokens.unwrap_or(0).max(cached));
         }
         if let Some(cache_write) = cache_write {
-            state.cache_creation_input_tokens = Some(cache_write);
+            state.cache_creation_input_tokens = Some(
+                state
+                    .cache_creation_input_tokens
+                    .unwrap_or(0)
+                    .max(cache_write),
+            );
         }
         if let Some(prompt_tokens) = usage.get("prompt_tokens").and_then(Value::as_u64) {
             state.raw_prompt_tokens = Some(state.raw_prompt_tokens.unwrap_or(0).max(prompt_tokens));
@@ -358,7 +378,7 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
                 .saturating_sub(state.cache_creation_input_tokens.unwrap_or(0));
         }
         if let Some(value) = usage.get("completion_tokens").and_then(Value::as_u64) {
-            state.output_tokens = value;
+            state.output_tokens = state.output_tokens.max(value);
         }
         if let Some(reasoning) = usage
             .get("completion_tokens_details")
@@ -564,5 +584,45 @@ mod tests {
         assert_eq!(usage.prompt_tokens(), 1000);
         assert_eq!(usage.output_tokens, 50);
         assert_eq!(usage.reasoning_tokens, Some(17));
+    }
+
+    #[test]
+    fn split_usage_chunks_use_max_and_omit_cache_without_prompt_tokens() {
+        let mut state = OpenAiState::new("openai".into(), "gpt-4.1".into(), true, None);
+        let _ = handle_openai_payload(
+            r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":700,"cache_write_tokens":150},"completion_tokens":42}}"#,
+            &mut state,
+        );
+        // Trailing chunk with smaller/zero counts must not overwrite maxima.
+        let _ = handle_openai_payload(
+            r#"{"usage":{"prompt_tokens":800,"prompt_tokens_details":{"cached_tokens":200,"cache_write_tokens":10},"completion_tokens":5}}"#,
+            &mut state,
+        );
+        let events = handle_openai_payload("[DONE]", &mut state);
+        let Some(ModelEvent::Message(msg)) = events.last() else {
+            panic!("expected terminal message");
+        };
+        let usage = msg.usage.expect("usage");
+        assert_eq!(usage.cache_read_input_tokens, Some(700));
+        assert_eq!(usage.cache_creation_input_tokens, Some(150));
+        assert_eq!(usage.input_tokens, 150);
+        assert_eq!(usage.output_tokens, 42);
+
+        // Missing prompt_tokens must not emit cache counts (would look like 100% hit).
+        let mut no_denom = OpenAiState::new("openai".into(), "gpt-4.1".into(), true, None);
+        let _ = handle_openai_payload(
+            r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens_details":{"cached_tokens":500,"cache_write_tokens":50},"completion_tokens":12}}"#,
+            &mut no_denom,
+        );
+        let events = handle_openai_payload("[DONE]", &mut no_denom);
+        let Some(ModelEvent::Message(msg)) = events.last() else {
+            panic!("expected terminal message");
+        };
+        let usage = msg.usage.expect("usage");
+        assert_eq!(usage.input_tokens, 0);
+        assert_eq!(usage.cache_read_input_tokens, None);
+        assert_eq!(usage.cache_creation_input_tokens, None);
+        assert_eq!(usage.prompt_tokens(), 0);
+        assert_eq!(usage.output_tokens, 12);
     }
 }

@@ -35,6 +35,7 @@ fn openai_default_models(provider: &str, api: WireApi) -> Vec<ModelInfo> {
                     output_per_million: Some(10.0),
                     cache_read_per_million: Some(1.25),
                     cache_write_per_million: None,
+                    cache_write_1h_per_million: None,
                 },
             ),
         )
@@ -50,6 +51,7 @@ fn openai_default_models(provider: &str, api: WireApi) -> Vec<ModelInfo> {
                     output_per_million: Some(0.6),
                     cache_read_per_million: Some(0.075),
                     cache_write_per_million: None,
+                    cache_write_1h_per_million: None,
                 },
             ),
         )
@@ -65,6 +67,7 @@ fn openai_default_models(provider: &str, api: WireApi) -> Vec<ModelInfo> {
                     output_per_million: Some(8.0),
                     cache_read_per_million: Some(0.5),
                     cache_write_per_million: None,
+                    cache_write_1h_per_million: None,
                 },
             ),
         )

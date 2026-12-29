@@ -30,6 +30,7 @@ async fn secondary_host_performs_security_erasure_and_enforces_scoped_blob_erase
             base_url: Some("http://localhost:1".to_string()),
             api_key_env: Some("MOCK_KEY".to_string()),
             prompt_cache: None,
+            cache_retention: None,
             api: None,
             request_flavor: None,
             compat: None,

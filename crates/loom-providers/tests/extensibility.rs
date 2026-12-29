@@ -67,6 +67,7 @@ fn caps(context_window: usize, max_output_tokens: usize) -> ModelCapabilities {
             output_per_million: Some(2.0),
             cache_read_per_million: None,
             cache_write_per_million: None,
+            cache_write_1h_per_million: None,
         }),
     }
 }

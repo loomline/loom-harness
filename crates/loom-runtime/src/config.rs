@@ -13,7 +13,7 @@ use loom_core::{LoomError, ModelParams, PermissionDecision, PermissionMode, Retr
 use loom_ext::abi::ExtensionRuntimeSettings;
 use loom_policy::PermissionRule;
 use loom_providers::{
-    Modality, ModelCapabilities, ModelInfo, ModelPricing, OpenAiChatCompat, WireApi,
+    CacheRetention, Modality, ModelCapabilities, ModelInfo, ModelPricing, OpenAiChatCompat, WireApi,
 };
 use loom_session::CompactionConfig;
 
@@ -47,6 +47,10 @@ pub struct RuntimeConfig {
     /// Opt into provider prompt caching when the catalog does not declare it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<bool>,
+    /// Unified prompt-cache retention tier (`none`, `short`, `long`). Takes
+    /// precedence over `prompt_cache` when both are set at the same layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_retention: Option<CacheRetention>,
     #[serde(default)]
     pub models: BTreeMap<String, ModelOverride>,
     /// Named provider backends; each provider's models join the catalog under
@@ -321,6 +325,8 @@ pub struct ProviderSettings {
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_retention: Option<CacheRetention>,
     /// Legacy OpenAI Chat preset selector: `auto`, `openai`,
     /// `openai-compatible`, or `deepseek`. Superseded by [`Self::compat`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -356,6 +362,7 @@ impl ProviderSettings {
                 .clone()
                 .or_else(|| self.api_key_env.clone()),
             prompt_cache: overlay.prompt_cache.or(self.prompt_cache),
+            cache_retention: overlay.cache_retention.or(self.cache_retention),
             request_flavor: overlay
                 .request_flavor
                 .clone()
@@ -526,6 +533,7 @@ impl RuntimeConfig {
             params: merge_params(&self.params, &overlay.params),
             thinking: overlay.thinking.clone().or_else(|| self.thinking.clone()),
             prompt_cache: overlay.prompt_cache.or(self.prompt_cache),
+            cache_retention: overlay.cache_retention.or(self.cache_retention),
             models,
             providers,
             compaction,

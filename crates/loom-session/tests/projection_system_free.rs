@@ -41,6 +41,8 @@ fn v2_non_projected_entry_kinds_are_ignored() {
                     output_tokens: 2,
                     cache_read_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    cache_creation_5m_input_tokens: None,
+                    cache_creation_1h_input_tokens: None,
                     budget_units: None,
                     reasoning_tokens: None,
                 },

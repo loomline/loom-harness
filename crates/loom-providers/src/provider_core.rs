@@ -238,6 +238,7 @@ impl ProviderCore {
             auth_style,
             extra_headers: self.extra_headers.clone(),
             default_headers,
+            merge_csv_headers: Vec::new(),
             header_hooks: self.header_hooks.clone(),
             response_observers: self.response_observers.clone(),
             client: self.client.clone(),

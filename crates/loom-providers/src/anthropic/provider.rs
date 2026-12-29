@@ -5,18 +5,21 @@ use loom_core::{ModelProvider, ModelRequest, ModelStream};
 
 use super::request::build_anthropic_messages_request_for_provider;
 use super::stream::AnthropicState;
-use super::{ANTHROPIC_VERSION, DEFAULT_BASE_URL, DEFAULT_PROVIDER_NAME};
+use super::{
+    ANTHROPIC_EXTENDED_CACHE_TTL_BETA, ANTHROPIC_VERSION, DEFAULT_BASE_URL, DEFAULT_PROVIDER_NAME,
+};
 use crate::auth::{AuthProvider, AuthStyle, ProviderAuth};
 use crate::catalog::{ModelCapabilities, ModelCatalog, WireApi};
 use crate::hooks::{ProviderResponseObserver, RequestHeaderHook};
 use crate::images::ANTHROPIC_MEDIA_LIMITS;
 use crate::provider_core::ProviderCore;
+use crate::spec::CacheRetention;
 use crate::transport::stream_sse;
 
 #[derive(Clone)]
 pub struct AnthropicMessagesProvider {
     pub(crate) core: ProviderCore,
-    pub(crate) prompt_cache: bool,
+    pub(crate) cache_retention: CacheRetention,
 }
 
 impl AnthropicMessagesProvider {
@@ -35,7 +38,7 @@ impl AnthropicMessagesProvider {
     pub(crate) fn from_core(core: ProviderCore) -> Self {
         Self {
             core,
-            prompt_cache: false,
+            cache_retention: CacheRetention::None,
         }
     }
 
@@ -85,8 +88,23 @@ impl AnthropicMessagesProvider {
     /// Defaults to off so request bodies stay byte-for-byte stable unless a
     /// caller explicitly enables caching.
     pub fn with_prompt_cache(mut self, prompt_cache: bool) -> Self {
-        self.prompt_cache = prompt_cache;
+        self.cache_retention = if prompt_cache {
+            CacheRetention::Short
+        } else {
+            CacheRetention::None
+        };
         self
+    }
+
+    /// Configure prompt-cache retention tier (`None`, `Short` = 5m, `Long` = 1h
+    /// with the `extended-cache-ttl-2025-04-11` beta header).
+    pub fn with_cache_retention(mut self, retention: CacheRetention) -> Self {
+        self.cache_retention = retention;
+        self
+    }
+
+    pub fn cache_retention(&self) -> CacheRetention {
+        self.cache_retention
     }
 
     /// Attach effective model capabilities for request-boundary media and
@@ -150,7 +168,7 @@ impl ModelProvider for AnthropicMessagesProvider {
     }
 
     fn stream(&self, request: ModelRequest) -> ModelStream {
-        let config = self.core.transport_config(
+        let mut config = self.core.transport_config(
             &WireApi::AnthropicMessages,
             &request.model,
             "/v1/messages",
@@ -162,8 +180,13 @@ impl ModelProvider for AnthropicMessagesProvider {
             ],
             ANTHROPIC_MEDIA_LIMITS,
         );
+        if self.cache_retention == CacheRetention::Long {
+            config
+                .merge_csv_headers
+                .push(("anthropic-beta", ANTHROPIC_EXTENDED_CACHE_TTL_BETA));
+        }
         let provider_name = config.provider_name.clone();
-        let prompt_cache = self.prompt_cache;
+        let cache_retention = self.cache_retention;
         let body_provider = provider_name.clone();
         stream_sse(
             config,
@@ -171,7 +194,7 @@ impl ModelProvider for AnthropicMessagesProvider {
             move |req, caps| {
                 build_anthropic_messages_request_for_provider(
                     req,
-                    prompt_cache,
+                    cache_retention,
                     caps,
                     &body_provider,
                 )

@@ -543,6 +543,18 @@ pub struct Usage {
     pub cache_read_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<u64>,
+    /// Sub-breakdown of `cache_creation_input_tokens` written with a 5-minute
+    /// TTL (for example Anthropic `cache_creation.ephemeral_5m_input_tokens`).
+    /// Never added on top of `cache_creation_input_tokens` in
+    /// [`Usage::prompt_tokens`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_5m_input_tokens: Option<u64>,
+    /// Sub-breakdown of `cache_creation_input_tokens` written with a 1-hour
+    /// TTL (for example Anthropic `cache_creation.ephemeral_1h_input_tokens`).
+    /// Never added on top of `cache_creation_input_tokens` in
+    /// [`Usage::prompt_tokens`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_input_tokens: Option<u64>,
     /// Provider-supplied budget units for this response. Absent when the
     /// provider does not report it, so existing wire/session JSON stays
     /// unchanged and callers fall back to weighted token accounting.

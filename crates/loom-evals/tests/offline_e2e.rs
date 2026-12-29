@@ -684,6 +684,7 @@ async fn runtime_session_prompt_cache_key_and_breakpoints_hold_across_sticky_too
             base_url: Some("http://localhost:1".to_string()),
             api_key_env: Some("EVAL_API_KEY".to_string()),
             prompt_cache: Some(true),
+            cache_retention: None,
             api: None,
             request_flavor: None,
             compat: None,

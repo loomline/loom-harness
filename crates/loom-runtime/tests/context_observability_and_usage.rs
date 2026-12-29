@@ -59,6 +59,8 @@ async fn runtime_job_executor_tags_auxiliary_usage_and_records_provider_model() 
         output_tokens: 40,
         cache_read_input_tokens: Some(800),
         cache_creation_input_tokens: Some(0),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
@@ -72,6 +74,8 @@ async fn runtime_job_executor_tags_auxiliary_usage_and_records_provider_model() 
         output_tokens: 200,
         cache_read_input_tokens: Some(0),
         cache_creation_input_tokens: Some(0),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     });

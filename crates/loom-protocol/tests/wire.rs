@@ -32,6 +32,8 @@ fn assistant_message_with_media() -> Message {
         output_tokens: 20,
         cache_read_input_tokens: Some(1),
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     });

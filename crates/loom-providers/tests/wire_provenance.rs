@@ -128,28 +128,28 @@ fn formatted_s3_provenance_envelopes_render_identically_across_all_three_provide
     // 3 breakpoints total: last tool, system, last S2 block — zero on S3!
     assert_eq!(cache_breakpoint_count(&anthropic), 3);
 
-    // 2. OpenAI Chat Completions API.
+    // 2. OpenAI Chat Completions API (openai_default has supports_developer_role = true).
     let openai_chat = build_openai_chat_request(&req).unwrap();
     let chat_messages = openai_chat["messages"].as_array().unwrap();
-    // system + user + assistant(tool_call) + tool(result) + 2 S3 user messages = 6.
+    // system + user + assistant(tool_call) + tool(result) + 2 S3 developer messages = 6.
     assert_eq!(chat_messages.len(), 6, "{chat_messages:?}");
     assert_eq!(chat_messages[3]["role"], "tool");
     assert_eq!(chat_messages[3]["content"], "[package]\nname = \"demo\"");
-    assert_eq!(chat_messages[4]["role"], "user");
+    assert_eq!(chat_messages[4]["role"], "developer");
     assert_eq!(chat_messages[4]["content"], expected_untrusted);
-    assert_eq!(chat_messages[5]["role"], "user");
+    assert_eq!(chat_messages[5]["role"], "developer");
     assert_eq!(chat_messages[5]["content"], expected_trusted);
 
     // 3. OpenAI Responses API.
     let openai_responses = build_openai_responses_request(&req).unwrap();
     let input = openai_responses["input"].as_array().unwrap();
-    // user + function_call + function_call_output + 2 S3 user messages = 5.
+    // user + function_call + function_call_output + 2 S3 developer messages = 5.
     assert_eq!(input.len(), 5, "{input:?}");
     assert_eq!(input[2]["type"], "function_call_output");
     assert_eq!(input[2]["output"], "[package]\nname = \"demo\"");
-    assert_eq!(input[3]["role"], "user");
+    assert_eq!(input[3]["role"], "developer");
     assert_eq!(input[3]["content"][0]["text"], expected_untrusted);
-    assert_eq!(input[4]["role"], "user");
+    assert_eq!(input[4]["role"], "developer");
     assert_eq!(input[4]["content"][0]["text"], expected_trusted);
 
     // Confirm exact wire-text identity across all 3 providers for both envelopes

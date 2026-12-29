@@ -15,8 +15,24 @@ use crate::openai::chat::OpenAiChatCompat;
 
 /// Option key controlling Anthropic-style ephemeral prompt caching breakpoints.
 pub const OPTION_PROMPT_CACHE: &str = "prompt_cache";
+/// Option key controlling provider-agnostic [`CacheRetention`] (`none`, `short`, `long`).
+pub const OPTION_CACHE_RETENTION: &str = "cache_retention";
 /// Option key carrying serialized [`OpenAiChatCompat`] gateway compatibility switches.
 pub const OPTION_COMPAT: &str = "compat";
+
+/// Provider-agnostic prompt-cache retention tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheRetention {
+    /// Disable prompt caching breakpoints and cache-retention hints.
+    None,
+    /// Short-lived cache (Anthropic default 5m ephemeral, OpenAI default retention).
+    #[default]
+    Short,
+    /// Extended cache (Anthropic 1h ephemeral + extended-cache-ttl beta header;
+    /// OpenAI `prompt_cache_retention: "24h"` when endpoint compat allows it).
+    Long,
+}
 
 /// Wire-agnostic configuration for a single provider endpoint.
 ///
@@ -72,6 +88,41 @@ impl ProviderConfig {
                 self.provider
             ))
         })
+    }
+
+    pub fn with_cache_retention(self, retention: CacheRetention) -> Self {
+        let value = serde_json::to_value(retention).expect("CacheRetention serializes to JSON");
+        self.with_option(OPTION_CACHE_RETENTION, value)
+    }
+
+    pub fn cache_retention(&self) -> Result<Option<CacheRetention>, LoomError> {
+        let Some(value) = self.option(OPTION_CACHE_RETENTION) else {
+            return Ok(None);
+        };
+        serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|error| {
+                LoomError::config(format!(
+                    "provider `{}` option `{OPTION_CACHE_RETENTION}` is invalid: {error}",
+                    self.provider
+                ))
+            })
+    }
+
+    /// Resolve effective [`CacheRetention`]: explicit `cache_retention` wins
+    /// over legacy boolean `prompt_cache` (`true` -> `Short`, `false` -> `None`).
+    pub fn resolved_cache_retention(&self) -> Result<Option<CacheRetention>, LoomError> {
+        let explicit = self.cache_retention()?;
+        let legacy = self.prompt_cache()?;
+        Ok(explicit.or_else(|| {
+            legacy.map(|enabled| {
+                if enabled {
+                    CacheRetention::Short
+                } else {
+                    CacheRetention::None
+                }
+            })
+        }))
     }
 
     pub fn with_openai_chat_compat(self, compat: &OpenAiChatCompat) -> Self {

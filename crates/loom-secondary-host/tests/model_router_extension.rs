@@ -274,6 +274,7 @@ fn router_config(default_model: &str) -> RuntimeConfig {
             base_url: None,
             api_key_env: Some("LOCAL_API_KEY".to_string()),
             prompt_cache: None,
+            cache_retention: None,
             api: None,
             request_flavor: None,
             compat: None,

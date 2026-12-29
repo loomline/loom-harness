@@ -212,6 +212,11 @@ pub struct ModelPricing {
     pub cache_read_per_million: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_per_million: Option<f64>,
+    /// Optional 1-hour cache-write rate in USD per million tokens. When unset
+    /// and `usage.cache_creation_1h_input_tokens` is present, falls back to
+    /// `2.0 * input_per_million`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_per_million: Option<f64>,
 }
 
 impl ModelPricing {
@@ -222,8 +227,21 @@ impl ModelPricing {
         let output = usage.output_tokens as f64 * self.output_per_million.unwrap_or(0.0);
         let cache_read = usage.cache_read_input_tokens.unwrap_or(0) as f64
             * self.cache_read_per_million.unwrap_or(0.0);
-        let cache_write = usage.cache_creation_input_tokens.unwrap_or(0) as f64
-            * self.cache_write_per_million.unwrap_or(0.0);
+        let rate_5m = self.cache_write_per_million.unwrap_or(0.0);
+        let rate_1h = self
+            .cache_write_1h_per_million
+            .unwrap_or_else(|| self.input_per_million.map_or(0.0, |rate| rate * 2.0));
+        let total_write = usage.cache_creation_input_tokens.unwrap_or(0);
+        let cache_write = if usage.cache_creation_5m_input_tokens.is_some()
+            || usage.cache_creation_1h_input_tokens.is_some()
+        {
+            let write_5m = usage.cache_creation_5m_input_tokens.unwrap_or(0);
+            let write_1h = usage.cache_creation_1h_input_tokens.unwrap_or(0);
+            let unattributed = total_write.saturating_sub(write_5m.saturating_add(write_1h));
+            write_5m.saturating_add(unattributed) as f64 * rate_5m + write_1h as f64 * rate_1h
+        } else {
+            total_write as f64 * rate_5m
+        };
         (input + output + cache_read + cache_write) / 1e6
     }
 }
@@ -767,6 +785,10 @@ pub fn validate_model_capabilities(capabilities: &ModelCapabilities) -> Result<(
             ("output_per_million", pricing.output_per_million),
             ("cache_read_per_million", pricing.cache_read_per_million),
             ("cache_write_per_million", pricing.cache_write_per_million),
+            (
+                "cache_write_1h_per_million",
+                pricing.cache_write_1h_per_million,
+            ),
         ];
         for (name, value) in prices {
             if let Some(value) = value

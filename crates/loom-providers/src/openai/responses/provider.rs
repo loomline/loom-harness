@@ -12,11 +12,14 @@ use crate::hooks::{ProviderResponseObserver, RequestHeaderHook};
 use crate::images::OPENAI_MEDIA_LIMITS;
 use crate::openai::DEFAULT_BASE_URL;
 use crate::provider_core::ProviderCore;
+use crate::spec::CacheRetention;
 use crate::transport::stream_sse;
 
 #[derive(Clone)]
 pub struct OpenAiResponsesProvider {
     core: ProviderCore,
+    cache_retention: CacheRetention,
+    supports_prompt_cache_retention: Option<bool>,
 }
 
 impl OpenAiResponsesProvider {
@@ -33,7 +36,11 @@ impl OpenAiResponsesProvider {
     }
 
     pub(crate) fn from_core(core: ProviderCore) -> Self {
-        Self { core }
+        Self {
+            core,
+            cache_retention: CacheRetention::Short,
+            supports_prompt_cache_retention: None,
+        }
     }
 
     pub fn with_provider_name(mut self, name: impl Into<String>) -> Self {
@@ -96,6 +103,34 @@ impl OpenAiResponsesProvider {
         self
     }
 
+    /// Configure prompt-cache retention tier (`None` omits cache routing keys,
+    /// `Short` keeps default retention, `Long` emits
+    /// `prompt_cache_retention: "24h"` when endpoint compat allows it).
+    pub fn with_cache_retention(mut self, retention: CacheRetention) -> Self {
+        self.cache_retention = retention;
+        self
+    }
+
+    pub fn cache_retention(&self) -> CacheRetention {
+        self.cache_retention
+    }
+
+    /// Override whether this endpoint accepts `prompt_cache_retention: "24h"`.
+    /// When unset, inferred lazily from `base_url` (`api.openai.com`).
+    pub fn with_supports_prompt_cache_retention(mut self, supported: bool) -> Self {
+        self.supports_prompt_cache_retention = Some(supported);
+        self
+    }
+
+    pub fn supports_prompt_cache_retention(&self) -> bool {
+        self.supports_prompt_cache_retention.unwrap_or_else(|| {
+            self.core
+                .base_url()
+                .to_ascii_lowercase()
+                .contains("api.openai.com")
+        })
+    }
+
     pub fn stream_idle_timeout(&self) -> Option<Duration> {
         self.core.stream_idle_timeout()
     }
@@ -148,10 +183,20 @@ impl ModelProvider for OpenAiResponsesProvider {
         );
         let provider_name = config.provider_name.clone();
         let body_provider = provider_name.clone();
+        let cache_retention = self.cache_retention;
+        let supports_prompt_cache_retention = self.supports_prompt_cache_retention();
         stream_sse(
             config,
             request,
-            move |req, caps| build_openai_responses_request_for_provider(req, caps, &body_provider),
+            move |req, caps| {
+                build_openai_responses_request_for_provider(
+                    req,
+                    caps,
+                    &body_provider,
+                    cache_retention,
+                    supports_prompt_cache_retention,
+                )
+            },
             move |req| ResponsesState::new(provider_name, req.model.clone()),
         )
     }

@@ -43,6 +43,10 @@ pub struct OpenAiChatCompat {
     /// Emit Anthropic-style `cache_control: {"type": "ephemeral"}` breakpoints
     /// on system and last S1+S2 message blocks for gateways that expect them.
     pub cache_control_format: bool,
+    /// Emit `prompt_cache_retention: "24h"` when [`crate::CacheRetention::Long`]
+    /// is requested. Enabled for native OpenAI endpoints and off by default for
+    /// third-party gateways that may reject the parameter.
+    pub supports_prompt_cache_retention: bool,
     /// Optional reasoning toggle key/format (e.g. `"enable_thinking"`,
     /// `"thinking"`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -68,6 +72,7 @@ impl OpenAiChatCompat {
             tool_result_name: false,
             assistant_after_tool_result: false,
             cache_control_format: false,
+            supports_prompt_cache_retention: true,
             thinking_format: None,
         }
     }
@@ -84,6 +89,7 @@ impl OpenAiChatCompat {
             tool_result_name: false,
             assistant_after_tool_result: false,
             cache_control_format: false,
+            supports_prompt_cache_retention: false,
             thinking_format: None,
         }
     }
@@ -101,6 +107,7 @@ impl OpenAiChatCompat {
             tool_result_name: false,
             assistant_after_tool_result: false,
             cache_control_format: false,
+            supports_prompt_cache_retention: false,
             thinking_format: None,
         }
     }

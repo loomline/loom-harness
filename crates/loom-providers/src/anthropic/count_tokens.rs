@@ -1,12 +1,13 @@
 use loom_core::{ErrorKind, ErrorPhase, LoomError, ModelRequest};
 use serde::Deserialize;
 
-use super::ANTHROPIC_VERSION;
 use super::provider::AnthropicMessagesProvider;
 use super::request::build_anthropic_messages_request_for_provider;
-use crate::auth::{AuthStyle, apply_headers};
+use super::{ANTHROPIC_EXTENDED_CACHE_TTL_BETA, ANTHROPIC_VERSION};
+use crate::auth::{AuthStyle, apply_headers, merge_csv_header};
 use crate::errors::{classify_http_error, classify_stream_read_error, classify_transport_error};
 use crate::shared::race_cancel;
+use crate::spec::CacheRetention;
 use crate::tokens::TokenEstimate;
 use crate::transport::prepare_request_headers_for_spec;
 
@@ -23,7 +24,7 @@ impl AnthropicMessagesProvider {
     pub async fn count_tokens(&self, request: &ModelRequest) -> Result<TokenEstimate, LoomError> {
         let mut body = build_anthropic_messages_request_for_provider(
             request,
-            self.prompt_cache,
+            self.cache_retention,
             None,
             self.core.provider_name(),
         )?;
@@ -49,7 +50,7 @@ impl AnthropicMessagesProvider {
             self.core.base_url().trim_end_matches('/')
         );
         let cancel = &request.attempt.cancel;
-        let headers = prepare_request_headers_for_spec(
+        let mut headers = prepare_request_headers_for_spec(
             self.core.auth(),
             self.core.extra_headers(),
             self.core.client(),
@@ -63,6 +64,13 @@ impl AnthropicMessagesProvider {
             cancel,
         )
         .await?;
+        if self.cache_retention == CacheRetention::Long {
+            merge_csv_header(
+                &mut headers,
+                "anthropic-beta",
+                ANTHROPIC_EXTENDED_CACHE_TTL_BETA,
+            );
+        }
         let response = match race_cancel(
             apply_headers(self.core.client().post(&url), &headers)
                 .body(body_text)

@@ -125,6 +125,7 @@ pub fn host_config(model: &str, permission_mode: Option<&str>) -> RuntimeConfig 
             base_url: Some("http://localhost:1".to_string()),
             api_key_env: Some("HOST_API_KEY".to_string()),
             prompt_cache: None,
+            cache_retention: None,
             api: None,
             request_flavor: None,
             compat: None,

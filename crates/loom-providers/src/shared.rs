@@ -407,7 +407,9 @@ pub(crate) fn join_text_blocks_iter<'a>(
     let mut out = String::new();
     let mut first = true;
     for block in blocks {
-        if let Some(text) = text_of_block(block) {
+        if let Some(text) = text_of_block(block)
+            && !text.trim().is_empty()
+        {
             if !first {
                 out.push_str(separator);
             }

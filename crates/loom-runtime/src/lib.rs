@@ -120,6 +120,7 @@ pub use extensions::{
 pub use extensions::{RuntimeBoardService, RuntimeMilestoneArtifactsService};
 #[cfg(feature = "packages")]
 pub use loom_packages::PackageValidator;
+pub use loom_providers::CacheRetention;
 pub use loom_providers::ProviderFactory;
 #[cfg(feature = "tasks")]
 pub use loom_tasks::{
@@ -165,8 +166,8 @@ pub use permission_grants::{
 pub use prompt::{PromptParts, build_prompt};
 pub use provider::{
     DEFAULT_UNCONFIGURED_MESSAGE, ProviderBuildRequest, RequestHeaderBridge,
-    UNCONFIGURED_PROVIDER_NAME, UnconfiguredProvider, build_provider, effective_prompt_cache,
-    is_missing_credentials_error,
+    UNCONFIGURED_PROVIDER_NAME, UnconfiguredProvider, build_provider, effective_cache_retention,
+    effective_prompt_cache, is_missing_credentials_error,
 };
 pub use services::{
     Clock, DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS, DEFAULT_SESSIONS_SUBDIR, SessionEventSink,

@@ -100,15 +100,41 @@ fn assistant_after_tool_result_inserts_separator_across_s2_to_s3_boundary_only_w
         )]),
     ];
 
-    let compat_enabled = OpenAiChatCompat {
+    let compat_dev_enabled = OpenAiChatCompat {
+        supports_developer_role: true,
+        assistant_after_tool_result: true,
+        ..OpenAiChatCompat::openai_default()
+    };
+    let compat_user_fallback = OpenAiChatCompat {
+        supports_developer_role: false,
         assistant_after_tool_result: true,
         ..OpenAiChatCompat::openai_default()
     };
 
-    // 1. Non-empty S3 after trailing S2 Role::Tool -> inserts assistant separator.
+    // 1a. Text-only S3 with `supports_developer_role = true` emits `developer`
+    //     without inserting a synthetic assistant separator.
     let mut with_s3 = request(s2.clone());
     with_s3.ephemeral_tail = vec![Message::user("[s3] active goal")];
-    let body = build_openai_chat_request_with_compat(&with_s3, &compat_enabled).unwrap();
+    let body_dev = build_openai_chat_request_with_compat(&with_s3, &compat_dev_enabled).unwrap();
+    let roles_dev: Vec<&str> = body_dev["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|msg| msg["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles_dev,
+        vec!["user", "assistant", "tool", "developer"],
+        "developer-role S3 must not insert synthetic assistant separator: {body_dev}"
+    );
+    assert_eq!(
+        body_dev["messages"][3]["content"],
+        json!("[s3] active goal")
+    );
+
+    // 1b. Text-only S3 with `supports_developer_role = false` falls back to
+    //     `user` and inserts the assistant separator after `tool`.
+    let body = build_openai_chat_request_with_compat(&with_s3, &compat_user_fallback).unwrap();
     let roles: Vec<&str> = body["messages"]
         .as_array()
         .unwrap()
@@ -123,9 +149,41 @@ fn assistant_after_tool_result_inserts_separator_across_s2_to_s3_boundary_only_w
     assert_eq!(body["messages"][3]["content"], json!(""));
     assert_eq!(body["messages"][4]["content"], json!("[s3] active goal"));
 
+    // 1c. Media-bearing S3 with `supports_developer_role = true` falls back to
+    //     `user` and inserts the assistant separator after `tool`.
+    let mut media_s3 = request(s2.clone());
+    media_s3.ephemeral_tail = vec![Message::new(
+        Role::User,
+        vec![
+            ContentBlock::text("s3 screenshot"),
+            ContentBlock::Media {
+                kind: MediaKind::Image,
+                media_type: "image/png".into(),
+                source: MediaSource::Base64 {
+                    data: "AAAA".into(),
+                },
+                name: None,
+            },
+        ],
+    )];
+    let body_media_s3 =
+        build_openai_chat_request_with_compat(&media_s3, &compat_dev_enabled).unwrap();
+    let roles_media_s3: Vec<&str> = body_media_s3["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|msg| msg["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles_media_s3,
+        vec!["user", "assistant", "tool", "assistant", "user"],
+        "media S3 must fall back to user with assistant separator: {body_media_s3}"
+    );
+
     // 2. Empty S3 (and unrenderable S3) -> no spurious trailing assistant separator.
     let without_s3 = request(s2.clone());
-    let body_no_s3 = build_openai_chat_request_with_compat(&without_s3, &compat_enabled).unwrap();
+    let body_no_s3 =
+        build_openai_chat_request_with_compat(&without_s3, &compat_user_fallback).unwrap();
     let roles_no_s3: Vec<&str> = body_no_s3["messages"]
         .as_array()
         .unwrap()
@@ -139,8 +197,9 @@ fn assistant_after_tool_result_inserts_separator_across_s2_to_s3_boundary_only_w
     );
 
     let mut empty_s3 = request(s2.clone());
-    empty_s3.ephemeral_tail = vec![Message::user("")];
-    let body_empty_s3 = build_openai_chat_request_with_compat(&empty_s3, &compat_enabled).unwrap();
+    empty_s3.ephemeral_tail = vec![Message::user("   ")];
+    let body_empty_s3 =
+        build_openai_chat_request_with_compat(&empty_s3, &compat_user_fallback).unwrap();
     let roles_empty_s3: Vec<&str> = body_empty_s3["messages"]
         .as_array()
         .unwrap()
@@ -150,11 +209,12 @@ fn assistant_after_tool_result_inserts_separator_across_s2_to_s3_boundary_only_w
     assert_eq!(
         roles_empty_s3,
         vec!["user", "assistant", "tool"],
-        "empty user message in ephemeral_tail must not emit trailing assistant separator: {body_empty_s3}"
+        "whitespace-only user message in ephemeral_tail must not emit trailing assistant separator: {body_empty_s3}"
     );
 
     // 3. Flag disabled -> leaves tool -> user(S3) untouched.
     let compat_disabled = OpenAiChatCompat {
+        supports_developer_role: false,
         assistant_after_tool_result: false,
         ..OpenAiChatCompat::openai_default()
     };
@@ -167,8 +227,10 @@ fn assistant_after_tool_result_inserts_separator_across_s2_to_s3_boundary_only_w
         .collect();
     assert_eq!(roles_disabled, vec!["user", "assistant", "tool", "user"]);
 
-    // 4. Enabled alongside cache_control_format -> separator sits between S2 and S3, zero S3 breakpoints.
+    // 4. Enabled alongside cache_control_format -> separator sits between S2 and S3,
+    //    breakpoint lands on S2 tool message, zero S3 breakpoints.
     let compat_cached = OpenAiChatCompat {
+        supports_developer_role: false,
         assistant_after_tool_result: true,
         cache_control_format: true,
         ..OpenAiChatCompat::openai_default()
@@ -183,6 +245,10 @@ fn assistant_after_tool_result_inserts_separator_across_s2_to_s3_boundary_only_w
     assert_eq!(
         roles_cached,
         vec!["user", "assistant", "tool", "assistant", "user"]
+    );
+    assert_eq!(
+        body_cached["messages"][2]["content"],
+        json!([{"type": "text", "text": "ok", "cache_control": {"type": "ephemeral"}}])
     );
     assert!(
         body_cached["messages"][4].get("cache_control").is_none()
@@ -201,7 +267,7 @@ fn assistant_after_tool_result_inserts_separator_across_s2_to_s3_boundary_only_w
             "c2",
             Some("screenshot".into()),
             vec![
-                ContentBlock::text("captured"),
+                ContentBlock::text("   "),
                 ContentBlock::Media {
                     kind: MediaKind::Image,
                     media_type: "image/png".into(),
@@ -215,7 +281,7 @@ fn assistant_after_tool_result_inserts_separator_across_s2_to_s3_boundary_only_w
         )]),
     ]);
     let body_media =
-        build_openai_chat_request_with_compat(&media_tool_req, &compat_enabled).unwrap();
+        build_openai_chat_request_with_compat(&media_tool_req, &compat_user_fallback).unwrap();
     let roles_media: Vec<&str> = body_media["messages"]
         .as_array()
         .unwrap()
@@ -227,5 +293,54 @@ fn assistant_after_tool_result_inserts_separator_across_s2_to_s3_boundary_only_w
         vec!["user", "assistant", "tool", "assistant", "user"],
         "tool media follow-up user message must be preceded by assistant separator: {body_media}"
     );
+    assert_eq!(
+        body_media["messages"][2]["content"],
+        json!("(see attached image)")
+    );
     assert_eq!(body_media["messages"][3]["content"], json!(""));
+}
+
+#[test]
+fn openai_responses_drops_whitespace_only_text_and_hint_blocks() {
+    let mut req = request(vec![
+        Message::new(
+            Role::User,
+            vec![
+                ContentBlock::text("   \n\t "),
+                ContentBlock::hint("  "),
+                ContentBlock::text("real text"),
+            ],
+        ),
+        Message::new(Role::User, vec![ContentBlock::text("   ")]),
+        assistant(vec![ContentBlock::text("   "), ContentBlock::text("reply")]),
+        assistant(vec![ContentBlock::tool_call("c1", "img_tool", json!({}))]),
+        Message::tool_results(vec![ContentBlock::tool_result(
+            "c1",
+            Some("img_tool".into()),
+            vec![
+                ContentBlock::text("  "),
+                ContentBlock::image("image/png", "AAAA"),
+            ],
+            false,
+        )]),
+    ]);
+    req.system = Some("   ".into());
+    req.ephemeral_tail = vec![Message::user("  \n ")];
+
+    let body = loom_providers::build_openai_responses_request(&req).unwrap();
+    assert!(body.get("instructions").is_none());
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 4, "{input:?}");
+    assert_eq!(
+        input[0]["content"],
+        json!([{"type": "input_text", "text": "real text"}])
+    );
+    assert_eq!(
+        input[1]["content"],
+        json!([{"type": "output_text", "text": "reply"}])
+    );
+    assert_eq!(
+        input[3]["output"],
+        json!([{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}])
+    );
 }

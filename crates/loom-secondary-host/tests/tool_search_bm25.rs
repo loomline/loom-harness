@@ -141,6 +141,7 @@ async fn secondary_host_uses_bm25_tool_search_lazy_loader_and_persisted_activati
             base_url: Some("http://localhost:1".to_string()),
             api_key_env: Some("MOCK_KEY".to_string()),
             prompt_cache: None,
+            cache_retention: None,
             api: None,
             request_flavor: None,
             compat: None,

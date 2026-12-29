@@ -38,6 +38,8 @@ pub(crate) fn cost_report_for_provider(
             output_tokens: total.output_tokens,
             cache_read_input_tokens: Some(total.cache_read_input_tokens),
             cache_creation_input_tokens: Some(total.cache_creation_input_tokens),
+            cache_creation_5m_input_tokens: total.cache_creation_5m_input_tokens,
+            cache_creation_1h_input_tokens: total.cache_creation_1h_input_tokens,
             budget_units: None,
             reasoning_tokens: total.reasoning_tokens,
         };

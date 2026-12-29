@@ -10,7 +10,9 @@ use loom_core::{
 use serde_json::Value;
 use tracing::Instrument;
 
-use crate::auth::{AuthStyle, RequestParts, apply_headers, ensure_header, set_header};
+use crate::auth::{
+    AuthStyle, RequestParts, apply_headers, ensure_header, merge_csv_header, set_header,
+};
 use crate::catalog::{ModelCapabilities, validate_request_capabilities};
 use crate::errors::{SendOutcome, classify_stream_read_error, http_status_of, send_once};
 use crate::hooks::{
@@ -43,6 +45,9 @@ pub(crate) struct SseTransportConfig {
     pub auth_style: AuthStyle,
     pub extra_headers: Vec<(String, String)>,
     pub default_headers: Vec<(&'static str, &'static str)>,
+    /// Optional comma-separated header tokens merged after header hooks so
+    /// protocol-required feature flags coexist with user/hook flags.
+    pub merge_csv_headers: Vec<(&'static str, &'static str)>,
     pub header_hooks: Vec<Arc<dyn RequestHeaderHook>>,
     pub response_observers: Vec<Arc<dyn ProviderResponseObserver>>,
     pub client: reqwest::Client,
@@ -312,6 +317,9 @@ where
             yield ModelEvent::Error(error);
             return;
         }
+        for (name, value) in &config.merge_csv_headers {
+            merge_csv_header(&mut headers, name, value);
+        }
 
         // One attempt only: retries are owned by the core RetryMiddleware.
         let started_at = Instant::now();
@@ -555,6 +563,7 @@ mod tests {
             auth_style: AuthStyle::Bearer,
             extra_headers: vec![("X-Override".to_string(), "from-extra".to_string())],
             default_headers: vec![("content-type", "application/json")],
+            merge_csv_headers: Vec::new(),
             header_hooks: vec![Arc::new(
                 StaticHeaderHook::new(Vec::new()).with_header("x-hook", "applied"),
             )],

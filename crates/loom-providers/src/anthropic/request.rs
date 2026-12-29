@@ -9,13 +9,32 @@ use crate::params::{insert_anthropic_tool_choice, insert_stop, insert_top_p, mer
 use crate::shared::{
     ensure_json_object, json_f32, media_kind_label, outbound_blocks, unsupported_media,
 };
+use crate::spec::CacheRetention;
 
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 const DEFAULT_THINKING_BUDGET: u32 = 1024;
 const PDF_MEDIA_TYPE: &str = "application/pdf";
+/// Anthropic rejects requests carrying more than four `cache_control` markers.
+const MAX_CACHE_BREAKPOINTS: usize = 4;
 /// Anthropic rejects media inside error tool results, so detached media is
 /// re-attached after all tool_result blocks with this caption.
 const DETACHED_MEDIA_CAPTION: &str = "(media from failed tool results is attached here)";
+
+fn cache_retention_from_bool(prompt_cache: bool) -> CacheRetention {
+    if prompt_cache {
+        CacheRetention::Short
+    } else {
+        CacheRetention::None
+    }
+}
+
+fn cache_control_value(retention: CacheRetention) -> Option<Value> {
+    match retention {
+        CacheRetention::None => None,
+        CacheRetention::Short => Some(json!({"type": "ephemeral"})),
+        CacheRetention::Long => Some(json!({"type": "ephemeral", "ttl": "1h"})),
+    }
+}
 
 pub fn build_anthropic_messages_request(request: &ModelRequest) -> Result<Value, LoomError> {
     build_anthropic_messages_request_with_cache(request, false)
@@ -53,15 +72,36 @@ pub fn build_anthropic_messages_request_with_capabilities(
     prompt_cache: bool,
     capabilities: Option<&ModelCapabilities>,
 ) -> Result<Value, LoomError> {
-    build_anthropic_messages_request_for_provider(request, prompt_cache, capabilities, "anthropic")
+    build_anthropic_messages_request_with_retention(
+        request,
+        cache_retention_from_bool(prompt_cache),
+        capabilities,
+    )
+}
+
+/// Build an Anthropic Messages request with explicit [`CacheRetention`]
+/// (`None`, `Short` = 5m ephemeral, `Long` = 1h ephemeral) and effective model
+/// capabilities.
+pub fn build_anthropic_messages_request_with_retention(
+    request: &ModelRequest,
+    cache_retention: CacheRetention,
+    capabilities: Option<&ModelCapabilities>,
+) -> Result<Value, LoomError> {
+    build_anthropic_messages_request_for_provider(
+        request,
+        cache_retention,
+        capabilities,
+        "anthropic",
+    )
 }
 
 pub(crate) fn build_anthropic_messages_request_for_provider(
     request: &ModelRequest,
-    prompt_cache: bool,
+    cache_retention: CacheRetention,
     capabilities: Option<&ModelCapabilities>,
     provider_name: &str,
 ) -> Result<Value, LoomError> {
+    let cache_control = cache_control_value(cache_retention);
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
     let max_tokens = request.params.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
@@ -103,17 +143,51 @@ pub(crate) fn build_anthropic_messages_request_for_provider(
     }
 
     let mut mapped_messages: Vec<(String, Vec<Value>)> = Vec::new();
-    map_anthropic_messages(
-        &request.messages,
-        provider_name,
-        &request.model,
-        &mut mapped_messages,
-    )?;
     // Anchor the message cache breakpoint on S1+S2 BEFORE appending S3
     // `ephemeral_tail` so merged trailing user content keeps `cache_control`
     // pinned to the last stable S2 block rather than mutating S3 reminders.
-    if prompt_cache {
-        add_last_message_cache_breakpoint(&mut mapped_messages);
+    // When `skip_cache_write` is set (for example one-shot compaction
+    // summarization), anchor one non-system S2 message earlier so the request
+    // reads the warm session prefix without writing a throwaway cache entry.
+    if let Some(cache_control) = cache_control.as_ref() {
+        if request.skip_cache_write {
+            if let Some(last_idx) = request
+                .messages
+                .iter()
+                .rposition(|message| message.role != Role::System)
+            {
+                map_anthropic_messages(
+                    &request.messages[..last_idx],
+                    provider_name,
+                    &request.model,
+                    &mut mapped_messages,
+                )?;
+                if !mapped_messages.is_empty() {
+                    add_last_message_cache_breakpoint(&mut mapped_messages, cache_control);
+                }
+                map_anthropic_messages(
+                    &request.messages[last_idx..],
+                    provider_name,
+                    &request.model,
+                    &mut mapped_messages,
+                )?;
+            }
+        } else {
+            map_anthropic_messages(
+                &request.messages,
+                provider_name,
+                &request.model,
+                &mut mapped_messages,
+            )?;
+            add_last_message_cache_breakpoint(&mut mapped_messages, cache_control);
+        }
+    } else {
+        map_anthropic_messages(
+            &request.messages,
+            provider_name,
+            &request.model,
+            &mut mapped_messages,
+        )?;
     }
     map_anthropic_messages(
         &request.ephemeral_tail,
@@ -123,15 +197,15 @@ pub(crate) fn build_anthropic_messages_request_for_provider(
     )?;
 
     if let Some(system) = &request.system
-        && !system.is_empty()
+        && !system.trim().is_empty()
     {
-        if prompt_cache {
+        if let Some(cache_control) = cache_control.as_ref() {
             body.insert(
                 "system".into(),
                 json!([{
                     "type": "text",
                     "text": system,
-                    "cache_control": {"type": "ephemeral"},
+                    "cache_control": cache_control,
                 }]),
             );
         } else {
@@ -157,8 +231,10 @@ pub(crate) fn build_anthropic_messages_request_for_provider(
                 })
             })
             .collect();
-        if prompt_cache && let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut) {
-            last_tool.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        if let Some(cache_control) = cache_control.as_ref()
+            && let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut)
+        {
+            last_tool.insert("cache_control".into(), cache_control.clone());
         }
         body.insert("tools".into(), Value::Array(tools));
     }
@@ -176,6 +252,7 @@ pub(crate) fn build_anthropic_messages_request_for_provider(
     }
 
     merge_extra(&mut body, request.params.extra.as_ref());
+    enforce_max_cache_breakpoints(&mut body);
 
     Ok(Value::Object(body))
 }
@@ -284,7 +361,7 @@ fn map_anthropic_messages(
 /// (and the server-tool mutation blocks) inside user/system turns. Walk back
 /// from the end of the S1+S2 transcript to the last allowed block so trailing
 /// assistant content (including thinking and tool_use) is never marked.
-fn add_last_message_cache_breakpoint(messages: &mut [(String, Vec<Value>)]) {
+fn add_last_message_cache_breakpoint(messages: &mut [(String, Vec<Value>)], cache_control: &Value) {
     for (role, content) in messages.iter_mut().rev() {
         if role != "user" && role != "system" {
             continue;
@@ -309,10 +386,84 @@ fn add_last_message_cache_breakpoint(messages: &mut [(String, Vec<Value>)]) {
             {
                 continue;
             }
-            block.insert("cache_control".into(), json!({"type": "ephemeral"}));
+            block.insert("cache_control".into(), cache_control.clone());
             return;
         }
     }
+}
+
+fn count_cache_controls_in_value(value: &Value) -> usize {
+    match value {
+        Value::Object(obj) => {
+            let self_count = usize::from(obj.contains_key("cache_control"));
+            self_count + obj.get("content").map_or(0, count_cache_controls_in_value)
+        }
+        Value::Array(items) => items.iter().map(count_cache_controls_in_value).sum(),
+        _ => 0,
+    }
+}
+
+fn count_total_cache_breakpoints(body: &Map<String, Value>) -> usize {
+    ["system", "tools", "messages"]
+        .into_iter()
+        .filter_map(|key| body.get(key))
+        .map(count_cache_controls_in_value)
+        .sum()
+}
+
+fn strip_cache_controls_in_value(value: &mut Value, remaining: &mut usize) {
+    if *remaining == 0 {
+        return;
+    }
+    match value {
+        Value::Object(obj) => {
+            if obj.remove("cache_control").is_some() {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    return;
+                }
+            }
+            if let Some(content) = obj.get_mut("content") {
+                strip_cache_controls_in_value(content, remaining);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_cache_controls_in_value(item, remaining);
+                if *remaining == 0 {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Ensure the final wire body (after `merge_extra`) never exceeds Anthropic's
+/// 4-breakpoint limit. Excess markers are stripped oldest-first from
+/// `messages`, then `tools`, then `system`, preserving `system`, `tools`, and
+/// the most recent message breakpoints whenever possible.
+fn enforce_max_cache_breakpoints(body: &mut Map<String, Value>) {
+    let total = count_total_cache_breakpoints(body);
+    if total <= MAX_CACHE_BREAKPOINTS {
+        return;
+    }
+    let excess = total - MAX_CACHE_BREAKPOINTS;
+    let mut remaining = excess;
+    for section in ["messages", "tools", "system"] {
+        if remaining == 0 {
+            break;
+        }
+        if let Some(value) = body.get_mut(section) {
+            strip_cache_controls_in_value(value, &mut remaining);
+        }
+    }
+    tracing::warn!(
+        total_breakpoints = total,
+        stripped_breakpoints = excess - remaining,
+        max_breakpoints = MAX_CACHE_BREAKPOINTS,
+        "stripped excess Anthropic cache_control breakpoints after extra body merge"
+    );
 }
 
 fn push_mapped_message(messages: &mut Vec<(String, Vec<Value>)>, role: &str, content: Vec<Value>) {

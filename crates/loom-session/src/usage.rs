@@ -104,6 +104,8 @@ pub struct ModelUsageTotals {
     pub output_tokens: u64,
     pub cache_read_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
+    pub cache_creation_5m_input_tokens: Option<u64>,
+    pub cache_creation_1h_input_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
 }
 
@@ -127,6 +129,8 @@ pub fn usage_totals(session: &Session) -> Result<Vec<ModelUsageTotals>, LoomErro
                 output_tokens: 0,
                 cache_read_input_tokens: 0,
                 cache_creation_input_tokens: 0,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 reasoning_tokens: None,
             });
         totals.input_tokens = totals.input_tokens.saturating_add(usage.input_tokens);
@@ -137,6 +141,22 @@ pub fn usage_totals(session: &Session) -> Result<Vec<ModelUsageTotals>, LoomErro
         totals.cache_creation_input_tokens = totals
             .cache_creation_input_tokens
             .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0));
+        if let Some(write_5m) = usage.cache_creation_5m_input_tokens {
+            totals.cache_creation_5m_input_tokens = Some(
+                totals
+                    .cache_creation_5m_input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(write_5m),
+            );
+        }
+        if let Some(write_1h) = usage.cache_creation_1h_input_tokens {
+            totals.cache_creation_1h_input_tokens = Some(
+                totals
+                    .cache_creation_1h_input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(write_1h),
+            );
+        }
         if let Some(reasoning) = usage.reasoning_tokens {
             totals.reasoning_tokens = Some(
                 totals

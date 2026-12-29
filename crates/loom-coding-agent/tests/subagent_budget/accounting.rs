@@ -607,6 +607,8 @@ async fn budget_exhaustion_persists_final_message_and_usage_and_skips_tool_calls
         output_tokens: 15,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     });

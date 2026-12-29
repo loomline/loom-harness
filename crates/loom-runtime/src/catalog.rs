@@ -253,6 +253,9 @@ pub fn validate_providers_with_factory(
         if let Some(prompt_cache) = settings.prompt_cache {
             cfg = cfg.with_prompt_cache(prompt_cache);
         }
+        if let Some(retention) = settings.cache_retention {
+            cfg = cfg.with_cache_retention(retention);
+        }
         if let Some(compat) = &explicit_compat {
             cfg = cfg.with_openai_chat_compat(compat);
         }

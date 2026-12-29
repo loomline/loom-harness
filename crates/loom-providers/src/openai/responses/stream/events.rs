@@ -597,6 +597,8 @@ fn responses_usage(usage: Option<&Value>) -> Usage {
         output_tokens,
         cache_read_input_tokens: cached,
         cache_creation_input_tokens: cache_write,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units,
         reasoning_tokens,
     }

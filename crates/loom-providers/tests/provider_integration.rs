@@ -61,6 +61,7 @@ fn model_info_declared_and_effective_are_separate() {
             output_per_million: Some(15.0),
             cache_read_per_million: Some(0.3),
             cache_write_per_million: Some(3.75),
+            cache_write_1h_per_million: None,
         }),
     };
     let mut effective = declared.clone();
@@ -163,12 +164,15 @@ fn estimate_cost_arithmetic_includes_cache_tokens() {
         output_per_million: Some(15.0),
         cache_read_per_million: Some(0.3),
         cache_write_per_million: Some(3.75),
+        cache_write_1h_per_million: None,
     };
     let usage = Usage {
         input_tokens: 1_000_000,
         output_tokens: 500_000,
         cache_read_input_tokens: Some(200_000),
         cache_creation_input_tokens: Some(100_000),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
@@ -204,11 +208,52 @@ fn estimate_cost_arithmetic_includes_cache_tokens() {
         output_tokens: 1_000_000,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
     let cost = pricing.estimate_cost(&no_cache);
     assert!((cost - 18.0).abs() < 1e-9, "cost was {cost}");
+
+    // Dual-tier cache write billing: 5m at cache_write_per_million, 1h at
+    // cache_write_1h_per_million (or 2.0 * input_per_million when unset).
+    let dual_usage = Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_input_tokens: None,
+        cache_creation_input_tokens: Some(1_000_000),
+        cache_creation_5m_input_tokens: Some(400_000),
+        cache_creation_1h_input_tokens: Some(600_000),
+        budget_units: None,
+        reasoning_tokens: None,
+    };
+    let explicit_1h = ModelPricing {
+        input_per_million: Some(3.0),
+        output_per_million: Some(15.0),
+        cache_read_per_million: Some(0.3),
+        cache_write_per_million: Some(3.75),
+        cache_write_1h_per_million: Some(6.0),
+    };
+    assert!((explicit_1h.estimate_cost(&dual_usage) - 5.10).abs() < 1e-9);
+
+    let fallback_1h = ModelPricing {
+        cache_write_1h_per_million: None,
+        ..explicit_1h.clone()
+    };
+    assert!((fallback_1h.estimate_cost(&dual_usage) - 5.10).abs() < 1e-9);
+
+    let mut bad_caps = capabilities.clone();
+    bad_caps.pricing = Some(ModelPricing {
+        cache_write_1h_per_million: Some(-1.0),
+        ..explicit_1h.clone()
+    });
+    assert!(loom_providers::validate_model_capabilities(&bad_caps).is_err());
+    bad_caps.pricing = Some(ModelPricing {
+        cache_write_1h_per_million: Some(f64::NAN),
+        ..explicit_1h
+    });
+    assert!(loom_providers::validate_model_capabilities(&bad_caps).is_err());
 }
 
 #[test]
@@ -227,6 +272,7 @@ fn catalog_serde_round_trip() {
             output_per_million: Some(10.0),
             cache_read_per_million: Some(1.25),
             cache_write_per_million: None,
+            cache_write_1h_per_million: None,
         }),
     };
     let info = ModelInfo::new("gpt-4o", "openai", capabilities);

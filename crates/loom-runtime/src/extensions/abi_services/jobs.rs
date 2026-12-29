@@ -637,7 +637,7 @@ fn parse_model_job_request(
 }
 
 enum JobOutcome {
-    Completed(Message),
+    Completed(Box<Message>),
     Failed(String),
     Cancelled,
 }
@@ -646,7 +646,7 @@ async fn collect_completion(provider: Arc<dyn ModelProvider>, request: ModelRequ
     let mut stream = provider.stream(request);
     while let Some(event) = stream.next().await {
         match event {
-            ModelEvent::Message(message) => return JobOutcome::Completed(message),
+            ModelEvent::Message(message) => return JobOutcome::Completed(Box::new(message)),
             ModelEvent::Error(error) => return JobOutcome::Failed(error.message),
             _ => {}
         }

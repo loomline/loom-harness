@@ -13,12 +13,14 @@ use crate::hooks::{ProviderResponseObserver, RequestHeaderHook};
 use crate::images::OPENAI_MEDIA_LIMITS;
 use crate::openai::DEFAULT_BASE_URL;
 use crate::provider_core::ProviderCore;
+use crate::spec::CacheRetention;
 use crate::transport::stream_sse;
 
 #[derive(Clone)]
 pub struct OpenAiChatProvider {
     core: ProviderCore,
     compat: Option<OpenAiChatCompat>,
+    cache_retention: CacheRetention,
 }
 
 impl OpenAiChatProvider {
@@ -35,7 +37,11 @@ impl OpenAiChatProvider {
     }
 
     pub(crate) fn from_core(core: ProviderCore) -> Self {
-        Self { core, compat: None }
+        Self {
+            core,
+            compat: None,
+            cache_retention: CacheRetention::Short,
+        }
     }
 
     pub fn with_provider_name(mut self, name: impl Into<String>) -> Self {
@@ -89,6 +95,19 @@ impl OpenAiChatProvider {
         self.compat
             .clone()
             .unwrap_or_else(|| OpenAiChatCompat::from_base_url(self.core.base_url()))
+    }
+
+    /// Configure prompt-cache retention tier (`None` omits cache routing keys
+    /// and breakpoints, `Short` keeps default retention, `Long` emits
+    /// `prompt_cache_retention: "24h"` when `compat.supports_prompt_cache_retention`
+    /// is enabled).
+    pub fn with_cache_retention(mut self, retention: CacheRetention) -> Self {
+        self.cache_retention = retention;
+        self
+    }
+
+    pub fn cache_retention(&self) -> CacheRetention {
+        self.cache_retention
     }
 
     /// Attach effective model capabilities for request-boundary media and
@@ -164,13 +183,20 @@ impl ModelProvider for OpenAiChatProvider {
         let provider_name = config.provider_name.clone();
         let body_provider = provider_name.clone();
         let compat = self.compat();
+        let cache_retention = self.cache_retention;
         let require_finish_reason = compat.require_finish_reason;
         let preferred_reasoning_field = compat.reasoning_field.clone();
         stream_sse(
             config,
             request,
             move |req, caps| {
-                build_openai_chat_request_for_provider(req, &compat, caps, &body_provider)
+                build_openai_chat_request_for_provider(
+                    req,
+                    &compat,
+                    caps,
+                    &body_provider,
+                    cache_retention,
+                )
             },
             move |req| {
                 OpenAiState::new(

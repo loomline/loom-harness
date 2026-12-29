@@ -39,6 +39,8 @@ fn usage(input: u64, output: u64) -> Usage {
         output_tokens: output,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     }
@@ -134,6 +136,8 @@ fn record_usage_appends_entry_with_model_and_updates_leaf() {
         output_tokens: 7,
         cache_read_input_tokens: Some(5),
         cache_creation_input_tokens: Some(3),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: Some(2),
     };
@@ -213,6 +217,8 @@ fn auxiliary_usage_is_excluded_from_latest_usage_and_model_but_included_in_total
         output_tokens: 400,
         cache_read_input_tokens: Some(0),
         cache_creation_input_tokens: Some(0),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
@@ -261,6 +267,8 @@ fn cache_miss_tracker_respects_noise_floor_dilution_and_sticky_flag() {
         output_tokens: 10,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
@@ -275,6 +283,8 @@ fn cache_miss_tracker_respects_noise_floor_dilution_and_sticky_flag() {
         output_tokens: 50,
         cache_read_input_tokens: Some(18_000),
         cache_creation_input_tokens: Some(0),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
@@ -287,6 +297,8 @@ fn cache_miss_tracker_respects_noise_floor_dilution_and_sticky_flag() {
         output_tokens: 50,
         cache_read_input_tokens: Some(20_000),
         cache_creation_input_tokens: Some(0),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
@@ -300,6 +312,8 @@ fn cache_miss_tracker_respects_noise_floor_dilution_and_sticky_flag() {
         output_tokens: 50,
         cache_read_input_tokens: Some(33_976),
         cache_creation_input_tokens: Some(0),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
@@ -312,6 +326,8 @@ fn cache_miss_tracker_respects_noise_floor_dilution_and_sticky_flag() {
         output_tokens: 50,
         cache_read_input_tokens: Some(0),
         cache_creation_input_tokens: Some(0),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
@@ -327,6 +343,8 @@ fn cache_usage_telemetry_resets_on_compaction_and_branch_summary_not_model_chang
         output_tokens: 10,
         cache_read_input_tokens: Some(read),
         cache_creation_input_tokens: Some(0),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
@@ -431,6 +449,8 @@ fn cache_miss_tracker_preserves_latest_prompt_baseline_across_resume() {
         output_tokens: 50,
         cache_read_input_tokens: Some(0),
         cache_creation_input_tokens: Some(100_000),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
@@ -449,6 +469,8 @@ fn cache_miss_tracker_preserves_latest_prompt_baseline_across_resume() {
         output_tokens: 50,
         cache_read_input_tokens: Some(0),
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
@@ -466,6 +488,8 @@ fn usage_totals_groups_by_model_ordered_with_none_first() {
         output_tokens: 2,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: Some(3),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
@@ -474,6 +498,8 @@ fn usage_totals_groups_by_model_ordered_with_none_first() {
         output_tokens: 20,
         cache_read_input_tokens: Some(5),
         cache_creation_input_tokens: Some(7),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: Some(6),
     };
@@ -482,6 +508,8 @@ fn usage_totals_groups_by_model_ordered_with_none_first() {
         output_tokens: 200,
         cache_read_input_tokens: Some(50),
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };
@@ -502,6 +530,8 @@ fn usage_totals_groups_by_model_ordered_with_none_first() {
                 output_tokens: 2,
                 cache_read_input_tokens: 0,
                 cache_creation_input_tokens: 3,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 reasoning_tokens: None,
             },
             ModelUsageTotals {
@@ -510,6 +540,8 @@ fn usage_totals_groups_by_model_ordered_with_none_first() {
                 output_tokens: 200,
                 cache_read_input_tokens: 50,
                 cache_creation_input_tokens: 0,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 reasoning_tokens: None,
             },
             ModelUsageTotals {
@@ -518,6 +550,8 @@ fn usage_totals_groups_by_model_ordered_with_none_first() {
                 output_tokens: 40,
                 cache_read_input_tokens: 10,
                 cache_creation_input_tokens: 14,
+                cache_creation_5m_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 reasoning_tokens: Some(12),
             },
         ]
@@ -551,6 +585,8 @@ fn usage_totals_covers_compaction_history_but_only_current_branch() {
             output_tokens: 12,
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             reasoning_tokens: None,
         }]
     );

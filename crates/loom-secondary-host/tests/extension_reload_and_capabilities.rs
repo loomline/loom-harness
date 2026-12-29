@@ -44,6 +44,7 @@ fn secondary_config(trust_project: bool) -> RuntimeConfig {
             base_url: Some("http://localhost:1".to_string()),
             api_key_env: Some("SECONDARY_KEY".to_string()),
             prompt_cache: None,
+            cache_retention: None,
             api: None,
             request_flavor: None,
             compat: None,

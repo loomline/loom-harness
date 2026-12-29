@@ -295,6 +295,8 @@ fn usage_prompt_tokens_includes_cache_tokens() {
         output_tokens: 20,
         cache_read_input_tokens: Some(30),
         cache_creation_input_tokens: Some(5),
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: Some(2.5),
         reasoning_tokens: Some(8),
     };
@@ -305,6 +307,8 @@ fn usage_prompt_tokens_includes_cache_tokens() {
         output_tokens: 1,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        cache_creation_5m_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         budget_units: None,
         reasoning_tokens: None,
     };

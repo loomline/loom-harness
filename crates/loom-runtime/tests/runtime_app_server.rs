@@ -171,6 +171,7 @@ async fn factory_resolves_requested_model_resumes_and_maps_missing_session() {
             base_url: None,
             api_key_env: None,
             prompt_cache: None,
+            cache_retention: None,
             api: None,
             request_flavor: None,
             compat: None,

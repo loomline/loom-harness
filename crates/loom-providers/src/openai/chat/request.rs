@@ -9,8 +9,9 @@ use crate::catalog::{ModelCapabilities, StructuredOutputSupport};
 use crate::params::{insert_openai_tool_choice, insert_stop_openai, insert_top_p, merge_extra};
 use crate::shared::{
     ensure_json_object, join_text_blocks, join_text_blocks_iter, json_f32, media_kind_label,
-    outbound_blocks, reasoning_effort, unsupported_media,
+    outbound_blocks, reasoning_effort, text_of_block, unsupported_media,
 };
+use crate::spec::CacheRetention;
 
 /// Chat-completions tool messages are text-only. When a tool result carries
 /// media, the text stays in the tool message and the media moves into an
@@ -39,7 +40,24 @@ pub fn build_openai_chat_request_with_options(
     compat: &OpenAiChatCompat,
     capabilities: Option<&ModelCapabilities>,
 ) -> Result<Value, LoomError> {
-    build_openai_chat_request_for_provider(request, compat, capabilities, DEFAULT_PROVIDER_NAME)
+    build_openai_chat_request_with_retention(request, compat, capabilities, CacheRetention::Short)
+}
+
+/// Build a Chat Completions request with explicit [`OpenAiChatCompat`] switches,
+/// optional effective model capabilities, and [`CacheRetention`].
+pub fn build_openai_chat_request_with_retention(
+    request: &ModelRequest,
+    compat: &OpenAiChatCompat,
+    capabilities: Option<&ModelCapabilities>,
+    cache_retention: CacheRetention,
+) -> Result<Value, LoomError> {
+    build_openai_chat_request_for_provider(
+        request,
+        compat,
+        capabilities,
+        DEFAULT_PROVIDER_NAME,
+        cache_retention,
+    )
 }
 
 pub(crate) fn build_openai_chat_request_for_provider(
@@ -47,7 +65,9 @@ pub(crate) fn build_openai_chat_request_for_provider(
     compat: &OpenAiChatCompat,
     capabilities: Option<&ModelCapabilities>,
     provider_name: &str,
+    cache_retention: CacheRetention,
 ) -> Result<Value, LoomError> {
+    let emit_cache_control = compat.cache_control_format && cache_retention != CacheRetention::None;
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
     body.insert("stream".into(), Value::Bool(true));
@@ -117,7 +137,7 @@ pub(crate) fn build_openai_chat_request_for_provider(
     // prepended as the first message, and legacy `Role::System` entries are
     // ignored to avoid double-sending it.
     if let Some(system) = &request.system
-        && !system.is_empty()
+        && !system.trim().is_empty()
     {
         let role = if thinking_enabled && compat.supports_developer_role {
             "developer"
@@ -125,11 +145,18 @@ pub(crate) fn build_openai_chat_request_for_provider(
             "system"
         };
         let content = if compat.cache_control_format {
-            json!([{
-                "type": "text",
-                "text": system,
-                "cache_control": {"type": "ephemeral"},
-            }])
+            if emit_cache_control {
+                json!([{
+                    "type": "text",
+                    "text": system,
+                    "cache_control": {"type": "ephemeral"},
+                }])
+            } else {
+                json!([{
+                    "type": "text",
+                    "text": system,
+                }])
+            }
         } else {
             Value::String(system.clone())
         };
@@ -143,10 +170,10 @@ pub(crate) fn build_openai_chat_request_for_provider(
         thinking_enabled,
         &mut messages,
     )?;
-    if compat.cache_control_format {
+    if emit_cache_control {
         add_last_message_cache_breakpoint(&mut messages);
     }
-    append_openai_messages(
+    append_openai_ephemeral_tail(
         &request.ephemeral_tail,
         provider_name,
         &request.model,
@@ -171,7 +198,7 @@ pub(crate) fn build_openai_chat_request_for_provider(
                 })
             })
             .collect();
-        if compat.cache_control_format
+        if emit_cache_control
             && let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut)
         {
             last_tool.insert("cache_control".into(), json!({"type": "ephemeral"}));
@@ -179,12 +206,17 @@ pub(crate) fn build_openai_chat_request_for_provider(
         body.insert("tools".into(), Value::Array(tools));
     }
 
-    if let Some(cache_key) = request
-        .prompt_cache_key
-        .as_deref()
-        .filter(|key| !key.is_empty())
-    {
-        body.insert("prompt_cache_key".into(), json!(cache_key));
+    if cache_retention != CacheRetention::None {
+        if let Some(cache_key) = request
+            .prompt_cache_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+        {
+            body.insert("prompt_cache_key".into(), json!(cache_key));
+        }
+        if cache_retention == CacheRetention::Long && compat.supports_prompt_cache_retention {
+            body.insert("prompt_cache_retention".into(), json!("24h"));
+        }
     }
 
     merge_extra(&mut body, request.params.extra.as_ref());
@@ -198,7 +230,7 @@ fn add_last_message_cache_breakpoint(messages: &mut [Value]) {
             continue;
         };
         let role = object.get("role").and_then(Value::as_str).unwrap_or("");
-        if role != "user" && role != "system" && role != "developer" {
+        if role != "user" && role != "system" && role != "developer" && role != "tool" {
             continue;
         }
         let Some(content) = object.get_mut("content") else {
@@ -216,17 +248,127 @@ fn add_last_message_cache_breakpoint(messages: &mut [Value]) {
             }
             Value::Array(parts) => {
                 for part in parts.iter_mut().rev() {
-                    if let Some(part_obj) = part.as_object_mut()
-                        && !part_obj.contains_key("cache_control")
-                    {
-                        part_obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
-                        return;
+                    let Some(part_obj) = part.as_object_mut() else {
+                        continue;
+                    };
+                    if part_obj.contains_key("cache_control") {
+                        continue;
                     }
+                    if part_obj.get("type").and_then(Value::as_str) != Some("text") {
+                        continue;
+                    }
+                    if part_obj
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_none_or(|text| text.trim().is_empty())
+                    {
+                        continue;
+                    }
+                    part_obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                    return;
                 }
             }
             _ => {}
         }
     }
+}
+
+fn has_media_block(blocks: &[ContentBlock]) -> bool {
+    blocks
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Media { .. }))
+}
+
+fn push_assistant_separator_if_needed(messages: &mut Vec<Value>, compat: &OpenAiChatCompat) {
+    if compat.assistant_after_tool_result
+        && messages
+            .last()
+            .and_then(|msg| msg.get("role"))
+            .and_then(Value::as_str)
+            == Some("tool")
+    {
+        messages.push(json!({"role": "assistant", "content": ""}));
+    }
+}
+
+fn is_empty_openai_content(content: &Value) -> bool {
+    match content {
+        Value::String(text) => text.trim().is_empty(),
+        Value::Array(parts) => parts.is_empty(),
+        _ => false,
+    }
+}
+
+fn append_openai_ephemeral_tail(
+    input: &[Message],
+    provider_name: &str,
+    model: &str,
+    compat: &OpenAiChatCompat,
+    thinking_enabled: bool,
+    messages: &mut Vec<Value>,
+) -> Result<(), LoomError> {
+    if input.is_empty() {
+        return Ok(());
+    }
+    if compat.supports_developer_role {
+        for message in input {
+            if message.role == Role::User && !has_media_block(&message.content) {
+                let content = openai_user_content(&message.content, compat.cache_control_format)?;
+                if !is_empty_openai_content(&content) {
+                    messages.push(json!({"role": "developer", "content": content}));
+                }
+            } else {
+                append_openai_messages(
+                    std::slice::from_ref(message),
+                    provider_name,
+                    model,
+                    compat,
+                    thinking_enabled,
+                    messages,
+                )?;
+            }
+        }
+        return Ok(());
+    }
+
+    let mut pending_text_blocks: Vec<ContentBlock> = Vec::new();
+    let flush_pending =
+        |pending: &mut Vec<ContentBlock>, messages: &mut Vec<Value>| -> Result<(), LoomError> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let content = openai_user_content(pending, compat.cache_control_format)?;
+            pending.clear();
+            if !is_empty_openai_content(&content) {
+                push_assistant_separator_if_needed(messages, compat);
+                messages.push(json!({"role": "user", "content": content}));
+            }
+            Ok(())
+        };
+
+    for message in input {
+        if message.role == Role::User && !has_media_block(&message.content) {
+            for block in &message.content {
+                if let Some(text) = text_of_block(block)
+                    && !text.trim().is_empty()
+                {
+                    pending_text_blocks.push(ContentBlock::text(text.to_string()));
+                }
+            }
+        } else {
+            flush_pending(&mut pending_text_blocks, messages)?;
+            append_openai_messages(
+                std::slice::from_ref(message),
+                provider_name,
+                model,
+                compat,
+                thinking_enabled,
+                messages,
+            )?;
+        }
+    }
+    flush_pending(&mut pending_text_blocks, messages)?;
+    Ok(())
 }
 
 fn append_openai_messages(
@@ -245,26 +387,13 @@ fn append_openai_messages(
                 index += 1;
             }
             Role::User => {
-                let content = openai_user_content(&message.content)?;
-                let empty = match &content {
-                    Value::String(text) => text.is_empty(),
-                    Value::Array(parts) => parts.is_empty(),
-                    _ => false,
-                };
-                if !empty {
+                let content = openai_user_content(&message.content, compat.cache_control_format)?;
+                if !is_empty_openai_content(&content) {
                     // Enforce `assistant_after_tool_result` at wire-emission
                     // time so `tool -> user` transitions across S2 -> S3 (and
                     // across skipped empty/system messages) always receive the
                     // separator without adding a spurious trailing assistant.
-                    if compat.assistant_after_tool_result
-                        && messages
-                            .last()
-                            .and_then(|msg| msg.get("role"))
-                            .and_then(Value::as_str)
-                            == Some("tool")
-                    {
-                        messages.push(json!({"role": "assistant", "content": ""}));
-                    }
+                    push_assistant_separator_if_needed(messages, compat);
                     messages.push(json!({"role": "user", "content": content}));
                 }
                 index += 1;
@@ -354,7 +483,13 @@ fn append_openai_messages(
                             {
                                 tool_msg.insert("name".into(), json!(name));
                             }
-                            tool_msg.insert("content".into(), json!(mapped.text));
+                            let tool_content =
+                                if compat.cache_control_format && !mapped.text.trim().is_empty() {
+                                    json!([{"type": "text", "text": mapped.text}])
+                                } else {
+                                    json!(mapped.text)
+                                };
+                            tool_msg.insert("content".into(), tool_content);
                             messages.push(Value::Object(tool_msg));
                             collected_media.extend(mapped.media);
                         }
@@ -362,15 +497,7 @@ fn append_openai_messages(
                     index += 1;
                 }
                 if !collected_media.is_empty() {
-                    if compat.assistant_after_tool_result
-                        && messages
-                            .last()
-                            .and_then(|msg| msg.get("role"))
-                            .and_then(Value::as_str)
-                            == Some("tool")
-                    {
-                        messages.push(json!({"role": "assistant", "content": ""}));
-                    }
+                    push_assistant_separator_if_needed(messages, compat);
                     let mut parts = Vec::with_capacity(collected_media.len() + 1);
                     parts.push(json!({"type": "text", "text": TOOL_MEDIA_CAPTION}));
                     parts.extend(collected_media);
@@ -415,20 +542,23 @@ fn openai_reasoning_replay(
     field.map(|field| (field, texts.join("\n")))
 }
 
-fn openai_user_content(blocks: &[ContentBlock]) -> Result<Value, LoomError> {
+fn openai_user_content(
+    blocks: &[ContentBlock],
+    cache_control_format: bool,
+) -> Result<Value, LoomError> {
     let all_text = blocks
         .iter()
         .all(|block| matches!(block, ContentBlock::Text { .. }));
-    if all_text {
+    if !cache_control_format && all_text {
         return Ok(Value::String(join_text_blocks(blocks, "\n")));
     }
     let mut parts = Vec::new();
     for block in blocks {
         match block {
-            ContentBlock::Text { text } => {
+            ContentBlock::Text { text } if !text.trim().is_empty() => {
                 parts.push(json!({"type": "text", "text": text}));
             }
-            ContentBlock::Hint { hint } => {
+            ContentBlock::Hint { hint } if !hint.trim().is_empty() => {
                 parts.push(json!({"type": "text", "text": hint}));
             }
             ContentBlock::Media {

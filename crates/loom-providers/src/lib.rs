@@ -25,9 +25,10 @@ mod shared;
 pub(crate) mod transport;
 
 pub use anthropic::{
-    AnthropicMessagesAdapter, AnthropicMessagesProvider, build_anthropic_messages_request,
-    build_anthropic_messages_request_with_cache,
+    ANTHROPIC_EXTENDED_CACHE_TTL_BETA, AnthropicMessagesAdapter, AnthropicMessagesProvider,
+    build_anthropic_messages_request, build_anthropic_messages_request_with_cache,
     build_anthropic_messages_request_with_capabilities,
+    build_anthropic_messages_request_with_retention,
 };
 pub use auth::{
     ApiKeyStore, AuthMode, AuthProvider, AuthStyle, ChainedApiKeyStore, CredentialStore,
@@ -57,11 +58,11 @@ pub use images::{
 pub use openai::chat::{
     MaxTokensField, OpenAiChatAdapter, OpenAiChatCompat, OpenAiChatProvider,
     build_openai_chat_request, build_openai_chat_request_with_compat,
-    build_openai_chat_request_with_options,
+    build_openai_chat_request_with_options, build_openai_chat_request_with_retention,
 };
 pub use openai::responses::{
     OpenAiResponsesAdapter, OpenAiResponsesProvider, build_openai_responses_request,
-    build_openai_responses_request_with_capabilities,
+    build_openai_responses_request_with_capabilities, build_openai_responses_request_with_options,
 };
 pub use retry_after::{
     MAX_HEADER_RETRY_DELAY, RateLimitHeaders, RetryHeaders, parse_go_duration, parse_http_date,
@@ -76,7 +77,8 @@ pub use selection::{
     run_model_selection_hooks, validate_model_selection,
 };
 pub use spec::{
-    OPTION_COMPAT, OPTION_PROMPT_CACHE, ProviderAuthSpec, ProviderConfig, ProviderSpec,
+    CacheRetention, OPTION_CACHE_RETENTION, OPTION_COMPAT, OPTION_PROMPT_CACHE, ProviderAuthSpec,
+    ProviderConfig, ProviderSpec,
 };
 pub use sse::SseDecoder;
 pub use tokens::{

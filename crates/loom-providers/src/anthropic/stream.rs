@@ -18,6 +18,8 @@ struct AnthropicUsageState {
     output_tokens: u64,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    cache_creation_5m_input_tokens: Option<u64>,
+    cache_creation_1h_input_tokens: Option<u64>,
     budget_units: Option<f64>,
 }
 
@@ -40,6 +42,25 @@ impl AnthropicUsageState {
             self.cache_creation_input_tokens =
                 Some(self.cache_creation_input_tokens.unwrap_or(0).max(value));
         }
+        if let Some(creation) = usage
+            .get("cache_creation")
+            .filter(|value| value.is_object())
+        {
+            if let Some(value) = creation
+                .get("ephemeral_5m_input_tokens")
+                .and_then(Value::as_u64)
+            {
+                self.cache_creation_5m_input_tokens =
+                    Some(self.cache_creation_5m_input_tokens.unwrap_or(0).max(value));
+            }
+            if let Some(value) = creation
+                .get("ephemeral_1h_input_tokens")
+                .and_then(Value::as_u64)
+            {
+                self.cache_creation_1h_input_tokens =
+                    Some(self.cache_creation_1h_input_tokens.unwrap_or(0).max(value));
+            }
+        }
         if let Some(value) = usage.get("budget_units").and_then(Value::as_f64) {
             self.budget_units = Some(
                 self.budget_units
@@ -49,11 +70,26 @@ impl AnthropicUsageState {
     }
 
     fn finish(&self) -> Usage {
+        let cache_creation_input_tokens = self.cache_creation_input_tokens.or_else(|| {
+            if self.cache_creation_5m_input_tokens.is_some()
+                || self.cache_creation_1h_input_tokens.is_some()
+            {
+                Some(
+                    self.cache_creation_5m_input_tokens
+                        .unwrap_or(0)
+                        .saturating_add(self.cache_creation_1h_input_tokens.unwrap_or(0)),
+                )
+            } else {
+                None
+            }
+        });
         Usage {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
             cache_read_input_tokens: self.cache_read_input_tokens,
-            cache_creation_input_tokens: self.cache_creation_input_tokens,
+            cache_creation_input_tokens,
+            cache_creation_5m_input_tokens: self.cache_creation_5m_input_tokens,
+            cache_creation_1h_input_tokens: self.cache_creation_1h_input_tokens,
             budget_units: self.budget_units,
             reasoning_tokens: None,
         }
@@ -653,5 +689,49 @@ mod tests {
             Some(ModelEvent::Message(msg))
                 if msg.model.as_deref() == Some("claude-sonnet-4-5-20250929")
         ));
+    }
+
+    #[test]
+    fn dual_tier_cache_creation_breakdown_parses_without_double_counting_prompt_tokens() {
+        let mut state = AnthropicState::new("anthropic".into(), "claude-sonnet-4-5".into());
+        let _ = handle_anthropic_payload(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":2000,"cache_creation_input_tokens":1000,"cache_creation":{"ephemeral_5m_input_tokens":400,"ephemeral_1h_input_tokens":600}}}}"#,
+            &mut state,
+        );
+        let _ = handle_anthropic_payload(
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":30}}"#,
+            &mut state,
+        );
+        let (events, done) = handle_anthropic_payload(r#"{"type":"message_stop"}"#, &mut state);
+        assert!(done);
+        let Some(ModelEvent::Message(msg)) = events.last() else {
+            panic!("expected terminal message");
+        };
+        let usage = msg.usage.expect("usage");
+        assert_eq!(usage.cache_creation_input_tokens, Some(1000));
+        assert_eq!(usage.cache_creation_5m_input_tokens, Some(400));
+        assert_eq!(usage.cache_creation_1h_input_tokens, Some(600));
+        assert_eq!(usage.prompt_tokens(), 3100);
+
+        // When cache_creation_input_tokens is omitted, synthesize it from 5m + 1h.
+        let mut synth = AnthropicState::new("anthropic".into(), "claude-sonnet-4-5".into());
+        let _ = handle_anthropic_payload(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":120,"ephemeral_1h_input_tokens":380}}}}"#,
+            &mut synth,
+        );
+        let _ = handle_anthropic_payload(
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}"#,
+            &mut synth,
+        );
+        let (events, done) = handle_anthropic_payload(r#"{"type":"message_stop"}"#, &mut synth);
+        assert!(done);
+        let Some(ModelEvent::Message(msg)) = events.last() else {
+            panic!("expected terminal message");
+        };
+        let usage = msg.usage.expect("usage");
+        assert_eq!(usage.cache_creation_input_tokens, Some(500));
+        assert_eq!(usage.cache_creation_5m_input_tokens, Some(120));
+        assert_eq!(usage.cache_creation_1h_input_tokens, Some(380));
+        assert_eq!(usage.prompt_tokens(), 550);
     }
 }

@@ -11,7 +11,10 @@ use loom_embed::{
     EmbeddingBuilder, MemoryApiKeyStore, ModelCapabilities, ModelCatalog, ModelInfo,
     ProviderFactory, ProviderSpec, RuntimeConfig, WireAdapter, WireApi,
 };
-use loom_providers::{Modality, StructuredOutputSupport};
+use loom_providers::{
+    ANTHROPIC_EXTENDED_CACHE_TTL_BETA, CacheRetention, Modality, OpenAiChatCompat,
+    StructuredOutputSupport,
+};
 use loom_testing::{MemoryBlobStore, MemorySessionStore};
 use tempfile::tempdir;
 
@@ -153,4 +156,126 @@ fn empty_provider_factory_disables_builtins_and_fails_closed() {
         Err(err) => err,
     };
     assert_eq!(err.kind, ErrorKind::Config);
+}
+
+#[test]
+fn secondary_host_configures_anthropic_1h_ttl_and_openai_compat_without_coding_agent() {
+    use loom_providers::{
+        ProviderConfig, build_anthropic_messages_request_with_retention,
+        build_openai_chat_request_with_retention,
+    };
+    use loom_runtime::{ProviderBuildRequest, build_provider, effective_cache_retention};
+
+    let factory = Arc::new(ProviderFactory::builtin());
+    let keys = MemoryApiKeyStore::new();
+    keys.insert("ANTHROPIC_API_KEY", "test-anth-key");
+    keys.insert("OPENAI_API_KEY", "test-openai-key");
+
+    // 1. Validate Anthropic Long (1h TTL) and None (disabled) through ProviderFactory.
+    let anth_long_cfg = ProviderConfig::new("anthropic", WireApi::AnthropicMessages)
+        .with_cache_retention(CacheRetention::Long);
+    factory.validate(&anth_long_cfg).unwrap();
+    let anth_long = factory
+        .build(&ProviderSpec::new(anth_long_cfg).with_api_key("test-anth-key"))
+        .unwrap();
+    assert_eq!(anth_long.name(), "anthropic");
+
+    let anth_none_cfg = ProviderConfig::new("anthropic", WireApi::AnthropicMessages)
+        .with_cache_retention(CacheRetention::None);
+    factory.validate(&anth_none_cfg).unwrap();
+    let _ = factory
+        .build(&ProviderSpec::new(anth_none_cfg).with_api_key("test-anth-key"))
+        .unwrap();
+
+    // Invalid cache_retention fails closed.
+    let bad_cfg = ProviderConfig::new("anthropic", WireApi::AnthropicMessages).with_option(
+        loom_providers::OPTION_CACHE_RETENTION,
+        serde_json::json!("forever"),
+    );
+    assert_eq!(
+        factory.validate(&bad_cfg).unwrap_err().kind,
+        ErrorKind::Config
+    );
+
+    // 2. Build OpenAI Chat with custom compat enabling developer role,
+    //    cache_control_format, and 24h prompt_cache_retention via RuntimeConfig.
+    let compat = OpenAiChatCompat {
+        supports_developer_role: true,
+        cache_control_format: true,
+        supports_prompt_cache_retention: true,
+        ..OpenAiChatCompat::openai_compatible_default()
+    };
+    let mut cfg = RuntimeConfig {
+        cache_retention: Some(CacheRetention::Long),
+        ..RuntimeConfig::default()
+    };
+    cfg.providers.insert(
+        "custom-openai".into(),
+        loom_runtime::ProviderSettings {
+            kind: "openai-compatible".into(),
+            base_url: Some("https://gateway.example/v1".into()),
+            cache_retention: Some(CacheRetention::Long),
+            compat: Some(compat.clone()),
+            ..Default::default()
+        },
+    );
+    let openai_model = loom_runtime::ResolvedModel {
+        provider: "custom-openai".into(),
+        model: "gw-model".into(),
+        base_url: Some("https://gateway.example/v1".into()),
+        params: loom_core::ModelParams::default(),
+        info: ModelInfo::new("gw-model", "custom-openai", text_caps())
+            .with_api(WireApi::OpenAiChat),
+    };
+    assert_eq!(
+        effective_cache_retention(&cfg, &openai_model),
+        CacheRetention::Long
+    );
+    let openai_provider = build_provider(
+        &cfg,
+        &openai_model,
+        ProviderBuildRequest::from_keys(&keys).with_factory(Arc::clone(&factory)),
+    )
+    .unwrap();
+    assert_eq!(openai_provider.name(), "custom-openai");
+
+    // 3. Verify wire payloads produced for both providers under the configured options.
+    let req = ModelRequest {
+        model: "test-model".into(),
+        system: Some("stable system".into()),
+        messages: vec![Message::user("hello")],
+        ephemeral_tail: vec![Message::user("ephemeral tail")],
+        prompt_cache_key: Some("session:sec-host".into()),
+        ..Default::default()
+    };
+
+    let anth_long_body =
+        build_anthropic_messages_request_with_retention(&req, CacheRetention::Long, None).unwrap();
+    assert_eq!(
+        anth_long_body["system"][0]["cache_control"],
+        serde_json::json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    let anth_none_body =
+        build_anthropic_messages_request_with_retention(&req, CacheRetention::None, None).unwrap();
+    assert_eq!(anth_none_body["system"], "stable system");
+
+    let openai_body =
+        build_openai_chat_request_with_retention(&req, &compat, None, CacheRetention::Long)
+            .unwrap();
+    assert_eq!(openai_body["prompt_cache_retention"], "24h");
+    assert_eq!(openai_body["prompt_cache_key"], "session:sec-host");
+    assert_eq!(
+        openai_body["messages"][1]["content"],
+        serde_json::json!([{"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}}])
+    );
+    assert_eq!(openai_body["messages"][2]["role"], "developer");
+    assert_eq!(
+        openai_body["messages"][2]["content"],
+        serde_json::json!([{"type": "text", "text": "ephemeral tail"}])
+    );
+    // Keep constant referenced to confirm harness exports the beta flag cleanly.
+    assert_eq!(
+        ANTHROPIC_EXTENDED_CACHE_TTL_BETA,
+        "extended-cache-ttl-2025-04-11"
+    );
 }
