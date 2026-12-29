@@ -74,6 +74,7 @@ fn check_shell_permission(
 async fn run_shell_command(
     workspace: &std::path::Path,
     command: &str,
+    cancel: CancellationToken,
 ) -> Result<String, LoomError> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -90,7 +91,7 @@ async fn run_shell_command(
     };
     let mut noop = |_stream, _chunk: &str| {};
     let outcome = backend
-        .exec(request, CancellationToken::new(), &mut noop)
+        .exec(request, cancel, &mut noop)
         .await
         .map_err(|message| LoomError::new(ErrorKind::Internal, message))?;
     Ok(format_shell_outcome(trimmed, outcome))
@@ -154,7 +155,8 @@ impl RuntimeCommandHandler for ShellCommandHandler {
             ctx.config_dir(),
             args,
         )?;
-        let formatted = run_shell_command(ctx.workspace(), args).await?;
+        let formatted =
+            run_shell_command(ctx.workspace(), args, ctx.cancel_token().clone()).await?;
         if self.record_in_context {
             ctx.session().store().append(
                 ctx.session_id(),
@@ -177,7 +179,9 @@ mod tests {
     #[tokio::test]
     async fn empty_shell_command_is_rejected() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let err = run_shell_command(dir.path(), "   ").await.unwrap_err();
+        let err = run_shell_command(dir.path(), "   ", CancellationToken::new())
+            .await
+            .unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidRequest);
     }
 
@@ -239,13 +243,13 @@ mod tests {
     #[tokio::test]
     async fn shell_command_executes_in_workspace_and_formats_output() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let output = run_shell_command(dir.path(), "echo hello-shell")
+        let output = run_shell_command(dir.path(), "echo hello-shell", CancellationToken::new())
             .await
             .expect("shell run");
         assert!(output.starts_with("$ echo hello-shell\n"));
         assert!(output.contains("hello-shell"));
 
-        let nonzero = run_shell_command(dir.path(), "echo boom; exit 7")
+        let nonzero = run_shell_command(dir.path(), "echo boom; exit 7", CancellationToken::new())
             .await
             .expect("shell nonzero");
         assert!(nonzero.contains("[exit 7]"));

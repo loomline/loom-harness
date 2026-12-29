@@ -368,3 +368,270 @@ async fn secondary_host_emits_transient_commands_changed_over_app_server() {
         .expect("server task should shut down after client closes")
         .unwrap();
 }
+
+struct BlockingCommandHandler {
+    started: Arc<tokio::sync::Notify>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl RuntimeCommandHandler for BlockingCommandHandler {
+    async fn handle(
+        &self,
+        ctx: &mut CommandContext<'_>,
+        _args: &str,
+    ) -> Result<CommandExecutionOutcome, LoomError> {
+        let cancel = ctx.cancel_token().clone();
+        self.started.notify_waiters();
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(LoomError::cancel())
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                Ok(CommandExecutionOutcome::new("finished-without-cancel"))
+            }
+        }
+    }
+}
+
+fn blocking_command_descriptor() -> CommandInfo {
+    CommandInfo {
+        name: "hang".to_string(),
+        description: "Waits until cancelled".to_string(),
+        kind: CommandKind::Extension,
+        source: Some("host".to_string()),
+        argument_hint: None,
+        output_action: CommandOutputAction::Display,
+        action: None,
+        hidden: false,
+        overrides_local: false,
+        aliases: Vec::new(),
+        has_completions: false,
+        keybinding_hint: None,
+    }
+}
+
+#[tokio::test]
+async fn command_context_cancellation_aborts_long_running_runtime_command() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hooks = RuntimeHooks::new().with_command_spec(CommandSpec::handler(
+        blocking_command_descriptor(),
+        Arc::new(BlockingCommandHandler {
+            started: Arc::clone(&started),
+            cancelled: Arc::clone(&cancelled),
+        }),
+    ));
+    let config = RuntimeConfig {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        permission_mode: Some("bypass".to_string()),
+        ..RuntimeConfig::default()
+    };
+    let mut embedded = EmbeddingBuilder::new(&workspace)
+        .with_config(config)
+        .with_state_dir_name(".host")
+        .with_model_catalog(loom_providers::ModelCatalog::builtin())
+        .with_provider(Arc::new(ScriptedProvider::new(vec![])))
+        .with_resource_loader(Arc::new(DefaultResourceLoader::with_options(
+            ResourceLoadOptions::new(),
+        )))
+        .with_hooks(hooks)
+        .without_extensions()
+        .build_session()
+        .unwrap();
+
+    let token = loom_core::CancellationToken::new();
+    let trigger = token.clone();
+    let notified = Arc::clone(&started).notified_owned();
+    let cancel_task = tokio::spawn(async move {
+        notified.await;
+        trigger.cancel();
+    });
+
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        embedded
+            .session_mut()
+            .run_command_outcome_with_cancel("hang", "", token),
+    )
+    .await
+    .expect("command should abort promptly on cancellation")
+    .unwrap_err();
+    cancel_task.await.unwrap();
+    assert_eq!(err.kind, loom_core::ErrorKind::Cancelled);
+    assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn app_server_session_cancel_and_disconnect_abort_long_running_command() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    async fn spawn_server(
+        started: Arc<tokio::sync::Notify>,
+        cancelled: Arc<AtomicBool>,
+    ) -> (
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        String,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let hooks = RuntimeHooks::new().with_command_spec(CommandSpec::handler(
+            blocking_command_descriptor(),
+            Arc::new(BlockingCommandHandler { started, cancelled }),
+        ));
+        let config = RuntimeConfig {
+            model: Some("test-model".to_string()),
+            provider: Some("openai".to_string()),
+            permission_mode: Some("bypass".to_string()),
+            ..RuntimeConfig::default()
+        };
+        let paths = loom_embed::SessionPaths::new(&workspace, ".host");
+        let options = SessionOptions::new()
+            .with_model_catalog(loom_providers::ModelCatalog::builtin())
+            .with_resource_loader(Arc::new(DefaultResourceLoader::with_options(
+                ResourceLoadOptions::new(),
+            )))
+            .without_extensions();
+        let factory = app_server_factory(
+            paths,
+            config,
+            options,
+            hooks,
+            Some(Arc::new(ScriptedProvider::new(vec![]))),
+        );
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let server_config = ServerConfig::new(Arc::new(MemoryBlobStore::default()));
+        let server_task = tokio::spawn(async move {
+            let _ = serve(server_read, server_write, server_config, factory).await;
+            drop(dir);
+        });
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(client_read).lines();
+        let send = |id: i64, method: &str, params: Value| {
+            to_line(&Request::new(id, method).with_params(params))
+        };
+        client_write
+            .write_all(
+                send(
+                    1,
+                    "initialize",
+                    json!({"client_info": {"name": "secondary", "version": "1.0"}}),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let _ = reader.next_line().await.unwrap().unwrap();
+        client_write
+            .write_all(send(2, "session/create", json!({})).as_bytes())
+            .await
+            .unwrap();
+        let created = reader.next_line().await.unwrap().unwrap();
+        let session_id = match parse_incoming(&created) {
+            Incoming::Response(Response::Success { result, .. }) => {
+                result["session_id"].as_str().unwrap().to_string()
+            }
+            other => panic!("unexpected create response: {other:?}"),
+        };
+        (client_write, reader, session_id, server_task)
+    }
+
+    // Case 1: session/cancel aborts command/run promptly.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (mut writer, mut reader, session_id, server_task) =
+        spawn_server(Arc::clone(&started), Arc::clone(&cancelled)).await;
+    let send = |id: i64, method: &str, params: Value| {
+        to_line(&Request::new(id, method).with_params(params))
+    };
+    let notified = started.notified();
+    writer
+        .write_all(
+            send(
+                3,
+                "command/run",
+                json!({"session_id": session_id, "name": "hang", "arguments": ""}),
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), notified)
+        .await
+        .expect("command should start");
+    writer
+        .write_all(send(4, "session/cancel", json!({"session_id": session_id})).as_bytes())
+        .await
+        .unwrap();
+
+    let mut saw_cancel_ok = false;
+    let mut saw_command_err = false;
+    while !(saw_cancel_ok && saw_command_err) {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(3), reader.next_line())
+            .await
+            .expect("command/run should abort promptly on session/cancel")
+            .unwrap()
+            .unwrap();
+        match parse_incoming(&line) {
+            Incoming::Response(Response::Success {
+                id: loom_protocol::jsonrpc::RequestId::Number(4),
+                result,
+            }) => {
+                assert_eq!(result["status"], "cancelling");
+                saw_cancel_ok = true;
+            }
+            Incoming::Response(Response::Error {
+                id: loom_protocol::jsonrpc::RequestId::Number(3),
+                ..
+            }) => {
+                saw_command_err = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(cancelled.load(Ordering::SeqCst));
+    drop(writer);
+    drop(reader);
+    tokio::time::timeout(std::time::Duration::from_secs(3), server_task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Case 2: closing the connection cancels command/run promptly.
+    let started2 = Arc::new(tokio::sync::Notify::new());
+    let cancelled2 = Arc::new(AtomicBool::new(false));
+    let (mut writer2, reader2, session_id2, server_task2) =
+        spawn_server(Arc::clone(&started2), Arc::clone(&cancelled2)).await;
+    let notified2 = started2.notified();
+    writer2
+        .write_all(
+            send(
+                3,
+                "command/run",
+                json!({"session_id": session_id2, "name": "hang", "arguments": ""}),
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), notified2)
+        .await
+        .expect("command should start");
+    drop(writer2);
+    drop(reader2);
+    tokio::time::timeout(std::time::Duration::from_secs(3), server_task2)
+        .await
+        .expect("server should shut down promptly when client disconnects during command/run")
+        .unwrap();
+    assert!(cancelled2.load(Ordering::SeqCst));
+}

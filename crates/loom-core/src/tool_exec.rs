@@ -870,10 +870,11 @@ async fn execute_tool_call_inner(
     let is_suspended = finished && body_ran && op_ctx.collector().has_suspension();
     let mut after_hook_ok = true;
     if finished && body_ran && !is_suspended {
-        // Hooks observe the context the body executed with, including any
-        // middleware rewrite, and never run for short-circuited or suspended
-        // calls. The post-hook stays inside the same timeout/cancellation
-        // budget as the body so a hanging hook cannot strand the call.
+        // Hooks observe the approved context the body executed with (post-approval
+        // middleware mutations are rejected by the TOCTOU digest check above), and
+        // never run for short-circuited or suspended calls. The post-hook stays
+        // inside the same timeout/cancellation budget as the body so a hanging
+        // hook cannot strand the call.
         let after_call = executed_call.as_ref().unwrap_or(&ctx);
         let after_payload = match build_payload(after_call, &tool, origins) {
             Ok(payload) => payload,

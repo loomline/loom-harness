@@ -355,6 +355,8 @@ pub struct RuntimeState {
     pub compacting: bool,
     /// Cancellation token for the in-flight manual compaction, if any.
     pub compact_cancel: Option<CancellationToken>,
+    /// Cancellation token for the in-flight `command/run`, if any.
+    pub command_cancel: Option<CancellationToken>,
     pub commands: Option<Result<Vec<CommandInfo>, LoomError>>,
     pub resource_diagnostics: Option<Vec<ResourceDiagnosticInfo>>,
     pub extensions: Option<Result<(u64, Vec<ExtensionInfo>), LoomError>>,

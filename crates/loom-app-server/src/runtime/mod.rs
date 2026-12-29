@@ -296,6 +296,7 @@ impl RuntimeShared {
                 active_work: (0, 0),
                 compacting: false,
                 compact_cancel: None,
+                command_cancel: None,
                 commands: None,
                 resource_diagnostics: None,
                 extensions: None,

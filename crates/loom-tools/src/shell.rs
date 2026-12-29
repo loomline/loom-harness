@@ -501,6 +501,20 @@ impl ShellBackend for LocalShellBackend {
                 partial_output: String::new(),
             });
         }
+        let workdir = request.workdir.clone();
+        tokio::task::spawn_blocking(move || {
+            let metadata = std::fs::metadata(&workdir)
+                .map_err(|err| format!("invalid workdir `{}`: {err}", workdir.display()))?;
+            if !metadata.is_dir() {
+                return Err(format!(
+                    "invalid workdir `{}`: not a directory",
+                    workdir.display()
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|err| format!("failed to validate workdir: {err}"))??;
         let shell = resolve_shell();
         let mut command = Command::new(&shell);
         command

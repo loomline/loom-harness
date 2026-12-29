@@ -590,6 +590,7 @@ async fn extension_ui_adapter_bridges_protocol_and_extension_brokers() {
                 text: "hello".to_string(),
                 link: None,
             }],
+            actions: Vec::new(),
         },
     };
     let handle = HostExtensionUiBroker::show(&adapter, request)
@@ -607,6 +608,7 @@ async fn extension_ui_adapter_bridges_protocol_and_extension_brokers() {
         WireDocument {
             title: Some("Updated".to_string()),
             body: Vec::new(),
+            actions: Vec::new(),
         },
     )
     .await

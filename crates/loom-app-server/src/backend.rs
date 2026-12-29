@@ -864,6 +864,18 @@ pub trait SessionBackend: Send {
         ))
     }
 
+    /// Runs a command with a cancellation token signalled on disconnect or
+    /// `session/cancel`. Defaults to [`Self::run_command`].
+    async fn run_command_cancellable(
+        &mut self,
+        session_id: &str,
+        name: &str,
+        arguments: &str,
+        _cancel: CancellationToken,
+    ) -> Result<CommandRunResult, LoomError> {
+        self.run_command(session_id, name, arguments).await
+    }
+
     /// Returns `true` once when the session's available command list changed
     /// since the previous call, signalling the server to refresh cached
     /// commands and emit a transient `commands_changed` notification.

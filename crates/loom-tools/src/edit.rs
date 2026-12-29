@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
@@ -10,8 +11,9 @@ use serde::Deserialize;
 
 use crate::diff::build_edit_diff;
 use crate::edit_match::{MatchedReplacement, match_hunk};
-use crate::file_lock::with_file_mutation_lock;
-use crate::path::{atomic_write_file, display_path, resolve_path, verify_write_target};
+use crate::file_lock::with_file_mutation_lock_key;
+use crate::fs::{FsBackend, FsWriteOptions, LocalFsBackend};
+use crate::path::{display_path, resolve_path};
 
 const UTF8_BOM: char = '\u{feff}';
 
@@ -203,13 +205,19 @@ fn resolve_hunks(args: &EditArgs) -> Result<Vec<NormalizedHunk>, String> {
 
 pub struct EditTool {
     root: PathBuf,
+    backend: Arc<dyn FsBackend>,
     confine_to_workspace: bool,
 }
 
 impl EditTool {
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::with_backend(root, Arc::new(LocalFsBackend::new()))
+    }
+
+    pub fn with_backend(root: impl Into<PathBuf>, backend: Arc<dyn FsBackend>) -> Self {
         Self {
             root: root.into(),
+            backend,
             confine_to_workspace: false,
         }
     }
@@ -248,11 +256,14 @@ impl Tool for EditTool {
         false
     }
 
-    async fn execute(&self, args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
+    async fn execute(&self, args: serde_json::Value, ctx: ToolContext) -> ToolResult {
         let args = match parse_tool_args::<EditArgs>(args) {
             Ok(args) => args,
             Err(err) => return err,
         };
+        if ctx.is_cancelled() {
+            return ToolResult::error_kind(ErrorKind::Cancelled, "edit cancelled");
+        }
         let hunks = match resolve_hunks(&args) {
             Ok(hunks) => hunks,
             Err(err) => return ToolResult::error(err),
@@ -260,15 +271,35 @@ impl Tool for EditTool {
         let full_path = resolve_path(&self.root, &args.path);
         let root = self.root.clone();
         let confine = self.confine_to_workspace;
-        with_file_mutation_lock(&full_path, async {
+        let backend = Arc::clone(&self.backend);
+        let key = backend.mutation_lock_key(&full_path).await;
+        with_file_mutation_lock_key(key, async {
             let path = &args.path;
             let shown_path = display_path(&root, &full_path);
-            if let Err(err) = verify_write_target(&root, path, &full_path, confine) {
-                return ToolResult::error_kind(ErrorKind::Permission, err);
+            let options = FsWriteOptions::new(root, path).with_workspace_confinement(confine);
+            if let Err(err) = backend
+                .verify_write_target(&full_path, &options, ctx.cancel.clone())
+                .await
+            {
+                return ToolResult::error_kind(err.kind, err.message);
             }
-            let content = match std::fs::read_to_string(&full_path) {
+            let bytes = match backend.read_bytes(&full_path, ctx.cancel.clone()).await {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind == ErrorKind::Cancelled => {
+                    return ToolResult::error_kind(err.kind, err.message);
+                }
+                Err(err) => {
+                    return ToolResult::error_kind(
+                        err.kind,
+                        format!("failed to read {path}: {}", err.message),
+                    );
+                }
+            };
+            let content = match String::from_utf8(bytes) {
                 Ok(content) => content,
-                Err(err) => return ToolResult::error(format!("failed to read {path}: {err}")),
+                Err(err) => {
+                    return ToolResult::error(format!("failed to read {path}: {err}"));
+                }
             };
             let (has_bom, body) = match content.strip_prefix(UTF8_BOM) {
                 Some(rest) => (true, rest),
@@ -313,11 +344,11 @@ impl Tool for EditTool {
             } else {
                 updated_body
             };
-            if let Err(err) = verify_write_target(&root, path, &full_path, confine) {
-                return ToolResult::error_kind(ErrorKind::Permission, err);
-            }
-            if let Err(err) = atomic_write_file(&full_path, updated.as_bytes()) {
-                return ToolResult::error(format!("failed to write {path}: {err}"));
+            if let Err(err) = backend
+                .write_atomic(&full_path, updated.as_bytes(), options, ctx.cancel)
+                .await
+            {
+                return ToolResult::error_kind(err.kind, err.message);
             }
 
             let diff = build_edit_diff(

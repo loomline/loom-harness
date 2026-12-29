@@ -597,6 +597,9 @@ pub(in crate::handlers) async fn cancel(
                 } else if let Some(compact_cancel) = child_state.compact_cancel.as_ref() {
                     compact_cancel.cancel();
                     status = CancelStatus::Cancelling;
+                } else if let Some(command_cancel) = child_state.command_cancel.as_ref() {
+                    command_cancel.cancel();
+                    status = CancelStatus::Cancelling;
                 }
             }
         }
@@ -640,6 +643,9 @@ pub(in crate::handlers) async fn cancel(
             Some(CancelStatus::Cancelling)
         } else if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
             compact_cancel.cancel();
+            Some(CancelStatus::Cancelling)
+        } else if let Some(command_cancel) = runtime_state.command_cancel.as_ref() {
+            command_cancel.cancel();
             Some(CancelStatus::Cancelling)
         } else {
             None

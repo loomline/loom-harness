@@ -1,6 +1,6 @@
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -12,6 +12,7 @@ use loom_core::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::fs::{FsBackend, LocalFsBackend};
 use crate::image::{
     DEFAULT_READ_MAX_IMAGE_BASE64_BYTES, ImageProcessingConfig, detect_image_media_type,
     process_image_bytes,
@@ -37,12 +38,22 @@ struct ReadArgs {
 
 pub struct ReadTool {
     root: PathBuf,
+    backend: Arc<dyn FsBackend>,
     image_config: ImageProcessingConfig,
+    confine_to_workspace: bool,
 }
 
 impl ReadTool {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self::with_image_config(root, ImageProcessingConfig::default())
+        Self::with_backend_and_image_config(
+            root,
+            Arc::new(LocalFsBackend::new()),
+            ImageProcessingConfig::default(),
+        )
+    }
+
+    pub fn with_backend(root: impl Into<PathBuf>, backend: Arc<dyn FsBackend>) -> Self {
+        Self::with_backend_and_image_config(root, backend, ImageProcessingConfig::default())
     }
 
     pub fn with_max_image_bytes(root: impl Into<PathBuf>, max_image_bytes: usize) -> Self {
@@ -59,10 +70,27 @@ impl ReadTool {
         root: impl Into<PathBuf>,
         image_config: ImageProcessingConfig,
     ) -> Self {
+        Self::with_backend_and_image_config(root, Arc::new(LocalFsBackend::new()), image_config)
+    }
+
+    pub fn with_backend_and_image_config(
+        root: impl Into<PathBuf>,
+        backend: Arc<dyn FsBackend>,
+        image_config: ImageProcessingConfig,
+    ) -> Self {
         Self {
             root: root.into(),
+            backend,
             image_config,
+            confine_to_workspace: false,
         }
+    }
+
+    /// Require every read target (including explicit absolute paths) to
+    /// resolve within the workspace root.
+    pub fn with_workspace_confinement(mut self, confine: bool) -> Self {
+        self.confine_to_workspace = confine;
+        self
     }
 
     pub fn default_max_image_base64_bytes() -> usize {
@@ -70,58 +98,36 @@ impl ReadTool {
     }
 }
 
-fn sniff_image_header(path: &Path) -> Option<&'static str> {
-    let mut file = File::open(path).ok()?;
-    let mut header = [0u8; 12];
-    let read = file.read(&mut header).ok()?;
-    detect_image_media_type(&header[..read])
-}
-
-fn read_image(
+fn process_image_result(
+    bytes: &[u8],
+    sniffed: &str,
     full_path: &Path,
     args_path: &str,
     image_config: &ImageProcessingConfig,
-) -> Option<ToolResult> {
-    let sniffed = sniff_image_header(full_path)?;
-    let metadata = match std::fs::metadata(full_path) {
-        Ok(metadata) => metadata,
-        Err(err) => {
-            return Some(ToolResult::error(format!(
-                "failed to read {args_path}: {err}"
-            )));
-        }
-    };
-    if metadata.len() > image_config.max_file_bytes as u64 {
-        return Some(ToolResult::error_kind(
+) -> ToolResult {
+    if bytes.len() > image_config.max_file_bytes {
+        return ToolResult::error_kind(
             ErrorKind::ToolError,
             format!(
                 "image {args_path} exceeds maximum size of {} bytes ({} bytes)",
                 image_config.max_file_bytes,
-                metadata.len()
+                bytes.len()
             ),
-        ));
+        );
     }
-    let bytes = match std::fs::read(full_path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return Some(ToolResult::error(format!(
-                "failed to read {args_path}: {err}"
-            )));
-        }
-    };
-    let processed = match process_image_bytes(&bytes, Some(sniffed), image_config) {
+    let processed = match process_image_bytes(bytes, Some(sniffed), image_config) {
         Ok(processed) => processed,
         Err(err) => {
-            return Some(ToolResult::error_kind(
+            return ToolResult::error_kind(
                 ErrorKind::ToolError,
                 format!("image {args_path}: {err}"),
-            ));
+            );
         }
     };
     let name = full_path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned());
-    Some(ToolResult {
+    ToolResult {
         content: vec![ContentBlock::Media {
             kind: MediaKind::Image,
             media_type: processed.media_type,
@@ -135,7 +141,7 @@ fn read_image(
         error: None,
         failure: None,
         structured_output: None,
-    })
+    }
 }
 
 enum LineRead {
@@ -144,8 +150,8 @@ enum LineRead {
     Line { truncated: bool, raw_bytes: usize },
 }
 
-fn read_bounded_line(
-    reader: &mut BufReader<File>,
+fn read_bounded_line<R: Read>(
+    reader: &mut BufReader<R>,
     out: Option<&mut Vec<u8>>,
     max_keep: usize,
     cancel: &CancellationToken,
@@ -235,8 +241,8 @@ fn decode_line(bytes: &[u8], truncated: bool) -> Result<String, std::io::Error> 
     }
 }
 
-fn scan_remaining_lines(
-    reader: &mut BufReader<File>,
+fn scan_remaining_lines<R: Read>(
+    reader: &mut BufReader<R>,
     initial_remaining: usize,
     cancel: &CancellationToken,
 ) -> std::io::Result<Option<Option<usize>>> {
@@ -257,8 +263,8 @@ fn scan_remaining_lines(
     }
 }
 
-fn read_text_streaming(
-    full_path: &Path,
+fn read_text_streaming<R: Read>(
+    source: R,
     args_path: &str,
     offset: usize,
     limit: usize,
@@ -267,11 +273,7 @@ fn read_text_streaming(
     if cancel.is_cancelled() {
         return ToolResult::error_kind(ErrorKind::Cancelled, "read cancelled");
     }
-    let file = match File::open(full_path) {
-        Ok(file) => file,
-        Err(err) => return ToolResult::error(format!("failed to read {args_path}: {err}")),
-    };
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::with_capacity(64 * 1024, source);
     let mut line_buf = Vec::new();
     let mut line_no = 0usize;
 
@@ -443,19 +445,134 @@ impl Tool for ReadTool {
         let offset = args.offset.unwrap_or(1).max(1) as usize;
         let limit = args.limit.unwrap_or(DEFAULT_LIMIT).min(DEFAULT_LIMIT) as usize;
         let cancel = ctx.cancel;
-        match tokio::task::spawn_blocking(move || {
-            if cancel.is_cancelled() {
-                return ToolResult::error_kind(ErrorKind::Cancelled, "read cancelled");
-            }
-            if let Some(result) = read_image(&full_path, &args_path, &image_config) {
-                return result;
-            }
-            read_text_streaming(&full_path, &args_path, offset, limit, &cancel)
-        })
-        .await
+        if self.confine_to_workspace
+            && let Err(err) = self
+                .backend
+                .verify_read_target(&full_path, &self.root, &args_path, cancel.clone())
+                .await
         {
-            Ok(result) => result,
-            Err(err) => ToolResult::error(format!("read task failed: {err}")),
+            return ToolResult::error_kind(err.kind, err.message);
+        }
+
+        enum StreamReadResult {
+            Image(&'static str),
+            Done(Box<ToolResult>),
+        }
+
+        match self
+            .backend
+            .open_read_stream(&full_path, cancel.clone())
+            .await
+        {
+            Ok(Some(mut reader)) => {
+                let args_path_for_task = args_path.clone();
+                let cancel_for_task = cancel.clone();
+                let outcome = match tokio::task::spawn_blocking(move || {
+                    if cancel_for_task.is_cancelled() {
+                        return StreamReadResult::Done(Box::new(ToolResult::error_kind(
+                            ErrorKind::Cancelled,
+                            "read cancelled",
+                        )));
+                    }
+                    let mut header = [0u8; 12];
+                    let read = match reader.read(&mut header) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            return StreamReadResult::Done(Box::new(ToolResult::error(format!(
+                                "failed to read {args_path_for_task}: {err}"
+                            ))));
+                        }
+                    };
+                    if let Some(sniffed) = detect_image_media_type(&header[..read]) {
+                        return StreamReadResult::Image(sniffed);
+                    }
+                    let chained = Cursor::new(header[..read].to_vec()).chain(reader);
+                    StreamReadResult::Done(Box::new(read_text_streaming(
+                        chained,
+                        &args_path_for_task,
+                        offset,
+                        limit,
+                        &cancel_for_task,
+                    )))
+                })
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(err) => return ToolResult::error(format!("read task failed: {err}")),
+                };
+                match outcome {
+                    StreamReadResult::Done(result) => *result,
+                    StreamReadResult::Image(sniffed) => {
+                        let metadata = match self.backend.metadata(&full_path, cancel.clone()).await
+                        {
+                            Ok(meta) => meta,
+                            Err(err) if err.kind == ErrorKind::Cancelled => {
+                                return ToolResult::error_kind(err.kind, err.message);
+                            }
+                            Err(err) => {
+                                return ToolResult::error_kind(
+                                    err.kind,
+                                    format!("failed to read {args_path}: {}", err.message),
+                                );
+                            }
+                        };
+                        if metadata.len > image_config.max_file_bytes as u64 {
+                            return ToolResult::error_kind(
+                                ErrorKind::ToolError,
+                                format!(
+                                    "image {args_path} exceeds maximum size of {} bytes ({} bytes)",
+                                    image_config.max_file_bytes, metadata.len
+                                ),
+                            );
+                        }
+                        let bytes = match self.backend.read_bytes(&full_path, cancel).await {
+                            Ok(bytes) => bytes,
+                            Err(err) if err.kind == ErrorKind::Cancelled => {
+                                return ToolResult::error_kind(err.kind, err.message);
+                            }
+                            Err(err) => {
+                                return ToolResult::error_kind(
+                                    err.kind,
+                                    format!("failed to read {args_path}: {}", err.message),
+                                );
+                            }
+                        };
+                        process_image_result(&bytes, sniffed, &full_path, &args_path, &image_config)
+                    }
+                }
+            }
+            Ok(None) => {
+                let bytes = match self.backend.read_bytes(&full_path, cancel.clone()).await {
+                    Ok(bytes) => bytes,
+                    Err(err) if err.kind == ErrorKind::Cancelled => {
+                        return ToolResult::error_kind(err.kind, err.message);
+                    }
+                    Err(err) => {
+                        return ToolResult::error_kind(
+                            err.kind,
+                            format!("failed to read {args_path}: {}", err.message),
+                        );
+                    }
+                };
+                let sniff_len = bytes.len().min(12);
+                if let Some(sniffed) = detect_image_media_type(&bytes[..sniff_len]) {
+                    return process_image_result(
+                        &bytes,
+                        sniffed,
+                        &full_path,
+                        &args_path,
+                        &image_config,
+                    );
+                }
+                read_text_streaming(Cursor::new(bytes), &args_path, offset, limit, &cancel)
+            }
+            Err(err) if err.kind == ErrorKind::Cancelled => {
+                ToolResult::error_kind(err.kind, err.message)
+            }
+            Err(err) => ToolResult::error_kind(
+                err.kind,
+                format!("failed to read {args_path}: {}", err.message),
+            ),
         }
     }
 }

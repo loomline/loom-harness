@@ -47,11 +47,16 @@ async fn backend_run_command(
     session_id: &str,
     name: &str,
     arguments: &str,
+    cancel: loom_core::CancellationToken,
 ) -> Result<CommandRunResult, LoomError> {
     if let Some(facet) = backend.command_facet_mut() {
-        facet.run_command(session_id, name, arguments).await
+        facet
+            .run_command_cancellable(session_id, name, arguments, cancel)
+            .await
     } else {
-        backend.run_command(session_id, name, arguments).await
+        backend
+            .run_command_cancellable(session_id, name, arguments, cancel)
+            .await
     }
 }
 
@@ -214,13 +219,23 @@ pub(super) async fn command_run(
         return Err(crate::error::session_killed_error(&session_id));
     }
     ensure_idle(&runtime, "cannot run a command while a turn is running").await?;
+    let cancel = state.outbound_close_token().child_token();
+    {
+        let mut runtime_state = runtime.shared.state.lock().await;
+        runtime_state.command_cancel = Some(cancel.clone());
+    }
     let run_result = backend_run_command(
         backend.as_mut(),
         &session_id,
         &params.name,
         &params.arguments,
+        cancel,
     )
     .await;
+    {
+        let mut runtime_state = runtime.shared.state.lock().await;
+        runtime_state.command_cancel = None;
+    }
     let commands_changed = backend.take_commands_changed();
     let result = match run_result {
         Ok(result) => result,

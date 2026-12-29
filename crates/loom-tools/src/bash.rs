@@ -58,19 +58,7 @@ impl BashTool {
                 "workdir must not be empty",
             ));
         }
-        let resolved = resolve_path(&self.root, raw);
-        let metadata = match std::fs::metadata(&resolved) {
-            Ok(meta) => meta,
-            Err(err) => {
-                return Err(ToolResult::error(format!("invalid workdir `{raw}`: {err}")));
-            }
-        };
-        if !metadata.is_dir() {
-            return Err(ToolResult::error(format!(
-                "invalid workdir `{raw}`: not a directory"
-            )));
-        }
-        Ok(resolved)
+        Ok(resolve_path(&self.root, raw))
     }
 }
 

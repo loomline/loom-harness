@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Lexically normalize a path without touching the filesystem.
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -125,6 +125,36 @@ pub fn verify_write_target(
                 "refusing to write through symlink escaping workspace root: {display_path}"
             ));
         }
+    }
+    Ok(())
+}
+
+/// Verify that `full_path` resolves (following symlinks) within `root`.
+pub fn verify_path_in_workspace(
+    root: &Path,
+    display_path: &str,
+    full_path: &Path,
+) -> Result<(), String> {
+    let abs_root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(root))
+            .unwrap_or_else(|_| root.to_path_buf())
+    };
+    let abs_target = if full_path.is_absolute() {
+        full_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(full_path))
+            .unwrap_or_else(|_| full_path.to_path_buf())
+    };
+    let canon_root = resolve_with_symlinks(&abs_root);
+    let canon_target = resolve_with_symlinks(&abs_target);
+    if !canon_target.starts_with(&canon_root) {
+        return Err(format!(
+            "refusing to read outside workspace root: {display_path}"
+        ));
     }
     Ok(())
 }

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
@@ -8,8 +9,9 @@ use loom_core::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::file_lock::with_file_mutation_lock;
-use crate::path::{atomic_write_file, resolve_path, verify_write_target};
+use crate::file_lock::with_file_mutation_lock_key;
+use crate::fs::{FsBackend, FsWriteOptions, LocalFsBackend};
+use crate::path::resolve_path;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct WriteArgs {
@@ -23,13 +25,19 @@ struct WriteArgs {
 
 pub struct WriteTool {
     root: PathBuf,
+    backend: Arc<dyn FsBackend>,
     confine_to_workspace: bool,
 }
 
 impl WriteTool {
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::with_backend(root, Arc::new(LocalFsBackend::new()))
+    }
+
+    pub fn with_backend(root: impl Into<PathBuf>, backend: Arc<dyn FsBackend>) -> Self {
         Self {
             root: root.into(),
+            backend,
             confine_to_workspace: false,
         }
     }
@@ -68,30 +76,29 @@ impl Tool for WriteTool {
         false
     }
 
-    async fn execute(&self, args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
+    async fn execute(&self, args: serde_json::Value, ctx: ToolContext) -> ToolResult {
         let args = match parse_tool_args::<WriteArgs>(args) {
             Ok(args) => args,
             Err(err) => return err,
         };
+        if ctx.is_cancelled() {
+            return ToolResult::error_kind(ErrorKind::Cancelled, "write cancelled");
+        }
         let full_path = resolve_path(&self.root, &args.path);
         let root = self.root.clone();
         let confine = self.confine_to_workspace;
-        with_file_mutation_lock(&full_path, async {
+        let backend = Arc::clone(&self.backend);
+        let key = backend.mutation_lock_key(&full_path).await;
+        with_file_mutation_lock_key(key, async {
             let path = &args.path;
-            if let Err(err) = verify_write_target(&root, path, &full_path, confine) {
-                return ToolResult::error_kind(ErrorKind::Permission, err);
-            }
-            if let Some(parent) = full_path.parent()
-                && !parent.as_os_str().is_empty()
-                && let Err(err) = std::fs::create_dir_all(parent)
+            let options = FsWriteOptions::new(root, path)
+                .with_create_parents(true)
+                .with_workspace_confinement(confine);
+            if let Err(err) = backend
+                .write_atomic(&full_path, args.content.as_bytes(), options, ctx.cancel)
+                .await
             {
-                return ToolResult::error(format!("failed to write {path}: {err}"));
-            }
-            if let Err(err) = verify_write_target(&root, path, &full_path, confine) {
-                return ToolResult::error_kind(ErrorKind::Permission, err);
-            }
-            if let Err(err) = atomic_write_file(&full_path, args.content.as_bytes()) {
-                return ToolResult::error(format!("failed to write {path}: {err}"));
+                return ToolResult::error_kind(err.kind, err.message);
             }
             let bytes = args.content.len();
             ToolResult::text(format!("wrote {bytes} bytes to {path}"))

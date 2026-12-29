@@ -95,6 +95,18 @@ pub trait CommandFacet: Send {
             format!("unknown command: {name}"),
         ))
     }
+
+    /// Runs a command with a cancellation token signalled on disconnect or
+    /// `session/cancel`. Defaults to [`Self::run_command`].
+    async fn run_command_cancellable(
+        &mut self,
+        session_id: &str,
+        name: &str,
+        arguments: &str,
+        _cancel: loom_core::CancellationToken,
+    ) -> Result<CommandRunResult, LoomError> {
+        self.run_command(session_id, name, arguments).await
+    }
 }
 
 /// Optional extension UI broker, descriptor, and `ui://` resource facet.

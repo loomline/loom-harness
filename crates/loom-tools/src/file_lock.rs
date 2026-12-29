@@ -34,10 +34,15 @@ fn lexical_absolute(path: &Path) -> PathBuf {
     out
 }
 
+/// Pure lexical lock key that never touches the host filesystem.
+pub(crate) fn lexical_lock_key(path: &Path) -> PathBuf {
+    lexical_absolute(path)
+}
+
 /// Lock key for a target path: existing files use their canonical path (so
 /// symlinks and `..` spellings agree); new files canonicalize the nearest
 /// existing ancestor and append the remaining components.
-fn mutation_key(path: &Path) -> PathBuf {
+pub(crate) fn canonical_mutation_key(path: &Path) -> PathBuf {
     let absolute = lexical_absolute(path);
     if let Ok(canonical) = std::fs::canonicalize(&absolute) {
         return canonical;
@@ -64,11 +69,8 @@ fn mutation_key(path: &Path) -> PathBuf {
     absolute
 }
 
-/// Run `f` while holding the process-wide mutation lock for `path`. Operations
-/// on the same file are serialized in arrival order; different files do not
-/// block each other.
-pub async fn with_file_mutation_lock<T>(path: &Path, f: impl Future<Output = T>) -> T {
-    let key = mutation_key(path);
+/// Run `f` while holding the process-wide mutation lock for an explicit `key`.
+pub async fn with_file_mutation_lock_key<T>(key: PathBuf, f: impl Future<Output = T>) -> T {
     let lock = {
         let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
         map.entry(key.clone())
@@ -85,4 +87,11 @@ pub async fn with_file_mutation_lock<T>(path: &Path, f: impl Future<Output = T>)
         map.remove(&key);
     }
     result
+}
+
+/// Run `f` while holding the process-wide mutation lock for `path`. Operations
+/// on the same file are serialized in arrival order; different files do not
+/// block each other.
+pub async fn with_file_mutation_lock<T>(path: &Path, f: impl Future<Output = T>) -> T {
+    with_file_mutation_lock_key(canonical_mutation_key(path), f).await
 }

@@ -14,9 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-#[cfg(feature = "extensions")]
-use loom_core::CancellationToken;
-use loom_core::{ErrorKind, LoomError, PermissionMode};
+use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionMode};
 use loom_protocol::results::{
     CommandInfo, CommandKind, CommandOutputAction, CommandRunResult, ExtensionInfo,
 };
@@ -60,11 +58,32 @@ impl CommandExecutionOutcome {
 /// Controlled mutable context passed to [`RuntimeCommandHandler::handle`].
 pub struct CommandContext<'a> {
     session: &'a mut RuntimeSession,
+    cancel: CancellationToken,
 }
 
 impl<'a> CommandContext<'a> {
     pub(crate) fn new(session: &'a mut RuntimeSession) -> Self {
-        Self { session }
+        Self {
+            session,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// Replace the cancellation token carried by this command context.
+    pub fn with_cancel_token(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Cancellation token signalled when the caller cancels this command (for
+    /// example via `session/cancel` or client disconnect).
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    /// Returns `true` once command cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
     }
 
     pub fn session(&self) -> &RuntimeSession {
@@ -545,6 +564,21 @@ impl CommandRegistry {
         name: &str,
         args: &str,
     ) -> Result<CommandRunResult, LoomError> {
+        Self::execute_with_cancel(session, name, args, CancellationToken::new()).await
+    }
+
+    /// Execute a command like [`Self::execute`], propagating `cancel` into
+    /// extension and host command contexts.
+    pub async fn execute_with_cancel(
+        session: &mut RuntimeSession,
+        name: &str,
+        args: &str,
+        cancel: CancellationToken,
+    ) -> Result<CommandRunResult, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+
         // Explicit `skill:<name>` prefix always targets skills directly.
         if let Some(skill_name) = strip_reserved_skill_prefix(name) {
             return execute_skill_by_name(session, skill_name, args).await;
@@ -574,7 +608,7 @@ impl CommandRegistry {
                         args,
                         loom_ext::abi::CommandContext {
                             scope,
-                            cancel: CancellationToken::new(),
+                            cancel: cancel.clone(),
                         },
                     )
                     .await?;
@@ -600,7 +634,7 @@ impl CommandRegistry {
         {
             let descriptor = Self::resolve_descriptor(session, &spec.descriptor.name)
                 .unwrap_or_else(|| spec.descriptor.clone());
-            return execute_host_spec(session, spec, descriptor, args).await;
+            return execute_host_spec(session, spec, descriptor, args, cancel).await;
         }
 
         // Tier 3: Stateless host CommandHandler canonical entries.
@@ -667,7 +701,7 @@ impl CommandRegistry {
                 .find(|spec| spec.descriptor.name.eq_ignore_ascii_case(&canonical.name))
                 .cloned()
             {
-                return execute_host_spec(session, spec, canonical, args).await;
+                return execute_host_spec(session, spec, canonical, args, cancel).await;
             }
         }
 
@@ -683,10 +717,11 @@ async fn execute_host_spec(
     spec: CommandSpec,
     descriptor: CommandInfo,
     args: &str,
+    cancel: CancellationToken,
 ) -> Result<CommandRunResult, LoomError> {
     match spec.execution {
         CommandExecution::Handler(handler) => {
-            let mut ctx = CommandContext::new(session);
+            let mut ctx = CommandContext::new(session).with_cancel_token(cancel);
             let outcome = handler.handle(&mut ctx, args).await?;
             let output_action = outcome.output_action.unwrap_or(descriptor.output_action);
             Ok(CommandRunResult::new(
@@ -793,9 +828,24 @@ impl RuntimeSession {
         name: &str,
         args: &str,
     ) -> Result<CommandRunResult, LoomError> {
+        self.run_command_outcome_with_cancel(name, args, CancellationToken::new())
+            .await
+    }
+
+    /// Execute a command like [`Self::run_command_outcome`], propagating
+    /// `cancel` into the command context.
+    pub async fn run_command_outcome_with_cancel(
+        &mut self,
+        name: &str,
+        args: &str,
+        cancel: CancellationToken,
+    ) -> Result<CommandRunResult, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
         self.note_user_prompt();
         self.reload_extensions();
-        let result = CommandRegistry::execute(self, name, args).await;
+        let result = CommandRegistry::execute_with_cancel(self, name, args, cancel).await;
         let result = self.process_controls_keep_result(result).await;
         self.sync_commands_changed();
         result
@@ -804,6 +854,18 @@ impl RuntimeSession {
     /// Execute a command and return only its output text.
     pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
         self.run_command_outcome(name, args)
+            .await
+            .map(|result| result.output)
+    }
+
+    /// Execute a command with a cancellation token and return only its output text.
+    pub async fn run_command_with_cancel(
+        &mut self,
+        name: &str,
+        args: &str,
+        cancel: CancellationToken,
+    ) -> Result<String, LoomError> {
+        self.run_command_outcome_with_cancel(name, args, cancel)
             .await
             .map(|result| result.output)
     }

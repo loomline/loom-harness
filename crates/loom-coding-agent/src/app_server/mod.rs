@@ -683,6 +683,18 @@ impl SessionBackend for CodingSessionBackend {
         self.session.run_command_outcome(name, arguments).await
     }
 
+    async fn run_command_cancellable(
+        &mut self,
+        _session_id: &str,
+        name: &str,
+        arguments: &str,
+        cancel: CancellationToken,
+    ) -> Result<CommandRunResult, LoomError> {
+        self.session
+            .run_command_outcome_with_cancel(name, arguments, cancel)
+            .await
+    }
+
     fn take_commands_changed(&mut self) -> bool {
         self.session.runtime_backend_mut().take_commands_changed()
     }

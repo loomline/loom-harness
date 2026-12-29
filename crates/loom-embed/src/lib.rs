@@ -116,8 +116,9 @@ pub use loom_tasks::{
 };
 #[cfg(feature = "tools")]
 pub use loom_tools::{
-    BaseToolsConfig, BashTool, EditTool, GlobRequest, GlobTool, GrepRequest, GrepTool,
-    ImageProcessingConfig, LocalShellBackend, LocalWalkSearchBackend, ReadTool, SearchBackend,
-    ShellBackend, ShellExecOutput, ShellExecRequest, ShellOutputSink, ShellStream, WriteTool,
-    base_tool_groups, base_tools,
+    BaseToolsConfig, BashTool, EditTool, FsBackend, FsError, FsMetadata, FsWriteOptions,
+    GlobRequest, GlobTool, GrepRequest, GrepTool, ImageProcessingConfig, LocalFsBackend,
+    LocalShellBackend, LocalWalkSearchBackend, ReadTool, SearchBackend, ShellBackend,
+    ShellExecOutput, ShellExecRequest, ShellOutputSink, ShellStream, WriteTool, base_tool_groups,
+    base_tools,
 };

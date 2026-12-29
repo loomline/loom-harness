@@ -155,3 +155,175 @@ async fn secondary_host_uses_loom_tools_with_replaced_backends_and_workdir_polic
         .with_default_tools();
     assert!(!default_builder.is_in_memory());
 }
+
+#[derive(Default)]
+struct InMemoryFs {
+    files: Mutex<std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>>,
+}
+
+#[async_trait]
+impl loom_embed::FsBackend for InMemoryFs {
+    async fn metadata(
+        &self,
+        path: &std::path::Path,
+        _cancel: CancellationToken,
+    ) -> Result<loom_embed::FsMetadata, loom_embed::FsError> {
+        let files = self.files.lock().unwrap();
+        let data = files
+            .get(path)
+            .ok_or_else(|| loom_embed::FsError::tool_error("not found"))?;
+        Ok(loom_embed::FsMetadata {
+            len: data.len() as u64,
+            is_file: true,
+            is_dir: false,
+            is_symlink: false,
+        })
+    }
+
+    async fn read_bytes(
+        &self,
+        path: &std::path::Path,
+        _cancel: CancellationToken,
+    ) -> Result<Vec<u8>, loom_embed::FsError> {
+        self.files
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .ok_or_else(|| loom_embed::FsError::tool_error("not found"))
+    }
+
+    async fn write_atomic(
+        &self,
+        path: &std::path::Path,
+        bytes: &[u8],
+        options: loom_embed::FsWriteOptions,
+        _cancel: CancellationToken,
+    ) -> Result<(), loom_embed::FsError> {
+        if options.confine_to_workspace && !path.starts_with(&options.root) {
+            return Err(loom_embed::FsError::permission("outside workspace"));
+        }
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), bytes.to_vec());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn secondary_host_replaces_all_three_backends_via_embedding_builder() {
+    use loom_core::{AgentEndReason, AgentEvent, Message, ModelEvent};
+    use loom_embed::{ModelCatalog, RuntimeConfig};
+    use loom_testing::{MemoryBlobStore, MemorySessionStore, ScriptedProvider};
+
+    let virtual_root = std::path::PathBuf::from("/virtual/workspace");
+    assert!(!virtual_root.exists());
+
+    let fs_backend = Arc::new(InMemoryFs::default());
+    let shell_backend = Arc::new(MockShell {
+        seen_workdirs: Mutex::new(Vec::new()),
+    });
+    let search_backend = Arc::new(MockSearch);
+
+    let provider = ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::ToolCall {
+                id: "c1".into(),
+                name: "write".into(),
+                arguments: json!({"path": "a.txt", "content": "hello world\n"}),
+                arguments_error: None,
+            },
+        ]))],
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::ToolCall {
+                id: "c2".into(),
+                name: "edit".into(),
+                arguments: json!({"path": "a.txt", "old_string": "world", "new_string": "loom"}),
+                arguments_error: None,
+            },
+        ]))],
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::ToolCall {
+                id: "c3".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a.txt"}),
+                arguments_error: None,
+            },
+            ContentBlock::ToolCall {
+                id: "c4".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "echo ok", "workdir": "nested"}),
+                arguments_error: None,
+            },
+            ContentBlock::ToolCall {
+                id: "c5".into(),
+                name: "glob".into(),
+                arguments: json!({"pattern": "*"}),
+                arguments_error: None,
+            },
+            ContentBlock::ToolCall {
+                id: "c6".into(),
+                name: "grep".into(),
+                arguments: json!({"pattern": "loom"}),
+                arguments_error: None,
+            },
+        ]))],
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::text("ok"),
+        ]))],
+    ]);
+
+    let config = RuntimeConfig {
+        model: Some("test-model".into()),
+        provider: Some("openai".into()),
+        permission_mode: Some("bypass".into()),
+        ..RuntimeConfig::default()
+    };
+    let mut session = EmbeddingBuilder::new(&virtual_root)
+        .with_state_dir_name(".secondary-host")
+        .with_config(config)
+        .with_model_catalog(ModelCatalog::builtin())
+        .with_session_store(Arc::new(MemorySessionStore::default()))
+        .with_blob_store(Arc::new(MemoryBlobStore::default()))
+        .with_provider(Arc::new(provider))
+        .with_tools_config(
+            BaseToolsConfig::new()
+                .with_file_backend(Arc::clone(&fs_backend) as Arc<dyn loom_embed::FsBackend>)
+                .with_shell_backend(Arc::clone(&shell_backend) as Arc<dyn ShellBackend>)
+                .with_search_backend(search_backend)
+                .with_workspace_confinement(true),
+        )
+        .without_extensions()
+        .build_session()
+        .expect("build session");
+
+    let mut results = std::collections::BTreeMap::new();
+    let mut on_event = |event: &AgentEvent| {
+        if let AgentEvent::ToolExecutionEnd {
+            tool_call_id,
+            result,
+            ..
+        } = event
+        {
+            results.insert(tool_call_id.clone(), (result.is_error, text_of(result)));
+        }
+    };
+
+    let reason = session
+        .run_prompt_with_events("run tools", &mut on_event)
+        .await
+        .expect("run prompt");
+    assert_eq!(reason, AgentEndReason::Completed);
+    assert!(!results["c1"].0);
+    assert!(!results["c2"].0);
+    assert_eq!(results["c3"], (false, "1: hello loom".into()));
+    assert_eq!(results["c4"], (false, "mocked-shell".into()));
+    assert_eq!(results["c5"], (false, "mock.txt".into()));
+    assert_eq!(results["c6"], (false, "mock.txt:1: found".into()));
+    assert_eq!(
+        *shell_backend.seen_workdirs.lock().unwrap(),
+        vec!["/virtual/workspace/nested".to_string()]
+    );
+    assert!(!virtual_root.exists());
+}

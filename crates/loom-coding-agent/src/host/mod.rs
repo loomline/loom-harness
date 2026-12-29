@@ -948,6 +948,20 @@ impl CodingHostSession {
             .await
     }
 
+    /// Run a command like [`Self::run_command_outcome`], propagating `cancel`
+    /// into the command context.
+    pub async fn run_command_outcome_with_cancel(
+        &mut self,
+        name: &str,
+        args: &str,
+        cancel: CancellationToken,
+    ) -> Result<loom_protocol::results::CommandRunResult, LoomError> {
+        self.backend
+            .session_mut()
+            .run_command_outcome_with_cancel(name, args, cancel)
+            .await
+    }
+
     /// Run a command through the unified runtime [`loom_runtime::CommandRegistry`]
     /// and return its output text.
     pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {

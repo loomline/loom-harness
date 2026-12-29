@@ -80,6 +80,22 @@ impl CodingSession {
         result
     }
 
+    /// Run a command like [`Self::run_command_outcome`], propagating `cancel`
+    /// into the command context.
+    pub async fn run_command_outcome_with_cancel(
+        &mut self,
+        name: &str,
+        args: &str,
+        cancel: loom_core::CancellationToken,
+    ) -> Result<loom_protocol::results::CommandRunResult, LoomError> {
+        let result = self
+            .host
+            .run_command_outcome_with_cancel(name, args, cancel)
+            .await;
+        self.sync_config();
+        result
+    }
+
     /// Run a command through the unified command registry, mapping unknown
     /// names to `ErrorKind::NotFound`.
     pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
