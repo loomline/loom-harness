@@ -264,7 +264,7 @@ impl RuntimeRequestProjector {
             .store(enabled, Ordering::SeqCst);
     }
 
-    pub(crate) fn set_compaction_middleware_disabled(&self, disabled: bool) {
+    pub fn set_compaction_middleware_disabled(&self, disabled: bool) {
         self.compaction_middleware_disabled
             .store(disabled, Ordering::SeqCst);
     }
@@ -433,7 +433,7 @@ impl RuntimeRequestProjector {
     /// When enabled, `project()` stages its candidate ledger transition without
     /// mutating the committed baseline or emitting reports until
     /// [`ProjectionCommitMiddleware`] reaches the actual pre-provider boundary.
-    pub(crate) fn set_staged_commit(&self, staged: bool) {
+    pub fn set_staged_commit(&self, staged: bool) {
         self.staged_commit.store(staged, Ordering::SeqCst);
     }
 

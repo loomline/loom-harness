@@ -748,13 +748,17 @@ impl RuntimeSession {
         agent_hooks.add(Arc::new(CapabilityHealthHook::new(Arc::clone(
             &self.capability_health,
         ))));
-        agent_hooks.add(Arc::new(RuntimeRequestHook::new(
-            Arc::clone(&self.request_projector),
-            Arc::clone(&self.s3_budget),
-            Arc::clone(&self.provenance_formatter),
-            Arc::clone(&self.session_id_shared),
-            crate::provider::effective_prompt_cache(&self.config, effective_resolved),
-        )));
+        agent_hooks.add_with_registration(
+            Arc::new(RuntimeRequestHook::new(
+                Arc::clone(&self.request_projector),
+                Arc::clone(&self.s3_budget),
+                Arc::clone(&self.provenance_formatter),
+                Arc::clone(&self.session_id_shared),
+                crate::provider::effective_prompt_cache(&self.config, effective_resolved),
+            )),
+            loom_core::HookRegistration::new("runtime:request_gate")
+                .with_stage(loom_core::HookRegistration::STAGE_FINAL),
+        );
         let mut mw_registry = loom_core::MiddlewareRegistry::new();
         mw_registry.add(Arc::new(SystemPromptCaptureMiddleware::new(
             self.prompt_capture.clone(),

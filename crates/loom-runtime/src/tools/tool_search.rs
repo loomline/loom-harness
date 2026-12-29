@@ -10,8 +10,6 @@ use loom_core::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const MAX_DESCRIPTION_BYTES: usize = 2048;
-
 /// Outcome of loading one or more lazy tool groups into a [`Toolkit`].
 #[derive(Debug, Clone, Default)]
 pub struct LazyGroupLoadOutcome {
@@ -109,48 +107,16 @@ fn available_group_names(
     names.into_iter().collect()
 }
 
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    let suffix = "...";
-    let target = max_bytes.saturating_sub(suffix.len());
-    let mut end = 0;
-    for (idx, ch) in text.char_indices() {
-        if idx + ch.len_utf8() > target {
-            break;
-        }
-        end = idx + ch.len_utf8();
-    }
-    let mut out = text[..end].to_string();
-    out.push_str(suffix);
-    out
-}
-
-fn build_description(toolkit: &Toolkit, lazy_loader: Option<&Arc<dyn LazyGroupLoader>>) -> String {
-    let mut parts = vec![format!(
+fn static_description() -> String {
+    format!(
         "Search and activate on-demand tools by keyword (BM25 ranked). Matched tools become available on the next turn. Use query and optional limit (default {DEFAULT_TOOL_SEARCH_LIMIT}, max {MAX_TOOL_SEARCH_LIMIT})."
-    )];
-    let groups = available_group_names(toolkit, lazy_loader);
-    if !groups.is_empty() {
-        parts.push(format!("Available groups: {}.", groups.join(", ")));
-    }
-    let namespaces = searchable_namespaces(toolkit);
-    if !namespaces.is_empty() {
-        parts.push(format!("Namespaces: {}.", namespaces.join(", ")));
-    }
-    let deferred = deferred_tool_count(toolkit);
-    if deferred > 0 {
-        parts.push(format!("Deferred tools: {deferred}."));
-    }
-    truncate_utf8(&parts.join(" "), MAX_DESCRIPTION_BYTES)
+    )
 }
 
 impl ToolSearchTool {
     pub fn new(toolkit: Toolkit) -> Self {
-        let description = build_description(&toolkit, None);
         Self {
-            description,
+            description: static_description(),
             toolkit,
             lazy_loader: None,
             search_index: Arc::new(DefaultBm25ToolSearchIndex),
@@ -158,7 +124,6 @@ impl ToolSearchTool {
     }
 
     pub fn with_lazy_loader(mut self, loader: Option<Arc<dyn LazyGroupLoader>>) -> Self {
-        self.description = build_description(&self.toolkit, loader.as_ref());
         self.lazy_loader = loader;
         self
     }

@@ -454,6 +454,89 @@ pub(crate) fn child_runtime_middlewares(
 
 use loom_core::RetryMiddleware;
 
+pub(crate) struct ChildRequestWiring {
+    pub(crate) projector: Arc<loom_runtime::RuntimeRequestProjector>,
+    pub(crate) request_hook: Arc<loom_runtime::RuntimeRequestHook>,
+    pub(crate) s3_budget: Arc<std::sync::Mutex<loom_runtime::S3BudgetConfig>>,
+    pub(crate) provenance_formatter:
+        Arc<std::sync::Mutex<Option<Arc<dyn loom_runtime::ProvenanceFormatter>>>>,
+}
+
+/// Wire request projection, S3 budget gating, provenance escaping, and
+/// deterministic `prompt_cache_key` tagging for a child run to match main
+/// `RuntimeSession` behavior.
+pub(crate) fn child_request_wiring(
+    context: &SubagentContext,
+    child_session_id: &str,
+    child_provider_name: &str,
+    child_model: &str,
+    child_params: &ModelParams,
+    compaction_config: &CompactionConfig,
+) -> ChildRequestWiring {
+    let session_id_shared = Arc::new(std::sync::Mutex::new(child_session_id.to_string()));
+    let s3_budget = Arc::new(std::sync::Mutex::new(
+        loom_runtime::S3BudgetConfig::default(),
+    ));
+    let formatter: Arc<dyn loom_runtime::ProvenanceFormatter> =
+        Arc::new(loom_runtime::DefaultProvenanceFormatter);
+    let provenance_formatter = Arc::new(std::sync::Mutex::new(Some(Arc::clone(&formatter))));
+    let projector = Arc::new(
+        loom_runtime::RuntimeRequestProjector::new(
+            Arc::clone(&context.store),
+            Arc::clone(&session_id_shared),
+            context.config.media.resolved_max_context_images(),
+        )
+        .with_media_hysteresis_slack(context.config.media.resolved_media_hysteresis_slack())
+        .with_provenance_formatter(Some(formatter)),
+    );
+    projector.sync_toolkit_compactability(&context.toolkit);
+    let gen_toolkit = context.toolkit.clone();
+    projector
+        .set_catalog_generation_reader(Some(Arc::new(move || gen_toolkit.catalog_generation())));
+    let mut budget = loom_compaction::ContextBudget::new(compaction_config.context_window)
+        .with_reserve_ratio(compaction_config.reserve_ratio);
+    if let Some(max_tokens) = child_params.max_tokens {
+        budget = budget.with_max_output_tokens(Some(max_tokens as usize));
+    }
+    let input_limit = budget.input_limit();
+    let soft_limit = budget.soft_limit();
+    projector.set_input_limit_tokens((input_limit > 0).then_some(input_limit));
+    projector.set_soft_limit_tokens((soft_limit > 0).then_some(soft_limit));
+    projector.set_compaction_middleware_disabled(
+        context
+            .config
+            .disabled_builtins()
+            .is_middleware("compaction"),
+    );
+    projector.set_staged_commit(true);
+    let model_info = context
+        .model_info
+        .clone()
+        .unwrap_or_else(|| config::fallback_model_info(child_model, child_provider_name));
+    let resolved = config::ResolvedModel {
+        model: child_model.to_string(),
+        provider: child_provider_name.to_string(),
+        base_url: None,
+        params: child_params.clone(),
+        info: model_info,
+    };
+    let prompt_cache_enabled =
+        loom_runtime::effective_prompt_cache(&context.config.runtime_config(), &resolved);
+    let request_hook = Arc::new(loom_runtime::RuntimeRequestHook::new(
+        Arc::clone(&projector),
+        Arc::clone(&s3_budget),
+        Arc::clone(&provenance_formatter),
+        session_id_shared,
+        prompt_cache_enabled,
+    ));
+    ChildRequestWiring {
+        projector,
+        request_hook,
+        s3_budget,
+        provenance_formatter,
+    }
+}
+
 pub(crate) fn wrap_child_tool(
     tool: Arc<dyn Tool>,
     config: &crate::config::Config,

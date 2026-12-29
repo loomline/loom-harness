@@ -195,6 +195,7 @@ impl HookRegistration {
     pub const STAGE_EARLY: i32 = -100;
     pub const STAGE_DEFAULT: i32 = 0;
     pub const STAGE_LATE: i32 = 100;
+    pub const STAGE_FINAL: i32 = i32::MAX;
 
     pub fn new(name: impl Into<String>) -> Self {
         Self {

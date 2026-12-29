@@ -655,3 +655,44 @@ async fn call_tool_decodes_embedded_text_resource_blobs_as_text() {
         ]
     );
 }
+
+#[tokio::test]
+async fn list_tools_sorts_paginated_results_deterministically_by_name() {
+    let transport = Arc::new(MockTransport::new(|method, params| {
+        if method == "initialize" {
+            return Ok(initialize_result("mock", "0.1.0"));
+        }
+        assert_eq!(method, "tools/list");
+        if params.get("cursor").and_then(Value::as_str) == Some("page-2") {
+            Ok(json!({
+                "tools": [
+                    {"name": "alpha", "description": "b", "inputSchema": {"type": "object"}},
+                    {"name": "beta", "description": "beta tool", "inputSchema": {"type": "object"}}
+                ]
+            }))
+        } else {
+            Ok(json!({
+                "tools": [
+                    {"name": "zeta", "description": "zeta tool", "inputSchema": {"type": "object"}},
+                    {"name": "alpha", "description": "a", "inputSchema": {"type": "object"}}
+                ],
+                "nextCursor": "page-2"
+            }))
+        }
+    }));
+    let client = McpClient::from_transport(transport).await.unwrap();
+    let tools = client.list_tools().await.unwrap();
+    let ordered: Vec<(&str, Option<&str>)> = tools
+        .iter()
+        .map(|t| (t.name.as_str(), t.description.as_deref()))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            ("alpha", Some("a")),
+            ("alpha", Some("b")),
+            ("beta", Some("beta tool")),
+            ("zeta", Some("zeta tool")),
+        ]
+    );
+}

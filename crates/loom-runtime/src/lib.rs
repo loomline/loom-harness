@@ -78,8 +78,8 @@ pub use context::{
     ErrorEvidenceConfig, ErrorEvidenceStore, FailureLoopConfig, FailureLoopGuard, FailureLoopState,
     FailureLoopStats, FrozenOverrideKey, LoopEscalation, PRIORITY_CAPABILITY_HEALTH,
     PRIORITY_ERROR_EVIDENCE, PRIORITY_LOOP_GUARD, ProjectionCommitMiddleware, ProjectionLedger,
-    ProvenanceFormatter, RuntimeErrorEvidenceHook, RuntimeRequestProjector, S0Evaluation,
-    S3BudgetConfig, S3BudgetGate, S3GateStats, deterministic_session_cache_key,
+    ProvenanceFormatter, RuntimeErrorEvidenceHook, RuntimeRequestHook, RuntimeRequestProjector,
+    S0Evaluation, S3BudgetConfig, S3BudgetGate, S3GateStats, deterministic_session_cache_key,
     priority_for_provenance, report_to_protocol_events, sha256_hex, system_prompt_digest,
     tool_definition_digest, tool_schema_digest,
 };

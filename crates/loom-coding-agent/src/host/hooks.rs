@@ -604,8 +604,18 @@ impl loom_core::Hook for DynamicContextPromptHook {
         sections: &mut Vec<loom_core::PromptSection>,
     ) -> Result<(), LoomError> {
         let trusted = self.state.config().trust_project;
+        let profile = self.state.profile();
+        let exclude_default_components = profile
+            .as_ref()
+            .is_some_and(|p| p.exclude_default_components);
+        let inject_context_files = profile
+            .as_ref()
+            .and_then(|p| p.inject_context_files)
+            .unwrap_or(!exclude_default_components);
         ContextPromptHook::new(&self.workspace, &self.user_config_dir)
             .with_trust_project(trusted)
+            .with_inject_context_files(inject_context_files)
+            .with_exclude_default_components(exclude_default_components)
             .on_system_prompt(sections)
             .await
     }

@@ -311,3 +311,57 @@ fn transform_input_hook_error_ends_run_with_error() {
     );
     assert!(provider.requests().is_empty());
 }
+
+#[test]
+fn stage_final_runs_after_stage_late_and_stage_default() {
+    use loom_core::hooks::{HookRegistration, HookRegistry};
+
+    const {
+        assert!(HookRegistration::STAGE_FINAL > HookRegistration::STAGE_LATE);
+        assert!(HookRegistration::STAGE_LATE > HookRegistration::STAGE_DEFAULT);
+        assert!(HookRegistration::STAGE_DEFAULT > HookRegistration::STAGE_EARLY);
+    }
+
+    struct OrderHook {
+        label: &'static str,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    #[async_trait]
+    impl Hook for OrderHook {
+        async fn before_provider_request(
+            &self,
+            _request: &mut ModelRequest,
+        ) -> Result<Verdict, LoomError> {
+            self.log.lock().unwrap().push(self.label);
+            Ok(Verdict::Continue)
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let registry = HookRegistry::new();
+    // Register in reverse order to prove stage sorting places STAGE_FINAL last.
+    for (name, stage) in [
+        ("final", HookRegistration::STAGE_FINAL),
+        ("late", HookRegistration::STAGE_LATE),
+        ("default", HookRegistration::STAGE_DEFAULT),
+        ("early", HookRegistration::STAGE_EARLY),
+    ] {
+        registry.register(
+            Arc::new(OrderHook {
+                label: name,
+                log: Arc::clone(&log),
+            }),
+            HookRegistration::new(name).with_stage(stage),
+        );
+    }
+
+    let mut request = ModelRequest::default();
+    let verdict =
+        futures::executor::block_on(registry.before_provider_request(&mut request)).unwrap();
+    assert_eq!(verdict, Verdict::Continue);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["early", "default", "late", "final"]
+    );
+}

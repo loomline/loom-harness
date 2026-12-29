@@ -1107,7 +1107,7 @@ fn content_blocks_digest(blocks: &[ContentBlock]) -> String {
 ///    chops off closing provenance delimiters.
 /// 3. Populate deterministic `request.prompt_cache_key` from `session_id` alone
 ///    when prompt caching is enabled and the key is not already set.
-pub(crate) struct RuntimeRequestHook {
+pub struct RuntimeRequestHook {
     request_projector: Arc<RuntimeRequestProjector>,
     s3_budget: Arc<Mutex<S3BudgetConfig>>,
     provenance_formatter: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,
@@ -1116,7 +1116,7 @@ pub(crate) struct RuntimeRequestHook {
 }
 
 impl RuntimeRequestHook {
-    pub(crate) fn new(
+    pub fn new(
         request_projector: Arc<RuntimeRequestProjector>,
         s3_budget: Arc<Mutex<S3BudgetConfig>>,
         provenance_formatter: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,

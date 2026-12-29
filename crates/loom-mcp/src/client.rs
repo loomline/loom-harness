@@ -314,31 +314,41 @@ impl McpClient {
     }
 
     pub async fn list_tools(&self) -> Result<Vec<McpTool>, LoomError> {
-        self.list_pages("tools/list", |result| {
-            let page: ToolsListResult = serde_json::from_value(result).map_err(|e| {
-                LoomError::new(
-                    ErrorKind::Internal,
-                    format!("invalid tools/list result: {e}"),
-                )
-                .with_phase(ErrorPhase::Protocol)
-            })?;
-            Ok((page.tools, page.next_cursor))
-        })
-        .await
+        let mut tools = self
+            .list_pages("tools/list", |result| {
+                let page: ToolsListResult = serde_json::from_value(result).map_err(|e| {
+                    LoomError::new(
+                        ErrorKind::Internal,
+                        format!("invalid tools/list result: {e}"),
+                    )
+                    .with_phase(ErrorPhase::Protocol)
+                })?;
+                Ok((page.tools, page.next_cursor))
+            })
+            .await?;
+        tools.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.description.cmp(&b.description))
+        });
+        Ok(tools)
     }
 
     pub async fn list_resources(&self) -> Result<Vec<McpResource>, LoomError> {
-        self.list_pages("resources/list", |result| {
-            let page: ResourcesListResult = serde_json::from_value(result).map_err(|e| {
-                LoomError::new(
-                    ErrorKind::Internal,
-                    format!("invalid resources/list result: {e}"),
-                )
-                .with_phase(ErrorPhase::Protocol)
-            })?;
-            Ok((page.resources, page.next_cursor))
-        })
-        .await
+        let mut resources = self
+            .list_pages("resources/list", |result| {
+                let page: ResourcesListResult = serde_json::from_value(result).map_err(|e| {
+                    LoomError::new(
+                        ErrorKind::Internal,
+                        format!("invalid resources/list result: {e}"),
+                    )
+                    .with_phase(ErrorPhase::Protocol)
+                })?;
+                Ok((page.resources, page.next_cursor))
+            })
+            .await?;
+        resources.sort_by(|a, b| a.uri.cmp(&b.uri).then_with(|| a.name.cmp(&b.name)));
+        Ok(resources)
     }
 
     pub async fn read_resource(&self, uri: &str) -> Result<Vec<ContentBlock>, LoomError> {

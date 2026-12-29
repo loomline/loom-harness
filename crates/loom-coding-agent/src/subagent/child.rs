@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
@@ -7,13 +7,10 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use loom_artifacts::ContextHandleRef;
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, LoomError,
-    Message, ModelSwitchSlot, PromptSection, Role, ToolDefinition,
+    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind,
+    HookRegistration, LoomError, Message, ModelSwitchSlot, PromptSection, Role, ToolDefinition,
 };
-use loom_session::{
-    EntryKind, MicroCompactionConfig, SessionStore, index_tool_result_entry_ids,
-    limit_context_media, microcompact_tool_batches, record_prompt_snapshot, record_usage,
-};
+use loom_session::{EntryKind, SessionStore, record_prompt_snapshot, record_usage};
 use loom_subagent::{
     ChildAgentRunner, ChildBrokerGatedPolicy, ChildContextManifest, ChildFinalizeContext,
     ChildRunResult, ChildRunSpec, ChildSessionHandle, ChildSessionLauncher, ChildSessionSpec,
@@ -24,7 +21,8 @@ use serde_json::json;
 use crate::session_build::tool_names_from_definitions;
 
 use super::derive::{
-    child_runtime_middlewares, derive_child_context_for_run, prepare_child_handle_scope,
+    child_request_wiring, child_runtime_middlewares, derive_child_context_for_run,
+    prepare_child_handle_scope,
 };
 use super::notifications::notifications_for_context;
 use super::skills::{
@@ -586,15 +584,37 @@ impl SubagentHost {
             Some(child_skill_cache),
             child_hooks.clone(),
         );
-        let mut builder = Agent::builder(child_provider, child_model.clone())
-            .toolkit(context.toolkit.clone())
-            .hooks(child_hooks.clone())
-            .params(child_params)
-            .max_turns(max_turns)
-            .system_prompt(system_prompt.clone())
-            .permission_mode(permission_mode)
-            .permission_policy(policy)
-            .model_switch(model_switch_slot);
+        let child_compaction_cfg = model_handles
+            .compaction_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let request_wiring = child_request_wiring(
+            &context,
+            child_session_id,
+            &child_provider_name,
+            &child_model,
+            &child_params,
+            &child_compaction_cfg,
+        );
+        let child_rewrite_gate_hooks = child_hooks.clone();
+        child_hooks.add_with_registration(
+            request_wiring.request_hook,
+            HookRegistration::new("runtime:request_gate").with_stage(HookRegistration::STAGE_FINAL),
+        );
+        let mut builder =
+            Agent::builder(child_provider, child_model.clone())
+                .toolkit(context.toolkit.clone())
+                .hooks(child_hooks)
+                .params(child_params)
+                .max_turns(max_turns)
+                .system_prompt(system_prompt.clone())
+                .projector(
+                    Arc::clone(&request_wiring.projector) as Arc<dyn loom_core::RequestProjector>
+                )
+                .permission_mode(permission_mode)
+                .permission_policy(policy)
+                .model_switch(model_switch_slot);
         if let Some(broker) = guarded_broker {
             builder = builder.permission_broker(broker);
         }
@@ -604,14 +624,18 @@ impl SubagentHost {
         for middleware in middlewares {
             child_mw_registry.add(middleware);
         }
+        let child_projector = Arc::clone(&request_wiring.projector);
+        child_mw_registry.add_post_validation(Arc::new(
+            loom_runtime::ProjectionCommitMiddleware::new(request_wiring.projector),
+        ));
         let child_rewrite_ctx = loom_runtime::RuntimeModelRewriteContext {
             live: child_rewrite_state,
             has_provider_override: true,
             model_config_validator: None,
             provider_policy: None,
-            gate_hooks: child_hooks.clone(),
-            s3_budget: None,
-            provenance_formatter: None,
+            gate_hooks: child_rewrite_gate_hooks,
+            s3_budget: Some(request_wiring.s3_budget),
+            provenance_formatter: Some(request_wiring.provenance_formatter),
         };
         child_mw_registry = child_mw_registry.with_model_rewrite_validator(
             loom_runtime::runtime_model_rewrite_validator(child_rewrite_ctx),
@@ -632,30 +656,7 @@ impl SubagentHost {
         let store = context.store.clone();
         let agent_context = if resume {
             let session = store.load(child_session_id)?;
-            let call_entry_ids = index_tool_result_entry_ids(&session)?;
-            let compactability_map: HashMap<String, bool> = context
-                .toolkit
-                .all_tools()
-                .into_iter()
-                .map(|tool| {
-                    let spec = tool.spec();
-                    let compactable = spec.is_result_compactable();
-                    (spec.name, compactable)
-                })
-                .collect();
-            let projected = session.project()?;
-            let mut projected = microcompact_tool_batches(
-                &projected,
-                &MicroCompactionConfig::default(),
-                |tool_name| compactability_map.get(tool_name).copied().unwrap_or(false),
-                |tool_call_id| call_entry_ids.get(tool_call_id).cloned(),
-            )
-            .messages;
-            limit_context_media(
-                &mut projected,
-                context.config.media.resolved_max_context_images(),
-            );
-            projected
+            session.project()?
         } else {
             Vec::new()
         };
@@ -852,6 +853,12 @@ impl SubagentHost {
                                 )?;
                             }
                             pending_calls.retain(|(id, _)| !result_ids.contains(id));
+                        }
+                        AgentEvent::CompactionEnd {
+                            outcome: loom_core::CompactionOutcome::Compacted,
+                            ..
+                        } => {
+                            child_projector.discard_staged();
                         }
                         AgentEvent::AgentEnd { reason } => {
                             end_reason = Some(reason.clone());

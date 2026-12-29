@@ -714,3 +714,93 @@ async fn trusted_session_does_not_leak_trust_to_other_prompt_builds() {
             .any(|section| section.body.contains("workspace system override"))
     );
 }
+
+#[tokio::test]
+async fn main_session_profile_suppresses_context_files_and_excluded_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "PROJECT_AGENTS_MARKER").unwrap();
+    std::fs::write(workspace.join("SYSTEM.md"), "PROJECT_SYSTEM_MARKER").unwrap();
+    std::fs::write(
+        workspace.join("APPEND_SYSTEM.md"),
+        "PROJECT_APPEND_SYSTEM_MARKER",
+    )
+    .unwrap();
+
+    let mut config = loom_coding_agent::config::Config {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        permission_mode: Some("bypass".to_string()),
+        trust_project: true,
+        ..Default::default()
+    };
+    config.models.insert(
+        "test-model".to_string(),
+        loom_coding_agent::config::ModelOverride {
+            provider: Some("openai".to_string()),
+            ..Default::default()
+        },
+    );
+    let provider = std::sync::Arc::new(loom_testing::ScriptedProvider::new(vec![
+        vec![loom_core::ModelEvent::Message(
+            loom_core::Message::assistant_text("ok 1"),
+        )],
+        vec![loom_core::ModelEvent::Message(
+            loom_core::Message::assistant_text("ok 2"),
+        )],
+    ]));
+    let mut session = loom_coding_agent::session::CodingSession::new_with_provider(
+        &workspace,
+        config,
+        provider.clone(),
+    )
+    .unwrap();
+
+    // Case 1: inject_context_files = Some(false) suppresses AGENTS.md while keeping SYSTEM.md.
+    let mut no_ctx_profile = loom_subagent::SubagentDefinition::named("no_ctx");
+    no_ctx_profile.inject_context_files = Some(false);
+    session.apply_profile(&no_ctx_profile, false).unwrap();
+    session
+        .run_turn("turn 1", loom_core::CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    let req1 = provider.requests()[0].system.clone().unwrap_or_default();
+    assert!(
+        !req1.contains("PROJECT_AGENTS_MARKER"),
+        "inject_context_files=false must suppress AGENTS.md: {req1}"
+    );
+    assert!(
+        req1.contains("PROJECT_SYSTEM_MARKER"),
+        "SYSTEM.md should remain when exclude_default_components=false: {req1}"
+    );
+
+    // Case 2: exclude_default_components = true removes SYSTEM.md, APPEND_SYSTEM.md, role, guidelines, and AGENTS.md.
+    let mut bare_profile = loom_subagent::SubagentDefinition::named("bare_profile");
+    bare_profile.exclude_default_components = true;
+    bare_profile.prompt = Some("CUSTOM_PROFILE_BODY".to_string());
+    session.apply_profile(&bare_profile, false).unwrap();
+    session
+        .run_turn("turn 2", loom_core::CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    let req2 = provider.requests()[1].system.clone().unwrap_or_default();
+    assert!(
+        req2.contains("CUSTOM_PROFILE_BODY"),
+        "custom profile body must remain: {req2}"
+    );
+    for forbidden in [
+        "PROJECT_AGENTS_MARKER",
+        "PROJECT_SYSTEM_MARKER",
+        "PROJECT_APPEND_SYSTEM_MARKER",
+    ] {
+        assert!(
+            !req2.contains(forbidden),
+            "exclude_default_components=true must remove {forbidden}: {req2}"
+        );
+    }
+    assert!(
+        !req2.contains("# Role") && !req2.contains("# Guidelines"),
+        "exclude_default_components=true must not re-insert role/guidelines: {req2}"
+    );
+}

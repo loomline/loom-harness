@@ -42,6 +42,6 @@ pub use report::{
     report_to_protocol_events,
 };
 pub use s3_budget::{
-    S3BudgetConfig, S3BudgetGate, S3GateStats, deterministic_session_cache_key,
+    RuntimeRequestHook, S3BudgetConfig, S3BudgetGate, S3GateStats, deterministic_session_cache_key,
     priority_for_provenance,
 };

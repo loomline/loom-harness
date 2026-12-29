@@ -238,8 +238,14 @@ async fn compact_description_omits_deferred_tool_details_and_respects_limit() {
         !desc.contains("VERY_LONG_DESCRIPTION_MARKER"),
         "description leaked tool body: {desc}"
     );
-    assert!(desc.contains("Namespaces: ops."), "{desc}");
-    assert!(desc.contains("Deferred tools: 20."), "{desc}");
+    assert!(
+        !desc.contains("Namespaces:"),
+        "description must stay static across namespace changes: {desc}"
+    );
+    assert!(
+        !desc.contains("Deferred tools:"),
+        "description must stay static across deferred count changes: {desc}"
+    );
 
     let res = search
         .execute(
@@ -267,8 +273,9 @@ async fn lazy_loader_two_tier_loading_and_same_run_execution() {
         .into_iter()
         .find(|t| t.name() == "tool_search")
         .expect("tool_search injected for pending lazy groups");
-    assert!(search.description().contains("mcp:github"));
-    assert!(search.description().contains("mcp:slack"));
+    assert!(search.description().contains("BM25 ranked"));
+    assert!(!search.description().contains("mcp:github"));
+    assert!(!search.description().contains("mcp:slack"));
 
     let targeted = search
         .execute(

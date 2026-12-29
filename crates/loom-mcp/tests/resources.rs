@@ -356,3 +356,44 @@ async fn read_resource_decodes_json_suffix_and_xml_text_blobs() {
         vec![ContentBlock::text("<feed/>")]
     );
 }
+
+#[tokio::test]
+async fn list_resources_sorts_paginated_results_deterministically_by_uri() {
+    let transport = Arc::new(MockTransport::new(|method, params| {
+        if method == "initialize" {
+            return Ok(initialize_result("mock", "0.1.0"));
+        }
+        assert_eq!(method, "resources/list");
+        if params.get("cursor").and_then(Value::as_str) == Some("page-2") {
+            Ok(json!({
+                "resources": [
+                    {"uri": "file:///a.txt", "name": "b"},
+                    {"uri": "file:///b.txt", "name": "b"}
+                ]
+            }))
+        } else {
+            Ok(json!({
+                "resources": [
+                    {"uri": "file:///z.txt", "name": "z"},
+                    {"uri": "file:///a.txt", "name": "a"}
+                ],
+                "nextCursor": "page-2"
+            }))
+        }
+    }));
+    let client = McpClient::from_transport(transport).await.unwrap();
+    let resources = client.list_resources().await.unwrap();
+    let ordered: Vec<(&str, Option<&str>)> = resources
+        .iter()
+        .map(|r| (r.uri.as_str(), r.name.as_deref()))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            ("file:///a.txt", Some("a")),
+            ("file:///a.txt", Some("b")),
+            ("file:///b.txt", Some("b")),
+            ("file:///z.txt", Some("z")),
+        ]
+    );
+}

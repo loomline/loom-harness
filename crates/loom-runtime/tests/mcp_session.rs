@@ -205,8 +205,13 @@ async fn session_with_injected_mcp_server_connects_and_rebuilds_on_tool_list_cha
         .find(|tool| tool.name == "tool_search")
         .unwrap();
     assert!(
-        search.description.contains("mcp:fake"),
+        search.description.contains("BM25 ranked"),
         "{}",
+        search.description
+    );
+    assert!(
+        !search.description.contains("mcp:fake"),
+        "tool_search description must stay static across MCP discovery: {}",
         search.description
     );
     assert!(
@@ -247,8 +252,13 @@ async fn session_with_injected_mcp_server_connects_and_rebuilds_on_tool_list_cha
         .find(|tool| tool.name == "tool_search")
         .expect("tool_search present on next turn");
     assert!(
-        search.description.contains("mcp:fake"),
+        search.description.contains("BM25 ranked"),
         "{}",
+        search.description
+    );
+    assert!(
+        !search.description.contains("mcp:fake"),
+        "tool_search description must stay static across MCP discovery: {}",
         search.description
     );
     assert!(

@@ -129,8 +129,10 @@ fn resource_tool_description(server: &str, resources: &[McpResource]) -> String 
     if resources.is_empty() {
         lines.push("This server reports no resources.".to_string());
     } else {
+        let mut sorted: Vec<&McpResource> = resources.iter().collect();
+        sorted.sort_by(|a, b| a.uri.cmp(&b.uri).then_with(|| a.name.cmp(&b.name)));
         lines.push("Available resources:".to_string());
-        for resource in resources.iter().take(RESOURCE_PREVIEW_RESOURCES) {
+        for resource in sorted.into_iter().take(RESOURCE_PREVIEW_RESOURCES) {
             let mut line = format!("- {}", truncate_chars(&resource.uri, 200));
             if let Some(name) = &resource.name {
                 line.push_str(&format!(" ({})", truncate_chars(name, 100)));
@@ -372,5 +374,32 @@ pub(super) async fn guarded_connect(
             ErrorKind::Internal,
             format!("MCP server `{name}` connection panicked"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_tool_description_is_order_independent() {
+        let a = McpResource {
+            uri: "file:///a.txt".to_string(),
+            name: Some("alpha".to_string()),
+            description: Some("first".to_string()),
+            mime_type: None,
+        };
+        let b = McpResource {
+            uri: "file:///b.txt".to_string(),
+            name: Some("beta".to_string()),
+            description: Some("second".to_string()),
+            mime_type: None,
+        };
+        let desc_ab = resource_tool_description("demo", &[a.clone(), b.clone()]);
+        let desc_ba = resource_tool_description("demo", &[b, a]);
+        assert_eq!(desc_ab, desc_ba);
+        let pos_a = desc_ab.find("file:///a.txt").expect("a present");
+        let pos_b = desc_ab.find("file:///b.txt").expect("b present");
+        assert!(pos_a < pos_b, "resources must be sorted by uri: {desc_ab}");
     }
 }

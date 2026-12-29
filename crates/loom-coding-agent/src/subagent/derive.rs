@@ -27,9 +27,9 @@ use crate::config;
 use crate::session_build::BUILTIN_ORIGINS_TRACKED;
 
 pub(crate) use super::derive_runtime::{
-    child_lifecycle_target, child_runtime_middlewares, forward_child_lifecycle,
-    resolve_child_model_and_thinking, resolve_mcp_tool_metadata, validate_child_mcp_servers,
-    workspace_tool, wrap_child_tool,
+    child_lifecycle_target, child_request_wiring, child_runtime_middlewares,
+    forward_child_lifecycle, resolve_child_model_and_thinking, resolve_mcp_tool_metadata,
+    validate_child_mcp_servers, workspace_tool, wrap_child_tool,
 };
 use super::skills::{
     DefinitionProvenance, build_child_skill_tool, definition_excludes_skill, derive_child_skills,

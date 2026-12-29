@@ -123,8 +123,8 @@ fn toolkit_with_tool_search_injects_description_and_parameters() {
         .find(|tool| tool.name() == "tool_search")
         .unwrap();
     let description = search.description();
-    assert!(description.contains("Available groups: empty, web."));
     assert!(description.contains("BM25 ranked"));
+    assert!(!description.contains("Available groups:"));
     assert!(!description.contains("fetch a url"));
     assert_eq!(
         search.parameters(),
@@ -343,8 +343,8 @@ fn tool_search_discovers_deferred_tools_and_namespaces_and_excludes_hidden() {
         .find(|tool| tool.name() == "tool_search")
         .unwrap();
     let description = search.description();
-    assert!(description.contains("Namespaces: web."), "{description}");
-    assert!(description.contains("Deferred tools: 1."), "{description}");
+    assert!(!description.contains("Namespaces:"), "{description}");
+    assert!(!description.contains("Deferred tools:"), "{description}");
     assert!(!description.contains("fetch a url"), "{description}");
     assert!(!description.contains("secret"), "{description}");
     assert!(!description.contains("secret_tool"), "{description}");
@@ -497,7 +497,7 @@ fn tool_search_description_is_deterministic_across_group_insertion_orders() {
 
     assert_eq!(desc_a, desc_b);
     assert!(
-        desc_a.contains("Available groups: alpha, mcp:a, mcp:z, middle, zeta."),
-        "{desc_a}"
+        !desc_a.contains("Available groups:"),
+        "tool_search description must stay static across group order/counts: {desc_a}"
     );
 }
