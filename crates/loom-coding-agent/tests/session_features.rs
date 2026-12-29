@@ -215,11 +215,11 @@ async fn unknown_tool_group_is_rejected_at_session_construction() {
 }
 
 #[tokio::test]
-async fn microcompaction_truncates_old_tool_results_in_request_only() {
+async fn default_projector_keeps_s2_prefix_immutable_past_soft_limit() {
     let (_dir, workspace) = make_workspace();
-    // 6 bash tool batches (1 big + 5 small) so batch 1 exceeds keep_batches=5
-    // and BashTool's ResultCompactability::Compactable allows batch compaction
-    // on epoch switch while keeping intra-epoch requests verbatim.
+    // 6 bash tool batches (1 big + 5 small); with automatic pressure
+    // microcompaction disabled by default, resuming under soft_limit keeps
+    // older tool results verbatim until durable compaction triggers.
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_call("call_big", "bash", json!({"command": "printf '%05000d' 0"})),
         assistant_call("call_2", "bash", json!({"command": "echo b2"})),
@@ -237,16 +237,10 @@ async fn microcompaction_truncates_old_tool_results_in_request_only() {
     assert_eq!(run(&mut session, "first").await, AgentEndReason::Completed);
     assert_eq!(run(&mut session, "second").await, AgentEndReason::Completed);
 
-    // Within a single epoch, previously sent tool results stay verbatim so the
-    // request prefix never mutates mid-epoch.
     let intra_epoch_results = tool_result_texts(&provider.requests()[7].messages);
     assert_eq!(intra_epoch_results.len(), 6);
     assert!(!intra_epoch_results[0].1.contains("[microcompacted:"));
 
-    // Resuming under soft_limit pressure (context_window=9_000 -> input_limit=7_200,
-    // soft_limit=5_400; S0 + 5000-char bash output exceeds soft_limit) computes
-    // and freezes request-only batch microcompaction for older compactable tool
-    // results while keeping the canonical session store intact.
     let session_id = session.session_id().to_string();
     drop(session);
     let mut resume_config = test_config();
@@ -269,18 +263,14 @@ async fn microcompaction_truncates_old_tool_results_in_request_only() {
     let request_results = tool_result_texts(&requests[8].messages);
     assert_eq!(request_results.len(), 6);
     assert!(
-        request_results[0].1.contains("[microcompacted:")
-            && request_results[0].1.contains("entry:"),
-        "older bash tool result must be microcompacted with entry handle on new epoch, got: {}",
+        !request_results[0].1.contains("[microcompacted:"),
+        "default immutable-prefix policy must not microcompact on soft_limit resume: {}",
         request_results[0].1
     );
+    assert!(request_results[0].1.len() >= 5000);
 
     let stored_results = tool_result_texts(&resumed.project().unwrap());
     assert_eq!(stored_results.len(), 6);
-    assert!(
-        !stored_results[0].1.contains("[microcompacted:"),
-        "session projection keeps full tool result"
-    );
     assert!(stored_results[0].1.len() >= 5000);
 }
 

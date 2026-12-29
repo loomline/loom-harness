@@ -1,6 +1,7 @@
 use loom_core::{ArtifactRef, ContentBlock, MediaKind, MediaSource, Message, Role};
 use loom_session::{
-    ParsedLine, count_context_media, limit_context_media, parse_entry_line, project_messages,
+    DEFAULT_MEDIA_HYSTERESIS_SLACK, ParsedLine, count_context_media, limit_context_media,
+    limit_context_media_with_hysteresis, parse_entry_line, project_messages,
 };
 
 fn image(media_type: &str, source: MediaSource) -> ContentBlock {
@@ -278,4 +279,75 @@ fn legacy_image_blocks_in_session_lines_project_to_media_blocks() {
             "source": {"type": "base64", "data": "QUJD"}
         })
     );
+}
+
+#[test]
+fn limit_context_media_with_hysteresis_freezes_through_slack_and_batch_evicts_at_high_water() {
+    let build = |count: usize| -> Vec<Message> {
+        (0..count)
+            .map(|i| Message::new(Role::User, vec![artifact_image(&format!("img-{i}"), 10)]))
+            .collect()
+    };
+
+    assert_eq!(DEFAULT_MEDIA_HYSTERESIS_SLACK, 3);
+
+    // 6th, 7th, and 8th images stay within high_water (5 + 3 = 8) so prev_omitted (0) stays frozen.
+    for count in [5, 6, 7, 8] {
+        let mut msgs = build(count);
+        let omitted = limit_context_media_with_hysteresis(&mut msgs, 5, 3, 0, false);
+        assert_eq!(omitted, 0, "count={count} must not evict");
+        assert_eq!(count_context_media(&msgs), count);
+    }
+
+    // 9th image exceeds high_water (8) -> batch-evicts 4 oldest back down to 5 active.
+    let mut nine = build(9);
+    let omitted_9 = limit_context_media_with_hysteresis(&mut nine, 5, 3, 0, false);
+    assert_eq!(omitted_9, 4);
+    assert_eq!(count_context_media(&nine), 5);
+    assert!(matches!(
+        &nine[3].content[0],
+        ContentBlock::Text { text } if text.contains("ref img-3")
+    ));
+    assert!(matches!(nine[4].content[0], ContentBlock::Media { .. }));
+
+    // 10th, 11th, 12th images keep prev_omitted = 4 frozen (active = 6, 7, 8 <= 8).
+    for count in [10, 11, 12] {
+        let mut msgs = build(count);
+        let omitted = limit_context_media_with_hysteresis(&mut msgs, 5, 3, 4, false);
+        assert_eq!(omitted, 4, "count={count} must keep prev_omitted=4 frozen");
+        assert_eq!(count_context_media(&msgs), count - 4);
+    }
+
+    // 13th image triggers next batch eviction down to 5 active (omitted = 8).
+    let mut thirteen = build(13);
+    let omitted_13 = limit_context_media_with_hysteresis(&mut thirteen, 5, 3, 4, false);
+    assert_eq!(omitted_13, 8);
+    assert_eq!(count_context_media(&thirteen), 5);
+}
+
+#[test]
+fn limit_context_media_with_hysteresis_piggybacks_on_microcompact_and_handles_zero_cap() {
+    let build = |count: usize| -> Vec<Message> {
+        (0..count)
+            .map(|i| Message::new(Role::User, vec![artifact_image(&format!("img-{i}"), 10)]))
+            .collect()
+    };
+
+    // Piggybacking on a microcompact epoch evicts 7 down to 5 even though 7 <= high_water (8).
+    let mut seven = build(7);
+    let omitted = limit_context_media_with_hysteresis(&mut seven, 5, 3, 0, true);
+    assert_eq!(omitted, 2);
+    assert_eq!(count_context_media(&seven), 5);
+
+    // Zero cap always omits all images immediately without underflow, even with slack > 0.
+    let mut two = build(2);
+    let omitted_zero = limit_context_media_with_hysteresis(&mut two, 0, 3, 0, false);
+    assert_eq!(omitted_zero, 2);
+    assert_eq!(count_context_media(&two), 0);
+
+    // Never restores previously omitted images when count <= max_images + slack.
+    let mut six = build(6);
+    let kept_omitted = limit_context_media_with_hysteresis(&mut six, 5, 3, 4, false);
+    assert_eq!(kept_omitted, 4);
+    assert_eq!(count_context_media(&six), 2);
 }

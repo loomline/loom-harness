@@ -577,6 +577,7 @@ pub(crate) fn commit_staged_into_ledger(
 
     next_ledger.last_stable_prefix_bytes = current_prefix_bytes;
     next_ledger.last_messages_prefix_bytes = current_messages_bytes;
+    next_ledger.last_committed_message_count = messages.len();
     next_ledger.last_omitted_media_count = staged.omitted_media_count;
     next_ledger.last_request_at = Some(staged.now);
     next_ledger.initialized = true;

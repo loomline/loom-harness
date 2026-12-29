@@ -196,6 +196,8 @@ impl ToolsSettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MediaSettings {
     pub max_context_images: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_hysteresis_slack: Option<usize>,
     pub read_max_image_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_max_image_dimension: Option<u32>,
@@ -207,6 +209,11 @@ impl MediaSettings {
     pub fn resolved_max_context_images(&self) -> usize {
         self.max_context_images
             .unwrap_or(DEFAULT_MAX_CONTEXT_IMAGES)
+    }
+
+    pub fn resolved_media_hysteresis_slack(&self) -> usize {
+        self.media_hysteresis_slack
+            .unwrap_or(loom_session::DEFAULT_MEDIA_HYSTERESIS_SLACK)
     }
 
     pub fn resolved_read_max_image_bytes(&self) -> usize {
@@ -228,6 +235,9 @@ impl MediaSettings {
     fn merged_with(&self, overlay: &MediaSettings) -> MediaSettings {
         MediaSettings {
             max_context_images: overlay.max_context_images.or(self.max_context_images),
+            media_hysteresis_slack: overlay
+                .media_hysteresis_slack
+                .or(self.media_hysteresis_slack),
             read_max_image_bytes: overlay.read_max_image_bytes.or(self.read_max_image_bytes),
             read_max_image_dimension: overlay
                 .read_max_image_dimension

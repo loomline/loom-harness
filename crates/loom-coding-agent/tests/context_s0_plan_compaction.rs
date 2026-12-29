@@ -336,6 +336,7 @@ async fn post_compaction_reprojection_omits_excess_artifact_media_with_ref_id_an
     let mut config = vision_config();
     config.media = MediaSettings {
         max_context_images: Some(1),
+        media_hysteresis_slack: Some(0),
         read_max_image_bytes: None,
         read_max_image_dimension: None,
         read_max_image_base64_bytes: None,

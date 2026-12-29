@@ -483,6 +483,8 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
         keep_batches: 2,
         max_tool_result_chars: 400,
         min_savings_tokens: 256,
+        auto_pressure_enabled: true,
+        min_new_batches_since_microcompact: 0,
         ..MicroCompactionConfig::default()
     });
     projector.set_tool_compactability(HashMap::from([
@@ -771,7 +773,7 @@ async fn runtime_session_wires_soft_limit_and_toolkit_compactability_for_batch_m
     let mut config = bypass_config("small-win");
     config.provider = Some("openai".to_string());
     let model_cfg = &mut config.providers.get_mut("openai").unwrap().models[0];
-    // context_window = 2_400, reserve = 0.2 -> input_limit = 1_920 -> soft_limit = 1_440 tokens.
+    // context_window = 2_400, reserve = 0.2 -> input_limit = 1_920 -> soft_limit = 1_632 tokens.
     model_cfg.context_window = Some(2_400);
     model_cfg.max_output_tokens = Some(500);
     let hooks = RuntimeHooks::new()
@@ -783,6 +785,11 @@ async fn runtime_session_wires_soft_limit_and_toolkit_compactability_for_batch_m
                 .read_only()
                 .result("ok".to_string()),
         ))
+        .with_microcompact_config(MicroCompactionConfig {
+            min_savings_tokens: 256,
+            auto_pressure_enabled: true,
+            ..MicroCompactionConfig::default()
+        })
         .with_context_read(true)
         .with_context_search(true);
 

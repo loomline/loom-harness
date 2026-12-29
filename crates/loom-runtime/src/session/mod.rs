@@ -488,6 +488,11 @@ impl RuntimeSession {
             Arc::clone(&session_id_shared),
             config.media.resolved_max_context_images(),
         )
+        .with_media_hysteresis_slack(
+            hooks
+                .media_hysteresis_slack
+                .unwrap_or_else(|| config.media.resolved_media_hysteresis_slack()),
+        )
         .with_shared_provenance_formatter(Arc::clone(&provenance_formatter));
         if let Some(microcompact) = hooks.microcompact_config.clone() {
             projector = projector.with_microcompact_config(microcompact);

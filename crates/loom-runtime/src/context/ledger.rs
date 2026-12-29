@@ -71,6 +71,10 @@ pub struct ProjectionLedger {
     pub(crate) initialized: bool,
     pub(crate) pending_switch_reason: Option<EpochSwitchReason>,
     pub(crate) last_omitted_media_count: usize,
+    pub(crate) last_max_context_images: Option<usize>,
+    pub(crate) last_committed_message_count: usize,
+    pub(crate) last_microcompact_batch_count: Option<usize>,
+    pub(crate) microcompact_cooldown_active: bool,
 }
 
 impl Default for ProjectionLedger {
@@ -98,6 +102,10 @@ impl ProjectionLedger {
             initialized: false,
             pending_switch_reason: None,
             last_omitted_media_count: 0,
+            last_max_context_images: None,
+            last_committed_message_count: 0,
+            last_microcompact_batch_count: None,
+            microcompact_cooldown_active: false,
         }
     }
 
@@ -114,6 +122,10 @@ impl ProjectionLedger {
         self.s1_compaction_entry_id = None;
         self.catalog_generation = None;
         self.last_omitted_media_count = 0;
+        self.last_max_context_images = None;
+        self.last_committed_message_count = 0;
+        self.last_microcompact_batch_count = None;
+        self.microcompact_cooldown_active = false;
         self.last_request_at = None;
         self.epoch_anchor = AnchorState::Cleared;
         self.initialized = false;
@@ -253,6 +265,17 @@ impl ProjectionLedger {
         self.frozen_overrides.clear();
         self.last_omitted_media_count = 0;
         self.epoch_anchor = AnchorState::Cleared;
+        if matches!(
+            reason,
+            EpochSwitchReason::DurableCompaction
+                | EpochSwitchReason::BranchSwitch
+                | EpochSwitchReason::ExplicitReset
+        ) {
+            self.last_max_context_images = None;
+            self.last_committed_message_count = 0;
+            self.last_microcompact_batch_count = None;
+            self.microcompact_cooldown_active = false;
+        }
     }
 }
 

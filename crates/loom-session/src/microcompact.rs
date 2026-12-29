@@ -13,17 +13,78 @@ use crate::session::{
 pub const DEFAULT_MICROCOMPACT_KEEP_TURNS: usize = 2;
 pub const DEFAULT_MICROCOMPACT_KEEP_BATCHES: usize = 5;
 pub const DEFAULT_MICROCOMPACT_MAX_TOOL_RESULT_CHARS: usize = 2_000;
-pub const DEFAULT_MICROCOMPACT_MIN_SAVINGS_TOKENS: usize = 256;
+pub const DEFAULT_MICROCOMPACT_MIN_SAVINGS_TOKENS: usize = 8_000;
+pub const DEFAULT_MICROCOMPACT_AUTO_PRESSURE_ENABLED: bool = false;
+pub const DEFAULT_MICROCOMPACT_CACHE_PAYOFF_TURNS: usize = 3;
+pub const DEFAULT_MICROCOMPACT_EMERGENCY_PRESSURE_RATIO: f64 = 0.92;
+pub const DEFAULT_MICROCOMPACT_MIN_NEW_BATCHES: usize = 4;
+
+fn default_keep_turns() -> usize {
+    DEFAULT_MICROCOMPACT_KEEP_TURNS
+}
+
+fn default_keep_batches() -> usize {
+    DEFAULT_MICROCOMPACT_KEEP_BATCHES
+}
+
+fn default_max_tool_result_chars() -> usize {
+    DEFAULT_MICROCOMPACT_MAX_TOOL_RESULT_CHARS
+}
+
+fn default_min_savings_tokens() -> usize {
+    DEFAULT_MICROCOMPACT_MIN_SAVINGS_TOKENS
+}
+
+fn default_protect_errors() -> bool {
+    true
+}
+
+fn default_auto_pressure_enabled() -> bool {
+    DEFAULT_MICROCOMPACT_AUTO_PRESSURE_ENABLED
+}
+
+fn default_cache_payoff_turns() -> usize {
+    DEFAULT_MICROCOMPACT_CACHE_PAYOFF_TURNS
+}
+
+fn default_emergency_pressure_ratio() -> f64 {
+    DEFAULT_MICROCOMPACT_EMERGENCY_PRESSURE_RATIO
+}
+
+fn default_min_new_batches_since_microcompact() -> usize {
+    DEFAULT_MICROCOMPACT_MIN_NEW_BATCHES
+}
 
 const MIDDLE_OMITTED_MARKER: &str = "\n... [middle omitted] ...\n";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MicroCompactionConfig {
+    #[serde(default = "default_keep_turns")]
     pub keep_turns: usize,
+    #[serde(default = "default_keep_batches")]
     pub keep_batches: usize,
+    #[serde(default = "default_max_tool_result_chars")]
     pub max_tool_result_chars: usize,
+    #[serde(default = "default_min_savings_tokens")]
     pub min_savings_tokens: usize,
+    #[serde(default = "default_protect_errors")]
     pub protect_errors: bool,
+    /// When `false` (default), automatic pressure-based microcompaction is
+    /// disabled so the S2 prefix stays immutable until durable compaction.
+    #[serde(default = "default_auto_pressure_enabled")]
+    pub auto_pressure_enabled: bool,
+    /// Number of subsequent turns over which token savings must amortize the
+    /// invalidated cached prefix when `auto_pressure_enabled` is `true`.
+    #[serde(default = "default_cache_payoff_turns")]
+    pub cache_payoff_turns: usize,
+    /// Fraction of `input_limit` above which automatic pressure microcompact
+    /// may bypass the cache-payoff gate and cooldown.
+    #[serde(default = "default_emergency_pressure_ratio")]
+    pub emergency_pressure_ratio: f64,
+    /// Minimum new tool batches required before another automatic pressure
+    /// microcompact may fire while hovering at or above `soft_limit`.
+    #[serde(default = "default_min_new_batches_since_microcompact")]
+    pub min_new_batches_since_microcompact: usize,
 }
 
 impl Default for MicroCompactionConfig {
@@ -34,7 +95,33 @@ impl Default for MicroCompactionConfig {
             max_tool_result_chars: DEFAULT_MICROCOMPACT_MAX_TOOL_RESULT_CHARS,
             min_savings_tokens: DEFAULT_MICROCOMPACT_MIN_SAVINGS_TOKENS,
             protect_errors: true,
+            auto_pressure_enabled: DEFAULT_MICROCOMPACT_AUTO_PRESSURE_ENABLED,
+            cache_payoff_turns: DEFAULT_MICROCOMPACT_CACHE_PAYOFF_TURNS,
+            emergency_pressure_ratio: DEFAULT_MICROCOMPACT_EMERGENCY_PRESSURE_RATIO,
+            min_new_batches_since_microcompact: DEFAULT_MICROCOMPACT_MIN_NEW_BATCHES,
         }
+    }
+}
+
+impl MicroCompactionConfig {
+    pub fn with_auto_pressure_enabled(mut self, enabled: bool) -> Self {
+        self.auto_pressure_enabled = enabled;
+        self
+    }
+
+    pub fn with_cache_payoff_turns(mut self, turns: usize) -> Self {
+        self.cache_payoff_turns = turns;
+        self
+    }
+
+    pub fn with_emergency_pressure_ratio(mut self, ratio: f64) -> Self {
+        self.emergency_pressure_ratio = ratio;
+        self
+    }
+
+    pub fn with_min_new_batches_since_microcompact(mut self, batches: usize) -> Self {
+        self.min_new_batches_since_microcompact = batches;
+        self
     }
 }
 
@@ -45,6 +132,10 @@ pub struct MicroCompactionOutcome {
     pub compacted_count: usize,
     pub saved_tokens: usize,
     pub applied: bool,
+    /// Index of the earliest message modified by microcompaction, if any.
+    pub earliest_compacted_msg_idx: Option<usize>,
+    /// Total number of chronological tool batches observed in the input.
+    pub batch_count: usize,
 }
 
 fn count_text_chars(blocks: &[ContentBlock]) -> usize {
@@ -315,6 +406,12 @@ fn collect_tool_batches(messages: &[Message]) -> Vec<Vec<usize>> {
     batches
 }
 
+/// Count chronological tool batches in `messages` using the same grouping rules
+/// as [`microcompact_tool_batches`].
+pub fn count_tool_batches(messages: &[Message]) -> usize {
+    collect_tool_batches(messages).len()
+}
+
 fn compact_tool_result_text(
     full_text: &str,
     original_chars: usize,
@@ -481,7 +578,7 @@ pub fn index_tool_result_entry_ids(
 /// - Keeps a head+tail preview while preserving existing `blob:<sha256>`
 ///   receipts or attaching `entry:<entry_id>` recovery handles.
 /// - Applies changes only when estimated savings reach
-///   `config.min_savings_tokens` (default 256), avoiding pointless epoch churn.
+///   `config.min_savings_tokens` (default 8,000), avoiding pointless epoch churn.
 pub fn microcompact_tool_batches<F>(
     messages: &[Message],
     config: &MicroCompactionConfig,
@@ -513,35 +610,44 @@ where
     F: Fn(&str) -> bool,
 {
     let batches = collect_tool_batches(messages);
-    if batches.len() <= config.keep_batches {
+    let batch_count = batches.len();
+    if batch_count <= config.keep_batches {
         return MicroCompactionOutcome {
             messages: messages.to_vec(),
             compacted_count: 0,
             saved_tokens: 0,
             applied: false,
+            earliest_compacted_msg_idx: None,
+            batch_count,
         };
     }
 
-    let cutoff = batches.len() - config.keep_batches;
+    let cutoff = batch_count - config.keep_batches;
     let eligible_indices: HashSet<usize> = batches[..cutoff]
         .iter()
         .flat_map(|batch| batch.iter().copied())
         .collect();
 
     let mut compacted_count = 0usize;
+    let mut earliest_compacted_msg_idx = None;
     let candidate: Vec<Message> = messages
         .iter()
         .enumerate()
         .map(|(idx, message)| {
             if eligible_indices.contains(&idx) {
-                compact_message_tool_results(
+                let before = compacted_count;
+                let updated = compact_message_tool_results(
                     idx,
                     message,
                     config,
                     &is_compactable,
                     &entry_id_for_result,
                     &mut compacted_count,
-                )
+                );
+                if compacted_count > before && earliest_compacted_msg_idx.is_none() {
+                    earliest_compacted_msg_idx = Some(idx);
+                }
+                updated
             } else {
                 message.clone()
             }
@@ -554,6 +660,8 @@ where
             compacted_count: 0,
             saved_tokens: 0,
             applied: false,
+            earliest_compacted_msg_idx: None,
+            batch_count,
         };
     }
 
@@ -567,6 +675,8 @@ where
             compacted_count: 0,
             saved_tokens: 0,
             applied: false,
+            earliest_compacted_msg_idx: None,
+            batch_count,
         };
     }
 
@@ -575,5 +685,7 @@ where
         compacted_count,
         saved_tokens,
         applied: true,
+        earliest_compacted_msg_idx,
+        batch_count,
     }
 }

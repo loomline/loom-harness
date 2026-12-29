@@ -15,13 +15,31 @@ fn tool_message(block: ContentBlock) -> Message {
 }
 
 #[test]
-fn default_config_is_two_turns_and_two_thousand_chars() {
+fn default_config_uses_elevated_savings_floor_and_disabled_auto_pressure() {
     let config = MicroCompactionConfig::default();
     assert_eq!(config.keep_turns, 2);
     assert_eq!(config.keep_batches, 5);
     assert_eq!(config.max_tool_result_chars, 2000);
-    assert_eq!(config.min_savings_tokens, 256);
+    assert_eq!(config.min_savings_tokens, 8_000);
     assert!(config.protect_errors);
+    assert!(!config.auto_pressure_enabled);
+    assert_eq!(config.cache_payoff_turns, 3);
+    assert_eq!(config.emergency_pressure_ratio, 0.92);
+    assert_eq!(config.min_new_batches_since_microcompact, 4);
+
+    let parsed: MicroCompactionConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(parsed, config);
+
+    let built = config
+        .clone()
+        .with_auto_pressure_enabled(true)
+        .with_cache_payoff_turns(5)
+        .with_emergency_pressure_ratio(0.95)
+        .with_min_new_batches_since_microcompact(6);
+    assert!(built.auto_pressure_enabled);
+    assert_eq!(built.cache_payoff_turns, 5);
+    assert_eq!(built.emergency_pressure_ratio, 0.95);
+    assert_eq!(built.min_new_batches_since_microcompact, 6);
 }
 
 #[test]
@@ -382,6 +400,7 @@ fn microcompact_tool_batches_keeps_last_five_batches_and_ignores_notifications()
 
     let config = MicroCompactionConfig {
         max_tool_result_chars: 250,
+        min_savings_tokens: 256,
         ..MicroCompactionConfig::default()
     };
     let outcome = microcompact_tool_batches(

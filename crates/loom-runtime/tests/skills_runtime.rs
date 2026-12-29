@@ -840,6 +840,7 @@ async fn microcompaction_clears_skill_load_cache_and_subsequent_frozen_replays_p
             max_tool_result_chars: 16,
             min_savings_tokens: 1,
             protect_errors: true,
+            ..MicroCompactionConfig::default()
         })
         .with_idle_cache_ttl(Some(Duration::from_secs(60)))
         .with_projector_clock(Arc::new(move || *clock_reader.lock().unwrap()));

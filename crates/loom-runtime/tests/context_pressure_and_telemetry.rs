@@ -180,7 +180,7 @@ async fn context_report_populates_totals_limits_s3_sources_lcp_ratio_and_provide
             + r1.s3_estimated_tokens
     );
     assert_eq!(r1.input_limit, Some(8_000));
-    assert_eq!(r1.soft_limit, Some(6_000));
+    assert_eq!(r1.soft_limit, Some(6_800));
     assert_eq!(
         r1.s3_sources,
         vec!["ext:goal".to_string(), "ext:rag".to_string()]

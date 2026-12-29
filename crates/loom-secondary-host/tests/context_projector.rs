@@ -489,6 +489,13 @@ impl Tool for FailingProbeTool {
         true
     }
 
+    fn annotations(&self) -> loom_core::ToolAnnotations {
+        loom_core::ToolAnnotations {
+            read_only_hint: true,
+            ..Default::default()
+        }
+    }
+
     async fn execute(&self, _args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
         ToolResult::error("probe failed")
     }
@@ -703,7 +710,7 @@ async fn secondary_host_observes_enriched_context_report_and_controls_hard_input
             + report.s3_estimated_tokens
     );
     assert_eq!(report.input_limit, Some(800));
-    assert_eq!(report.soft_limit, Some(600));
+    assert_eq!(report.soft_limit, Some(680));
     assert_eq!(report.s3_sources, vec!["secondary:context".to_string()]);
     assert!(report.cold_start_or_ttl);
     assert_eq!(report.prefix_lcp_ratio, None);
@@ -711,4 +718,218 @@ async fn secondary_host_observes_enriched_context_report_and_controls_hard_input
     assert_eq!(report.cache_read_tokens, Some(600));
     assert_eq!(report.cache_write_tokens, Some(200));
     assert!((report.cache_hit_ratio.unwrap() - 0.6).abs() < 1e-9);
+}
+
+#[derive(Clone)]
+struct BatchTool {
+    name: &'static str,
+    body: String,
+}
+
+#[async_trait]
+impl Tool for BatchTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        "returns deterministic payload"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn annotations(&self) -> loom_core::ToolAnnotations {
+        loom_core::ToolAnnotations {
+            read_only_hint: true,
+            ..Default::default()
+        }
+    }
+
+    async fn execute(&self, _args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text(self.body.clone())
+    }
+}
+
+#[tokio::test]
+async fn secondary_host_keeps_prefix_immutable_across_many_batches_and_evicts_media_in_batch() {
+    let env = HostEnv::new();
+    let mut responses = Vec::new();
+    for i in 0..22 {
+        responses.push(vec![ModelEvent::Message(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_call(
+                format!("batch-{i}"),
+                "read_chunk",
+                serde_json::json!({}),
+            )],
+            stop_reason: Some(StopReason::ToolUse),
+            usage: None,
+            provider: None,
+            model: None,
+            provenance: None,
+        })]);
+    }
+    responses.push(vec![ModelEvent::Message(Message::assistant_text(
+        "batches done",
+    ))]);
+    for i in 1..=9 {
+        responses.push(vec![ModelEvent::Message(Message::assistant_text(format!(
+            "seen-{i}"
+        )))]);
+    }
+    let provider = Arc::new(ScriptedProvider::new(responses));
+
+    let mut cfg = host_config("host-model", Some("bypass"));
+    let model = &mut cfg.providers.get_mut("host-openai").unwrap().models[0];
+    // Set context window low enough that 22 batches exceed soft_limit (0.85 * input_limit)
+    // while remaining under hard input_limit so default immutable-prefix behavior is proven.
+    model.context_window = Some(10_000);
+    model.max_output_tokens = Some(1_000);
+
+    let mut session = env.start(
+        cfg,
+        "host-model",
+        Some(provider.clone()),
+        env.options(),
+        RuntimeHooks::new()
+            .with_tool(Arc::new(BatchTool {
+                name: "read_chunk",
+                body: "x".repeat(1_200),
+            }))
+            .without_hard_input_limit(),
+    );
+
+    let reason = session
+        .run_turn("run batches", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Completed);
+    assert_eq!(
+        session.context_epoch(),
+        1,
+        "22 tool batches must produce zero automatic microcompact epoch switches by default"
+    );
+
+    // Send 9 images sequentially: images 1..8 stay in epoch 1 (high_water = 5 + 3 = 8);
+    // image 9 batch-evicts the 4 oldest in exactly ONE epoch switch.
+    for i in 1..=8 {
+        session
+            .run_turn(
+                AgentInput::new(image_message(&format!("img-{i}")).content),
+                CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            session.context_epoch(),
+            1,
+            "image {i} within hysteresis slack must not bump context_epoch"
+        );
+        assert_eq!(
+            session.last_context_report().unwrap().omitted_media_count,
+            0
+        );
+    }
+
+    session
+        .run_turn(
+            AgentInput::new(image_message("img-9").content),
+            CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let r9 = session.last_context_report().unwrap();
+    assert_eq!(r9.context_epoch, 2);
+    assert_eq!(
+        r9.epoch_switch_reason,
+        Some(loom_runtime::EpochSwitchReason::Microcompact)
+    );
+    assert_eq!(r9.omitted_media_count, 4);
+    assert_eq!(
+        count_context_media(&provider.requests().last().unwrap().messages),
+        5
+    );
+}
+
+#[tokio::test]
+async fn secondary_host_can_opt_in_to_auto_pressure_and_idle_ttl_without_coding_agent() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    let env = HostEnv::new();
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    let clock_reader = Arc::clone(&clock);
+    let mut responses = Vec::new();
+    for i in 0..7 {
+        responses.push(vec![ModelEvent::Message(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_call(
+                format!("c-{i}"),
+                "big_read",
+                serde_json::json!({}),
+            )],
+            stop_reason: Some(StopReason::ToolUse),
+            usage: None,
+            provider: None,
+            model: None,
+            provenance: None,
+        })]);
+    }
+    responses.push(vec![ModelEvent::Message(Message::assistant_text("done"))]);
+    responses.push(vec![ModelEvent::Message(Message::assistant_text(
+        "after idle",
+    ))]);
+    let provider = Arc::new(ScriptedProvider::new(responses));
+
+    let hooks = RuntimeHooks::new()
+        .with_tool(Arc::new(BatchTool {
+            name: "big_read",
+            body: "B".repeat(4_000),
+        }))
+        .with_microcompact_config(
+            loom_session::MicroCompactionConfig {
+                keep_batches: 5,
+                max_tool_result_chars: 200,
+                min_savings_tokens: 500,
+                ..loom_session::MicroCompactionConfig::default()
+            }
+            .with_auto_pressure_enabled(true),
+        )
+        .with_idle_cache_ttl(Some(Duration::from_secs(60)))
+        .with_projector_clock(Arc::new(move || *clock_reader.lock().unwrap()));
+
+    let mut session = env.start(
+        host_config("host-model", Some("bypass")),
+        "host-model",
+        Some(provider),
+        env.options(),
+        hooks,
+    );
+    session
+        .run_turn("work", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(session.context_epoch(), 1);
+
+    // Advance past opted-in idle TTL -> triggers microcompact epoch switch.
+    *clock.lock().unwrap() += Duration::from_secs(120);
+    session
+        .run_turn("resume", CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    let report = session.last_context_report().unwrap();
+    assert_eq!(report.context_epoch, 2);
+    assert_eq!(
+        report.epoch_switch_reason,
+        Some(loom_runtime::EpochSwitchReason::Microcompact)
+    );
+    assert!(report.microcompacted_count >= 1);
 }

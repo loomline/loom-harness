@@ -56,7 +56,10 @@ pub use interaction::{
     suspension_to_pending_interaction,
 };
 pub use legacy::{convert_bare_jsonl_to_committed, read_bare_jsonl};
-pub use media::{count_context_media, limit_context_media};
+pub use media::{
+    DEFAULT_MEDIA_HYSTERESIS_SLACK, count_context_media, limit_context_media,
+    limit_context_media_with_hysteresis,
+};
 pub use metadata::{
     SESSION_METADATA_NAMESPACE, SessionBookmark, add_session_label, clear_session_name,
     list_session_metadata_namespaces, remove_session_bookmark, remove_session_label,
@@ -65,9 +68,11 @@ pub use metadata::{
     set_session_name,
 };
 pub use microcompact::{
-    DEFAULT_MICROCOMPACT_KEEP_BATCHES, DEFAULT_MICROCOMPACT_KEEP_TURNS,
-    DEFAULT_MICROCOMPACT_MAX_TOOL_RESULT_CHARS, DEFAULT_MICROCOMPACT_MIN_SAVINGS_TOKENS,
-    MicroCompactionConfig, MicroCompactionOutcome, index_tool_result_entry_ids,
+    DEFAULT_MICROCOMPACT_AUTO_PRESSURE_ENABLED, DEFAULT_MICROCOMPACT_CACHE_PAYOFF_TURNS,
+    DEFAULT_MICROCOMPACT_EMERGENCY_PRESSURE_RATIO, DEFAULT_MICROCOMPACT_KEEP_BATCHES,
+    DEFAULT_MICROCOMPACT_KEEP_TURNS, DEFAULT_MICROCOMPACT_MAX_TOOL_RESULT_CHARS,
+    DEFAULT_MICROCOMPACT_MIN_NEW_BATCHES, DEFAULT_MICROCOMPACT_MIN_SAVINGS_TOKENS,
+    MicroCompactionConfig, MicroCompactionOutcome, count_tool_batches, index_tool_result_entry_ids,
     microcompact_messages, microcompact_tool_batches, microcompact_tool_batches_with_positions,
 };
 pub use projections::{

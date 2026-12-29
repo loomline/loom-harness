@@ -10,6 +10,7 @@ pub mod pressure;
 pub mod projector;
 pub mod projector_commit;
 mod projector_overrides;
+mod projector_policy;
 pub mod provenance;
 pub mod report;
 pub mod s3_budget;
@@ -33,7 +34,7 @@ pub use loop_guard::{
     PRIORITY_LOOP_GUARD,
 };
 pub use pressure::{AnchorState, EpochUsageAnchor, delta_since_anchor, effective_pressure};
-pub use projector::{ClockFn, DEFAULT_IDLE_CACHE_TTL, RuntimeRequestProjector};
+pub use projector::{ClockFn, RuntimeRequestProjector};
 pub use projector_commit::ProjectionCommitMiddleware;
 pub use provenance::{DefaultProvenanceFormatter, ProvenanceFormatter};
 pub use report::{ContextReport, ContextReportObserver};

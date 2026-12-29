@@ -73,14 +73,14 @@ pub use config::{
 pub use context::{
     AnchorState, CAPABILITY_HEALTH_KIND, CAPABILITY_HEALTH_SOURCE, CapabilityHealthHook,
     CapabilityHealthSnapshot, ClockFn, CompactedView, ContextReport, ContextReportObserver,
-    DEFAULT_IDLE_CACHE_TTL, DefaultProvenanceFormatter, ERROR_EVIDENCE_KIND,
-    ERROR_EVIDENCE_SOURCE_TRUSTED, EpochSwitchReason, EpochUsageAnchor, ErrorEvidenceConfig,
-    ErrorEvidenceStore, FailureLoopConfig, FailureLoopGuard, FailureLoopState, FailureLoopStats,
-    FrozenOverrideKey, LoopEscalation, PRIORITY_CAPABILITY_HEALTH, PRIORITY_ERROR_EVIDENCE,
-    PRIORITY_LOOP_GUARD, ProjectionCommitMiddleware, ProjectionLedger, ProvenanceFormatter,
-    RuntimeErrorEvidenceHook, RuntimeRequestProjector, S0Evaluation, S3BudgetConfig, S3BudgetGate,
-    S3GateStats, deterministic_session_cache_key, priority_for_provenance, sha256_hex,
-    system_prompt_digest, tool_definition_digest, tool_schema_digest,
+    DefaultProvenanceFormatter, ERROR_EVIDENCE_KIND, ERROR_EVIDENCE_SOURCE_TRUSTED,
+    EpochSwitchReason, EpochUsageAnchor, ErrorEvidenceConfig, ErrorEvidenceStore,
+    FailureLoopConfig, FailureLoopGuard, FailureLoopState, FailureLoopStats, FrozenOverrideKey,
+    LoopEscalation, PRIORITY_CAPABILITY_HEALTH, PRIORITY_ERROR_EVIDENCE, PRIORITY_LOOP_GUARD,
+    ProjectionCommitMiddleware, ProjectionLedger, ProvenanceFormatter, RuntimeErrorEvidenceHook,
+    RuntimeRequestProjector, S0Evaluation, S3BudgetConfig, S3BudgetGate, S3GateStats,
+    deterministic_session_cache_key, priority_for_provenance, sha256_hex, system_prompt_digest,
+    tool_definition_digest, tool_schema_digest,
 };
 pub use context_files::{
     ContextFileEntry, ContextFilePolicy, ContextFileStrategy, DEFAULT_CONTEXT_MAX_BYTES,

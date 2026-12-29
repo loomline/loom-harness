@@ -109,6 +109,7 @@ read_max_image_bytes = 1024
         parsed.media,
         MediaSettings {
             max_context_images: Some(2),
+            media_hysteresis_slack: None,
             read_max_image_bytes: Some(1024),
             read_max_image_dimension: None,
             read_max_image_base64_bytes: None,

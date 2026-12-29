@@ -233,6 +233,7 @@ fn reused_tool_call_id_across_distinct_batches_does_not_clobber_override_or_hand
         keep_batches: 1,
         max_tool_result_chars: 250,
         min_savings_tokens: 100,
+        auto_pressure_enabled: true,
         ..MicroCompactionConfig::default()
     });
     let specs = [tool_spec("reader", true, ResultCompactability::Default)];
@@ -512,6 +513,7 @@ fn standalone_projector_honors_result_compactability_and_defaults_unknown_tools_
             keep_batches: 1,
             max_tool_result_chars: 300,
             min_savings_tokens: 100,
+            auto_pressure_enabled: true,
             ..MicroCompactionConfig::default()
         });
 
@@ -532,4 +534,94 @@ fn standalone_projector_honors_result_compactability_and_defaults_unknown_tools_
     assert_ne!(projected[2].content[3], messages[2].content[3]);
     assert_ne!(projected[2].content[4], messages[2].content[4]);
     assert_eq!(projector.last_report().unwrap().microcompacted_count, 2);
+}
+
+#[test]
+fn media_cap_epoch_promotion_preserves_frozen_microcompact_overrides() {
+    let projector = RuntimeRequestProjector::standalone(1)
+        .with_media_hysteresis_slack(0)
+        .with_soft_limit_tokens(Some(1))
+        .with_microcompact_config(MicroCompactionConfig {
+            keep_batches: 0,
+            max_tool_result_chars: 32,
+            min_savings_tokens: 1,
+            auto_pressure_enabled: true,
+            ..MicroCompactionConfig::default()
+        });
+    let prompt = SystemPrompt::default();
+    let params = ModelParams::default();
+    let specs = [tool_spec("read", true, ResultCompactability::Default)];
+
+    let sha = "ab".repeat(32);
+    let big_output = format!(
+        "{}\n[output truncated: showing 200 of 900 chars; handle blob:{sha}]",
+        "x".repeat(200)
+    );
+    let mut messages = vec![
+        image_message("turn-1"),
+        Message::assistant(vec![ContentBlock::tool_call("call-1", "read", json!({}))]),
+        Message::tool_results(vec![ContentBlock::tool_result(
+            "call-1",
+            Some("read".to_string()),
+            vec![ContentBlock::text(big_output)],
+            false,
+        )]),
+        Message::user("turn-2"),
+    ];
+
+    let first = projector
+        .project(&ProjectionInput {
+            messages: &messages,
+            system_prompt: &prompt,
+            tools: &[],
+            tool_specs: &specs,
+            params: &params,
+            compaction_attempt: 0,
+        })
+        .expect("first projection");
+    let first_report = projector.last_report().expect("first report");
+    assert_eq!(first_report.context_epoch, 1);
+    assert_eq!(first_report.microcompacted_count, 1);
+    assert_eq!(first_report.omitted_media_count, 0);
+
+    messages.push(Message::assistant(vec![ContentBlock::text("ack")]));
+    messages.push(image_message("turn-3"));
+    let second = projector
+        .project(&ProjectionInput {
+            messages: &messages,
+            system_prompt: &prompt,
+            tools: &[],
+            tool_specs: &specs,
+            params: &params,
+            compaction_attempt: 0,
+        })
+        .expect("second projection");
+    let second_report = projector.last_report().expect("second report");
+    assert_eq!(second_report.context_epoch, 2);
+    assert_eq!(
+        second_report.epoch_switch_reason,
+        Some(EpochSwitchReason::Microcompact)
+    );
+    assert_eq!(second_report.omitted_media_count, 1);
+    assert_eq!(second_report.microcompacted_count, 1);
+    assert_eq!(second[2], first[2]);
+
+    messages.push(Message::assistant(vec![ContentBlock::text("ack-2")]));
+    messages.push(Message::user("turn-4"));
+    let third = projector
+        .project(&ProjectionInput {
+            messages: &messages,
+            system_prompt: &prompt,
+            tools: &[],
+            tool_specs: &specs,
+            params: &params,
+            compaction_attempt: 0,
+        })
+        .expect("third projection");
+    let third_report = projector.last_report().expect("third report");
+    assert_eq!(third_report.context_epoch, 2);
+    assert_eq!(third_report.epoch_switch_reason, None);
+    assert_eq!(third_report.first_unexpected_divergence, None);
+    assert_eq!(third_report.microcompacted_count, 1);
+    assert_eq!(third[2], first[2]);
 }

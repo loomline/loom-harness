@@ -1,5 +1,9 @@
 use loom_core::{ContentBlock, MediaKind, MediaSource, Message};
 
+/// Default high-water hysteresis slack added on top of `max_context_images`
+/// before batch-evicting older images back down to `max_context_images`.
+pub const DEFAULT_MEDIA_HYSTERESIS_SLACK: usize = 3;
+
 /// Counts image media blocks in a projected transcript, including images nested
 /// inside tool results. Only `MediaKind::Image` is budgeted; other media kinds
 /// pass through untouched.
@@ -70,11 +74,50 @@ fn replace_images(blocks: &mut [ContentBlock], to_remove: &mut usize) -> usize {
 /// newest `max_images` images are kept in chronological order (nested
 /// tool-result content included). Returns the number of blocks replaced.
 pub fn limit_context_media(messages: &mut [Message], max_images: usize) -> usize {
+    limit_context_media_with_hysteresis(messages, max_images, 0, 0, true)
+}
+
+/// Caps image media blocks using batch hysteresis so appending individual
+/// images past `max_images` does not mutate the cached prefix on every turn.
+///
+/// - When `max_images == 0`, all images are omitted immediately (no slack, no
+///   underflow).
+/// - Let `clamped_prev = prev_omitted.min(total_images)` and
+///   `active_images = total_images - clamped_prev`.
+/// - When `active_images > max_images.saturating_add(slack)` OR
+///   (`force_evict_to_target && active_images > max_images`), batch-evicts down
+///   to `max_images` (`target_omitted = total_images - max_images`).
+/// - Otherwise keeps `clamped_prev` frozen so previously sent prefixes stay
+///   byte-identical and previously omitted images are not restored mid-epoch.
+///
+/// Returns the total number of oldest image blocks omitted.
+pub fn limit_context_media_with_hysteresis(
+    messages: &mut [Message],
+    max_images: usize,
+    slack: usize,
+    prev_omitted: usize,
+    force_evict_to_target: bool,
+) -> usize {
     let total = count_context_media(messages);
-    if total <= max_images {
+    if total == 0 {
         return 0;
     }
-    let mut to_remove = total - max_images;
+    let target_omitted = if max_images == 0 {
+        total
+    } else {
+        let clamped_prev = prev_omitted.min(total);
+        let active = total.saturating_sub(clamped_prev);
+        let high_water = max_images.saturating_add(slack);
+        if active > high_water || (force_evict_to_target && active > max_images) {
+            total.saturating_sub(max_images)
+        } else {
+            clamped_prev
+        }
+    };
+    if target_omitted == 0 {
+        return 0;
+    }
+    let mut to_remove = target_omitted;
     let mut replaced = 0;
     for message in messages.iter_mut() {
         replaced += replace_images(&mut message.content, &mut to_remove);

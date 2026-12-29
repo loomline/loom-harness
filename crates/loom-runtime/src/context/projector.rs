@@ -15,8 +15,8 @@ use loom_core::{
     ModelRequest, ProjectionInput, RequestProjector, Toolkit,
 };
 use loom_session::{
-    EntryId, EntryKind, MicroCompactionConfig, SessionStore, limit_context_media,
-    microcompact_tool_batches_with_positions,
+    DEFAULT_MEDIA_HYSTERESIS_SLACK, EntryId, EntryKind, MicroCompactionConfig, SessionStore,
+    limit_context_media_with_hysteresis, microcompact_tool_batches_with_positions,
 };
 
 use super::epoch::{
@@ -31,13 +31,12 @@ use super::projector_commit::{
 use super::projector_overrides::{
     align_message_entry_ids, apply_frozen_overrides, capture_microcompact_overrides,
 };
+use super::projector_policy::{
+    MicrocompactEvalInput, allow_microcompact_outcome, evaluate_microcompact_precheck,
+};
 use super::provenance::{ProvenanceFormatter, record_newly_formatted_s2_digests};
 use super::report::{ContextReport, ContextReportObserver};
 use super::s3_budget::S3GateStats;
-
-/// Default idle cache TTL after which intra-epoch microcompaction becomes
-/// eligible to reclaim older tool batches (5 minutes).
-pub const DEFAULT_IDLE_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Deterministic monotonic clock callback injected into
 /// [`RuntimeRequestProjector`] for idle cache TTL evaluation.
@@ -70,6 +69,7 @@ pub struct RuntimeRequestProjector {
     store: Option<Arc<dyn SessionStore>>,
     session_id: Arc<Mutex<String>>,
     max_context_images: Arc<AtomicUsize>,
+    media_hysteresis_slack: Arc<AtomicUsize>,
     microcompact_config: MicroCompactionConfig,
     clock: ClockFn,
     idle_cache_ttl: Arc<Mutex<Option<Duration>>>,
@@ -125,9 +125,10 @@ impl RuntimeRequestProjector {
             store,
             session_id,
             max_context_images: Arc::new(AtomicUsize::new(max_context_images)),
+            media_hysteresis_slack: Arc::new(AtomicUsize::new(DEFAULT_MEDIA_HYSTERESIS_SLACK)),
             microcompact_config: MicroCompactionConfig::default(),
             clock: default_clock(),
-            idle_cache_ttl: Arc::new(Mutex::new(Some(DEFAULT_IDLE_CACHE_TTL))),
+            idle_cache_ttl: Arc::new(Mutex::new(None)),
             soft_limit_tokens: Arc::new(Mutex::new(None)),
             input_limit_tokens: Arc::new(Mutex::new(None)),
             hard_input_limit_enabled: AtomicBool::new(false),
@@ -323,6 +324,19 @@ impl RuntimeRequestProjector {
 
     pub fn set_max_context_images(&self, max_images: usize) {
         self.max_context_images.store(max_images, Ordering::SeqCst);
+    }
+
+    pub fn with_media_hysteresis_slack(self, slack: usize) -> Self {
+        self.set_media_hysteresis_slack(slack);
+        self
+    }
+
+    pub fn set_media_hysteresis_slack(&self, slack: usize) {
+        self.media_hysteresis_slack.store(slack, Ordering::SeqCst);
+    }
+
+    pub fn media_hysteresis_slack(&self) -> usize {
+        self.media_hysteresis_slack.load(Ordering::SeqCst)
     }
 
     /// Bind a [`HookRegistry`] whose aggregate [`HookDispatchSummary`] is
@@ -732,7 +746,14 @@ impl RequestProjector for RuntimeRequestProjector {
         let tool_defs = tool_definitions_with_digests(input.tools);
         let tools_digest = tool_schema_digest(input.tools);
         let max_images = self.max_context_images.load(Ordering::SeqCst);
+        let media_slack = self.media_hysteresis_slack.load(Ordering::SeqCst);
         let s0_estimated_tokens = estimate_s0_tokens(input.system_prompt, input.tools);
+        let current_s3_tokens = self
+            .last_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |report| report.s3_estimated_tokens);
         let compactability_configured = self.tool_compactability_configured.load(Ordering::SeqCst);
         let compactability_map = self
             .tool_compactability
@@ -749,6 +770,7 @@ impl RequestProjector for RuntimeRequestProjector {
             false
         };
         let current_catalog_gen = self.current_catalog_generation();
+        let input_limit = self.input_limit_tokens();
         let soft_limit = self.soft_limit_tokens();
         let idle_ttl = *self
             .idle_cache_ttl
@@ -858,48 +880,62 @@ impl RequestProjector for RuntimeRequestProjector {
             }
         }
 
-        // Batch microcompaction triggers ONLY when an explicit trigger fires:
-        // explicit `EpochSwitchReason::Microcompact`, `soft_limit` pressure
-        // exceeded, or idle cache TTL expired — never unconditionally at epoch
-        // start when both triggers are disabled/unmet.
+        // Batch microcompaction: automatic pressure triggers are opt-in
+        // (`auto_pressure_enabled == true`) and gated by hysteresis cooldown,
+        // `effective_min_savings`, and cache payoff amortization.
         let (mut projected, microcompacted_count) = if epoch_switch_reason.is_some() {
-            let local_tokens =
-                s0_estimated_tokens.saturating_add(estimate_messages_tokens(input.messages));
-            let pressure_triggered = soft_limit.is_some_and(|limit| {
-                limit > 0
-                    && effective_pressure(
-                        local_tokens,
-                        candidate_ledger
-                            .epoch_anchor
-                            .active_for_epoch(candidate_ledger.epoch_id),
-                        s0_estimated_tokens,
-                        input.messages,
-                        0,
-                    ) >= limit
-            });
+            let local_tokens = s0_estimated_tokens
+                .saturating_add(estimate_messages_tokens(input.messages))
+                .saturating_add(current_s3_tokens);
+            let pressure = effective_pressure(
+                local_tokens,
+                candidate_ledger
+                    .epoch_anchor
+                    .active_for_epoch(candidate_ledger.epoch_id),
+                s0_estimated_tokens,
+                input.messages,
+                current_s3_tokens,
+            );
             let explicit_microcompact =
                 epoch_switch_reason == Some(EpochSwitchReason::Microcompact);
-            if explicit_microcompact || pressure_triggered || ttl_triggered {
+            let eval_input = MicrocompactEvalInput {
+                config: &self.microcompact_config,
+                ledger: &candidate_ledger,
+                messages: input.messages,
+                pressure,
+                soft_limit,
+                input_limit,
+                explicit_microcompact,
+                ttl_triggered,
+                cache_already_invalidated: true,
+            };
+            let precheck = evaluate_microcompact_precheck(&eval_input);
+            let clear_cooldown = precheck.clear_cooldown;
+            let allowed_outcome = if precheck.should_attempt {
                 let outcome = microcompact_tool_batches_with_positions(
                     input.messages,
                     &self.microcompact_config,
                     is_compactable,
                     entry_id_for_result,
                 );
-                if outcome.applied {
-                    let overrides = capture_microcompact_overrides(
-                        input.messages,
-                        &outcome.messages,
-                        &entry_ids,
-                    );
-                    let count = overrides.len();
-                    candidate_ledger.frozen_overrides = overrides;
-                    candidate_ledger.epoch_anchor = AnchorState::Cleared;
-                    (outcome.messages, count)
-                } else {
-                    candidate_ledger.frozen_overrides.clear();
-                    (input.messages.to_vec(), 0)
+                allow_microcompact_outcome(&eval_input, precheck, &outcome).then_some(outcome)
+            } else {
+                None
+            };
+            if clear_cooldown {
+                candidate_ledger.microcompact_cooldown_active = false;
+            }
+            if let Some(outcome) = allowed_outcome {
+                let overrides =
+                    capture_microcompact_overrides(input.messages, &outcome.messages, &entry_ids);
+                let count = overrides.len();
+                candidate_ledger.frozen_overrides = overrides;
+                candidate_ledger.epoch_anchor = AnchorState::Cleared;
+                if precheck.is_pressure_trigger || ttl_triggered {
+                    candidate_ledger.last_microcompact_batch_count = Some(outcome.batch_count);
+                    candidate_ledger.microcompact_cooldown_active = true;
                 }
+                (outcome.messages, count)
             } else {
                 candidate_ledger.frozen_overrides.clear();
                 (input.messages.to_vec(), 0)
@@ -911,8 +947,9 @@ impl RequestProjector for RuntimeRequestProjector {
                 &candidate_ledger.frozen_overrides,
                 &entry_ids,
             );
-            let local_tokens =
-                s0_estimated_tokens.saturating_add(estimate_messages_tokens(&current));
+            let local_tokens = s0_estimated_tokens
+                .saturating_add(estimate_messages_tokens(&current))
+                .saturating_add(current_s3_tokens);
             let pressure = effective_pressure(
                 local_tokens,
                 candidate_ledger
@@ -920,37 +957,74 @@ impl RequestProjector for RuntimeRequestProjector {
                     .active_for_epoch(candidate_ledger.epoch_id),
                 s0_estimated_tokens,
                 &current,
-                0,
+                current_s3_tokens,
             );
-            let pressure_triggered = soft_limit.is_some_and(|limit| limit > 0 && pressure >= limit);
-            if pressure_triggered || ttl_triggered {
+            let eval_input = MicrocompactEvalInput {
+                config: &self.microcompact_config,
+                ledger: &candidate_ledger,
+                messages: &current,
+                pressure,
+                soft_limit,
+                input_limit,
+                explicit_microcompact: false,
+                ttl_triggered,
+                cache_already_invalidated: false,
+            };
+            let precheck = evaluate_microcompact_precheck(&eval_input);
+            let clear_cooldown = precheck.clear_cooldown;
+            let allowed_outcome = if precheck.should_attempt {
                 let outcome = microcompact_tool_batches_with_positions(
                     &current,
                     &self.microcompact_config,
                     is_compactable,
                     entry_id_for_result,
                 );
-                if outcome.applied {
-                    let overrides = capture_microcompact_overrides(
-                        input.messages,
-                        &outcome.messages,
-                        &entry_ids,
-                    );
-                    count = overrides.len();
-                    candidate_ledger.epoch_id = candidate_ledger.epoch_id.saturating_add(1);
-                    candidate_ledger.epoch_reason = EpochSwitchReason::Microcompact;
-                    candidate_ledger.epoch_anchor = AnchorState::Cleared;
-                    candidate_ledger.frozen_overrides = overrides;
-                    epoch_switch_reason = Some(EpochSwitchReason::Microcompact);
-                    current = outcome.messages;
+                allow_microcompact_outcome(&eval_input, precheck, &outcome).then_some(outcome)
+            } else {
+                None
+            };
+            if clear_cooldown {
+                candidate_ledger.microcompact_cooldown_active = false;
+            }
+            if let Some(outcome) = allowed_outcome {
+                let overrides =
+                    capture_microcompact_overrides(input.messages, &outcome.messages, &entry_ids);
+                count = overrides.len();
+                candidate_ledger.epoch_id = candidate_ledger.epoch_id.saturating_add(1);
+                candidate_ledger.epoch_reason = EpochSwitchReason::Microcompact;
+                candidate_ledger.epoch_anchor = AnchorState::Cleared;
+                candidate_ledger.frozen_overrides = overrides;
+                if precheck.is_pressure_trigger || ttl_triggered {
+                    candidate_ledger.last_microcompact_batch_count = Some(outcome.batch_count);
+                    candidate_ledger.microcompact_cooldown_active = true;
                 }
+                epoch_switch_reason = Some(EpochSwitchReason::Microcompact);
+                current = outcome.messages;
             }
             (current, count)
         };
 
-        // Media capping runs on every attempt, including post-compaction
-        // re-projections.
-        let omitted_media_count = limit_context_media(&mut projected, max_images);
+        // Media capping runs on every attempt with batch hysteresis so single
+        // images past `max_context_images` do not bust the cached prefix every
+        // turn; piggybacks on already-triggered `Microcompact` epochs.
+        let max_images_increased = candidate_ledger
+            .last_max_context_images
+            .is_some_and(|prev| max_images > prev);
+        let prev_omitted = if max_images_increased {
+            0
+        } else {
+            candidate_ledger.last_omitted_media_count
+        };
+        let force_evict_to_target =
+            matches!(epoch_switch_reason, Some(EpochSwitchReason::Microcompact));
+        let omitted_media_count = limit_context_media_with_hysteresis(
+            &mut projected,
+            max_images,
+            media_slack,
+            prev_omitted,
+            force_evict_to_target,
+        );
+        candidate_ledger.last_max_context_images = Some(max_images);
 
         // Apply the session ProvenanceFormatter to explicitly untrusted S2
         // messages before prefix hashing so stability and S2 token estimates
@@ -1025,150 +1099,5 @@ impl RequestProjector for RuntimeRequestProjector {
         }
 
         Ok(projected)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use loom_core::{
-        ContentBlock, MediaKind, MediaSource, Message, ModelParams, ProjectionInput,
-        RequestProjector, ResultCompactability, Role, SystemPrompt, ToolAnnotations, ToolExposure,
-        ToolSpec,
-    };
-    use loom_session::MicroCompactionConfig;
-
-    use super::*;
-
-    fn image_user_message(label: &str) -> Message {
-        Message::new(
-            Role::User,
-            vec![
-                ContentBlock::text(label),
-                ContentBlock::Media {
-                    kind: MediaKind::Image,
-                    media_type: "image/png".to_string(),
-                    source: MediaSource::Base64 {
-                        data: "aGVsbG8=".to_string(),
-                    },
-                    name: Some(format!("{label}.png")),
-                },
-            ],
-        )
-    }
-
-    fn read_tool_spec() -> ToolSpec {
-        ToolSpec {
-            name: "read".to_string(),
-            description: "read file".to_string(),
-            parameters: serde_json::json!({"type": "object"}),
-            timeout: None,
-            execution_mode: loom_core::ExecutionMode::Parallel,
-            exposure: ToolExposure::Direct,
-            namespace: None,
-            default_active: true,
-            annotations: ToolAnnotations {
-                read_only_hint: true,
-                ..ToolAnnotations::default()
-            },
-            result_compactability: ResultCompactability::Default,
-        }
-    }
-
-    #[test]
-    fn media_cap_epoch_promotion_preserves_frozen_microcompact_overrides() {
-        let projector = RuntimeRequestProjector::standalone(1)
-            .with_soft_limit_tokens(Some(1))
-            .with_microcompact_config(MicroCompactionConfig {
-                keep_batches: 0,
-                max_tool_result_chars: 32,
-                min_savings_tokens: 1,
-                ..MicroCompactionConfig::default()
-            });
-        let prompt = SystemPrompt::default();
-        let params = ModelParams::default();
-        let specs = [read_tool_spec()];
-
-        // Turn 1 (epoch 1): blob-backed tool output exceeds soft_limit so it is
-        // frozen in `frozen_overrides`, plus 1 image (within max_images = 1).
-        let sha = "ab".repeat(32);
-        let big_output = format!(
-            "{}\n[output truncated: showing 200 of 900 chars; handle blob:{sha}]",
-            "x".repeat(200)
-        );
-        let mut messages = vec![
-            image_user_message("turn-1"),
-            Message::assistant(vec![ContentBlock::tool_call(
-                "call-1",
-                "read",
-                serde_json::json!({}),
-            )]),
-            Message::tool_results(vec![ContentBlock::tool_result(
-                "call-1",
-                Some("read".to_string()),
-                vec![ContentBlock::text(big_output)],
-                false,
-            )]),
-            Message::user("turn-2"),
-        ];
-
-        let first = projector
-            .project(&ProjectionInput {
-                messages: &messages,
-                system_prompt: &prompt,
-                tools: &[],
-                tool_specs: &specs,
-                params: &params,
-                compaction_attempt: 0,
-            })
-            .expect("first projection");
-        let first_report = projector.last_report().expect("first report");
-        assert_eq!(first_report.context_epoch, 1);
-        assert_eq!(first_report.microcompacted_count, 1);
-        assert_eq!(first_report.omitted_media_count, 0);
-
-        // Turn 2: append a second image so `limit_context_media` omits the
-        // older image in previously sent history and promotes to epoch 2.
-        messages.push(Message::assistant(vec![ContentBlock::text("ack")]));
-        messages.push(image_user_message("turn-3"));
-        let second = projector
-            .project(&ProjectionInput {
-                messages: &messages,
-                system_prompt: &prompt,
-                tools: &[],
-                tool_specs: &specs,
-                params: &params,
-                compaction_attempt: 0,
-            })
-            .expect("second projection");
-        let second_report = projector.last_report().expect("second report");
-        assert_eq!(second_report.context_epoch, 2);
-        assert_eq!(
-            second_report.epoch_switch_reason,
-            Some(EpochSwitchReason::Microcompact)
-        );
-        assert_eq!(second_report.omitted_media_count, 1);
-        assert_eq!(second_report.microcompacted_count, 1);
-        assert_eq!(second[2], first[2]);
-
-        // Turn 3: append plain text. Frozen override from call-1 MUST remain
-        // active (no revert to raw output, zero unexpected divergence).
-        messages.push(Message::assistant(vec![ContentBlock::text("ack-2")]));
-        messages.push(Message::user("turn-4"));
-        let third = projector
-            .project(&ProjectionInput {
-                messages: &messages,
-                system_prompt: &prompt,
-                tools: &[],
-                tool_specs: &specs,
-                params: &params,
-                compaction_attempt: 0,
-            })
-            .expect("third projection");
-        let third_report = projector.last_report().expect("third report");
-        assert_eq!(third_report.context_epoch, 2);
-        assert_eq!(third_report.epoch_switch_reason, None);
-        assert_eq!(third_report.first_unexpected_divergence, None);
-        assert_eq!(third_report.microcompacted_count, 1);
-        assert_eq!(third[2], first[2]);
     }
 }

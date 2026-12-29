@@ -14,8 +14,9 @@ pub const DEFAULT_RESERVE_RATIO: f64 = 0.2;
 /// Default safety margin added on top of explicit `max_output_tokens`.
 pub const DEFAULT_SAFETY_MARGIN_TOKENS: usize = 512;
 
-/// Default soft-limit ratio of `input_limit` that triggers microcompaction.
-pub const DEFAULT_MICROCOMPACT_RATIO: f64 = 0.75;
+/// Default soft-limit ratio of `input_limit` that triggers opt-in
+/// microcompaction.
+pub const DEFAULT_MICROCOMPACT_RATIO: f64 = 0.85;
 
 /// Default total token budget for the ephemeral S3 working tail.
 pub const DEFAULT_S3_MAX_TOKENS: usize = 2_000;

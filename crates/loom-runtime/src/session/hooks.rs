@@ -272,9 +272,12 @@ pub struct RuntimeHooks {
     /// [`crate::RuntimeRequestProjector`].
     pub microcompact_config: Option<MicroCompactionConfig>,
     /// Optional override for the default projector's idle cache TTL trigger.
-    /// `None` keeps [`crate::DEFAULT_IDLE_CACHE_TTL`]; `Some(None)` disables it;
-    /// `Some(Some(d))` sets a custom TTL.
+    /// Defaults to disabled (`None` / `Some(None)`); `Some(Some(d))` opts into
+    /// a custom idle TTL.
     pub idle_cache_ttl: Option<Option<Duration>>,
+    /// Optional override for the default projector's media hysteresis slack
+    /// added above `max_context_images` before batch eviction.
+    pub media_hysteresis_slack: Option<usize>,
     /// Optional deterministic monotonic clock injected into the default
     /// [`crate::RuntimeRequestProjector`].
     pub projector_clock: Option<ClockFn>,
@@ -342,6 +345,7 @@ impl Default for RuntimeHooks {
             tool_search_index: None,
             microcompact_config: None,
             idle_cache_ttl: None,
+            media_hysteresis_slack: None,
             projector_clock: None,
             hard_input_limit: true,
             model_rewrite_policy: ModelRewritePolicy::RuntimeDefault,
@@ -796,6 +800,13 @@ impl RuntimeHooks {
     /// (`None` disables the idle-TTL trigger).
     pub fn with_idle_cache_ttl(mut self, ttl: Option<Duration>) -> Self {
         self.idle_cache_ttl = Some(ttl);
+        self
+    }
+
+    /// Override the media hysteresis slack added above `max_context_images`
+    /// before batch-evicting older images.
+    pub fn with_media_hysteresis_slack(mut self, slack: usize) -> Self {
+        self.media_hysteresis_slack = Some(slack);
         self
     }
 

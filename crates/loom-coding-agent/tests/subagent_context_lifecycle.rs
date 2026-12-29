@@ -72,7 +72,7 @@ async fn resumed_child_microcompacts_by_batch_preserving_error_root_cause_and_en
     );
     let long_ok = format!(
         "OK_HEAD_SENTINEL\n{}\nOK_TAIL_SENTINEL",
-        "readable source code line\n".repeat(180)
+        "readable source code line\n".repeat(1_600)
     );
     let old_result_entry = store
         .append(
@@ -565,7 +565,7 @@ async fn timeout_wrapped_compactable_tool_microcompacts_on_subagent_resume() {
         .unwrap();
     let long_bash = format!(
         "BASH_HEAD_MARKER\n{}\nBASH_TAIL_MARKER",
-        "stdout line 0123456789abcdef\n".repeat(180)
+        "stdout line 0123456789abcdef\n".repeat(1_300)
     );
     let bash_entry = store
         .append(

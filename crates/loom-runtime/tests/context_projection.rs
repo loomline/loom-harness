@@ -312,6 +312,10 @@ async fn multi_turn_session_preserves_intra_epoch_prefix_without_sliding_microco
                 .read_only()
                 .result("ok".to_string()),
         ))
+        .with_microcompact_config(loom_session::MicroCompactionConfig {
+            min_savings_tokens: 256,
+            ..loom_session::MicroCompactionConfig::default()
+        })
         .with_context_report_observer(observer.clone());
     let mut session = env.start(
         bypass_config("gpt-4o-mini"),
@@ -684,6 +688,7 @@ async fn post_compaction_reprojection_still_applies_limit_context_media() {
     ]));
     let mut config: RuntimeConfig = bypass_config("gpt-4o-mini");
     config.media.max_context_images = Some(1);
+    config.media.media_hysteresis_slack = Some(0);
     config.compaction = Some(CompactionSettings {
         reserve_ratio: Some(0.0),
         // Keep the last 2 turns after compaction so the post-compaction kept
