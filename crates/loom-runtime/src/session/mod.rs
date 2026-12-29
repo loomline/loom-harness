@@ -9,6 +9,7 @@
 
 pub mod activation;
 pub mod build;
+mod build_policy;
 mod capture;
 pub mod commands;
 pub mod compaction;
@@ -162,6 +163,8 @@ pub struct RuntimeSession {
     pub(crate) extension_controller: Option<Arc<RuntimeExtensionController>>,
     #[cfg(feature = "extensions")]
     pub(crate) composite_host: Option<Arc<loom_ext_host::CompositeExtensionHost>>,
+    #[cfg(feature = "extensions")]
+    pub(crate) live_scoped_contributions: Option<loom_ext_host::ScopedContributions>,
     #[cfg(feature = "extensions")]
     pub(crate) extension_spec: Option<ExtensionHostSpec>,
     #[cfg(feature = "extensions")]
@@ -607,6 +610,8 @@ impl RuntimeSession {
             #[cfg(feature = "extensions")]
             composite_host,
             #[cfg(feature = "extensions")]
+            live_scoped_contributions: None,
+            #[cfg(feature = "extensions")]
             extension_spec,
             #[cfg(feature = "extensions")]
             owns_extension_host,
@@ -1045,7 +1050,10 @@ impl RuntimeSession {
         #[cfg(all(feature = "extensions", feature = "tasks"))]
         self.task_observer_guard.take();
         #[cfg(feature = "extensions")]
-        self.shutdown_extensions();
+        {
+            self.live_scoped_contributions = None;
+            self.shutdown_extensions();
+        }
         if let Some(hook) = &self.hook_config.background_input_hook {
             hook.shutdown();
         }

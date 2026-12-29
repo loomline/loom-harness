@@ -253,9 +253,18 @@ impl PackageExtensionSource {
             .as_ref()
             .map(|provider| provider(&validated.manifest.name))
             .unwrap_or_else(|| Value::Object(Map::new()));
+        let ext_id = if validated.manifest.id.trim().is_empty() {
+            validated.manifest.name.clone()
+        } else {
+            validated.manifest.id.clone()
+        };
+        let origin = match scope {
+            PackageScope::User => ExtensionOrigin::package(ext_id.clone()),
+            PackageScope::Project => ExtensionOrigin::project_package(ext_id.clone()),
+        };
         let spec = ExtensionLoadSpec {
-            id: validated.manifest.name.clone(),
-            origin: ExtensionOrigin::package(validated.manifest.name.clone()),
+            id: ext_id,
+            origin,
             manifest: abi_manifest,
             root_dir: Some(root_dir.clone()),
             config: ext_config,

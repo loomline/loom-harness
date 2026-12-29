@@ -81,29 +81,52 @@ pub fn ensure_scope_trusted(scope: PackageScope, project_trusted: bool) -> Packa
     Ok(())
 }
 
-/// Capability tokens newly added relative to the previously installed grant.
-/// A fresh install (`previous` is `None`) adds nothing that needs consent.
+/// Capabilities that always require explicit consent even on first install.
+pub const PRIVILEGED_CAPABILITIES: &[&str] = &[
+    loom_ext::abi::MCP_REGISTER,
+    loom_ext::abi::MODEL_REQUEST,
+    loom_ext::abi::SESSION_HANDOFF,
+];
+
+/// True when `token` must be explicitly consented on a fresh install:
+/// anything outside [`loom_ext::abi::STANDARD_CAPABILITIES`] or listed in
+/// [`PRIVILEGED_CAPABILITIES`].
+pub fn requires_first_install_consent(token: &str) -> bool {
+    !loom_ext::abi::STANDARD_CAPABILITIES.contains(&token)
+        || PRIVILEGED_CAPABILITIES.contains(&token)
+}
+
+/// Capability tokens that require consent for this install or update.
+/// On a fresh install (`previous` is `None`), privileged capabilities beyond
+/// `STANDARD_CAPABILITIES` (and those in [`PRIVILEGED_CAPABILITIES`]) require
+/// explicit consent. On upgrade, every newly added capability requires consent.
 pub(crate) fn added_capabilities(
     previous: Option<&[String]>,
     new_capabilities: &[String],
 ) -> Vec<String> {
-    let Some(previous) = previous else {
-        return Vec::new();
+    let mut added: Vec<String> = match previous {
+        None => new_capabilities
+            .iter()
+            .filter(|token| requires_first_install_consent(token))
+            .cloned()
+            .collect(),
+        Some(previous) => {
+            let previous: BTreeSet<&str> = previous.iter().map(String::as_str).collect();
+            new_capabilities
+                .iter()
+                .filter(|token| !previous.contains(token.as_str()))
+                .cloned()
+                .collect()
+        }
     };
-    let previous: BTreeSet<&str> = previous.iter().map(String::as_str).collect();
-    let mut added: Vec<String> = new_capabilities
-        .iter()
-        .filter(|token| !previous.contains(token.as_str()))
-        .cloned()
-        .collect();
     added.sort();
     added.dedup();
     added
 }
 
 /// Checks that installing `new_capabilities` over `previous` does not add
-/// unapproved capabilities. A fresh install (`previous` is `None`) is
-/// auto-granted by the caller.
+/// unapproved capabilities (or unapproved privileged capabilities on first
+/// install).
 pub fn check_consent(
     previous: Option<&[String]>,
     new_capabilities: &[String],

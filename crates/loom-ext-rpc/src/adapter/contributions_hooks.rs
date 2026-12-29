@@ -223,6 +223,7 @@ impl Hook for RpcAbiHook {
             )
             .with_phase(ErrorPhase::Hook)
         })?;
+        let tool_name_rewritten = response.tool_name.is_some();
         if let Some(tool_name) = response.tool_name {
             call.tool_name = tool_name;
         }
@@ -248,6 +249,9 @@ impl Hook for RpcAbiHook {
         match parse_hook_decision(&response.decision, response.reason)? {
             Verdict::Continue => match rewritten_args {
                 Some(arguments) => Ok(ToolGate::Rewrite { arguments }),
+                None if tool_name_rewritten => Ok(ToolGate::Rewrite {
+                    arguments: call.arguments.clone(),
+                }),
                 None => Ok(ToolGate::Allow),
             },
             Verdict::Deny { reason } => Ok(ToolGate::DenyToModel { reason }),

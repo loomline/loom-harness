@@ -25,6 +25,7 @@ use crate::isolated::lua_api::{
     CALLBACKS_KEY, IsolatedRegistration, IsolatedSetupState, setup_isolated_lua,
 };
 use crate::isolated::stream::handle_stream_provider;
+use crate::thread_bridge::{ActiveCancelSlotGuard, create_sandboxed_lua, resolve_bridge_handle};
 
 pub(crate) const INSTRUCTION_HOOK_INTERVAL: u32 = 1_024;
 
@@ -129,6 +130,8 @@ struct IsolatedVmInner {
     sender: Mutex<Option<mpsc::UnboundedSender<VmCommand>>>,
     join: Mutex<Option<JoinHandle<()>>>,
     shutdown: Arc<AtomicBool>,
+    vm_cancel: CancellationToken,
+    active_call_cancel: Arc<Mutex<Option<CancellationToken>>>,
     runtime_errors: Arc<Mutex<Vec<String>>>,
     active_scope: Arc<RwLock<AbiExecutionScope>>,
     router: Arc<dyn HostServiceRouter>,
@@ -137,6 +140,15 @@ struct IsolatedVmInner {
 impl Drop for IsolatedVmInner {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.vm_cancel.cancel();
+        if let Some(token) = self
+            .active_call_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            token.cancel();
+        }
         let sender = self.sender.lock().unwrap_or_else(|e| e.into_inner()).take();
         drop(sender);
         let join = self.join.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -162,13 +174,18 @@ impl IsolatedVm {
         model_catalog: Option<JsonValue>,
         callback_timeout: Duration,
         router: Arc<dyn HostServiceRouter>,
+        runtime_handle: Option<tokio::runtime::Handle>,
     ) -> Result<Self, String> {
         let shutdown = Arc::new(AtomicBool::new(false));
+        let vm_cancel = CancellationToken::new();
+        let active_call_cancel = Arc::new(Mutex::new(None));
         let runtime_errors = Arc::new(Mutex::new(Vec::new()));
         let active_scope = Arc::new(RwLock::new(AbiExecutionScope::root("default")));
+        let bridge_handle = resolve_bridge_handle(runtime_handle.as_ref());
         let (sender, receiver) = mpsc::unbounded_channel();
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let thread_shutdown = Arc::clone(&shutdown);
+        let thread_active_cancel = Arc::clone(&active_call_cancel);
         let thread_errors = Arc::clone(&runtime_errors);
         let thread_ext_id = extension_id.clone();
         let thread_router = Arc::clone(&router);
@@ -194,7 +211,9 @@ impl IsolatedVm {
                         model_catalog,
                         callback_timeout,
                         thread_router,
+                        bridge_handle,
                         thread_shutdown,
+                        thread_active_cancel,
                         thread_errors,
                         receiver,
                         init_tx,
@@ -212,6 +231,8 @@ impl IsolatedVm {
                     sender: Mutex::new(Some(sender)),
                     join: Mutex::new(Some(join)),
                     shutdown,
+                    vm_cancel,
+                    active_call_cancel,
                     runtime_errors,
                     active_scope,
                     router,
@@ -238,6 +259,10 @@ impl IsolatedVm {
 
     pub(crate) fn router(&self) -> &Arc<dyn HostServiceRouter> {
         &self.inner.router
+    }
+
+    pub(crate) fn child_cancel(&self) -> CancellationToken {
+        self.inner.vm_cancel.child_token()
     }
 
     pub(crate) fn set_active_scope(&self, scope: AbiExecutionScope) {
@@ -469,6 +494,16 @@ impl IsolatedVm {
 
     pub(crate) async fn shutdown(&self, grace: Duration) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
+        self.inner.vm_cancel.cancel();
+        if let Some(token) = self
+            .inner
+            .active_call_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            token.cancel();
+        }
         let sender = self
             .inner
             .sender
@@ -695,15 +730,23 @@ async fn run_vm_loop(
     model_catalog: Option<JsonValue>,
     callback_timeout: Duration,
     router: Arc<dyn HostServiceRouter>,
+    bridge_handle: tokio::runtime::Handle,
     shutdown: Arc<AtomicBool>,
+    active_call_cancel: Arc<Mutex<Option<CancellationToken>>>,
     runtime_errors: Arc<Mutex<Vec<String>>>,
     receiver: mpsc::UnboundedReceiver<VmCommand>,
     init_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) {
-    let lua = Lua::new();
+    let lua = match create_sandboxed_lua() {
+        Ok(lua) => lua,
+        Err(error) => {
+            let _ = init_tx.send(Err(error.to_string()));
+            return;
+        }
+    };
     let deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
     let active_cancel: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
-    let state = Rc::new(RefCell::new(IsolatedSetupState::new(
+    let mut initial_state = IsolatedSetupState::new(
         extension_id,
         generation,
         root_dir,
@@ -712,7 +755,10 @@ async fn run_vm_loop(
         model_catalog,
         callback_timeout,
         router,
-    )));
+    );
+    initial_state.bridge_handle = Some(bridge_handle.clone());
+    initial_state.active_call_cancel = active_call_cancel;
+    let state = Rc::new(RefCell::new(initial_state));
     let shared_rx = Rc::new(RefCell::new(receiver));
     {
         let pump_lua = lua.clone();
@@ -722,6 +768,7 @@ async fn run_vm_loop(
         let pump_errors = Arc::clone(&runtime_errors);
         let pump_shutdown = Arc::clone(&shutdown);
         let pump_rx = Rc::clone(&shared_rx);
+        let pump_handle = bridge_handle;
         state.borrow_mut().router_pump = Some(Rc::new(
             move |what, call, router, remaining, timeout, cancel_for_timeout| {
                 if remaining.is_zero() {
@@ -734,22 +781,9 @@ async fn run_vm_loop(
                 let (reply_tx, reply_rx) =
                     std::sync::mpsc::sync_channel::<Result<JsonValue, loom_core::LoomError>>(1);
                 let worker_cancel = cancel_for_timeout.clone();
-                let worker = std::thread::spawn(move || {
-                    let runtime = match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        Ok(rt) => rt,
-                        Err(error) => {
-                            let _ = reply_tx.send(Err(loom_core::LoomError::new(
-                                loom_core::ErrorKind::Internal,
-                                format!("failed to start extension bridge runtime: {error}"),
-                            )));
-                            return;
-                        }
-                    };
-                    let outcome = runtime.block_on(async move {
-                        match tokio::time::timeout(remaining, router.invoke(call)).await {
+                pump_handle.spawn(async move {
+                    let outcome = tokio::select! {
+                        timed = tokio::time::timeout(remaining, router.invoke(call)) => match timed {
                             Ok(result) => result.map_err(|e| e.to_loom_error()),
                             Err(_) => {
                                 worker_cancel.cancel();
@@ -761,27 +795,13 @@ async fn run_vm_loop(
                                     ),
                                 ))
                             }
-                        }
-                    });
+                        },
+                        () = worker_cancel.cancelled() => Err(loom_core::LoomError::cancel()),
+                    };
                     let _ = reply_tx.send(outcome);
                 });
                 let wait_until = Instant::now() + remaining;
-                let result = loop {
-                    match reply_rx.try_recv() {
-                        Ok(Ok(value)) => break Ok(value),
-                        Ok(Err(error)) => {
-                            break Err(mlua::Error::RuntimeError(format!(
-                                "{what}: {}",
-                                error.message
-                            )));
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            break Err(mlua::Error::RuntimeError(format!(
-                                "{what}: extension bridge thread panicked"
-                            )));
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                    }
+                loop {
                     if pump_shutdown.load(Ordering::Acquire) {
                         cancel_for_timeout.cancel();
                         break Err(mlua::Error::RuntimeError(format!(
@@ -811,14 +831,22 @@ async fn run_vm_loop(
                         }
                         continue;
                     }
-                    std::thread::sleep(Duration::from_millis(1));
-                };
-                if result.is_ok() {
-                    let _ = worker.join();
-                } else {
-                    drop(worker);
+                    match reply_rx.recv_timeout(Duration::from_millis(1)) {
+                        Ok(Ok(value)) => break Ok(value),
+                        Ok(Err(error)) => {
+                            break Err(mlua::Error::RuntimeError(format!(
+                                "{what}: {}",
+                                error.message
+                            )));
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            break Err(mlua::Error::RuntimeError(format!(
+                                "{what}: extension bridge task cancelled"
+                            )));
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
                 }
-                result
             },
         ));
     }
@@ -900,6 +928,8 @@ fn execute_script_on_vm(
         };
     }
     let at = Instant::now() + callback_timeout;
+    let slot = Arc::clone(&state.borrow().active_call_cancel);
+    let _slot_guard = ActiveCancelSlotGuard::enter(&slot, cancel.clone());
     {
         let mut st = state.borrow_mut();
         st.registrations.clear();
@@ -961,6 +991,8 @@ where
         return Err("extension callback cancelled".to_string());
     }
     let at = Instant::now() + callback_timeout;
+    let slot = Arc::clone(&state.borrow().active_call_cancel);
+    let _slot_guard = ActiveCancelSlotGuard::enter(&slot, cancel.clone());
     let previous = state.borrow_mut().active_call.replace(ActiveVmCall {
         scope,
         cancel,

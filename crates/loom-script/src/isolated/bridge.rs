@@ -24,7 +24,7 @@ use crate::isolated::lua_api::{
     APPEND_ENTRY_KEY, IsolatedRegistration, IsolatedSetupState, expect_table, optional_string,
     reg_err, store_callback,
 };
-use crate::thread_bridge::block_on_context;
+use crate::thread_bridge::{ActiveCancelSlotGuard, block_on_handle};
 
 pub(crate) fn invoke_router(
     state: &Rc<RefCell<IsolatedSetupState>>,
@@ -34,16 +34,19 @@ pub(crate) fn invoke_router(
     params: JsonValue,
     cancel_override: Option<CancellationToken>,
 ) -> LuaResult<JsonValue> {
-    let (extension_id, generation, router, active) = {
+    let (extension_id, generation, router, active, bridge_handle) = {
         let st = state.borrow();
         (
             st.extension_id.clone(),
             st.generation,
             Arc::clone(&st.router),
             st.active_call(what)?,
+            st.bridge_handle.clone(),
         )
     };
+    let use_shutdown_cancel = cancel_override.is_none();
     let cancel = cancel_override.unwrap_or_else(|| active.cancel.clone());
+    let shutdown_cancel = use_shutdown_cancel.then(|| cancel.clone());
     let call = ServiceCall {
         extension_id,
         generation,
@@ -54,9 +57,16 @@ pub(crate) fn invoke_router(
         params,
         lease: active.call_lease,
     };
-    block_on_context(what, async move {
-        router.invoke(call).await.map_err(|e| e.to_loom_error())
-    })
+    let _slot_guard = shutdown_cancel.as_ref().map(|token| {
+        let slot = Arc::clone(&state.borrow().active_call_cancel);
+        ActiveCancelSlotGuard::enter(&slot, token.clone())
+    });
+    block_on_handle(
+        what,
+        bridge_handle.as_ref(),
+        shutdown_cancel.as_ref(),
+        async move { router.invoke(call).await.map_err(|e| e.to_loom_error()) },
+    )
 }
 
 pub(crate) fn invoke_router_with_deadline(
@@ -67,7 +77,7 @@ pub(crate) fn invoke_router_with_deadline(
     params: JsonValue,
     pump_reentrant: bool,
 ) -> LuaResult<JsonValue> {
-    let (extension_id, generation, router, active, callback_timeout, router_pump) = {
+    let (extension_id, generation, router, active, callback_timeout, router_pump, bridge_handle) = {
         let st = state.borrow();
         (
             st.extension_id.clone(),
@@ -80,10 +90,12 @@ pub(crate) fn invoke_router_with_deadline(
             } else {
                 None
             },
+            st.bridge_handle.clone(),
         )
     };
     let child_cancel = active.cancel.child_token();
     let cancel_for_timeout = child_cancel.clone();
+    let shutdown_cancel = child_cancel.clone();
     let remaining = active
         .deadline
         .map(|at| at.saturating_duration_since(Instant::now()))
@@ -98,6 +110,8 @@ pub(crate) fn invoke_router_with_deadline(
         params,
         lease: active.call_lease,
     };
+    let slot = Arc::clone(&state.borrow().active_call_cancel);
+    let _slot_guard = ActiveCancelSlotGuard::enter(&slot, shutdown_cancel.clone());
     if let Some(pump) = router_pump {
         return pump(
             what,
@@ -108,31 +122,36 @@ pub(crate) fn invoke_router_with_deadline(
             cancel_for_timeout,
         );
     }
-    block_on_context(what, async move {
-        if remaining.is_zero() {
-            cancel_for_timeout.cancel();
-            return Err(loom_core::LoomError::new(
-                loom_core::ErrorKind::Timeout,
-                format!(
-                    "extension callback timed out after {} ms",
-                    callback_timeout.as_millis()
-                ),
-            ));
-        }
-        match tokio::time::timeout(remaining, router.invoke(call)).await {
-            Ok(result) => result.map_err(|e| e.to_loom_error()),
-            Err(_) => {
+    block_on_handle(
+        what,
+        bridge_handle.as_ref(),
+        Some(&shutdown_cancel),
+        async move {
+            if remaining.is_zero() {
                 cancel_for_timeout.cancel();
-                Err(loom_core::LoomError::new(
+                return Err(loom_core::LoomError::new(
                     loom_core::ErrorKind::Timeout,
                     format!(
                         "extension callback timed out after {} ms",
                         callback_timeout.as_millis()
                     ),
-                ))
+                ));
             }
-        }
-    })
+            match tokio::time::timeout(remaining, router.invoke(call)).await {
+                Ok(result) => result.map_err(|e| e.to_loom_error()),
+                Err(_) => {
+                    cancel_for_timeout.cancel();
+                    Err(loom_core::LoomError::new(
+                        loom_core::ErrorKind::Timeout,
+                        format!(
+                            "extension callback timed out after {} ms",
+                            callback_timeout.as_millis()
+                        ),
+                    ))
+                }
+            }
+        },
+    )
 }
 
 /// Serializes an [`AbiExecutionScope`] for Lua, mirroring `host_metadata`

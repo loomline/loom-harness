@@ -8,11 +8,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError, ToolUpdateSender};
+use futures::channel::mpsc::UnboundedSender;
+use loom_core::{
+    CancellationToken, ErrorKind, ErrorPhase, LoomError, ModelEvent, ToolUpdateSender,
+};
 use loom_ext::abi::{AbiExecutionScope, HostServiceRouter};
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -72,14 +75,18 @@ struct ScopeState {
     default_scope: AbiExecutionScope,
     active_scope: Option<AbiExecutionScope>,
     call_scopes: HashMap<String, AbiExecutionScope>,
+    call_cancels: HashMap<String, CancellationToken>,
     tool_call_depths: HashMap<String, usize>,
 }
+
+pub(super) type ProviderStreamEntry = (u64, UnboundedSender<ModelEvent>, Arc<AtomicUsize>);
 
 pub(super) struct ConnState {
     pub(super) closed: Option<LoomError>,
     pub(super) pending: HashMap<u64, PendingRequest>,
     pub(super) abandoned: AbandonedIds,
     pub(super) progress: HashMap<String, (u64, ToolUpdateSender)>,
+    pub(super) provider_streams: HashMap<String, ProviderStreamEntry>,
 }
 
 pub(super) enum WriterCmd {
@@ -107,6 +114,26 @@ impl Drop for AsyncProgressGuard {
     }
 }
 
+/// Removes a registered provider stream sender when dropped.
+pub(crate) struct ProviderStreamGuard {
+    inner: Arc<TransportInner>,
+    call_id: String,
+    token: u64,
+}
+
+impl Drop for ProviderStreamGuard {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock_state();
+        if state
+            .provider_streams
+            .get(&self.call_id)
+            .is_some_and(|(token, _, _)| *token == self.token)
+        {
+            state.provider_streams.remove(&self.call_id);
+        }
+    }
+}
+
 /// Removes an in-flight call's authoritative scope entry when dropped.
 pub(crate) struct ScopeGuard {
     inner: Arc<TransportInner>,
@@ -117,6 +144,7 @@ impl Drop for ScopeGuard {
     fn drop(&mut self) {
         let mut scopes = self.inner.lock_scopes();
         scopes.call_scopes.remove(&self.call_id);
+        scopes.call_cancels.remove(&self.call_id);
         scopes.tool_call_depths.remove(&self.call_id);
     }
 }
@@ -125,14 +153,19 @@ struct PendingGuard<'a> {
     inner: &'a TransportInner,
     id: u64,
     cancel_call_id: Option<&'a str>,
+    req_cancel: &'a CancellationToken,
 }
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
-        if self.inner.abandon_pending(self.id)
-            && let Some(call_id) = self.cancel_call_id
-        {
-            self.inner.send_cancel_best_effort(call_id);
+        if let Some(call_id) = self.cancel_call_id {
+            self.inner.lock_scopes().call_cancels.remove(call_id);
+        }
+        if self.inner.abandon_pending(self.id) {
+            self.req_cancel.cancel();
+            if let Some(call_id) = self.cancel_call_id {
+                self.inner.send_cancel_best_effort(call_id);
+            }
         }
     }
 }
@@ -154,6 +187,7 @@ pub(super) struct TransportInner {
     exit: Mutex<Option<RpcExit>>,
     pub(super) exit_notify: Notify,
     kill_notify: Arc<Notify>,
+    pub(super) transport_cancel: CancellationToken,
     pub(super) shutdown_started: AtomicBool,
     shutdown_lock: tokio::sync::Mutex<()>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -168,6 +202,7 @@ pub(crate) struct RpcAsyncTransport {
 
 impl Drop for TransportInner {
     fn drop(&mut self) {
+        self.transport_cancel.cancel();
         // Synchronous backstop in case the owner dropped the generation without
         // awaiting `shutdown()`. Only signals when the child has not exited so
         // we avoid signalling a recycled PID.
@@ -258,11 +293,13 @@ impl RpcAsyncTransport {
                 pending: HashMap::new(),
                 abandoned: AbandonedIds::default(),
                 progress: HashMap::new(),
+                provider_streams: HashMap::new(),
             }),
             scopes: Mutex::new(ScopeState {
                 default_scope,
                 active_scope: None,
                 call_scopes: HashMap::new(),
+                call_cancels: HashMap::new(),
                 tool_call_depths: HashMap::new(),
             }),
             next_id: AtomicU64::new(1),
@@ -273,6 +310,7 @@ impl RpcAsyncTransport {
             exit: Mutex::new(None),
             exit_notify: Notify::new(),
             kill_notify: Arc::clone(&kill_notify),
+            transport_cancel: CancellationToken::new(),
             shutdown_started: AtomicBool::new(false),
             shutdown_lock: tokio::sync::Mutex::new(()),
             tasks: Mutex::new(Vec::new()),
@@ -393,6 +431,25 @@ impl RpcAsyncTransport {
         }
     }
 
+    pub(crate) fn register_provider_stream(
+        &self,
+        call_id: impl Into<String>,
+        sender: UnboundedSender<ModelEvent>,
+        emitted: Arc<AtomicUsize>,
+    ) -> ProviderStreamGuard {
+        let call_id = call_id.into();
+        let token = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .lock_state()
+            .provider_streams
+            .insert(call_id.clone(), (token, sender, emitted));
+        ProviderStreamGuard {
+            inner: Arc::clone(&self.inner),
+            call_id,
+            token,
+        }
+    }
+
     pub(crate) async fn request(
         &self,
         method: &str,
@@ -419,6 +476,7 @@ impl RpcAsyncTransport {
         if self.inner.shutdown_started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        self.inner.transport_cancel.cancel();
         let notify_env = notification_envelope("shutdown", json!({ "reason": "host_shutdown" }));
         let _ = self.inner.send_value(&notify_env).await;
         self.inner.close_writer();
@@ -499,6 +557,16 @@ impl TransportInner {
             .active_scope
             .clone()
             .unwrap_or_else(|| scopes.default_scope.clone())
+    }
+
+    pub(super) fn resolve_service_cancel(&self, call_id: Option<&str>) -> CancellationToken {
+        let scopes = self.lock_scopes();
+        if let Some(call_id) = call_id
+            && let Some(token) = scopes.call_cancels.get(call_id)
+        {
+            return token.child_token();
+        }
+        self.transport_cancel.child_token()
     }
 
     pub(super) fn resolve_nested_tool_caller(&self, call_id: Option<&str>) -> Option<String> {
@@ -614,6 +682,7 @@ impl TransportInner {
     }
 
     pub(super) fn fail_closed(&self, error: LoomError) {
+        self.transport_cancel.cancel();
         let pending: Vec<PendingRequest> = {
             let mut state = self.lock_state();
             if state.closed.is_some() {
@@ -622,6 +691,7 @@ impl TransportInner {
             state.closed = Some(error.clone());
             state.abandoned.clear();
             state.progress.clear();
+            state.provider_streams.clear();
             state.pending.drain().map(|(_, req)| req).collect()
         };
         self.close_writer();
@@ -655,11 +725,20 @@ impl TransportInner {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(LoomError::cancel().with_details(json!({ "method": method })));
         }
+        let req_cancel = self.transport_cancel.child_token();
+        if let Some(call_id) = cancel_call_id {
+            self.lock_scopes()
+                .call_cancels
+                .insert(call_id.to_string(), req_cancel.clone());
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         {
             let mut state = self.lock_state();
             if let Some(error) = &state.closed {
+                if let Some(call_id) = cancel_call_id {
+                    self.lock_scopes().call_cancels.remove(call_id);
+                }
                 return Err(error.clone());
             }
             state.pending.insert(
@@ -673,12 +752,17 @@ impl TransportInner {
         let envelope = request_envelope(id, method, params);
         if let Err(error) = self.send_value(&envelope).await {
             self.remove_pending(id);
+            req_cancel.cancel();
+            if let Some(call_id) = cancel_call_id {
+                self.lock_scopes().call_cancels.remove(call_id);
+            }
             return Err(error);
         }
         let _guard = PendingGuard {
             inner: self,
             id,
             cancel_call_id,
+            req_cancel: &req_cancel,
         };
         let cancel_fut = async {
             match cancel {
@@ -689,14 +773,18 @@ impl TransportInner {
         tokio::select! {
             result = rx => match result {
                 Ok(outcome) => outcome,
-                Err(_) => Err(self.closed_error().unwrap_or_else(|| {
-                    LoomError::new(
-                        ErrorKind::Internal,
-                        format!("extension request `{method}` response channel closed"),
-                    )
-                })),
+                Err(_) => {
+                    req_cancel.cancel();
+                    Err(self.closed_error().unwrap_or_else(|| {
+                        LoomError::new(
+                            ErrorKind::Internal,
+                            format!("extension request `{method}` response channel closed"),
+                        )
+                    }))
+                }
             },
             _ = tokio::time::sleep(timeout) => {
+                req_cancel.cancel();
                 if self.abandon_pending(id) && let Some(call_id) = cancel_call_id {
                     self.send_cancel_best_effort(call_id);
                 }
@@ -714,6 +802,7 @@ impl TransportInner {
                 })))
             }
             _ = cancel_fut => {
+                req_cancel.cancel();
                 if self.abandon_pending(id) && let Some(call_id) = cancel_call_id {
                     self.send_cancel_best_effort(call_id);
                 }

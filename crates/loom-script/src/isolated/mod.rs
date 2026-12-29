@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::{CancellationToken, HookDispatchKind, HookPoint, LoomError};
+use loom_core::{HookDispatchKind, HookPoint, LoomError};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, COMPACTION_REGISTER,
     CallLease, CapabilityGrant, ExtensionContribution, ExtensionContributionSet,
@@ -309,6 +309,7 @@ impl LoadedVmHandlers {
 pub struct LuaRuntimeAdapter {
     callback_timeout: Duration,
     model_catalog: Option<JsonValue>,
+    runtime_handle: Option<tokio::runtime::Handle>,
 }
 
 impl Default for LuaRuntimeAdapter {
@@ -322,6 +323,7 @@ impl LuaRuntimeAdapter {
         Self {
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
             model_catalog: None,
+            runtime_handle: None,
         }
     }
 
@@ -332,6 +334,11 @@ impl LuaRuntimeAdapter {
 
     pub fn with_model_catalog(mut self, catalog: JsonValue) -> Self {
         self.model_catalog = Some(catalog);
+        self
+    }
+
+    pub fn with_runtime_handle(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.runtime_handle = Some(handle);
         self
     }
 
@@ -407,6 +414,7 @@ impl LuaRuntimeAdapter {
             self.model_catalog.clone(),
             self.callback_timeout,
             router,
+            self.runtime_handle.clone(),
         )
         .map_err(|msg| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, msg))?;
 
@@ -426,13 +434,7 @@ impl LuaRuntimeAdapter {
             },
         };
         let outcome = vm
-            .execute_script(
-                entry_path,
-                script,
-                scope,
-                setup_lease,
-                CancellationToken::new(),
-            )
+            .execute_script(entry_path, script, scope, setup_lease, vm.child_cancel())
             .await
             .map_err(|msg| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, msg))?;
 

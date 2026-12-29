@@ -16,7 +16,8 @@ mod transport_loops;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -103,6 +104,8 @@ pub struct RpcAdapterGeneration {
     contributions: ExtensionContributionSet,
     load_errors: Vec<ExtensionLoadError>,
     extensions: Vec<LoadedRpcExtension>,
+    generation_leases: Mutex<BTreeMap<String, CallLease>>,
+    next_notify_id: AtomicU64,
 }
 
 #[async_trait]
@@ -145,18 +148,98 @@ impl AdapterGeneration for RpcAdapterGeneration {
         self.build_scoped_contributions(scope, None, Some(leases))
     }
 
+    fn set_generation_leases(&self, leases: &BTreeMap<String, CallLease>) {
+        *self
+            .generation_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = leases.clone();
+    }
+
     async fn dispatch_lifecycle(
         &self,
         event: LifecycleEvent,
         scope: AbiExecutionScope,
     ) -> Result<(), LoomError> {
+        self.dispatch_lifecycle_inner(event, scope, None).await
+    }
+
+    async fn dispatch_lifecycle_with_leases(
+        &self,
+        event: LifecycleEvent,
+        scope: AbiExecutionScope,
+        leases: &BTreeMap<String, CallLease>,
+    ) -> Result<(), LoomError> {
+        self.dispatch_lifecycle_inner(event, scope, Some(leases))
+            .await
+    }
+
+    async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError> {
+        self.dispatch_bus_inner(envelope, None).await
+    }
+
+    async fn dispatch_bus_with_leases(
+        &self,
+        envelope: BusEnvelope,
+        leases: &BTreeMap<String, CallLease>,
+    ) -> Result<(), LoomError> {
+        self.dispatch_bus_inner(envelope, Some(leases)).await
+    }
+
+    async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
+        let futures = self
+            .extensions
+            .iter()
+            .map(|ext| ext.transport.shutdown(grace));
+        let results = futures::future::join_all(futures).await;
+        for result in results {
+            result?;
+        }
+        Ok(())
+    }
+}
+
+impl RpcAdapterGeneration {
+    fn resolve_lease(
+        &self,
+        extension_id: &str,
+        explicit: Option<&BTreeMap<String, CallLease>>,
+    ) -> Option<CallLease> {
+        if let Some(map) = explicit {
+            return map.get(extension_id).cloned();
+        }
+        self.generation_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(extension_id)
+            .cloned()
+    }
+
+    async fn dispatch_lifecycle_inner(
+        &self,
+        event: LifecycleEvent,
+        scope: AbiExecutionScope,
+        leases: Option<&BTreeMap<String, CallLease>>,
+    ) -> Result<(), LoomError> {
         let mut first_error = None;
         for ext in &self.extensions {
-            ext.transport.set_active_scope(scope.clone());
-            let params = json!({
+            let call_id = format!(
+                "rpc-abi-lifecycle-{}-{}",
+                ext.extension_id,
+                self.next_notify_id.fetch_add(1, Ordering::Relaxed)
+            );
+            let _scope_guard = ext.transport.enter_call_scope(&call_id, &scope);
+            let lease = self.resolve_lease(&ext.extension_id, leases);
+            let mut params = json!({
+                "call_id": call_id,
                 "event": &event,
                 "scope": &scope,
             });
+            if let Some(lease) = lease
+                && let Some(map) = params.as_object_mut()
+                && let Ok(value) = serde_json::to_value(lease)
+            {
+                map.insert("call_lease".to_string(), value);
+            }
             if let Err(error) = ext.transport.notify("lifecycle/notify", params).await
                 && first_error.is_none()
             {
@@ -175,14 +258,23 @@ impl AdapterGeneration for RpcAdapterGeneration {
         }
     }
 
-    async fn dispatch_bus(&self, envelope: BusEnvelope) -> Result<(), LoomError> {
+    async fn dispatch_bus_inner(
+        &self,
+        envelope: BusEnvelope,
+        leases: Option<&BTreeMap<String, CallLease>>,
+    ) -> Result<(), LoomError> {
         let mut first_error = None;
         for ext in &self.extensions {
             if !matches_bus_topic(&ext.bus_topics, &envelope.topic) {
                 continue;
             }
-            ext.transport.set_active_scope(envelope.scope.clone());
-            let params = match serde_json::to_value(&envelope) {
+            let call_id = format!(
+                "rpc-abi-bus-{}-{}",
+                ext.extension_id,
+                self.next_notify_id.fetch_add(1, Ordering::Relaxed)
+            );
+            let _scope_guard = ext.transport.enter_call_scope(&call_id, &envelope.scope);
+            let mut params = match serde_json::to_value(&envelope) {
                 Ok(value) => value,
                 Err(error) => {
                     if first_error.is_none() {
@@ -194,6 +286,14 @@ impl AdapterGeneration for RpcAdapterGeneration {
                     continue;
                 }
             };
+            if let Some(map) = params.as_object_mut() {
+                map.insert("call_id".to_string(), Value::String(call_id));
+                if let Some(lease) = self.resolve_lease(&ext.extension_id, leases)
+                    && let Ok(value) = serde_json::to_value(lease)
+                {
+                    map.insert("call_lease".to_string(), value);
+                }
+            }
             if let Err(error) = ext.transport.notify("bus/deliver", params).await
                 && first_error.is_none()
             {
@@ -212,20 +312,6 @@ impl AdapterGeneration for RpcAdapterGeneration {
         }
     }
 
-    async fn shutdown(&self, grace: Duration) -> Result<(), LoomError> {
-        let futures = self
-            .extensions
-            .iter()
-            .map(|ext| ext.transport.shutdown(grace));
-        let results = futures::future::join_all(futures).await;
-        for result in results {
-            result?;
-        }
-        Ok(())
-    }
-}
-
-impl RpcAdapterGeneration {
     fn build_scoped_contributions(
         &self,
         scope: AbiExecutionScope,
@@ -347,8 +433,14 @@ impl RpcRuntimeAdapter {
         self
     }
 
-    fn effective_scope(&self, spec: &ExtensionLoadSpec) -> AbiExecutionScope {
-        let mut scope = self.default_scope.clone();
+    fn effective_scope(
+        &self,
+        spec: &ExtensionLoadSpec,
+        load_scope: Option<&AbiExecutionScope>,
+    ) -> AbiExecutionScope {
+        let mut scope = load_scope
+            .cloned()
+            .unwrap_or_else(|| self.default_scope.clone());
         if scope.workspace.is_none() {
             scope.workspace = self.workspace.clone().or_else(|| spec.root_dir.clone());
         }
@@ -370,16 +462,19 @@ impl RpcRuntimeAdapter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn initialize_one(
         &self,
         generation: u64,
         spec: &ExtensionLoadSpec,
         host_capabilities: &BTreeSet<String>,
         router: Arc<dyn HostServiceRouter>,
+        load_scope: Option<&AbiExecutionScope>,
+        setup_lease: Option<CallLease>,
         preview: bool,
     ) -> Result<LoadedRpcExtension, LoomError> {
         let (launch, granted) = validate_and_negotiate(spec, host_capabilities)?;
-        let scope = self.effective_scope(spec);
+        let scope = self.effective_scope(spec, load_scope);
         let workspace = self.workspace_string(spec, &launch);
         let transport = RpcAsyncTransport::spawn(
             spec.id.clone(),
@@ -391,6 +486,8 @@ impl RpcRuntimeAdapter {
         )?;
 
         let init_result = async {
+            let init_call_id = format!("rpc-abi-init-{}-{generation}", spec.id);
+            let _scope_guard = transport.enter_call_scope(&init_call_id, &scope);
             let init_params = AbiInitializeParams {
                 protocol_version: crate::protocol::RPC_PROTOCOL_VERSION,
                 api_version: ABI_API_VERSION,
@@ -400,6 +497,7 @@ impl RpcRuntimeAdapter {
                 config: spec.config.clone(),
                 workspace,
                 scope: scope.clone(),
+                call_lease: setup_lease,
                 preview,
             };
             let params_value = serde_json::to_value(&init_params).map_err(|error| {
@@ -414,7 +512,7 @@ impl RpcRuntimeAdapter {
                     params_value,
                     transport.startup_timeout(),
                     None,
-                    None,
+                    Some(&init_call_id),
                 )
                 .await?;
             let parsed: AbiInitializeResult =
@@ -680,7 +778,15 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
         let deny_router: Arc<dyn HostServiceRouter> = Arc::new(PreviewDenyRouter);
         for spec in specs {
             match self
-                .initialize_one(0, spec, host_capabilities, Arc::clone(&deny_router), true)
+                .initialize_one(
+                    0,
+                    spec,
+                    host_capabilities,
+                    Arc::clone(&deny_router),
+                    None,
+                    None,
+                    true,
+                )
                 .await
             {
                 Ok(loaded) => {
@@ -709,16 +815,73 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
         host_capabilities: &BTreeSet<String>,
         router: Arc<dyn HostServiceRouter>,
     ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        self.load_generation_inner(generation, specs, host_capabilities, router, None, None)
+            .await
+    }
+
+    async fn load_generation_with_scope(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        scope: &AbiExecutionScope,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        self.load_generation_inner(
+            generation,
+            specs,
+            host_capabilities,
+            router,
+            Some(scope),
+            None,
+        )
+        .await
+    }
+
+    async fn load_generation_with_leases(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        scope: &AbiExecutionScope,
+        leases: &BTreeMap<String, CallLease>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
+        self.load_generation_inner(
+            generation,
+            specs,
+            host_capabilities,
+            router,
+            Some(scope),
+            Some(leases),
+        )
+        .await
+    }
+}
+
+impl RpcRuntimeAdapter {
+    async fn load_generation_inner(
+        &self,
+        generation: u64,
+        specs: &[ExtensionLoadSpec],
+        host_capabilities: &BTreeSet<String>,
+        router: Arc<dyn HostServiceRouter>,
+        load_scope: Option<&AbiExecutionScope>,
+        setup_leases: Option<&BTreeMap<String, CallLease>>,
+    ) -> Result<Box<dyn AdapterGeneration>, LoomError> {
         let mut contributions = ExtensionContributionSet::new();
         let mut load_errors = Vec::new();
         let mut extensions = Vec::new();
         for spec in specs {
+            let setup_lease = setup_leases.and_then(|map| map.get(&spec.id).cloned());
             match self
                 .initialize_one(
                     generation,
                     spec,
                     host_capabilities,
                     Arc::clone(&router),
+                    load_scope,
+                    setup_lease,
                     false,
                 )
                 .await
@@ -741,6 +904,8 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
             contributions,
             load_errors,
             extensions,
+            generation_leases: Mutex::new(BTreeMap::new()),
+            next_notify_id: AtomicU64::new(1),
         }))
     }
 }

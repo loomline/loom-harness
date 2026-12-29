@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, Weak};
 use loom_artifacts::{OutputBudgetConfig, OutputBudgetMiddleware};
 use loom_compaction::CompactionMiddleware;
 use loom_core::{
-    Agent, LoomError, Middleware, ModelProvider, PermissionDecision, PermissionPolicy,
-    PermissionRequest, RetryMiddleware, SystemPrompt, Tool, ToolDefinition, ToolGroup, ToolOrigin,
+    Agent, LoomError, Middleware, ModelProvider, PermissionPolicy, RetryMiddleware, SystemPrompt,
+    Tool, ToolGroup, ToolOrigin,
 };
 use loom_ext::abi::AbiExecutionScope;
 use loom_policy::PolicyEngine;
@@ -24,90 +24,20 @@ use crate::context_files::load_context_files;
 #[cfg(feature = "mcp")]
 use crate::mcp::McpManager;
 use crate::middleware::{MiddlewareLayer, MiddlewareSlot, order_middlewares};
-use crate::permission::PermissionOverlay;
 use crate::prompt::{PromptParts, build_prompt};
 use crate::provider::ProviderBuildRequest;
 use crate::services::SessionServices;
 use crate::tools::{ContextReadTool, ContextSearchTool, ToolOverlayPolicy, overlay_tools};
 
 use super::RuntimeSession;
+pub(crate) use super::build_policy::{
+    HostToolPolicy, RuntimePermissionPolicy, collect_custom_permission_modes,
+    is_allowed_permission_mode, tool_names_from_definitions,
+};
 use super::capture::{ModelRequestCaptureMiddleware, SystemPromptCaptureMiddleware};
 use super::compaction::RuntimeCompactionHandler;
 use super::hooks::{PromptContext, RuntimeHooks};
 use super::seams::RebuildView;
-
-/// Base policy plus optional host overlay.
-pub(crate) struct RuntimePermissionPolicy {
-    base: PolicyEngine,
-    overlay: Option<Arc<dyn PermissionOverlay>>,
-}
-
-impl RuntimePermissionPolicy {
-    pub(crate) fn new(base: PolicyEngine, overlay: Option<Arc<dyn PermissionOverlay>>) -> Self {
-        Self { base, overlay }
-    }
-}
-
-impl PermissionPolicy for RuntimePermissionPolicy {
-    fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
-        let base = self.base.evaluate(request);
-        let has_rule = self.base.has_matching_rule(request);
-        match &self.overlay {
-            Some(overlay) => overlay.overlay(request, base, has_rule),
-            None => base,
-        }
-    }
-}
-
-struct HostToolPolicy<'a> {
-    inner: &'a dyn ToolOverlayPolicy,
-    config: &'a RuntimeConfig,
-}
-
-impl ToolOverlayPolicy for HostToolPolicy<'_> {
-    fn allow_external(&self, name: &str, origin: &ToolOrigin) -> bool {
-        self.inner.allow_external(name, origin)
-    }
-
-    fn allow_replace_base(&self, name: &str, origin: &ToolOrigin) -> bool {
-        self.inner.allow_replace_base(name, origin)
-    }
-
-    fn is_disabled(&self, name: &str) -> bool {
-        self.config.is_tool_disabled(name) || self.inner.is_disabled(name)
-    }
-}
-
-pub(crate) fn tool_names_from_definitions(definitions: &[ToolDefinition]) -> Vec<String> {
-    definitions
-        .iter()
-        .map(|definition| definition.name.clone())
-        .collect()
-}
-
-pub(crate) fn collect_custom_permission_modes(
-    services: &SessionServices,
-    hooks: &RuntimeHooks,
-) -> Vec<String> {
-    let mut modes = Vec::new();
-    for mode in services
-        .custom_permission_modes()
-        .iter()
-        .chain(hooks.custom_permission_modes.iter())
-    {
-        let trimmed = mode.trim();
-        if !trimmed.is_empty() && !modes.iter().any(|existing: &String| existing == trimmed) {
-            modes.push(trimmed.to_string());
-        }
-    }
-    modes
-}
-
-pub(crate) fn is_allowed_permission_mode(mode: &str, custom_modes: &[String]) -> bool {
-    let trimmed = mode.trim();
-    loom_core::PermissionMode::BUILTIN_MODES.contains(&trimmed)
-        || custom_modes.iter().any(|custom| custom.trim() == trimmed)
-}
 
 pub(crate) fn session_scope(
     session_id: &str,
@@ -238,6 +168,8 @@ pub(crate) struct PreparedAgentRebuild {
     hook_summary_reader: crate::context::projector::HookSummaryReader,
     mw_report_reader: crate::context::projector::MiddlewareReportReader,
     middlewares: Vec<Arc<dyn Middleware>>,
+    #[cfg(feature = "extensions")]
+    live_scoped_contributions: Option<loom_ext_host::ScopedContributions>,
     agent: Agent,
 }
 
@@ -512,7 +444,7 @@ impl RuntimeSession {
         #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
         let mut external_tools: Vec<(Arc<dyn Tool>, ToolOrigin)> = Vec::new();
         #[cfg(feature = "extensions")]
-        let owned_live_contributions;
+        let mut live_scoped_contributions: Option<loom_ext_host::ScopedContributions> = None;
         #[cfg(feature = "extensions")]
         let owned_live_grants;
         #[cfg(feature = "extensions")]
@@ -523,9 +455,15 @@ impl RuntimeSession {
             Some(contributions) => (Some(contributions), overrides.candidate_effective_grants),
             None => match &self.composite_host {
                 Some(composite) => {
-                    owned_live_contributions = composite.scoped_contributions(self.main_scope());
+                    live_scoped_contributions =
+                        Some(composite.scoped_contributions_guarded(self.main_scope()));
                     owned_live_grants = composite.effective_grants();
-                    (Some(&owned_live_contributions), Some(&owned_live_grants))
+                    (
+                        live_scoped_contributions
+                            .as_ref()
+                            .map(loom_ext_host::ScopedContributions::contributions),
+                        Some(&owned_live_grants),
+                    )
                 }
                 None => (None, None),
             },
@@ -924,6 +862,8 @@ impl RuntimeSession {
             hook_summary_reader,
             mw_report_reader,
             middlewares,
+            #[cfg(feature = "extensions")]
+            live_scoped_contributions,
             agent,
         })
     }
@@ -1009,6 +949,10 @@ impl RuntimeSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = weak_middlewares_from(&prepared.middlewares);
         self.middlewares = prepared.middlewares;
+        #[cfg(feature = "extensions")]
+        {
+            self.live_scoped_contributions = prepared.live_scoped_contributions;
+        }
         self.agent = prepared.agent;
         self.sync_after_rebuild();
         #[cfg(feature = "extensions")]

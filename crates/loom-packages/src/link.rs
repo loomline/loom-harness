@@ -50,7 +50,13 @@ pub fn verify_and_intersect_capabilities(
         )
         .with_details(serde_json::json!({ "added_capabilities": unconsented })));
     }
-    Ok(manifest.requires.iter().cloned().collect())
+    let mut granted: BTreeSet<String> = manifest.requires.iter().cloned().collect();
+    for opt in &manifest.optional_requires {
+        if locked.contains(opt.as_str()) {
+            granted.insert(opt.clone());
+        }
+    }
+    Ok(granted)
 }
 
 /// Options for [`PackageManager::link_local`].

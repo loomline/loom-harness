@@ -163,6 +163,8 @@ pub struct AbiInitializeParams {
     pub config: Value,
     pub workspace: String,
     pub scope: AbiExecutionScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_lease: Option<CallLease>,
     #[serde(default)]
     pub preview: bool,
 }

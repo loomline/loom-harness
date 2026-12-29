@@ -238,7 +238,15 @@ pub(crate) fn validate_package_with_options(
     }
     validate_config_schema_file(root, &manifest)?;
     validate_declared_resources_with_options(root, &manifest, options.check_skills)?;
-    let grant = CapabilityGrant::from_abi_manifest(&manifest, host)?;
+    let _ = CapabilityGrant::from_abi_manifest(&manifest, host)?;
+    let mut effective_tokens: Vec<&str> = manifest.requires.iter().map(String::as_str).collect();
+    for cap in &manifest.optional_requires {
+        loom_ext::abi::validate_capability_token(cap)?;
+        if host.supports(cap) {
+            effective_tokens.push(cap.as_str());
+        }
+    }
+    let grant = CapabilityGrant::from_requirements(effective_tokens, host)?;
     Ok(ValidatedPackage { manifest, grant })
 }
 

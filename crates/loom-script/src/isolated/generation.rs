@@ -194,18 +194,16 @@ impl LuaAdapterGeneration {
                         payload,
                         scope.clone(),
                         lease.clone(),
-                        CancellationToken::new(),
+                        entry.vm.child_cancel(),
                     )
                     .await
                 {
                     Ok(reply) if kind == IsolatedLifecycleKind::AgentSettled => {
                         if let Err(err) = forward_settled_continue(
                             entry,
-                            &self.vms,
                             self.generation,
                             &scope,
                             lease.clone(),
-                            leases,
                             reply,
                         )
                         .await
@@ -251,7 +249,7 @@ impl LuaAdapterGeneration {
                         payload.clone(),
                         envelope.scope.clone(),
                         lease.clone(),
-                        CancellationToken::new(),
+                        entry.vm.child_cancel(),
                     )
                     .await
                 {
@@ -265,11 +263,9 @@ impl LuaAdapterGeneration {
 
 async fn forward_settled_continue(
     entry: &LoadedVmHandlers,
-    all_vms: &[LoadedVmHandlers],
     generation: u64,
     scope: &AbiExecutionScope,
     entry_lease: Option<CallLease>,
-    all_leases: Option<&BTreeMap<String, CallLease>>,
     reply: LuaReply,
 ) -> Result<(), String> {
     if reply.is_pass() {
@@ -308,9 +304,9 @@ async fn forward_settled_continue(
         .to_string();
     if key.is_empty() {
         emit_settled_refusal(
-            all_vms,
+            entry,
             scope,
-            all_leases,
+            entry_lease,
             "",
             loom_ext::abi::InputRefusal::Terminal(loom_ext::abi::TerminalRefusal::InvalidInput),
         );
@@ -333,15 +329,15 @@ async fn forward_settled_continue(
         service: SERVICE_INPUT_ADMISSION.to_string(),
         method: "request_input".to_string(),
         params: params_value,
-        lease: entry_lease,
+        lease: entry_lease.clone(),
     };
     match router.invoke(call).await {
         Ok(_) => Ok(()),
         Err(ServiceError::CapabilityDenied { .. }) => {
             emit_settled_refusal(
-                all_vms,
+                entry,
                 scope,
-                all_leases,
+                entry_lease,
                 &key,
                 loom_ext::abi::InputRefusal::Terminal(
                     loom_ext::abi::TerminalRefusal::CapabilityDenied,
@@ -354,9 +350,9 @@ async fn forward_settled_continue(
 }
 
 fn emit_settled_refusal(
-    all_vms: &[LoadedVmHandlers],
+    entry: &LoadedVmHandlers,
     scope: &AbiExecutionScope,
-    leases: Option<&BTreeMap<String, CallLease>>,
+    lease: Option<CallLease>,
     request_id: &str,
     refusal: loom_ext::abi::InputRefusal,
 ) {
@@ -366,26 +362,23 @@ fn emit_settled_refusal(
         detail: None,
     };
     let (_, base_payload) = lifecycle_to_payload(&event);
-    for vm_entry in all_vms {
-        let lease = leases.and_then(|map| map.get(&vm_entry.extension_id).cloned());
-        for (kind, event_name, key) in &vm_entry.lifecycle {
-            if *kind != IsolatedLifecycleKind::ExtensionInputResult {
-                continue;
-            }
-            let mut payload = base_payload.clone();
-            if let JsonValue::Object(map) = &mut payload {
-                map.insert("type".to_string(), json!(event_name));
-                apply_scope_payload(map, scope);
-            }
-            if let Err(error) =
-                vm_entry
-                    .vm
-                    .enqueue_invoke(key.clone(), payload, scope.clone(), lease.clone())
-            {
-                vm_entry
-                    .vm
-                    .record_error(format!("lifecycle:{event_name}: {error}"));
-            }
+    for (kind, event_name, key) in &entry.lifecycle {
+        if *kind != IsolatedLifecycleKind::ExtensionInputResult {
+            continue;
+        }
+        let mut payload = base_payload.clone();
+        if let JsonValue::Object(map) = &mut payload {
+            map.insert("type".to_string(), json!(event_name));
+            apply_scope_payload(map, scope);
+        }
+        if let Err(error) =
+            entry
+                .vm
+                .enqueue_invoke(key.clone(), payload, scope.clone(), lease.clone())
+        {
+            entry
+                .vm
+                .record_error(format!("lifecycle:{event_name}: {error}"));
         }
     }
 }

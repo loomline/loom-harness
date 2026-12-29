@@ -163,6 +163,21 @@ pub struct ScopedJobService {
     generation_check: Arc<RwLock<Option<ActiveGenerationCheck>>>,
     idle_notify: Arc<RwLock<Option<Arc<Notify>>>>,
     runtime_handle: RwLock<Option<tokio::runtime::Handle>>,
+    fallback_runtime: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
+}
+
+impl Drop for ScopedJobService {
+    fn drop(&mut self) {
+        if let Some(rt) = self
+            .fallback_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            // Non-blocking teardown so dropping inside a Tokio runtime never panics.
+            rt.shutdown_background();
+        }
+    }
 }
 
 impl ScopedJobService {
@@ -179,7 +194,27 @@ impl ScopedJobService {
             generation_check: Arc::new(RwLock::new(None)),
             idle_notify: Arc::new(RwLock::new(None)),
             runtime_handle: RwLock::new(None),
+            fallback_runtime: std::sync::Mutex::new(None),
         }
+    }
+
+    fn fallback_handle(&self) -> Result<tokio::runtime::Handle, ServiceError> {
+        let mut guard = self
+            .fallback_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = guard.as_ref() {
+            return Ok(rt.handle().clone());
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("loom-ext-job")
+            .enable_all()
+            .build()
+            .map_err(|err| ServiceError::Internal(format!("failed to start job runtime: {err}")))?;
+        let handle = rt.handle().clone();
+        *guard = Some(rt);
+        Ok(handle)
     }
 
     pub fn with_runtime_handle(self, handle: tokio::runtime::Handle) -> Self {
@@ -627,22 +662,24 @@ impl JobService for ScopedJobService {
                 }
             };
             // Always spawn onto the host's captured runtime handle when set;
-            // calling `tokio::spawn` directly inside synchronous Lua bridge
-            // helpers (e.g. `block_on_context`) attaches the job to an
-            // ephemeral current-thread runtime that drops before the job runs.
-            if let Some(handle) = runtime_handle {
-                handle.spawn(job_future);
-            } else {
-                let _ = std::thread::Builder::new()
-                    .name("loom-ext-job".to_string())
-                    .spawn(move || {
-                        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                        {
-                            rt.block_on(job_future);
-                        }
-                    });
+            // otherwise reuse this service's single lazy worker runtime instead
+            // of spawning an unbounded OS thread per job.
+            let target_handle = match runtime_handle {
+                Some(handle) => Ok(handle),
+                None => self.fallback_handle(),
+            };
+            match target_handle {
+                Ok(handle) => {
+                    handle.spawn(job_future);
+                }
+                Err(err) => {
+                    self.entries
+                        .write()
+                        .expect("job entries lock poisoned")
+                        .remove(&key);
+                    self.notify_idle();
+                    return Err(err);
+                }
             }
         }
 

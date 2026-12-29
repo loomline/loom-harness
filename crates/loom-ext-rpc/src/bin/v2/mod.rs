@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+mod hardening;
 mod parity;
 mod resources;
 
@@ -156,6 +157,9 @@ fn spawn_grandchild_inheriting_stdio(pid_file: Option<&PathBuf>) -> Option<u32> 
 }
 
 fn v2_init_result(init_mode: &str) -> Value {
+    if let Some(result) = hardening::hardening_init_result(init_mode) {
+        return result;
+    }
     if let Some(result) = parity::parity_init_result(init_mode) {
         return result;
     }
@@ -416,7 +420,7 @@ pub(crate) fn run(args: &[String]) {
         let params = obj.get("params").cloned().unwrap_or(Value::Null);
         match id {
             Some(id) => handle_request(Arc::clone(&shared), &config, id, method, params),
-            None => handle_notification(&shared, method, params),
+            None => handle_notification(&shared, &config.init_mode, method, params),
         }
     }
     if config.ignore_shutdown {
@@ -449,12 +453,17 @@ fn handle_request(
                     }
                 }
                 _ => {
-                    let result = v2_init_result(&config.init_mode);
-                    shared.respond_result(&id, result);
+                    if !hardening::handle_initialize(&shared, &config.init_mode, &id, &params) {
+                        let result = v2_init_result(&config.init_mode);
+                        shared.respond_result(&id, result);
+                    }
                 }
             }
         }
         "tool/call" => {
+            if hardening::handle_tool_call(&shared, &id, &params) {
+                return;
+            }
             let tool_mode = config.tool_mode.clone();
             thread::spawn(move || handle_tool_call(shared, &tool_mode, id, params));
         }
@@ -492,21 +501,28 @@ fn handle_request(
             shared.respond_result(&id, json!({ "items": items }));
         }
         "hook/call" => {
-            if !resources::handle_resource_discovery_hook(&shared, id.clone(), params.clone())
+            if !hardening::handle_hook_call(&shared, &id, &params)
+                && !resources::handle_resource_discovery_hook(&shared, id.clone(), params.clone())
                 && !parity::handle_parity_hook(&shared, id.clone(), params.clone())
             {
                 handle_hook_call(&shared, &id, params);
             }
         }
         "middleware/model_call" => {
-            if !parity::handle_model_middleware_parity(&shared, id.clone(), &params) {
+            if !hardening::handle_middleware_model_call(&shared, &id, &params)
+                && !parity::handle_model_middleware_parity(&shared, id.clone(), &params)
+            {
                 handle_middleware(&shared, &id, params);
             }
         }
         "middleware/tool_call" => parity::handle_tool_middleware(&shared, id, params),
         "middleware/compaction" => parity::handle_compaction_middleware(&shared, id, params),
         "middleware/system_prompt" => parity::handle_system_prompt_middleware(&shared, id, params),
-        "provider/stream" => parity::handle_provider_stream(&shared, id, params),
+        "provider/stream" => {
+            if !hardening::handle_provider_stream(&shared, &id, &params) {
+                parity::handle_provider_stream(&shared, id, params);
+            }
+        }
         "session_mutation/before" => parity::handle_session_mutation(&shared, id, params),
         "compaction/run" => parity::handle_compaction_run(&shared, id, params),
         "rpc/call" => {
@@ -926,7 +942,7 @@ fn handle_middleware(shared: &V2Shared, id: &Value, params: Value) {
     shared.respond_result(id, result);
 }
 
-fn handle_notification(shared: &V2Shared, method: &str, params: Value) {
+fn handle_notification(shared: &Arc<V2Shared>, init_mode: &str, method: &str, params: Value) {
     match method {
         "$/cancel" => {
             if let Some(call_id) = params.get("call_id").and_then(Value::as_str) {
@@ -952,14 +968,16 @@ fn handle_notification(shared: &V2Shared, method: &str, params: Value) {
                 .lifecycle
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(params);
+                .push(params.clone());
+            let _ = hardening::handle_notification(shared, init_mode, method, &params);
         }
         "bus/deliver" => {
             shared
                 .bus
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(params);
+                .push(params.clone());
+            let _ = hardening::handle_notification(shared, init_mode, method, &params);
         }
         "shutdown" => {
             shared.shutdown_seen.store(true, Ordering::SeqCst);

@@ -461,7 +461,7 @@ impl Middleware for IsolatedMiddleware {
             .call(
                 point,
                 json!({ "messages": serialized }),
-                CancellationToken::new(),
+                self.vm.child_cancel(),
             )
             .await?;
         match reply {
@@ -504,7 +504,7 @@ impl Middleware for IsolatedMiddleware {
             .call(
                 point,
                 json!({ "sections": sections, "prompt": prompt.render() }),
-                CancellationToken::new(),
+                self.vm.child_cancel(),
             )
             .await?;
         match reply {

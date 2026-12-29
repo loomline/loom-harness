@@ -293,14 +293,30 @@ async fn rejects_api_version_entry_sha_and_missing_host_capability() {
             .contains("missing requirement: tool:custom")
     );
 
-    // A host that advertises the capability accepts the same package.
+    // A host that advertises the non-standard capability requires explicit
+    // consent on first install and accepts the package once consented.
     let host = HostCapabilities::new().with_tools(["custom"]);
     let manager = PackageManager::new(test_config(temp.path()).with_host_capabilities(host));
-    let locked = manager
+    let consent_err = manager
         .install(
             PackageScope::User,
             &local_spec(&needs_cap),
             &InstallOptions::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            consent_err,
+            loom_packages::PackageError::ConsentRequired { ref added } if added == &vec!["tool:custom".to_string()]
+        ),
+        "expected ConsentRequired for tool:custom, got {consent_err:?}"
+    );
+    let locked = manager
+        .install(
+            PackageScope::User,
+            &local_spec(&needs_cap),
+            &InstallOptions::new().approve_added_capabilities(["tool:custom"]),
         )
         .await
         .unwrap();

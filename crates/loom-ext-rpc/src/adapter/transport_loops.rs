@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::Ordering;
 
-use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
+use loom_core::{ErrorKind, ErrorPhase, LoomError, ModelEvent};
 use loom_ext::abi::{ServiceCall, ServiceError};
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -81,10 +81,50 @@ impl TransportInner {
         Ok(())
     }
 
+    fn handle_provider_stream_event(&self, params: Value) -> Result<(), RpcErrorObject> {
+        let call_id = params
+            .get("call_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                RpcErrorObject::invalid_params(
+                    "provider/stream_event requires non-empty string `call_id`",
+                )
+            })?;
+        let raw_event = params.get("event").ok_or_else(|| {
+            RpcErrorObject::invalid_params("provider/stream_event requires `event`")
+        })?;
+        let entry = self
+            .lock_state()
+            .provider_streams
+            .get(call_id)
+            .map(|(_, sender, emitted)| (sender.clone(), Arc::clone(emitted)));
+        let Some((sender, emitted)) = entry else {
+            return Ok(());
+        };
+        match serde_json::from_value::<ModelEvent>(raw_event.clone()) {
+            Ok(event) => {
+                emitted.fetch_add(1, Ordering::AcqRel);
+                let _ = sender.unbounded_send(event);
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!("invalid provider/stream_event payload: {error}");
+                emitted.fetch_add(1, Ordering::AcqRel);
+                let _ =
+                    sender.unbounded_send(ModelEvent::Error(LoomError::provider(message.clone())));
+                Err(RpcErrorObject::invalid_params(message))
+            }
+        }
+    }
+
     async fn dispatch_incoming_request(self: Arc<Self>, id: Value, method: String, params: Value) {
         let outcome = match method.as_str() {
             "service/invoke" => self.handle_service_invoke(params).await,
             "tool/progress" | "progress" => self.handle_progress(params).map(|()| Value::Null),
+            "provider/stream_event" => self
+                .handle_provider_stream_event(params)
+                .map(|()| Value::Null),
             "log" | "notify" => {
                 tracing::debug!(
                     target: "loom_ext_rpc",
@@ -130,6 +170,7 @@ impl TransportInner {
             );
         }
         let scope = self.resolve_service_scope(parsed.call_id.as_deref());
+        let cancel = self.resolve_service_cancel(parsed.call_id.as_deref());
         let mut service_params = parsed.params;
         if parsed.service == loom_ext::abi::SERVICE_NESTED_TOOL
             && matches!(parsed.method.as_str(), "execute" | "execute_tool")
@@ -141,7 +182,7 @@ impl TransportInner {
             extension_id: self.extension_id.clone(),
             generation: self.generation,
             scope,
-            cancel: CancellationToken::new(),
+            cancel,
             service: parsed.service,
             method: parsed.method,
             params: service_params,
@@ -272,6 +313,16 @@ pub(super) async fn reader_loop(
                                     extension = %inner.extension_id,
                                     error = %error.message,
                                     "ignoring malformed progress notification"
+                                );
+                            }
+                        }
+                        "provider/stream_event" => {
+                            if let Err(error) = inner.handle_provider_stream_event(params) {
+                                tracing::debug!(
+                                    target: "loom_ext_rpc",
+                                    extension = %inner.extension_id,
+                                    error = %error.message,
+                                    "ignoring malformed provider/stream_event notification"
                                 );
                             }
                         }

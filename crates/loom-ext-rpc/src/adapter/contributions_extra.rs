@@ -1,7 +1,8 @@
 //! RPC-backed `ModelProvider`, `AbiSessionMutationHandler`, and
 //! `AbiCompactionHandler` contribution adapters.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -78,8 +79,15 @@ impl ModelProvider for RpcAbiProvider {
         );
         let cancel = request.attempt.cancel.clone();
         let req_json = serialize_model_request(&request);
-        let fut = async move {
+        let (tx, rx) = futures::channel::mpsc::unbounded::<ModelEvent>();
+        let emitted = Arc::new(AtomicUsize::new(0));
+        let request_fut = async move {
             let _scope_guard = transport.enter_call_scope(&call_id, &scope);
+            let _stream_guard = transport.register_provider_stream(
+                call_id.clone(),
+                tx.clone(),
+                Arc::clone(&emitted),
+            );
             let params = json!({
                 "call_id": call_id,
                 "provider": name,
@@ -98,13 +106,36 @@ impl ModelProvider for RpcAbiProvider {
                 .await
             {
                 Ok(value) => value,
-                Err(error) => return vec![ModelEvent::Error(error)],
+                Err(error) => {
+                    let _ = tx.unbounded_send(ModelEvent::Error(error));
+                    return;
+                }
             };
-            parse_provider_response(&name, response)
+            let saw_incremental = emitted.load(Ordering::Acquire) > 0;
+            if saw_incremental && is_empty_stream_ack(&response) {
+                return;
+            }
+            for event in parse_provider_response(&name, response) {
+                let _ = tx.unbounded_send(event);
+            }
         };
-        futures::stream::once(fut)
-            .flat_map(futures::stream::iter)
-            .boxed()
+        let request_stream = futures::stream::once(request_fut).filter_map(|()| async { None });
+        futures::stream::select(rx, request_stream).boxed()
+    }
+}
+
+fn is_empty_stream_ack(response: &Value) -> bool {
+    match response {
+        Value::Null => true,
+        Value::Object(map) if map.is_empty() => true,
+        Value::Object(map) => {
+            if let Some(Value::Array(events)) = map.get("events") {
+                return events.is_empty();
+            }
+            map.get("done").and_then(Value::as_bool) == Some(true)
+                || map.get("streamed").and_then(Value::as_bool) == Some(true)
+        }
+        _ => false,
     }
 }
 

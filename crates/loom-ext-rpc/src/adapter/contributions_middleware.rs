@@ -123,127 +123,81 @@ impl Middleware for RpcAbiMiddleware {
         };
 
         // Shared serde `ModelCallDecision` wire format.
-        if let Some(action) = response.get("action").and_then(Value::as_str)
-            && matches!(action, "proceed" | "accept" | "replace" | "short_circuit")
-        {
-            return handle_shared_model_decision(&self.id, response, request, next).await;
-        }
-        if response.get("action").and_then(Value::as_str) == Some("error")
-            && response.get("error").is_some()
-        {
-            return handle_shared_model_decision(&self.id, response, request, next).await;
-        }
-
-        let parsed: MiddlewareModelCallResponse = match serde_json::from_value(response) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                return single_error_stream(
-                    LoomError::new(
-                        ErrorKind::Upstream,
-                        format!("invalid middleware `{}` response: {error}", self.id),
-                    )
-                    .with_phase(ErrorPhase::Protocol),
-                );
+        let is_shared_decision =
+            response
+                .get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|action| {
+                    matches!(action, "proceed" | "accept" | "replace" | "short_circuit")
+                        || (action == "error" && response.get("error").is_some())
+                });
+        let (wrap_response, request) = if is_shared_decision {
+            let wrap = response
+                .get("wrap_response")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match parse_shared_model_decision(&self.id, response, request) {
+                Ok(SharedModelOutcome::Proceed(req)) => (wrap, *req),
+                Ok(SharedModelOutcome::Stream(stream)) => return stream,
+                Err(stream) => return stream,
             }
-        };
-        match parsed.action.as_str() {
-            "" | "continue" => {}
-            "rewrite" => {
-                if let Some(patch) = parsed.request
-                    && let Err(error) = apply_legacy_request_patch(&mut request, &patch)
-                {
-                    return single_error_stream(error);
+        } else {
+            let parsed: MiddlewareModelCallResponse = match serde_json::from_value(response) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return single_error_stream(
+                        LoomError::new(
+                            ErrorKind::Upstream,
+                            format!("invalid middleware `{}` response: {error}", self.id),
+                        )
+                        .with_phase(ErrorPhase::Protocol),
+                    );
+                }
+            };
+            match parsed.action.as_str() {
+                "" | "continue" => {}
+                "rewrite" => {
+                    if let Some(patch) = parsed.request
+                        && let Err(error) = apply_legacy_request_patch(&mut request, &patch)
+                    {
+                        return single_error_stream(error);
+                    }
+                }
+                "error" => {
+                    let reason = parsed
+                        .reason
+                        .unwrap_or_else(|| format!("middleware `{}` rejected request", self.id));
+                    return single_error_stream(
+                        LoomError::new(ErrorKind::Permission, reason).with_phase(ErrorPhase::Hook),
+                    );
+                }
+                other => {
+                    return single_error_stream(
+                        LoomError::new(
+                            ErrorKind::Upstream,
+                            format!("middleware `{}` returned unknown action `{other}`", self.id),
+                        )
+                        .with_phase(ErrorPhase::Protocol),
+                    );
                 }
             }
-            "error" => {
-                let reason = parsed
-                    .reason
-                    .unwrap_or_else(|| format!("middleware `{}` rejected request", self.id));
-                return single_error_stream(
-                    LoomError::new(ErrorKind::Permission, reason).with_phase(ErrorPhase::Hook),
-                );
-            }
-            other => {
-                return single_error_stream(
-                    LoomError::new(
-                        ErrorKind::Upstream,
-                        format!("middleware `{}` returned unknown action `{other}`", self.id),
-                    )
-                    .with_phase(ErrorPhase::Protocol),
-                );
-            }
-        }
+            (parsed.wrap_response, request)
+        };
 
-        let wrap_response = parsed.wrap_response;
         let cancel = request.attempt.cancel.clone();
         let downstream = next(request).await;
         if !wrap_response {
             return downstream;
         }
-        let transport = self.transport.clone();
-        let id = self.id.clone();
-        let bound_lease = self.bound_lease.clone();
-        let resp_call_id = format!("{call_id}-resp");
-        let mapped = downstream.then(move |event| {
-            let transport = transport.clone();
-            let id = id.clone();
-            let scope = scope.clone();
-            let bound_lease = bound_lease.clone();
-            let cancel = cancel.clone();
-            let resp_call_id = resp_call_id.clone();
-            async move {
-                let ModelEvent::Message(message) = event else {
-                    return event;
-                };
-                let _scope_guard = transport.enter_call_scope(&resp_call_id, &scope);
-                let timeout = transport.request_timeout();
-                let params = MiddlewareModelCallParams {
-                    call_id: resp_call_id.clone(),
-                    middleware_id: id.clone(),
-                    phase: "response".to_string(),
-                    request: None,
-                    message: serde_json::to_value(&message).ok(),
-                    timeout_ms: Some(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
-                    call_lease: bound_lease,
-                    execution: None,
-                    scope,
-                };
-                let Ok(params) = serde_json::to_value(params) else {
-                    return ModelEvent::Message(message);
-                };
-                match transport
-                    .request(
-                        "middleware/model_call",
-                        params,
-                        timeout,
-                        Some(&cancel),
-                        Some(&resp_call_id),
-                    )
-                    .await
-                {
-                    Ok(value) => {
-                        if let Some(raw) = value.get("message").filter(|v| !v.is_null()) {
-                            match serde_json::from_value::<Message>(raw.clone()) {
-                                Ok(updated) => ModelEvent::Message(updated),
-                                Err(error) => ModelEvent::Error(
-                                    LoomError::new(
-                                        ErrorKind::Upstream,
-                                        format!(
-                                            "invalid middleware `{id}` response message: {error}"
-                                        ),
-                                    )
-                                    .with_phase(ErrorPhase::Protocol),
-                                ),
-                            }
-                        } else {
-                            ModelEvent::Message(message)
-                        }
-                    }
-                    Err(error) => ModelEvent::Error(error),
-                }
-            }
-        });
-        Box::pin(mapped)
+        wrap_model_response_stream(
+            downstream,
+            self.transport.clone(),
+            self.id.clone(),
+            scope,
+            self.bound_lease.clone(),
+            cancel,
+            format!("{call_id}-resp"),
+        )
     }
 
     async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
@@ -516,22 +470,26 @@ impl Middleware for RpcAbiMiddleware {
     }
 }
 
-async fn handle_shared_model_decision(
+enum SharedModelOutcome {
+    Proceed(Box<ModelRequest>),
+    Stream(ModelStream),
+}
+
+fn parse_shared_model_decision(
     id: &str,
     response: Value,
     mut request: ModelRequest,
-    next: ModelCallNext,
-) -> ModelStream {
+) -> Result<SharedModelOutcome, ModelStream> {
     let decision: ModelCallDecision = match serde_json::from_value(response) {
         Ok(decision) => decision,
         Err(error) => {
-            return single_error_stream(
+            return Err(single_error_stream(
                 LoomError::new(
                     ErrorKind::InvalidRequest,
                     format!("invalid middleware `{id}` ModelCallDecision: {error}"),
                 )
                 .with_phase(ErrorPhase::Middleware),
-            );
+            ));
         }
     };
     match decision {
@@ -539,23 +497,112 @@ async fn handle_shared_model_decision(
             if let Some(patch) = patch {
                 apply_model_request_patch(&mut request, patch);
             }
-            next(request).await
+            Ok(SharedModelOutcome::Proceed(Box::new(request)))
         }
-        ModelCallDecision::ShortCircuit { message } => {
-            Box::pin(futures::stream::once(async move {
-                ModelEvent::Message(message)
-            }))
-        }
-        ModelCallDecision::Error { error } => {
-            single_error_stream(error.to_loom_error(ErrorPhase::Middleware))
-        }
-        ModelCallDecision::Accept | ModelCallDecision::Replace { .. } => single_error_stream(
+        ModelCallDecision::ShortCircuit { message } => Ok(SharedModelOutcome::Stream(Box::pin(
+            futures::stream::once(async move { ModelEvent::Message(message) }),
+        ))),
+        ModelCallDecision::Error { error } => Err(single_error_stream(
+            error.to_loom_error(ErrorPhase::Middleware),
+        )),
+        ModelCallDecision::Accept | ModelCallDecision::Replace { .. } => Err(single_error_stream(
             LoomError::new(
                 ErrorKind::InvalidRequest,
                 format!("middleware `{id}` returned response-phase decision in request phase"),
             )
             .with_phase(ErrorPhase::Middleware),
-        ),
+        )),
+    }
+}
+
+fn wrap_model_response_stream(
+    downstream: ModelStream,
+    transport: RpcAsyncTransport,
+    id: String,
+    scope: AbiExecutionScope,
+    bound_lease: Option<CallLease>,
+    cancel: loom_core::CancellationToken,
+    resp_call_id: String,
+) -> ModelStream {
+    let mapped = downstream.then(move |event| {
+        let transport = transport.clone();
+        let id = id.clone();
+        let scope = scope.clone();
+        let bound_lease = bound_lease.clone();
+        let cancel = cancel.clone();
+        let resp_call_id = resp_call_id.clone();
+        async move {
+            let ModelEvent::Message(message) = event else {
+                return event;
+            };
+            let _scope_guard = transport.enter_call_scope(&resp_call_id, &scope);
+            let timeout = transport.request_timeout();
+            let params = MiddlewareModelCallParams {
+                call_id: resp_call_id.clone(),
+                middleware_id: id.clone(),
+                phase: "response".to_string(),
+                request: None,
+                message: serde_json::to_value(&message).ok(),
+                timeout_ms: Some(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
+                call_lease: bound_lease,
+                execution: None,
+                scope,
+            };
+            let Ok(params) = serde_json::to_value(params) else {
+                return ModelEvent::Message(message);
+            };
+            match transport
+                .request(
+                    "middleware/model_call",
+                    params,
+                    timeout,
+                    Some(&cancel),
+                    Some(&resp_call_id),
+                )
+                .await
+            {
+                Ok(value) => parse_model_response_decision(&id, value, message),
+                Err(error) => ModelEvent::Error(error),
+            }
+        }
+    });
+    Box::pin(mapped)
+}
+
+fn parse_model_response_decision(id: &str, value: Value, original: Message) -> ModelEvent {
+    if let Some(action) = value.get("action").and_then(Value::as_str)
+        && (matches!(action, "accept" | "replace")
+            || (action == "error" && value.get("error").is_some()))
+    {
+        return match serde_json::from_value::<ModelCallDecision>(value) {
+            Ok(ModelCallDecision::Accept) => ModelEvent::Message(original),
+            Ok(ModelCallDecision::Replace { message }) => ModelEvent::Message(message),
+            Ok(ModelCallDecision::Error { error }) => {
+                ModelEvent::Error(error.to_loom_error(ErrorPhase::Middleware))
+            }
+            Ok(_) => ModelEvent::Message(original),
+            Err(error) => ModelEvent::Error(
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("invalid middleware `{id}` response ModelCallDecision: {error}"),
+                )
+                .with_phase(ErrorPhase::Middleware),
+            ),
+        };
+    }
+    if let Some(raw) = value.get("message").filter(|v| !v.is_null()) {
+        match serde_json::from_value::<Message>(raw.clone()) {
+            Ok(updated) => ModelEvent::Message(updated),
+            Err(error) => ModelEvent::Error(
+                LoomError::new(
+                    ErrorKind::Upstream,
+                    format!("invalid middleware `{id}` response message: {error}"),
+                )
+                .with_phase(ErrorPhase::Protocol),
+            ),
+        }
+    } else {
+        ModelEvent::Message(original)
     }
 }
 

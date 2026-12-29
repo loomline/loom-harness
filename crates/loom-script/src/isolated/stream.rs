@@ -135,6 +135,8 @@ pub(crate) fn handle_stream_provider(
     };
 
     let at = Instant::now() + callback_timeout;
+    let slot = Arc::clone(&state.borrow().active_call_cancel);
+    let _slot_guard = crate::thread_bridge::ActiveCancelSlotGuard::enter(&slot, cancel.clone());
     let cancel_flag = Arc::new(AtomicBool::new(cancel.is_cancelled()));
     let previous = state.borrow_mut().active_call.replace(ActiveVmCall {
         scope,
