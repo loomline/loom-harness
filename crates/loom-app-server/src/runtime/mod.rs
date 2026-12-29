@@ -136,7 +136,10 @@ pub struct RuntimeShared {
     task_event_revisions: std::sync::Mutex<HashMap<String, u64>>,
     /// Optional lock-free handle draining client-visible extension content
     /// updates while a turn holds the backend lock.
-    extension_content_drainer: std::sync::RwLock<Option<crate::backend::ExtensionContentDrainer>>,
+    pub(crate) extension_content_drainer:
+        std::sync::RwLock<Option<crate::backend::ExtensionContentDrainer>>,
+    pub(crate) context_event_drainer:
+        std::sync::RwLock<Option<crate::backend::ContextEventDrainer>>,
     /// Separate bounded idempotency cache and in-flight coalescer for
     /// parent-routed subsession prompts.
     pub(crate) subsession_idempotency: SubsessionIdempotency,
@@ -335,6 +338,7 @@ impl RuntimeShared {
             cached_subagents: std::sync::atomic::AtomicUsize::new(0),
             task_event_revisions: std::sync::Mutex::new(HashMap::new()),
             extension_content_drainer: std::sync::RwLock::new(None),
+            context_event_drainer: std::sync::RwLock::new(None),
             subsession_idempotency: SubsessionIdempotency::default(),
             routing_to_subsession: tokio::sync::watch::channel(0).0,
             pending_ui_prompt_ids: std::sync::Mutex::new(BTreeSet::new()),

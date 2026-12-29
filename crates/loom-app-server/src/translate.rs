@@ -88,6 +88,7 @@ pub struct Translator {
     tool_starts: HashMap<String, Instant>,
     agent_end_emitted: bool,
     context_window: Option<u64>,
+    cache_tracker: loom_session::CacheMissTracker,
     /// When false (parent sessions), caller prompt and steer echoes are dropped
     /// because the app-server synthesizes them; hook-injected user messages
     /// emitted after assistant start or turn end are still forwarded live.
@@ -116,6 +117,7 @@ impl Translator {
             tool_starts: HashMap::new(),
             agent_end_emitted: false,
             context_window: None,
+            cache_tracker: loom_session::CacheMissTracker::new(),
             include_user_messages: false,
             user_phase: UserMessagePhase::InitialPrompt,
         }
@@ -134,17 +136,32 @@ impl Translator {
         self
     }
 
+    pub fn with_cache_tracker(mut self, tracker: loom_session::CacheMissTracker) -> Self {
+        self.cache_tracker = tracker;
+        self
+    }
+
     fn context_for(&self, usage: Option<&Usage>) -> Option<ContextUsage> {
         if self.context_reset_by_compaction {
             return None;
         }
         let context_window = self.context_window?;
         let usage = usage?;
+        let snap = self.cache_tracker.snapshot();
         Some(ContextUsage {
             prompt_tokens: usage.prompt_tokens(),
             context_window,
             cache_read_input_tokens: usage.cache_read_input_tokens,
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            session_cache_read_tokens: snap
+                .reported_cache
+                .then_some(snap.session_cache_read_tokens),
+            session_prompt_tokens: snap.reported_cache.then_some(snap.session_prompt_tokens),
+            prev_prompt_tokens: snap.prev_prompt_tokens,
+            missed_cache_tokens: snap.missed_cache_tokens,
+            session_missed_cache_tokens: snap
+                .reported_cache
+                .then_some(snap.session_missed_cache_tokens),
         })
     }
 
@@ -234,6 +251,9 @@ impl Translator {
                 // assistant message should feed the turn's summary fields.
                 let context = if message.role == Role::Assistant {
                     self.last_usage = message.usage;
+                    if let Some(usage) = message.usage.as_ref() {
+                        self.cache_tracker.record_main(usage);
+                    }
                     self.context_reset_by_compaction = false;
                     self.last_stop_reason = message.stop_reason.clone();
                     self.context_for(self.last_usage.as_ref())
@@ -339,11 +359,24 @@ impl Translator {
                 };
                 let context = if *outcome == loom_core::CompactionOutcome::Compacted {
                     self.context_reset_by_compaction = true;
+                    self.cache_tracker.reset_boundary();
+                    let snap = self.cache_tracker.snapshot();
                     self.context_window.map(|context_window| ContextUsage {
                         prompt_tokens: 0,
                         context_window,
                         cache_read_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        session_cache_read_tokens: snap
+                            .reported_cache
+                            .then_some(snap.session_cache_read_tokens),
+                        session_prompt_tokens: snap
+                            .reported_cache
+                            .then_some(snap.session_prompt_tokens),
+                        prev_prompt_tokens: None,
+                        missed_cache_tokens: None,
+                        session_missed_cache_tokens: snap
+                            .reported_cache
+                            .then_some(snap.session_missed_cache_tokens),
                     })
                 } else {
                     None
@@ -871,5 +904,7 @@ fn parse_truncation_note(text: &str) -> Option<TruncatedOutput> {
     })
 }
 
+#[cfg(test)]
+mod cache_tests;
 #[cfg(test)]
 mod tests;

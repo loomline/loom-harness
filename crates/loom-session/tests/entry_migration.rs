@@ -84,6 +84,7 @@ fn branch_summary_and_usage_exact_wire_format() {
                 reasoning_tokens: None,
             },
             model: None,
+            origin: loom_session::UsageOrigin::Main,
         },
     );
     assert_eq!(
@@ -104,6 +105,7 @@ fn branch_summary_and_usage_exact_wire_format() {
                 reasoning_tokens: None,
             },
             model: Some("claude".to_string()),
+            origin: loom_session::UsageOrigin::Main,
         },
     );
     assert_eq!(

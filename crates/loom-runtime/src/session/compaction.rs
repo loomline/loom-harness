@@ -241,9 +241,9 @@ pub fn latest_relevant_usage_and_delta(
     for entry in path {
         match &entry.kind {
             EntryKind::Usage {
-                usage: observed, ..
-            } => {
-                usage = Some(*observed);
+                usage: o, origin, ..
+            } if origin.is_main() => {
+                usage = Some(*o);
                 delta_tokens = 0;
             }
             EntryKind::Compaction { .. } => {

@@ -1,10 +1,51 @@
 use std::sync::{Arc, Mutex};
 
-use super::RuntimeSession;
+use super::{ContextUsage, RuntimeSession};
 use crate::context::{
     CapabilityHealthSnapshot, ErrorEvidenceConfig, ErrorEvidenceStore, FailureLoopConfig,
     FailureLoopState, FailureLoopStats, RuntimeRequestProjector,
 };
+use loom_core::LoomError;
+use loom_session::{
+    Session, SessionStore, cache_miss_tracker, cache_usage_telemetry, latest_usage,
+};
+
+pub(super) fn seed_projector_cache(
+    projector: &RuntimeRequestProjector,
+    store: &dyn SessionStore,
+    session_id: &str,
+) {
+    if let Ok(session) = store.load(session_id)
+        && let Ok(tracker) = cache_miss_tracker(&session)
+    {
+        projector.seed_cache_tracker(tracker);
+    }
+}
+
+pub(super) fn build_context_usage(
+    session: &Session,
+    context_window: u64,
+) -> Result<Option<ContextUsage>, LoomError> {
+    let Some(usage) = latest_usage(session)? else {
+        return Ok(None);
+    };
+    let cache = cache_usage_telemetry(session)?;
+    Ok(Some(ContextUsage {
+        prompt_tokens: usage.prompt_tokens(),
+        context_window,
+        cache_read_input_tokens: usage.cache_read_input_tokens,
+        cache_creation_input_tokens: usage.cache_creation_input_tokens,
+        session_cache_read_tokens: cache
+            .reported_cache
+            .then_some(cache.session_cache_read_tokens),
+        session_prompt_tokens: cache.reported_cache.then_some(cache.session_prompt_tokens),
+        prev_prompt_tokens: cache.prev_prompt_tokens,
+        missed_cache_tokens: cache.missed_cache_tokens,
+        session_missed_cache_tokens: cache
+            .reported_cache
+            .then_some(cache.session_missed_cache_tokens),
+    }))
+}
 
 pub(super) fn wire_loop_guard_callbacks(
     projector: &RuntimeRequestProjector,

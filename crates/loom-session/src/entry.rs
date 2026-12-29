@@ -17,6 +17,28 @@ fn default_schema_version() -> u32 {
     1
 }
 
+/// Source attribution for durable [`EntryKind::Usage`] entries.
+///
+/// Only [`UsageOrigin::Main`] entries describe the active prompt context window
+/// and participate in cache-miss tracking. All origins contribute to lifetime
+/// [`crate::usage_totals`] spend accounting.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UsageOrigin {
+    #[default]
+    Main,
+    Auxiliary {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<String>,
+    },
+}
+
+impl UsageOrigin {
+    pub fn is_main(&self) -> bool {
+        matches!(self, Self::Main)
+    }
+}
+
 /// Kind of parent-visible notification recorded for a subagent child session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,6 +156,8 @@ pub enum EntryKind {
         usage: Usage,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "UsageOrigin::is_main")]
+        origin: UsageOrigin,
     },
     PromptSnapshot {
         prompt: String,

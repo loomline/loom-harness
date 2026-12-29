@@ -176,6 +176,7 @@ async fn turn_records_usage_entry_after_assistant_message() {
             EntryKind::Usage {
                 usage: observed,
                 model,
+                ..
             } => Some((*observed, model.clone())),
             _ => None,
         })
@@ -615,6 +616,7 @@ async fn usage_above_threshold_triggers_pre_turn_compaction() {
             EntryKind::Usage {
                 usage: sample_usage(7_000),
                 model: Some("test-model".to_string()),
+                origin: loom_session::UsageOrigin::Main,
             },
         )
         .unwrap();
@@ -675,6 +677,7 @@ async fn stale_usage_before_last_compaction_is_ignored() {
             EntryKind::Usage {
                 usage: sample_usage(999_999),
                 model: Some("test-model".to_string()),
+                origin: loom_session::UsageOrigin::Main,
             },
         )
         .unwrap();

@@ -548,6 +548,8 @@ impl BackendRequest {
 
 pub type ExtensionContentDrainer = Arc<dyn Fn() -> Vec<(String, loom_core::Message)> + Send + Sync>;
 
+pub type ContextEventDrainer = Arc<dyn Fn() -> Vec<loom_protocol::SessionEvent> + Send + Sync>;
+
 pub type BackendFactory =
     Arc<dyn Fn(BackendRequest) -> Result<Box<dyn SessionBackend>, LoomError> + Send + Sync>;
 
@@ -632,6 +634,18 @@ pub trait SessionBackend: Send {
     /// lock so existing subscribers receive them live before a snapshot covers
     /// them.
     fn extension_content_drainer(&self) -> Option<ExtensionContentDrainer> {
+        None
+    }
+
+    /// Drains durable context observability events (epoch switches and cache
+    /// miss diagnostics) queued since the last drain.
+    fn take_context_events(&mut self) -> Vec<loom_protocol::SessionEvent> {
+        Vec::new()
+    }
+
+    /// Optional lock-free drainer for context observability events emitted
+    /// while a turn holds the backend lock.
+    fn context_event_drainer(&self) -> Option<ContextEventDrainer> {
         None
     }
 

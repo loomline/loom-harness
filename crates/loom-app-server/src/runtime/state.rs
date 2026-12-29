@@ -183,8 +183,10 @@ pub(crate) fn latest_session_model_identity(session: &Session) -> (Option<String
                 Some((Some(model.clone()), provider.clone()))
             }
             EntryKind::Usage {
-                model: Some(model), ..
-            } => Some((Some(model.clone()), None)),
+                model: Some(model),
+                origin,
+                ..
+            } if origin.is_main() => Some((Some(model.clone()), None)),
             _ => None,
         })
         .unwrap_or((None, None))
@@ -236,6 +238,46 @@ pub(crate) fn latest_user_message_preview(session: &Session, max_chars: usize) -
         return Some(truncated);
     }
     None
+}
+
+pub(crate) fn load_cache_tracker(
+    store: &dyn loom_session::SessionStore,
+    session_id: &str,
+) -> loom_session::CacheMissTracker {
+    store
+        .load(session_id)
+        .ok()
+        .and_then(|session| loom_session::cache_miss_tracker(&session).ok())
+        .unwrap_or_default()
+}
+
+impl super::RuntimeShared {
+    pub fn context_event_drainer(&self) -> Option<crate::backend::ContextEventDrainer> {
+        self.context_event_drainer
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_context_event_drainer(&self, drainer: Option<crate::backend::ContextEventDrainer>) {
+        *self
+            .context_event_drainer
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = drainer;
+    }
+
+    pub async fn flush_context_events(&self) {
+        let Some(drainer) = self.context_event_drainer() else {
+            return;
+        };
+        for event in drainer() {
+            self.emit(event).await;
+        }
+    }
+
+    pub(crate) fn load_cache_tracker(&self) -> loom_session::CacheMissTracker {
+        load_cache_tracker(self.store.as_ref(), &self.session_id)
+    }
 }
 
 /// Applies backend-reported context fields to session metadata.

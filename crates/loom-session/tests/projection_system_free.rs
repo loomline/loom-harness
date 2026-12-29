@@ -45,6 +45,7 @@ fn v2_non_projected_entry_kinds_are_ignored() {
                     reasoning_tokens: None,
                 },
                 model: None,
+                origin: loom_session::UsageOrigin::Main,
             },
         ),
         SessionEntry::new(

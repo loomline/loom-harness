@@ -960,6 +960,11 @@ impl RuntimeSession {
         }
         if session_id != old_id {
             self.request_projector.reset_for_session_switch();
+            super::context_controls::seed_projector_cache(
+                &self.request_projector,
+                self.store.as_ref(),
+                session_id,
+            );
             self.error_evidence.reload_from_session(&target_session);
             self.clear_loop_guard();
             self.compaction_thrash

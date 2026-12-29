@@ -63,6 +63,43 @@ pub(crate) fn format_context_usage(context: &ContextUsage) -> String {
     )
 }
 
+/// Provider breakpoint alignment jitter at or below this threshold is treated
+/// as intact prefix retention rather than a cache miss.
+pub(crate) const CACHE_MISS_NOISE_FLOOR_TOKENS: u64 = 1_024;
+
+/// True when the latest main call had a prior prompt baseline and missed at
+/// most [`CACHE_MISS_NOISE_FLOOR_TOKENS`] cached tokens (denominator dilution
+/// rather than a true cache miss).
+pub(crate) fn is_cache_dilution_only(context: &ContextUsage) -> bool {
+    context.prev_prompt_tokens.is_some_and(|prev| prev > 0)
+        && context
+            .missed_cache_tokens
+            .is_some_and(|missed| missed <= CACHE_MISS_NOISE_FLOOR_TOKENS)
+}
+
+/// True when the latest main call missed more than
+/// [`CACHE_MISS_NOISE_FLOOR_TOKENS`] cached tokens from the previous prompt.
+pub(crate) fn is_true_cache_miss(context: &ContextUsage) -> bool {
+    context
+        .missed_cache_tokens
+        .is_some_and(|missed| missed > CACHE_MISS_NOISE_FLOOR_TOKENS)
+}
+
+/// Render cumulative session prompt cache hit percentage when reported.
+pub(crate) fn format_session_cache_hit_percent(context: &ContextUsage) -> Option<u64> {
+    let prompt = context.session_prompt_tokens?;
+    if prompt == 0 {
+        return None;
+    }
+    let read = context.session_cache_read_tokens.unwrap_or(0);
+    Some(
+        read.saturating_mul(100)
+            .checked_div(prompt)
+            .unwrap_or(0)
+            .min(100),
+    )
+}
+
 /// Render prompt cache hit ratio as `cache <percent>%` when the provider
 /// reported cache token counters and `prompt_tokens > 0`.
 pub(crate) fn format_cache_hit(context: &ContextUsage) -> Option<String> {

@@ -64,6 +64,7 @@ impl SessionRuntime {
                 backend.take_extension_state_updates(),
                 backend.take_extension_content_updates(),
                 backend.take_ui_descriptor_updates(),
+                backend.take_context_events(),
                 Some(backend.diagnostics()),
             ),
             Err(_) => {
@@ -72,10 +73,15 @@ impl SessionRuntime {
                     emit_extension_content_updates_locked(&self.shared, state, content_updates)
                         .await;
                 }
+                if let Some(drainer) = self.shared.context_event_drainer() {
+                    for event in drainer() {
+                        self.shared.emit_locked(state, event).await;
+                    }
+                }
                 return false;
             }
         };
-        let (extension_updates, content_updates, ui_updates, diagnostics) = updates;
+        let (extension_updates, content_updates, ui_updates, context_events, diagnostics) = updates;
         emit_extension_state_updates_locked(&self.shared, state, extension_updates).await;
         emit_extension_content_updates_locked(&self.shared, state, content_updates).await;
         emit_ui_descriptor_updates_locked(
@@ -85,6 +91,9 @@ impl SessionRuntime {
             ui_updates,
         )
         .await;
+        for event in context_events {
+            self.shared.emit_locked(state, event).await;
+        }
         if let Some(diagnostics) = diagnostics {
             emit_diagnostics_if_changed_locked(&self.shared, state, diagnostics).await;
         }

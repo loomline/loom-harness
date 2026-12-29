@@ -66,6 +66,11 @@ path = "tests/app_server_protocol.rs"
 required-features = ["app-server"]
 
 [[test]]
+name = "context_observability_and_usage"
+path = "tests/context_observability_and_usage.rs"
+required-features = ["extensions"]
+
+[[test]]
 name = "custom_resources_hardening"
 path = "tests/custom_resources_hardening.rs"
 required-features = ["extensions"]

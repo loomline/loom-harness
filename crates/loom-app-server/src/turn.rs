@@ -436,8 +436,9 @@ async fn run_turn_task(
         shared.sync_user_input_pending(&state);
     }
     let context_window = backend.context_window();
-    let mut translator =
-        Translator::new(turn_id.clone(), index).with_context_window(context_window);
+    let mut translator = Translator::new(turn_id.clone(), index)
+        .with_context_window(context_window)
+        .with_cache_tracker(shared.load_cache_tracker());
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
     let mut saw_agent_end = false;
     let is_resume_suspension = matches!(execution, TurnExecution::ResumeSuspension { .. });
@@ -814,6 +815,7 @@ async fn emit_translated(
     for protocol_event in translator.translate(event) {
         shared.emit(protocol_event).await;
     }
+    shared.flush_context_events().await;
 }
 
 pub(crate) fn remove_matching_pending_user_message(

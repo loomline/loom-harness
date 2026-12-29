@@ -112,6 +112,11 @@ pub struct ContextUsage {
     pub context_window: u64,
     pub cache_read_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
+    pub session_cache_read_tokens: Option<u64>,
+    pub session_prompt_tokens: Option<u64>,
+    pub prev_prompt_tokens: Option<u64>,
+    pub missed_cache_tokens: Option<u64>,
+    pub session_missed_cache_tokens: Option<u64>,
 }
 
 /// Model, permission, and context summary for a session.
@@ -524,6 +529,7 @@ impl RuntimeSession {
                 hooks.skills_config.enabled,
             )));
         let request_projector = Arc::new(projector);
+        context_controls::seed_projector_cache(&request_projector, store.as_ref(), &session_id);
         request_projector.set_staged_commit(true);
         request_projector.set_hard_input_limit(hooks.hard_input_limit);
         if let Some(observer) = services.context_report_observer() {
@@ -995,15 +1001,7 @@ impl RuntimeSession {
 
     pub fn context_usage(&self) -> Result<Option<ContextUsage>, LoomError> {
         let session = self.load_session()?;
-        let Some(usage) = latest_usage(&session)? else {
-            return Ok(None);
-        };
-        Ok(Some(ContextUsage {
-            prompt_tokens: usage.prompt_tokens(),
-            context_window: self.effective_context_window(),
-            cache_read_input_tokens: usage.cache_read_input_tokens,
-            cache_creation_input_tokens: usage.cache_creation_input_tokens,
-        }))
+        context_controls::build_context_usage(&session, self.effective_context_window())
     }
 
     /// Last non-empty model identifier reported by the provider after the most

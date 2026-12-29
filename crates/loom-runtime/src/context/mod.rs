@@ -37,7 +37,10 @@ pub use pressure::{AnchorState, EpochUsageAnchor, delta_since_anchor, effective_
 pub use projector::{ClockFn, RuntimeRequestProjector};
 pub use projector_commit::ProjectionCommitMiddleware;
 pub use provenance::{DefaultProvenanceFormatter, ProvenanceFormatter};
-pub use report::{ContextReport, ContextReportObserver};
+pub use report::{
+    CacheMissEvent, ContextEpochSwitchEvent, ContextReport, ContextReportObserver,
+    report_to_protocol_events,
+};
 pub use s3_budget::{
     S3BudgetConfig, S3BudgetGate, S3GateStats, deterministic_session_cache_key,
     priority_for_provenance,

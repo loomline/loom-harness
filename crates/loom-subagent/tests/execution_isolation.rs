@@ -977,6 +977,7 @@ fn restart_reconciliation_marks_orphans_interrupted_and_reconstructs_budget() {
                     ..Usage::default()
                 },
                 model: Some("m".into()),
+                origin: loom_session::UsageOrigin::Main,
             },
         )
         .unwrap();
@@ -990,6 +991,7 @@ fn restart_reconciliation_marks_orphans_interrupted_and_reconstructs_budget() {
                     ..Usage::default()
                 },
                 model: Some("m".into()),
+                origin: loom_session::UsageOrigin::Main,
             },
         )
         .unwrap();
@@ -1004,6 +1006,7 @@ fn restart_reconciliation_marks_orphans_interrupted_and_reconstructs_budget() {
                     ..Usage::default()
                 },
                 model: Some("m".into()),
+                origin: loom_session::UsageOrigin::Main,
             },
         )
         .unwrap();

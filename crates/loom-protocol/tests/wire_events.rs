@@ -220,6 +220,32 @@ fn every_session_event_variant_roundtrips_with_wire_type_name() {
             },
             "error",
         ),
+        (
+            SessionEvent::ContextEpochSwitched {
+                epoch_id: 2,
+                reason: "microcompact".into(),
+                tokens_before_est: 120_000,
+                tokens_after_est: 62_000,
+                saved_tokens_est: 58_000,
+                compacted_batches: 3,
+                omitted_media_delta: 2,
+                invalidated_prefix_tokens_est: 90_000,
+            },
+            "context_epoch_switched",
+        ),
+        (
+            SessionEvent::CacheMissDiagnostic {
+                context_epoch: 2,
+                missed_tokens: 40_640,
+                prev_prompt_tokens: 114_539,
+                curr_prompt_tokens: 113_088,
+                cache_read_tokens: 72_448,
+                epoch_switch_reason: Some("microcompact".into()),
+                idle_gap_secs: Some(1_076),
+                model_changed: false,
+            },
+            "cache_miss_diagnostic",
+        ),
     ];
 
     for (event, type_name) in cases {
@@ -298,6 +324,34 @@ fn optional_event_fields_are_omitted_when_none() {
     }))
     .unwrap();
     assert_eq!(cancelled_end["event"]["reason"], "cancelled");
+
+    let legacy_ctx: ContextUsage = serde_json::from_value(json!({
+        "prompt_tokens": 1000,
+        "context_window": 200000
+    }))
+    .unwrap();
+    assert_eq!(legacy_ctx.session_cache_read_tokens, None);
+    assert_eq!(legacy_ctx.session_prompt_tokens, None);
+    assert_eq!(legacy_ctx.prev_prompt_tokens, None);
+    assert_eq!(legacy_ctx.missed_cache_tokens, None);
+    assert_eq!(legacy_ctx.session_missed_cache_tokens, None);
+
+    let enriched_ctx = ContextUsage {
+        prompt_tokens: 113_088,
+        context_window: 200_000,
+        cache_read_input_tokens: Some(72_448),
+        cache_creation_input_tokens: Some(0),
+        session_cache_read_tokens: Some(2_712_629),
+        session_prompt_tokens: Some(3_064_728),
+        prev_prompt_tokens: Some(114_539),
+        missed_cache_tokens: Some(40_640),
+        session_missed_cache_tokens: Some(147_623),
+    };
+    let enriched_json = serde_json::to_value(&enriched_ctx).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ContextUsage>(enriched_json).unwrap(),
+        enriched_ctx
+    );
 
     let end_compaction = serde_json::to_value(event_params(SessionEvent::CompactionEnd {
         trigger: CompactionTrigger::Overflow { attempt: 1 },

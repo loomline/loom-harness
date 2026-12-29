@@ -44,6 +44,7 @@ fn footer_shows_cache_hit_and_tok_per_sec_without_usd_cost() {
         context_window: 10_000,
         cache_read_input_tokens: Some(750),
         cache_creation_input_tokens: None,
+        ..Default::default()
     });
     state.output_tokens_per_sec = Some(48.2);
     let text = render_text(&mut state, 100, 8);

@@ -4,7 +4,7 @@
 //! per-attempt media capping (`limit_context_media`), canonical prefix
 //! stability measurement, and [`ContextReport`] emission.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,10 +32,14 @@ use super::projector_overrides::{
     align_message_entry_ids, apply_frozen_overrides, capture_microcompact_overrides,
 };
 use super::projector_policy::{
-    MicrocompactEvalInput, allow_microcompact_outcome, evaluate_microcompact_precheck,
+    MicrocompactEvalInput, allow_microcompact_outcome, estimate_invalidated_cached_tokens,
+    evaluate_microcompact_precheck,
 };
 use super::provenance::{ProvenanceFormatter, record_newly_formatted_s2_digests};
-use super::report::{ContextReport, ContextReportObserver};
+use super::report::{
+    ContextReport, ContextReportObserver, count_compacted_batches, push_bounded_context_events,
+    report_to_protocol_events,
+};
 use super::s3_budget::S3GateStats;
 
 /// Deterministic monotonic clock callback injected into
@@ -65,7 +69,7 @@ pub type CatalogGenerationReader = Arc<dyn Fn() -> u64 + Send + Sync>;
 /// Session-aware [`RequestProjector`] installed on `RuntimeSession`'s `Agent`
 /// unless overridden or disabled by the host.
 pub struct RuntimeRequestProjector {
-    ledger: Arc<Mutex<ProjectionLedger>>,
+    pub(crate) ledger: Arc<Mutex<ProjectionLedger>>,
     store: Option<Arc<dyn SessionStore>>,
     session_id: Arc<Mutex<String>>,
     max_context_images: Arc<AtomicUsize>,
@@ -93,6 +97,8 @@ pub struct RuntimeRequestProjector {
     pub(crate) telemetry: Arc<Mutex<ContextTelemetry>>,
     pub(crate) loop_counters_reader: Arc<Mutex<Option<LoopCountersReader>>>,
     pub(crate) loop_nudge_accepted: Arc<Mutex<Option<LoopNudgeAcceptedHook>>>,
+    pub(crate) cache_tracker: Arc<Mutex<loom_session::CacheMissTracker>>,
+    pub(crate) context_events: Arc<Mutex<VecDeque<loom_protocol::SessionEvent>>>,
 }
 
 impl RuntimeRequestProjector {
@@ -149,6 +155,8 @@ impl RuntimeRequestProjector {
             telemetry: Arc::new(Mutex::new(ContextTelemetry::default())),
             loop_counters_reader: Arc::new(Mutex::new(None)),
             loop_nudge_accepted: Arc::new(Mutex::new(None)),
+            cache_tracker: Arc::new(Mutex::new(loom_session::CacheMissTracker::new())),
+            context_events: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -495,6 +503,11 @@ impl RuntimeRequestProjector {
         let middleware_report = self.current_middleware_report();
         let telemetry = self.current_telemetry_snapshot();
         let loop_counters = self.current_loop_counters();
+        let idle_gap_secs = pending
+            .staged
+            .prev_last_request_at
+            .map(|last| pending.staged.now.saturating_duration_since(last).as_secs());
+        let model_changed = pending.model_changed;
         let report = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             commit_staged_into_ledger(
@@ -513,12 +526,23 @@ impl RuntimeRequestProjector {
             )
         };
         *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
+        if matches!(
+            report.epoch_switch_reason,
+            Some(EpochSwitchReason::DurableCompaction | EpochSwitchReason::BranchSwitch)
+        ) {
+            self.cache_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset_boundary();
+        }
         self.clear_pending_call_if(&pending.model_call_id, pending.reprojection_attempt);
         CommittedCallContext {
             attempt_num: pending.attempt_num,
             s0_tokens: report.s0_estimated_tokens,
             message_count: pending.messages.len(),
             s3_tokens: report.s3_estimated_tokens,
+            idle_gap_secs,
+            model_changed,
             report,
         }
     }
@@ -561,6 +585,12 @@ impl RuntimeRequestProjector {
         self.discard_staged();
         *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.telemetry.lock().unwrap_or_else(|e| e.into_inner()) = ContextTelemetry::default();
+        *self.cache_tracker.lock().unwrap_or_else(|e| e.into_inner()) =
+            loom_session::CacheMissTracker::new();
+        self.context_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         ledger.reset(EpochSwitchReason::ExplicitReset);
         ledger.epoch_anchor = AnchorState::SeedFromSession;
@@ -568,6 +598,14 @@ impl RuntimeRequestProjector {
 
     pub(crate) fn finalize_and_notify(&self, report: &ContextReport) {
         *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
+        let events = report_to_protocol_events(report);
+        if !events.is_empty() {
+            let mut queue = self
+                .context_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            push_bounded_context_events(&mut queue, events);
+        }
         let observers = self
             .observers
             .lock()
@@ -880,6 +918,10 @@ impl RequestProjector for RuntimeRequestProjector {
             }
         }
 
+        let tokens_before_mc_est =
+            s0_estimated_tokens.saturating_add(estimate_messages_tokens(input.messages));
+        let mut compacted_batches = 0usize;
+        let mut invalidated_prefix_tokens_est = 0usize;
         // Batch microcompaction: automatic pressure triggers are opt-in
         // (`auto_pressure_enabled == true`) and gated by hysteresis cooldown,
         // `effective_min_savings`, and cache payoff amortization.
@@ -926,6 +968,12 @@ impl RequestProjector for RuntimeRequestProjector {
                 candidate_ledger.microcompact_cooldown_active = false;
             }
             if let Some(outcome) = allowed_outcome {
+                compacted_batches = count_compacted_batches(input.messages, &outcome.messages);
+                invalidated_prefix_tokens_est = estimate_invalidated_cached_tokens(
+                    input.messages,
+                    candidate_ledger.last_committed_message_count,
+                    outcome.earliest_compacted_msg_idx,
+                );
                 let overrides =
                     capture_microcompact_overrides(input.messages, &outcome.messages, &entry_ids);
                 let count = overrides.len();
@@ -987,6 +1035,12 @@ impl RequestProjector for RuntimeRequestProjector {
                 candidate_ledger.microcompact_cooldown_active = false;
             }
             if let Some(outcome) = allowed_outcome {
+                compacted_batches = count_compacted_batches(&current, &outcome.messages);
+                invalidated_prefix_tokens_est = estimate_invalidated_cached_tokens(
+                    &current,
+                    candidate_ledger.last_committed_message_count,
+                    outcome.earliest_compacted_msg_idx,
+                );
                 let overrides =
                     capture_microcompact_overrides(input.messages, &outcome.messages, &entry_ids);
                 count = overrides.len();
@@ -1057,6 +1111,11 @@ impl RequestProjector for RuntimeRequestProjector {
             omitted_media_count,
             now,
             ttl_triggered,
+            prev_last_request_at,
+            tokens_before_mc_est,
+            compacted_batches,
+            invalidated_prefix_tokens_est,
+            model: None,
             s3_stats: None,
         };
 

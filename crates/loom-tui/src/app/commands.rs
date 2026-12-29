@@ -850,7 +850,7 @@ impl AppState {
         });
     }
 
-    fn usage_report_text(&self) -> String {
+    pub(crate) fn usage_report_text(&self) -> String {
         let mut lines = vec![format!("session: {}", self.session_id)];
         if let Some(name) = &self.info.name {
             lines.push(format!("name: {name}"));
@@ -881,6 +881,17 @@ impl AppState {
                 "context: {} / {} tokens",
                 context.prompt_tokens, context.context_window
             ));
+            if let Some(pct) = crate::view::format::format_session_cache_hit_percent(context) {
+                lines.push(format!("session cache hit: {pct}%"));
+            }
+            if let Some(missed) = context.session_missed_cache_tokens {
+                lines.push(format!("session missed cache tokens: {missed}"));
+            }
+            if let Some(missed) = context.missed_cache_tokens
+                && missed > 0
+            {
+                lines.push(format!("last call missed cache tokens: {missed}"));
+            }
         }
         lines.join("\n")
     }

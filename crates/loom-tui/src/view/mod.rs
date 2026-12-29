@@ -36,6 +36,8 @@ mod ui_descriptors;
 mod welcome;
 
 #[cfg(test)]
+mod cache_tests;
+#[cfg(test)]
 mod inline_side_panel_tests;
 #[cfg(test)]
 mod tests;

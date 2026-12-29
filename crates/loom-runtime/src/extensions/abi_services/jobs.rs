@@ -412,11 +412,19 @@ impl JobExecutor for RuntimeJobExecutor {
         match outcome {
             JobOutcome::Completed(message) => {
                 if let Some(usage) = message.usage.as_ref() {
-                    let _ = loom_session::record_usage(
+                    let model = message
+                        .model
+                        .as_deref()
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or(context.model.as_str());
+                    let _ = loom_session::record_usage_with_origin(
                         self.store.as_ref(),
                         &record.session_id,
                         usage,
-                        Some(&context.model),
+                        Some(model),
+                        loom_session::UsageOrigin::Auxiliary {
+                            job_id: Some(record.job_id.clone()),
+                        },
                     );
                     self.notify_usage(usage);
                 }

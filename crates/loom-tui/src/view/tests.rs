@@ -5,8 +5,8 @@ use ratatui::text::Span;
 use super::composer::{composer_window, compute_layout};
 use super::footer::{compose_footer, footer_line};
 use super::format::{
-    activity_label, compact_tokens, format_cache_hit, format_context_usage, format_cost,
-    format_timestamp, spans_width, spinner_frame, truncate_spans,
+    activity_label, compact_tokens, format_context_usage, format_cost, format_timestamp,
+    spans_width, spinner_frame, truncate_spans,
 };
 use super::modal::{modal_max_height, modal_rect, modal_width};
 use crate::app::{Activity, AppState, TabBarState, TabSummary};
@@ -862,48 +862,6 @@ fn inline_approval_modal_populates_and_rebuilds_cached_args() {
 }
 
 #[test]
-fn cache_hit_formats_only_when_reported_and_non_empty() {
-    assert_eq!(
-        format_cache_hit(&ContextUsage {
-            prompt_tokens: 1_000,
-            context_window: 200_000,
-            cache_read_input_tokens: None,
-            cache_creation_input_tokens: None,
-        }),
-        None
-    );
-    assert_eq!(
-        format_cache_hit(&ContextUsage {
-            prompt_tokens: 0,
-            context_window: 200_000,
-            cache_read_input_tokens: Some(0),
-            cache_creation_input_tokens: None,
-        }),
-        None
-    );
-    assert_eq!(
-        format_cache_hit(&ContextUsage {
-            prompt_tokens: 1_000,
-            context_window: 200_000,
-            cache_read_input_tokens: Some(820),
-            cache_creation_input_tokens: Some(100),
-        })
-        .as_deref(),
-        Some("cache 82%")
-    );
-    assert_eq!(
-        format_cache_hit(&ContextUsage {
-            prompt_tokens: 1_000,
-            context_window: 200_000,
-            cache_read_input_tokens: None,
-            cache_creation_input_tokens: Some(500),
-        })
-        .as_deref(),
-        Some("cache 0%")
-    );
-}
-
-#[test]
 fn footer_hides_session_id_when_disabled_and_separates_status_hint() {
     let theme = Theme::dark();
     let mut state = test_state();
@@ -917,6 +875,7 @@ fn footer_hides_session_id_when_disabled_and_separates_status_hint() {
         context_window: 200_000,
         cache_read_input_tokens: Some(8_000),
         cache_creation_input_tokens: None,
+        ..Default::default()
     });
     state.pause_reason = Some("approval".to_string());
     state.status_hint = Some("prompt queued".to_string());

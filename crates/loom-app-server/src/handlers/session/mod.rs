@@ -123,6 +123,7 @@ async fn create_runtime(
         task_shared.emit_task_updated_sync(task);
     }));
     shared.set_extension_content_drainer(backend.extension_content_drainer());
+    shared.set_context_event_drainer(backend.context_event_drainer());
     if load_stale {
         let _ = crate::runtime::resolve_stale_pending(shared.store.as_ref(), &session_id)?;
     }

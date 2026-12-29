@@ -27,7 +27,7 @@ use super::pressure::{
     hard_input_limit_error,
 };
 use super::projector::RuntimeRequestProjector;
-use super::report::ContextReport;
+use super::report::{CacheMissEvent, ContextEpochSwitchEvent, ContextReport};
 use super::s3_budget::S3GateStats;
 
 /// Reader callback supplying `(nudges_emitted, escalations_triggered)` from
@@ -223,6 +223,78 @@ impl RuntimeRequestProjector {
         }
     }
 
+    /// Drain buffered epoch-switch and cache-miss diagnostic events emitted
+    /// since the last drain.
+    pub fn drain_context_events(&self) -> Vec<loom_protocol::SessionEvent> {
+        self.context_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    /// Snapshot cumulative prompt-cache telemetry tracked across accepted main
+    /// model responses.
+    pub fn cache_telemetry(&self) -> loom_session::CacheUsageTelemetry {
+        self.cache_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
+
+    /// Seed the live cache tracker (for example after opening an existing
+    /// persisted session).
+    pub fn seed_cache_tracker(&self, seeded: loom_session::CacheMissTracker) {
+        *self.cache_tracker.lock().unwrap_or_else(|e| e.into_inner()) = seeded;
+    }
+
+    /// Return whether `next_model` differs from the previously committed model.
+    pub(crate) fn would_change_model(&self, next_model: Option<&str>) -> bool {
+        let Some(next) = next_model.map(str::trim).filter(|m| !m.is_empty()) else {
+            return false;
+        };
+        let ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        ledger
+            .last_model
+            .as_deref()
+            .is_some_and(|prev| prev != next)
+    }
+
+    /// Update the canonical cache-miss tracker from an accepted main model
+    /// call's [`Usage`] and populate cumulative/miss telemetry on `ctx.report`.
+    pub(crate) fn record_main_cache_usage(&self, usage: &Usage, ctx: &mut CommittedCallContext) {
+        let (missed, snap) = {
+            let mut tracker = self.cache_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let missed = tracker.record_main(usage);
+            (missed, tracker.snapshot())
+        };
+        ctx.report.missed_cache_tokens = snap.missed_cache_tokens;
+        ctx.report.prev_prompt_tokens = snap.prev_prompt_tokens;
+        if snap.reported_cache {
+            ctx.report.session_cache_read_tokens = Some(snap.session_cache_read_tokens);
+            ctx.report.session_prompt_tokens = Some(snap.session_prompt_tokens);
+            ctx.report.session_missed_cache_tokens = Some(snap.session_missed_cache_tokens);
+        }
+        if missed >= loom_session::CACHE_MISS_DIAGNOSTIC_THRESHOLD_TOKENS {
+            let prev_prompt = snap.prev_prompt_tokens.unwrap_or(0);
+            ctx.report.cache_miss = Some(CacheMissEvent {
+                context_epoch: ctx.report.context_epoch,
+                missed_tokens: missed,
+                prev_prompt_tokens: prev_prompt,
+                curr_prompt_tokens: usage.prompt_tokens(),
+                cache_read_tokens: usage.cache_read_input_tokens.unwrap_or(0),
+                epoch_switch_reason: ctx
+                    .report
+                    .epoch_switch_reason
+                    .filter(|r| *r != EpochSwitchReason::Initial),
+                idle_gap_secs: ctx.idle_gap_secs,
+                model_changed: ctx.model_changed,
+            });
+        } else {
+            ctx.report.cache_miss = None;
+        }
+    }
+
     fn build_terminal_failure_report(&self, pending: Option<&PendingCallContext>) -> ContextReport {
         if let Some(pending) = pending {
             let s0_estimated_tokens = estimate_s0_rendered_tokens(
@@ -258,6 +330,7 @@ impl RuntimeRequestProjector {
             let mut report = ContextReport {
                 context_epoch: self.context_epoch(),
                 epoch_switch_reason: None,
+                epoch_switch: None,
                 s0_estimated_tokens,
                 s1_estimated_tokens,
                 s2_estimated_tokens,
@@ -281,6 +354,12 @@ impl RuntimeRequestProjector {
                 cache_read_tokens: None,
                 cache_write_tokens: None,
                 cache_hit_ratio: None,
+                missed_cache_tokens: None,
+                prev_prompt_tokens: None,
+                session_cache_read_tokens: None,
+                session_prompt_tokens: None,
+                session_missed_cache_tokens: None,
+                cache_miss: None,
                 cold_start_or_ttl: false,
                 hook_summary: self.current_hook_summary(),
                 middleware_report: self.current_middleware_report(),
@@ -303,6 +382,7 @@ impl RuntimeRequestProjector {
         let mut report = self.last_report().unwrap_or_else(|| ContextReport {
             context_epoch: self.context_epoch(),
             epoch_switch_reason: None,
+            epoch_switch: None,
             s0_estimated_tokens: 0,
             s1_estimated_tokens: 0,
             s2_estimated_tokens: 0,
@@ -326,6 +406,12 @@ impl RuntimeRequestProjector {
             cache_read_tokens: None,
             cache_write_tokens: None,
             cache_hit_ratio: None,
+            missed_cache_tokens: None,
+            prev_prompt_tokens: None,
+            session_cache_read_tokens: None,
+            session_prompt_tokens: None,
+            session_missed_cache_tokens: None,
+            cache_miss: None,
             cold_start_or_ttl: false,
             hook_summary: self.current_hook_summary(),
             middleware_report: self.current_middleware_report(),
@@ -354,6 +440,11 @@ pub(crate) struct StagedProjection {
     pub omitted_media_count: usize,
     pub now: Instant,
     pub ttl_triggered: bool,
+    pub prev_last_request_at: Option<Instant>,
+    pub tokens_before_mc_est: usize,
+    pub compacted_batches: usize,
+    pub invalidated_prefix_tokens_est: usize,
+    pub model: Option<String>,
     pub s3_stats: Option<S3GateStats>,
 }
 
@@ -372,6 +463,7 @@ pub(crate) struct PendingCallContext {
     pub messages: Vec<Message>,
     pub ephemeral_tail: Vec<Message>,
     pub ephemeral_tail_meta: Vec<EphemeralItemMeta>,
+    pub model_changed: bool,
 }
 
 /// Committed pre-send metadata held while a provider stream that already
@@ -384,6 +476,8 @@ pub(crate) struct CommittedCallContext {
     pub s0_tokens: usize,
     pub message_count: usize,
     pub s3_tokens: usize,
+    pub idle_gap_secs: Option<u64>,
+    pub model_changed: bool,
 }
 
 /// Encode `S0 + S1 + S2` as an append-only canonical byte stream (one JSON
@@ -484,6 +578,16 @@ pub(crate) fn commit_staged_into_ledger(
     let prev_initialized = ledger.initialized;
     let prev_system_digest = ledger.system_digest.clone();
     let prev_exposed_tool_defs = ledger.exposed_tool_defs.clone();
+    let prev_model = ledger.last_model.clone();
+    let tokens_before_mc_est = staged.tokens_before_mc_est;
+    let compacted_batches = staged.compacted_batches;
+    let staged_invalidated_tokens_est = staged.invalidated_prefix_tokens_est;
+    let current_model = staged
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string);
 
     let final_sys_digest = sha256_hex(rendered_system.as_bytes());
     let final_tool_defs = tool_definitions_with_digests(tools);
@@ -580,6 +684,7 @@ pub(crate) fn commit_staged_into_ledger(
     next_ledger.last_committed_message_count = messages.len();
     next_ledger.last_omitted_media_count = staged.omitted_media_count;
     next_ledger.last_request_at = Some(staged.now);
+    next_ledger.last_model = current_model.or(prev_model);
     next_ledger.initialized = true;
     *ledger = next_ledger;
 
@@ -593,6 +698,46 @@ pub(crate) fn commit_staged_into_ledger(
         .saturating_add(s1_estimated_tokens)
         .saturating_add(s2_estimated_tokens)
         .saturating_add(s3_estimated_tokens);
+
+    let epoch_switch = epoch_switch_reason
+        .filter(|reason| *reason != EpochSwitchReason::Initial)
+        .map(|reason| {
+            let tokens_after_est = s0_estimated_tokens
+                .saturating_add(s1_estimated_tokens)
+                .saturating_add(s2_estimated_tokens);
+            let tokens_before_est = tokens_before_mc_est.max(tokens_after_est);
+            let saved_tokens_est = tokens_before_est.saturating_sub(tokens_after_est);
+            let omitted_media_delta =
+                staged.omitted_media_count as i64 - prev_omitted_media_count as i64;
+            let invalidated_prefix_tokens_est = if staged_invalidated_tokens_est > 0 {
+                staged_invalidated_tokens_est
+            } else if matches!(
+                reason,
+                EpochSwitchReason::SystemPromptChanged
+                    | EpochSwitchReason::ToolSchemaChanged
+                    | EpochSwitchReason::PrefixDiverged
+            ) && !prev_prefix_bytes.is_empty()
+            {
+                prev_prefix_bytes.len().saturating_sub(lcp_bytes) / 4
+            } else if reason == EpochSwitchReason::Microcompact
+                && staged.omitted_media_count != prev_omitted_media_count
+                && !prev_messages_bytes.is_empty()
+            {
+                prev_messages_bytes.len().saturating_sub(msg_lcp_bytes) / 4
+            } else {
+                0
+            };
+            ContextEpochSwitchEvent {
+                epoch_id: ledger.epoch_id,
+                reason,
+                tokens_before_est,
+                tokens_after_est,
+                saved_tokens_est,
+                compacted_batches,
+                omitted_media_delta,
+                invalidated_prefix_tokens_est,
+            }
+        });
 
     let (s3_trimmed_count, s3_dropped_count) = match &staged.s3_stats {
         Some(stats) => (stats.trimmed_count, stats.dropped_count),
@@ -610,6 +755,7 @@ pub(crate) fn commit_staged_into_ledger(
     ContextReport {
         context_epoch: ledger.epoch_id,
         epoch_switch_reason,
+        epoch_switch,
         s0_estimated_tokens,
         s1_estimated_tokens,
         s2_estimated_tokens,
@@ -633,6 +779,12 @@ pub(crate) fn commit_staged_into_ledger(
         cache_read_tokens: None,
         cache_write_tokens: None,
         cache_hit_ratio: None,
+        missed_cache_tokens: None,
+        prev_prompt_tokens: None,
+        session_cache_read_tokens: None,
+        session_prompt_tokens: None,
+        session_missed_cache_tokens: None,
+        cache_miss: None,
         cold_start_or_ttl,
         hook_summary,
         middleware_report,
@@ -736,7 +888,12 @@ impl Middleware for ProjectionCommitMiddleware {
             );
         }
 
-        let pending = if let Some(staged) = self.projector.take_staged_projection() {
+        let pending = if let Some(mut staged) = self.projector.take_staged_projection() {
+            let model_trimmed = request.model.trim();
+            if !model_trimmed.is_empty() {
+                staged.model = Some(model_trimmed.to_string());
+            }
+            let model_changed = self.projector.would_change_model(staged.model.as_deref());
             let ctx = PendingCallContext {
                 model_call_id: request.attempt.model_call_id.clone(),
                 reprojection_attempt: request.reprojection_attempt,
@@ -747,6 +904,7 @@ impl Middleware for ProjectionCommitMiddleware {
                 messages: request.messages.clone(),
                 ephemeral_tail: request.ephemeral_tail.clone(),
                 ephemeral_tail_meta: request.ephemeral_tail_meta.clone(),
+                model_changed,
             };
             if let Some(err) = self.check_hard_input_limit(&request) {
                 return self.hard_input_limit_stream(err, Some(ctx));
@@ -840,6 +998,7 @@ impl Stream for CommitTelemetryStream {
                             let report = this.commit_if_needed().map(|ctx| {
                                 if let Some(usage) = usage {
                                     enrich_report_with_usage(&mut ctx.report, &usage);
+                                    projector.record_main_cache_usage(&usage, ctx);
                                     projector.record_epoch_usage_anchor(EpochUsageAnchor {
                                         epoch_id: ctx.report.context_epoch,
                                         prompt_tokens: usize::try_from(usage.prompt_tokens())
@@ -848,6 +1007,8 @@ impl Stream for CommitTelemetryStream {
                                         anchor_message_count: ctx.message_count,
                                         anchor_s3_tokens: ctx.s3_tokens,
                                     });
+                                } else {
+                                    ctx.report.cache_miss = None;
                                 }
                                 ctx.report.hook_summary = projector.current_hook_summary();
                                 if let Some(mut mw) = projector

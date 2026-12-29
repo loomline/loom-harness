@@ -609,6 +609,7 @@ async fn define_subagent_and_list_subagents_and_resume_reconciliation() {
                     ..Default::default()
                 },
                 model: Some("test-model".to_string()),
+                origin: loom_session::UsageOrigin::Main,
             },
         )
         .unwrap();

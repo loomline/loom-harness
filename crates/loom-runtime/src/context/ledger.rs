@@ -75,6 +75,7 @@ pub struct ProjectionLedger {
     pub(crate) last_committed_message_count: usize,
     pub(crate) last_microcompact_batch_count: Option<usize>,
     pub(crate) microcompact_cooldown_active: bool,
+    pub(crate) last_model: Option<String>,
 }
 
 impl Default for ProjectionLedger {
@@ -106,6 +107,7 @@ impl ProjectionLedger {
             last_committed_message_count: 0,
             last_microcompact_batch_count: None,
             microcompact_cooldown_active: false,
+            last_model: None,
         }
     }
 
@@ -126,6 +128,7 @@ impl ProjectionLedger {
         self.last_committed_message_count = 0;
         self.last_microcompact_batch_count = None;
         self.microcompact_cooldown_active = false;
+        self.last_model = None;
         self.last_request_at = None;
         self.epoch_anchor = AnchorState::Cleared;
         self.initialized = false;

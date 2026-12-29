@@ -36,7 +36,8 @@ pub use compaction::{
 pub use entry::{
     CURRENT_SCHEMA_VERSION, EntryId, EntryKind, ExtensionContentVisibility,
     ExtensionInputVisibility, ExtensionStateLevel, ExtensionStateStatus, LeafRecord, ParsedLine,
-    SessionEntry, SubagentNotificationKind, migrate_entry, parse_entry_line, parse_entry_line_at,
+    SessionEntry, SubagentNotificationKind, UsageOrigin, migrate_entry, parse_entry_line,
+    parse_entry_line_at,
 };
 pub use erasure::{
     EntryErasureRequest, EntryErasureResult, REDACTED_CONTENT_PLACEHOLDER, ValidatedErasureRequest,
@@ -87,4 +88,8 @@ pub use session::{
 };
 pub use store::{FileSessionStore, SessionStore, SessionSummary, validate_session_id};
 pub use tree::{SessionTree, SessionTreeNode, session_tree};
-pub use usage::{ModelUsageTotals, latest_usage, latest_usage_model, record_usage, usage_totals};
+pub use usage::{
+    CACHE_MISS_DIAGNOSTIC_THRESHOLD_TOKENS, CACHE_MISS_NOISE_FLOOR_TOKENS, CacheMissTracker,
+    CacheUsageTelemetry, ModelUsageTotals, cache_miss_tracker, cache_usage_telemetry, latest_usage,
+    latest_usage_model, record_usage, record_usage_with_origin, usage_totals,
+};

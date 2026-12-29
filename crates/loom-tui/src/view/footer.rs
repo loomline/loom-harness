@@ -10,7 +10,8 @@ use crate::width::truncate_with_ellipsis;
 use super::footer_priority::{FooterSegment, FooterTier, compose_prioritized_footer};
 use super::format::{
     activity_label, context_usage_percent, format_cache_hit, format_context_usage,
-    format_tok_per_sec, sanitize_inline, spinner_frame, truncate_spans,
+    format_tok_per_sec, is_cache_dilution_only, is_true_cache_miss, sanitize_inline, spinner_frame,
+    truncate_spans,
 };
 
 /// Build the footer line for the current state, fitting exactly `width` cells.
@@ -280,7 +281,12 @@ pub(crate) fn footer_right_segments(
             ctx_style,
         ));
         if let Some(cache) = format_cache_hit(context) {
-            segs.push(FooterSegment::text(FooterTier::Normal, cache, theme.footer));
+            let cache_style = if !is_cache_dilution_only(context) && is_true_cache_miss(context) {
+                theme.warning
+            } else {
+                theme.footer
+            };
+            segs.push(FooterSegment::text(FooterTier::Normal, cache, cache_style));
         }
     }
     if let Some(tok_s) = state.output_tokens_per_sec.and_then(format_tok_per_sec) {

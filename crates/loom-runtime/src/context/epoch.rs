@@ -20,6 +20,24 @@ pub enum EpochSwitchReason {
     PrefixDiverged,
 }
 
+impl EpochSwitchReason {
+    /// Canonical `snake_case` wire identifier matching serde serialization.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::DurableCompaction => "durable_compaction",
+            Self::Microcompact => "microcompact",
+            Self::SystemPromptChanged => "system_prompt_changed",
+            Self::ToolSchemaChanged => "tool_schema_changed",
+            Self::SecurityRevocation => "security_revocation",
+            Self::BranchSwitch => "branch_switch",
+            Self::SecurityErasure => "security_erasure",
+            Self::ExplicitReset => "explicit_reset",
+            Self::PrefixDiverged => "prefix_diverged",
+        }
+    }
+}
+
 /// Lowercase hex-encoded SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let hash = digest(&SHA256, bytes);

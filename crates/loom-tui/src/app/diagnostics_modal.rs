@@ -21,6 +21,54 @@ pub(crate) const DEFAULT_TOAST_TTL_MS: u64 = 5_000;
 /// Canonical display order for diagnostic source groups.
 pub const DIAGNOSTIC_GROUPS: &[&str] = &["MCP", "Extension", "Resource", "Model", "Runtime"];
 
+pub(crate) fn cache_miss_diagnostic(
+    event: &loom_app_client::SessionEvent,
+) -> Option<DiagnosticEntry> {
+    let loom_app_client::SessionEvent::CacheMissDiagnostic {
+        context_epoch,
+        missed_tokens,
+        prev_prompt_tokens,
+        curr_prompt_tokens,
+        cache_read_tokens,
+        epoch_switch_reason,
+        idle_gap_secs,
+        model_changed,
+    } = event
+    else {
+        return None;
+    };
+    let mut causes = Vec::new();
+    if let Some(reason) = epoch_switch_reason.as_deref() {
+        causes.push(reason.to_string());
+    }
+    if let Some(gap) = idle_gap_secs
+        && *gap > 0
+    {
+        causes.push(format!("idle {gap}s"));
+    }
+    if *model_changed {
+        causes.push("model changed".to_string());
+    }
+    let cause_text = if causes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", causes.join(", "))
+    };
+    Some(DiagnosticEntry {
+        key: format!("cache_miss:epoch:{context_epoch}"),
+        source: "Runtime".to_string(),
+        level: DiagnosticLevel::Warning,
+        summary: format!(
+            "cache miss: {} tokens{cause_text}",
+            crate::view::format::compact_tokens(*missed_tokens)
+        ),
+        detail: Some(format!(
+            "epoch={context_epoch} prev_prompt={prev_prompt_tokens} curr_prompt={curr_prompt_tokens} cache_read={cache_read_tokens}"
+        )),
+        remediation: None,
+    })
+}
+
 /// One deduplicated diagnostic tracked in [`AppState::diagnostics`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientDiagnostic {

@@ -486,6 +486,11 @@ mod context_usage_tests {
                 context_window: 1000,
                 cache_read_input_tokens: Some(10),
                 cache_creation_input_tokens: None,
+                session_cache_read_tokens: Some(10),
+                session_prompt_tokens: Some(110),
+                prev_prompt_tokens: None,
+                missed_cache_tokens: None,
+                session_missed_cache_tokens: Some(0),
             })
         );
         translator.translate(&AgentEvent::TurnEnd { turn: 0 });
@@ -503,6 +508,11 @@ mod context_usage_tests {
                 context_window: 1000,
                 cache_read_input_tokens: Some(10),
                 cache_creation_input_tokens: None,
+                session_cache_read_tokens: Some(10),
+                session_prompt_tokens: Some(110),
+                prev_prompt_tokens: None,
+                missed_cache_tokens: None,
+                session_missed_cache_tokens: Some(0),
             })
         );
     }

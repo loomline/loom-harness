@@ -344,6 +344,15 @@ impl SessionBackend for RuntimeSessionBackend {
         self.session.extension_content_drainer()
     }
 
+    fn take_context_events(&mut self) -> Vec<loom_protocol::SessionEvent> {
+        self.session.request_projector().drain_context_events()
+    }
+
+    fn context_event_drainer(&self) -> Option<loom_app_server::ContextEventDrainer> {
+        let projector = Arc::clone(self.session.request_projector());
+        Some(Arc::new(move || projector.drain_context_events()))
+    }
+
     fn client_ui_state(
         &self,
     ) -> (
@@ -516,6 +525,11 @@ impl SessionBackend for RuntimeSessionBackend {
             context_window: usage.context_window,
             cache_read_input_tokens: usage.cache_read_input_tokens,
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            session_cache_read_tokens: usage.session_cache_read_tokens,
+            session_prompt_tokens: usage.session_prompt_tokens,
+            prev_prompt_tokens: usage.prev_prompt_tokens,
+            missed_cache_tokens: usage.missed_cache_tokens,
+            session_missed_cache_tokens: usage.session_missed_cache_tokens,
         })
     }
 

@@ -213,6 +213,11 @@ impl AppState {
                     "Model", error,
                 ));
             }
+            SessionEvent::CacheMissDiagnostic { .. } => {
+                if let Some(entry) = super::diagnostics_modal::cache_miss_diagnostic(event) {
+                    self.record_diagnostic(entry);
+                }
+            }
             SessionEvent::Diagnostic { diagnostic } => {
                 self.record_diagnostic(diagnostic.clone());
             }

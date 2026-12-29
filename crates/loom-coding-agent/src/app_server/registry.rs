@@ -532,8 +532,10 @@ pub(crate) fn latest_model_identity(session: &Session) -> (Option<String>, Optio
                 Some((Some(model.clone()), provider.clone()))
             }
             EntryKind::Usage {
-                model: Some(model), ..
-            } => Some((Some(model.clone()), None)),
+                model: Some(model),
+                origin,
+                ..
+            } if origin.is_main() => Some((Some(model.clone()), None)),
             _ => None,
         })
         .unwrap_or((None, None))
@@ -746,6 +748,7 @@ mod tests {
                         budget_units: None,
                         reasoning_tokens: None,
                     },
+                    origin: loom_session::UsageOrigin::Main,
                 },
             )
             .unwrap();

@@ -126,16 +126,27 @@ fn entry_label(entry: &SessionEntry) -> Option<String> {
             .unwrap_or_else(|| "custom".to_string()),
         EntryKind::CustomMessage { custom_type, .. } => format!("custom message: {custom_type}"),
         EntryKind::BranchSummary { summary, .. } => summary.clone(),
-        EntryKind::Usage { model, usage } => match model {
-            Some(model) => format!(
-                "usage: {model} ({} in, {} out)",
-                usage.input_tokens, usage.output_tokens
-            ),
-            None => format!(
-                "usage ({} in, {} out)",
-                usage.input_tokens, usage.output_tokens
-            ),
-        },
+        EntryKind::Usage {
+            model,
+            usage,
+            origin,
+        } => {
+            let prefix = if origin.is_main() {
+                "usage"
+            } else {
+                "usage (aux)"
+            };
+            match model {
+                Some(model) => format!(
+                    "{prefix}: {model} ({} in, {} out)",
+                    usage.input_tokens, usage.output_tokens
+                ),
+                None => format!(
+                    "{prefix} ({} in, {} out)",
+                    usage.input_tokens, usage.output_tokens
+                ),
+            }
+        }
         EntryKind::PromptSnapshot { sections, .. } => {
             format!("system prompt ({} sections)", sections.len())
         }

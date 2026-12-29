@@ -123,6 +123,16 @@ pub struct ContextUsage {
     pub cache_read_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_cache_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_missed_cache_tokens: Option<u64>,
 }
 
 /// Snapshot of provider quota / rate-limit headers reported on the session.
@@ -392,6 +402,34 @@ pub enum SessionEvent {
     QueuedInputsUpdated {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         items: Vec<crate::results::QueuedInputItem>,
+    },
+    /// Durable observability event emitted when request projection switches
+    /// to a new non-initial context epoch (for example microcompact, system
+    /// prompt change, tool schema change, or prefix divergence).
+    ContextEpochSwitched {
+        epoch_id: u64,
+        reason: String,
+        tokens_before_est: usize,
+        tokens_after_est: usize,
+        saved_tokens_est: usize,
+        compacted_batches: usize,
+        omitted_media_delta: i64,
+        invalidated_prefix_tokens_est: usize,
+    },
+    /// Durable diagnostic event emitted when a main model call misses at least
+    /// the diagnostic threshold of previously cached prompt tokens.
+    CacheMissDiagnostic {
+        context_epoch: u64,
+        missed_tokens: u64,
+        prev_prompt_tokens: u64,
+        curr_prompt_tokens: u64,
+        cache_read_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch_switch_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_gap_secs: Option<u64>,
+        #[serde(default)]
+        model_changed: bool,
     },
     /// Live diagnostic notification (for example MCP/extension/runtime issues).
     Diagnostic {

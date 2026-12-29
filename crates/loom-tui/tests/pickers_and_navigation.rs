@@ -689,6 +689,7 @@ fn footer_colors_context_usage_and_shows_scroll_and_loading_indicators() {
         context_window: 1_000,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        ..Default::default()
     });
     let scene_warn = compose(&mut state, Rect::new(0, 0, 80, 12), &theme);
     let warn_span = scene_warn.footer.unwrap().lines[0]
@@ -704,6 +705,7 @@ fn footer_colors_context_usage_and_shows_scroll_and_loading_indicators() {
         context_window: 1_000,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        ..Default::default()
     });
     let scene_err = compose(&mut state, Rect::new(0, 0, 80, 12), &theme);
     let err_span = scene_err.footer.unwrap().lines[0]
@@ -813,6 +815,7 @@ fn resumable_capsule_compact_focus_compaction_timeline_and_fork_refresh() {
             context_window: 100_000,
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
+            ..Default::default()
         }),
         tokens_before: Some(64_000),
         summary: Some("Condensed decisions".to_string()),
