@@ -1,4 +1,5 @@
-//! Session-scoped auxiliary job service keyed by `(session_id, job_id)`.
+//! Session- and extension-scoped auxiliary job service keyed by
+//! `(session_id, extension_id, job_id)`.
 //!
 //! Prevents cross-session leakage, supports generation- and session-scoped
 //! cancellation (including subagent exit cleanup), verifies `(session_id,
@@ -40,7 +41,7 @@ impl JobStatus {
     }
 }
 
-/// Snapshot of one job record keyed by `(session_id, job_id)`.
+/// Snapshot of one job record keyed by `(session_id, extension_id, job_id)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobRecord {
     pub job_id: String,
@@ -150,34 +151,37 @@ struct JobEntry {
     cancel: CancellationToken,
 }
 
-/// Session- and generation-isolated [`JobService`].
+type JobKey = (String, String, String);
+
+struct FallbackWorker {
+    handle: tokio::runtime::Handle,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for FallbackWorker {
+    fn drop(&mut self) {
+        // Dropping/sending wakes the dedicated current_thread worker so it exits
+        // cleanly without blocking or panicking inside a Tokio runtime.
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Session-, extension-, and generation-isolated [`JobService`].
 pub struct ScopedJobService {
     log_namespace: String,
     submit_capability: String,
     cancel_capability: String,
     read_capability: String,
     next_id: AtomicU64,
-    entries: Arc<RwLock<HashMap<(String, String), JobEntry>>>,
+    entries: Arc<RwLock<HashMap<JobKey, JobEntry>>>,
     executor: RwLock<Option<Arc<dyn JobExecutor>>>,
     completion_sink: Arc<RwLock<Option<JobCompletionSink>>>,
     generation_check: Arc<RwLock<Option<ActiveGenerationCheck>>>,
     idle_notify: Arc<RwLock<Option<Arc<Notify>>>>,
     runtime_handle: RwLock<Option<tokio::runtime::Handle>>,
-    fallback_runtime: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
-}
-
-impl Drop for ScopedJobService {
-    fn drop(&mut self) {
-        if let Some(rt) = self
-            .fallback_runtime
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            // Non-blocking teardown so dropping inside a Tokio runtime never panics.
-            rt.shutdown_background();
-        }
-    }
+    fallback_worker: std::sync::Mutex<Option<FallbackWorker>>,
 }
 
 impl ScopedJobService {
@@ -194,26 +198,51 @@ impl ScopedJobService {
             generation_check: Arc::new(RwLock::new(None)),
             idle_notify: Arc::new(RwLock::new(None)),
             runtime_handle: RwLock::new(None),
-            fallback_runtime: std::sync::Mutex::new(None),
+            fallback_worker: std::sync::Mutex::new(None),
         }
     }
 
     fn fallback_handle(&self) -> Result<tokio::runtime::Handle, ServiceError> {
         let mut guard = self
-            .fallback_runtime
+            .fallback_worker
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(rt) = guard.as_ref() {
-            return Ok(rt.handle().clone());
+        if let Some(worker) = guard.as_ref() {
+            return Ok(worker.handle.clone());
         }
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("loom-ext-job")
-            .enable_all()
-            .build()
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ready_tx, ready_rx) =
+            std::sync::mpsc::sync_channel::<Result<tokio::runtime::Handle, String>>(1);
+        std::thread::Builder::new()
+            .name("loom-ext-job".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err.to_string()));
+                        return;
+                    }
+                };
+                let handle = rt.handle().clone();
+                if ready_tx.send(Ok(handle)).is_err() {
+                    return;
+                }
+                rt.block_on(async {
+                    let _ = shutdown_rx.await;
+                });
+            })
+            .map_err(|err| ServiceError::Internal(format!("failed to spawn job worker: {err}")))?;
+        let handle = ready_rx
+            .recv()
+            .map_err(|err| ServiceError::Internal(format!("job worker init failed: {err}")))?
             .map_err(|err| ServiceError::Internal(format!("failed to start job runtime: {err}")))?;
-        let handle = rt.handle().clone();
-        *guard = Some(rt);
+        *guard = Some(FallbackWorker {
+            handle: handle.clone(),
+            shutdown: Some(shutdown_tx),
+        });
         Ok(handle)
     }
 
@@ -347,7 +376,7 @@ impl ScopedJobService {
         let mut cancelled = Vec::new();
         {
             let mut entries = self.entries.write().expect("job entries lock poisoned");
-            for ((entry_session, _), entry) in entries.iter_mut() {
+            for ((entry_session, _, _), entry) in entries.iter_mut() {
                 if entry_session == session_id && entry.record.status.is_active() {
                     entry.cancel.cancel();
                     entry.record.status = JobStatus::Cancelled;
@@ -384,7 +413,7 @@ impl ScopedJobService {
             .read()
             .expect("job entries lock poisoned")
             .iter()
-            .filter(|((entry_session, _), entry)| {
+            .filter(|((entry_session, _, _), entry)| {
                 entry_session == session_id && entry.record.status.is_active()
             })
             .count()
@@ -401,10 +430,34 @@ impl ScopedJobService {
         job_id: &str,
         outcome: Result<Value, String>,
     ) -> Result<bool, ServiceError> {
+        let ext_id = self
+            .entries
+            .read()
+            .expect("job entries lock poisoned")
+            .iter()
+            .find(|((s, _, j), _)| s == session_id && j == job_id)
+            .map(|((_, e, _), _)| e.clone());
+        let Some(ext_id) = ext_id else {
+            self.notify_idle();
+            return Ok(false);
+        };
+        self.complete_job_for(session_id, &ext_id, job_id, outcome)
+            .await
+    }
+
+    /// Completes a pending/running job scoped to `(session_id, extension_id, job_id)`.
+    pub async fn complete_job_for(
+        &self,
+        session_id: &str,
+        extension_id: &str,
+        job_id: &str,
+        outcome: Result<Value, String>,
+    ) -> Result<bool, ServiceError> {
         let record = finalize_job(
             &self.entries,
             &self.generation_check,
             session_id,
+            extension_id,
             job_id,
             outcome,
         );
@@ -429,7 +482,26 @@ impl ScopedJobService {
         self.entries
             .read()
             .expect("job entries lock poisoned")
-            .get(&(session_id.to_string(), job_id.to_string()))
+            .iter()
+            .find(|((s, _, j), _)| s == session_id && j == job_id)
+            .map(|(_, entry)| entry.record.clone())
+    }
+
+    /// Fetches a typed [`JobRecord`] scoped to `(session_id, extension_id, job_id)`.
+    pub fn get_record_for(
+        &self,
+        session_id: &str,
+        extension_id: &str,
+        job_id: &str,
+    ) -> Option<JobRecord> {
+        self.entries
+            .read()
+            .expect("job entries lock poisoned")
+            .get(&(
+                session_id.to_string(),
+                extension_id.to_string(),
+                job_id.to_string(),
+            ))
             .map(|entry| entry.record.clone())
     }
 }
@@ -452,13 +524,18 @@ fn notify_idle_waiters(idle_notify: &RwLock<Option<Arc<Notify>>>) {
 }
 
 fn finalize_job(
-    entries: &RwLock<HashMap<(String, String), JobEntry>>,
+    entries: &RwLock<HashMap<JobKey, JobEntry>>,
     generation_check: &RwLock<Option<ActiveGenerationCheck>>,
     session_id: &str,
+    extension_id: &str,
     job_id: &str,
     outcome: Result<Value, String>,
 ) -> Option<JobRecord> {
-    let key = (session_id.to_string(), job_id.to_string());
+    let key = (
+        session_id.to_string(),
+        extension_id.to_string(),
+        job_id.to_string(),
+    );
     let generation = {
         let guard = entries.read().expect("job entries lock poisoned");
         let entry = guard.get(&key)?;
@@ -592,7 +669,11 @@ impl JobService for ScopedJobService {
         let job_id = requested_id
             .unwrap_or_else(|| format!("job-{}", self.next_id.fetch_add(1, Ordering::Relaxed)));
         probe_record.job_id = job_id.clone();
-        let key = (scope.session_id.clone(), job_id.clone());
+        let key = (
+            scope.session_id.clone(),
+            extension_id.to_string(),
+            job_id.clone(),
+        );
         let cancel = CancellationToken::new();
         let record = probe_record;
 
@@ -600,7 +681,7 @@ impl JobService for ScopedJobService {
             let mut entries = self.entries.write().expect("job entries lock poisoned");
             if entries.contains_key(&key) {
                 return Err(ServiceError::InvalidParams(format!(
-                    "job `{job_id}` already exists in session `{}`",
+                    "job `{job_id}` already exists for extension `{extension_id}` in session `{}`",
                     scope.session_id
                 )));
             }
@@ -635,6 +716,7 @@ impl JobService for ScopedJobService {
             let completion_sink = self.completion_sink.clone();
             let idle_notify = self.idle_notify.clone();
             let session_id = scope.session_id.clone();
+            let owner_extension_id = extension_id.to_string();
             let spawned_job_id = job_id.clone();
             let runtime_handle = self
                 .runtime_handle
@@ -647,6 +729,7 @@ impl JobService for ScopedJobService {
                     &entries,
                     &generation_check,
                     &session_id,
+                    &owner_extension_id,
                     &spawned_job_id,
                     outcome,
                 );
@@ -716,22 +799,29 @@ impl ScopedJobService {
         extension_id: &str,
         job_id: &str,
     ) -> Result<bool, ServiceError> {
-        let key = (scope.session_id.clone(), job_id.to_string());
+        let key = (
+            scope.session_id.clone(),
+            extension_id.to_string(),
+            job_id.to_string(),
+        );
         let mut transitioned: Option<(JobStatus, JobRecord)> = None;
         {
             let mut entries = self.entries.write().expect("job entries lock poisoned");
             let Some(entry) = entries.get_mut(&key) else {
+                if let Some((_, other)) = entries
+                    .iter()
+                    .find(|((s, _, j), _)| s == &scope.session_id && j == job_id)
+                {
+                    return Err(ServiceError::OwnershipViolation(format!(
+                        "extension `{extension_id}` cannot cancel job `{job_id}` owned by `{}`",
+                        other.record.extension_id
+                    )));
+                }
                 return Err(ServiceError::NotFound(format!(
                     "job `{job_id}` not found in session `{}`",
                     scope.session_id
                 )));
             };
-            if entry.record.extension_id != extension_id {
-                return Err(ServiceError::OwnershipViolation(format!(
-                    "extension `{extension_id}` cannot cancel job `{job_id}` owned by `{}`",
-                    entry.record.extension_id
-                )));
-            }
             entry.cancel.cancel();
             if entry.record.status.is_active() {
                 let prev = entry.record.status;
@@ -771,12 +861,11 @@ impl ScopedJobService {
             .read()
             .expect("job executor lock poisoned")
             .clone();
-        if let Some(record) = self.get_record(&scope.session_id, job_id) {
-            if let Some(ext) = extension_id
-                && record.extension_id != ext
-            {
-                return Ok(None);
-            }
+        let found = match extension_id {
+            Some(ext) => self.get_record_for(&scope.session_id, ext, job_id),
+            None => self.get_record(&scope.session_id, job_id),
+        };
+        if let Some(record) = found {
             if let Some(executor) = executor.as_ref() {
                 if !executor.is_visible_on_active_branch(scope, &record) {
                     return Ok(None);
@@ -817,9 +906,9 @@ impl ScopedJobService {
             .read()
             .expect("job entries lock poisoned")
             .iter()
-            .filter(|((entry_session, _), entry)| {
+            .filter(|((entry_session, entry_ext, _), _)| {
                 entry_session == &scope.session_id
-                    && extension_id.is_none_or(|ext| entry.record.extension_id == ext)
+                    && extension_id.is_none_or(|ext| entry_ext == ext)
             })
             .map(|(_, entry)| entry.record.clone())
             .collect();

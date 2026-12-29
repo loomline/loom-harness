@@ -1,6 +1,7 @@
 //! Declarative UI step flattening, answer parsing, and prompt formatting for
 //! the line REPL extension UI pump.
 
+use loom_protocol::ui::UiAction;
 use loom_protocol::{MAX_UI_VALUE_BYTES, UiDocument, UiListItem, UiNode};
 use serde_json::Value as JsonValue;
 
@@ -47,6 +48,9 @@ pub(super) enum Field {
         placeholder: Option<String>,
         default: Option<String>,
     },
+    Action {
+        actions: Vec<UiAction>,
+    },
 }
 
 impl Field {
@@ -56,6 +60,7 @@ impl Field {
             | Field::Select { id, .. }
             | Field::MultiSelect { id, .. }
             | Field::Input { id, .. } => id,
+            Field::Action { .. } => "",
         }
     }
 }
@@ -159,6 +164,11 @@ pub(super) fn flatten_document(document: &UiDocument) -> Vec<Step> {
     for node in &document.body {
         flatten_node(node, &mut steps);
     }
+    if !document.actions.is_empty() {
+        steps.push(Step::Field(Field::Action {
+            actions: document.actions.clone(),
+        }));
+    }
     steps
 }
 
@@ -238,6 +248,24 @@ pub(super) fn parse_answer(field: &Field, line: &str) -> Result<JsonValue, Strin
                 return Err(format!("input exceeds {MAX_UI_VALUE_BYTES} bytes"));
             }
             Ok(JsonValue::String(line.to_string()))
+        }
+        Field::Action { actions } => {
+            if trimmed.is_empty() {
+                return Err(format!("expected 1-{} or an action id", actions.len()));
+            }
+            if let Ok(number) = trimmed.parse::<usize>() {
+                if (1..=actions.len()).contains(&number) {
+                    return Ok(JsonValue::String(actions[number - 1].id.clone()));
+                }
+                return Err(format!("expected 1-{} or an action id", actions.len()));
+            }
+            if let Some(action) = actions
+                .iter()
+                .find(|a| a.id == trimmed || a.label == trimmed)
+            {
+                return Ok(JsonValue::String(action.id.clone()));
+            }
+            Err(format!("expected 1-{} or an action id", actions.len()))
         }
     }
 }
@@ -338,6 +366,18 @@ pub(super) fn write_field_prompt(field: &Field, write: &dyn Fn(&str)) {
                 None => label,
             };
             emit(write, &prompt);
+        }
+        Field::Action { actions } => {
+            for (index, action) in actions.iter().enumerate() {
+                let label = sanitize_inline(&action.label);
+                let id = sanitize_inline(&action.id);
+                if label == id {
+                    emit(write, &format!("  {}) {label}", index + 1));
+                } else {
+                    emit(write, &format!("  {}) {label} ({id})", index + 1));
+                }
+            }
+            emit(write, &format!("Action [1-{}]", actions.len()));
         }
     }
 }

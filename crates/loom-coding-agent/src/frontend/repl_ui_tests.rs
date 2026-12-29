@@ -678,3 +678,69 @@ async fn update_of_queued_request_to_static_resolves_waiter() {
     harness.line(":cancel");
     assert!(!harness.output().contains("── Second ──"));
 }
+
+#[tokio::test]
+async fn document_actions_prompt_and_emit_selected_action_id() {
+    use loom_protocol::ui::{UiAction, UiActionStyle};
+
+    let mut harness = Harness::new();
+    let document = UiDocument {
+        title: Some("Review".to_string()),
+        body: vec![input("note", "Note", Some("lgtm"))],
+        actions: vec![
+            UiAction {
+                id: "approve".to_string(),
+                label: "Approve".to_string(),
+                style: UiActionStyle::Primary,
+            },
+            UiAction {
+                id: "reject".to_string(),
+                label: "Reject".to_string(),
+                style: UiActionStyle::Danger,
+            },
+        ],
+    };
+    let handle = harness.show(document).await;
+    assert!(harness.pump.wants_line());
+    harness.line("");
+    let output = harness.output();
+    assert!(output.contains("1) Approve (approve)"), "{output}");
+    assert!(output.contains("2) Reject (reject)"), "{output}");
+    assert!(output.contains("Action [1-2]"), "{output}");
+    harness.line("bad");
+    assert!(
+        harness
+            .output()
+            .contains("invalid input: expected 1-2 or an action id")
+    );
+    harness.line("2");
+    let response = wait(&harness, &handle).await.unwrap();
+    assert_eq!(response.action, ExtensionUiAction::Submitted);
+    assert_eq!(response.values.get("note"), Some(&json!("lgtm")));
+    assert_eq!(response.action_id.as_deref(), Some("reject"));
+
+    // Action-only document (no body inputs) must still prompt and emit action_id.
+    let action_only = UiDocument {
+        title: Some("Choose".to_string()),
+        body: Vec::new(),
+        actions: vec![
+            UiAction {
+                id: "retry".to_string(),
+                label: "Retry".to_string(),
+                style: UiActionStyle::Default,
+            },
+            UiAction {
+                id: "abort".to_string(),
+                label: "Abort".to_string(),
+                style: UiActionStyle::Danger,
+            },
+        ],
+    };
+    let handle2 = harness.show(action_only).await;
+    assert!(harness.pump.wants_line());
+    harness.line("retry");
+    let response2 = wait(&harness, &handle2).await.unwrap();
+    assert_eq!(response2.action, ExtensionUiAction::Submitted);
+    assert!(response2.values.is_empty());
+    assert_eq!(response2.action_id.as_deref(), Some("retry"));
+}

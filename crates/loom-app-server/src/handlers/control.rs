@@ -848,6 +848,9 @@ pub(super) async fn session_delete(
                 if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
                     compact_cancel.cancel();
                 }
+                if let Some(command_cancel) = runtime_state.command_cancel.as_ref() {
+                    command_cancel.cancel();
+                }
                 let task = match runtime_state.active.take() {
                     Some(active) => {
                         active.cancel.cancel();

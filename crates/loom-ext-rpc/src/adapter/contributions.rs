@@ -1,6 +1,5 @@
 //! ABI contribution adapters backed by [`RpcAsyncTransport`].
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -37,7 +36,6 @@ pub(crate) struct RpcAbiTool {
     namespace: Option<String>,
     default_active: bool,
     annotations: ToolAnnotations,
-    next_call_id: AtomicU64,
 }
 
 impl RpcAbiTool {
@@ -69,7 +67,6 @@ impl RpcAbiTool {
             namespace: descriptor.namespace,
             default_active,
             annotations,
-            next_call_id: AtomicU64::new(1),
         })
     }
 
@@ -94,7 +91,6 @@ impl RpcAbiTool {
             namespace: self.namespace.clone(),
             default_active: self.default_active,
             annotations: self.annotations.clone(),
-            next_call_id: AtomicU64::new(1),
         }
     }
 
@@ -103,7 +99,7 @@ impl RpcAbiTool {
             format!(
                 "rpc-abi-tool-{}-{}",
                 self.name,
-                self.next_call_id.fetch_add(1, Ordering::SeqCst)
+                self.transport.next_call_id()
             )
         } else {
             provided.to_string()
@@ -302,7 +298,6 @@ pub(crate) struct RpcAbiCommand {
     transport: RpcAsyncTransport,
     spec: RichCommandSpec,
     bound_lease: Option<CallLease>,
-    next_call_id: AtomicU64,
 }
 
 impl RpcAbiCommand {
@@ -311,7 +306,6 @@ impl RpcAbiCommand {
             transport,
             spec,
             bound_lease: None,
-            next_call_id: AtomicU64::new(1),
         }
     }
 
@@ -320,7 +314,6 @@ impl RpcAbiCommand {
             transport: self.transport.clone(),
             spec: self.spec.clone(),
             bound_lease: lease,
-            next_call_id: AtomicU64::new(1),
         }
     }
 }
@@ -335,7 +328,7 @@ impl AbiCommand for RpcAbiCommand {
         let call_id = format!(
             "rpc-abi-cmd-{}-{}",
             self.spec.name,
-            self.next_call_id.fetch_add(1, Ordering::SeqCst)
+            self.transport.next_call_id()
         );
         let _scope_guard = self.transport.enter_call_scope(&call_id, &ctx.scope);
         let params = AbiCommandCallParams {
@@ -395,7 +388,7 @@ impl AbiCommand for RpcAbiCommand {
         let call_id = format!(
             "rpc-abi-cmd-complete-{}-{}",
             self.spec.name,
-            self.next_call_id.fetch_add(1, Ordering::SeqCst)
+            self.transport.next_call_id()
         );
         let _scope_guard = self.transport.enter_call_scope(&call_id, &ctx.scope);
         let params = AbiCommandCompleteParams {
@@ -454,7 +447,6 @@ pub(crate) struct RpcAbiServiceHandler {
     method: String,
     required_capability: Option<String>,
     transport: RpcAsyncTransport,
-    next_call_id: AtomicU64,
 }
 
 impl RpcAbiServiceHandler {
@@ -469,7 +461,6 @@ impl RpcAbiServiceHandler {
             method,
             required_capability,
             transport,
-            next_call_id: AtomicU64::new(1),
         }
     }
 }
@@ -488,7 +479,7 @@ impl ServiceHandler for RpcAbiServiceHandler {
         let call_id = format!(
             "rpc-method-{}-{}",
             self.method,
-            self.next_call_id.fetch_add(1, Ordering::SeqCst)
+            self.transport.next_call_id()
         );
         let _guard = self.transport.enter_call_scope(&call_id, &call.scope);
         let params = json!({

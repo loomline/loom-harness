@@ -205,7 +205,8 @@ pub(crate) fn validate_package_with_options(
             manifest_path.display()
         )));
     }
-    walk_package(root, root)?;
+    let mut entry_count = 0usize;
+    walk_package(root, root, 0, &mut entry_count)?;
     let source = read_regular_file_to_string(&manifest_path, "read manifest.toml")?;
     let manifest = parse_package_manifest(&source)?;
     manifest.check_api_version(ABI_API_VERSION)?;
@@ -264,8 +265,7 @@ fn validate_config_schema_file(root: &Path, manifest: &AbiManifest) -> PackageRe
     };
     let path = root.join(relative);
     require_regular_file(root, &path, "config schema", &manifest.name, relative)?;
-    let source =
-        fs::read_to_string(&path).map_err(|error| io_error("read config schema", &path, error))?;
+    let source = read_regular_file_to_string(&path, "read config schema")?;
     let schema: Value = serde_json::from_str(&source).map_err(|error| {
         config_error(format!(
             "package `{}` config schema `{relative}` is not valid JSON: {error}",
@@ -451,8 +451,7 @@ fn validate_subagent_definition(path: &Path, package: &str, relative: &str) -> P
 /// a `.json` object, or a `.toml` table matching [`SubagentDefinition`] and
 /// passing structural definition validation.
 pub fn parse_subagent_definition(path: &Path) -> PackageResult<SubagentDefinition> {
-    let source = fs::read_to_string(path)
-        .map_err(|error| io_error("read subagent definition", path, error))?;
+    let source = read_regular_file_to_string(path, "read subagent definition")?;
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -604,10 +603,30 @@ fn require_extension(
     Ok(())
 }
 
-fn walk_package(root: &Path, directory: &Path) -> PackageResult<()> {
+const MAX_PACKAGE_WALK_DEPTH: usize = 32;
+const MAX_PACKAGE_WALK_ENTRIES: usize = 4_096;
+
+fn walk_package(
+    root: &Path,
+    directory: &Path,
+    depth: usize,
+    entry_count: &mut usize,
+) -> PackageResult<()> {
+    if depth > MAX_PACKAGE_WALK_DEPTH {
+        return Err(invalid_request(format!(
+            "package directory depth exceeds maximum of {MAX_PACKAGE_WALK_DEPTH} at `{}`",
+            directory.strip_prefix(root).unwrap_or(directory).display()
+        )));
+    }
     let entries = fs::read_dir(directory)
         .map_err(|error| io_error("read package directory", directory, error))?;
     for entry in entries {
+        *entry_count += 1;
+        if *entry_count > MAX_PACKAGE_WALK_ENTRIES {
+            return Err(invalid_request(format!(
+                "package exceeds maximum entry count of {MAX_PACKAGE_WALK_ENTRIES}"
+            )));
+        }
         let entry =
             entry.map_err(|error| io_error("read package directory entry", directory, error))?;
         let path = entry.path();
@@ -621,7 +640,7 @@ fn walk_package(root: &Path, directory: &Path) -> PackageResult<()> {
             )));
         }
         if meta.is_dir() {
-            walk_package(root, &path)?;
+            walk_package(root, &path, depth + 1, entry_count)?;
         } else if !meta.is_file() {
             return Err(invalid_request(format!(
                 "package contains an unsupported file type at `{}`",
@@ -630,4 +649,39 @@ fn walk_package(root: &Path, directory: &Path) -> PackageResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walk_package_rejects_excessive_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cursor = dir.path().to_path_buf();
+        for i in 0..=(MAX_PACKAGE_WALK_DEPTH + 1) {
+            cursor = cursor.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&cursor).unwrap();
+        let mut count = 0;
+        let err = walk_package(dir.path(), dir.path(), 0, &mut count).unwrap_err();
+        assert!(
+            err.to_string().contains("depth exceeds maximum"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn walk_package_rejects_excessive_entry_count() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..=MAX_PACKAGE_WALK_ENTRIES {
+            fs::write(dir.path().join(format!("f{i}")), b"").unwrap();
+        }
+        let mut count = 0;
+        let err = walk_package(dir.path(), dir.path(), 0, &mut count).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum entry count"),
+            "unexpected error: {err}"
+        );
+    }
 }

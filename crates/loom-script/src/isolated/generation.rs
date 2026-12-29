@@ -1,6 +1,7 @@
 //! Live generation lifecycle and bus dispatch for [`LuaRuntimeAdapter`](super::LuaRuntimeAdapter).
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,6 +24,7 @@ pub struct LuaAdapterGeneration {
     contributions: ExtensionContributionSet,
     load_errors: Vec<ExtensionLoadError>,
     vms: Vec<LoadedVmHandlers>,
+    generation_leases: Mutex<BTreeMap<String, CallLease>>,
 }
 
 impl LuaAdapterGeneration {
@@ -37,7 +39,23 @@ impl LuaAdapterGeneration {
             contributions,
             load_errors,
             vms,
+            generation_leases: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn resolve_lease(
+        &self,
+        extension_id: &str,
+        explicit: Option<&BTreeMap<String, CallLease>>,
+    ) -> Option<CallLease> {
+        if let Some(map) = explicit {
+            return map.get(extension_id).cloned();
+        }
+        self.generation_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(extension_id)
+            .cloned()
     }
 }
 
@@ -92,6 +110,13 @@ impl AdapterGeneration for LuaAdapterGeneration {
             set.push(entry.build_contribution_with_lease(Some(scope.clone()), lease));
         }
         set
+    }
+
+    fn set_generation_leases(&self, leases: &BTreeMap<String, CallLease>) {
+        *self
+            .generation_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = leases.clone();
     }
 
     fn take_runtime_errors(&self) -> Vec<ExtensionLoadError> {
@@ -162,7 +187,7 @@ impl LuaAdapterGeneration {
             }
         );
         for entry in &self.vms {
-            let lease = leases.and_then(|map| map.get(&entry.extension_id).cloned());
+            let lease = self.resolve_lease(&entry.extension_id, leases);
             if clear_ephemeral {
                 let _ = entry.vm.clear_ephemeral();
             }
@@ -237,7 +262,7 @@ impl LuaAdapterGeneration {
         payload.insert("generation".to_string(), json!(envelope.generation));
         let payload = JsonValue::Object(payload);
         for entry in &self.vms {
-            let lease = leases.and_then(|map| map.get(&entry.extension_id).cloned());
+            let lease = self.resolve_lease(&entry.extension_id, leases);
             for (topic, key) in &entry.bus {
                 if topic != &envelope.topic {
                     continue;

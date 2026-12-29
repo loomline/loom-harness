@@ -219,3 +219,13 @@ required-features = ["extensions", "packages"]
 name = "suspension_resume"
 path = "tests/suspension_resume.rs"
 required-features = ["app-server"]
+
+[[test]]
+name = "wake_isolation_and_idle"
+path = "tests/wake_isolation_and_idle.rs"
+required-features = ["app-server", "tasks"]
+
+[[test]]
+name = "ui_bridge_isolation"
+path = "tests/ui_bridge_isolation.rs"
+required-features = ["app-server", "extensions"]

@@ -30,10 +30,22 @@ pub enum SessionDetachPolicy {
     KeepAlive,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimerKind {
+    Grace,
+    Idle,
+}
+
+struct TimerEntry {
+    token: u64,
+    kind: TimerKind,
+    handle: tokio::task::JoinHandle<()>,
+}
+
 #[derive(Default)]
 pub(crate) struct SessionTimers {
     next_token: AtomicU64,
-    entries: StdMutex<HashMap<String, (u64, tokio::task::JoinHandle<()>)>>,
+    entries: StdMutex<HashMap<String, TimerEntry>>,
 }
 
 impl SessionTimers {
@@ -47,16 +59,54 @@ impl SessionTimers {
         &self,
         session_id: String,
         token: u64,
+        kind: TimerKind,
         handle: tokio::task::JoinHandle<()>,
     ) {
         let previous = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(session_id, (token, handle));
-        if let Some((_, prev)) = previous {
-            prev.abort();
+            .insert(
+                session_id,
+                TimerEntry {
+                    token,
+                    kind,
+                    handle,
+                },
+            );
+        if let Some(prev) = previous {
+            prev.handle.abort();
         }
+    }
+
+    pub(crate) fn replace_if_idle(
+        &self,
+        session_id: String,
+        token: u64,
+        handle: tokio::task::JoinHandle<()>,
+    ) -> bool {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let is_idle = entries
+            .get(&session_id)
+            .is_some_and(|entry| entry.kind == TimerKind::Idle);
+        if !is_idle {
+            handle.abort();
+            return false;
+        }
+        if let Some(prev) = entries.insert(
+            session_id,
+            TimerEntry {
+                token,
+                kind: TimerKind::Idle,
+                handle,
+            },
+        ) {
+            prev.handle.abort();
+        }
+        true
     }
 
     pub(crate) fn cancel(&self, session_id: &str) {
@@ -65,16 +115,17 @@ impl SessionTimers {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(session_id);
-        if let Some((_, prev)) = previous {
-            prev.abort();
+        if let Some(prev) = previous {
+            prev.handle.abort();
         }
     }
 
-    pub(crate) fn has_timer(&self, session_id: &str) -> bool {
+    pub(crate) fn has_idle_timer(&self, session_id: &str) -> bool {
         self.entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains_key(session_id)
+            .get(session_id)
+            .is_some_and(|entry| entry.kind == TimerKind::Idle)
     }
 
     pub(crate) fn take_if_matching(&self, session_id: &str, token: u64) -> bool {
@@ -84,7 +135,7 @@ impl SessionTimers {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if entries
             .get(session_id)
-            .is_some_and(|(existing, _)| *existing == token)
+            .is_some_and(|entry| entry.token == token)
         {
             entries.remove(session_id);
             true
@@ -105,6 +156,9 @@ pub(crate) async fn teardown_runtimes(runtimes: Vec<Arc<SessionRuntime>>) {
             runtime_state.clear_tracked_follow_ups();
             if let Some(compact_cancel) = runtime_state.compact_cancel.as_ref() {
                 compact_cancel.cancel();
+            }
+            if let Some(command_cancel) = runtime_state.command_cancel.as_ref() {
+                command_cancel.cancel();
             }
             if let Some(active) = runtime_state.active.as_mut() {
                 active.cancel.cancel();
@@ -150,6 +204,7 @@ pub(crate) fn spawn_reclaim_timer(
     duration: Duration,
     only_idle: bool,
     timers: &SessionTimers,
+    replace_only_if_idle: bool,
 ) {
     let Ok(handle_rt) = tokio::runtime::Handle::try_current() else {
         return;
@@ -175,7 +230,10 @@ pub(crate) fn spawn_reclaim_timer(
                     ownership.schedule_idle_reclaim(&session_id, duration);
                     return;
                 };
-                if rt_state.active.is_some() || rt_state.compacting {
+                if rt_state.active.is_some()
+                    || rt_state.compacting
+                    || rt_state.command_cancel.is_some()
+                {
                     drop(rt_state);
                     drop(owners);
                     ownership.schedule_idle_reclaim(&session_id, duration);
@@ -200,5 +258,14 @@ pub(crate) fn spawn_reclaim_timer(
             teardown_runtimes(vec![runtime]).await;
         }
     });
-    timers.replace(timer_sid, token, join);
+    if replace_only_if_idle {
+        timers.replace_if_idle(timer_sid, token, join);
+    } else {
+        let kind = if only_idle {
+            TimerKind::Idle
+        } else {
+            TimerKind::Grace
+        };
+        timers.replace(timer_sid, token, kind, join);
+    }
 }

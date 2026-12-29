@@ -62,6 +62,19 @@ impl BackgroundInputHook for SessionScopedBgHook {
         }
     }
 
+    fn summary_for_session(&self, session_id: &str) -> BackgroundWorkSummary {
+        let queued = self
+            .queued_by_session
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map_or(0, Vec::len);
+        BackgroundWorkSummary {
+            active: self.active.load(Ordering::SeqCst),
+            queued,
+        }
+    }
+
     fn take_wake_inputs(&self, session_id: &str) -> Vec<WakeInput> {
         self.queued_by_session
             .lock()
@@ -243,4 +256,36 @@ async fn is_session_idle_reflects_background_input_hook_activity() {
     assert!(!session.is_session_idle());
     let _ = session.take_wake_inputs();
     assert!(session.is_session_idle());
+}
+
+#[tokio::test]
+async fn shared_background_hook_summary_for_session_isolates_idle_state() {
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let bg = Arc::new(SessionScopedBgHook::new());
+    let make_session = || {
+        let bg_dyn: Arc<dyn BackgroundInputHook> = bg.clone();
+        let hooks = RuntimeHooks::default().with_background_input_hook(bg_dyn);
+        let config = bypass_config("gpt-4o-mini");
+        let resolved = env.resolved(&config, "gpt-4o-mini");
+        RuntimeSession::new(
+            env.paths(),
+            config,
+            resolved,
+            Some(provider.clone()),
+            env.options().with_acquire_writer_lease(false),
+            hooks,
+        )
+        .unwrap()
+    };
+
+    let session_a = make_session();
+    let session_b = make_session();
+    let id_a = session_a.session_id().to_string();
+    bg.push_wake(&id_a, "only-for-a");
+
+    assert!(!session_a.is_session_idle());
+    assert_eq!(session_a.background_work_summary().queued, 1);
+    assert!(session_b.is_session_idle());
+    assert_eq!(session_b.background_work_summary().queued, 0);
 }

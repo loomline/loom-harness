@@ -869,12 +869,76 @@
       ],
       "type": "object"
     },
+    "ExtensionUiResolveParams": {
+      "properties": {
+        "action": {
+          "enum": [
+            "submitted",
+            "cancelled"
+          ],
+          "type": "string"
+        },
+        "action_id": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "values": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "session_id",
+        "request_id",
+        "action"
+      ],
+      "type": "object"
+    },
+    "ExtensionUiResourceMessageParams": {
+      "properties": {
+        "message": {
+          "type": "object"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "uri",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ExtensionUiResourceMessageResult": {
+      "properties": {
+        "delivered": {
+          "type": "boolean"
+        },
+        "response": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "delivered"
+      ],
+      "type": "object"
+    },
     "ExtensionUiShowParams": {
       "properties": {
         "document": {
           "properties": {
             "actions": {
-              "items": {},
+              "items": {
+                "$ref": "#/definitions/UiAction"
+              },
               "type": "array"
             },
             "body": {
@@ -3925,6 +3989,29 @@
       "required": [
         "total_bytes",
         "ref"
+      ],
+      "type": "object"
+    },
+    "UiAction": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "style": {
+          "enum": [
+            "default",
+            "primary",
+            "danger"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label"
       ],
       "type": "object"
     },

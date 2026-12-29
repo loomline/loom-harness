@@ -1,16 +1,28 @@
 //! [`ServiceHandler`] dispatch for [`ScopedUiService`].
 
 use async_trait::async_trait;
+use loom_core::CancellationToken;
 use loom_ext::abi::{
-    ServiceCall, ServiceError, ServiceHandler, UI_REQUEST, UI_RESOURCE, UiService,
+    AbiExecutionScope, ServiceCall, ServiceError, ServiceHandler, UI_REQUEST, UI_RESOURCE,
+    UiService,
 };
 use loom_ui_contract::{
-    ExtensionUiHandle, ExtensionUiRequest, UiDescriptor, UiDocument, UiRenderDescriptor,
-    UiRenderKind, UiResourceDeclaration, UiResourceMessage,
+    ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiDescriptor, UiDocument,
+    UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, UiResourceMessage,
 };
 use serde_json::{Value, json};
 
-use super::ui::ScopedUiService;
+use super::ui::{ScopedUiService, check_handle_extension};
+
+fn verify_handle_owner(call: &ServiceCall, handle: &ExtensionUiHandle) -> Result<(), ServiceError> {
+    if handle.extension != call.extension_id || handle.generation != call.generation {
+        return Err(ServiceError::OwnershipViolation(format!(
+            "extension `{}` (gen {}) cannot operate on ui handle owned by `{}` (gen {})",
+            call.extension_id, call.generation, handle.extension, handle.generation
+        )));
+    }
+    Ok(())
+}
 
 #[async_trait]
 impl ServiceHandler for ScopedUiService {
@@ -59,6 +71,7 @@ impl ServiceHandler for ScopedUiService {
                     call.params.get("handle").cloned().unwrap_or(Value::Null),
                 )
                 .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+                verify_handle_owner(&call, &handle)?;
                 let document: UiDocument = serde_json::from_value(
                     call.params.get("document").cloned().unwrap_or(Value::Null),
                 )
@@ -72,6 +85,7 @@ impl ServiceHandler for ScopedUiService {
                     call.params.get("handle").cloned().unwrap_or(Value::Null),
                 )
                 .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+                verify_handle_owner(&call, &handle)?;
                 let reason = call
                     .params
                     .get("reason")
@@ -86,6 +100,7 @@ impl ServiceHandler for ScopedUiService {
                     call.params.get("handle").cloned().unwrap_or(Value::Null),
                 )
                 .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
+                verify_handle_owner(&call, &handle)?;
                 let response = self
                     .wait(&call.scope, &call.extension_id, &handle, call.cancel)
                     .await?;
@@ -262,5 +277,155 @@ impl ServiceHandler for ScopedUiService {
                 "unknown ui method `{other}`"
             ))),
         }
+    }
+}
+
+#[async_trait]
+impl UiService for ScopedUiService {
+    async fn show(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        request: ExtensionUiRequest,
+        cancel: CancellationToken,
+    ) -> Result<ExtensionUiHandle, ServiceError> {
+        self.require_broker()?
+            .show(scope, extension_id, request, cancel)
+            .await
+    }
+
+    async fn update(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        handle: &ExtensionUiHandle,
+        document: UiDocument,
+    ) -> Result<(), ServiceError> {
+        check_handle_extension(extension_id, handle)?;
+        self.require_broker()?
+            .update(scope, extension_id, handle, document)
+            .await
+    }
+
+    async fn close(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        handle: &ExtensionUiHandle,
+        reason: Option<String>,
+    ) -> Result<(), ServiceError> {
+        check_handle_extension(extension_id, handle)?;
+        self.require_broker()?
+            .close(scope, extension_id, handle, reason)
+            .await
+    }
+
+    async fn wait(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        handle: &ExtensionUiHandle,
+        cancel: CancellationToken,
+    ) -> Result<ExtensionUiResponse, ServiceError> {
+        check_handle_extension(extension_id, handle)?;
+        self.require_broker()?
+            .wait(scope, extension_id, handle, cancel)
+            .await
+    }
+
+    async fn declare_resource(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        declaration: UiResourceDeclaration,
+    ) -> Result<(), ServiceError> {
+        self.declare_resource_with_generation(scope, extension_id, 0, declaration)
+            .await
+    }
+
+    async fn withdraw_resource(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        uri: &str,
+    ) -> Result<(), ServiceError> {
+        self.withdraw_resource_with_generation(scope, extension_id, 0, uri)
+            .await
+    }
+
+    async fn send_resource_message(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        generation: u64,
+        uri: &str,
+        message: UiResourceMessage,
+    ) -> Result<(), ServiceError> {
+        self.send_resource_message_with_generation(scope, extension_id, generation, uri, message)
+            .await
+    }
+
+    async fn take_resource_messages(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        generation: u64,
+        uri: &str,
+    ) -> Result<Vec<UiResourceMessage>, ServiceError> {
+        self.take_resource_messages_with_generation(scope, extension_id, generation, uri)
+    }
+
+    async fn set_descriptor(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        descriptor: UiDescriptor,
+    ) -> Result<(), ServiceError> {
+        self.set_descriptor_with_generation(scope, extension_id, 0, descriptor)
+    }
+
+    async fn remove_descriptor(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        id: &str,
+    ) -> Result<bool, ServiceError> {
+        Ok(self.remove_descriptor_with_generation(scope, extension_id, 0, id))
+    }
+
+    async fn set_render_descriptor(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        descriptor: UiRenderDescriptor,
+    ) -> Result<(), ServiceError> {
+        self.set_render_descriptor_with_generation(scope, extension_id, 0, descriptor)
+    }
+
+    async fn remove_render_descriptor(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        kind: UiRenderKind,
+        custom_type: &str,
+    ) -> Result<bool, ServiceError> {
+        Ok(
+            self.remove_render_descriptor_with_generation(
+                scope,
+                extension_id,
+                0,
+                kind,
+                custom_type,
+            ),
+        )
+    }
+
+    async fn clear_descriptors(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+    ) -> Result<(), ServiceError> {
+        self.clear_descriptors_with_generation(scope, extension_id, 0);
+        Ok(())
     }
 }

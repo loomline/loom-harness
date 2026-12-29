@@ -471,7 +471,9 @@ async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client
                 }
             }
             ClientEvent::Disconnected(_) => break,
-            ClientEvent::Notification { .. } | ClientEvent::ProtocolError(_) => {}
+            ClientEvent::ExtensionUiResourceMessage(_)
+            | ClientEvent::Notification { .. }
+            | ClientEvent::ProtocolError(_) => {}
         }
     }
     shared.disconnected.store(true, Ordering::SeqCst);

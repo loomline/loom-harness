@@ -82,7 +82,7 @@ impl PackageManager {
     /// developer mode and scope trust; validates the package tree and
     /// manifest, records `linked = true` with a canonical `local_path` and
     /// `local:<canonical>` source, and checks capability-diff consent against
-    /// an existing lock entry (fresh links auto-grant after validation).
+    /// an existing lock entry (or all requested capabilities on a fresh link).
     pub fn link_local(
         &self,
         scope: PackageScope,

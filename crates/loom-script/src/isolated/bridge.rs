@@ -44,9 +44,10 @@ pub(crate) fn invoke_router(
             st.bridge_handle.clone(),
         )
     };
-    let use_shutdown_cancel = cancel_override.is_none();
     let cancel = cancel_override.unwrap_or_else(|| active.cancel.clone());
-    let shutdown_cancel = use_shutdown_cancel.then(|| cancel.clone());
+    // Always register with shutdown cancellation so even calls detached from
+    // `active.cancel` (such as `loom.set_state`) unwind on VM shutdown.
+    let shutdown_cancel = Some(cancel.clone());
     let call = ServiceCall {
         extension_id,
         generation,
@@ -57,10 +58,13 @@ pub(crate) fn invoke_router(
         params,
         lease: active.call_lease,
     };
-    let _slot_guard = shutdown_cancel.as_ref().map(|token| {
-        let slot = Arc::clone(&state.borrow().active_call_cancel);
-        ActiveCancelSlotGuard::enter(&slot, token.clone())
-    });
+    let (slot, shutdown) = {
+        let st = state.borrow();
+        (Arc::clone(&st.active_call_cancel), Arc::clone(&st.shutdown))
+    };
+    let _slot_guard = shutdown_cancel
+        .as_ref()
+        .map(|token| ActiveCancelSlotGuard::enter(&slot, &shutdown, token.clone()));
     block_on_handle(
         what,
         bridge_handle.as_ref(),
@@ -110,8 +114,11 @@ pub(crate) fn invoke_router_with_deadline(
         params,
         lease: active.call_lease,
     };
-    let slot = Arc::clone(&state.borrow().active_call_cancel);
-    let _slot_guard = ActiveCancelSlotGuard::enter(&slot, shutdown_cancel.clone());
+    let (slot, shutdown) = {
+        let st = state.borrow();
+        (Arc::clone(&st.active_call_cancel), Arc::clone(&st.shutdown))
+    };
+    let _slot_guard = ActiveCancelSlotGuard::enter(&slot, &shutdown, shutdown_cancel.clone());
     if let Some(pump) = router_pump {
         return pump(
             what,
@@ -733,13 +740,14 @@ pub(crate) fn install_session_helpers(
                     .map_err(|e| reg_err(format!("loom.set_state: {e}")))?;
                 params["status"] = status_json;
             }
+            let vm_cancel = st.borrow().vm_cancel.child_token();
             let out = invoke_router(
                 &st,
                 "loom.set_state",
                 SERVICE_SESSION_LOG,
                 "set_state",
                 params,
-                Some(CancellationToken::new()),
+                Some(vm_cancel),
             )?;
             Ok(extract_string_or_field(&out, "entry_id"))
         })?,

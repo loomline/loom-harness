@@ -4,13 +4,10 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
-use async_trait::async_trait;
-use loom_core::CancellationToken;
 pub use loom_ext::abi::UiBrokerBackend;
-use loom_ext::abi::{AbiExecutionScope, ServiceError, UiService};
+use loom_ext::abi::{AbiExecutionScope, ServiceError};
 use loom_ui_contract::{
-    ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiDescriptor, UiDocument,
-    UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, UiResourceMessage,
+    UiDescriptor, UiRenderDescriptor, UiRenderKind, UiResourceDeclaration, UiResourceMessage,
     parse_ui_resource_uri, validate_ui_descriptor, validate_ui_descriptors,
     validate_ui_render_descriptor, validate_ui_render_descriptors,
     validate_ui_resource_declaration, validate_ui_resource_message_for_extension,
@@ -427,7 +424,7 @@ impl ScopedUiService {
             .unwrap_or_default()
     }
 
-    fn require_broker(&self) -> Result<Arc<dyn UiBrokerBackend>, ServiceError> {
+    pub(super) fn require_broker(&self) -> Result<Arc<dyn UiBrokerBackend>, ServiceError> {
         self.broker
             .read()
             .expect("ui broker lock poisoned")
@@ -664,7 +661,7 @@ impl ScopedUiService {
             .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
 
         let uri = declaration.uri.clone();
-        {
+        let initial_active = {
             let mut store = self.store.write().expect("ui store lock poisoned");
             if store.is_staged_generation(generation) {
                 let state = store
@@ -693,17 +690,17 @@ impl ScopedUiService {
                 return Ok(());
             }
 
+            if store.active_generation > 0 && generation != store.active_generation {
+                return Err(ServiceError::StaleGeneration {
+                    expected: store.active_generation,
+                    actual: generation,
+                });
+            }
+            let active_gen = store.active_generation;
             let state = store.sessions.entry(scope.session_id.clone()).or_default();
-            let mut candidate: Vec<UiResourceDeclaration> = state
-                .resources
-                .iter()
-                .filter(|(existing_uri, _)| *existing_uri != &uri)
-                .map(|(_, existing)| existing.declaration.clone())
-                .collect();
-            candidate.push(declaration.clone());
-            validate_ui_resources(&candidate)
-                .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-        }
+            validate_live_resource_candidate(&state.resources, &uri, &declaration)?;
+            active_gen
+        };
 
         if let Some(broker) = self.current_broker() {
             broker
@@ -711,26 +708,36 @@ impl ScopedUiService {
                 .await?;
         }
 
-        let mut store = self.store.write().expect("ui store lock poisoned");
-        let state = store.sessions.entry(scope.session_id.clone()).or_default();
-        let mut candidate: Vec<UiResourceDeclaration> = state
-            .resources
-            .iter()
-            .filter(|(existing_uri, _)| *existing_uri != &uri)
-            .map(|(_, existing)| existing.declaration.clone())
-            .collect();
-        candidate.push(declaration.clone());
-        validate_ui_resources(&candidate)
-            .map_err(|err| ServiceError::InvalidParams(err.to_string()))?;
-        state.resources.insert(
-            uri,
-            LiveResourceEntry {
-                generation,
-                scope: scope.clone(),
-                declaration,
-                inbox: VecDeque::new(),
-            },
-        );
+        let stale_expected = {
+            let mut store = self.store.write().expect("ui store lock poisoned");
+            if store.active_generation != initial_active
+                || (store.active_generation > 0 && generation != store.active_generation)
+            {
+                Some(store.active_generation)
+            } else {
+                let state = store.sessions.entry(scope.session_id.clone()).or_default();
+                validate_live_resource_candidate(&state.resources, &uri, &declaration)?;
+                state.resources.insert(
+                    uri.clone(),
+                    LiveResourceEntry {
+                        generation,
+                        scope: scope.clone(),
+                        declaration,
+                        inbox: VecDeque::new(),
+                    },
+                );
+                None
+            }
+        };
+        if let Some(expected) = stale_expected {
+            if let Some(broker) = self.current_broker() {
+                let _ = broker.withdraw_resource(scope, extension_id, &uri).await;
+            }
+            return Err(ServiceError::StaleGeneration {
+                expected,
+                actual: generation,
+            });
+        }
         Ok(())
     }
 
@@ -907,20 +914,19 @@ impl ScopedUiService {
         }
         let had_resource = {
             let store = self.store.read().expect("ui store lock poisoned");
-            if let Some(state) = store.sessions.get(&scope.session_id) {
-                if let Some(existing) = state.resources.get(uri) {
-                    if existing.declaration.extension != extension_id {
-                        return Err(ServiceError::OwnershipViolation(format!(
-                            "extension `{extension_id}` cannot withdraw ui resource owned by `{}`",
-                            existing.declaration.extension
-                        )));
-                    }
-                    true
-                } else {
-                    false
+            match store
+                .sessions
+                .get(&scope.session_id)
+                .and_then(|s| s.resources.get(uri))
+            {
+                Some(existing) if existing.declaration.extension != extension_id => {
+                    return Err(ServiceError::OwnershipViolation(format!(
+                        "extension `{extension_id}` cannot withdraw ui resource owned by `{}`",
+                        existing.declaration.extension
+                    )));
                 }
-            } else {
-                false
+                Some(_) => true,
+                None => false,
             }
         };
         if had_resource && let Some(broker) = self.current_broker() {
@@ -950,149 +956,29 @@ impl Default for ScopedUiService {
     }
 }
 
-#[async_trait]
-impl UiService for ScopedUiService {
-    async fn show(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        request: ExtensionUiRequest,
-        cancel: CancellationToken,
-    ) -> Result<ExtensionUiHandle, ServiceError> {
-        self.require_broker()?
-            .show(scope, extension_id, request, cancel)
-            .await
-    }
+fn validate_live_resource_candidate(
+    existing: &BTreeMap<String, LiveResourceEntry>,
+    uri: &str,
+    declaration: &UiResourceDeclaration,
+) -> Result<(), ServiceError> {
+    let mut candidate: Vec<UiResourceDeclaration> = existing
+        .iter()
+        .filter(|(k, _)| k.as_str() != uri)
+        .map(|(_, e)| e.declaration.clone())
+        .collect();
+    candidate.push(declaration.clone());
+    validate_ui_resources(&candidate).map_err(|err| ServiceError::InvalidParams(err.to_string()))
+}
 
-    async fn update(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        handle: &ExtensionUiHandle,
-        document: UiDocument,
-    ) -> Result<(), ServiceError> {
-        self.require_broker()?
-            .update(scope, extension_id, handle, document)
-            .await
+pub(super) fn check_handle_extension(
+    extension_id: &str,
+    handle: &loom_ui_contract::ExtensionUiHandle,
+) -> Result<(), ServiceError> {
+    if handle.extension != extension_id {
+        return Err(ServiceError::OwnershipViolation(format!(
+            "extension `{extension_id}` cannot operate on ui handle owned by `{}`",
+            handle.extension
+        )));
     }
-
-    async fn close(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        handle: &ExtensionUiHandle,
-        reason: Option<String>,
-    ) -> Result<(), ServiceError> {
-        self.require_broker()?
-            .close(scope, extension_id, handle, reason)
-            .await
-    }
-
-    async fn wait(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        handle: &ExtensionUiHandle,
-        cancel: CancellationToken,
-    ) -> Result<ExtensionUiResponse, ServiceError> {
-        self.require_broker()?
-            .wait(scope, extension_id, handle, cancel)
-            .await
-    }
-
-    async fn declare_resource(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        declaration: UiResourceDeclaration,
-    ) -> Result<(), ServiceError> {
-        self.declare_resource_with_generation(scope, extension_id, 0, declaration)
-            .await
-    }
-
-    async fn withdraw_resource(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        uri: &str,
-    ) -> Result<(), ServiceError> {
-        self.withdraw_resource_with_generation(scope, extension_id, 0, uri)
-            .await
-    }
-
-    async fn send_resource_message(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        generation: u64,
-        uri: &str,
-        message: UiResourceMessage,
-    ) -> Result<(), ServiceError> {
-        self.send_resource_message_with_generation(scope, extension_id, generation, uri, message)
-            .await
-    }
-
-    async fn take_resource_messages(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        generation: u64,
-        uri: &str,
-    ) -> Result<Vec<UiResourceMessage>, ServiceError> {
-        self.take_resource_messages_with_generation(scope, extension_id, generation, uri)
-    }
-
-    async fn set_descriptor(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        descriptor: UiDescriptor,
-    ) -> Result<(), ServiceError> {
-        self.set_descriptor_with_generation(scope, extension_id, 0, descriptor)
-    }
-
-    async fn remove_descriptor(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        id: &str,
-    ) -> Result<bool, ServiceError> {
-        Ok(self.remove_descriptor_with_generation(scope, extension_id, 0, id))
-    }
-
-    async fn set_render_descriptor(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        descriptor: UiRenderDescriptor,
-    ) -> Result<(), ServiceError> {
-        self.set_render_descriptor_with_generation(scope, extension_id, 0, descriptor)
-    }
-
-    async fn remove_render_descriptor(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-        kind: UiRenderKind,
-        custom_type: &str,
-    ) -> Result<bool, ServiceError> {
-        Ok(
-            self.remove_render_descriptor_with_generation(
-                scope,
-                extension_id,
-                0,
-                kind,
-                custom_type,
-            ),
-        )
-    }
-
-    async fn clear_descriptors(
-        &self,
-        scope: &AbiExecutionScope,
-        extension_id: &str,
-    ) -> Result<(), ServiceError> {
-        self.clear_descriptors_with_generation(scope, extension_id, 0);
-        Ok(())
-    }
+    Ok(())
 }

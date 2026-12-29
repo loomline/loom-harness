@@ -482,6 +482,22 @@ fn render_ui_node(node: &UiNode, out: &mut Vec<String>) {
                 out.push(text.clone());
             }
         }
+        UiNode::Code { language, code } => {
+            if !code.is_empty() {
+                let fence = language.as_deref().unwrap_or("");
+                out.push(format!("```{fence}\n{code}\n```"));
+            }
+        }
+        UiNode::Diff { path, diff } => {
+            if let Some(path) = path
+                && !path.is_empty()
+            {
+                out.push(path.clone());
+            }
+            if !diff.is_empty() {
+                out.push(format!("```diff\n{diff}\n```"));
+            }
+        }
         UiNode::Row { children }
         | UiNode::Form {
             fields: children, ..
@@ -502,6 +518,23 @@ fn render_ui_node(node: &UiNode, out: &mut Vec<String>) {
             }
             if let Some(default) = default {
                 line.push_str(&format!(" (default: {default})"));
+            }
+            if !line.is_empty() {
+                out.push(line);
+            }
+        }
+        UiNode::MultiSelect {
+            label,
+            options,
+            default,
+            ..
+        } => {
+            let mut line = label.clone();
+            if !options.is_empty() {
+                line.push_str(&format!(": {}", options.join(", ")));
+            }
+            if !default.is_empty() {
+                line.push_str(&format!(" (defaults: {})", default.join(", ")));
             }
             if !line.is_empty() {
                 out.push(line);

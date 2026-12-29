@@ -21,7 +21,7 @@ use crate::extension_ui::ExtensionUiSlot;
 /// `scope.session_id` rather than a mutable shared session id.
 pub struct RuntimeUiBrokerBridge {
     slot: ExtensionUiSlot,
-    handle_sessions: Mutex<HashMap<String, String>>,
+    handle_sessions: Mutex<HashMap<String, (String, String, u64)>>,
 }
 
 impl RuntimeUiBrokerBridge {
@@ -42,27 +42,67 @@ impl RuntimeUiBrokerBridge {
             })
     }
 
-    fn host_handle(&self, scope: &AbiExecutionScope, handle: &ExtensionUiHandle) -> HostHandle {
-        let session_id = self
-            .handle_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&handle.request_id)
-            .cloned()
-            .unwrap_or_else(|| scope.session_id.clone());
-        HostHandle {
+    fn host_handle(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        handle: &ExtensionUiHandle,
+    ) -> Result<HostHandle, ServiceError> {
+        if handle.extension != extension_id {
+            return Err(ServiceError::OwnershipViolation(format!(
+                "extension `{extension_id}` cannot operate on ui handle owned by `{}`",
+                handle.extension
+            )));
+        }
+        let session_id = {
+            let handles = self
+                .handle_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((owner_session, owner_ext, owner_gen)) = handles.get(&handle.request_id) {
+                if owner_session != &scope.session_id
+                    || owner_ext != extension_id
+                    || *owner_gen != handle.generation
+                {
+                    return Err(ServiceError::OwnershipViolation(format!(
+                        "ui handle `{}` belongs to session `{owner_session}`, extension `{owner_ext}` (gen {owner_gen})",
+                        handle.request_id
+                    )));
+                }
+                owner_session.clone()
+            } else {
+                scope.session_id.clone()
+            }
+        };
+        Ok(HostHandle {
             request_id: handle.request_id.clone(),
             session_id,
             extension: handle.extension.clone(),
             generation: handle.generation,
-        }
+        })
     }
 
-    fn forget_handle(&self, handle: &ExtensionUiHandle) {
-        self.handle_sessions
+    fn forget_handle(
+        &self,
+        scope: &AbiExecutionScope,
+        extension_id: &str,
+        handle: &ExtensionUiHandle,
+    ) {
+        let mut handles = self
+            .handle_sessions
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&handle.request_id);
+            .unwrap_or_else(|e| e.into_inner());
+        let matches =
+            handles
+                .get(&handle.request_id)
+                .is_some_and(|(owner_session, owner_ext, owner_gen)| {
+                    owner_session == &scope.session_id
+                        && owner_ext == extension_id
+                        && *owner_gen == handle.generation
+                });
+        if matches {
+            handles.remove(&handle.request_id);
+        }
     }
 }
 
@@ -102,7 +142,14 @@ impl UiBrokerBackend for RuntimeUiBrokerBridge {
         self.handle_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(handle.request_id.clone(), scope.session_id.clone());
+            .insert(
+                handle.request_id.clone(),
+                (
+                    scope.session_id.clone(),
+                    handle.extension.clone(),
+                    handle.generation,
+                ),
+            );
         Ok(ExtensionUiHandle {
             request_id: handle.request_id,
             extension: handle.extension,
@@ -113,12 +160,12 @@ impl UiBrokerBackend for RuntimeUiBrokerBridge {
     async fn update(
         &self,
         scope: &AbiExecutionScope,
-        _extension_id: &str,
+        extension_id: &str,
         handle: &ExtensionUiHandle,
         document: UiDocument,
     ) -> Result<(), ServiceError> {
         let host = self.host()?;
-        let host_handle = self.host_handle(scope, handle);
+        let host_handle = self.host_handle(scope, extension_id, handle)?;
         host.update(&host_handle, document)
             .await
             .map_err(map_ui_error)
@@ -127,21 +174,21 @@ impl UiBrokerBackend for RuntimeUiBrokerBridge {
     async fn close(
         &self,
         scope: &AbiExecutionScope,
-        _extension_id: &str,
+        extension_id: &str,
         handle: &ExtensionUiHandle,
         reason: Option<String>,
     ) -> Result<(), ServiceError> {
         let host = self.host()?;
-        let host_handle = self.host_handle(scope, handle);
+        let host_handle = self.host_handle(scope, extension_id, handle)?;
         let result = host.close(&host_handle, reason).await.map_err(map_ui_error);
-        self.forget_handle(handle);
+        self.forget_handle(scope, extension_id, handle);
         result
     }
 
     async fn wait(
         &self,
         scope: &AbiExecutionScope,
-        _extension_id: &str,
+        extension_id: &str,
         handle: &ExtensionUiHandle,
         cancel: CancellationToken,
     ) -> Result<ExtensionUiResponse, ServiceError> {
@@ -149,13 +196,13 @@ impl UiBrokerBackend for RuntimeUiBrokerBridge {
             return Err(ServiceError::Cancelled);
         }
         let host = self.host()?;
-        let host_handle = self.host_handle(scope, handle);
+        let host_handle = self.host_handle(scope, extension_id, handle)?;
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ServiceError::Cancelled),
             res = host.wait(&host_handle) => res.map_err(map_ui_error),
         };
-        self.forget_handle(handle);
+        self.forget_handle(scope, extension_id, handle);
         result
     }
 

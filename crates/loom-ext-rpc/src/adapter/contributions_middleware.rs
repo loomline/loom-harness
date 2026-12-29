@@ -1,8 +1,6 @@
 //! ABI middleware adapter (`model_call`, pre-call `tool_call`, `compaction`,
 //! and `system_prompt`) backed by [`RpcAsyncTransport`].
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
@@ -29,7 +27,6 @@ pub(crate) struct RpcAbiMiddleware {
     transport: RpcAsyncTransport,
     bound_scope: Option<AbiExecutionScope>,
     bound_lease: Option<CallLease>,
-    next_call_id: AtomicU64,
 }
 
 impl RpcAbiMiddleware {
@@ -43,7 +40,6 @@ impl RpcAbiMiddleware {
             transport,
             bound_scope,
             bound_lease: None,
-            next_call_id: AtomicU64::new(1),
         }
     }
 
@@ -57,7 +53,6 @@ impl RpcAbiMiddleware {
             transport: self.transport.clone(),
             bound_scope: Some(scope),
             bound_lease: lease,
-            next_call_id: AtomicU64::new(1),
         }
     }
 
@@ -65,7 +60,7 @@ impl RpcAbiMiddleware {
         format!(
             "rpc-abi-mw-{}-{point}-{}",
             self.id,
-            self.next_call_id.fetch_add(1, Ordering::SeqCst)
+            self.transport.next_call_id()
         )
     }
 

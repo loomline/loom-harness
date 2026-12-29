@@ -45,3 +45,59 @@ async fn scoped_job_service_reuses_single_fallback_worker_and_drops_cleanly_in_a
     // Dropping the last Arc inside a Tokio runtime must not panic.
     drop(service);
 }
+
+#[tokio::test]
+async fn scoped_job_service_namespaces_job_ids_by_extension_within_same_session() {
+    let service = ScopedJobService::new();
+    let scope = AbiExecutionScope::root("sess-shared");
+
+    let id_a = service
+        .submit_model_job(
+            &scope,
+            "ext-a",
+            1,
+            json!({ "job_id": "shared-id", "owner": "a" }),
+        )
+        .await
+        .expect("ext-a should register shared-id");
+    let id_b = service
+        .submit_model_job(
+            &scope,
+            "ext-b",
+            1,
+            json!({ "job_id": "shared-id", "owner": "b" }),
+        )
+        .await
+        .expect("ext-b must not collide with ext-a's job_id");
+    assert_eq!(id_a, "shared-id");
+    assert_eq!(id_b, "shared-id");
+
+    let rec_a = service
+        .get_record_for("sess-shared", "ext-a", "shared-id")
+        .unwrap();
+    let rec_b = service
+        .get_record_for("sess-shared", "ext-b", "shared-id")
+        .unwrap();
+    assert_eq!(rec_a.request["owner"], json!("a"));
+    assert_eq!(rec_b.request["owner"], json!("b"));
+
+    // Cancelling ext-b's job must leave ext-a's job active.
+    service
+        .cancel_job(&scope, "ext-b", "shared-id")
+        .await
+        .unwrap();
+    assert!(
+        service
+            .get_record_for("sess-shared", "ext-a", "shared-id")
+            .unwrap()
+            .status
+            .is_active()
+    );
+    assert!(
+        !service
+            .get_record_for("sess-shared", "ext-b", "shared-id")
+            .unwrap()
+            .status
+            .is_active()
+    );
+}

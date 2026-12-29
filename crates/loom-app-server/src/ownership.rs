@@ -366,6 +366,7 @@ impl SessionOwnershipRegistry {
             duration,
             false,
             &self.timers,
+            false,
         );
     }
 
@@ -378,14 +379,22 @@ impl SessionOwnershipRegistry {
             ttl,
             true,
             &self.timers,
+            false,
         );
     }
 
-    /// Extends an already-scheduled idle-reclamation timer without creating
-    /// one for runtimes kept alive by `SessionDetachPolicy::KeepAlive`.
+    /// Extends an already-scheduled idle-reclamation timer without overwriting
+    /// a `GracePeriod` teardown timer or creating one for `KeepAlive` runtimes.
     pub fn refresh_idle_reclaim_if_scheduled(self: &Arc<Self>, session_id: &str, ttl: Duration) {
-        if self.timers.has_timer(session_id) && self.subscriber_count(session_id) == 0 {
-            self.schedule_idle_reclaim(session_id, ttl);
+        if self.timers.has_idle_timer(session_id) && self.subscriber_count(session_id) == 0 {
+            crate::ownership_timers::spawn_reclaim_timer(
+                Arc::clone(self),
+                session_id.to_string(),
+                ttl,
+                true,
+                &self.timers,
+                true,
+            );
         }
     }
 
@@ -542,15 +551,18 @@ impl SessionOwnershipRegistry {
             .is_some_and(|sub| !sub.close.is_cancelled() && !sub.outbound.is_closed())
     }
 
-    /// True when at least one subscriber other than `subscriber_id` is still
-    /// registered for `session_id`.
+    /// True when at least one live subscriber other than `subscriber_id` is
+    /// still registered for `session_id`.
     pub fn has_other_subscribers(&self, session_id: &str, subscriber_id: Option<u64>) -> bool {
         let map = self
             .subscribers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.get(session_id)
-            .is_some_and(|subs| subs.keys().any(|&id| Some(id) != subscriber_id))
+        map.get(session_id).is_some_and(|subs| {
+            subs.iter().any(|(&id, sub)| {
+                Some(id) != subscriber_id && !sub.close.is_cancelled() && !sub.outbound.is_closed()
+            })
+        })
     }
 
     /// Registers a weak handle to `session_id`'s `ExtensionUiShared` so

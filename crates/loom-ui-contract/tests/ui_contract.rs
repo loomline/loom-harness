@@ -534,12 +534,20 @@ fn resource_uri_parsing_and_declaration_validation() {
         parse_ui_resource_uri("ui://123/panel").unwrap(),
         ("123", "panel")
     );
+    assert_eq!(
+        parse_ui_resource_uri("ui://custom.ext.id/panel").unwrap(),
+        ("custom.ext.id", "panel")
+    );
     for bad in [
         "https://ext/panel",
         "ui://ext",
         "ui://ext/",
         "ui:///panel",
-        "ui://bad.ext/panel",
+        "ui://./panel",
+        "ui://../panel",
+        "ui://.ext/panel",
+        "ui://ext./panel",
+        "ui://a..b/panel",
         "ui://bad ext/panel",
         "ui://ext/a\nb",
     ] {

@@ -178,7 +178,7 @@ fn node_has_interactive(node: &UiNode) -> bool {
 }
 
 fn document_has_interactive(document: &UiDocument) -> bool {
-    document.body.iter().any(node_has_interactive)
+    document.body.iter().any(node_has_interactive) || !document.actions.is_empty()
 }
 
 impl ReplUiBroker {
@@ -421,6 +421,7 @@ struct ActiveUi {
     steps: VecDeque<Step>,
     current: Option<Field>,
     values: BTreeMap<String, JsonValue>,
+    action_id: Option<String>,
 }
 
 impl ActiveUi {
@@ -432,6 +433,7 @@ impl ActiveUi {
             steps,
             current: None,
             values: BTreeMap::new(),
+            action_id: None,
         }
     }
 
@@ -440,6 +442,7 @@ impl ActiveUi {
         self.steps = flatten_document(&self.document).into();
         self.current = None;
         self.values.clear();
+        self.action_id = None;
     }
 
     fn wants_line(&self) -> bool {
@@ -640,7 +643,11 @@ impl ReplUiPump {
             Ok(value) => {
                 if let Some(ui) = self.active.as_mut() {
                     ui.current = None;
-                    ui.values.insert(field.id().to_string(), value);
+                    if matches!(field, Field::Action { .. }) {
+                        ui.action_id = value.as_str().map(str::to_string);
+                    } else {
+                        ui.values.insert(field.id().to_string(), value);
+                    }
                 }
                 if !self.advance(write) {
                     self.finish_submitted(write);
@@ -658,7 +665,7 @@ impl ReplUiPump {
             let response = ExtensionUiResponse {
                 action: ExtensionUiAction::Submitted,
                 values: ui.values,
-                action_id: None,
+                action_id: ui.action_id,
             };
             self.broker.deliver(&ui.handle.request_id, response);
         }

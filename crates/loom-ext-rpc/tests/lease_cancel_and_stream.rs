@@ -405,3 +405,213 @@ async fn rpc_extension_leases_cover_initialize_lifecycle_and_bus_and_features() 
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn concurrent_dual_session_provider_streams_do_not_collide_on_call_id() {
+    struct DualSessionRouter {
+        seen_sessions: Mutex<Vec<String>>,
+        release: Arc<Notify>,
+        started: Arc<std::sync::atomic::AtomicUsize>,
+        both_started: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl HostServiceRouter for DualSessionRouter {
+        async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+            if call.method == "init_ping" {
+                return Ok(json!({ "ok": true }));
+            }
+            if call.method == "release_stream" {
+                self.seen_sessions
+                    .lock()
+                    .unwrap()
+                    .push(call.scope.session_id);
+                if self
+                    .started
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    + 1
+                    == 2
+                {
+                    self.both_started.notify_waiters();
+                }
+                self.release.notified().await;
+                return Ok(json!({ "ok": true }));
+            }
+            Err(ServiceError::NotFound(call.method))
+        }
+
+        fn supports_service(&self, service: &str) -> bool {
+            service == "custom"
+        }
+
+        fn service_names(&self) -> Vec<String> {
+            vec!["custom".to_string()]
+        }
+    }
+
+    let release = Arc::new(Notify::new());
+    let both_started = Arc::new(Notify::new());
+    let router = Arc::new(DualSessionRouter {
+        seen_sessions: Mutex::new(Vec::new()),
+        release: Arc::clone(&release),
+        started: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        both_started: Arc::clone(&both_started),
+    });
+    let host_caps: BTreeSet<String> = CAPS.iter().map(|s| (*s).to_string()).collect();
+    let scope_a = AbiExecutionScope::root("sess-a");
+    let scope_b = AbiExecutionScope::root("sess-b");
+    let generation = RpcRuntimeAdapter::new()
+        .load_generation_with_leases(
+            1,
+            &[hardening_spec()],
+            &host_caps,
+            Arc::clone(&router) as Arc<dyn HostServiceRouter>,
+            &scope_a,
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let prov_a = generation
+        .scoped_contributions(scope_a)
+        .providers()
+        .next()
+        .unwrap()
+        .provider
+        .clone();
+    let prov_b = generation
+        .scoped_contributions(scope_b)
+        .providers()
+        .next()
+        .unwrap()
+        .provider
+        .clone();
+
+    let make_req = || ModelRequest {
+        model: "m".to_string(),
+        system: None,
+        messages: vec![Message::user("hi")],
+        ephemeral_tail: Vec::new(),
+        ephemeral_tail_meta: Vec::new(),
+        tools: Vec::new(),
+        params: ModelParams::default(),
+        attempt: Default::default(),
+        prompt_cache_key: None,
+        retry_attempt: 0,
+        overflow_compaction_attempt: 0,
+        reprojection_attempt: 0,
+    };
+
+    let task_a = tokio::spawn(async move {
+        let mut s = prov_a.stream(make_req());
+        let mut events = Vec::new();
+        while let Some(ev) = s.next().await {
+            events.push(ev);
+        }
+        events
+    });
+    let task_b = tokio::spawn(async move {
+        let mut s = prov_b.stream(make_req());
+        let mut events = Vec::new();
+        while let Some(ev) = s.next().await {
+            events.push(ev);
+        }
+        events
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), both_started.notified())
+        .await
+        .expect("both concurrent streams should enter release_stream");
+    release.notify_waiters();
+
+    let events_a = tokio::time::timeout(Duration::from_secs(3), task_a)
+        .await
+        .unwrap()
+        .unwrap();
+    let events_b = tokio::time::timeout(Duration::from_secs(3), task_b)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Both streams must receive all 3 incremental events without collision.
+    assert_eq!(events_a.len(), 3, "stream A events: {events_a:?}");
+    assert_eq!(events_b.len(), 3, "stream B events: {events_b:?}");
+    let mut seen = router.seen_sessions.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen, vec!["sess-a".to_string(), "sess-b".to_string()]);
+
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn bus_deliver_retains_notification_scope_when_active_scope_differs() {
+    let router = Arc::new(LeaseEnforcingRouter {
+        valid_leases: Mutex::new(BTreeMap::new()),
+        seen_phases: Mutex::new(Vec::new()),
+        block_started: Arc::new(Notify::new()),
+        block_cancelled: Arc::new(Notify::new()),
+        stream_gate: Arc::new(Notify::new()),
+        stream_release: Arc::new(Notify::new()),
+    });
+    let host_caps: BTreeSet<String> = CAPS.iter().map(|s| (*s).to_string()).collect();
+    let primary_scope = AbiExecutionScope::root("sess-rpc-lease");
+    let other_scope = AbiExecutionScope::root("sess-other");
+    let init_lease = router.register_lease("lease-init", "rpc-hardening", 7, "sess-rpc-lease");
+    let other_bus_lease =
+        router.register_lease("lease-bus-other", "rpc-hardening", 7, "sess-other");
+
+    let generation = RpcRuntimeAdapter::new()
+        .load_generation_with_leases(
+            7,
+            &[hardening_spec()],
+            &host_caps,
+            Arc::clone(&router) as Arc<dyn HostServiceRouter>,
+            &primary_scope,
+            &BTreeMap::from([("rpc-hardening".to_string(), init_lease)]),
+        )
+        .await
+        .unwrap();
+    generation.set_active_scope(primary_scope);
+
+    generation
+        .dispatch_bus_with_leases(
+            BusEnvelope {
+                topic: "demo/ping".to_string(),
+                payload: json!({ "ok": true }),
+                sender: "host".to_string(),
+                generation: 7,
+                scope: other_scope,
+            },
+            &BTreeMap::from([("rpc-hardening".to_string(), other_bus_lease)]),
+        )
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if router
+            .seen_phases
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| m == "bus_ping")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let seen = router.seen_phases.lock().unwrap().clone();
+    assert!(
+        seen.contains(&("bus_ping".to_string(), "sess-other".to_string())),
+        "expected bus_ping to execute under sess-other, got {seen:?}"
+    );
+
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
+}

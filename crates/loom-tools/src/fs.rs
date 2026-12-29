@@ -9,7 +9,7 @@ use loom_core::{CancellationToken, ErrorKind};
 
 use crate::file_lock::{canonical_mutation_key, lexical_lock_key};
 use crate::path::{
-    atomic_write_file, normalize_lexical, verify_path_in_workspace, verify_write_target,
+    atomic_write_file, lexical_within_root, verify_path_in_workspace, verify_write_target,
 };
 
 /// File metadata returned by [`FsBackend::metadata`].
@@ -122,15 +122,11 @@ pub trait FsBackend: Send + Sync {
         if cancel.is_cancelled() {
             return Err(FsError::cancelled("operation cancelled"));
         }
-        if options.confine_to_workspace {
-            let lex_root = normalize_lexical(&options.root);
-            let lex_target = normalize_lexical(path);
-            if !lex_target.starts_with(&lex_root) {
-                return Err(FsError::permission(format!(
-                    "refusing to write outside workspace root: {}",
-                    options.display_path
-                )));
-            }
+        if options.confine_to_workspace && !lexical_within_root(path, &options.root) {
+            return Err(FsError::permission(format!(
+                "refusing to write outside workspace root: {}",
+                options.display_path
+            )));
         }
         Ok(())
     }
@@ -149,9 +145,7 @@ pub trait FsBackend: Send + Sync {
         if cancel.is_cancelled() {
             return Err(FsError::cancelled("read cancelled"));
         }
-        let lex_root = normalize_lexical(root);
-        let lex_target = normalize_lexical(path);
-        if !lex_target.starts_with(&lex_root) {
+        if !lexical_within_root(path, root) {
             return Err(FsError::permission(format!(
                 "refusing to read outside workspace root: {display_path}"
             )));

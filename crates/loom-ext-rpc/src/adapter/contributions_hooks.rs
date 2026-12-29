@@ -1,7 +1,6 @@
 //! ABI hook adapter backed by [`RpcAsyncTransport`].
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use loom_core::{
@@ -28,7 +27,6 @@ pub(crate) struct RpcAbiHook {
     handler_id: Option<String>,
     bound_scope: Option<AbiExecutionScope>,
     bound_lease: Option<CallLease>,
-    next_call_id: AtomicU64,
 }
 
 impl RpcAbiHook {
@@ -44,7 +42,6 @@ impl RpcAbiHook {
             handler_id,
             bound_scope,
             bound_lease: None,
-            next_call_id: AtomicU64::new(1),
         }
     }
 
@@ -59,7 +56,6 @@ impl RpcAbiHook {
             handler_id: self.handler_id.clone(),
             bound_scope: Some(scope),
             bound_lease: lease,
-            next_call_id: AtomicU64::new(1),
         }
     }
 
@@ -68,10 +64,7 @@ impl RpcAbiHook {
     }
 
     fn next_call_id(&self, hook: &str) -> String {
-        format!(
-            "rpc-abi-hook-{hook}-{}",
-            self.next_call_id.fetch_add(1, Ordering::SeqCst)
-        )
+        format!("rpc-abi-hook-{hook}-{}", self.transport.next_call_id())
     }
 
     pub(super) async fn call_hook(

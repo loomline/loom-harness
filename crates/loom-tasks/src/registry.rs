@@ -945,6 +945,9 @@ impl TaskRegistry {
                 });
             }
         }
+        if let Some(notifications) = &self.inner.notifications {
+            notifications.clear_wake_inputs(session_id);
+        }
     }
 
     /// Cancel all active tasks across every session and await backend stop.

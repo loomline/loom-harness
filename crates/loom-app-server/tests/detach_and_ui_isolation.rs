@@ -763,3 +763,141 @@ async fn task_stop_does_not_duplicate_task_updated_when_sink_already_emitted() {
     drop(client);
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn unsubscribed_model_list_does_not_overwrite_short_grace_teardown_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path().join("sessions")));
+    let ownership = Arc::new(SessionOwnershipRegistry::new());
+    let turn_started = Arc::new(Notify::new());
+    let lease_released = Arc::new(AtomicBool::new(false));
+    let config = ServerConfig::new(Arc::new(MemoryBlobStore::default()))
+        .with_store(store.clone())
+        .with_ownership(ownership.clone())
+        .with_detach_policy(SessionDetachPolicy::GracePeriod(Duration::from_millis(120)))
+        .with_idle_runtime_ttl(Some(Duration::from_secs(30)));
+    let factory: BackendFactory = {
+        let store = store.clone();
+        let turn_started = turn_started.clone();
+        let lease_released = lease_released.clone();
+        Arc::new(move |req: BackendRequest| {
+            let sid = match req.session_id {
+                Some(id) => id,
+                None => store.create()?.id,
+            };
+            Ok(Box::new(DetachBackend {
+                session_id: sid,
+                store: store.clone(),
+                broker: None,
+                ui_broker: None,
+                turn_started: turn_started.clone(),
+                turn_cancelled: Arc::new(AtomicBool::new(false)),
+                turn_completed: Arc::new(AtomicBool::new(false)),
+                lease_released: lease_released.clone(),
+                ui_descriptors: Vec::new(),
+                ui_render_descriptors: Vec::new(),
+                ui_resources: Vec::new(),
+                task_sink: Arc::new(Mutex::new(None)),
+                task_emits: Arc::new(AtomicUsize::new(0)),
+                tasks: Arc::new(Mutex::new(Vec::new())),
+            }))
+        })
+    };
+
+    let (mut c1, s1) = spawn_with_config(config.clone(), factory.clone());
+    c1.initialize().await;
+    let sid = c1.call(methods::SESSION_CREATE, json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = c1
+        .call(
+            methods::SESSION_PROMPT,
+            prompt_params(&sid, "block on approval", "follow_up"),
+        )
+        .await;
+    turn_started.notified().await;
+    drop(c1);
+    let _ = s1.await;
+
+    // An unsubscribed observer calling `model/list` must NOT replace the 120ms
+    // grace teardown timer with a 30s idle reclaim timer.
+    let (mut observer, s2) = spawn_with_config(config, factory);
+    observer.initialize().await;
+    let _ = observer
+        .call(methods::MODEL_LIST, json!({ "session_id": sid }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !lease_released.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("short grace timer must still tear down runtime despite unsubscribed model/list");
+    drop(observer);
+    let _ = s2.await;
+}
+
+#[tokio::test]
+async fn unsubscribed_model_list_preserves_long_grace_period_on_idle_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path().join("sessions")));
+    let ownership = Arc::new(SessionOwnershipRegistry::new());
+    let lease_released = Arc::new(AtomicBool::new(false));
+    let config = ServerConfig::new(Arc::new(MemoryBlobStore::default()))
+        .with_store(store.clone())
+        .with_ownership(ownership.clone())
+        .with_detach_policy(SessionDetachPolicy::GracePeriod(Duration::from_secs(30)))
+        .with_idle_runtime_ttl(Some(Duration::from_millis(60)));
+    let factory: BackendFactory = {
+        let store = store.clone();
+        let lease_released = lease_released.clone();
+        Arc::new(move |req: BackendRequest| {
+            let sid = match req.session_id {
+                Some(id) => id,
+                None => store.create()?.id,
+            };
+            Ok(Box::new(DetachBackend {
+                session_id: sid,
+                store: store.clone(),
+                broker: None,
+                ui_broker: None,
+                turn_started: Arc::new(Notify::new()),
+                turn_cancelled: Arc::new(AtomicBool::new(false)),
+                turn_completed: Arc::new(AtomicBool::new(false)),
+                lease_released: lease_released.clone(),
+                ui_descriptors: Vec::new(),
+                ui_render_descriptors: Vec::new(),
+                ui_resources: Vec::new(),
+                task_sink: Arc::new(Mutex::new(None)),
+                task_emits: Arc::new(AtomicUsize::new(0)),
+                tasks: Arc::new(Mutex::new(Vec::new())),
+            }))
+        })
+    };
+
+    let (mut c1, s1) = spawn_with_config(config.clone(), factory.clone());
+    c1.initialize().await;
+    let sid = c1.call(methods::SESSION_CREATE, json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    drop(c1);
+    let _ = s1.await;
+
+    // An unsubscribed observer calling `model/list` must NOT shorten the 30s
+    // grace window to the 60ms idle TTL.
+    let (mut observer, s2) = spawn_with_config(config, factory);
+    observer.initialize().await;
+    let _ = observer
+        .call(methods::MODEL_LIST, json!({ "session_id": sid }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert!(
+        !lease_released.load(Ordering::SeqCst),
+        "long grace period must not be overwritten by short idle reclaim TTL"
+    );
+    assert!(ownership.get(&sid).await.is_some());
+    drop(observer);
+    let _ = s2.await;
+}

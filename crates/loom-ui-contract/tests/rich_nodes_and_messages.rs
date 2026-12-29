@@ -13,8 +13,16 @@ use loom_ui_contract::{
 use serde_json::{Value, json};
 
 #[test]
-fn extension_ids_allow_digits_underscore_and_hyphen_prefixes() {
-    for ext in ["0ext", "123-demo", "_internal", "-leading-dash", "alpha_9"] {
+fn extension_ids_allow_digits_underscore_hyphen_and_dots() {
+    for ext in [
+        "0ext",
+        "123-demo",
+        "_internal",
+        "-leading-dash",
+        "alpha_9",
+        "custom.ext.id",
+        "org.acme.panel-1",
+    ] {
         let descriptor = UiDescriptor {
             extension: ext.to_string(),
             id: "status".to_string(),
@@ -61,7 +69,16 @@ fn extension_ids_allow_digits_underscore_and_hyphen_prefixes() {
         validate_ui_resource_declaration(&resource).unwrap_or_else(|err| panic!("{ext}: {err}"));
     }
 
-    for bad in ["", "ext.dot", "ext:colon", "ext space"] {
+    for bad in [
+        "",
+        ".",
+        "..",
+        ".leading",
+        "trailing.",
+        "a..b",
+        "ext:colon",
+        "ext space",
+    ] {
         let uri = format!("ui://{bad}/panel");
         let err = parse_ui_resource_uri(&uri).unwrap_err();
         assert_eq!(err.reason, REASON_INVALID_UI_RESOURCE, "ext={bad}");
@@ -349,10 +366,24 @@ fn resource_message_allows_owner_extension_and_rejects_cross_extension() {
     )
     .unwrap();
 
-    // Digit-leading owner extensions work too.
+    // Digit-leading and dotted owner extensions work too.
     validate_ui_resource_message_for_extension(
         "0-panel",
         &UiResourceMessage::request(4, "ext/0-panel/ping", None),
     )
     .unwrap();
+    validate_ui_resource_message_for_extension(
+        "custom.ext.id",
+        &UiResourceMessage::request(5, "ext/custom.ext.id/state/get", Some(json!({}))),
+    )
+    .unwrap();
+    assert_eq!(
+        validate_ui_resource_message_for_extension(
+            "custom.ext.id",
+            &UiResourceMessage::request(6, "ext/other.ext.id/state/get", None),
+        )
+        .unwrap_err()
+        .reason,
+        REASON_INVALID_UI_RESOURCE
+    );
 }

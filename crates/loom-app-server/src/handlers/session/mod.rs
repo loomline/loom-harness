@@ -422,12 +422,15 @@ pub(super) async fn resource_message_extension_ui(
     validate_ui_resource_message_for_extension(owner_ext, &params.message)
         .map_err(|error| map_loom_error(error, error_codes::INVALID_PARAMS))?;
     let runtime = load_or_get(state, &params.session_id).await?;
+    let mut backend = runtime.backend.lock().await;
+    if runtime.shared.is_closed() {
+        return Err(RpcError::session_not_found(&params.session_id));
+    }
     let declared_in_broker = runtime.extension_ui.as_ref().is_some_and(|ui| {
         ui.ui_resources(&params.session_id)
             .iter()
             .any(|res| res.uri == params.uri && res.extension == owner_ext)
     });
-    let mut backend = runtime.backend.lock().await;
     let declared_in_backend = !declared_in_broker
         && backend
             .ui_resources()
@@ -451,8 +454,10 @@ pub(super) async fn resource_message_extension_ui(
             .clone()
             .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
         if let Some(obj) = rpc_params.as_object_mut() {
-            obj.entry("session_id".to_string())
-                .or_insert_with(|| Value::String(params.session_id.clone()));
+            obj.insert(
+                "session_id".to_string(),
+                Value::String(params.session_id.clone()),
+            );
         }
         let rpc_result = match backend.extension_facet_mut() {
             Some(facet) => facet.call_extension_rpc(method, rpc_params).await,

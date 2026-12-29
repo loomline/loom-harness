@@ -49,56 +49,136 @@ struct ShellPermissionInputs<'a> {
     command: &'a str,
 }
 
-/// Extract path-like tokens from a shell command (handling quoted segments with
-/// spaces as well as unquoted shell separators and `key=value` assignments) and
-/// return the first token matching a protected path pattern.
+/// Tokenize a shell command into unquoted words by concatenating adjacent
+/// quoted and unquoted spans and removing backslash escapes outside single
+/// quotes (and selective escapes inside double quotes).
+///
+/// Lexical inspection is defense-in-depth only; it cannot catch arbitrary
+/// shell indirection such as variable expansion or `eval`.
+fn split_shell_words_unquoted(command: &str) -> Vec<String> {
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote = Quote::None;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Quote::Single => {
+                if ch == '\'' {
+                    quote = Quote::None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Quote::Double => match ch {
+                '"' => quote = Quote::None,
+                '\\' => match chars.peek().copied() {
+                    Some(next @ ('"' | '\\' | '$' | '`')) => {
+                        chars.next();
+                        current.push(next);
+                    }
+                    Some('\n') => {
+                        chars.next();
+                    }
+                    _ => current.push('\\'),
+                },
+                _ => current.push(ch),
+            },
+            Quote::None => match ch {
+                '\'' => {
+                    quote = Quote::Single;
+                    in_word = true;
+                }
+                '"' => {
+                    quote = Quote::Double;
+                    in_word = true;
+                }
+                '\\' => {
+                    in_word = true;
+                    match chars.next() {
+                        Some('\n') | None => {}
+                        Some(escaped) => current.push(escaped),
+                    }
+                }
+                c if c.is_whitespace()
+                    || matches!(c, ';' | '|' | '&' | '>' | '<' | '(' | ')' | '`' | '$') =>
+                {
+                    if in_word {
+                        words.push(std::mem::take(&mut current));
+                        in_word = false;
+                    }
+                }
+                _ => {
+                    in_word = true;
+                    current.push(ch);
+                }
+            },
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    words
+}
+
+/// Extract unquoted path-like tokens from a shell command (including
+/// interior-quoted spans, backslash escapes, `key=value` assignments, and
+/// flag-glued values such as `-f.git/HEAD` or `--file=.git/HEAD`) and return
+/// the first token matching a protected path pattern.
+///
+/// This lexical check is defense-in-depth and does not replace OS isolation.
 fn command_references_protected_path(
     command: &str,
     workspace: &std::path::Path,
     protected_paths: &[String],
 ) -> Option<String> {
-    let mut quoted_segments: Vec<&str> = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut seg_start = 0usize;
-    for (idx, ch) in command.char_indices() {
-        match quote {
-            Some(q) if ch == q => {
-                quoted_segments.push(&command[seg_start..idx]);
-                quote = None;
-            }
-            Some(_) => {}
-            None if ch == '\'' || ch == '"' => {
-                quote = Some(ch);
-                seg_start = idx + ch.len_utf8();
-            }
-            None => {}
+    let check_candidate = |candidate: &str| -> Option<String> {
+        let trimmed = candidate.trim_matches(|c: char| matches!(c, ',' | ':'));
+        if !trimmed.is_empty() && is_protected_path(trimmed, Some(workspace), protected_paths) {
+            Some(trimmed.to_string())
+        } else {
+            None
         }
-    }
-    for segment in quoted_segments {
-        let trimmed = segment.trim();
-        if !trimmed.is_empty()
-            && !trimmed.starts_with('-')
-            && is_protected_path(trimmed, Some(workspace), protected_paths)
-        {
-            return Some(trimmed.to_string());
-        }
-    }
-    for part in command.split(|c: char| {
-        c.is_whitespace() || matches!(c, ';' | '|' | '&' | '>' | '<' | '(' | ')' | '`' | '$')
-    }) {
-        let trimmed = part.trim_matches(|c: char| matches!(c, '\'' | '"' | ',' | ':'));
+    };
+    for word in split_shell_words_unquoted(command) {
+        let trimmed = word.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some((_, value)) = trimmed.split_once('=') {
-            let val = value.trim_matches(|c: char| matches!(c, '\'' | '"'));
-            if !val.is_empty() && is_protected_path(val, Some(workspace), protected_paths) {
-                return Some(val.to_string());
-            }
-        }
-        if !trimmed.starts_with('-') && is_protected_path(trimmed, Some(workspace), protected_paths)
+        if let Some((_, value)) = trimmed.split_once('=')
+            && let Some(hit) = check_candidate(value)
         {
-            return Some(trimmed.to_string());
+            return Some(hit);
+        }
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            if !rest.starts_with('-') && rest.len() > 1 {
+                // Short flag with glued value, e.g. `-f.git/HEAD`.
+                let mut iter = rest.char_indices();
+                if let Some((_, _flag)) = iter.next() {
+                    if let Some((offset, _)) = iter.next()
+                        && let Some(hit) = check_candidate(&rest[offset..])
+                    {
+                        return Some(hit);
+                    }
+                    // Also handle combined short flags such as `-rf.git/HEAD`.
+                    for (idx, ch) in rest.char_indices() {
+                        if matches!(ch, '.' | '/' | '~')
+                            && let Some(hit) = check_candidate(&rest[idx..])
+                        {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(hit) = check_candidate(trimmed) {
+            return Some(hit);
         }
     }
     None
@@ -536,10 +616,17 @@ mod tests {
         .await
         .expect("non-matching safe command allowed");
 
-        // Protected paths (.git, .loom, config_dir) reject directly without prompting.
+        // Protected paths (.git, .loom, config_dir) reject directly without prompting,
+        // including interior quotes, backslash escapes, and flag-glued values.
         let broker = Arc::new(StaticBroker::new(PermissionDecision::allow()));
         for cmd in [
             "cat .git/HEAD",
+            r#"cat .g"i"t/HEAD"#,
+            r"cat .g\it/HEAD",
+            r#"echo x > ".l""oom"/config.toml"#,
+            "grep foo -f.git/HEAD",
+            "grep foo --file=.git/HEAD",
+            "rm -rf.git/HEAD",
             "echo x > .loom/config.toml",
             &format!("cat {}/credentials.toml", cfg_dir.path().display()),
         ] {

@@ -316,7 +316,14 @@ impl OutputAccumulator {
             std::process::id(),
             NEXT_SPILL_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&path)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(&path)
             && file.write_all(self.text.as_bytes()).is_ok()
         {
             self.full_path = Some(path);

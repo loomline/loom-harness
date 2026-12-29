@@ -963,3 +963,52 @@ fn ui_render_descriptor_accepts_group_fields() {
         &invalid
     ));
 }
+
+#[test]
+fn extension_ui_action_resolve_and_resource_message_schemas_match() {
+    let schema = protocol_schema();
+    let action = loom_protocol::ui::UiAction {
+        id: "confirm".to_string(),
+        label: "Confirm".to_string(),
+        style: loom_protocol::ui::UiActionStyle::Primary,
+    };
+    validate_definition(&schema, "UiAction", &serde_json::to_value(&action).unwrap());
+
+    let resolve = loom_protocol::ExtensionUiResolveParams {
+        session_id: "s1".to_string(),
+        request_id: "r1".to_string(),
+        action: loom_protocol::ExtensionUiAction::Submitted,
+        action_id: Some("confirm".to_string()),
+        values: Default::default(),
+    };
+    validate_definition(
+        &schema,
+        "ExtensionUiResolveParams",
+        &serde_json::to_value(&resolve).unwrap(),
+    );
+
+    let msg_params = loom_protocol::ui::ExtensionUiResourceMessageParams {
+        session_id: "s1".to_string(),
+        uri: "ui://ext/panel".to_string(),
+        message: loom_protocol::ui_descriptors::UiResourceMessage::request(
+            1,
+            "ext/ext/ping",
+            Some(json!({})),
+        ),
+    };
+    validate_definition(
+        &schema,
+        "ExtensionUiResourceMessageParams",
+        &serde_json::to_value(&msg_params).unwrap(),
+    );
+
+    let msg_result = loom_protocol::ui::ExtensionUiResourceMessageResult {
+        delivered: true,
+        response: None,
+    };
+    validate_definition(
+        &schema,
+        "ExtensionUiResourceMessageResult",
+        &serde_json::to_value(&msg_result).unwrap(),
+    );
+}

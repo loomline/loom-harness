@@ -634,6 +634,7 @@ impl MockUiBroker {
         Arc::new(Self {
             response: Mutex::new(WireUiResponse {
                 action: WireAction::Submitted,
+                action_id: None,
                 values: map,
             }),
             shows: Mutex::new(Vec::new()),
@@ -644,6 +645,7 @@ impl MockUiBroker {
         Arc::new(Self {
             response: Mutex::new(WireUiResponse {
                 action: WireAction::Cancelled,
+                action_id: None,
                 values: BTreeMap::new(),
             }),
             shows: Mutex::new(Vec::new()),

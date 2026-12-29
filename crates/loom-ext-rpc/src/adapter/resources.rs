@@ -3,8 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
@@ -514,7 +512,6 @@ pub(crate) struct RpcResourceDiscoveryHook {
     transport: RpcAsyncTransport,
     bound_scope: Option<AbiExecutionScope>,
     bound_lease: Option<CallLease>,
-    next_call_id: Arc<AtomicU64>,
 }
 
 impl RpcResourceDiscoveryHook {
@@ -526,7 +523,6 @@ impl RpcResourceDiscoveryHook {
             transport,
             bound_scope,
             bound_lease: None,
-            next_call_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -539,14 +535,13 @@ impl RpcResourceDiscoveryHook {
             transport: self.transport.clone(),
             bound_scope: Some(scope),
             bound_lease: lease,
-            next_call_id: Arc::clone(&self.next_call_id),
         }
     }
 
     fn next_call_id(&self) -> String {
         format!(
             "rpc-abi-hook-resource_discovery-{}",
-            self.next_call_id.fetch_add(1, Ordering::SeqCst)
+            self.transport.next_call_id()
         )
     }
 

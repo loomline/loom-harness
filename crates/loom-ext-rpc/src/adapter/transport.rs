@@ -30,6 +30,7 @@ use crate::process::RpcExit;
 use crate::protocol::{RpcId, notification_envelope, request_envelope};
 
 const MAX_ABANDONED_IDS: usize = 1024;
+const MAX_RECENT_NOTIFY_SCOPES: usize = 256;
 const WRITER_QUEUE_CAPACITY: usize = 256;
 const CANCEL_QUEUE_CAPACITY: usize = 256;
 const MAX_INFLIGHT_INCOMING: usize = 64;
@@ -74,9 +75,12 @@ impl AbandonedIds {
 struct ScopeState {
     default_scope: AbiExecutionScope,
     active_scope: Option<AbiExecutionScope>,
-    call_scopes: HashMap<String, AbiExecutionScope>,
-    call_cancels: HashMap<String, CancellationToken>,
-    tool_call_depths: HashMap<String, usize>,
+    call_scopes: HashMap<String, (u64, AbiExecutionScope)>,
+    call_cancels: HashMap<String, (u64, CancellationToken)>,
+    tool_call_depths: HashMap<String, (u64, usize)>,
+    recent_notify_scopes: HashMap<String, AbiExecutionScope>,
+    recent_notify_cancels: HashMap<String, CancellationToken>,
+    recent_notify_order: VecDeque<String>,
 }
 
 pub(super) type ProviderStreamEntry = (u64, UnboundedSender<ModelEvent>, Arc<AtomicUsize>);
@@ -134,18 +138,31 @@ impl Drop for ProviderStreamGuard {
     }
 }
 
-/// Removes an in-flight call's authoritative scope entry when dropped.
+/// Removes an in-flight call's authoritative scope entry when dropped, unless
+/// a newer call has replaced the same `call_id` slot.
 pub(crate) struct ScopeGuard {
     inner: Arc<TransportInner>,
     call_id: String,
+    token: u64,
 }
 
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
         let mut scopes = self.inner.lock_scopes();
-        scopes.call_scopes.remove(&self.call_id);
-        scopes.call_cancels.remove(&self.call_id);
-        scopes.tool_call_depths.remove(&self.call_id);
+        if scopes
+            .call_scopes
+            .get(&self.call_id)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            scopes.call_scopes.remove(&self.call_id);
+        }
+        if scopes
+            .tool_call_depths
+            .get(&self.call_id)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            scopes.tool_call_depths.remove(&self.call_id);
+        }
     }
 }
 
@@ -153,13 +170,21 @@ struct PendingGuard<'a> {
     inner: &'a TransportInner,
     id: u64,
     cancel_call_id: Option<&'a str>,
+    cancel_token: Option<u64>,
     req_cancel: &'a CancellationToken,
 }
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
-        if let Some(call_id) = self.cancel_call_id {
-            self.inner.lock_scopes().call_cancels.remove(call_id);
+        if let (Some(call_id), Some(token)) = (self.cancel_call_id, self.cancel_token) {
+            let mut scopes = self.inner.lock_scopes();
+            if scopes
+                .call_cancels
+                .get(call_id)
+                .is_some_and(|(existing, _)| *existing == token)
+            {
+                scopes.call_cancels.remove(call_id);
+            }
         }
         if self.inner.abandon_pending(self.id) {
             self.req_cancel.cancel();
@@ -301,6 +326,9 @@ impl RpcAsyncTransport {
                 call_scopes: HashMap::new(),
                 call_cancels: HashMap::new(),
                 tool_call_depths: HashMap::new(),
+                recent_notify_scopes: HashMap::new(),
+                recent_notify_cancels: HashMap::new(),
+                recent_notify_order: VecDeque::new(),
             }),
             next_id: AtomicU64::new(1),
             frame_tx: Mutex::new(Some(frame_tx)),
@@ -369,6 +397,10 @@ impl RpcAsyncTransport {
         self.inner.pid
     }
 
+    pub(crate) fn next_call_id(&self) -> u64 {
+        self.inner.next_id.fetch_add(1, Ordering::SeqCst)
+    }
+
     pub(crate) fn set_active_scope(&self, scope: AbiExecutionScope) {
         self.inner
             .scopes
@@ -381,15 +413,47 @@ impl RpcAsyncTransport {
         self.inner.resolve_service_scope(None)
     }
 
+    /// Retains a bounded mapping for one-way notification callbacks
+    /// (`lifecycle/notify`, `bus/deliver`) so an asynchronous `service/invoke`
+    /// emitted by the child after `notify().await` resolves the notification's
+    /// authoritative scope and cancellation token without clobbering
+    /// `active_scope`.
+    pub(crate) fn record_notify_scope(&self, call_id: &str, scope: &AbiExecutionScope) {
+        let mut scopes = self.inner.lock_scopes();
+        if let Some(pos) = scopes
+            .recent_notify_order
+            .iter()
+            .position(|existing| existing == call_id)
+        {
+            scopes.recent_notify_order.remove(pos);
+        }
+        scopes
+            .recent_notify_scopes
+            .insert(call_id.to_string(), scope.clone());
+        scopes.recent_notify_cancels.insert(
+            call_id.to_string(),
+            self.inner.transport_cancel.child_token(),
+        );
+        scopes.recent_notify_order.push_back(call_id.to_string());
+        while scopes.recent_notify_order.len() > MAX_RECENT_NOTIFY_SCOPES {
+            if let Some(evicted) = scopes.recent_notify_order.pop_front() {
+                scopes.recent_notify_scopes.remove(&evicted);
+                scopes.recent_notify_cancels.remove(&evicted);
+            }
+        }
+    }
+
     pub(crate) fn enter_call_scope(&self, call_id: &str, scope: &AbiExecutionScope) -> ScopeGuard {
+        let token = self.next_call_id();
         let mut scopes = self.inner.lock_scopes();
         scopes.active_scope = Some(scope.clone());
         scopes
             .call_scopes
-            .insert(call_id.to_string(), scope.clone());
+            .insert(call_id.to_string(), (token, scope.clone()));
         ScopeGuard {
             inner: Arc::clone(&self.inner),
             call_id: call_id.to_string(),
+            token,
         }
     }
 
@@ -399,17 +463,19 @@ impl RpcAsyncTransport {
         scope: &AbiExecutionScope,
         nested_depth: usize,
     ) -> ScopeGuard {
+        let token = self.next_call_id();
         let mut scopes = self.inner.lock_scopes();
         scopes.active_scope = Some(scope.clone());
         scopes
             .call_scopes
-            .insert(call_id.to_string(), scope.clone());
+            .insert(call_id.to_string(), (token, scope.clone()));
         scopes
             .tool_call_depths
-            .insert(call_id.to_string(), nested_depth);
+            .insert(call_id.to_string(), (token, nested_depth));
         ScopeGuard {
             inner: Arc::clone(&self.inner),
             call_id: call_id.to_string(),
+            token,
         }
     }
 
@@ -548,10 +614,13 @@ impl TransportInner {
 
     pub(super) fn resolve_service_scope(&self, call_id: Option<&str>) -> AbiExecutionScope {
         let scopes = self.lock_scopes();
-        if let Some(call_id) = call_id
-            && let Some(scope) = scopes.call_scopes.get(call_id)
-        {
-            return scope.clone();
+        if let Some(call_id) = call_id {
+            if let Some((_, scope)) = scopes.call_scopes.get(call_id) {
+                return scope.clone();
+            }
+            if let Some(scope) = scopes.recent_notify_scopes.get(call_id) {
+                return scope.clone();
+            }
         }
         scopes
             .active_scope
@@ -561,10 +630,13 @@ impl TransportInner {
 
     pub(super) fn resolve_service_cancel(&self, call_id: Option<&str>) -> CancellationToken {
         let scopes = self.lock_scopes();
-        if let Some(call_id) = call_id
-            && let Some(token) = scopes.call_cancels.get(call_id)
-        {
-            return token.child_token();
+        if let Some(call_id) = call_id {
+            if let Some((_, token)) = scopes.call_cancels.get(call_id) {
+                return token.child_token();
+            }
+            if let Some(token) = scopes.recent_notify_cancels.get(call_id) {
+                return token.child_token();
+            }
         }
         self.transport_cancel.child_token()
     }
@@ -579,13 +651,13 @@ impl TransportInner {
                 .tool_call_depths
                 .iter()
                 .filter(|(k, _)| *k == id || k.starts_with(&prefix))
-                .max_by_key(|(_, depth)| *depth)
+                .max_by_key(|(_, (_, depth))| *depth)
                 .map(|(k, _)| k.clone());
         }
         scopes
             .tool_call_depths
             .iter()
-            .max_by_key(|(_, depth)| *depth)
+            .max_by_key(|(_, (_, depth))| *depth)
             .map(|(id, _)| id.clone())
     }
 
@@ -726,20 +798,32 @@ impl TransportInner {
             return Err(LoomError::cancel().with_details(json!({ "method": method })));
         }
         let req_cancel = self.transport_cancel.child_token();
-        if let Some(call_id) = cancel_call_id {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let cancel_token = cancel_call_id.map(|call_id| {
             self.lock_scopes()
                 .call_cancels
-                .insert(call_id.to_string(), req_cancel.clone());
-        }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+                .insert(call_id.to_string(), (id, req_cancel.clone()));
+            id
+        });
+        let remove_cancel = |call_id: &str, token: u64| {
+            let mut scopes = self.lock_scopes();
+            if scopes
+                .call_cancels
+                .get(call_id)
+                .is_some_and(|(existing, _)| *existing == token)
+            {
+                scopes.call_cancels.remove(call_id);
+            }
+        };
         let (tx, rx) = oneshot::channel();
         {
             let mut state = self.lock_state();
-            if let Some(error) = &state.closed {
-                if let Some(call_id) = cancel_call_id {
-                    self.lock_scopes().call_cancels.remove(call_id);
+            if let Some(error) = state.closed.clone() {
+                drop(state);
+                if let (Some(call_id), Some(token)) = (cancel_call_id, cancel_token) {
+                    remove_cancel(call_id, token);
                 }
-                return Err(error.clone());
+                return Err(error);
             }
             state.pending.insert(
                 id,
@@ -753,8 +837,8 @@ impl TransportInner {
         if let Err(error) = self.send_value(&envelope).await {
             self.remove_pending(id);
             req_cancel.cancel();
-            if let Some(call_id) = cancel_call_id {
-                self.lock_scopes().call_cancels.remove(call_id);
+            if let (Some(call_id), Some(token)) = (cancel_call_id, cancel_token) {
+                remove_cancel(call_id, token);
             }
             return Err(error);
         }
@@ -762,6 +846,7 @@ impl TransportInner {
             inner: self,
             id,
             cancel_call_id,
+            cancel_token,
             req_cancel: &req_cancel,
         };
         let cancel_fut = async {

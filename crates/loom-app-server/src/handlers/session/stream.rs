@@ -275,10 +275,21 @@ pub(in crate::handlers) async fn unsubscribe(
         }
         runtime
     };
-    // Close pending extension UI before detaching the last subscriber so the
-    // unsubscribing client still receives `extension/ui/close`.
+    // Close pending extension UI directly on the unsubscribing connection
+    // without broadcasting through `ownership` so a concurrently created
+    // runtime for the same `session_id` never receives stale close events.
     if let Some(ui) = &runtime.extension_ui {
-        ui.close_session(&params.session_id, "unsubscribed").await;
+        ui.close_session_direct(
+            &params.session_id,
+            "unsubscribed",
+            &state.outbound,
+            &state.outbound_close_token(),
+            state
+                .extension_ui
+                .capabilities()
+                .supports_interactive_modal(),
+        )
+        .await;
     }
     state.detach_subscriber(&params.session_id).await;
     {

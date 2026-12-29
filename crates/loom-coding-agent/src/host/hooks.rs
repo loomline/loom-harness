@@ -199,6 +199,13 @@ impl BackgroundInputHook for CodingBackgroundInputHook {
         }
     }
 
+    fn summary_for_session(&self, session_id: &str) -> BackgroundWorkSummary {
+        if session_id != self.state.session_id() {
+            return BackgroundWorkSummary::default();
+        }
+        self.summary()
+    }
+
     fn take_wake_inputs(&self, session_id: &str) -> Vec<loom_app_server::WakeInput> {
         if session_id != self.state.session_id() {
             return Vec::new();

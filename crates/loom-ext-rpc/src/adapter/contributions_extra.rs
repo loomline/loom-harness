@@ -2,7 +2,7 @@
 //! `AbiCompactionHandler` contribution adapters.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -26,7 +26,6 @@ pub(crate) struct RpcAbiProvider {
     transport: RpcAsyncTransport,
     bound_scope: Option<AbiExecutionScope>,
     bound_lease: Option<CallLease>,
-    next_call_id: AtomicU64,
 }
 
 impl RpcAbiProvider {
@@ -40,7 +39,6 @@ impl RpcAbiProvider {
             transport,
             bound_scope,
             bound_lease: None,
-            next_call_id: AtomicU64::new(1),
         }
     }
 
@@ -54,7 +52,6 @@ impl RpcAbiProvider {
             transport: self.transport.clone(),
             bound_scope: Some(scope),
             bound_lease: lease,
-            next_call_id: AtomicU64::new(1),
         }
     }
 }
@@ -75,7 +72,7 @@ impl ModelProvider for RpcAbiProvider {
         let call_id = format!(
             "rpc-abi-provider-{}-{}",
             self.name,
-            self.next_call_id.fetch_add(1, Ordering::SeqCst)
+            self.transport.next_call_id()
         );
         let cancel = request.attempt.cancel.clone();
         let req_json = serialize_model_request(&request);
@@ -169,7 +166,6 @@ pub(crate) struct RpcAbiSessionMutationHandler {
     transport: RpcAsyncTransport,
     bound_scope: Option<AbiExecutionScope>,
     bound_lease: Option<CallLease>,
-    next_call_id: AtomicU64,
 }
 
 impl RpcAbiSessionMutationHandler {
@@ -181,7 +177,6 @@ impl RpcAbiSessionMutationHandler {
             transport,
             bound_scope,
             bound_lease: None,
-            next_call_id: AtomicU64::new(1),
         }
     }
 
@@ -194,7 +189,6 @@ impl RpcAbiSessionMutationHandler {
             transport: self.transport.clone(),
             bound_scope: Some(scope),
             bound_lease: lease,
-            next_call_id: AtomicU64::new(1),
         }
     }
 }
@@ -207,10 +201,7 @@ impl AbiSessionMutationHandler for RpcAbiSessionMutationHandler {
         scope: &AbiExecutionScope,
     ) -> Result<SessionMutationDecision, LoomError> {
         let effective_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
-        let call_id = format!(
-            "rpc-abi-mutation-{}",
-            self.next_call_id.fetch_add(1, Ordering::SeqCst)
-        );
+        let call_id = format!("rpc-abi-mutation-{}", self.transport.next_call_id());
         let _guard = self.transport.enter_call_scope(&call_id, &effective_scope);
         let params = json!({
             "call_id": call_id,
@@ -257,7 +248,6 @@ pub(crate) struct RpcAbiCompactionHandler {
     transport: RpcAsyncTransport,
     bound_scope: Option<AbiExecutionScope>,
     bound_lease: Option<CallLease>,
-    next_call_id: AtomicU64,
 }
 
 impl RpcAbiCompactionHandler {
@@ -269,7 +259,6 @@ impl RpcAbiCompactionHandler {
             transport,
             bound_scope,
             bound_lease: None,
-            next_call_id: AtomicU64::new(1),
         }
     }
 
@@ -282,7 +271,6 @@ impl RpcAbiCompactionHandler {
             transport: self.transport.clone(),
             bound_scope: Some(scope),
             bound_lease: lease,
-            next_call_id: AtomicU64::new(1),
         }
     }
 }
@@ -296,10 +284,7 @@ impl AbiCompactionHandler for RpcAbiCompactionHandler {
         cancel: &CancellationToken,
     ) -> Result<AbiCompactionResult, LoomError> {
         let effective_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
-        let call_id = format!(
-            "rpc-abi-compact-{}",
-            self.next_call_id.fetch_add(1, Ordering::SeqCst)
-        );
+        let call_id = format!("rpc-abi-compact-{}", self.transport.next_call_id());
         let _guard = self.transport.enter_call_scope(&call_id, &effective_scope);
         let params = json!({
             "call_id": call_id,

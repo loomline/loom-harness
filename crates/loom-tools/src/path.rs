@@ -25,6 +25,22 @@ pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// Check whether `path` is lexically contained within `root` without touching
+/// the host filesystem. When `root` normalizes to an empty relative path
+/// (such as `"."` or `"./"`), reject any target that climbs above the root
+/// (`..`) or switches to an absolute/prefixed path.
+pub(crate) fn lexical_within_root(path: &Path, root: &Path) -> bool {
+    let lex_root = normalize_lexical(root);
+    let lex_target = normalize_lexical(path);
+    if lex_root.as_os_str().is_empty() {
+        return !matches!(
+            lex_target.components().next(),
+            Some(Component::ParentDir | Component::RootDir | Component::Prefix(_))
+        );
+    }
+    lex_target.starts_with(&lex_root)
+}
+
 /// Resolve symlinks along `path`, canonicalizing the deepest existing ancestor
 /// and appending any non-existent suffix segments.
 fn resolve_with_symlinks(path: &Path) -> PathBuf {

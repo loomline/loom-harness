@@ -82,3 +82,8 @@ required-features = ["extensions", "scripting"]
 name = "multi_client_reconnect"
 path = "tests/multi_client_reconnect.rs"
 required-features = ["app-server"]
+
+[[test]]
+name = "hooks_factory_and_wake_errors"
+path = "tests/hooks_factory_and_wake_errors.rs"
+required-features = ["app-server", "extensions"]

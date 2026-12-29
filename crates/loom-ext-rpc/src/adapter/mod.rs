@@ -16,7 +16,6 @@ mod transport_loops;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -105,7 +104,6 @@ pub struct RpcAdapterGeneration {
     load_errors: Vec<ExtensionLoadError>,
     extensions: Vec<LoadedRpcExtension>,
     generation_leases: Mutex<BTreeMap<String, CallLease>>,
-    next_notify_id: AtomicU64,
 }
 
 #[async_trait]
@@ -225,9 +223,9 @@ impl RpcAdapterGeneration {
             let call_id = format!(
                 "rpc-abi-lifecycle-{}-{}",
                 ext.extension_id,
-                self.next_notify_id.fetch_add(1, Ordering::Relaxed)
+                ext.transport.next_call_id()
             );
-            let _scope_guard = ext.transport.enter_call_scope(&call_id, &scope);
+            ext.transport.record_notify_scope(&call_id, &scope);
             let lease = self.resolve_lease(&ext.extension_id, leases);
             let mut params = json!({
                 "call_id": call_id,
@@ -271,9 +269,9 @@ impl RpcAdapterGeneration {
             let call_id = format!(
                 "rpc-abi-bus-{}-{}",
                 ext.extension_id,
-                self.next_notify_id.fetch_add(1, Ordering::Relaxed)
+                ext.transport.next_call_id()
             );
-            let _scope_guard = ext.transport.enter_call_scope(&call_id, &envelope.scope);
+            ext.transport.record_notify_scope(&call_id, &envelope.scope);
             let mut params = match serde_json::to_value(&envelope) {
                 Ok(value) => value,
                 Err(error) => {
@@ -905,7 +903,6 @@ impl RpcRuntimeAdapter {
             load_errors,
             extensions,
             generation_leases: Mutex::new(BTreeMap::new()),
-            next_notify_id: AtomicU64::new(1),
         }))
     }
 }

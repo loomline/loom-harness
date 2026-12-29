@@ -72,8 +72,8 @@ pub(crate) fn check_id_syntax(
 }
 
 /// Validates an extension identifier matching `loom-ext`'s manifest rules:
-/// 1..=[`MAX_UI_ID_BYTES`] ASCII letters, digits, `_`, or `-` (may start with
-/// a digit, `_`, or `-`).
+/// 1..=[`MAX_UI_ID_BYTES`] ASCII letters, digits, `_`, `-`, or `.`, without
+/// leading/trailing dots or `..`.
 pub(crate) fn check_extension_id(
     value: &str,
     path: &str,
@@ -86,14 +86,21 @@ pub(crate) fn check_extension_id(
             format!("extension id must be 1..={MAX_UI_ID_BYTES} bytes"),
         ));
     }
+    if value.starts_with('.') || value.ends_with('.') || value.contains("..") {
+        return Err(UiContractError::invalid(
+            reason,
+            path,
+            "extension id must not start/end with `.` or contain `..`",
+        ));
+    }
     if !value
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
         return Err(UiContractError::invalid(
             reason,
             path,
-            "extension id must match [A-Za-z0-9_-]+",
+            "extension id must match [A-Za-z0-9_.-]+",
         ));
     }
     Ok(())

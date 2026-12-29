@@ -366,3 +366,46 @@ async fn read_tool_with_confinement_refuses_symlink_escape() {
     assert!(res.is_error);
     assert_eq!(res.error_kind_of(), Some(ErrorKind::Permission));
 }
+
+#[tokio::test]
+async fn default_fs_backend_confinement_blocks_escapes_for_dot_roots() {
+    let backend = MemoryFs::default();
+    let cancel = CancellationToken::new();
+    for root_str in [".", "./"] {
+        let root = Path::new(root_str);
+        for escape in ["../secret", "../../etc/passwd", "/etc/passwd"] {
+            let target = root.join(escape);
+            let read_err = backend
+                .verify_read_target(&target, root, escape, cancel.clone())
+                .await
+                .expect_err("read escape must be rejected");
+            assert_eq!(
+                read_err.kind,
+                ErrorKind::Permission,
+                "root={root_str} escape={escape}"
+            );
+
+            let opts = FsWriteOptions::new(root, escape).with_workspace_confinement(true);
+            let write_err = backend
+                .verify_write_target(&target, &opts, cancel.clone())
+                .await
+                .expect_err("write escape must be rejected");
+            assert_eq!(
+                write_err.kind,
+                ErrorKind::Permission,
+                "root={root_str} escape={escape}"
+            );
+        }
+
+        let inside = root.join("sub/ok.txt");
+        backend
+            .verify_read_target(&inside, root, "sub/ok.txt", cancel.clone())
+            .await
+            .expect("in-workspace read must be allowed");
+        let opts = FsWriteOptions::new(root, "sub/ok.txt").with_workspace_confinement(true);
+        backend
+            .verify_write_target(&inside, &opts, cancel.clone())
+            .await
+            .expect("in-workspace write must be allowed");
+    }
+}

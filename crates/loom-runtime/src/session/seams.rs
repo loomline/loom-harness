@@ -44,6 +44,12 @@ pub trait BackgroundInputHook: Send + Sync {
         BackgroundWorkSummary::default()
     }
 
+    /// Current host-owned active and queued background counts scoped to
+    /// `session_id`. Defaults to [`Self::summary`] for single-session hooks.
+    fn summary_for_session(&self, _session_id: &str) -> BackgroundWorkSummary {
+        self.summary()
+    }
+
     /// Drain host-owned wake inputs for the given `session_id` for the next
     /// wake turns.
     #[cfg(feature = "app-server")]

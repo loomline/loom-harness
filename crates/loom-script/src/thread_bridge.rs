@@ -7,10 +7,14 @@
 //! thread and current-thread runtime per call.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use loom_core::{CancellationToken, LoomError};
-use mlua::{Lua, LuaOptions, Result as LuaResult, StdLib, Table, Value};
+use mlua::{Function, Lua, LuaOptions, MultiValue, Result as LuaResult, StdLib, Table, Value};
+
+/// Default per-VM memory cap for isolated Lua extensions (64 MiB).
+pub(crate) const DEFAULT_LUA_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 static FALLBACK_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
@@ -43,9 +47,13 @@ pub(crate) fn resolve_bridge_handle(
 
 /// Creates a hardened Lua state for isolated extensions:
 /// - omits `io`, `debug`, `loadfile`, and `dofile`,
-/// - strips `package.loadlib` and native C library searchers/cpath,
+/// - strips `string.dump`, `package.loadlib`, `package.searchpath`,
+///   `package.path`, `package.cpath`, and all `package.searchers` except
+///   `package.preload` (index 1),
+/// - wraps `load` to allow only text-mode (`"t"`) chunks (rejecting bytecode),
 /// - restricts `os` (and `package.loaded.os`) to pure time helpers
-///   (`time`, `date`, `clock`, `difftime`).
+///   (`time`, `date`, `clock`, `difftime`),
+/// - caps VM memory at [`DEFAULT_LUA_MEMORY_LIMIT_BYTES`].
 pub(crate) fn create_sandboxed_lua() -> LuaResult<Lua> {
     let stdlib = StdLib::COROUTINE
         | StdLib::TABLE
@@ -55,9 +63,43 @@ pub(crate) fn create_sandboxed_lua() -> LuaResult<Lua> {
         | StdLib::OS
         | StdLib::PACKAGE;
     let lua = Lua::new_with(stdlib, LuaOptions::default())?;
+    lua.set_memory_limit(DEFAULT_LUA_MEMORY_LIMIT_BYTES)?;
     let globals = lua.globals();
     for forbidden in ["io", "debug", "loadfile", "dofile"] {
         globals.set(forbidden, Value::Nil)?;
+    }
+    if let Ok(string_tbl) = globals.get::<Table>("string") {
+        string_tbl.set("dump", Value::Nil)?;
+    }
+    if let Ok(raw_load) = globals.get::<Function>("load") {
+        let safe_load = lua.create_function(
+            move |lua,
+                  (chunk, chunkname, mode, env): (
+                Value,
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+            )|
+                  -> LuaResult<MultiValue> {
+                match mode {
+                    None | Some(Value::Nil) => {}
+                    Some(Value::String(ref s)) if s.to_str().ok().as_deref() == Some("t") => {}
+                    Some(_) => {
+                        let msg = lua.create_string(
+                            "binary bytecode loading is disabled; only text mode \"t\" is permitted",
+                        )?;
+                        return Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(msg)]));
+                    }
+                }
+                let text_mode = Value::String(lua.create_string("t")?);
+                let mut args = vec![chunk, chunkname.unwrap_or(Value::Nil), text_mode];
+                if let Some(env) = env {
+                    args.push(env);
+                }
+                raw_load.call(MultiValue::from_vec(args))
+            },
+        )?;
+        globals.set("load", safe_load)?;
     }
     let safe_os = lua.create_table()?;
     if let Ok(os) = globals.get::<Table>("os") {
@@ -70,6 +112,8 @@ pub(crate) fn create_sandboxed_lua() -> LuaResult<Lua> {
     globals.set("os", safe_os.clone())?;
     if let Ok(package) = globals.get::<Table>("package") {
         package.set("loadlib", Value::Nil)?;
+        package.set("searchpath", Value::Nil)?;
+        package.set("path", "")?;
         package.set("cpath", "")?;
         if let Ok(loaded) = package.get::<Table>("loaded") {
             loaded.set("os", safe_os)?;
@@ -82,9 +126,10 @@ pub(crate) fn create_sandboxed_lua() -> LuaResult<Lua> {
             preload.set("debug", Value::Nil)?;
         }
         if let Ok(searchers) = package.get::<Table>("searchers") {
-            // Keep only preload (1) and Lua path (2) searchers; drop C loaders.
+            // Keep only the in-memory `package.preload` searcher (index 1);
+            // drop Lua host-file path searcher (2) and native C loaders (3+).
             let len = searchers.raw_len();
-            for idx in 3..=len {
+            for idx in 2..=len {
                 searchers.raw_set(idx, Value::Nil)?;
             }
         }
@@ -102,12 +147,18 @@ pub(crate) struct ActiveCancelSlotGuard {
 impl ActiveCancelSlotGuard {
     pub(crate) fn enter(
         slot: &Arc<Mutex<Option<CancellationToken>>>,
+        shutdown: &AtomicBool,
         token: CancellationToken,
     ) -> Self {
         let previous = slot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .replace(token);
+            .replace(token.clone());
+        // Re-check shutdown after publishing the token so a concurrent
+        // `shutdown()` that set the flag before locking `slot` cannot miss it.
+        if shutdown.load(Ordering::Acquire) {
+            token.cancel();
+        }
         Self {
             slot: Arc::clone(slot),
             previous,

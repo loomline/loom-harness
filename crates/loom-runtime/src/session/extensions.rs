@@ -334,7 +334,7 @@ impl RuntimeSession {
             .background_input_hook
             .as_ref()
             .is_none_or(|hook| {
-                let summary = hook.summary();
+                let summary = hook.summary_for_session(&self.session_id);
                 summary.active == 0 && summary.queued == 0
             });
         turn_idle && ext_idle && tasks_idle && bg_idle
@@ -345,7 +345,7 @@ impl RuntimeSession {
             .hook_config
             .background_input_hook
             .as_ref()
-            .map(|hook| hook.summary())
+            .map(|hook| hook.summary_for_session(&self.session_id))
             .unwrap_or_default();
         #[cfg(feature = "extensions")]
         let (ext_active, ext_queued) = self
@@ -556,10 +556,11 @@ impl RuntimeSession {
                     },
                 ));
                 let background_hook = self.hook_config.background_input_hook.clone();
+                let bg_session_id = self.session_id.clone();
                 controller
                     .admitter
                     .set_background_source(background_hook.map(|hook| {
-                        Arc::new(move || hook.summary())
+                        Arc::new(move || hook.summary_for_session(&bg_session_id))
                             as Arc<dyn Fn() -> BackgroundWorkSummary + Send + Sync>
                     }));
                 controller

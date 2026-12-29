@@ -1,7 +1,5 @@
 //! Host-registered custom point handler adapter backed by [`RpcAsyncTransport`].
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use async_trait::async_trait;
 use loom_core::{CancellationToken, ErrorKind, LoomError};
 use loom_ext::abi::{AbiCustomPointHandler, AbiExecutionScope, CallLease};
@@ -33,7 +31,6 @@ pub(crate) struct RpcAbiCustomPointHandler {
     handler_id: Option<String>,
     bound_scope: Option<AbiExecutionScope>,
     bound_lease: Option<CallLease>,
-    next_call_id: AtomicU64,
 }
 
 impl RpcAbiCustomPointHandler {
@@ -49,7 +46,6 @@ impl RpcAbiCustomPointHandler {
             handler_id,
             bound_scope,
             bound_lease: None,
-            next_call_id: AtomicU64::new(1),
         }
     }
 
@@ -64,7 +60,6 @@ impl RpcAbiCustomPointHandler {
             handler_id: self.handler_id.clone(),
             bound_scope: Some(scope),
             bound_lease: lease,
-            next_call_id: AtomicU64::new(1),
         }
     }
 
@@ -72,7 +67,7 @@ impl RpcAbiCustomPointHandler {
         format!(
             "rpc-abi-custom-{}-{}",
             self.point,
-            self.next_call_id.fetch_add(1, Ordering::SeqCst)
+            self.transport.next_call_id()
         )
     }
 }

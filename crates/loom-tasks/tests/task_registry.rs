@@ -745,3 +745,36 @@ async fn read_output_caps_extreme_wait_ms_without_panicking() {
     assert!(!read.is_terminal);
     let _ = registry.stop("s-max-wait", snap.record.id.as_str()).await;
 }
+
+#[tokio::test]
+async fn shutdown_session_clears_pending_wake_inputs() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let session_id = store.create().unwrap().id;
+    let notifications = TaskNotifications::new(Arc::clone(&store));
+    let backend = Arc::new(ClosureBackend::new(|_spec, _cancel, output| {
+        let handle = ScriptedTaskHandle::new(output, false);
+        handle.finish(TaskOutcome::Exited(TaskExit::code(0)));
+        Box::pin(async move { Ok(Box::new(handle) as Box<dyn RunningTask>) })
+    }));
+    let registry = TaskRegistry::new(backend)
+        .with_notifications(notifications)
+        .with_clocks(TaskClocks {
+            spawn_yield_ms: 200,
+            ..TaskClocks::default()
+        });
+    registry
+        .spawn(TaskSpec::new(
+            &session_id,
+            "job",
+            "done",
+            json!({}),
+            LaunchAuthorityDescriptor::new(&session_id, "test", "d1", 1),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(registry.pending_wake_count(&session_id), 1);
+
+    registry.shutdown_session(&session_id);
+    assert_eq!(registry.pending_wake_count(&session_id), 0);
+    assert!(registry.take_wake_inputs(&session_id).is_empty());
+}

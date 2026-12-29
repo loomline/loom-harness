@@ -162,6 +162,12 @@ fn invalid_request(reason: &str, message: impl Into<String>) -> LoomError {
     LoomError::new(ErrorKind::InvalidRequest, message).with_details(json!({ "reason": reason }))
 }
 
+fn handles_match(existing: &ExtensionUiHandle, caller: &ExtensionUiHandle) -> bool {
+    existing.session_id == caller.session_id
+        && existing.extension == caller.extension
+        && existing.generation == caller.generation
+}
+
 fn close_error(reason: Option<&str>) -> LoomError {
     if reason == Some("timeout") {
         return LoomError::new(ErrorKind::Timeout, "extension UI request timed out")
@@ -395,16 +401,20 @@ impl ExtensionUiShared {
                 }
                 return true;
             }
-            // Keep pending prompts alive while a runtime is detached under
-            // `GracePeriod` or `KeepAlive`; reconnecting clients receive the
-            // authoritative state via `snapshot.pending_extension_ui`.
-            if !is_resource_event
-                && self
-                    .prompt_runtime(session_id)
-                    .is_some_and(|runtime| !runtime.is_closed())
+            // Keep already-pending prompts alive while a runtime is detached
+            // under `GracePeriod` or `KeepAlive`; reconnecting clients receive
+            // the authoritative state via `snapshot.pending_extension_ui`.
+            // Reject new `show` and resource events when no subscriber exists.
+            if method == methods::EXTENSION_UI_SHOW || is_resource_event {
+                return false;
+            }
+            if self
+                .prompt_runtime(session_id)
+                .is_some_and(|runtime| !runtime.is_closed())
             {
                 return true;
             }
+            return false;
         }
         if is_resource_event && !self.capabilities().supports_resources() {
             return false;
@@ -441,29 +451,44 @@ impl ExtensionUiShared {
         if !self.capabilities().supports_resources() {
             return Err(ui_resource_unsupported());
         }
-        {
+        let owner = {
             let sessions = self
                 .resources
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let entry = sessions
+            sessions
                 .get(session_id)
                 .and_then(|entries| entries.get(uri))
-                .ok_or_else(|| {
+                .map(|entry| entry.extension.clone())
+        };
+        let owner = match owner {
+            Some(owner) => owner,
+            None => {
+                let runtime_owner = if let Some(runtime) = self.prompt_runtime(session_id) {
+                    let state = runtime.state.lock().await;
+                    state
+                        .ui_resources
+                        .iter()
+                        .find(|entry| entry.uri == uri)
+                        .map(|entry| entry.extension.clone())
+                } else {
+                    None
+                };
+                runtime_owner.ok_or_else(|| {
                     LoomError::new(
                         ErrorKind::NotFound,
                         format!("ui resource not declared: {uri}"),
                     )
-                })?;
-            if entry.extension != extension {
-                return Err(LoomError::new(
-                    ErrorKind::Permission,
-                    format!(
-                        "extension `{extension}` cannot send message for ui resource owned by `{}`",
-                        entry.extension
-                    ),
-                ));
+                })?
             }
+        };
+        if owner != extension {
+            return Err(LoomError::new(
+                ErrorKind::Permission,
+                format!(
+                    "extension `{extension}` cannot send message for ui resource owned by `{owner}`"
+                ),
+            ));
         }
         if self.outbound_close.is_cancelled() {
             return Err(LoomError::cancel());
@@ -575,6 +600,59 @@ impl ExtensionUiShared {
             .await;
     }
 
+    /// Closes every pending UI request bound to `session_id`, drops its
+    /// declared resources, and delivers `extension/ui/close` solely to
+    /// `outbound` without broadcasting through the ownership registry.
+    pub(crate) async fn close_session_direct(
+        &self,
+        session_id: &str,
+        reason: &str,
+        outbound: &mpsc::Sender<Outbound>,
+        close: &CancellationToken,
+        send_close_notification: bool,
+    ) {
+        self.clear_session_resources(session_id);
+        let (closed, senders) = {
+            let mut registry = self.lock_registry();
+            let ids: Vec<String> = registry
+                .pending
+                .iter()
+                .filter(|(_, entry)| entry.handle.session_id == session_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut closed = Vec::with_capacity(ids.len());
+            let mut senders = Vec::with_capacity(ids.len());
+            for request_id in ids {
+                registry.waiters.remove(&request_id);
+                if let Some(entry) = registry.pending.remove(&request_id) {
+                    closed.push(entry.handle.request_id);
+                    senders.push(entry.sender);
+                }
+            }
+            (closed, senders)
+        };
+        for request_id in &closed {
+            if send_close_notification && !close.is_cancelled() {
+                let value = serde_json::to_value(ExtensionUiCloseParams {
+                    request_id: request_id.clone(),
+                    reason: Some(reason.to_string()),
+                })
+                .expect("close params serialize");
+                let _ = outbound.try_send(Outbound::Notification(
+                    Notification::new(methods::EXTENSION_UI_CLOSE).with_params(value),
+                ));
+            }
+            if let Some(runtime) = self.prompt_runtime(session_id) {
+                runtime
+                    .close_ui_prompt(&format!("ext_ui:{request_id}"))
+                    .await;
+            }
+        }
+        for sender in senders {
+            let _ = sender.send(Err(close_error(Some(reason))));
+        }
+    }
+
     /// Closes every pending UI request on the connection and drops all
     /// session-scoped resource declarations.
     pub async fn close_all(&self, reason: &str) {
@@ -598,6 +676,13 @@ impl ExtensionUiShared {
             ));
         }
         if self.outbound_close.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+        if self
+            .ownership
+            .as_ref()
+            .is_some_and(|ownership| ownership.subscriber_count(&request.session_id) == 0)
+        {
             return Err(LoomError::cancel());
         }
         let request_id = Uuid::new_v4().simple().to_string();
@@ -701,7 +786,7 @@ impl ExtensionUiShared {
             let Some(pending) = registry
                 .pending
                 .get_mut(&handle.request_id)
-                .filter(|entry| entry.handle.session_id == handle.session_id)
+                .filter(|entry| handles_match(&entry.handle, handle))
             else {
                 return Err(invalid_request(
                     "unknown_extension_ui_request",
@@ -734,7 +819,7 @@ impl ExtensionUiShared {
             let matches = registry
                 .pending
                 .get(&handle.request_id)
-                .is_some_and(|entry| entry.handle.session_id == handle.session_id);
+                .is_some_and(|entry| handles_match(&entry.handle, handle));
             if !matches {
                 return Ok(());
             }
@@ -775,12 +860,12 @@ impl ExtensionUiShared {
                 )
             })?;
             if let Some(entry) = registry.pending.get(&handle.request_id)
-                && entry.handle.session_id != handle.session_id
+                && !handles_match(&entry.handle, handle)
             {
                 registry.waiters.insert(handle.request_id.clone(), receiver);
                 return Err(invalid_request(
                     "unknown_extension_ui_request",
-                    "extension UI request belongs to another session",
+                    "extension UI request belongs to another session or extension",
                 ));
             }
             receiver
@@ -798,7 +883,7 @@ impl ExtensionUiShared {
                     let matches = registry
                         .pending
                         .get(&handle.request_id)
-                        .is_some_and(|entry| entry.handle.session_id == handle.session_id);
+                        .is_some_and(|entry| handles_match(&entry.handle, handle));
                     if matches {
                         registry.pending.remove(&handle.request_id).map(|entry| entry.sender)
                     } else {
@@ -935,203 +1020,5 @@ impl ExtensionUiBroker for ProtocolExtensionUiBroker {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use loom_protocol::ui::UiNode;
-
-    fn test_request(session_id: &str) -> ExtensionUiRequest {
-        ExtensionUiRequest {
-            session_id: session_id.to_string(),
-            extension: "ext-test".to_string(),
-            generation: 1,
-            document: UiDocument {
-                title: Some("Prompt".to_string()),
-                body: vec![UiNode::Text {
-                    text: "Pick".to_string(),
-                    link: None,
-                }],
-                actions: Vec::new(),
-            },
-        }
-    }
-
-    #[tokio::test]
-    async fn show_emit_failure_and_concurrent_close_session_leave_no_leaked_prompt_count() {
-        let store: Arc<dyn loom_session::SessionStore> = Arc::new(
-            loom_session::FileSessionStore::new(tempfile::tempdir().unwrap().path()),
-        );
-        let session_id = store.create().unwrap().id;
-        let (tx, mut rx) = mpsc::channel(8);
-        let close = CancellationToken::new();
-        let runtime = Arc::new(crate::runtime::RuntimeShared::new(
-            session_id.clone(),
-            store,
-            tx.clone(),
-            8,
-        ));
-        let shared = Arc::new(ExtensionUiShared::new(tx, close, Duration::from_secs(30)));
-        shared.set_capabilities(ClientUiCapabilities::all());
-        shared.register_runtime(session_id.clone(), Arc::downgrade(&runtime));
-
-        // Drain outbound concurrently while racing `show` and `close_session`.
-        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-        for _ in 0..50 {
-            let s1 = Arc::clone(&shared);
-            let s2 = Arc::clone(&shared);
-            let sid1 = session_id.clone();
-            let sid2 = session_id.clone();
-            let (show_res, ()) = tokio::join!(
-                s1.show(test_request(&sid1)),
-                s2.close_session(&sid2, "cancelled"),
-            );
-            let _ = show_res;
-        }
-        shared.close_session(&session_id, "final").await;
-        assert_eq!(runtime.pending_ui_prompt_count(), 0);
-
-        // Emit failure (outbound channel closed) also cleans up pending_ui_prompt_ids.
-        drop(drain);
-        let (dead_tx, dead_rx) = mpsc::channel(1);
-        drop(dead_rx);
-        let dead_shared = Arc::new(ExtensionUiShared::new(
-            dead_tx,
-            CancellationToken::new(),
-            Duration::from_secs(30),
-        ));
-        dead_shared.set_capabilities(ClientUiCapabilities::all());
-        dead_shared.register_runtime(session_id.clone(), Arc::downgrade(&runtime));
-        let err = dead_shared
-            .show(test_request(&session_id))
-            .await
-            .expect_err("closed outbound must fail show");
-        assert_eq!(err.kind, ErrorKind::Cancelled);
-        assert_eq!(runtime.pending_ui_prompt_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn show_and_close_session_under_contended_state_lock_leaves_no_leaked_prompt() {
-        let store: Arc<dyn loom_session::SessionStore> = Arc::new(
-            loom_session::FileSessionStore::new(tempfile::tempdir().unwrap().path()),
-        );
-        let session_id = store.create().unwrap().id;
-        let (tx, mut rx) = mpsc::channel(8);
-        let close = CancellationToken::new();
-        let runtime = Arc::new(crate::runtime::RuntimeShared::new(
-            session_id.clone(),
-            store,
-            tx.clone(),
-            8,
-        ));
-        let shared = Arc::new(ExtensionUiShared::new(tx, close, Duration::from_secs(30)));
-        shared.set_capabilities(ClientUiCapabilities::all());
-        shared.register_runtime(session_id.clone(), Arc::downgrade(&runtime));
-        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-
-        // Hold `runtime.state` so `show`'s `open_ui_prompt` blocks on the lock.
-        // Before the ordering fix, `show` inserted into `registry.pending` first,
-        // so `close_session` would remove the request and run `close_ui_prompt`
-        // (no-op) before `open_ui_prompt` ran, leaking `ext_ui:<id>` permanently.
-        let state_guard = runtime.state.lock().await;
-        let show_shared = Arc::clone(&shared);
-        let show_sid = session_id.clone();
-        let show_task =
-            tokio::spawn(async move { show_shared.show(test_request(&show_sid)).await });
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        let close_shared = Arc::clone(&shared);
-        let close_sid = session_id.clone();
-        let close_task =
-            tokio::spawn(async move { close_shared.close_session(&close_sid, "cancelled").await });
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        drop(state_guard);
-        let _ = show_task.await.unwrap();
-        close_task.await.unwrap();
-        shared.close_session(&session_id, "final").await;
-        assert_eq!(runtime.pending_ui_prompt_count(), 0);
-        drop(drain);
-    }
-
-    #[tokio::test]
-    async fn cancelling_show_mid_open_ui_prompt_leaves_no_orphaned_prompt() {
-        let store: Arc<dyn loom_session::SessionStore> = Arc::new(
-            loom_session::FileSessionStore::new(tempfile::tempdir().unwrap().path()),
-        );
-        let session_id = store.create().unwrap().id;
-        // Capacity-1 outbound channel with no reader, pre-filled so
-        // `open_ui_prompt` -> `emit_raw_locked` -> `outbound.send().await` suspends.
-        let (tx, _rx) = mpsc::channel(1);
-        tx.try_send(Outbound::Notification(Notification::new("filler")))
-            .unwrap();
-        let runtime = Arc::new(crate::runtime::RuntimeShared::new(
-            session_id.clone(),
-            store,
-            tx.clone(),
-            8,
-        ));
-        let shared = Arc::new(ExtensionUiShared::new(
-            tx,
-            CancellationToken::new(),
-            Duration::from_secs(30),
-        ));
-        shared.set_capabilities(ClientUiCapabilities::all());
-        shared.register_runtime(session_id.clone(), Arc::downgrade(&runtime));
-
-        let show_shared = Arc::clone(&shared);
-        let show_sid = session_id.clone();
-        let show_task =
-            tokio::spawn(async move { show_shared.show(test_request(&show_sid)).await });
-
-        // Wait until `open_ui_prompt` has inserted the prompt key and suspended on send.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while runtime.pending_ui_prompt_count() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("show must enter open_ui_prompt and suspend on backpressure");
-
-        show_task.abort();
-        let _ = show_task.await;
-
-        assert_eq!(runtime.pending_ui_prompt_count(), 0);
-        assert!(shared.lock_registry().pending.is_empty());
-    }
-
-    #[tokio::test]
-    async fn update_refreshes_pending_prompt_document_for_reconnect_snapshots() {
-        let (tx, mut rx) = mpsc::channel(8);
-        let shared = Arc::new(ExtensionUiShared::new(
-            tx,
-            CancellationToken::new(),
-            Duration::from_secs(30),
-        ));
-        shared.set_capabilities(ClientUiCapabilities::all());
-        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-
-        let handle = shared
-            .show(test_request("session-1"))
-            .await
-            .expect("show succeeds");
-        let updated_doc = UiDocument {
-            title: Some("Updated Prompt".to_string()),
-            body: vec![UiNode::Text {
-                text: "New content".to_string(),
-                link: None,
-            }],
-            actions: Vec::new(),
-        };
-        shared
-            .update(&handle, updated_doc.clone())
-            .await
-            .expect("update succeeds");
-
-        let pending = shared.pending_prompts("session-1");
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].request_id, handle.request_id);
-        assert_eq!(pending[0].document, updated_doc);
-        drop(drain);
-    }
-}
+#[path = "extension_ui_tests.rs"]
+mod tests;
