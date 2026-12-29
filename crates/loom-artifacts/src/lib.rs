@@ -148,6 +148,121 @@ fn truncate_text_head_tail(text: &str, max_chars: usize) -> String {
     format!("{head}{MIDDLE_OMITTED_MARKER}{tail}")
 }
 
+fn custom_omitted_marker(kind: &str, cost: usize, remaining: usize) -> Option<String> {
+    if remaining == 0 {
+        return None;
+    }
+    let full = format!("[custom content omitted; kind={kind}; {cost} chars]");
+    if full.chars().count() <= remaining {
+        return Some(full);
+    }
+    let short = "[custom omitted]";
+    (short.chars().count() <= remaining).then(|| short.to_string())
+}
+
+fn build_receipt_for_store(
+    shown: usize,
+    total: usize,
+    stored: &ArtifactRef,
+    max_chars: usize,
+) -> String {
+    let full = format!(
+        "\n[output truncated: showing {shown} of {total} chars; handle blob:{}; full output stored as artifact {} at {} ({} bytes)]",
+        stored.id, stored.id, stored.location, stored.bytes
+    );
+    if full.chars().count() < max_chars {
+        return full;
+    }
+    let compact = format!("\n[output truncated; blob:{}]", stored.id);
+    if compact.chars().count() <= max_chars {
+        return compact;
+    }
+    full
+}
+
+fn build_receipt_no_store(shown: usize, total: usize) -> String {
+    format!("\n[output truncated: showing {shown} of {total} chars]")
+}
+
+fn build_receipt_spill_error(shown: usize, total: usize, err: &str) -> String {
+    let sanitized: String = err.chars().take(120).collect();
+    format!(
+        "\n[output truncated; artifact spill failed: {sanitized}; showing {shown} of {total} chars]"
+    )
+}
+
+/// Fit a truncated preview + formatted receipt strictly within `max_chars`.
+/// Handles UTF-8 boundaries and tiny budgets (smaller than the receipt itself)
+/// without overflowing `max_chars` or panicking.
+fn truncate_with_receipt(
+    content: &[ContentBlock],
+    max_chars: usize,
+    is_error: bool,
+    make_receipt: impl Fn(usize) -> String,
+) -> Vec<ContentBlock> {
+    let mut content_budget = max_chars;
+    let mut truncated = Vec::new();
+    let mut receipt = String::new();
+    for _ in 0..4 {
+        truncated = truncate_blocks_with_strategy(content, content_budget, is_error);
+        let shown = content_chars(&truncated);
+        receipt = make_receipt(shown);
+        let receipt_chars = receipt.chars().count();
+        if shown.saturating_add(receipt_chars) <= max_chars {
+            break;
+        }
+        if receipt_chars >= max_chars {
+            let mut out: Vec<ContentBlock> = content
+                .iter()
+                .filter(|b| matches!(b, ContentBlock::Media { .. }))
+                .cloned()
+                .collect();
+            if max_chars > 0 {
+                let notice = take_head_chars(receipt.trim_start_matches('\n'), max_chars);
+                out.push(ContentBlock::text(notice.to_string()));
+            }
+            return out;
+        }
+        let next_budget = max_chars - receipt_chars;
+        if next_budget >= content_budget {
+            break;
+        }
+        content_budget = next_budget;
+    }
+    let shown = content_chars(&truncated);
+    let receipt_chars = receipt.chars().count();
+    if shown.saturating_add(receipt_chars) > max_chars {
+        if receipt_chars >= max_chars {
+            let mut out: Vec<ContentBlock> = content
+                .iter()
+                .filter(|b| matches!(b, ContentBlock::Media { .. }))
+                .cloned()
+                .collect();
+            if max_chars > 0 {
+                let notice = take_head_chars(receipt.trim_start_matches('\n'), max_chars);
+                out.push(ContentBlock::text(notice.to_string()));
+            }
+            return out;
+        }
+        truncated = truncate_blocks_with_strategy(content, max_chars - receipt_chars, is_error);
+        receipt = make_receipt(content_chars(&truncated));
+        let final_shown = content_chars(&truncated);
+        if final_shown.saturating_add(receipt.chars().count()) > max_chars {
+            let allowed = max_chars.saturating_sub(final_shown);
+            if allowed > 0 {
+                truncated.push(ContentBlock::text(
+                    take_head_chars(&receipt, allowed).to_string(),
+                ));
+            }
+            return truncated;
+        }
+    }
+    if !receipt.is_empty() {
+        truncated.push(ContentBlock::text(receipt));
+    }
+    truncated
+}
+
 fn has_nested_tool_result(blocks: &[ContentBlock]) -> bool {
     blocks
         .iter()
@@ -201,11 +316,14 @@ fn truncate_blocks_with_strategy(
                 combined_text.push_str(hint);
                 text_indices.push(idx);
             }
-            ContentBlock::Custom { .. } => {
+            ContentBlock::Custom { kind, .. } => {
                 let cost = block_chars(block);
                 if cost <= remaining {
                     remaining -= cost;
                     kept_non_text.push((idx, block.clone()));
+                } else if let Some(marker) = custom_omitted_marker(kind, cost, remaining) {
+                    remaining -= marker.chars().count();
+                    kept_non_text.push((idx, ContentBlock::text(marker)));
                 }
             }
             other => kept_non_text.push((idx, other.clone())),
@@ -333,13 +451,17 @@ fn truncate_error_slice_rev(
                     });
                 }
             }
-            ContentBlock::Custom { .. } => {
+            ContentBlock::Custom { kind, .. } => {
                 let cost = block_chars(block);
                 if cost <= *remaining {
                     *remaining -= cost;
                     rev_out.push(block.clone());
                 } else {
                     *truncated_any = true;
+                    if let Some(marker) = custom_omitted_marker(kind, cost, *remaining) {
+                        *remaining -= marker.chars().count();
+                        rev_out.push(ContentBlock::text(marker));
+                    }
                 }
             }
             other => rev_out.push(other.clone()),
@@ -394,9 +516,13 @@ fn truncate_blocks(blocks: &[ContentBlock], budget: &mut usize) -> Vec<ContentBl
                     failure: failure.clone(),
                 });
             }
-            ContentBlock::Custom { .. } => {
+            ContentBlock::Custom { kind, .. } => {
                 let cost = block_chars(block);
                 if cost > *budget {
+                    if let Some(marker) = custom_omitted_marker(kind, cost, *budget) {
+                        *budget -= marker.chars().count();
+                        out.push(ContentBlock::text(marker));
+                    }
                     continue;
                 }
                 *budget -= cost;
@@ -413,10 +539,11 @@ fn attach_spill_error_metadata(
     error: &str,
     total_chars: usize,
     max_output_chars: usize,
+    truncated: bool,
 ) -> Option<serde_json::Value> {
     let detail = serde_json::json!({
         "error": error,
-        "truncated": false,
+        "truncated": truncated,
         "total_chars": total_chars,
         "max_output_chars": max_output_chars,
     });
@@ -435,14 +562,14 @@ fn attach_spill_error_metadata(
     }
 }
 
-/// Truncates `result` to at most `max_chars` chars of retained content and
-/// appends a note naming the artifact when one was stored. Text/Hint blocks
-/// are truncated head-first; over-budget Custom blocks are dropped because
-/// their JSON data cannot be truncated safely. When a [`BlobStore`] is
-/// provided, the full original content is serialized as an [`Artifact`] and
-/// stored before truncation; if serialization or [`BlobStore::put`] fails,
-/// truncation is aborted and the untruncated original content is returned
-/// intact with structured spill error metadata so no facts are silently lost.
+/// Truncates `result` so the emitted preview plus truncation receipt strictly
+/// fits within `max_chars` chars. Text/Hint blocks are truncated on char
+/// boundaries; over-budget Custom blocks are omitted with an explicit bounded
+/// marker when space permits. When a [`BlobStore`] is provided, the full
+/// original content is serialized as an [`Artifact`] and stored before
+/// truncation; if serialization or [`BlobStore::put`] fails, truncation fails
+/// closed (still capped to `<= max_chars` with an explicit spill-failure
+/// notice) while attaching `output_budget_spill_error` metadata.
 pub async fn apply_output_budget(
     result: ToolResult,
     call_id: &str,
@@ -480,13 +607,12 @@ pub async fn apply_output_budget(
             match serde_json::to_vec(&artifact) {
                 Ok(bytes) => match store.put(bytes).await {
                     Ok(stored) => {
-                        let mut truncated =
-                            truncate_blocks_with_strategy(&artifact.content, max_chars, is_error);
-                        let shown = content_chars(&truncated);
-                        truncated.push(ContentBlock::text(format!(
-                            "\n[output truncated: showing {shown} of {total} chars; handle blob:{}; full output stored as artifact {} at {} ({} bytes)]",
-                            stored.id, stored.id, stored.location, stored.bytes
-                        )));
+                        let truncated = truncate_with_receipt(
+                            &artifact.content,
+                            max_chars,
+                            is_error,
+                            |shown| build_receipt_for_store(shown, total, &stored, max_chars),
+                        );
                         ToolResult {
                             content: truncated,
                             is_error,
@@ -496,42 +622,58 @@ pub async fn apply_output_budget(
                             structured_output,
                         }
                     }
-                    Err(err) => ToolResult {
-                        content: artifact.content,
+                    Err(err) => {
+                        let err_text = err.to_string();
+                        let truncated = truncate_with_receipt(
+                            &artifact.content,
+                            max_chars,
+                            is_error,
+                            |shown| build_receipt_spill_error(shown, total, &err_text),
+                        );
+                        ToolResult {
+                            content: truncated,
+                            is_error,
+                            synthetic,
+                            error,
+                            failure,
+                            structured_output: attach_spill_error_metadata(
+                                structured_output,
+                                &err_text,
+                                total,
+                                max_chars,
+                                true,
+                            ),
+                        }
+                    }
+                },
+                Err(err) => {
+                    let err_text = err.to_string();
+                    let truncated =
+                        truncate_with_receipt(&artifact.content, max_chars, is_error, |shown| {
+                            build_receipt_spill_error(shown, total, &err_text)
+                        });
+                    ToolResult {
+                        content: truncated,
                         is_error,
                         synthetic,
                         error,
                         failure,
                         structured_output: attach_spill_error_metadata(
                             structured_output,
-                            &err.to_string(),
+                            &err_text,
                             total,
                             max_chars,
+                            true,
                         ),
-                    },
-                },
-                Err(err) => ToolResult {
-                    content: artifact.content,
-                    is_error,
-                    synthetic,
-                    error,
-                    failure,
-                    structured_output: attach_spill_error_metadata(
-                        structured_output,
-                        &err.to_string(),
-                        total,
-                        max_chars,
-                    ),
-                },
+                    }
+                }
             }
         }
         None => {
-            let mut truncated =
-                truncate_blocks_with_strategy(&original_content, max_chars, is_error);
-            let shown = content_chars(&truncated);
-            truncated.push(ContentBlock::text(format!(
-                "\n[output truncated: showing {shown} of {total} chars]"
-            )));
+            let truncated =
+                truncate_with_receipt(&original_content, max_chars, is_error, |shown| {
+                    build_receipt_no_store(shown, total)
+                });
             ToolResult {
                 content: truncated,
                 is_error,

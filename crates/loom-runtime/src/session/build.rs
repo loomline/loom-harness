@@ -225,10 +225,13 @@ impl RuntimeSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_middlewares(
         &self,
         provider: &Arc<dyn ModelProvider>,
         resolved: &ResolvedModel,
+        definitions: &[loom_core::ToolDefinition],
+        system_prompt: &SystemPrompt,
         extension_middlewares: &[MiddlewareLayer],
         merged_hooks: &loom_core::HookRegistry,
         #[cfg(feature = "extensions")] extension_contributions: Option<
@@ -305,14 +308,24 @@ impl RuntimeSession {
                     // Extension compaction handlers are unavailable without the `extensions` feature.
                 }
             } else if self.hook_config.session_compaction {
-                let summarizer = self.services.summarizer(
+                let prompt_cache_key =
+                    crate::provider::effective_prompt_cache(&self.config, resolved)
+                        .then(|| crate::context::deterministic_session_cache_key(&self.session_id));
+                let cache_prefix = crate::SummarizerCachePrefix {
+                    tools: definitions.to_vec(),
+                    system: Some(system_prompt.render()),
+                    prompt_cache_key,
+                };
+                let summarizer = self.services.summarizer_with_cache_prefix(
                     Arc::clone(provider),
                     resolved,
                     self.hook_config.summarizer_budget.clone(),
                     None,
                     Some(self.config.retry.resolved()),
+                    Some(cache_prefix),
                 );
                 let config = self.config.compaction_config(&resolved.info);
+                let max_output_tokens = config.max_output_tokens;
                 let resolver = compaction_middleware_resolver(&self.compaction_middlewares);
                 let handler = Arc::new(
                     RuntimeCompactionHandler::new(
@@ -326,7 +339,7 @@ impl RuntimeSession {
                     .with_skill_cache(Arc::clone(&self.skill_load_cache))
                     .with_request_projector(Arc::clone(&self.request_projector))
                     .with_thrash_state(Arc::clone(&self.compaction_thrash))
-                    .with_max_output_tokens(self.config.params.max_tokens.map(|v| v as usize))
+                    .with_max_output_tokens(max_output_tokens)
                     .with_before_hook(false),
                 );
                 let wrapped = Arc::new(super::skills::CacheClearingCompactionHandler::new(
@@ -704,6 +717,8 @@ impl RuntimeSession {
         let middlewares = self.build_middlewares(
             effective_provider,
             effective_resolved,
+            &definitions,
+            &system_prompt,
             &extension_middlewares,
             &merged_hooks,
             #[cfg(feature = "extensions")]
@@ -896,11 +911,7 @@ impl RuntimeSession {
                 gen_toolkit.catalog_generation()
             })));
         let compaction_cfg = self.config.compaction_config(&self.resolved.info);
-        let mut budget = loom_compaction::ContextBudget::new(compaction_cfg.context_window)
-            .with_reserve_ratio(compaction_cfg.reserve_ratio);
-        if let Some(max_tokens) = self.config.params.max_tokens {
-            budget = budget.with_max_output_tokens(Some(max_tokens as usize));
-        }
+        let budget = compaction_cfg.context_budget();
         let input_limit = budget.input_limit();
         let soft_limit = budget.soft_limit();
         self.request_projector

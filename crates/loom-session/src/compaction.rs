@@ -1,20 +1,28 @@
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::task::Poll;
 
 use async_trait::async_trait;
-use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, media_token_estimate};
+use loom_compaction::{
+    CHARS_PER_TOKEN_ESTIMATE, ContextBudget, DEFAULT_RESERVE_RATIO, DEFAULT_SAFETY_MARGIN_TOKENS,
+    media_token_estimate,
+};
 use loom_core::{CancellationToken, ContentBlock, LoomError, Message, MiddlewareRegistry, Role};
 
 use crate::entry::{EntryId, EntryKind, SessionEntry};
-use crate::session::{Session, effective_messages, is_synthetic_summary_message};
+use crate::session::{
+    Session, effective_messages, is_subagent_notification_message, is_synthetic_summary_message,
+    is_task_notification_message,
+};
 use crate::store::SessionStore;
 
 #[derive(Debug, Clone)]
 pub struct CompactionConfig {
     /// Context window size in tokens.
     pub context_window: usize,
-    /// Fraction of the context reserved (unused for input), default 0.2.
+    /// Fraction of the context reserved (unused for input) when
+    /// `max_output_tokens` is unset, default 0.2.
     pub reserve_ratio: f64,
     /// Recent user turns to keep verbatim when the transcript fits within
     /// `keep_recent_tokens`, default 2.
@@ -24,21 +32,53 @@ pub struct CompactionConfig {
     /// split the newest user turn at an assistant message so an over-budget
     /// single turn can still compact. Zero disables the budget fallback.
     pub keep_recent_tokens: usize,
+    /// Optional explicit output token cap passed into [`ContextBudget`].
+    /// When set, `reserve_tokens()` uses `max_output_tokens +
+    /// safety_margin_tokens` instead of `reserve_ratio`.
+    pub max_output_tokens: Option<usize>,
+    /// Safety margin added on top of explicit `max_output_tokens`, matching
+    /// [`ContextBudget`].
+    pub safety_margin_tokens: usize,
 }
 
 impl CompactionConfig {
     pub fn new(context_window: usize) -> Self {
         Self {
             context_window,
-            reserve_ratio: 0.2,
+            reserve_ratio: DEFAULT_RESERVE_RATIO,
             keep_turns: 2,
             keep_recent_tokens: 20_000,
+            max_output_tokens: None,
+            safety_margin_tokens: DEFAULT_SAFETY_MARGIN_TOKENS,
         }
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<usize>) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
+    }
+
+    pub fn with_safety_margin_tokens(mut self, safety_margin_tokens: usize) -> Self {
+        self.safety_margin_tokens = safety_margin_tokens;
+        self
+    }
+
+    /// Unified [`ContextBudget`] mirroring this compaction configuration.
+    pub fn context_budget(&self) -> ContextBudget {
+        ContextBudget::new(self.context_window)
+            .with_reserve_ratio(self.reserve_ratio)
+            .with_max_output_tokens(self.max_output_tokens)
+            .with_safety_margin_tokens(self.safety_margin_tokens)
+    }
+
+    /// Tokens reserved for model output plus safety margin.
+    pub fn reserve_tokens(&self) -> usize {
+        self.context_budget().output_reserve()
     }
 
     /// Input token budget available before the reserved output space.
     pub fn input_budget(&self) -> usize {
-        compaction_threshold(self)
+        self.context_budget().input_limit()
     }
 }
 
@@ -77,34 +117,25 @@ pub fn estimate_tokens(messages: &[Message]) -> usize {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
-fn compaction_threshold(config: &CompactionConfig) -> usize {
-    let threshold = (config.context_window as f64 * (1.0 - config.reserve_ratio)).floor();
-    if threshold <= 0.0 {
-        0
-    } else {
-        threshold as usize
-    }
-}
-
 pub fn needs_compaction(messages: &[Message], config: &CompactionConfig) -> bool {
     needs_compaction_with_usage(messages, config, None)
 }
 
 /// Usage-driven compaction trigger. A provider-reported input token count wins
 /// over the local character estimate because it reflects the real request.
+/// Delegates directly to [`ContextBudget::needs_compaction`] so `loom-session`
+/// and `loom-compaction` share one exact threshold formula.
 pub fn needs_compaction_with_usage(
     messages: &[Message],
     config: &CompactionConfig,
     last_input_tokens: Option<u64>,
 ) -> bool {
-    if config.context_window == 0 {
-        return false;
-    }
-    let threshold = compaction_threshold(config);
-    match last_input_tokens {
-        Some(tokens) => tokens as usize > threshold,
-        None => estimate_tokens(messages) > threshold,
-    }
+    let budget = config.context_budget();
+    let effective = match last_input_tokens {
+        Some(tokens) => usize::try_from(tokens).unwrap_or(usize::MAX),
+        None => estimate_tokens(messages),
+    };
+    budget.needs_compaction(effective)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,13 +171,49 @@ pub fn plan_compaction_forced(
     plan_compaction_with(session, config, true)
 }
 
-fn build_turns(effective: &[(Option<EntryId>, Message)]) -> Vec<Vec<usize>> {
+/// Entry IDs whose projected `Role::User` messages carry synthetic context
+/// (branch summaries, extension content, or background notifications) rather
+/// than user-initiated turn boundaries.
+fn non_turn_boundary_entry_ids<'a>(path: &[&'a SessionEntry]) -> HashSet<&'a str> {
+    path.iter()
+        .filter_map(|entry| {
+            matches!(
+                entry.kind,
+                EntryKind::BranchSummary { .. }
+                    | EntryKind::ExtensionContent { .. }
+                    | EntryKind::SubagentNotification { .. }
+                    | EntryKind::TaskNotification { .. }
+            )
+            .then_some(entry.id.as_str())
+        })
+        .collect()
+}
+
+fn is_non_turn_user_context(
+    entry_id: Option<&EntryId>,
+    message: &Message,
+    non_turn_ids: &HashSet<&str>,
+) -> bool {
+    if is_synthetic_summary_message(message)
+        || is_subagent_notification_message(message)
+        || is_task_notification_message(message)
+    {
+        return true;
+    }
+    entry_id.is_some_and(|id| non_turn_ids.contains(id.as_str()))
+}
+
+fn build_turns(
+    effective: &[(Option<EntryId>, Message)],
+    non_turn_ids: &HashSet<&str>,
+) -> Vec<Vec<usize>> {
     let mut turns: Vec<Vec<usize>> = Vec::new();
     let mut preamble: Vec<usize> = Vec::new();
-    for (idx, (_, message)) in effective.iter().enumerate() {
-        if is_synthetic_summary_message(message) {
-            // Summaries attach to the surrounding turn instead of starting a
-            // new user turn; leading summaries form the first turn's preamble.
+    for (idx, (entry_id, message)) in effective.iter().enumerate() {
+        if is_non_turn_user_context(entry_id.as_ref(), message, non_turn_ids) {
+            // Summaries, extension content, and background notifications attach
+            // to the surrounding turn instead of starting a new user turn;
+            // leading non-turn entries form the first turn's preamble.
             if let Some(last) = turns.last_mut() {
                 last.push(idx);
             } else {
@@ -232,13 +299,16 @@ fn build_plan(
 }
 
 /// Plans a compaction cut by the `keep_recent_tokens` suffix budget. The walk
-/// goes newest-to-oldest and stops at the nearest valid cut (a user or
-/// assistant message backed by an entry, never a tool result). A cut on an
-/// assistant message splits its user turn: earlier messages of that turn become
-/// `turn_prefix_messages` and only the suffix from the cut is kept.
+/// goes newest-to-oldest and stops at the nearest valid cut (a user turn
+/// boundary or assistant message backed by an entry, never a tool result, never
+/// a non-turn notification/summary/extension message, and never inside an open
+/// `ToolCall -> ToolResult` span). A cut on an assistant message splits its
+/// user turn: earlier messages of that turn become `turn_prefix_messages` and
+/// only the suffix from the cut is kept.
 fn plan_with_token_budget(
     effective: &[(Option<EntryId>, Message)],
     path: &[&SessionEntry],
+    non_turn_ids: &HashSet<&str>,
     keep_recent_tokens: usize,
 ) -> Option<CompactionPlan> {
     if keep_recent_tokens == 0 {
@@ -251,14 +321,44 @@ fn plan_with_token_budget(
     if total_tokens <= keep_recent_tokens {
         return None;
     }
-    let valid_cuts: Vec<usize> = effective
-        .iter()
-        .enumerate()
-        .filter_map(|(index, (entry_id, message))| {
-            (entry_id.is_some() && matches!(message.role, Role::User | Role::Assistant))
-                .then_some(index)
-        })
-        .collect();
+    // Index ToolResult positions per call_id so a cut is never placed inside an
+    // unresolved `ToolCall -> ToolResult` span, while unclosed/abandoned calls
+    // with no matching later ToolResult do not freeze all subsequent cuts.
+    let mut result_indices: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, (_, msg)) in effective.iter().enumerate() {
+        if msg.role == Role::Tool {
+            for block in &msg.content {
+                if let ContentBlock::ToolResult { tool_call_id, .. } = block {
+                    result_indices
+                        .entry(tool_call_id.as_str())
+                        .or_default()
+                        .push(idx);
+                }
+            }
+        }
+    }
+    let mut max_open_result_idx: Option<usize> = None;
+    let mut valid_cuts: Vec<usize> = Vec::new();
+    for (index, (entry_id, message)) in effective.iter().enumerate() {
+        let inside_open_span = max_open_result_idx.is_some_and(|end| index <= end);
+        let is_non_turn = is_non_turn_user_context(entry_id.as_ref(), message, non_turn_ids);
+        if entry_id.is_some()
+            && !inside_open_span
+            && (message.role == Role::Assistant || (message.role == Role::User && !is_non_turn))
+        {
+            valid_cuts.push(index);
+        }
+        if message.role == Role::Assistant {
+            for block in &message.content {
+                if let ContentBlock::ToolCall { id, .. } = block
+                    && let Some(positions) = result_indices.get(id.as_str())
+                    && let Some(&end) = positions.iter().find(|&&pos| pos > index)
+                {
+                    max_open_result_idx = Some(max_open_result_idx.map_or(end, |cur| cur.max(end)));
+                }
+            }
+        }
+    }
     if valid_cuts.is_empty() {
         return None;
     }
@@ -285,9 +385,12 @@ fn plan_with_token_budget(
     let cut_message = &effective[cut_index].1;
     let split_start = (cut_message.role == Role::Assistant)
         .then(|| {
-            effective[..cut_index].iter().rposition(|(_, message)| {
-                message.role == Role::User && !is_synthetic_summary_message(message)
-            })
+            effective[..cut_index]
+                .iter()
+                .rposition(|(entry_id, message)| {
+                    message.role == Role::User
+                        && !is_non_turn_user_context(entry_id.as_ref(), message, non_turn_ids)
+                })
         })
         .flatten();
     let is_split_turn = split_start.is_some();
@@ -333,11 +436,15 @@ fn plan_with_token_budget(
     })
 }
 
-fn is_unanswered_user_turn(effective: &[(Option<EntryId>, Message)], turn: &[usize]) -> bool {
+fn is_unanswered_user_turn(
+    effective: &[(Option<EntryId>, Message)],
+    turn: &[usize],
+    non_turn_ids: &HashSet<&str>,
+) -> bool {
     let mut saw_user = false;
     for &idx in turn {
-        let message = &effective[idx].1;
-        if is_synthetic_summary_message(message) {
+        let (entry_id, message) = &effective[idx];
+        if is_non_turn_user_context(entry_id.as_ref(), message, non_turn_ids) {
             continue;
         }
         if message.role == Role::User {
@@ -353,10 +460,14 @@ fn is_unanswered_user_turn(effective: &[(Option<EntryId>, Message)], turn: &[usi
 /// persisted before compaction runs, the trailing turn is an unanswered
 /// `Role::User` message; exclude it when earlier turns exist so the pending
 /// prompt is kept verbatim without consuming a slot of `keep_turns`.
-fn completed_turn_count(effective: &[(Option<EntryId>, Message)], turns: &[Vec<usize>]) -> usize {
+fn completed_turn_count(
+    effective: &[(Option<EntryId>, Message)],
+    turns: &[Vec<usize>],
+    non_turn_ids: &HashSet<&str>,
+) -> usize {
     if turns.len() > 1
         && let Some(last) = turns.last()
-        && is_unanswered_user_turn(effective, last)
+        && is_unanswered_user_turn(effective, last, non_turn_ids)
     {
         turns.len() - 1
     } else {
@@ -373,6 +484,7 @@ fn split_at_plan(
 ) -> Result<Option<CompactionPlan>, LoomError> {
     let path = session.current_path()?;
     let effective = effective_messages(&path)?;
+    let non_turn_ids = non_turn_boundary_entry_ids(&path);
 
     // v2 projection never contains System messages, so an empty effective
     // transcript means there is nothing to compact. Likewise a transcript made
@@ -388,12 +500,13 @@ fn split_at_plan(
     }
 
     if use_token_budget
-        && let Some(plan) = plan_with_token_budget(&effective, &path, config.keep_recent_tokens)
+        && let Some(plan) =
+            plan_with_token_budget(&effective, &path, &non_turn_ids, config.keep_recent_tokens)
     {
         return Ok(Some(plan));
     }
-    let turns = build_turns(&effective);
-    let completed = completed_turn_count(&effective, &turns);
+    let turns = build_turns(&effective, &non_turn_ids);
+    let completed = completed_turn_count(&effective, &turns, &non_turn_ids);
     // Prefer preserving `keep_turns` completed turns plus the trailing
     // unanswered user prompt. When forced (overflow recovery or explicit
     // `/compact`) and `completed <= keep_turns`, fall back to `turns.len()` so

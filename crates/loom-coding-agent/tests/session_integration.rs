@@ -231,10 +231,14 @@ async fn project_skill_requires_trust_and_loads_when_trusted() {
     );
     assert!(active_names.contains(&"tool_search".to_string()));
 
+    assert_eq!(
+        run(&mut session, "use the skill").await,
+        AgentEndReason::Completed
+    );
     let loaded = session.load_session().unwrap();
     let snapshot = loom_session::latest_prompt_snapshot(&loaded)
         .unwrap()
-        .expect("initial snapshot");
+        .expect("turn 1 snapshot");
     assert!(
         snapshot
             .sections
@@ -248,10 +252,6 @@ async fn project_skill_requires_trust_and_loads_when_trusted() {
             .contains("- m1-demo-trust-gate: Demo skill for integration tests")
     );
 
-    assert_eq!(
-        run(&mut session, "use the skill").await,
-        AgentEndReason::Completed
-    );
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
     let request_tools: Vec<&str> = requests[0]
@@ -267,10 +267,10 @@ async fn project_skill_requires_trust_and_loads_when_trusted() {
         .expect("tool result message");
     assert!(text_of(tool_message).contains("Follow the demo skill body."));
 
-    let untrusted = CodingSession::new_with_provider(
+    let mut untrusted = CodingSession::new_with_provider(
         &workspace,
         test_config(),
-        Arc::new(ScriptedProvider::new(vec![])),
+        Arc::new(ScriptedProvider::new(vec![assistant_text("ok")])),
     )
     .unwrap();
     assert!(untrusted.resources().skill("m1-demo-trust-gate").is_none());
@@ -281,10 +281,14 @@ async fn project_skill_requires_trust_and_loads_when_trusted() {
         .map(|definition| definition.name)
         .collect();
     assert!(!untrusted_tools.contains(&"skill".to_string()));
+    assert_eq!(
+        run(&mut untrusted, "hello").await,
+        AgentEndReason::Completed
+    );
     let untrusted_loaded = untrusted.load_session().unwrap();
     let untrusted_snapshot = loom_session::latest_prompt_snapshot(&untrusted_loaded)
         .unwrap()
-        .expect("initial snapshot");
+        .expect("turn 1 snapshot");
     assert!(
         !untrusted_snapshot
             .sections
@@ -430,12 +434,12 @@ async fn file_blob_store_is_content_addressed_and_roundtrips() {
 async fn output_budget_truncates_tool_output_and_stores_artifact() {
     let (_dir, workspace) = make_workspace();
     let mut config = test_config();
-    config.output_budget_chars = Some(40);
+    config.output_budget_chars = Some(420);
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_tool_call(
             "call_bash",
             "bash",
-            json!({"command": "printf '%0200d' 0", "timeout": 5}),
+            json!({"command": "printf '%0600d' 0", "timeout": 5}),
         ),
         assistant_text("done"),
     ]));
@@ -491,10 +495,10 @@ async fn compaction_handler_records_first_kept_and_propagates_summarizer_error()
         ],
     );
     let config = CompactionConfig {
-        context_window: 100,
         reserve_ratio: 0.2,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(100)
     };
 
     let failing_provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Error(

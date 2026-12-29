@@ -316,10 +316,10 @@ async fn board_posts_do_not_interfere_with_coordinator_compact_or_fork() {
         &sessions,
         &session.id,
         &CompactionConfig {
-            context_window: 1_000,
             reserve_ratio: 0.2,
             keep_turns: 1,
             keep_recent_tokens: 0,
+            ..CompactionConfig::new(1_000)
         },
         &FixedSummarizer,
     )

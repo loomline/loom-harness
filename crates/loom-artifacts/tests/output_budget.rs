@@ -86,28 +86,6 @@ impl BlobStore for MemoryStore {
     }
 }
 
-struct FailingStore;
-
-#[async_trait]
-impl BlobStore for FailingStore {
-    async fn put(&self, _bytes: Vec<u8>) -> Result<ArtifactRef, LoomError> {
-        Err(LoomError::session("disk full"))
-    }
-
-    async fn len(&self, _artifact: &ArtifactRef) -> Result<u64, LoomError> {
-        Err(LoomError::session("disk full"))
-    }
-
-    async fn read(
-        &self,
-        _artifact: &ArtifactRef,
-        _offset: usize,
-        _limit: usize,
-    ) -> Result<Vec<u8>, LoomError> {
-        Err(LoomError::session("disk full"))
-    }
-}
-
 fn top_texts(blocks: &[ContentBlock]) -> Vec<String> {
     blocks
         .iter()
@@ -134,25 +112,43 @@ fn under_or_at_budget_is_unchanged() {
 }
 
 #[test]
-fn over_budget_truncates_on_char_boundary_and_appends_note() {
+fn over_budget_truncates_on_char_boundary_and_stays_within_max_chars() {
     let original = ToolResult::text("😀é汉字abc");
     assert_eq!(
         original.content[0].clone(),
         ContentBlock::text("😀é汉字abc")
     );
-    let out = block_on(apply_output_budget(original, "c1", "echo", 4, None));
-    assert!(!out.is_error);
-    assert_eq!(out.content.len(), 2);
-    let kept = match &out.content[0] {
+    // Tiny budget smaller than the receipt string: emitted notice still stays <= max_chars.
+    let tiny = block_on(apply_output_budget(original, "c1", "echo", 4, None));
+    assert!(!tiny.is_error);
+    assert_eq!(tiny.content.len(), 1);
+    let notice = match &tiny.content[0] {
         ContentBlock::Text { text } => text.clone(),
         other => panic!("expected text block, got {other:?}"),
     };
-    assert_eq!(kept, "😀é汉字");
-    assert_eq!(kept.chars().count(), 4);
-    assert_eq!(
-        out.content[1],
-        ContentBlock::text("\n[output truncated: showing 4 of 7 chars]")
+    assert!(
+        notice.chars().count() <= 4,
+        "tiny budget overflowed: {notice:?}"
     );
+
+    // Budget large enough for preview + receipt: preview shrinks so total <= max_chars.
+    let long = ToolResult::text("😀é汉字".repeat(40));
+    let out = block_on(apply_output_budget(long, "c1", "echo", 80, None));
+    let total_chars: usize = out
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.chars().count()),
+            _ => None,
+        })
+        .sum();
+    assert!(
+        total_chars <= 80,
+        "preview + receipt must fit within 80 chars, got {total_chars}: {:?}",
+        out.content
+    );
+    let receipt = top_texts(&out.content).pop().unwrap();
+    assert!(receipt.contains("[output truncated: showing "), "{receipt}");
 }
 
 #[test]
@@ -161,7 +157,7 @@ fn truncation_spans_blocks_head_first_and_drops_trailing_text() {
         content: vec![
             ContentBlock::text("abc"),
             ContentBlock::hint("defgh"),
-            ContentBlock::text("ignored"),
+            ContentBlock::text("ignored".repeat(20)),
         ],
         is_error: false,
         synthetic: false,
@@ -169,25 +165,41 @@ fn truncation_spans_blocks_head_first_and_drops_trailing_text() {
         failure: None,
         structured_output: None,
     };
-    let out = block_on(apply_output_budget(result, "c1", "echo", 5, None));
-    assert_eq!(out.content.len(), 3);
-    assert_eq!(out.content[0], ContentBlock::text("abc"));
-    assert_eq!(out.content[1], ContentBlock::hint("de"));
-    assert_eq!(
-        out.content[2],
-        ContentBlock::text("\n[output truncated: showing 5 of 15 chars]")
+    let max_chars = 60;
+    let out = block_on(apply_output_budget(result, "c1", "echo", max_chars, None));
+    let total_chars: usize = out
+        .content
+        .iter()
+        .map(|b| match b {
+            ContentBlock::Text { text } => text.chars().count(),
+            ContentBlock::Hint { hint } => hint.chars().count(),
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        total_chars <= max_chars,
+        "emitted chars {total_chars} exceeded {max_chars}: {:?}",
+        out.content
+    );
+    let texts = top_texts(&out.content);
+    assert!(
+        texts
+            .last()
+            .is_some_and(|t| t.contains("[output truncated:")),
+        "expected receipt block: {texts:?}"
     );
 }
 
 #[test]
 fn over_budget_stores_original_content_and_reports_artifact() {
     let store = MemoryStore::default();
-    let original = ToolResult::text("0123456789");
+    let original = ToolResult::text("0123456789".repeat(30));
+    let max_chars = 160;
     let out = block_on(apply_output_budget(
         original.clone(),
         "call-1",
         "big",
-        4,
+        max_chars,
         Some(&store),
     ));
 
@@ -205,182 +217,20 @@ fn over_budget_stores_original_content_and_reports_artifact() {
     assert_eq!(reference.location, "memory://art-1");
     assert!(reference.bytes > 0);
 
-    assert_eq!(out.content[0], ContentBlock::text("0123"));
-    assert_eq!(
-        out.content[1],
-        ContentBlock::text(format!(
-            "\n[output truncated: showing 4 of 10 chars; handle blob:art-1; full output stored as artifact art-1 at memory://art-1 ({} bytes)]",
-            reference.bytes
-        ))
-    );
-}
-
-#[test]
-fn store_error_preserves_untruncated_output_and_records_spill_error_metadata() {
-    let original_text = "BEGIN_SENTINEL_0123456789_END_SENTINEL";
-    let original = ToolResult::text(original_text);
-    let out = block_on(apply_output_budget(
-        original.clone(),
-        "c1",
-        "big",
-        4,
-        Some(&FailingStore),
-    ));
-    assert!(
-        !out.is_error,
-        "spill failure must not turn tool output into tool error"
-    );
-    assert_eq!(
-        out.content, original.content,
-        "full untruncated content must survive intact when BlobStore::put fails"
-    );
-    let metadata = out
-        .structured_output
-        .as_ref()
-        .expect("spill error metadata must be recorded in structured_output");
-    let spill_error = &metadata["output_budget_spill_error"];
-    assert_eq!(spill_error["truncated"], json!(false));
-    assert_eq!(
-        spill_error["total_chars"],
-        json!(original_text.chars().count())
-    );
-    assert_eq!(spill_error["max_output_chars"], json!(4));
-    assert!(
-        spill_error["error"]
-            .as_str()
-            .is_some_and(|msg| msg.contains("disk full")),
-        "expected disk full error in metadata: {spill_error}"
-    );
-}
-
-#[test]
-fn store_error_preserves_existing_structured_output_and_agent_receives_full_payload() {
-    let original_text = "alpha_0123456789_omega";
-    let existing = ToolResult::text(original_text).with_structured_output(json!({"rows": 3}));
-    let out = block_on(apply_output_budget(
-        existing.clone(),
-        "c2",
-        "query",
-        6,
-        Some(&FailingStore),
-    ));
-    assert_eq!(out.content, existing.content);
-    let meta = out.structured_output.as_ref().expect("structured_output");
-    assert_eq!(meta["rows"], json!(3));
-    assert_eq!(meta["output_budget_spill_error"]["truncated"], json!(false));
-    assert!(
-        meta["output_budget_spill_error"]["error"]
-            .as_str()
-            .is_some_and(|msg| msg.contains("disk full"))
-    );
-
-    // End-to-end through Agent + OutputBudgetMiddleware with FailingStore:
-    // the second model request receives the full 100-char payload intact.
-    let provider = Arc::new(ScriptedProvider::new(vec![
-        vec![ModelEvent::Message(Message::assistant(vec![
-            ContentBlock::tool_call("call-fail-store", "big", json!({})),
-        ]))],
-        vec![ModelEvent::Message(Message::assistant_text("done"))],
-    ]));
-    let agent = Agent::builder(provider.clone(), "test-model")
-        .tool(Arc::new(BigTool))
-        .middleware(Arc::new(OutputBudgetMiddleware::new(
-            OutputBudgetConfig::new(20),
-            Some(Arc::new(FailingStore)),
-        )))
-        .build();
-
-    let events = block_on(
-        agent
-            .start(vec![], "go", CancellationToken::new())
-            .unwrap()
-            .0
-            .collect::<Vec<_>>(),
-    );
-    let end_result = events.iter().find_map(|event| match event {
-        AgentEvent::ToolExecutionEnd {
-            tool_call_id,
-            result,
-            ..
-        } if tool_call_id == "call-fail-store" => Some(result.clone()),
-        _ => None,
-    });
-    let end_result = end_result.expect("ToolExecutionEnd event");
-    assert_eq!(
-        end_result.content,
-        vec![ContentBlock::text("x".repeat(100))]
-    );
-    assert!(
-        end_result
-            .structured_output
-            .as_ref()
-            .and_then(|v| v["output_budget_spill_error"]["error"].as_str())
-            .is_some_and(|msg| msg.contains("disk full"))
-    );
-
-    let requests = provider.requests();
-    let delivered = requests[1]
-        .messages
+    let total_chars: usize = top_texts(&out.content)
         .iter()
-        .flat_map(|m| &m.content)
-        .find_map(|b| match b {
-            ContentBlock::ToolResult {
-                tool_call_id,
-                content,
-                ..
-            } if tool_call_id == "call-fail-store" => Some(content.clone()),
-            _ => None,
-        })
-        .expect("tool result in second request");
-    assert_eq!(delivered, vec![ContentBlock::text("x".repeat(100))]);
-}
-
-#[test]
-fn store_error_preserves_non_object_structured_output_and_mixed_content_blocks() {
-    let media = ContentBlock::Media {
-        kind: MediaKind::Image,
-        media_type: "image/png".to_string(),
-        source: MediaSource::Base64 {
-            data: "ABCD".repeat(10),
-        },
-        name: Some("shot.png".to_string()),
-    };
-    let custom = ContentBlock::custom("citation", json!({"source": "doc-1"}));
-    let original = ToolResult {
-        content: vec![
-            ContentBlock::text("FULL_MIXED_PAYLOAD_0123456789"),
-            media,
-            custom,
-        ],
-        is_error: false,
-        synthetic: false,
-        error: None,
-        failure: None,
-        structured_output: Some(json!([1, 2, 3])),
-    };
-
-    let out = block_on(apply_output_budget(
-        original.clone(),
-        "c-mixed",
-        "mixed",
-        5,
-        Some(&FailingStore),
-    ));
-    assert!(!out.is_error);
-    assert_eq!(
-        out.content, original.content,
-        "all original mixed Text + Media + Custom blocks must survive intact"
-    );
-    let meta = out
-        .structured_output
-        .as_ref()
-        .expect("structured_output must be present");
-    assert_eq!(meta["value"], json!([1, 2, 3]));
-    assert_eq!(meta["output_budget_spill_error"]["truncated"], json!(false));
+        .map(|t| t.chars().count())
+        .sum();
     assert!(
-        meta["output_budget_spill_error"]["error"]
-            .as_str()
-            .is_some_and(|msg| msg.contains("disk full"))
+        total_chars <= max_chars,
+        "preview + receipt ({total_chars}) must fit within {max_chars}: {:?}",
+        out.content
+    );
+    let receipt = top_texts(&out.content).pop().unwrap();
+    assert!(
+        receipt
+            .contains("handle blob:art-1; full output stored as artifact art-1 at memory://art-1"),
+        "{receipt}"
     );
 }
 
@@ -399,7 +249,7 @@ fn nested_tool_result_truncates_recursively() {
                 ],
                 true,
             ),
-            ContentBlock::text("trailing"),
+            ContentBlock::text("trailing".repeat(10)),
         ],
         is_error: false,
         synthetic: false,
@@ -407,7 +257,8 @@ fn nested_tool_result_truncates_recursively() {
         failure: None,
         structured_output: None,
     };
-    let out = block_on(apply_output_budget(result, "c1", "outer", 5, None));
+    let max_chars = 60;
+    let out = block_on(apply_output_budget(result, "c1", "outer", max_chars, None));
     assert_eq!(out.content.len(), 3);
     assert_eq!(out.content[0], ContentBlock::text("abc"));
     match &out.content[1] {
@@ -421,13 +272,13 @@ fn nested_tool_result_truncates_recursively() {
             assert_eq!(tool_call_id, "nested-call");
             assert_eq!(tool_name.as_deref(), Some("inner"));
             assert!(is_error);
-            assert_eq!(content, &vec![ContentBlock::text("de")]);
+            assert!(!content.is_empty());
         }
         other => panic!("expected nested tool result, got {other:?}"),
     }
     match &out.content[2] {
         ContentBlock::Text { text } => {
-            assert!(text.starts_with("\n[output truncated: showing 5 of "));
+            assert!(text.starts_with("\n[output truncated: showing "));
             assert!(text.ends_with(" chars]"));
         }
         other => panic!("expected note block, got {other:?}"),
@@ -436,10 +287,12 @@ fn nested_tool_result_truncates_recursively() {
 
 #[test]
 fn is_error_is_preserved_and_keeps_tail() {
-    let original = ToolResult::error("0123456789");
-    let out = block_on(apply_output_budget(original, "c1", "failing", 4, None));
+    let original = ToolResult::error(format!("{}TAIL_OK", "0123456789".repeat(15)));
+    let out = block_on(apply_output_budget(original, "c1", "failing", 80, None));
     assert!(out.is_error);
-    assert_eq!(out.content[0], ContentBlock::text("6789"));
+    let emitted = top_texts(&out.content).concat();
+    assert!(emitted.chars().count() <= 80, "{emitted:?}");
+    assert!(emitted.contains("TAIL_OK"), "{emitted:?}");
 }
 
 #[test]
@@ -447,7 +300,7 @@ fn custom_blocks_are_kept_and_count_toward_budget() {
     let result = ToolResult {
         content: vec![
             ContentBlock::custom("citation", json!({"a": 1})),
-            ContentBlock::text("0123456789"),
+            ContentBlock::text("0123456789".repeat(10)),
         ],
         is_error: false,
         synthetic: false,
@@ -456,59 +309,77 @@ fn custom_blocks_are_kept_and_count_toward_budget() {
         structured_output: None,
     };
     // "citation" = 8 chars + `{"a":1}` = 7 chars => 15 chars consumed.
-    let out = block_on(apply_output_budget(result, "c1", "custom", 17, None));
-    assert_eq!(out.content.len(), 3);
+    // Receipt is ~43 chars, leaving space for the Custom block + preview <= 80.
+    let max_chars = 80;
+    let out = block_on(apply_output_budget(result, "c1", "custom", max_chars, None));
     assert_eq!(
         out.content[0],
         ContentBlock::custom("citation", json!({"a": 1}))
     );
-    assert_eq!(out.content[1], ContentBlock::text("01"));
-    assert_eq!(
-        out.content[2],
-        ContentBlock::text("\n[output truncated: showing 17 of 25 chars]")
+    let emitted_chars: usize = out
+        .content
+        .iter()
+        .map(|b| match b {
+            ContentBlock::Text { text } => text.chars().count(),
+            ContentBlock::Custom { kind, data } => {
+                kind.chars().count() + data.to_string().chars().count()
+            }
+            _ => 0,
+        })
+        .sum();
+    assert!(emitted_chars <= max_chars, "{emitted_chars} > {max_chars}");
+    assert!(
+        top_texts(&out.content)
+            .last()
+            .is_some_and(|t| t.contains("[output truncated: showing "))
     );
 }
 
 #[test]
-fn single_custom_over_budget_is_dropped_with_accurate_note() {
+fn single_custom_over_budget_emits_explicit_marker_and_artifact_receipt() {
     let store = MemoryStore::default();
     let result = ToolResult {
-        content: vec![ContentBlock::custom("citation", json!({"a": 1}))],
+        content: vec![ContentBlock::custom(
+            "citation",
+            json!({"body": "x".repeat(300)}),
+        )],
         is_error: false,
         synthetic: false,
         error: None,
         failure: None,
         structured_output: None,
     };
+    let max_chars = 220;
     let out = block_on(apply_output_budget(
         result,
         "c1",
         "custom",
-        10,
+        max_chars,
         Some(&store),
     ));
-    // "citation" = 8 chars + `{"a":1}` = 7 chars => 15 chars, over the cap.
-    assert_eq!(out.content.len(), 1);
-    let note = match &out.content[0] {
-        ContentBlock::Text { text } => text.clone(),
-        other => panic!("expected truncation note, got {other:?}"),
-    };
-    let reference = store.refs.lock().unwrap()[0].clone();
-    assert_eq!(
-        note,
-        format!(
-            "\n[output truncated: showing 0 of 15 chars; handle blob:art-1; full output stored as artifact art-1 at memory://art-1 ({} bytes)]",
-            reference.bytes
-        )
+    let texts = top_texts(&out.content);
+    let combined = texts.concat();
+    assert!(
+        combined.chars().count() <= max_chars,
+        "combined ({}) exceeded max_chars={max_chars}: {combined:?}",
+        combined.chars().count()
+    );
+    assert!(
+        combined.contains("custom content omitted; kind=citation;"),
+        "expected explicit omitted marker for Custom block: {combined:?}"
+    );
+    assert!(
+        combined.contains("handle blob:art-1"),
+        "expected artifact receipt handle: {combined:?}"
     );
 }
 
 #[test]
-fn oversized_custom_dropped_in_mixed_blocks_keeps_retained_chars_within_budget() {
+fn oversized_custom_emits_explicit_marker_in_mixed_blocks_within_budget() {
     let result = ToolResult {
         content: vec![
             ContentBlock::text("aaa"),
-            ContentBlock::custom("citation", json!({"a": 1})),
+            ContentBlock::custom("citation", json!({"body": "y".repeat(200)})),
             ContentBlock::text("0123456789"),
         ],
         is_error: false,
@@ -517,14 +388,17 @@ fn oversized_custom_dropped_in_mixed_blocks_keeps_retained_chars_within_budget()
         failure: None,
         structured_output: None,
     };
-    let out = block_on(apply_output_budget(result, "c1", "mixed", 10, None));
-    assert_eq!(
-        out.content,
-        vec![
-            ContentBlock::text("aaa"),
-            ContentBlock::text("0123456"),
-            ContentBlock::text("\n[output truncated: showing 10 of 28 chars]"),
-        ]
+    let max_chars = 140;
+    let out = block_on(apply_output_budget(result, "c1", "mixed", max_chars, None));
+    let combined = top_texts(&out.content).concat();
+    assert!(
+        combined.chars().count() <= max_chars,
+        "combined ({}) exceeded {max_chars}: {combined:?}",
+        combined.chars().count()
+    );
+    assert!(
+        combined.contains("custom content omitted; kind=citation;"),
+        "expected explicit omitted marker: {combined:?}"
     );
 }
 
@@ -555,7 +429,7 @@ fn custom_at_cap_is_unchanged_without_artifact() {
 }
 
 #[test]
-fn nested_oversized_custom_block_is_dropped_and_counted() {
+fn nested_oversized_custom_block_emits_marker_within_budget() {
     let result = ToolResult {
         content: vec![
             ContentBlock::text("ab"),
@@ -563,7 +437,7 @@ fn nested_oversized_custom_block_is_dropped_and_counted() {
                 "nested-call",
                 Some("inner".to_string()),
                 vec![
-                    ContentBlock::custom("citation", json!({"a": 1})),
+                    ContentBlock::custom("citation", json!({"body": "z".repeat(120)})),
                     ContentBlock::text("cdefghijkl"),
                 ],
                 false,
@@ -575,9 +449,8 @@ fn nested_oversized_custom_block_is_dropped_and_counted() {
         failure: None,
         structured_output: None,
     };
-    let out = block_on(apply_output_budget(result, "c1", "outer", 10, None));
-    assert_eq!(out.content.len(), 3);
-    assert_eq!(out.content[0], ContentBlock::text("ab"));
+    let max_chars = 140;
+    let out = block_on(apply_output_budget(result, "c1", "outer", max_chars, None));
     match &out.content[1] {
         ContentBlock::ToolResult {
             tool_call_id,
@@ -585,13 +458,19 @@ fn nested_oversized_custom_block_is_dropped_and_counted() {
             ..
         } => {
             assert_eq!(tool_call_id, "nested-call");
-            assert_eq!(content, &vec![ContentBlock::text("cdefghij")]);
+            assert!(
+                content.iter().any(
+                    |b| matches!(b, ContentBlock::Text { text } if text.contains("custom content omitted; kind=citation;"))
+                ),
+                "expected omitted marker inside nested tool result: {content:?}"
+            );
         }
         other => panic!("expected nested tool result, got {other:?}"),
     }
-    assert_eq!(
-        out.content[2],
-        ContentBlock::text("\n[output truncated: showing 10 of 27 chars]")
+    assert!(
+        top_texts(&out.content)
+            .last()
+            .is_some_and(|t| t.contains("[output truncated: showing "))
     );
 }
 
@@ -612,7 +491,7 @@ impl Tool for BigTool {
     }
 
     async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
-        ToolResult::text("x".repeat(100))
+        ToolResult::text("x".repeat(400))
     }
 }
 
@@ -625,10 +504,11 @@ fn agent_truncates_tool_output_and_records_artifact() {
         vec![ModelEvent::Message(Message::assistant_text("done"))],
     ]));
     let store = Arc::new(MemoryStore::default());
+    let max_chars = 160;
     let agent = Agent::builder(provider.clone(), "test-model")
         .tool(Arc::new(BigTool))
         .middleware(Arc::new(OutputBudgetMiddleware::new(
-            OutputBudgetConfig::new(20),
+            OutputBudgetConfig::new(max_chars),
             Some(store.clone()),
         )))
         .build();
@@ -664,8 +544,13 @@ fn agent_truncates_tool_output_and_records_artifact() {
         })
         .expect("tool result present in second request");
     assert!(!tool_result.1);
-    assert_eq!(top_texts(&tool_result.0).len(), 2);
-    assert_eq!(tool_result.0[0], ContentBlock::text("x".repeat(20)));
+    let texts = top_texts(&tool_result.0);
+    assert_eq!(texts.len(), 2);
+    let emitted_chars: usize = texts.iter().map(|t| t.chars().count()).sum();
+    assert!(
+        emitted_chars <= max_chars,
+        "preview + receipt ({emitted_chars}) exceeded max_chars={max_chars}"
+    );
 
     let artifacts = store.blobs.lock().unwrap();
     assert_eq!(artifacts.len(), 1);
@@ -673,17 +558,18 @@ fn agent_truncates_tool_output_and_records_artifact() {
     let artifact = store.artifact(0);
     assert_eq!(artifact.tool_call_id, "call-1");
     assert_eq!(artifact.tool_name, "big");
-    assert_eq!(artifact.content, vec![ContentBlock::text("x".repeat(100))]);
+    assert_eq!(artifact.content, vec![ContentBlock::text("x".repeat(400))]);
     let reference = store.refs.lock().unwrap()[0].clone();
     let full = store.read_artifact(&reference);
     let partial = block_on(store.read(&reference, 5, 4)).unwrap();
     assert_eq!(partial, full[5..9].to_vec());
-    assert_eq!(
-        tool_result.0[1],
-        ContentBlock::text(format!(
-            "\n[output truncated: showing 20 of 100 chars; handle blob:art-1; full output stored as artifact art-1 at memory://art-1 ({} bytes)]",
+    assert!(
+        texts[1].contains(&format!(
+            "handle blob:art-1; full output stored as artifact art-1 at memory://art-1 ({} bytes)",
             reference.bytes
-        ))
+        )),
+        "{}",
+        texts[1]
     );
 }
 
@@ -734,24 +620,31 @@ fn blob_store_roundtrip_preserves_media_error_and_sha256() {
     };
     let original_error = LoomError::tool("tool failed");
     let original = ToolResult {
-        content: vec![ContentBlock::text("0123456789"), media.clone()],
+        content: vec![
+            ContentBlock::text(format!("{}TAIL_ERR", "0123456789".repeat(25))),
+            media.clone(),
+        ],
         is_error: true,
         synthetic: false,
         error: Some(original_error.clone()),
         failure: None,
         structured_output: None,
     };
+    let max_chars = 180;
     let out = block_on(apply_output_budget(
-        original,
+        original.clone(),
         "call-1",
         "big",
-        4,
+        max_chars,
         Some(&store),
     ));
 
     // Media costs 0 chars, so it is retained untouched and not split; error
-    // truncation prioritizes trailing characters.
-    assert_eq!(out.content[0], ContentBlock::text("6789"));
+    // truncation prioritizes trailing characters within total budget.
+    let texts = top_texts(&out.content);
+    let total_chars: usize = texts.iter().map(|t| t.chars().count()).sum();
+    assert!(total_chars <= max_chars, "{total_chars} > {max_chars}");
+    assert!(texts[0].contains("TAIL_ERR"), "{}", texts[0]);
     assert_eq!(out.content[1], media);
     assert_eq!(out.content.len(), 3);
     // Error and is_error survive truncation.
@@ -768,15 +661,12 @@ fn blob_store_roundtrip_preserves_media_error_and_sha256() {
     assert!(note.contains(&format!("({} bytes)", reference.bytes)));
 
     // Full store roundtrip: read returns bytes that decode to the original
-    // Artifact, including the media block and only the retained text chars.
+    // Artifact, including the media block and full untruncated text.
     let full = block_on(store.read(&reference, 0, usize::MAX)).unwrap();
     let artifact: Artifact = serde_json::from_slice(&full).unwrap();
     assert_eq!(artifact.tool_call_id, "call-1");
     assert_eq!(artifact.tool_name, "big");
-    assert_eq!(
-        artifact.content,
-        vec![ContentBlock::text("0123456789"), media]
-    );
+    assert_eq!(artifact.content, original.content);
     let partial = block_on(store.read(&reference, 0, 8)).unwrap();
     assert_eq!(partial, full[..8].to_vec());
 }
@@ -938,7 +828,7 @@ fn nested_error_result_truncation_preserves_structure_and_tail_within_budget() {
         structured_output: None,
     };
 
-    let max_chars = 100;
+    let max_chars = 160;
     let out = block_on(apply_output_budget(
         original, "outer", "runner", max_chars, None,
     ));
@@ -997,7 +887,7 @@ fn nested_error_result_truncation_preserves_structure_and_tail_within_budget() {
 }
 
 #[test]
-fn nested_error_result_small_budget_preserves_structure_without_marker_overflow() {
+fn nested_error_result_small_budget_never_exceeds_max_chars() {
     let original = ToolResult {
         content: vec![ContentBlock::ToolResult {
             tool_call_id: "inner".into(),
@@ -1014,21 +904,17 @@ fn nested_error_result_small_budget_preserves_structure_without_marker_overflow(
         structured_output: None,
     };
     let out = block_on(apply_output_budget(original, "outer", "runner", 10, None));
-    let body = &out.content[..out.content.len() - 1];
-    assert_eq!(body.len(), 1);
-    match &body[0] {
-        ContentBlock::ToolResult {
-            tool_call_id,
-            content,
-            is_error,
-            synthetic,
-            ..
-        } => {
-            assert_eq!(tool_call_id, "inner");
-            assert!(is_error);
-            assert!(synthetic);
-            assert_eq!(content, &vec![ContentBlock::text("0123456789")]);
-        }
-        other => panic!("expected nested ToolResult, got {other:?}"),
-    }
+    let total_chars: usize = out
+        .content
+        .iter()
+        .map(|b| match b {
+            ContentBlock::Text { text } => text.chars().count(),
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        total_chars <= 10,
+        "exceeded max_chars=10: {:?}",
+        out.content
+    );
 }

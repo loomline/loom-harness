@@ -711,8 +711,8 @@ async fn secondary_host_observes_enriched_context_report_and_controls_hard_input
             + report.s2_estimated_tokens
             + report.s3_estimated_tokens
     );
-    assert_eq!(report.input_limit, Some(800));
-    assert_eq!(report.soft_limit, Some(680));
+    assert_eq!(report.input_limit, Some(288));
+    assert_eq!(report.soft_limit, Some(244));
     assert_eq!(report.s3_sources, vec!["secondary:context".to_string()]);
     assert!(report.cold_start_or_ttl);
     assert_eq!(report.prefix_lcp_ratio, None);

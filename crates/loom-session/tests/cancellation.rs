@@ -94,10 +94,10 @@ fn compact_with_cancel_returns_cancelled_without_appending() {
             .unwrap();
     }
     let config = CompactionConfig {
-        context_window: 100,
         reserve_ratio: 0.2,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(100)
     };
     let (summarizer, started) = BlockingSummarizer::new();
     let cancel = CancellationToken::new();

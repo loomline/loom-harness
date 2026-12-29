@@ -658,8 +658,32 @@ impl RuntimeConfig {
             .any(|disabled| disabled == name)
     }
 
+    /// Effective output token reserve passed into [`loom_compaction::ContextBudget`]:
+    /// explicit `params.max_tokens` when set (and positive), otherwise the
+    /// resolved catalog model's `effective.max_output_tokens` when it leaves a
+    /// positive input budget after `DEFAULT_SAFETY_MARGIN_TOKENS`.
+    pub fn effective_max_output_tokens(&self, info: &ModelInfo) -> Option<usize> {
+        if let Some(max_tokens) = self
+            .params
+            .max_tokens
+            .map(|v| v as usize)
+            .filter(|&v| v > 0)
+        {
+            return Some(max_tokens);
+        }
+        let catalog_max = info.effective.max_output_tokens;
+        if catalog_max == 0 {
+            return None;
+        }
+        // Catalog entries with `max_output_tokens == context_window` (or tiny
+        // windows smaller than `max_output_tokens + safety_margin`) fall back
+        // to `reserve_ratio` rather than producing an unusable `input_limit = 0`.
+        let reserved = catalog_max.saturating_add(loom_compaction::DEFAULT_SAFETY_MARGIN_TOKENS);
+        (info.effective.context_window > reserved).then_some(catalog_max)
+    }
+
     /// Compaction configuration derived from the resolved model's effective
-    /// context window and the host's compaction overrides.
+    /// context window, output limit, and the host's compaction overrides.
     pub fn compaction_config(&self, info: &ModelInfo) -> CompactionConfig {
         CompactionConfig {
             context_window: info.effective.context_window,
@@ -667,7 +691,7 @@ impl RuntimeConfig {
                 .compaction
                 .as_ref()
                 .and_then(|settings| settings.reserve_ratio)
-                .unwrap_or(0.2),
+                .unwrap_or(loom_compaction::DEFAULT_RESERVE_RATIO),
             keep_turns: self
                 .compaction
                 .as_ref()
@@ -678,6 +702,8 @@ impl RuntimeConfig {
                 .as_ref()
                 .and_then(|settings| settings.keep_recent_tokens)
                 .unwrap_or(20_000),
+            max_output_tokens: self.effective_max_output_tokens(info),
+            safety_margin_tokens: loom_compaction::DEFAULT_SAFETY_MARGIN_TOKENS,
         }
     }
 
@@ -690,11 +716,7 @@ impl RuntimeConfig {
         info: &ModelInfo,
     ) -> Result<loom_compaction::ContextBudget, LoomError> {
         let compaction = self.compaction_config(info);
-        let mut budget = loom_compaction::ContextBudget::new(compaction.context_window)
-            .with_reserve_ratio(compaction.reserve_ratio);
-        if let Some(max_tokens) = self.params.max_tokens {
-            budget = budget.with_max_output_tokens(Some(max_tokens as usize));
-        }
+        let budget = compaction.context_budget();
         budget.validate()?;
         Ok(budget)
     }

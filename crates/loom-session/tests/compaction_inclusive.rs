@@ -143,10 +143,10 @@ fn compacted_first_kept_entry_id_is_recorded_and_projection_is_inclusive() {
     append_message(&store, &id, Message::assistant_text(padded("a3")));
 
     let config = CompactionConfig {
-        context_window: 100,
         reserve_ratio: 0.2,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(100)
     };
     let summarizer = CapturingSummarizer::new("SUM");
     let entry = block_on(compact_session_with_options(
@@ -260,8 +260,9 @@ fn needs_compaction_with_usage_prefers_reported_tokens_and_falls_back() {
     let small = vec![Message::user("hi")];
     let large = vec![Message::user("a".repeat(3201))];
 
-    // Threshold is floor(1000 * 0.8) = 800.
-    assert!(!needs_compaction_with_usage(&large, &config, Some(800)));
+    // Unified with `ContextBudget::needs_compaction`: input_limit = 800, compacts at >= 800.
+    assert!(!needs_compaction_with_usage(&large, &config, Some(799)));
+    assert!(needs_compaction_with_usage(&small, &config, Some(800)));
     assert!(needs_compaction_with_usage(&small, &config, Some(801)));
     assert!(!needs_compaction_with_usage(&small, &config, Some(0)));
 
@@ -287,10 +288,10 @@ fn options_instructions_reach_summarizer_and_default_method_delegates() {
     append_message(&store, &id, Message::assistant_text("a2".repeat(100)));
 
     let config = CompactionConfig {
-        context_window: 1_000_000,
         reserve_ratio: 0.2,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(1_000_000)
     };
     let options = CompactionOptions {
         force: true,
@@ -349,10 +350,10 @@ fn options_partial_target_compacts_minimal_prefix() {
     let u4_id = ids[6].clone();
 
     let config = CompactionConfig {
-        context_window: 1_000_000,
         reserve_ratio: 0.2,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(1_000_000)
     };
     let options = CompactionOptions {
         force: false,

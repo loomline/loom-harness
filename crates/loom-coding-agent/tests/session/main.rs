@@ -83,46 +83,5 @@ async fn run(session: &mut CodingSession, input: &str) -> (AgentEndReason, Vec<A
     (reason, events)
 }
 
-fn expected_tool_names() -> Vec<String> {
-    let mut names: Vec<String> = [
-        "read",
-        "write",
-        "edit",
-        "bash",
-        "glob",
-        "grep",
-        "task_output",
-        "task_input",
-        "task_stop",
-        "task_list",
-        "ask_user",
-        "delegate",
-        "send_message",
-        "stop_subagent",
-        "list_subagents",
-        "define_subagent",
-        "context_read",
-        "enter_plan_mode",
-        "exit_plan_mode",
-        "write_plan",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    #[cfg(feature = "scripting")]
-    names.extend(
-        [
-            "get_goal",
-            "create_goal",
-            "update_goal",
-            "swarm",
-            "teamwork",
-        ]
-        .map(String::from),
-    );
-    names.push("tool_search".to_string());
-    names
-}
-
 mod lifecycle;
 mod resume_and_summarizer;

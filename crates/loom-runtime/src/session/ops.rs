@@ -558,12 +558,22 @@ impl RuntimeSession {
                 unreachable!()
             } else {
                 let compaction_config = self.config.compaction_config(&self.resolved.info);
-                let summarizer = self.services.summarizer(
+                let max_output_tokens = compaction_config.max_output_tokens;
+                let prompt_cache_key =
+                    crate::provider::effective_prompt_cache(&self.config, &self.resolved)
+                        .then(|| crate::context::deterministic_session_cache_key(&self.session_id));
+                let cache_prefix = crate::SummarizerCachePrefix {
+                    tools: self.toolkit.active_definitions(),
+                    system: Some(self.system_prompt.render()),
+                    prompt_cache_key,
+                };
+                let summarizer = self.services.summarizer_with_cache_prefix(
                     Arc::clone(&self.provider),
                     &self.resolved,
                     self.hook_config.summarizer_budget.clone(),
                     Some(cancel.clone()),
                     Some(self.config.retry.resolved()),
+                    Some(cache_prefix),
                 );
                 let resolver = compaction_middleware_resolver(&self.compaction_middlewares);
                 Arc::new(
@@ -578,7 +588,7 @@ impl RuntimeSession {
                     .with_skill_cache(Arc::clone(&self.skill_load_cache))
                     .with_request_projector(Arc::clone(&self.request_projector))
                     .with_thrash_state(Arc::clone(&self.compaction_thrash))
-                    .with_max_output_tokens(self.config.params.max_tokens.map(|v| v as usize))
+                    .with_max_output_tokens(max_output_tokens)
                     .with_before_hook(false),
                 )
             };
@@ -709,12 +719,21 @@ impl RuntimeSession {
             }
             return Ok(summary_text(outcome.summary_entry));
         }
-        let summarizer = self.services.summarizer(
+        let prompt_cache_key =
+            crate::provider::effective_prompt_cache(&self.config, &self.resolved)
+                .then(|| crate::context::deterministic_session_cache_key(&self.session_id));
+        let cache_prefix = crate::SummarizerCachePrefix {
+            tools: self.toolkit.active_definitions(),
+            system: Some(self.system_prompt.render()),
+            prompt_cache_key,
+        };
+        let summarizer = self.services.summarizer_with_cache_prefix(
             Arc::clone(&self.provider),
             &self.resolved,
             self.hook_config.summarizer_budget.clone(),
             Some(cancel),
             Some(self.config.retry.resolved()),
+            Some(cache_prefix),
         );
         let compaction = self.config.compaction_config(&self.resolved.info);
         let budget = (compaction.context_window > 0).then(|| compaction.input_budget());
@@ -792,12 +811,21 @@ impl RuntimeSession {
         if let Some(controller) = &self.extension_controller {
             controller.jobs.cancel_session(&self.session_id).await;
         }
-        let summarizer = self.services.summarizer(
+        let prompt_cache_key =
+            crate::provider::effective_prompt_cache(&self.config, &self.resolved)
+                .then(|| crate::context::deterministic_session_cache_key(&self.session_id));
+        let cache_prefix = crate::SummarizerCachePrefix {
+            tools: self.toolkit.active_definitions(),
+            system: Some(self.system_prompt.render()),
+            prompt_cache_key,
+        };
+        let summarizer = self.services.summarizer_with_cache_prefix(
             Arc::clone(&self.provider),
             &self.resolved,
             self.hook_config.summarizer_budget.clone(),
             Some(cancel),
             Some(self.config.retry.resolved()),
+            Some(cache_prefix),
         );
         let compaction = self.config.compaction_config(&self.resolved.info);
         let budget = (compaction.context_window > 0).then(|| compaction.input_budget());

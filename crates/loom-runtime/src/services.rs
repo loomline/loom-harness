@@ -42,7 +42,7 @@ use crate::observability::ObservabilitySinkSlot;
 use crate::paths::SessionPaths;
 use crate::permission_grants::{ApprovalAuditObserver, GrantStore};
 use crate::provider::RequestHeaderBridge;
-use crate::summarizer::ProviderSummarizer;
+use crate::summarizer::{ProviderSummarizer, SummarizerCachePrefix};
 
 /// Default subdirectory under the project state directory for session logs.
 pub const DEFAULT_SESSIONS_SUBDIR: &str = "sessions";
@@ -956,6 +956,21 @@ impl SessionServices {
         cancel: Option<CancellationToken>,
         retry: Option<loom_core::RetryConfig>,
     ) -> Arc<dyn Summarizer> {
+        self.summarizer_with_cache_prefix(provider, resolved, budget, cancel, retry, None)
+    }
+
+    /// Like [`Self::summarizer`], also attaching the live session's warm-cache
+    /// prefix (`tools[]`, `system`, `prompt_cache_key`) when no custom
+    /// summarizer was injected.
+    pub fn summarizer_with_cache_prefix(
+        &self,
+        provider: Arc<dyn ModelProvider>,
+        resolved: &ResolvedModel,
+        budget: Option<Arc<RolloutBudget>>,
+        cancel: Option<CancellationToken>,
+        retry: Option<loom_core::RetryConfig>,
+        cache_prefix: Option<SummarizerCachePrefix>,
+    ) -> Arc<dyn Summarizer> {
         if let Some(summarizer) = &self.summarizer {
             return summarizer.clone();
         }
@@ -967,6 +982,9 @@ impl SessionServices {
         }
         if let Some(retry) = retry {
             summarizer = summarizer.with_retry(retry);
+        }
+        if let Some(prefix) = cache_prefix {
+            summarizer = summarizer.with_cache_prefix(prefix);
         }
         Arc::new(summarizer)
     }

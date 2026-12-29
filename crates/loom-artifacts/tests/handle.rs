@@ -138,11 +138,12 @@ fn context_handle_canonical_ref_parse_and_extract() {
 fn apply_output_budget_normal_output_keeps_head_and_tail_with_blob_receipt() {
     let store = ContentAddressedMemoryStore::default();
     let payload = format!("HEAD_START_{}_TAIL_END", "m".repeat(500));
+    let max_chars = 420;
     let out = block_on(apply_output_budget(
         ToolResult::text(payload.clone()),
         "call-ht",
         "read_log",
-        120,
+        max_chars,
         Some(&store),
     ));
     assert!(!out.is_error);
@@ -156,16 +157,16 @@ fn apply_output_budget_normal_output_keeps_head_and_tail_with_blob_receipt() {
         "{preview}"
     );
     assert!(preview.ends_with("_TAIL_END"), "{preview}");
-    assert!(
-        preview.chars().count() <= 120,
-        "preview exceeded budget: {}",
-        preview.chars().count()
-    );
 
     let receipt = match &out.content[1] {
         ContentBlock::Text { text } => text,
         other => panic!("expected receipt block, got {other:?}"),
     };
+    assert!(
+        preview.chars().count() + receipt.chars().count() <= max_chars,
+        "preview + receipt exceeded budget {max_chars}: {}",
+        preview.chars().count() + receipt.chars().count()
+    );
     let refs = extract_context_handle_refs(receipt);
     assert_eq!(
         refs.len(),
@@ -204,11 +205,12 @@ fn apply_output_budget_error_output_prioritizes_trailing_root_cause() {
     lines.push("ROOT_CAUSE_SENTINEL: expected usize, found &str".to_string());
     let payload = lines.join("\n");
 
+    let max_chars = 480;
     let out = block_on(apply_output_budget(
         ToolResult::error(payload.clone()),
         "call-err",
         "check",
-        180,
+        max_chars,
         Some(&store),
     ));
     assert!(out.is_error);
@@ -222,12 +224,16 @@ fn apply_output_budget_error_output_prioritizes_trailing_root_cause() {
     );
     assert!(preview.contains("ROOT_CAUSE_SENTINEL"), "{preview}");
     assert!(!preview.contains("noise line 0"), "{preview}");
-    assert!(preview.chars().count() <= 180);
 
     let receipt = match &out.content[1] {
         ContentBlock::Text { text } => text,
         other => panic!("expected receipt block, got {other:?}"),
     };
+    assert!(
+        preview.chars().count() + receipt.chars().count() <= max_chars,
+        "preview + receipt exceeded budget {max_chars}: {}",
+        preview.chars().count() + receipt.chars().count()
+    );
     let refs = extract_context_handle_refs(receipt);
     assert_eq!(refs.len(), 1);
     let ContextHandleRef::Blob(blob_id) = &refs[0] else {

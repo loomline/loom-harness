@@ -9,9 +9,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use loom_compaction::{
-    CompactionHandler, ContextBudget, estimate_message_tokens, estimate_messages_tokens,
-};
+use loom_compaction::{CompactionHandler, estimate_message_tokens, estimate_messages_tokens};
 #[cfg(feature = "extensions")]
 use loom_core::ContentBlock;
 use loom_core::{
@@ -313,8 +311,7 @@ pub fn should_compact_for_threshold_with_anchor(
     anchor_state: &AnchorState,
     max_output_tokens: Option<usize>,
 ) -> Result<bool, LoomError> {
-    let mut budget =
-        ContextBudget::new(config.context_window).with_reserve_ratio(config.reserve_ratio);
+    let mut budget = config.context_budget();
     if let Some(max_out) = max_output_tokens {
         budget = budget.with_max_output_tokens(Some(max_out));
     }
@@ -973,7 +970,7 @@ impl RuntimeCompactionHandler {
         let limit = self
             .request_projector
             .as_ref()
-            .and_then(|p| p.soft_limit_tokens().or_else(|| p.input_limit_tokens()))
+            .and_then(|p| p.input_limit_tokens())
             .or_else(|| (self.config.context_window > 0).then(|| self.config.input_budget()));
         if let Some(hooks) = &self.hooks
             && self.run_before_hook
@@ -1140,7 +1137,7 @@ impl CompactionHandler for RuntimeCompactionHandler {
                     let limit = self
                         .request_projector
                         .as_ref()
-                        .and_then(|p| p.soft_limit_tokens().or_else(|| p.input_limit_tokens()))
+                        .and_then(|p| p.input_limit_tokens())
                         .or_else(|| {
                             (self.config.context_window > 0).then(|| self.config.input_budget())
                         });

@@ -667,3 +667,57 @@ async fn summarizer_does_not_retry_non_retryable_auth_or_content_filtered_errors
         );
     }
 }
+
+#[tokio::test]
+async fn summarizer_warm_cache_prefix_preserves_tools_system_key_and_skips_cache_write() {
+    use loom_core::ToolDefinition;
+    use loom_runtime::SummarizerCachePrefix;
+
+    let provider = response_provider(
+        vec![ContentBlock::text("cached summary")],
+        Some(StopReason::EndTurn),
+        None,
+    );
+    let tools = vec![ToolDefinition {
+        name: "search".to_string(),
+        description: "search docs".to_string(),
+        parameters: json!({"type": "object"}),
+    }];
+    let live_system = "LIVE SYSTEM PROMPT PREFIX".to_string();
+    let cache_key = "loom:session:abc123".to_string();
+
+    let summarizer = ProviderSummarizer::new(provider.clone(), "m", ModelParams::default())
+        .with_cache_prefix(SummarizerCachePrefix {
+            tools: tools.clone(),
+            system: Some(live_system.clone()),
+            prompt_cache_key: Some(cache_key.clone()),
+        });
+
+    let messages = vec![
+        Message::user("question"),
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                thinking: "SECRET_REASONING_TRACE".to_string(),
+                signature: Some("sig".to_string()),
+            },
+            ContentBlock::text("visible answer"),
+        ]),
+    ];
+    let summary = summarizer.summarize(&messages).await.unwrap();
+    assert_eq!(summary, "cached summary");
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.tools, tools);
+    assert_eq!(request.system.as_deref(), Some(live_system.as_str()));
+    assert_eq!(
+        request.prompt_cache_key.as_deref(),
+        Some(cache_key.as_str())
+    );
+    assert!(request.skip_cache_write);
+    let body = join_text(&request.messages[0]);
+    assert!(body.contains("visible answer"), "{body}");
+    assert!(body.contains("summarize conversations"), "{body}");
+    assert!(!body.contains("SECRET_REASONING_TRACE"), "{body}");
+}

@@ -348,6 +348,13 @@ pub(crate) fn child_runtime_middlewares(
     apply_context_budget_ceiling(&mut initial_compaction, context_budget);
     let compaction_cfg = Arc::new(std::sync::RwLock::new(initial_compaction));
     let retry_config = context.config.retry.resolved();
+    let cache_prefix = loom_runtime::SummarizerCachePrefix {
+        tools: context.toolkit.active_definitions(),
+        system: None,
+        prompt_cache_key: Some(loom_runtime::deterministic_session_cache_key(
+            &context.session_id,
+        )),
+    };
     let summarizer: Arc<dyn Summarizer> = match &context.services {
         Some(services) => {
             let resolved = crate::config::ResolvedModel {
@@ -357,12 +364,13 @@ pub(crate) fn child_runtime_middlewares(
                 params: context.params.clone(),
                 info: model_info.clone(),
             };
-            services.summarizer(
+            services.summarizer_with_cache_prefix(
                 context.provider.clone(),
                 &resolved,
                 context.budget.clone(),
                 None,
                 Some(retry_config),
+                Some(cache_prefix),
             )
         }
         None => Arc::new(
@@ -372,7 +380,8 @@ pub(crate) fn child_runtime_middlewares(
                 context.params.clone(),
             )
             .with_budget(context.budget.clone())
-            .with_retry(retry_config),
+            .with_retry(retry_config)
+            .with_cache_prefix(cache_prefix),
         ),
     };
     let shared_summarizer = Arc::new(std::sync::RwLock::new(summarizer));
@@ -493,8 +502,7 @@ pub(crate) fn child_request_wiring(
     let gen_toolkit = context.toolkit.clone();
     projector
         .set_catalog_generation_reader(Some(Arc::new(move || gen_toolkit.catalog_generation())));
-    let mut budget = loom_compaction::ContextBudget::new(compaction_config.context_window)
-        .with_reserve_ratio(compaction_config.reserve_ratio);
+    let mut budget = compaction_config.context_budget();
     if let Some(max_tokens) = child_params.max_tokens {
         budget = budget.with_max_output_tokens(Some(max_tokens as usize));
     }

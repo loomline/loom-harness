@@ -245,7 +245,7 @@ async fn oversized_tool_schema_triggers_proactive_compaction_despite_small_usage
     let mut config = bypass_config("small-win");
     config.provider = Some("openai".to_string());
     let model_cfg = &mut config.providers.get_mut("openai").unwrap().models[0];
-    model_cfg.context_window = Some(2_000);
+    model_cfg.context_window = Some(2_600);
     model_cfg.max_output_tokens = Some(500);
     config.compaction = Some(CompactionSettings {
         reserve_ratio: Some(0.2),
@@ -253,7 +253,7 @@ async fn oversized_tool_schema_triggers_proactive_compaction_despite_small_usage
         keep_recent_tokens: Some(0),
     });
     let resolved = env.resolved(&config, "small-win");
-    assert_eq!(resolved.info.effective.context_window, 2_000);
+    assert_eq!(resolved.info.effective.context_window, 2_600);
     let options = env.options().with_summarizer(Arc::new(StubSummarizer));
     let hooks = RuntimeHooks::new()
         .with_session_compaction(true)
@@ -337,7 +337,7 @@ async fn unattempted_compaction_guard_prevents_double_compaction_loop() {
     let mut config = bypass_config("small-win");
     config.provider = Some("openai".to_string());
     let model_cfg = &mut config.providers.get_mut("openai").unwrap().models[0];
-    model_cfg.context_window = Some(2_000);
+    model_cfg.context_window = Some(2_600);
     model_cfg.max_output_tokens = Some(500);
     config.compaction = Some(CompactionSettings {
         reserve_ratio: Some(0.2),
@@ -345,7 +345,7 @@ async fn unattempted_compaction_guard_prevents_double_compaction_loop() {
         keep_recent_tokens: Some(0),
     });
     let resolved = env.resolved(&config, "small-win");
-    assert_eq!(resolved.info.effective.context_window, 2_000);
+    assert_eq!(resolved.info.effective.context_window, 2_600);
     let options = env.options().with_summarizer(Arc::new(StubSummarizer));
     let hooks = RuntimeHooks::new()
         .with_session_compaction(true)

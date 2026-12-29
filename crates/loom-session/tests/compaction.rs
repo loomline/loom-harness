@@ -139,9 +139,13 @@ fn needs_compaction_threshold_and_reserve_ratio() {
     assert_eq!(config.reserve_ratio, 0.2);
     assert_eq!(config.keep_turns, 2);
 
+    let below_threshold = vec![Message::user("a".repeat(3196))];
+    assert_eq!(estimate_tokens(&below_threshold), 799);
+    assert!(!needs_compaction(&below_threshold, &config));
+
     let at_threshold = vec![Message::user("a".repeat(3200))];
     assert_eq!(estimate_tokens(&at_threshold), 800);
-    assert!(!needs_compaction(&at_threshold, &config));
+    assert!(needs_compaction(&at_threshold, &config));
 
     let over_threshold = vec![Message::user("a".repeat(3201))];
     assert_eq!(estimate_tokens(&over_threshold), 801);
@@ -152,9 +156,12 @@ fn needs_compaction_threshold_and_reserve_ratio() {
 
     let mut half_reserve = CompactionConfig::new(1000);
     half_reserve.reserve_ratio = 0.5;
+    let below_500 = vec![Message::user("a".repeat(1996))];
+    assert_eq!(estimate_tokens(&below_500), 499);
+    assert!(!needs_compaction(&below_500, &half_reserve));
     let at_500 = vec![Message::user("a".repeat(2000))];
     assert_eq!(estimate_tokens(&at_500), 500);
-    assert!(!needs_compaction(&at_500, &half_reserve));
+    assert!(needs_compaction(&at_500, &half_reserve));
     let over_500 = vec![Message::user("a".repeat(2001))];
     assert_eq!(estimate_tokens(&over_500), 501);
     assert!(needs_compaction(&over_500, &half_reserve));
@@ -298,10 +305,10 @@ fn synthetic_summary_only_session_is_not_recompacted_with_keep_turns_zero() {
         ))]
     );
     let config = CompactionConfig {
-        context_window: 1,
         reserve_ratio: 0.0,
         keep_turns: 0,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(1)
     };
 
     assert!(
@@ -477,10 +484,10 @@ fn compact_session_appends_compaction_entry_and_projection_updates() {
     let a3_id = entries[6].id.clone();
 
     let config = CompactionConfig {
-        context_window: 100,
         reserve_ratio: 0.2,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(100)
     };
     let before = store.load(&id).unwrap();
     let tokens_before = estimate_tokens(&before.project().unwrap());
@@ -535,10 +542,10 @@ fn compact_session_rejects_empty_summary_without_appending() {
     let (id, entries) = setup_three_turns(&store);
 
     let config = CompactionConfig {
-        context_window: 100,
         reserve_ratio: 0.2,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(100)
     };
     let summarizer = MockSummarizer::new("   \n ");
     match block_on(compact_session(&store, &id, &config, &summarizer)) {
@@ -565,10 +572,10 @@ fn compact_session_returns_none_when_not_needed() {
     let (id, entries) = setup_three_turns(&store);
 
     let config = CompactionConfig {
-        context_window: 1_000_000,
         reserve_ratio: 0.2,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(1_000_000)
     };
     let summarizer = MockSummarizer::new("SHOULD NOT BE USED");
     let result = block_on(compact_session(&store, &id, &config, &summarizer)).unwrap();
@@ -584,10 +591,10 @@ fn second_compaction_does_not_resummarize_only_synthetic_summary() {
     let (id, entries) = setup_three_turns(&store);
 
     let config = CompactionConfig {
-        context_window: 100,
         reserve_ratio: 0.2,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(100)
     };
     let first = block_on(compact_session(
         &store,
@@ -624,10 +631,10 @@ fn forced_compaction_ignores_threshold() {
     let (id, entries) = setup_three_turns(&store);
 
     let config = CompactionConfig {
-        context_window: 1_000_000,
         reserve_ratio: 0.2,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(1_000_000)
     };
     let session = store.load(&id).unwrap();
     assert!(plan_compaction(&session, &config).unwrap().is_none());
@@ -675,10 +682,10 @@ fn branch_summary_does_not_count_as_a_user_turn_boundary() {
     ];
     let session = session_from(entries, Some("a2"));
     let config = CompactionConfig {
-        context_window: 1000,
         reserve_ratio: 0.2,
         keep_turns: 2,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(1000)
     };
     let plan = plan_compaction_forced(&session, &config)
         .unwrap()
@@ -712,10 +719,10 @@ fn compaction_summary_preamble_does_not_create_extra_turn() {
     ];
     let session = session_from(entries, Some("a1"));
     let config = CompactionConfig {
-        context_window: 1000,
         reserve_ratio: 0.2,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(1000)
     };
     assert!(
         plan_compaction_forced(&session, &config).unwrap().is_none(),
@@ -737,10 +744,10 @@ fn keep_turns_preserves_trailing_unanswered_user_turn_without_consuming_budget()
     // keep_turns=1 with 2 completed turns + trailing unanswered u3 must keep
     // [u2, a2] verbatim plus trailing u3, summarizing only [u1, a1].
     let config = CompactionConfig {
-        context_window: 1,
         reserve_ratio: 0.0,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(1)
     };
     let plan = plan_compaction(&session, &config).unwrap().expect("plan");
     assert_eq!(plan.replaces_up_to, "a1");
@@ -806,10 +813,10 @@ fn keep_turns_completed_transcript_and_single_unanswered_user_turn() {
         Some("a2"),
     );
     let config = CompactionConfig {
-        context_window: 1,
         reserve_ratio: 0.0,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(1)
     };
     let plan = plan_compaction(&completed, &config).unwrap().expect("plan");
     assert_eq!(plan.first_kept_entry_id.as_deref(), Some("u2"));
@@ -832,4 +839,139 @@ fn keep_turns_completed_transcript_and_single_unanswered_user_turn() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn interleaved_notifications_branch_summary_and_extension_content_never_create_orphan_cuts_or_turns()
+ {
+    use loom_core::MessageProvenance;
+    use loom_session::{ExtensionContentVisibility, SubagentNotificationKind};
+
+    let entries = vec![
+        message_entry("u1", None, Message::user("first task")),
+        message_entry("a1", Some("u1"), Message::assistant_text("done 1")),
+        message_entry("u2", Some("a1"), Message::user("second task")),
+        message_entry(
+            "a2_call",
+            Some("u2"),
+            Message::assistant(vec![ContentBlock::tool_call(
+                "call-open",
+                "read",
+                serde_json::json!({"path": "a.rs"}),
+            )]),
+        ),
+        SessionEntry::new(
+            "sub_notif",
+            Some("a2_call".to_string()),
+            EntryKind::SubagentNotification {
+                child_session_id: "child-1".to_string(),
+                kind: SubagentNotificationKind::Completed,
+                text: "x".repeat(400),
+                definition: None,
+                tool_use_id: None,
+                usage: None,
+            },
+        ),
+        SessionEntry::new(
+            "task_notif",
+            Some("sub_notif".to_string()),
+            EntryKind::TaskNotification {
+                task_id: "task-1".to_string(),
+                kind: "completed".to_string(),
+                text: "y".repeat(400),
+                summary: None,
+                artifact_ref: None,
+            },
+        ),
+        SessionEntry::new(
+            "ext_content",
+            Some("task_notif".to_string()),
+            EntryKind::ExtensionContent {
+                extension: "ext-a".to_string(),
+                custom_type: "note".to_string(),
+                visibility: ExtensionContentVisibility::ModelOnly,
+                provenance: MessageProvenance {
+                    source: "ext:ext-a".to_string(),
+                    trust: loom_core::ContextTrust::Untrusted,
+                    kind: "note".to_string(),
+                },
+                content: vec![ContentBlock::text("z".repeat(400))],
+            },
+        ),
+        SessionEntry::new(
+            "branch_sum",
+            Some("ext_content".to_string()),
+            EntryKind::BranchSummary {
+                summary: "b".repeat(400),
+                from_leaf: Some("root".to_string()),
+            },
+        ),
+        message_entry(
+            "t2_res",
+            Some("branch_sum"),
+            Message::tool_results(vec![ContentBlock::tool_result(
+                "call-open",
+                Some("read".to_string()),
+                vec![ContentBlock::text("file contents")],
+                false,
+            )]),
+        ),
+        message_entry("a2_done", Some("t2_res"), Message::assistant_text("done 2")),
+    ];
+    let session = session_from(entries, Some("a2_done"));
+
+    // Token-budget walk lands inside the interleaved notifications between `call-open`
+    // and its `ToolResult`. It must skip the entire open span and cut at `a2_done`.
+    let budget_cfg = CompactionConfig {
+        reserve_ratio: 0.0,
+        keep_turns: 1,
+        keep_recent_tokens: 150,
+        ..CompactionConfig::new(1)
+    };
+    let plan = plan_compaction_forced(&session, &budget_cfg)
+        .unwrap()
+        .expect("token budget plan");
+    assert_eq!(plan.first_kept_entry_id.as_deref(), Some("a2_done"));
+    assert!(
+        !plan.kept_messages.iter().any(|m| m.role == Role::Tool),
+        "kept suffix must never start with or orphan a tool result"
+    );
+
+    // Turn-count mode must treat all interleaved notifications/branch summary/extension
+    // content as part of turn 2 (not separate user turns), leaving exactly 2 turns.
+    let turn_cfg = CompactionConfig {
+        reserve_ratio: 0.0,
+        keep_turns: 1,
+        keep_recent_tokens: 0,
+        ..CompactionConfig::new(1)
+    };
+    let turn_plan = plan_compaction_forced(&session, &turn_cfg)
+        .unwrap()
+        .expect("turn plan");
+    assert_eq!(turn_plan.first_kept_entry_id.as_deref(), Some("u2"));
+    assert_eq!(turn_plan.messages_to_summarize.len(), 2);
+}
+
+#[test]
+fn compaction_config_budget_delegates_to_context_budget() {
+    let config = CompactionConfig::new(200_000)
+        .with_max_output_tokens(Some(64_000))
+        .with_safety_margin_tokens(512);
+    let budget = config.context_budget();
+    assert_eq!(config.reserve_tokens(), budget.output_reserve());
+    assert_eq!(config.reserve_tokens(), 64_512);
+    assert_eq!(config.input_budget(), budget.input_limit());
+    assert_eq!(config.input_budget(), 135_488);
+
+    let below = vec![Message::user("a")];
+    assert!(!loom_session::needs_compaction_with_usage(
+        &below,
+        &config,
+        Some(135_487)
+    ));
+    assert!(loom_session::needs_compaction_with_usage(
+        &below,
+        &config,
+        Some(135_488)
+    ));
 }

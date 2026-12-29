@@ -14,7 +14,7 @@ use loom_core::observability::{redact_json, redact_text};
 use loom_core::{
     CancellationToken, ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, MediaSource,
     Message, ModelEvent, ModelParams, ModelProvider, ModelRequest, RetryConfig, Role, StopReason,
-    ToolFailure, retry_with_backoff,
+    ToolDefinition, ToolFailure, retry_with_backoff,
 };
 use loom_session::Summarizer;
 use loom_subagent::RolloutBudget;
@@ -77,6 +77,16 @@ Use this exact format:
 
 Only summarize information explicitly present above. Do not infer or recreate later messages.";
 
+/// Live session prefix metadata forwarded into compaction summarization so the
+/// request hits the warm prompt cache (`tools -> system -> messages`) without
+/// writing a throwaway cache entry.
+#[derive(Debug, Clone, Default)]
+pub struct SummarizerCachePrefix {
+    pub tools: Vec<ToolDefinition>,
+    pub system: Option<String>,
+    pub prompt_cache_key: Option<String>,
+}
+
 pub struct ProviderSummarizer {
     provider: Arc<dyn ModelProvider>,
     model: String,
@@ -84,6 +94,10 @@ pub struct ProviderSummarizer {
     cancel: Option<CancellationToken>,
     budget: Option<Arc<RolloutBudget>>,
     retry: RetryConfig,
+    tools: Vec<ToolDefinition>,
+    system_prefix: Option<String>,
+    prompt_cache_key: Option<String>,
+    skip_cache_write: bool,
 }
 
 /// Summarization is a plain text completion: tool selection, structured
@@ -115,7 +129,47 @@ impl ProviderSummarizer {
             cancel: None,
             budget: None,
             retry: RetryConfig::default(),
+            tools: Vec::new(),
+            system_prefix: None,
+            prompt_cache_key: None,
+            skip_cache_write: true,
         }
+    }
+
+    /// Pass the main loop's `tools[]` prefix so summarization hits the warm
+    /// prefix cache. `tool_choice` stays cleared and tool calls are rejected.
+    pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// Pass the live session's rendered system prompt so `tools + system`
+    /// matches the warm prefix cache byte-for-byte; summarization instructions
+    /// move to the trailing user message when `system` is non-empty.
+    pub fn with_system_prefix(mut self, system: Option<String>) -> Self {
+        self.system_prefix = system;
+        self
+    }
+
+    /// Pass the session's deterministic `prompt_cache_key` for shard routing.
+    pub fn with_prompt_cache_key(mut self, key: Option<String>) -> Self {
+        self.prompt_cache_key = key;
+        self
+    }
+
+    /// Apply all warm-cache prefix fields from `prefix`.
+    pub fn with_cache_prefix(mut self, prefix: SummarizerCachePrefix) -> Self {
+        self.tools = prefix.tools;
+        self.system_prefix = prefix.system;
+        self.prompt_cache_key = prefix.prompt_cache_key;
+        self
+    }
+
+    /// Control whether summarization requests opt out of writing a new cache
+    /// entry for the trailing summarization prompt (defaults to `true`).
+    pub fn with_skip_cache_write(mut self, skip: bool) -> Self {
+        self.skip_cache_write = skip;
+        self
     }
 
     /// Attach a cancellation token used by the plain `summarize` entry point,
@@ -233,6 +287,17 @@ impl ProviderSummarizer {
         let user_prompt = render_transcript(messages);
         let params = summarizer_params(&self.params);
         let base_attempt = loom_core::ModelAttemptContext::from_cancel(cancel.clone());
+        let (req_system, req_user) = match self
+            .system_prefix
+            .as_deref()
+            .filter(|prefix| !prefix.trim().is_empty())
+        {
+            Some(prefix) => (
+                prefix.to_string(),
+                format!("{user_prompt}\n\n---\n\n{system}"),
+            ),
+            None => (system, user_prompt),
+        };
         let result = retry_with_backoff(&self.retry, cancel, |retry_attempt| {
             let mut attempt = base_attempt.clone();
             for _ in 0..retry_attempt {
@@ -240,10 +305,12 @@ impl ProviderSummarizer {
             }
             let request = ModelRequest {
                 model: self.model.clone(),
-                system: Some(system.clone()),
-                messages: vec![Message::user(user_prompt.clone())],
-                tools: Vec::new(),
+                system: Some(req_system.clone()),
+                messages: vec![Message::user(req_user.clone())],
+                tools: self.tools.clone(),
                 params: params.clone(),
+                prompt_cache_key: self.prompt_cache_key.clone(),
+                skip_cache_write: self.skip_cache_write,
                 attempt,
                 retry_attempt,
                 ..Default::default()

@@ -64,7 +64,7 @@ async fn blob_security_erasure_removes_artifact_survives_reopen_and_bumps_epoch(
 
     let secret_payload = format!("SECRET_SPILL_TOKEN_42 {}", "x".repeat(300));
     let mut config = bypass_config("mock-model");
-    config.output_budget_chars = Some(60);
+    config.output_budget_chars = Some(120);
 
     let env = session_support::TestEnv::new();
     let resolved = env.resolved(&config, "mock-model");

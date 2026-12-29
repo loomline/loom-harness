@@ -160,18 +160,23 @@ fn expected_tool_names() -> Vec<String> {
 #[tokio::test]
 async fn new_session_records_prompt_snapshot_and_v2_entries() {
     let (_dir, workspace) = make_workspace();
-    let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let session = CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
 
-    let loaded = session.load_session().unwrap();
-    assert_eq!(loaded.entries.len(), 2);
+    let initial = session.load_session().unwrap();
+    assert_eq!(initial.entries.len(), 1);
     assert!(matches!(
-        loaded.entries[0].kind,
+        initial.entries[0].kind,
         EntryKind::ModelChange { .. }
     ));
+    assert!(latest_prompt_snapshot(&initial).unwrap().is_none());
+
+    assert_eq!(run(&mut session, "hello").await, AgentEndReason::Completed);
+    let loaded = session.load_session().unwrap();
     let snapshot = latest_prompt_snapshot(&loaded)
         .unwrap()
-        .expect("initial session has a prompt snapshot");
+        .expect("turn 1 records the single effective prompt snapshot");
     assert_eq!(
         snapshot
             .sections
@@ -192,13 +197,13 @@ async fn new_session_records_prompt_snapshot_and_v2_entries() {
         .render()
     );
     assert!(
-        !loaded
-            .entries
-            .iter()
-            .any(|entry| matches!(&entry.kind, EntryKind::Message { .. })),
+        !loaded.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Message { message } if message.role == loom_core::Role::System
+        )),
         "no System Message entry is persisted"
     );
-    assert!(session.project().unwrap().is_empty());
+    assert_eq!(session.project().unwrap().len(), 2);
 
     // Every entry line in the JSONL file advertises schema version 2.
     let raw = std::fs::read_to_string(
@@ -215,7 +220,7 @@ async fn new_session_records_prompt_snapshot_and_v2_entries() {
         assert_eq!(value.get("v").and_then(Value::as_u64), Some(2), "{line}");
         entry_lines += 1;
     }
-    assert_eq!(entry_lines, 2);
+    assert_eq!(entry_lines, 6);
 }
 
 #[tokio::test]

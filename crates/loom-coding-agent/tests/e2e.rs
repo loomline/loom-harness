@@ -145,15 +145,18 @@ async fn end_to_end_mock_agent_task_resume_and_reload() {
     assert_eq!(projected[4], Message::user("continue"));
     assert_eq!(projected[5], Message::assistant_text("final answer"));
 
-    // Session entries: model change first, then the initial prompt snapshot.
+    // Session entries: model change first, with the effective post-hook prompt
+    // snapshot recorded on turn 1.
     assert!(matches!(
         reloaded.entries[0].kind,
         EntryKind::ModelChange { .. }
     ));
-    assert!(matches!(
-        reloaded.entries[1].kind,
-        EntryKind::PromptSnapshot { .. }
-    ));
+    assert!(
+        reloaded
+            .entries
+            .iter()
+            .any(|e| matches!(e.kind, EntryKind::PromptSnapshot { .. }))
+    );
 }
 
 #[tokio::test]

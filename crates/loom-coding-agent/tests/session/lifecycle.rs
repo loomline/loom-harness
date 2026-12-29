@@ -24,7 +24,7 @@ async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change
     assert!(path.exists(), "expected session file at {}", path.display());
 
     let loaded = session.load_session().unwrap();
-    assert_eq!(loaded.entries.len(), 2);
+    assert_eq!(loaded.entries.len(), 1);
     match &loaded.entries[0].kind {
         EntryKind::ModelChange { model, provider } => {
             assert_eq!(model, "test-model");
@@ -32,40 +32,13 @@ async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change
         }
         other => panic!("expected model change, got {other:?}"),
     }
-    match &loaded.entries[1].kind {
-        EntryKind::PromptSnapshot {
-            prompt,
-            sections,
-            tools,
-            changed_sections,
-            tools_changed,
-        } => {
-            assert!(prompt.contains(&canonical(&workspace).display().to_string()));
-            assert!(!prompt.contains("# Tools"));
-            let ids: Vec<&str> = sections.iter().map(|s| s.id.as_str()).collect();
-            assert_eq!(ids, vec!["role", "workspace", "guidelines"]);
-            assert_eq!(sections[0].title, "Role");
-            assert_eq!(
-                sections[0].body,
-                "You are loom, a coding agent working in the user's workspace."
-            );
-            assert_eq!(
-                sections[1].body,
-                canonical(&workspace).display().to_string()
-            );
-            assert!(sections[2].body.contains("- Report what changed."));
-            let expected_prompt = loom_core::SystemPrompt {
-                sections: sections.clone(),
-            }
-            .render();
-            assert_eq!(prompt, &expected_prompt);
-            let expected_tools = expected_tool_names();
-            assert_eq!(tools.as_slice(), expected_tools.as_slice());
-            assert_eq!(changed_sections, &None);
-            assert!(!tools_changed);
-        }
-        other => panic!("expected prompt snapshot, got {other:?}"),
-    }
+    assert!(
+        !loaded
+            .entries
+            .iter()
+            .any(|entry| matches!(&entry.kind, EntryKind::PromptSnapshot { .. })),
+        "initial PromptSnapshot is deferred until turn 1 captures post-hook prompt"
+    );
     assert!(
         !loaded
             .entries
@@ -557,14 +530,10 @@ async fn new_session_creates_fresh_session_and_keeps_old() {
 
     assert!(session.project().unwrap().is_empty());
     let loaded_new = session.load_session().unwrap();
-    assert_eq!(loaded_new.entries.len(), 2);
+    assert_eq!(loaded_new.entries.len(), 1);
     assert!(matches!(
         loaded_new.entries[0].kind,
         EntryKind::ModelChange { .. }
-    ));
-    assert!(matches!(
-        loaded_new.entries[1].kind,
-        EntryKind::PromptSnapshot { .. }
     ));
 
     let sessions = session.sessions().unwrap();

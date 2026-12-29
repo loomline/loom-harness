@@ -568,7 +568,7 @@ async fn aborted_post_projector_hook_discards_staged_microcompact_anchor_clear()
     let mut config = bypass_config("abort-anchor-win");
     config.provider = Some("openai".to_string());
     let model_cfg = &mut config.providers.get_mut("openai").unwrap().models[0];
-    model_cfg.context_window = Some(2_000);
+    model_cfg.context_window = Some(2_600);
     model_cfg.max_output_tokens = Some(500);
     config.compaction = Some(loom_runtime::CompactionSettings {
         reserve_ratio: Some(0.2),

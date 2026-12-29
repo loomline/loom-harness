@@ -125,6 +125,19 @@ struct CaptureOnAcceptStream {
     pending: Option<(Option<String>, Vec<String>)>,
 }
 
+fn is_provider_acceptance_event(event: &ModelEvent) -> bool {
+    matches!(
+        event,
+        ModelEvent::TextDelta { .. }
+            | ModelEvent::ThinkingDelta { .. }
+            | ModelEvent::SignatureDelta { .. }
+            | ModelEvent::ToolCallStart { .. }
+            | ModelEvent::ToolCallArgsDelta { .. }
+            | ModelEvent::BlockEnd { .. }
+            | ModelEvent::Message(_)
+    )
+}
+
 impl Stream for CaptureOnAcceptStream {
     type Item = ModelEvent;
 
@@ -133,7 +146,7 @@ impl Stream for CaptureOnAcceptStream {
         match this.inner.as_mut().poll_next(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(event)) => {
-                if !matches!(event, ModelEvent::Error(_))
+                if is_provider_acceptance_event(&event)
                     && let Some((system, tools)) = this.pending.take()
                 {
                     this.capture.set_request(system, tools);
@@ -142,5 +155,84 @@ impl Stream for CaptureOnAcceptStream {
             }
             Poll::Ready(None) => Poll::Ready(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use futures::StreamExt;
+    use loom_core::{CompactionOutcome, CompactionTrigger, Message, RetryOutcome};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn capture_on_accept_ignores_metadata_events_and_latches_on_acceptance() {
+        let capture = PromptCapture::new();
+        capture.set_system_prompt(SystemPrompt {
+            sections: vec![PromptSection::new("role", "Role", "base")],
+        });
+
+        let metadata_only = ModelRequestCaptureMiddleware::new(capture.clone());
+        let reject_req = ModelRequest {
+            system: Some("REJECTED".to_string()),
+            ..Default::default()
+        };
+        let next_meta: ModelCallNext = Arc::new(|_| {
+            Box::pin(async {
+                Box::pin(futures::stream::iter(vec![
+                    ModelEvent::RetryStart {
+                        attempt: 1,
+                        delay_ms: 1,
+                        reason: LoomError::provider("retry"),
+                    },
+                    ModelEvent::RetryEnd {
+                        attempt: 1,
+                        outcome: RetryOutcome::Exhausted,
+                    },
+                    ModelEvent::CompactionStart {
+                        trigger: CompactionTrigger::Manual,
+                    },
+                    ModelEvent::CompactionEnd {
+                        trigger: CompactionTrigger::Manual,
+                        outcome: CompactionOutcome::Skipped,
+                        error: None,
+                    },
+                    ModelEvent::ContextReplaced {
+                        messages: Vec::new(),
+                    },
+                    ModelEvent::Error(LoomError::provider("boom")),
+                ])) as ModelStream
+            })
+        });
+        let _: Vec<_> = metadata_only
+            .model_call(reject_req, next_meta)
+            .await
+            .collect()
+            .await;
+        assert_eq!(
+            capture.snapshot().unwrap().prompt,
+            "# Role\nbase",
+            "metadata and error events must not latch request capture"
+        );
+
+        let accepted_req = ModelRequest {
+            system: Some("ACCEPTED".to_string()),
+            ..Default::default()
+        };
+        let next_ok: ModelCallNext = Arc::new(|_| {
+            Box::pin(async {
+                Box::pin(futures::stream::iter(vec![ModelEvent::Message(
+                    Message::assistant_text("ok"),
+                )])) as ModelStream
+            })
+        });
+        let _: Vec<_> = metadata_only
+            .model_call(accepted_req, next_ok)
+            .await
+            .collect()
+            .await;
+        assert_eq!(capture.snapshot().unwrap().prompt, "ACCEPTED");
     }
 }

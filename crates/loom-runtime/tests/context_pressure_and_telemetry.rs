@@ -183,8 +183,8 @@ async fn context_report_populates_totals_limits_s3_sources_lcp_ratio_and_provide
             + r1.s2_estimated_tokens
             + r1.s3_estimated_tokens
     );
-    assert_eq!(r1.input_limit, Some(8_000));
-    assert_eq!(r1.soft_limit, Some(6_800));
+    assert_eq!(r1.input_limit, Some(8_488));
+    assert_eq!(r1.soft_limit, Some(7_214));
     assert_eq!(
         r1.s3_sources,
         vec!["ext:goal".to_string(), "ext:rag".to_string()]
@@ -300,7 +300,7 @@ async fn unified_pressure_includes_s0_tools_s1_s2_s3_and_resets_anchor_on_microc
     let mut config = bypass_config("small-win");
     config.provider = Some("openai".to_string());
     let model_cfg = &mut config.providers.get_mut("openai").unwrap().models[0];
-    model_cfg.context_window = Some(2_000);
+    model_cfg.context_window = Some(2_600);
     model_cfg.max_output_tokens = Some(500);
     config.compaction = Some(CompactionSettings {
         reserve_ratio: Some(0.2),
@@ -403,7 +403,7 @@ async fn unified_pressure_triggers_compaction_when_provider_anchor_plus_delta_ex
     let mut config = bypass_config("small-win");
     config.provider = Some("openai".to_string());
     let model_cfg = &mut config.providers.get_mut("openai").unwrap().models[0];
-    model_cfg.context_window = Some(2_000);
+    model_cfg.context_window = Some(2_600);
     model_cfg.max_output_tokens = Some(500);
     config.compaction = Some(CompactionSettings {
         reserve_ratio: Some(0.2),

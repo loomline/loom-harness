@@ -136,7 +136,9 @@ fn concurrent_prompt_snapshot_compare_and_append_is_serialized() {
         .count();
     let changed_count = snapshots
         .iter()
-        .filter(|(sections, tools_changed)| sections.as_deref() == Some(&[][..]) && *tools_changed)
+        .filter(|(sections, tools_changed)| {
+            sections.as_deref() == Some(&["system".to_string()][..]) && *tools_changed
+        })
         .count();
     assert_eq!(
         (first_count, changed_count),

@@ -63,7 +63,12 @@ pub fn record_prompt_snapshot(
                 let prev_prompt = SystemPrompt {
                     sections: prev.sections.clone(),
                 };
-                let changed = next.diff(&prev_prompt).changed_sections;
+                let mut changed = next.diff(&prev_prompt).changed_sections;
+                if changed.is_empty() && prev.prompt != prompt {
+                    // Rendered system text changed outside `SystemPrompt.sections`
+                    // (for example via a `before_provider_request` hook).
+                    changed.push("system".to_string());
+                }
                 (Some(changed), prev.tools.as_slice() != tools)
             }
         };

@@ -183,7 +183,7 @@ async fn skill_cache_does_not_commit_when_output_budget_truncates_first_load() {
     );
 
     let mut config = bypass_config("mock-model");
-    config.output_budget_chars = Some(80);
+    config.output_budget_chars = Some(300);
 
     let provider = Arc::new(ScriptedProvider::new(vec![
         tool_call_turn("c1", "skill", json!({"name": "verbose"})),
@@ -218,7 +218,7 @@ async fn skill_cache_does_not_commit_when_output_budget_truncates_first_load() {
     assert_eq!(reason, AgentEndReason::Completed);
     assert_eq!(tool_outputs.len(), 2);
     assert!(
-        tool_outputs[0].contains("[output truncated:"),
+        tool_outputs[0].contains("[output truncated"),
         "first call must be truncated by OutputBudgetMiddleware: {}",
         tool_outputs[0]
     );

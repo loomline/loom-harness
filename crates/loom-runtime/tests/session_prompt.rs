@@ -49,9 +49,10 @@ async fn prompt_assembler_rebuilds_with_context_trust() {
     assert!(rendered.contains("host role"));
     assert!(rendered.contains("user context body"));
     assert!(!rendered.contains("workspace secret"));
-    assert!(session.latest_prompt_snapshot().unwrap().is_some());
+    assert!(session.latest_prompt_snapshot().unwrap().is_none());
 
-    // Running a turn keeps the user-file context in the request.
+    // Running a turn keeps the user-file context in the request and records
+    // the single post-hook prompt snapshot.
     let provider_requests = session.provider();
     assert_eq!(provider_requests.name(), "scripted");
     let reason = session
@@ -59,6 +60,7 @@ async fn prompt_assembler_rebuilds_with_context_trust() {
         .await
         .unwrap();
     assert_eq!(reason, AgentEndReason::Completed);
+    assert!(session.latest_prompt_snapshot().unwrap().is_some());
 
     // Trusted projects prefer the workspace file over the user fallback.
     let mut trusted = config;
@@ -108,4 +110,188 @@ async fn prompt_request_contains_captured_system_prompt_and_tools() {
     let snapshot = session.latest_prompt_snapshot().unwrap().unwrap();
     assert_eq!(snapshot.prompt, system);
     assert_eq!(snapshot.tools, vec!["echo".to_string()]);
+}
+
+#[tokio::test]
+async fn turn_one_records_single_post_hook_prompt_snapshot_without_duplicate() {
+    struct AppendSectionHook;
+
+    #[async_trait::async_trait]
+    impl loom_core::Hook for AppendSectionHook {
+        async fn on_system_prompt(
+            &self,
+            sections: &mut Vec<PromptSection>,
+        ) -> Result<(), loom_core::LoomError> {
+            sections.push(PromptSection::new(
+                "dynamic",
+                "Dynamic",
+                "post-hook section body",
+            ));
+            Ok(())
+        }
+    }
+
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        loom_core::Message::assistant_text("ok"),
+    )]]));
+    let hooks = RuntimeHooks::new()
+        .with_prompt_parts(PromptParts::new().with_role(PromptSection::new(
+            "role",
+            "Role",
+            "base role",
+        )))
+        .with_hook(Arc::new(AppendSectionHook));
+    let mut session = env.start(
+        bypass_config("gpt-4o-mini"),
+        "gpt-4o-mini",
+        Some(provider),
+        hooks,
+    );
+
+    assert!(session.latest_prompt_snapshot().unwrap().is_none());
+    let reason = session
+        .run_turn("hello", loom_core::CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Completed);
+
+    let entries = env.store.entries(session.session_id()).unwrap();
+    let snapshots: Vec<_> = entries
+        .iter()
+        .filter(|e| matches!(e.kind, loom_session::EntryKind::PromptSnapshot { .. }))
+        .collect();
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "turn 1 must write a single authoritative post-hook PromptSnapshot"
+    );
+    let latest = session.latest_prompt_snapshot().unwrap().unwrap();
+    assert!(latest.prompt.contains("post-hook section body"));
+    assert!(latest.sections.iter().any(|s| s.id == "dynamic"));
+}
+
+#[tokio::test]
+async fn before_provider_request_system_mutation_records_changed_sections() {
+    struct RewriteSystemHook {
+        enabled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl loom_core::Hook for RewriteSystemHook {
+        async fn before_provider_request(
+            &self,
+            request: &mut loom_core::ModelRequest,
+        ) -> Result<loom_core::Verdict, loom_core::LoomError> {
+            if self.enabled.load(Ordering::SeqCst) {
+                let current = request.system.as_deref().unwrap_or_default();
+                request.system = Some(format!("{current}\n[raw mutated suffix]"));
+            }
+            Ok(loom_core::Verdict::Continue)
+        }
+    }
+
+    let enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(loom_core::Message::assistant_text(
+            "t1",
+        ))],
+        vec![ModelEvent::Message(loom_core::Message::assistant_text(
+            "t2",
+        ))],
+    ]));
+    let hooks = RuntimeHooks::new()
+        .with_prompt_parts(PromptParts::new().with_role(PromptSection::new(
+            "role",
+            "Role",
+            "stable role",
+        )))
+        .with_hook(Arc::new(RewriteSystemHook {
+            enabled: Arc::clone(&enabled),
+        }));
+    let mut session = env.start(
+        bypass_config("gpt-4o-mini"),
+        "gpt-4o-mini",
+        Some(provider),
+        hooks,
+    );
+
+    session
+        .run_turn("one", loom_core::CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    enabled.store(true, Ordering::SeqCst);
+    session
+        .run_turn("two", loom_core::CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+
+    let entries = env.store.entries(session.session_id()).unwrap();
+    let snapshots: Vec<_> = entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            loom_session::EntryKind::PromptSnapshot {
+                prompt,
+                changed_sections,
+                ..
+            } => Some((prompt.clone(), changed_sections.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0].1, None);
+    assert!(snapshots[1].0.contains("[raw mutated suffix]"));
+    assert_eq!(snapshots[1].1, Some(vec!["system".to_string()]));
+}
+
+#[tokio::test]
+async fn capture_on_accept_ignores_metadata_events_on_failed_turn() {
+    struct RewriteOnTurnHook;
+
+    #[async_trait::async_trait]
+    impl loom_core::Hook for RewriteOnTurnHook {
+        async fn before_provider_request(
+            &self,
+            request: &mut loom_core::ModelRequest,
+        ) -> Result<loom_core::Verdict, loom_core::LoomError> {
+            request.system = Some("REJECTED_SYSTEM_PROMPT".to_string());
+            Ok(loom_core::Verdict::Continue)
+        }
+    }
+
+    let env = TestEnv::new();
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ModelEvent::CompactionStart {
+            trigger: loom_core::CompactionTrigger::Manual,
+        },
+        ModelEvent::CompactionEnd {
+            trigger: loom_core::CompactionTrigger::Manual,
+            outcome: loom_core::CompactionOutcome::Skipped,
+            error: None,
+        },
+        ModelEvent::Error(loom_core::LoomError::provider("boom").with_retryable(false)),
+    ]]));
+    let hooks = RuntimeHooks::new()
+        .with_prompt_parts(PromptParts::new().with_role(PromptSection::new(
+            "role",
+            "Role",
+            "base role",
+        )))
+        .with_hook(Arc::new(RewriteOnTurnHook));
+    let mut session = env.start(
+        bypass_config("gpt-4o-mini"),
+        "gpt-4o-mini",
+        Some(provider),
+        hooks,
+    );
+
+    let reason = session
+        .run_turn("go", loom_core::CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(reason, AgentEndReason::Error);
+    let snapshot = session.latest_prompt_snapshot().unwrap().unwrap();
+    assert_ne!(snapshot.prompt, "REJECTED_SYSTEM_PROMPT");
+    assert!(snapshot.prompt.contains("base role"));
 }

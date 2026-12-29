@@ -232,7 +232,7 @@ mod tests {
         let old_plan_path = session.plan_path().to_path_buf();
         session.set_plan_mode(true);
 
-        store.arm(1);
+        store.arm(0);
         let error = session.new_session().unwrap_err();
         assert!(error.message.contains("injected append failure"), "{error}");
         assert_eq!(session.session_id(), old_id);

@@ -244,11 +244,9 @@ async fn default_projector_keeps_s2_prefix_immutable_past_soft_limit() {
     let session_id = session.session_id().to_string();
     drop(session);
     let mut resume_config = test_config();
-    resume_config
-        .models
-        .get_mut("test-model")
-        .unwrap()
-        .context_window = Some(9_000);
+    let resume_model = resume_config.models.get_mut("test-model").unwrap();
+    resume_model.context_window = Some(9_000);
+    resume_model.max_output_tokens = Some(1_000);
     let mut resumed = CodingSession::resume_with_provider(
         &workspace,
         resume_config,

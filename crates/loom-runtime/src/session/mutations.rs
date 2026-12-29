@@ -12,20 +12,17 @@ use std::sync::Arc;
 use loom_core::Tool;
 #[cfg(feature = "mcp")]
 use loom_core::ToolOrigin;
-use loom_core::{ErrorKind, LoomError, SystemPrompt, Toolkit};
+use loom_core::{ErrorKind, LoomError, Toolkit};
 #[cfg(feature = "extensions")]
 use loom_ext::abi::{LifecycleEvent, SessionMutation, SessionStartReason};
 use loom_policy::PermissionRule;
-use loom_session::{
-    BranchId, DEFAULT_BRANCH_ID, DurabilityLevel, EntryKind, SessionStore, record_prompt_snapshot,
-};
+use loom_session::{BranchId, DEFAULT_BRANCH_ID, DurabilityLevel, EntryKind, SessionStore};
 
 use crate::catalog::ResolvedModel;
 #[cfg(feature = "mcp")]
 use crate::mcp::{McpConfig, McpManager};
 
 use super::RuntimeSession;
-use super::build::tool_names_from_definitions;
 
 fn normalize_permission_rule(mut rule: PermissionRule) -> Result<PermissionRule, LoomError> {
     let tool = rule.tool.trim();
@@ -281,14 +278,11 @@ impl RuntimeSession {
             let _ = self.store.delete(&new_id);
             return Err(error);
         }
-        let definitions = self.toolkit.active_definitions();
         if let Err(error) = append_initial_entries(
             self.store.as_ref(),
             &new_id,
             &self.branch_id,
             &self.resolved,
-            &self.system_prompt,
-            &tool_names_from_definitions(&definitions),
         ) {
             self.branch_id = old_branch_id;
             *self.writer_lease.lock().unwrap_or_else(|e| e.into_inner()) = old_lease;
@@ -396,28 +390,22 @@ impl RuntimeSession {
     }
 }
 
+/// Append the initial `ModelChange` entry for a newly created session.
+///
+/// The first `PromptSnapshot` is intentionally deferred until turn 1 finishes
+/// so it captures the single authoritative post-hook (`on_system_prompt`,
+/// `Middleware::system_prompt`, `before_provider_request`) prompt and tool list
+/// without writing a duplicate pre-hook snapshot.
 pub(crate) fn append_initial_entries(
     store: &dyn SessionStore,
     session_id: &str,
     branch_id: &str,
     resolved: &ResolvedModel,
-    system_prompt: &SystemPrompt,
-    tools: &[String],
 ) -> Result<(), LoomError> {
-    let prompt = system_prompt.render();
-    let entries = vec![
-        EntryKind::ModelChange {
-            model: resolved.model.clone(),
-            provider: Some(resolved.provider.clone()),
-        },
-        EntryKind::PromptSnapshot {
-            prompt,
-            sections: system_prompt.sections.clone(),
-            tools: tools.to_vec(),
-            changed_sections: None,
-            tools_changed: false,
-        },
-    ];
+    let entry = EntryKind::ModelChange {
+        model: resolved.model.clone(),
+        provider: Some(resolved.provider.clone()),
+    };
     if store.supports_writer_leases() {
         let target_branch = if branch_id.trim().is_empty() {
             DEFAULT_BRANCH_ID
@@ -428,20 +416,13 @@ pub(crate) fn append_initial_entries(
             session_id,
             None,
             target_branch,
-            entries,
+            vec![entry],
             None,
             None,
             DurabilityLevel::Process,
         )?;
         return Ok(());
     }
-    store.append(session_id, entries[0].clone())?;
-    record_prompt_snapshot(
-        store,
-        session_id,
-        &system_prompt.render(),
-        &system_prompt.sections,
-        tools,
-    )?;
+    store.append(session_id, entry)?;
     Ok(())
 }

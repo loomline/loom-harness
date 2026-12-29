@@ -454,10 +454,10 @@ async fn coding_compaction_handler_preserves_artifact_media_sources() {
         ModelParams::default(),
     ));
     let config = CompactionConfig {
-        context_window: 100,
         reserve_ratio: 0.2,
         keep_turns: 1,
         keep_recent_tokens: 20_000,
+        ..CompactionConfig::new(100)
     };
     let handler = CodingCompactionHandler::new(store, id, config, summarizer);
     let replacement = handler

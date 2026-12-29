@@ -532,6 +532,28 @@ impl SessionServices {
         self.inner
             .summarizer(provider, resolved, budget, cancel, retry)
     }
+
+    /// Like [`Self::summarizer`], also attaching the live session's warm-cache
+    /// prefix (`tools[]`, `system`, `prompt_cache_key`) when no custom
+    /// summarizer was injected.
+    pub fn summarizer_with_cache_prefix(
+        &self,
+        provider: Arc<dyn ModelProvider>,
+        resolved: &ResolvedModel,
+        budget: Option<Arc<RolloutBudget>>,
+        cancel: Option<CancellationToken>,
+        retry: Option<loom_core::RetryConfig>,
+        cache_prefix: Option<loom_runtime::SummarizerCachePrefix>,
+    ) -> Arc<dyn Summarizer> {
+        self.inner.summarizer_with_cache_prefix(
+            provider,
+            resolved,
+            budget,
+            cancel,
+            retry,
+            cache_prefix,
+        )
+    }
 }
 
 /// Public constructor helper mirroring the `CodingSession::new*` family.

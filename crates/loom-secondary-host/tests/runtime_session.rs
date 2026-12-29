@@ -81,14 +81,18 @@ async fn scripted_turn_uses_injected_services_and_persists_entries() {
 
     let entries = env.store.entries(session.session_id()).unwrap();
     assert!(matches!(entries[0].kind, EntryKind::ModelChange { .. }));
-    assert!(matches!(entries[1].kind, EntryKind::PromptSnapshot { .. }));
     assert!(matches!(
-        entries[2].kind,
+        entries[1].kind,
         EntryKind::InvocationStarted { .. }
     ));
+    assert!(matches!(entries[2].kind, EntryKind::Message { .. }));
     assert!(matches!(entries[3].kind, EntryKind::Message { .. }));
-    assert!(matches!(entries[4].kind, EntryKind::Message { .. }));
-    assert!(matches!(entries[5].kind, EntryKind::Usage { .. }));
+    assert!(matches!(entries[4].kind, EntryKind::Usage { .. }));
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e.kind, EntryKind::PromptSnapshot { .. }))
+    );
     assert!(matches!(
         entries.last().unwrap().kind,
         EntryKind::InvocationEnded { .. }

@@ -186,7 +186,7 @@ pub use session::{
     build_skill_tool_from_handle, is_reserved_skill_prefix, latest_relevant_usage,
     latest_relevant_usage_and_delta, should_compact_for_threshold,
 };
-pub use summarizer::{ProviderSummarizer, render_transcript};
+pub use summarizer::{ProviderSummarizer, SummarizerCachePrefix, render_transcript};
 pub use tools::{
     AllowAllToolPolicy, ContextHandleRef, ContextReadTool, ContextSearchTool, ContextToolsConfig,
     DefaultBm25ToolSearchIndex, HandleAccessPolicy, LazyGroupLoadOutcome, LazyGroupLoader,

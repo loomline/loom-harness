@@ -445,3 +445,105 @@ async fn context_overflow_reprojection_tracks_retry_count_across_reprojections()
     )
     .await;
 }
+
+#[tokio::test]
+async fn compaction_landing_between_soft_and_input_limit_does_not_trip_thrashing() {
+    use loom_compaction::CompactionHandler;
+    use loom_core::CompactionTrigger;
+    use loom_runtime::RuntimeCompactionHandler;
+    use loom_runtime::context::RuntimeRequestProjector;
+    use loom_session::{CompactionConfig, EntryKind, SessionStore, Summarizer};
+
+    struct FixedUtilizationSummarizer {
+        summary_chars: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl Summarizer for FixedUtilizationSummarizer {
+        async fn summarize(&self, _messages: &[Message]) -> Result<String, LoomError> {
+            Ok("s".repeat(self.summary_chars))
+        }
+    }
+
+    let store = Arc::new(loom_testing::MemorySessionStore::new());
+    let created = store.create().unwrap();
+    let sid = created.id.clone();
+    // Seed enough tokens that pre-compaction > input_limit (1000).
+    for i in 0..8 {
+        store
+            .append(
+                &sid,
+                EntryKind::Message {
+                    message: Message::user(format!("message-{i} {}", "x".repeat(600))),
+                },
+            )
+            .unwrap();
+    }
+    let config = CompactionConfig {
+        reserve_ratio: 0.2,
+        keep_recent_tokens: 1,
+        ..CompactionConfig::new(1_250) // input_limit = 1000, soft_limit = 850
+    };
+    let projector = Arc::new(
+        RuntimeRequestProjector::standalone(0)
+            .with_input_limit_tokens(Some(1_000))
+            .with_soft_limit_tokens(Some(850)),
+    );
+    let thrash = Arc::new(Mutex::new(CompactionThrashState::new(2)));
+    // Summary of ~2900 chars (~725 tokens) + kept message (~158 tokens) lands at ~883
+    // (above soft_limit=850, strictly below input_limit=1000).
+    let handler = RuntimeCompactionHandler::new(
+        store.clone(),
+        &sid,
+        config.clone(),
+        Arc::new(FixedUtilizationSummarizer {
+            summary_chars: 2_900,
+        }),
+    )
+    .with_request_projector(Arc::clone(&projector))
+    .with_thrash_state(Arc::clone(&thrash));
+
+    for attempt in 0..3 {
+        let out = handler
+            .compact(CompactionTrigger::Manual)
+            .await
+            .unwrap_or_else(|e| {
+                panic!("attempt {attempt} landing between soft_limit and input_limit must not thrash: {e}")
+            });
+        assert!(out.is_some());
+    }
+
+    // Reset low-gain streak from the identical 2900-char summaries above before
+    // testing consecutive compactions that stay >= input_limit (1000).
+    thrash.lock().unwrap().reset_streaks();
+
+    // Genuinely exceeding input_limit (1000) across consecutive compactions must still trip thrash.
+    let over_handler = RuntimeCompactionHandler::new(
+        store,
+        &sid,
+        config,
+        Arc::new(FixedUtilizationSummarizer {
+            summary_chars: 4_400, // ~1100 tokens >= input_limit (1000)
+        }),
+    )
+    .with_request_projector(projector)
+    .with_thrash_state(thrash);
+
+    assert!(
+        over_handler
+            .compact(CompactionTrigger::Manual)
+            .await
+            .is_ok()
+    );
+    assert!(
+        over_handler
+            .compact(CompactionTrigger::Manual)
+            .await
+            .is_ok()
+    );
+    let err = over_handler
+        .compact(CompactionTrigger::Manual)
+        .await
+        .expect_err("consecutive compactions landing >= input_limit must trip thrash");
+    assert_eq!(err.kind, ErrorKind::CompactionThrashing);
+}

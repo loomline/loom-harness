@@ -773,8 +773,8 @@ async fn runtime_session_wires_soft_limit_and_toolkit_compactability_for_batch_m
     let mut config = bypass_config("small-win");
     config.provider = Some("openai".to_string());
     let model_cfg = &mut config.providers.get_mut("openai").unwrap().models[0];
-    // context_window = 2_400, reserve = 0.2 -> input_limit = 1_920 -> soft_limit = 1_632 tokens.
-    model_cfg.context_window = Some(2_400);
+    // context_window = 2_900, max_output_tokens = 500 + safety_margin = 512 -> input_limit = 1_888 -> soft_limit = 1_604 tokens.
+    model_cfg.context_window = Some(2_900);
     model_cfg.max_output_tokens = Some(500);
     let hooks = RuntimeHooks::new()
         .with_tool(Arc::new(

@@ -59,6 +59,9 @@ impl SessionStore for FailingAppendStore {
     }
 
     fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+        if self.fail_append_transaction.load(Ordering::SeqCst) {
+            return Err(LoomError::session("initial entry append failed"));
+        }
         self.inner.append(id, kind)
     }
 
@@ -220,7 +223,7 @@ async fn reset_to_new_session_swaps_identity_clears_state_and_writes_initial_ent
     assert_eq!(session.toolkit().active_groups(), vec!["web".to_string()]);
     populate_ephemeral_state(&session).await;
     let old_entries = env.store.entries(&old_id).unwrap();
-    assert_eq!(old_entries.len(), 4);
+    assert_eq!(old_entries.len(), 3);
     let marker = adapter.log().len();
 
     let new_id = session.reset_to_new_session().unwrap();
@@ -235,13 +238,12 @@ async fn reset_to_new_session_swaps_identity_clears_state_and_writes_initial_ent
     );
 
     let entries = env.store.entries(&new_id).unwrap();
-    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.len(), 1);
     assert!(matches!(
         &entries[0].kind,
         EntryKind::ModelChange { model, provider }
             if model == "gpt-4o-mini" && provider.as_deref() == Some("openai")
     ));
-    assert!(matches!(entries[1].kind, EntryKind::PromptSnapshot { .. }));
     let old_after = env.store.entries(&old_id).unwrap();
     assert_eq!(old_after.len(), old_entries.len());
 
@@ -440,7 +442,7 @@ async fn reset_to_new_session_append_failure_deletes_new_session_and_restores_ol
     let error = session.reset_to_new_session().unwrap_err();
     failing.disarm();
     assert!(
-        error.to_string().contains("snapshot append failed"),
+        error.to_string().contains("initial entry append failed"),
         "{error}"
     );
     assert_eq!(session.session_id(), old_id);

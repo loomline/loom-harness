@@ -69,10 +69,7 @@ use crate::mcp::{McpManager, McpServerStatus};
 use crate::paths::SessionPaths;
 use crate::services::{SessionOptions, SessionServices};
 
-use build::{
-    collect_custom_permission_modes, is_allowed_permission_mode, session_scope,
-    tool_names_from_definitions,
-};
+use build::{collect_custom_permission_modes, is_allowed_permission_mode, session_scope};
 use capture::PromptCapture;
 
 pub use activation::{TOOLKIT_ACTIVATION_KEY, TOOLKIT_METADATA_NAMESPACE};
@@ -670,14 +667,11 @@ impl RuntimeSession {
         session.install_task_lifecycle_bridge();
         session.last_command_list = session.command_infos();
         if initial_entries {
-            let definitions = session.toolkit.active_definitions();
             mutations::append_initial_entries(
                 session.store.as_ref(),
                 &session.session_id,
                 &session.branch_id,
                 &session.resolved,
-                &session.system_prompt,
-                &tool_names_from_definitions(&definitions),
             )?;
         }
         Ok(session)
