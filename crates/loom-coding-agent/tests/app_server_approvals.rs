@@ -273,6 +273,7 @@ async fn approved_always_persists_rule_auto_allows_next_write_and_reports_state(
         Some(ContextUsage {
             prompt_tokens: 40,
             context_window: 64_000,
+            prev_prompt_tokens: Some(20),
             ..Default::default()
         })
     );

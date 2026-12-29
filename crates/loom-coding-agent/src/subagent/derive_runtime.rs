@@ -302,6 +302,11 @@ pub(crate) fn apply_context_budget_ceiling(
     } else {
         cfg.context_window.min(budget)
     };
+    if cfg.max_output_tokens.is_some_and(|max_out| {
+        cfg.context_window <= max_out.saturating_add(cfg.safety_margin_tokens)
+    }) {
+        cfg.max_output_tokens = None;
+    }
     if cfg.keep_recent_tokens > 0 {
         let input_budget = cfg.input_budget();
         cfg.keep_recent_tokens = cfg.keep_recent_tokens.min((input_budget / 2).max(1));

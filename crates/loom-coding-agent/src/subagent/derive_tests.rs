@@ -610,9 +610,14 @@ fn apply_context_budget_ceiling_clamps_keep_recent_tokens_including_zero_input_b
         "keep_recent_tokens must be clamped to 1 even when input_budget() == 0"
     );
 
-    let mut narrowed = CompactionConfig::new(200_000);
+    let mut narrowed = CompactionConfig::new(200_000).with_max_output_tokens(Some(16_384));
     crate::subagent::derive_runtime::apply_context_budget_ceiling(&mut narrowed, Some(2_800));
     assert_eq!(narrowed.context_window, 2_800);
+    assert_eq!(
+        narrowed.max_output_tokens, None,
+        "catalog/model max_output_tokens larger than narrowed context_budget must fall back to reserve_ratio"
+    );
+    assert_eq!(narrowed.input_budget(), 2_240);
     assert_eq!(narrowed.keep_recent_tokens, 1_120);
 
     let mut disabled_keep = CompactionConfig::new(200_000);

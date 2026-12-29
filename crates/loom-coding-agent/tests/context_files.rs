@@ -355,6 +355,14 @@ async fn system_md_and_append_are_reflected_in_prompt_sections_and_snapshot() {
     config.trust_project = true;
     let mut session =
         CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    assert!(
+        latest_prompt_snapshot(&session.load_session().unwrap())
+            .unwrap()
+            .is_none(),
+        "initial PromptSnapshot is deferred until turn 1 post-hook capture"
+    );
+
+    assert_eq!(run(&mut session, "hi").await, AgentEndReason::Completed);
     let loaded = session.load_session().unwrap();
     let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
     let snapshot_ids: Vec<&str> = snapshot
@@ -365,8 +373,6 @@ async fn system_md_and_append_are_reflected_in_prompt_sections_and_snapshot() {
     assert_eq!(snapshot_ids, vec!["system", "workspace", "system_append"]);
     assert!(snapshot.prompt.contains("custom system prompt"));
     assert!(snapshot.prompt.contains("appended rules"));
-
-    assert_eq!(run(&mut session, "hi").await, AgentEndReason::Completed);
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
     let system = requests[0].system.as_deref().unwrap();
@@ -403,12 +409,18 @@ async fn untrusted_workspace_system_and_append_files_are_ignored_by_prompt_and_s
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
     let mut session =
         CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    assert!(
+        latest_prompt_snapshot(&session.load_session().unwrap())
+            .unwrap()
+            .is_none(),
+        "initial PromptSnapshot is deferred until turn 1 post-hook capture"
+    );
+    assert_eq!(run(&mut session, "hi").await, AgentEndReason::Completed);
     let loaded = session.load_session().unwrap();
     let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
     assert!(!snapshot.prompt.contains("untrusted system"));
     assert!(!snapshot.prompt.contains("untrusted append"));
     assert!(snapshot.prompt.contains("agents rules"));
-    assert_eq!(run(&mut session, "hi").await, AgentEndReason::Completed);
     let requests = provider.requests();
     let system = requests[0].system.as_deref().unwrap();
     assert!(!system.contains("untrusted system"));

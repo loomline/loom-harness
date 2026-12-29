@@ -299,7 +299,7 @@ impl GoalProvider {
             .lock()
             .unwrap()
             .iter()
-            .filter(|request| !request.tools.is_empty())
+            .filter(|request| !request.tools.is_empty() && !request.skip_cache_write)
             .cloned()
             .collect()
     }
@@ -309,7 +309,7 @@ impl GoalProvider {
             .lock()
             .unwrap()
             .iter()
-            .filter(|request| request.tools.is_empty())
+            .filter(|request| request.tools.is_empty() || request.skip_cache_write)
             .cloned()
             .collect()
     }
@@ -347,7 +347,7 @@ impl ModelProvider for GoalProvider {
 
     fn stream(&self, request: ModelRequest) -> ModelStream {
         self.requests.lock().unwrap().push(request.clone());
-        if request.tools.is_empty() {
+        if request.tools.is_empty() || request.skip_cache_write {
             let reply = self.verifier.lock().unwrap().pop_front();
             match reply {
                 Some(VerifierReply::Events(events)) => Box::pin(futures::stream::iter(events)),
