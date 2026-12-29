@@ -160,7 +160,13 @@ async fn tool_error_result_and_progress_updates_are_mapped() {
     }
     assert!(!updates.is_empty(), "expected progress updates");
     for update in updates {
-        assert_eq!(update["call_id"], json!("sleep-1"));
+        assert!(
+            update["call_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("sleep-1-")),
+            "expected sleep-1-* call_id, got {:?}",
+            update["call_id"]
+        );
         assert_eq!(update["phase"], json!("sleeping"));
         assert!(update["elapsed_ms"].is_u64());
     }
@@ -205,16 +211,16 @@ async fn concurrent_tool_calls_run_in_parallel_and_route_progress_by_call_id() {
     }
     assert!(!updates_one.is_empty());
     assert!(!updates_two.is_empty());
-    assert!(
-        updates_one
-            .iter()
-            .all(|update| update["call_id"] == json!("parallel-1"))
-    );
-    assert!(
-        updates_two
-            .iter()
-            .all(|update| update["call_id"] == json!("parallel-2"))
-    );
+    assert!(updates_one.iter().all(|update| {
+        update["call_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("parallel-1-"))
+    }));
+    assert!(updates_two.iter().all(|update| {
+        update["call_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("parallel-2-"))
+    }));
 
     generation.shutdown(Duration::from_secs(1)).await.unwrap();
 }
@@ -257,7 +263,7 @@ async fn request_timeout_returns_timeout_and_process_stays_usable() {
     let cancels: Vec<String> =
         serde_json::from_str(&run_command(generation.as_ref(), "cancels", "").await).unwrap();
     assert!(
-        cancels.contains(&"timeout-1".to_string()),
+        cancels.iter().any(|id| id.starts_with("timeout-1-")),
         "child did not receive $/cancel: {cancels:?}"
     );
 

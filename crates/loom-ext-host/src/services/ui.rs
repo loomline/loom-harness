@@ -708,35 +708,48 @@ impl ScopedUiService {
                 .await?;
         }
 
-        let stale_expected = {
+        let post_await_outcome: Result<(), (ServiceError, bool)> = {
             let mut store = self.store.write().expect("ui store lock poisoned");
             if store.active_generation != initial_active
                 || (store.active_generation > 0 && generation != store.active_generation)
             {
-                Some(store.active_generation)
+                let owned_by_other = store
+                    .sessions
+                    .get(&scope.session_id)
+                    .and_then(|s| s.resources.get(&uri))
+                    .is_some_and(|entry| entry.generation != generation);
+                Err((
+                    ServiceError::StaleGeneration {
+                        expected: store.active_generation,
+                        actual: generation,
+                    },
+                    !owned_by_other,
+                ))
             } else {
                 let state = store.sessions.entry(scope.session_id.clone()).or_default();
-                validate_live_resource_candidate(&state.resources, &uri, &declaration)?;
-                state.resources.insert(
-                    uri.clone(),
-                    LiveResourceEntry {
-                        generation,
-                        scope: scope.clone(),
-                        declaration,
-                        inbox: VecDeque::new(),
-                    },
-                );
-                None
+                let already_registered = state.resources.contains_key(&uri);
+                match validate_live_resource_candidate(&state.resources, &uri, &declaration) {
+                    Ok(()) => {
+                        state.resources.insert(
+                            uri.clone(),
+                            LiveResourceEntry {
+                                generation,
+                                scope: scope.clone(),
+                                declaration,
+                                inbox: VecDeque::new(),
+                            },
+                        );
+                        Ok(())
+                    }
+                    Err(err) => Err((err, !already_registered)),
+                }
             }
         };
-        if let Some(expected) = stale_expected {
-            if let Some(broker) = self.current_broker() {
+        if let Err((err, should_withdraw)) = post_await_outcome {
+            if should_withdraw && let Some(broker) = self.current_broker() {
                 let _ = broker.withdraw_resource(scope, extension_id, &uri).await;
             }
-            return Err(ServiceError::StaleGeneration {
-                expected,
-                actual: generation,
-            });
+            return Err(err);
         }
         Ok(())
     }

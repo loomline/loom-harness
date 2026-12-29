@@ -77,7 +77,7 @@ struct ScopeState {
     active_scope: Option<AbiExecutionScope>,
     call_scopes: HashMap<String, (u64, AbiExecutionScope)>,
     call_cancels: HashMap<String, (u64, CancellationToken)>,
-    tool_call_depths: HashMap<String, (u64, usize)>,
+    tool_call_depths: HashMap<String, (u64, String, String, usize)>,
     recent_notify_scopes: HashMap<String, AbiExecutionScope>,
     recent_notify_cancels: HashMap<String, CancellationToken>,
     recent_notify_order: VecDeque<String>,
@@ -159,7 +159,7 @@ impl Drop for ScopeGuard {
         if scopes
             .tool_call_depths
             .get(&self.call_id)
-            .is_some_and(|(token, _)| *token == self.token)
+            .is_some_and(|(token, _, _, _)| *token == self.token)
         {
             scopes.tool_call_depths.remove(&self.call_id);
         }
@@ -460,6 +460,7 @@ impl RpcAsyncTransport {
     pub(crate) fn enter_tool_call_scope(
         &self,
         call_id: &str,
+        host_call_id: &str,
         scope: &AbiExecutionScope,
         nested_depth: usize,
     ) -> ScopeGuard {
@@ -469,9 +470,15 @@ impl RpcAsyncTransport {
         scopes
             .call_scopes
             .insert(call_id.to_string(), (token, scope.clone()));
-        scopes
-            .tool_call_depths
-            .insert(call_id.to_string(), (token, nested_depth));
+        scopes.tool_call_depths.insert(
+            call_id.to_string(),
+            (
+                token,
+                host_call_id.to_string(),
+                scope.session_id.clone(),
+                nested_depth,
+            ),
+        );
         ScopeGuard {
             inner: Arc::clone(&self.inner),
             call_id: call_id.to_string(),
@@ -644,21 +651,21 @@ impl TransportInner {
     pub(super) fn resolve_nested_tool_caller(&self, call_id: Option<&str>) -> Option<String> {
         let scopes = self.lock_scopes();
         if let Some(id) = call_id
-            && scopes.tool_call_depths.contains_key(id)
+            && let Some((_, host_id, session_id, _)) = scopes.tool_call_depths.get(id)
         {
-            let prefix = format!("{id}:");
+            let prefix = format!("{host_id}:");
             return scopes
                 .tool_call_depths
-                .iter()
-                .filter(|(k, _)| *k == id || k.starts_with(&prefix))
-                .max_by_key(|(_, (_, depth))| *depth)
-                .map(|(k, _)| k.clone());
+                .values()
+                .filter(|(_, h, s, _)| s == session_id && (h == host_id || h.starts_with(&prefix)))
+                .max_by_key(|(_, _, _, depth)| *depth)
+                .map(|(_, h, _, _)| h.clone());
         }
         scopes
             .tool_call_depths
-            .iter()
-            .max_by_key(|(_, (_, depth))| *depth)
-            .map(|(id, _)| id.clone())
+            .values()
+            .max_by_key(|(_, _, _, depth)| *depth)
+            .map(|(_, h, _, _)| h.clone())
     }
 
     pub(super) async fn send_value(&self, value: &Value) -> Result<(), LoomError> {

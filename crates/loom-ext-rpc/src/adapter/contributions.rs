@@ -95,14 +95,11 @@ impl RpcAbiTool {
     }
 
     fn call_id(&self, provided: &str) -> String {
+        let seq = self.transport.next_call_id();
         if provided.trim().is_empty() {
-            format!(
-                "rpc-abi-tool-{}-{}",
-                self.name,
-                self.transport.next_call_id()
-            )
+            format!("rpc-abi-tool-{}-{seq}", self.name)
         } else {
-            provided.to_string()
+            format!("{provided}-{seq}")
         }
     }
 }
@@ -159,20 +156,25 @@ impl Tool for RpcAbiTool {
 
     async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
         let call_id = self.call_id(&ctx.call_id);
+        let host_call_id = if ctx.call_id.trim().is_empty() {
+            call_id.as_str()
+        } else {
+            ctx.call_id.as_str()
+        };
         let argument_digest = loom_core::canonical_arguments_digest(&args);
         let operation_id = ctx
             .execution
             .operation_id
             .clone()
-            .unwrap_or_else(|| call_id.clone());
+            .unwrap_or_else(|| host_call_id.to_string());
         let attempt = ctx.attempt;
         let scope = self
             .bound_scope
             .clone()
             .unwrap_or_else(|| self.transport.current_scope());
-        let _scope_guard = self
-            .transport
-            .enter_tool_call_scope(&call_id, &scope, ctx.nested_depth);
+        let _scope_guard =
+            self.transport
+                .enter_tool_call_scope(&call_id, host_call_id, &scope, ctx.nested_depth);
         let progress_guard = ctx.updates.as_ref().map(|sender| {
             self.transport
                 .register_progress(call_id.clone(), sender.clone())
@@ -222,7 +224,7 @@ impl Tool for RpcAbiTool {
                     if let Some(suspend_val) = result.suspend.as_ref().filter(|v| !v.is_null()) {
                         let req = match loom_ext::abi::parse_tool_suspend_payload(
                             suspend_val,
-                            &call_id,
+                            host_call_id,
                             &self.name,
                             &operation_id,
                             attempt,

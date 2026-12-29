@@ -49,7 +49,7 @@ async fn cancellation_returns_promptly_sends_cancel_and_stays_usable() {
     let cancels: Vec<String> =
         serde_json::from_str(&run_command(generation.as_ref(), "cancels", "").await).unwrap();
     assert!(
-        cancels.contains(&"cancel-1".to_string()),
+        cancels.iter().any(|id| id.starts_with("cancel-1-")),
         "child did not receive $/cancel: {cancels:?}"
     );
 

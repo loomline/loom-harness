@@ -588,7 +588,7 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     assert!(
         cancels_json
             .iter()
-            .any(|id| id == "c-sleep_hook-before-tool"),
+            .any(|id| id.starts_with("c-sleep_hook-before-tool-")),
         "expected hook cancel in {cancels_json:?}"
     );
     assert!(

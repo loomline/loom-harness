@@ -188,7 +188,11 @@ impl Hook for RpcAbiHook {
             )
             .with_phase(ErrorPhase::Hook)
         })?;
-        let hook_call_id = format!("{}-before-tool", call.call_id);
+        let hook_call_id = format!(
+            "{}-before-tool-{}",
+            call.call_id,
+            self.transport.next_call_id()
+        );
         let value = self
             .call_hook(
                 "before_tool_call",
@@ -268,7 +272,11 @@ impl Hook for RpcAbiHook {
             )
             .with_phase(ErrorPhase::Hook)
         })?;
-        let hook_call_id = format!("{}-after-tool", call.call_id);
+        let hook_call_id = format!(
+            "{}-after-tool-{}",
+            call.call_id,
+            self.transport.next_call_id()
+        );
         let value = self
             .call_hook(
                 "after_tool_call",

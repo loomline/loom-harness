@@ -615,3 +615,193 @@ async fn bus_deliver_retains_notification_scope_when_active_scope_differs() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn concurrent_dual_session_tool_and_hook_calls_with_same_provider_call_id_stay_isolated() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DualBlockRouter {
+        entered: AtomicUsize,
+        both_entered: Arc<Notify>,
+        release: Arc<Notify>,
+        seen_sessions: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl HostServiceRouter for DualBlockRouter {
+        async fn invoke(&self, call: ServiceCall) -> Result<Value, ServiceError> {
+            if call.service == "custom" && call.method == "block" {
+                self.seen_sessions
+                    .lock()
+                    .unwrap()
+                    .push(call.scope.session_id.clone());
+                if self.entered.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
+                    self.both_entered.notify_waiters();
+                }
+                tokio::select! {
+                    _ = self.release.notified() => Ok(json!({ "session": call.scope.session_id })),
+                    _ = call.cancel.cancelled() => Err(ServiceError::Cancelled),
+                }
+            } else {
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        fn supports_service(&self, _service: &str) -> bool {
+            true
+        }
+
+        fn service_names(&self) -> Vec<String> {
+            vec!["custom".to_string()]
+        }
+    }
+
+    let both_entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let router = Arc::new(DualBlockRouter {
+        entered: AtomicUsize::new(0),
+        both_entered: Arc::clone(&both_entered),
+        release: Arc::clone(&release),
+        seen_sessions: Mutex::new(Vec::new()),
+    });
+    let host_caps: BTreeSet<String> = CAPS.iter().map(|s| (*s).to_string()).collect();
+    let generation = RpcRuntimeAdapter::new()
+        .load_generation_with_scope(
+            11,
+            &[hardening_spec()],
+            &host_caps,
+            Arc::clone(&router) as Arc<dyn HostServiceRouter>,
+            &AbiExecutionScope::root("sess-init"),
+        )
+        .await
+        .unwrap();
+
+    // 1. Concurrent dual-session RpcAbiTool calls with identical provider call_id.
+    let contrib_a = generation.scoped_contributions(AbiExecutionScope::root("sess-tool-a"));
+    let contrib_b = generation.scoped_contributions(AbiExecutionScope::root("sess-tool-b"));
+    let tool_a = contrib_a
+        .tools()
+        .find(|t| t.tool.name() == "invoke_blocking")
+        .unwrap()
+        .tool
+        .clone();
+    let tool_b = contrib_b
+        .tools()
+        .find(|t| t.tool.name() == "invoke_blocking")
+        .unwrap()
+        .tool
+        .clone();
+
+    let ctx_a =
+        loom_core::ToolContext::new("call_shared_1", "invoke_blocking", CancellationToken::new());
+    let ctx_b =
+        loom_core::ToolContext::new("call_shared_1", "invoke_blocking", CancellationToken::new());
+
+    let ta = tokio::spawn(async move { tool_a.execute(json!({}), ctx_a).await });
+    let tb = tokio::spawn(async move { tool_b.execute(json!({}), ctx_b).await });
+
+    tokio::time::timeout(Duration::from_secs(3), both_entered.notified())
+        .await
+        .expect("both tool calls should enter block");
+    release.notify_waiters();
+
+    let res_a = tokio::time::timeout(Duration::from_secs(3), ta)
+        .await
+        .unwrap()
+        .unwrap();
+    let res_b = tokio::time::timeout(Duration::from_secs(3), tb)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!res_a.is_error && !res_b.is_error);
+    let mut tool_sessions = router.seen_sessions.lock().unwrap().clone();
+    tool_sessions.sort();
+    assert_eq!(
+        tool_sessions,
+        vec!["sess-tool-a".to_string(), "sess-tool-b".to_string()]
+    );
+
+    // 2. Concurrent dual-session RpcAbiHook before_tool_call with identical provider call_id.
+    router.entered.store(0, Ordering::SeqCst);
+    router.seen_sessions.lock().unwrap().clear();
+    let hook_a = generation
+        .scoped_contributions(AbiExecutionScope::root("sess-hook-a"))
+        .hooks()
+        .next()
+        .unwrap()
+        .hook
+        .clone();
+    let hook_b = generation
+        .scoped_contributions(AbiExecutionScope::root("sess-hook-b"))
+        .hooks()
+        .next()
+        .unwrap()
+        .hook
+        .clone();
+
+    let make_payload = || ToolCallPayload {
+        call_id: "call_shared_1".to_string(),
+        tool_name: "hook_blocking".to_string(),
+        arguments: json!({}),
+        cancel: CancellationToken::new(),
+        spec: ToolSpec {
+            name: "hook_blocking".to_string(),
+            description: "test".to_string(),
+            parameters: json!({ "type": "object" }),
+            timeout: None,
+            execution_mode: ExecutionMode::Parallel,
+            result_compactability: loom_core::ResultCompactability::Default,
+            exposure: ToolExposure::Direct,
+            namespace: None,
+            default_active: true,
+            annotations: ToolAnnotations::default(),
+        },
+        origin: None,
+        namespace: None,
+        exposure: ToolExposure::Direct,
+        annotations: ToolAnnotations::default(),
+        read_only: false,
+    };
+
+    let ha = tokio::spawn(async move {
+        let mut payload = make_payload();
+        hook_a.before_tool_call(&mut payload).await
+    });
+    let hb = tokio::spawn(async move {
+        let mut payload = make_payload();
+        hook_b.before_tool_call(&mut payload).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), both_entered.notified())
+        .await
+        .expect("both hook calls should enter block");
+    release.notify_waiters();
+
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), ha)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        ToolGate::Allow
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), hb)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        ToolGate::Allow
+    ));
+    let mut hook_sessions = router.seen_sessions.lock().unwrap().clone();
+    hook_sessions.sort();
+    assert_eq!(
+        hook_sessions,
+        vec!["sess-hook-a".to_string(), "sess-hook-b".to_string()]
+    );
+
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
+}

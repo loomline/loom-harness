@@ -90,7 +90,7 @@ pub(super) fn handle_tool_call(shared: &Arc<V2Shared>, id: &Value, params: &Valu
     true
 }
 
-pub(super) fn handle_hook_call(shared: &V2Shared, id: &Value, params: &Value) -> bool {
+pub(super) fn handle_hook_call(shared: &Arc<V2Shared>, id: &Value, params: &Value) -> bool {
     let hook = params.get("hook").and_then(Value::as_str).unwrap_or("");
     if hook != "before_tool_call" {
         return false;
@@ -100,6 +100,29 @@ pub(super) fn handle_hook_call(shared: &V2Shared, id: &Value, params: &Value) ->
         .and_then(|p| p.get("tool_name"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    if tool_name == "hook_blocking" {
+        let call_id = params.get("call_id").cloned().unwrap_or(Value::Null);
+        let lease = params.get("call_lease").cloned();
+        let shared_clone = Arc::clone(shared);
+        let id = id.clone();
+        thread::spawn(move || {
+            let res = shared_clone.invoke_host(
+                "service/invoke",
+                json!({
+                    "service": "custom",
+                    "method": "block",
+                    "params": {},
+                    "call_id": call_id,
+                    "call_lease": lease,
+                }),
+            );
+            match res {
+                Ok(_) => shared_clone.respond_result(&id, json!({ "decision": "continue" })),
+                Err(err) => shared_clone.respond_error(&id, -32001, &err),
+            }
+        });
+        return true;
+    }
     if tool_name != "rename_only_target" {
         return false;
     }

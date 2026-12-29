@@ -279,3 +279,328 @@ async fn declare_resource_rejects_and_withdraws_when_generation_commits_mid_flig
         vec!["ui://ext-a/panel".to_string()]
     );
 }
+
+#[tokio::test]
+async fn declare_resource_stale_rollback_preserves_newer_generation_live_resource() {
+    struct GatedFirstBroker {
+        first_entered: Arc<Notify>,
+        allow_first_finish: Arc<Notify>,
+        first_seen: AtomicBool,
+        withdrawn: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl UiBrokerBackend for GatedFirstBroker {
+        async fn show(
+            &self,
+            _scope: &AbiExecutionScope,
+            extension_id: &str,
+            request: ExtensionUiRequest,
+            _cancel: CancellationToken,
+        ) -> Result<ExtensionUiHandle, ServiceError> {
+            Ok(ExtensionUiHandle {
+                request_id: "req-1".to_string(),
+                extension: extension_id.to_string(),
+                generation: request.generation,
+            })
+        }
+        async fn update(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            _handle: &ExtensionUiHandle,
+            _document: UiDocument,
+        ) -> Result<(), ServiceError> {
+            Ok(())
+        }
+        async fn close(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            _handle: &ExtensionUiHandle,
+            _reason: Option<String>,
+        ) -> Result<(), ServiceError> {
+            Ok(())
+        }
+        async fn wait(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            _handle: &ExtensionUiHandle,
+            _cancel: CancellationToken,
+        ) -> Result<ExtensionUiResponse, ServiceError> {
+            Ok(ExtensionUiResponse {
+                action: loom_ui_contract::ExtensionUiAction::Submitted,
+                action_id: None,
+                values: Default::default(),
+            })
+        }
+        async fn declare_resource(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            _declaration: UiResourceDeclaration,
+        ) -> Result<(), ServiceError> {
+            if !self.first_seen.swap(true, Ordering::SeqCst) {
+                self.first_entered.notify_one();
+                self.allow_first_finish.notified().await;
+            }
+            Ok(())
+        }
+        async fn withdraw_resource(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            uri: &str,
+        ) -> Result<(), ServiceError> {
+            self.withdrawn.lock().unwrap().push(uri.to_string());
+            Ok(())
+        }
+    }
+
+    let broker = Arc::new(GatedFirstBroker {
+        first_entered: Arc::new(Notify::new()),
+        allow_first_finish: Arc::new(Notify::new()),
+        first_seen: AtomicBool::new(false),
+        withdrawn: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let ui = Arc::new(ScopedUiService::new());
+    ui.set_broker(Arc::clone(&broker) as Arc<dyn UiBrokerBackend>);
+    ui.commit_generation(1);
+
+    let gen1_task = tokio::spawn({
+        let ui = Arc::clone(&ui);
+        async move {
+            loom_ext::abi::ServiceHandler::invoke(
+                ui.as_ref(),
+                ServiceCall::new(
+                    "ext-a",
+                    1,
+                    AbiExecutionScope::root("s1"),
+                    CancellationToken::new(),
+                    SERVICE_UI,
+                    "declare_resource",
+                    json!({
+                        "uri": "ui://ext-a/panel",
+                        "extension": "ext-a",
+                        "fallback_text": "gen1",
+                    }),
+                ),
+            )
+            .await
+        }
+    });
+
+    broker.first_entered.notified().await;
+    // Commit generation 2 and declare the same URI under generation 2 before gen 1 resumes.
+    ui.commit_generation(2);
+    loom_ext::abi::ServiceHandler::invoke(
+        ui.as_ref(),
+        ServiceCall::new(
+            "ext-a",
+            2,
+            AbiExecutionScope::root("s1"),
+            CancellationToken::new(),
+            SERVICE_UI,
+            "declare_resource",
+            json!({
+                "uri": "ui://ext-a/panel",
+                "extension": "ext-a",
+                "fallback_text": "gen2",
+            }),
+        ),
+    )
+    .await
+    .expect("gen 2 declare should succeed");
+
+    broker.allow_first_finish.notify_one();
+    let err = gen1_task.await.unwrap().unwrap_err();
+    assert!(matches!(
+        err,
+        ServiceError::StaleGeneration {
+            expected: 2,
+            actual: 1
+        }
+    ));
+    // Gen 1's rollback must NOT withdraw Gen 2's live resource from the broker.
+    assert!(
+        broker.withdrawn.lock().unwrap().is_empty(),
+        "stale rollback withdrew gen 2 resource: {:?}",
+        broker.withdrawn.lock().unwrap()
+    );
+    let live = ui.resources_for_session("s1");
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].fallback_text, "gen2");
+}
+
+#[tokio::test]
+async fn declare_resource_post_await_validation_failure_withdraws_from_broker() {
+    struct GatedOverflowBroker {
+        gate_uri: String,
+        entered: Arc<Notify>,
+        allow_finish: Arc<Notify>,
+        withdrawn: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl UiBrokerBackend for GatedOverflowBroker {
+        async fn show(
+            &self,
+            _scope: &AbiExecutionScope,
+            extension_id: &str,
+            request: ExtensionUiRequest,
+            _cancel: CancellationToken,
+        ) -> Result<ExtensionUiHandle, ServiceError> {
+            Ok(ExtensionUiHandle {
+                request_id: "req-1".to_string(),
+                extension: extension_id.to_string(),
+                generation: request.generation,
+            })
+        }
+        async fn update(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            _handle: &ExtensionUiHandle,
+            _document: UiDocument,
+        ) -> Result<(), ServiceError> {
+            Ok(())
+        }
+        async fn close(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            _handle: &ExtensionUiHandle,
+            _reason: Option<String>,
+        ) -> Result<(), ServiceError> {
+            Ok(())
+        }
+        async fn wait(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            _handle: &ExtensionUiHandle,
+            _cancel: CancellationToken,
+        ) -> Result<ExtensionUiResponse, ServiceError> {
+            Ok(ExtensionUiResponse {
+                action: loom_ui_contract::ExtensionUiAction::Submitted,
+                action_id: None,
+                values: Default::default(),
+            })
+        }
+        async fn declare_resource(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            declaration: UiResourceDeclaration,
+        ) -> Result<(), ServiceError> {
+            if declaration.uri == self.gate_uri {
+                self.entered.notify_one();
+                self.allow_finish.notified().await;
+            }
+            Ok(())
+        }
+        async fn withdraw_resource(
+            &self,
+            _scope: &AbiExecutionScope,
+            _extension_id: &str,
+            uri: &str,
+        ) -> Result<(), ServiceError> {
+            self.withdrawn.lock().unwrap().push(uri.to_string());
+            Ok(())
+        }
+    }
+
+    let broker = Arc::new(GatedOverflowBroker {
+        gate_uri: "ui://ext-a/overflow".to_string(),
+        entered: Arc::new(Notify::new()),
+        allow_finish: Arc::new(Notify::new()),
+        withdrawn: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let ui = Arc::new(ScopedUiService::new());
+    ui.set_broker(Arc::clone(&broker) as Arc<dyn UiBrokerBackend>);
+    ui.commit_generation(1);
+
+    // Fill up to MAX_UI_RESOURCES - 1.
+    for idx in 0..(loom_ui_contract::MAX_UI_RESOURCES - 1) {
+        loom_ext::abi::ServiceHandler::invoke(
+            ui.as_ref(),
+            ServiceCall::new(
+                "ext-a",
+                1,
+                AbiExecutionScope::root("s1"),
+                CancellationToken::new(),
+                SERVICE_UI,
+                "declare_resource",
+                json!({
+                    "uri": format!("ui://ext-a/r{idx}"),
+                    "extension": "ext-a",
+                    "fallback_text": "ok",
+                }),
+            ),
+        )
+        .await
+        .expect("pre-fill declare should succeed");
+    }
+
+    // Start gated declare that passes pre-check at MAX_UI_RESOURCES - 1.
+    let overflow_task = tokio::spawn({
+        let ui = Arc::clone(&ui);
+        async move {
+            loom_ext::abi::ServiceHandler::invoke(
+                ui.as_ref(),
+                ServiceCall::new(
+                    "ext-a",
+                    1,
+                    AbiExecutionScope::root("s1"),
+                    CancellationToken::new(),
+                    SERVICE_UI,
+                    "declare_resource",
+                    json!({
+                        "uri": "ui://ext-a/overflow",
+                        "extension": "ext-a",
+                        "fallback_text": "overflow",
+                    }),
+                ),
+            )
+            .await
+        }
+    });
+
+    broker.entered.notified().await;
+    // Fill the final slot before overflow_task resumes.
+    loom_ext::abi::ServiceHandler::invoke(
+        ui.as_ref(),
+        ServiceCall::new(
+            "ext-a",
+            1,
+            AbiExecutionScope::root("s1"),
+            CancellationToken::new(),
+            SERVICE_UI,
+            "declare_resource",
+            json!({
+                "uri": "ui://ext-a/last",
+                "extension": "ext-a",
+                "fallback_text": "last",
+            }),
+        ),
+    )
+    .await
+    .expect("final slot declare should succeed");
+
+    broker.allow_finish.notify_one();
+    let err = overflow_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, ServiceError::InvalidParams(_)),
+        "expected InvalidParams on overflow, got {err:?}"
+    );
+    assert_eq!(
+        *broker.withdrawn.lock().unwrap(),
+        vec!["ui://ext-a/overflow".to_string()],
+        "post-await validation failure must withdraw leaked resource from broker"
+    );
+    assert_eq!(
+        ui.resources_for_session("s1").len(),
+        loom_ui_contract::MAX_UI_RESOURCES
+    );
+}
