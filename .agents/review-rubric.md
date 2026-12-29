@@ -69,21 +69,31 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
   `PartitionedRuntimeAdapter`. In `loom-runtime/src/tools.rs::overlay_tools`,
   apply `ToolOrigin::Builtin` entries before non-`Builtin` entries so user
   extensions always override built-in extensions regardless of adapter order.
-- **3-runtime parity, host-owned suspend IDs & RPC scope policy `[hits: 2]`**:
+- **3-runtime parity, handle/transport isolation & Lua sandbox `[hits: 3]`**:
   `StaticRustAdapter`, `LuaRuntimeAdapter`, and `RpcRuntimeAdapter` must agree
-  on `RuntimeSupportMatrix` load-time rejection, data-plane capabilities, and
-  conformance behavior. On persistent tool suspension, always derive
-  `interaction_id` on the host (never trust plugin-supplied IDs) and fail closed
-  on canonical argument-digest verification. `invoke_extension_rpc`
-  (`ext/<id>/<method>`) must enforce `ScopePolicyResolver` alongside generation
-  and capability checks.
+  on `RuntimeSupportMatrix`, `set_generation_leases`, and conformance. Enforce
+  `(session_id, extension, generation)` ownership on `ExtensionUiHandle` across
+  `ui_handler`/`ui_bridge`/`ExtensionUiShared`, overwrite client `session_id` on
+  `ui://` RPCs, and scope `ScopedJobService` by `(session, ext, job_id)`. On
+  `RpcAsyncTransport`, mint unique wire `call_id`s from transport `next_id` while
+  keeping deterministic `host_call_id` for suspend/nested-tool tracking (with
+  `session_id`-filtered fallback) and bounded notify scope retention. Keep Lua
+  sandboxed (no `io`/`debug`/`string.dump`/`package.searchpath`/`searchers[2]`,
+  text-only `load`, 64 MiB limit), re-check `shutdown` after publishing
+  `ActiveCancelSlotGuard`, and buffer non-reentrant commands in `router_pump`.
 
 ## App-Server Prompt Tracking, TUI Hygiene & Plan Decoupling
 
 - **Cancellation `Drop` guard & reconnect parity on `ExtensionUiShared` `[hits: 3]`**:
   Pair `pending_ui_prompt_count` with an RAII `Drop` guard, update `PendingUi::params.document` in `ExtensionUiShared::update`, and seed `Snapshot::pending_extension_ui` across all four TUI snapshot paths (`from_snapshot_with_renderers`, `apply_opened`, `apply_resync`, `apply_reloaded`) while propagating returned `Effect`s.
-- **App-server lock order, pruned subscribers & journal shutdown `[hits: 1]`**:
-  Never acquire `ownership.owners` while holding `runtime.shared.state` (`try_load`/`try_subscribe` use `ensure_subscribed_for_runtime`); check `ownership.has_other_subscribers` in `unsubscribe` so pruned slow subscribers cannot tear down healthy shared sessions; fall back to snapshot-only in `try_subscribe` when `1 + replay_params.len() > outbound.capacity()`; send `JournalCommand::Shutdown` before dropping `tx` in `JournalFile::close` so stray sender clones cannot deadlock `blocking_recv`.
+- **App-server lock order, timers, `command_cancel` & journal shutdown `[hits: 2]`**:
+  Never acquire `ownership.owners` while holding `runtime.shared.state`; check
+  `ownership.has_other_subscribers` (filtering closed/cancelled) in `unsubscribe`
+  and use `close_session_direct` to avoid cross-runtime close leaks; tag
+  `SessionTimers` with `TimerKind::{Grace, Idle}` so idle refresh never overwrites
+  `GracePeriod`; clear `command_cancel` via identity-checked RAII guard, defer
+  idle reclaim while set, and cancel it in `teardown_runtimes` / `session_delete`;
+  send `JournalCommand::Shutdown` before dropping `tx` in `JournalFile::close`.
 - **TUI hygiene, inline commit & lazy-render invariants `[hits: 2]`**:
   Block unmodified printable chars from plugin `KeybindingHint` entries and use `resolve_without_extension_hints` in search/Vim insert; advance whitespace via `char_indices()` + `ch.len_utf8()`. Gate `PasteBurst` out of pager/select modes and hold single-line trailing `Enter` for submit; clear expired `InlineReflowState.due` while streaming to avoid busy-spin; never coalesce/pop cells below `Transcript.committed_cell_count`; hydrate offscreen cells (`ensure_cell_range`) before copy/select and adjust `top_delta` on lazy height changes; enforce `read_only` before input-prefix dispatch and `0o700`/`0o600` + `O_NOFOLLOW` + `Read::take` on clipboard/history files.
 - **App-server steer/snapshot/reload parity `[hits: 1]`**:
@@ -132,66 +142,17 @@ adversarial reviews. Load alongside `AGENTS.md` and relevant playbooks in
 
 ## Artifacts, Skill Cache & Security Erasure
 
-- **`OutputBudgetMiddleware` fail-safe `[hits: 1]`**:
-  On serialization or `BlobStore::put` error, `apply_output_budget` must return
-  the full untruncated content intact (across `None`, object, and non-object
-  `structured_output` plus mixed blocks) and attach `output_budget_spill_error`.
-- **Deferred `SkillLoadCache` commit & shutdown clear `[hits: 1]`**:
-  `SkillTool` defers `cache.record` via `Context::on_result_delivered`;
-  `PostDeliveryCallbacks::run` must fire ONLY in `tool_batch.rs` / `agent/mod.rs`
-  after `commit_outcome` succeeds and right at `ToolExecutionEnd` delivery (never
-  inside `execute_tool_call_inner`), and `RuntimeSession::shutdown` must clear
-  `skill_load_cache` even when injected/shared.
-- **Tier 4 Security Erasure atomicity & parity `[hits: 1]`**:
-  `RuntimeSession::erase_for_security` must check `is_session_idle()` and run
-  `store.preflight_erasure(...)` BEFORE deleting blobs, audit partial multi-blob
-  failures, and clear `skill_load_cache` + `reset_context_epoch(SecurityErasure)`
-  BEFORE `restore_activation_from_store_and_rebuild()`. `loom-session/src/erasure.rs`
-  must scrub companion `OperationOutcome`/`PendingInteraction`/`SuspensionRecord`
-  for both `ToolCall` and `ToolResult` IDs and redact state-machine variants in
-  place. Audit every `impl BlobStore` (`erase` + Unix dir `sync_all`) and
-  `impl SessionStore` (`preflight_erasure` + `erase_entries`) wrapper.
+- **`OutputBudgetMiddleware` fail-safe `[hits: 1]`**: On serialization or `BlobStore::put` error, return full untruncated content intact (across `None`, object, non-object `structured_output`, mixed blocks) and attach `output_budget_spill_error`.
+- **Deferred `SkillLoadCache` commit & shutdown clear `[hits: 1]`**: `SkillTool` defers `cache.record` via `Context::on_result_delivered`; `PostDeliveryCallbacks::run` fires ONLY in `tool_batch.rs`/`agent/mod.rs` after `commit_outcome` right at `ToolExecutionEnd`, and `RuntimeSession::shutdown` clears `skill_load_cache` even when shared.
+- **Tier 4 Security Erasure atomicity & parity `[hits: 1]`**: `erase_for_security` checks `is_session_idle()` and `store.preflight_erasure(...)` BEFORE deleting blobs, audits partial failures, and clears `skill_load_cache` + `reset_context_epoch(SecurityErasure)` BEFORE `restore_activation_from_store_and_rebuild()`. `erasure.rs` scrubs companion `OperationOutcome`/`PendingInteraction`/`SuspensionRecord` for `ToolCall`+`ToolResult` IDs and redacts in place; audit every `BlobStore` (`erase` + Unix dir `sync_all`) and `SessionStore` wrapper.
 
 ## S3 Budget, Provenance & Context Files
 
-- **S3 metadata alignment & transactional budgeting (`s3_budget.rs`, `s3_compress.rs`) `[hits: 1]`**:
-  Keep `ephemeral_tail` and `ephemeral_tail_meta` aligned via
-  `normalize_ephemeral_tail_with_meta` (including when disabled and at
-  `start_model_stream`). Probe compression/truncation on clones, short-circuit
-  when actual tokens already fit, split binary search (`false` -> `lo = mid + 1`,
-  over-budget -> `hi = mid - 1`), drop one lowest-priority item per Step-5
-  iteration when `fair_share < envelope_tokens`, and set `was_trimmed` only
-  when `probe != original`.
-- **S2/S3 provenance completeness & `context_files.rs` `openat` safety `[hits: 1]`**:
-  Preserve per-`ToolResult` provenance in `normalize_request_messages`, fold
-  `ContentBlock::Hint` and recurse nested `ToolResult` inside `DefaultProvenanceFormatter`,
-  record only `after - before` formatted S2 block digests, and format partial
-  mixes per block (`format_unformatted_s2_message`). In `context_files.rs`,
-  traverse every relative directory via `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
-  with bounded `Read::take(cap + 1)`.
-- **Projector commit, epoch anchors & `ContextBudget` validation `[hits: 2]`**:
-  In `ProjectionCommitMiddleware`, take fresh `staged_projection` before
-  `retry_attempt > 0` fallback, commit `ProjectionLedger` and emit `ContextReport`
-  once on provider acceptance (setting `notified = true` before observer calls),
-  defer S0 comparison to commit in staged mode, preserve `frozen_overrides` on
-  post-projector S0 bumps, and call `discard_staged()` / `clear_epoch_anchor()` /
-  `reset_for_session_switch()` across turn end, compaction, model switch (incl.
-  `SessionModelSwitchHandle`), `reset_to_new_session` (+ `model_switch_slot.take`),
-  and `switch_session` (which must also reset `self.toolkit`/`activated_tools`
-  and load target persisted activation when `session_id != old_id`). Enforce
-  `validated_context_budget()` on serde load + every rebuild / `switch_model` /
-  `SessionModelSwitchHandle` / reload path, and wire projector anchor + `max_tokens`
-  into manual `ops.rs::compact_with_options_and_cancel`.
-
-- **Trust normalization, validate-before-persist & live sync `[hits: 1]`**:
-  `ProjectTrustStore` resolves deepest existing ancestor + lexically normalizes `..` before `ancestors()` walks; `/trust` validates/applies live config before writing `trust.json`; `apply_runtime_config` applies MCP trust before one `rebuild_agent()` and appends `ModelChange` last; live trust toggles refresh `SubagentContext.mcp_servers_snapshot`; `/setup` propagates load errors and checks `explicit_api_key_store` so `ChainedApiKeyStore` never misclassifies `credentials.toml` as env vars.
+- **S3 metadata alignment & transactional budgeting (`s3_budget.rs`, `s3_compress.rs`) `[hits: 1]`**: Keep `ephemeral_tail` and `ephemeral_tail_meta` aligned via `normalize_ephemeral_tail_with_meta` (including disabled & `start_model_stream`); probe on clones, short-circuit if actual tokens fit, split binary search (`false` -> `lo = mid + 1`, over-budget -> `hi = mid - 1`), drop one lowest-priority item per Step-5 iteration when `fair_share < envelope_tokens`, and set `was_trimmed` only when `probe != original`.
+- **S2/S3 provenance & `context_files.rs` `openat` safety `[hits: 1]`**: Preserve per-`ToolResult` provenance in `normalize_request_messages`, fold `ContentBlock::Hint` and recurse nested `ToolResult` in `DefaultProvenanceFormatter`, record only `after - before` digests, and format partial mixes per block. Traverse every relative dir via `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` with bounded `Read::take(cap + 1)`.
+- **Projector commit, epoch anchors & `ContextBudget` validation `[hits: 2]`**: In `ProjectionCommitMiddleware`, take fresh `staged_projection` before `retry_attempt > 0` fallback, commit `ProjectionLedger` and emit `ContextReport` once on provider acceptance (`notified = true` before observers), defer S0 comparison to commit in staged mode, preserve `frozen_overrides`, and call `discard_staged()`/`clear_epoch_anchor()`/`reset_for_session_switch()` across turn end, compaction, model switch (incl. `SessionModelSwitchHandle`), `reset_to_new_session` (+ `model_switch_slot.take`), and `switch_session` (resetting `toolkit`/`activated_tools` and loading persisted activation). Enforce `validated_context_budget()` on serde load + every rebuild/switch/reload path, and wire projector anchor + `max_tokens` into manual `compact_with_options_and_cancel`.
+- **Trust normalization, validate-before-persist & live sync `[hits: 1]`**: `ProjectTrustStore` resolves deepest existing ancestor + lexically normalizes `..` before `ancestors()`; `/trust` validates/applies live config before writing `trust.json`; `apply_runtime_config` applies MCP trust before one `rebuild_agent()` and appends `ModelChange` last; live trust toggles refresh `SubagentContext.mcp_servers_snapshot`; `/setup` propagates load errors and checks `explicit_api_key_store`.
 
 ## Feature Gates & Build Hygiene
 
-- **Feature matrix, file-size & test naming `[hits: 2]`**:
-  Verify `loom-runtime` and `loom-embed` compile cleanly across their feature
-  matrix (`--no-default-features`, single optional features, `--all-features`)
-  when adding feature-gated helpers or tests, keep all `.rs` files <= 1000
-  non-comment/non-blank lines (`python3 tools/check_file_size.py`), verify
-  `python3 tools/check_boundaries.py`, and name tests strictly by
-  behavior/invariant (zero phase/slice/version labels).
+- **Feature matrix, lexical roots, file-size & test naming `[hits: 3]`**: Gate every feature-dependent integration test in `Cargo.toml` (`required-features`) and verify `loom-runtime`/`loom-embed` across `--no-default-features`, single features, and `--all-features`. Guard empty normalized `"."`/`"./"` roots in lexical confinement (`lexical_within_root`), keep `.rs` files <= 1000 lines (`check_file_size.py`), verify `check_boundaries.py`, and name tests strictly by behavior/invariant (zero phase/slice/version labels).
