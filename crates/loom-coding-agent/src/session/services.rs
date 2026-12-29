@@ -84,6 +84,12 @@ pub struct SessionOptions {
     /// Allow session creation to fall back to [`loom_runtime::UnconfiguredProvider`]
     /// when provider construction fails due to missing credentials.
     pub allow_unconfigured_provider: bool,
+    /// Optional base tool configuration overriding default local file, shell,
+    /// search backends, workspace confinement, and image limits. When omitted,
+    /// defaults to local backends with image limits derived from `[media]`.
+    pub tools_config: Option<loom_tools::BaseToolsConfig>,
+    /// Optional background task backend overriding [`crate::tasks::ShellTaskBackend`].
+    pub task_backend: Option<Arc<dyn loom_tasks::TaskBackend>>,
 }
 
 impl SessionOptions {
@@ -188,6 +194,20 @@ impl SessionOptions {
         self.allow_unconfigured_provider = allow;
         self
     }
+
+    /// Override base tool configuration (file/shell/search backends, workspace
+    /// confinement, and image limits).
+    pub fn with_tools_config(mut self, config: loom_tools::BaseToolsConfig) -> Self {
+        self.tools_config = Some(config);
+        self
+    }
+
+    /// Override the background task backend used by `TaskRegistry` and
+    /// `BackgroundBashTool`.
+    pub fn with_task_backend(mut self, backend: Arc<dyn loom_tasks::TaskBackend>) -> Self {
+        self.task_backend = Some(backend);
+        self
+    }
 }
 
 /// Resolve the API key store from session options.
@@ -236,6 +256,8 @@ pub struct SessionServices {
     explicit_resource_loader: bool,
     explicit_api_key_store: bool,
     bundled_goal: bool,
+    tools_config: Option<loom_tools::BaseToolsConfig>,
+    task_backend: Option<Arc<dyn loom_tasks::TaskBackend>>,
 }
 
 impl SessionServices {
@@ -256,6 +278,8 @@ impl SessionServices {
             event_sink,
             extension_host,
             allow_unconfigured_provider,
+            tools_config,
+            task_backend,
         } = options;
         let explicit_config_dir = config_dir.is_some();
         let config_dir = config_dir.unwrap_or_else(|| crate::session_build::config_dir(&workspace));
@@ -314,7 +338,28 @@ impl SessionServices {
             explicit_resource_loader,
             explicit_api_key_store,
             bundled_goal,
+            tools_config,
+            task_backend,
         }
+    }
+
+    /// Host-supplied base tool configuration override, if any.
+    pub fn tools_config(&self) -> Option<&loom_tools::BaseToolsConfig> {
+        self.tools_config.as_ref()
+    }
+
+    /// Effective shell backend for base tools, `BackgroundBashTool`, and
+    /// `/shell` / `/shell-local` commands.
+    pub fn shell_backend(&self) -> Arc<dyn loom_tools::ShellBackend> {
+        self.tools_config
+            .as_ref()
+            .and_then(|config| config.shell_backend.clone())
+            .unwrap_or_else(|| Arc::new(loom_tools::LocalShellBackend::new()))
+    }
+
+    /// Host-supplied background task backend override, if any.
+    pub fn task_backend(&self) -> Option<Arc<dyn loom_tasks::TaskBackend>> {
+        self.task_backend.clone()
     }
 
     /// Resolved extension host specification, or `None` when extensions are

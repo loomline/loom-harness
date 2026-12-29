@@ -115,6 +115,16 @@ impl CodingHostOptions {
         self.mcp_paths = Some(McpConfigPaths { user, project });
         self
     }
+
+    pub fn with_tools_config(mut self, config: loom_tools::BaseToolsConfig) -> Self {
+        self.session.tools_config = Some(config);
+        self
+    }
+
+    pub fn with_task_backend(mut self, backend: Arc<dyn loom_tasks::TaskBackend>) -> Self {
+        self.session.task_backend = Some(backend);
+        self
+    }
 }
 
 struct ResumeSpec {
@@ -427,7 +437,9 @@ fn prepare_coding_host(
         let plan_for_ext = plan.clone();
         let task_notifications = loom_tasks::TaskNotifications::new(Arc::clone(&pinned_store));
         task_notifications.set_owner(session_id.clone());
-        let task_backend = Arc::new(crate::tasks::ShellTaskBackend::new(workspace.clone()));
+        let task_backend: Arc<dyn loom_tasks::TaskBackend> = services
+            .task_backend()
+            .unwrap_or_else(|| Arc::new(crate::tasks::ShellTaskBackend::new(workspace.clone())));
         let task_registry = Arc::new(
             loom_tasks::TaskRegistry::new(task_backend).with_notifications(task_notifications),
         );

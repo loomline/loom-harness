@@ -59,10 +59,19 @@ pub fn base_builtin_tools_with_image_config(
     root: impl Into<PathBuf>,
     image_config: ImageProcessingConfig,
 ) -> Vec<Arc<dyn Tool>> {
-    loom_tools::base_tools(
+    base_builtin_tools_with_config(
         root,
         loom_tools::BaseToolsConfig::new().with_image_config(image_config),
     )
+}
+
+/// Like [`base_builtin_tools`], configuring full [`loom_tools::BaseToolsConfig`]
+/// (file/shell/search backends, workspace confinement, and image limits).
+pub fn base_builtin_tools_with_config(
+    root: impl Into<PathBuf>,
+    config: loom_tools::BaseToolsConfig,
+) -> Vec<Arc<dyn Tool>> {
+    loom_tools::base_tools(root, config)
 }
 
 /// Build an [`ImageProcessingConfig`] from `[media]` settings.

@@ -13,6 +13,7 @@ use loom_core::{
 use loom_tasks::{
     LaunchAuthorityDescriptor, TaskClocks, TaskRegistry, TaskSpec, TaskState, TaskSummary,
 };
+use loom_tools::shell::{LocalShellBackend, ShellBackend};
 use loom_tools::{BashTool, resolve_path};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -22,6 +23,7 @@ pub use shell_backend::{ShellTaskBackend, ShellTaskPayload, shell_task_payload};
 
 const MIN_YIELD_MS: u64 = 1;
 const MAX_YIELD_MS: u64 = 30_000;
+const MAX_TIMEOUT_SECS: u64 = 2_147_483;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct BackgroundBashArgs {
@@ -32,7 +34,9 @@ struct BackgroundBashArgs {
     )]
     #[serde(default)]
     workdir: Option<String>,
-    #[schemars(description = "Optional timeout in seconds (for foreground execution)")]
+    #[schemars(
+        description = "Optional timeout in seconds (wall-clock limit for foreground or background execution)"
+    )]
     #[serde(default)]
     timeout: Option<u64>,
     #[schemars(description = "When true, run command as a detached background task")]
@@ -63,9 +67,23 @@ impl BackgroundBashTool {
         registry: Arc<TaskRegistry>,
         session_id_slot: Arc<Mutex<String>>,
     ) -> Self {
+        Self::with_shell_backend(
+            root,
+            Arc::new(LocalShellBackend::new()),
+            registry,
+            session_id_slot,
+        )
+    }
+
+    pub fn with_shell_backend(
+        root: impl Into<PathBuf>,
+        shell_backend: Arc<dyn ShellBackend>,
+        registry: Arc<TaskRegistry>,
+        session_id_slot: Arc<Mutex<String>>,
+    ) -> Self {
         let root = root.into();
         Self {
-            foreground: BashTool::new(root.clone()),
+            foreground: BashTool::with_backend(root.clone(), shell_backend),
             root,
             registry,
             session_id_slot,
@@ -83,19 +101,7 @@ impl BackgroundBashTool {
                 "workdir must not be empty",
             ));
         }
-        let resolved = resolve_path(&self.root, raw);
-        let metadata = match std::fs::metadata(&resolved) {
-            Ok(meta) => meta,
-            Err(err) => {
-                return Err(ToolResult::error(format!("invalid workdir `{raw}`: {err}")));
-            }
-        };
-        if !metadata.is_dir() {
-            return Err(ToolResult::error(format!(
-                "invalid workdir `{raw}`: not a directory"
-            )));
-        }
-        Ok(resolved)
+        Ok(resolve_path(&self.root, raw))
     }
 }
 
@@ -146,6 +152,20 @@ impl Tool for BackgroundBashTool {
             }
             return self.foreground.execute(fg, ctx).await;
         }
+        if let Some(timeout) = parsed.timeout {
+            if timeout == 0 {
+                return ToolResult::error_kind(
+                    ErrorKind::InvalidRequest,
+                    "timeout must be greater than 0 seconds",
+                );
+            }
+            if timeout > MAX_TIMEOUT_SECS {
+                return ToolResult::error_kind(
+                    ErrorKind::InvalidRequest,
+                    format!("timeout exceeds maximum of {MAX_TIMEOUT_SECS} seconds"),
+                );
+            }
+        }
         if ctx.is_cancelled() {
             return ToolResult::error("command cancelled");
         }
@@ -177,10 +197,19 @@ impl Tool for BackgroundBashTool {
         )
         .with_origin_call_id(ctx.call_id.clone())
         .with_interactive(interactive);
-        if let Some(yield_ms) = parsed.yield_ms {
-            let clamped = yield_ms.clamp(MIN_YIELD_MS, MAX_YIELD_MS);
+        if parsed.yield_ms.is_some() || parsed.timeout.is_some() {
             let mut clocks: TaskClocks = self.registry.clocks();
-            clocks.spawn_yield_ms = clamped;
+            if let Some(yield_ms) = parsed.yield_ms {
+                clocks.spawn_yield_ms = yield_ms.clamp(MIN_YIELD_MS, MAX_YIELD_MS);
+            }
+            if let Some(timeout_secs) = parsed.timeout {
+                let timeout_ms = timeout_secs.saturating_mul(1000);
+                clocks.max_lifetime_ms = Some(
+                    clocks
+                        .max_lifetime_ms
+                        .map_or(timeout_ms, |limit| limit.min(timeout_ms)),
+                );
+            }
             spec = spec.with_clocks(clocks);
         }
         match self.registry.spawn(spec).await {

@@ -814,6 +814,18 @@ impl RuntimeSession {
         &self.permission_rules
     }
 
+    pub fn permission_broker(&self) -> Option<Arc<dyn PermissionBroker>> {
+        self.permission_broker.clone()
+    }
+
+    pub fn permission_overlay(&self) -> Option<Arc<dyn crate::permission::PermissionOverlay>> {
+        self.hook_config.permission_overlay.clone()
+    }
+
+    pub fn protected_paths(&self) -> &[String] {
+        &self.hook_config.protected_paths
+    }
+
     pub fn thinking_level(&self) -> Option<&str> {
         self.config.thinking.as_deref()
     }

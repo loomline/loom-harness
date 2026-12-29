@@ -309,23 +309,30 @@ fn base_tools(
     let disabled = config.disabled_builtins();
     let task_registry = Arc::clone(state.task_registry());
     let session_id_slot = state.session_id_shared();
-    let mut tools: Vec<Arc<dyn Tool>> = crate::tools::base_builtin_tools_with_image_config(
-        state.workspace().to_path_buf(),
-        crate::tools::image_config_from_media(&config.media),
-    )
-    .into_iter()
-    .map(|tool| {
-        if tool.name() == "bash" {
-            Arc::new(crate::tasks::BackgroundBashTool::new(
-                state.workspace().to_path_buf(),
-                Arc::clone(&task_registry),
-                Arc::clone(&session_id_slot),
-            )) as Arc<dyn Tool>
-        } else {
-            tool
-        }
-    })
-    .collect();
+    let tools_config = state.services().tools_config().cloned().unwrap_or_else(|| {
+        loom_tools::BaseToolsConfig::new()
+            .with_image_config(crate::tools::image_config_from_media(&config.media))
+    });
+    let shell_backend = tools_config
+        .shell_backend
+        .clone()
+        .unwrap_or_else(|| Arc::new(loom_tools::LocalShellBackend::new()));
+    let mut tools: Vec<Arc<dyn Tool>> =
+        crate::tools::base_builtin_tools_with_config(state.workspace().to_path_buf(), tools_config)
+            .into_iter()
+            .map(|tool| {
+                if tool.name() == "bash" {
+                    Arc::new(crate::tasks::BackgroundBashTool::with_shell_backend(
+                        state.workspace().to_path_buf(),
+                        Arc::clone(&shell_backend),
+                        Arc::clone(&task_registry),
+                        Arc::clone(&session_id_slot),
+                    )) as Arc<dyn Tool>
+                } else {
+                    tool
+                }
+            })
+            .collect();
     if !disabled.is_tool(loom_tasks::TASK_OUTPUT_TOOL_NAME) {
         tools.push(Arc::new(
             loom_tasks::TaskOutputTool::new(Arc::clone(&task_registry), "")
