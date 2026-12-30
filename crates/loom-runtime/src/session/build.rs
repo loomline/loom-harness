@@ -310,13 +310,17 @@ impl RuntimeSession {
                     prompt_cache_key,
                     provenance_formatter: self.provenance_formatter(),
                 };
-                let summarizer = self.services.summarizer_with_cache_prefix(
+                let execution =
+                    loom_core::ExecutionRef::new(self.session_id.clone(), "runtime", "session")
+                        .with_branch(Some(self.branch_id.clone()));
+                let summarizer = self.services.summarizer_with_cache_prefix_and_execution(
                     Arc::clone(provider),
                     resolved,
                     self.hook_config.summarizer_budget.clone(),
                     None,
                     Some(self.config.retry.resolved()),
                     Some(cache_prefix),
+                    Some(execution),
                 );
                 let config = self.config.compaction_config(&resolved.info);
                 let max_output_tokens = config.max_output_tokens;

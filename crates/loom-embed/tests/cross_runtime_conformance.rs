@@ -105,7 +105,11 @@ struct ConformanceHook;
 
 #[async_trait]
 impl Hook for ConformanceHook {
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         match call.tool_name.as_str() {
             "typed_allow" => Ok(ToolGate::Allow),
             "conformance_rewrite" => {
@@ -137,6 +141,7 @@ impl Hook for ConformanceHook {
 
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -166,6 +171,7 @@ impl Hook for ConformanceHook {
 
     async fn before_provider_request(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         match request.model.as_str() {
@@ -185,7 +191,11 @@ impl Hook for ConformanceHook {
         }
     }
 
-    async fn claim_input(&self, input: &AgentInput) -> Result<Option<InputClaimed>, LoomError> {
+    async fn claim_input(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        input: &AgentInput,
+    ) -> Result<Option<InputClaimed>, LoomError> {
         let text = match input.content.first() {
             Some(ContentBlock::Text { text }) => text.as_str(),
             _ => "",
@@ -204,6 +214,7 @@ impl Hook for ConformanceHook {
 
     async fn on_turn_end(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         turn: usize,
         _continuation_active: bool,
     ) -> Result<TurnEndAction, LoomError> {
@@ -225,6 +236,7 @@ impl Hook for ConformanceHook {
 
     async fn before_settle(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         continuation_active: bool,
     ) -> Result<Option<TurnEndAction>, LoomError> {
         if continuation_active {
@@ -239,7 +251,11 @@ impl Hook for ConformanceHook {
         }
     }
 
-    async fn compact_before(&self, messages: &[Message]) -> Result<Verdict, LoomError> {
+    async fn compact_before(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        messages: &[Message],
+    ) -> Result<Verdict, LoomError> {
         match first_text(messages).as_str() {
             "deny_compact" => Ok(Verdict::Deny {
                 reason: "compact blocked".to_string(),
@@ -249,7 +265,11 @@ impl Hook for ConformanceHook {
         }
     }
 
-    async fn compact_summary(&self, messages: &[Message]) -> Result<Option<String>, LoomError> {
+    async fn compact_summary(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        messages: &[Message],
+    ) -> Result<Option<String>, LoomError> {
         if first_text(messages) == "skip_summary" {
             Ok(None)
         } else {
@@ -259,6 +279,7 @@ impl Hook for ConformanceHook {
 
     async fn model_select(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         match selection.model.as_str() {
@@ -276,7 +297,11 @@ impl Hook for ConformanceHook {
         }
     }
 
-    async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+    async fn tool_loadout(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        loadout: &mut ToolLoadout,
+    ) -> Result<(), LoomError> {
         if loadout
             .descriptors()
             .first()
@@ -839,8 +864,18 @@ async fn native_lua_and_rpc_conformance_matrix_is_byte_identical() {
         annotations: loom_core::ToolAnnotations::default(),
         read_only: false,
     };
-    assert!(lua_hook.before_tool_call(&mut make_probe()).await.is_err());
-    assert!(rpc_hook.before_tool_call(&mut make_probe()).await.is_err());
+    assert!(
+        lua_hook
+            .before_tool_call(&loom_core::ReadonlyContext::default(), &mut make_probe())
+            .await
+            .is_err()
+    );
+    assert!(
+        rpc_hook
+            .before_tool_call(&loom_core::ReadonlyContext::default(), &mut make_probe())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

@@ -10,7 +10,7 @@ use crate::assistant::PartialAssistant;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::{AgentEndReason, AgentEvent, CompactionOutcome, CompactionTrigger, ModelEvent};
-use crate::execution::{InvocationContext, ToolResumeContext};
+use crate::execution::{ExecutionFrame, InvocationContext, ToolResumeContext};
 use crate::guard::{guard_hook, guard_sync, guarded};
 use crate::hooks::{
     DEFAULT_MAX_CONTINUATIONS, HookEvent, HookPoint, TurnControl, validate_boundary_entries,
@@ -22,23 +22,15 @@ use crate::projector::{
     assemble_model_request, next_or_cancel, record_model_error, start_model_stream,
 };
 use crate::run::{RunControl, SteerHandle};
-use crate::tool::{Tool, ToolDefinition, ToolSpec};
+use crate::tool::Tool;
 use crate::tool_batch::{ToolBatchEvent, ToolCallSpec, run_tool_batch};
 use crate::tool_exec::ToolExec;
 use crate::toolkit::TurnToolkitGuard;
 
 use super::Agent;
-
-/// Ensures any unacknowledged in-flight steers are re-queued to the front of
-/// `SteerHandle` in FIFO order even when the run stream future is dropped
-/// mid-turn or between multi-steer `MessageStart`/`MessageEnd` yields.
-struct InFlightSteerGuard(SteerHandle);
-
-impl Drop for InFlightSteerGuard {
-    fn drop(&mut self) {
-        self.0.close_and_requeue_in_flight();
-    }
-}
+use super::loop_helpers::{
+    InFlightSteerGuard, compaction_frame, envelope, resolve_tool_definitions,
+};
 
 pub(super) fn run_agent_loop(
     agent: Agent,
@@ -48,7 +40,7 @@ pub(super) fn run_agent_loop(
     cancel: CancellationToken,
     control: Arc<RunControl>,
     steering: SteerHandle,
-) -> BoxStream<'static, AgentEvent> {
+) -> BoxStream<'static, crate::execution::AgentEventEnvelope> {
     Box::pin(async_stream::stream! {
         let _in_flight_steer_guard = InFlightSteerGuard(steering.clone());
         let Agent {
@@ -70,6 +62,11 @@ pub(super) fn run_agent_loop(
             .map(|ctx| ctx.with_cancel(cancel.clone()))
             .unwrap_or_else(|| InvocationContext::minimal(cancel.clone()));
         let inv_ref = invocation.execution_ref();
+        let inv_ctx = invocation.readonly(ExecutionFrame::Invocation);
+        let inv_end_ctx = invocation.readonly_with_cancel(
+            ExecutionFrame::Invocation,
+            CancellationToken::new(),
+        );
         let invocation_span = tracing::info_span!(
             SPAN_AGENT_INVOCATION,
             session_id = %inv_ref.session_id,
@@ -83,56 +80,80 @@ pub(super) fn run_agent_loop(
             "model stream"
         };
 
-        yield AgentEvent::AgentStart;
-        if let Err(e) = guard_hook(hooks.emit_with_cancel(&HookEvent::AgentStart, &cancel)).await {
+        yield envelope(&inv_ref, ExecutionFrame::Invocation, AgentEvent::AgentStart);
+        if let Err(e) = guard_hook(hooks.emit_with_ctx(&inv_ctx, &HookEvent::AgentStart)).await {
             let reason = if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                 AgentEndReason::Cancelled
             } else {
-                yield AgentEvent::Error { error: e };
+                yield envelope(&inv_ref, ExecutionFrame::Invocation, AgentEvent::Error { error: e });
                 AgentEndReason::Error
             };
             steering.close();
-            let _ = guard_hook(hooks.emit(&HookEvent::AgentEnd {
-                reason: reason.clone(),
-            }))
+            let _ = guard_hook(hooks.emit_with_ctx(
+                &inv_end_ctx,
+                &HookEvent::AgentEnd {
+                    reason: reason.clone(),
+                },
+            ))
             .await;
-            yield AgentEvent::AgentEnd { reason: reason.clone() };
-            let _ = guard_hook(hooks.emit(&HookEvent::RunSettled { reason })).await;
+            yield envelope(&inv_ref, ExecutionFrame::Invocation, AgentEvent::AgentEnd { reason: reason.clone() });
+            let _ = guard_hook(hooks.emit_with_ctx(
+                &inv_end_ctx,
+                &HookEvent::RunSettled { reason },
+            ))
+            .await;
             return;
         }
 
-        if let Err(e) = guard_hook(hooks.transform_input_with_cancel(&mut input, &cancel)).await {
+        if let Err(e) = guard_hook(hooks.transform_input_with_ctx(&inv_ctx, &mut input)).await {
             let reason = if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                 AgentEndReason::Cancelled
             } else {
-                yield AgentEvent::Error { error: e };
+                yield envelope(&inv_ref, ExecutionFrame::Invocation, AgentEvent::Error { error: e });
                 AgentEndReason::Error
             };
             steering.close();
-            let _ = guard_hook(hooks.emit(&HookEvent::AgentEnd {
-                reason: reason.clone(),
-            }))
+            let _ = guard_hook(hooks.emit_with_ctx(
+                &inv_end_ctx,
+                &HookEvent::AgentEnd {
+                    reason: reason.clone(),
+                },
+            ))
             .await;
-            yield AgentEvent::AgentEnd { reason: reason.clone() };
-            let _ = guard_hook(hooks.emit(&HookEvent::RunSettled { reason })).await;
+            yield envelope(&inv_ref, ExecutionFrame::Invocation, AgentEvent::AgentEnd { reason: reason.clone() });
+            let _ = guard_hook(hooks.emit_with_ctx(
+                &inv_end_ctx,
+                &HookEvent::RunSettled { reason },
+            ))
+            .await;
             return;
         }
 
         // `input.claim`: allow hooks to consume the input without calling the model.
         if !input.is_empty() {
-            match guard_hook(hooks.claim_input_with_cancel(&input, &cancel)).await {
+            match guard_hook(hooks.claim_input_with_ctx(&inv_ctx, &input)).await {
                 Ok(Some(_claimed)) => {
                     steering.close();
-                    let _ = guard_hook(hooks.emit(&HookEvent::AgentEnd {
-                        reason: AgentEndReason::Completed,
-                    }))
+                    let _ = guard_hook(hooks.emit_with_ctx(
+                        &inv_end_ctx,
+                        &HookEvent::AgentEnd {
+                            reason: AgentEndReason::Completed,
+                        },
+                    ))
                     .await;
-                    yield AgentEvent::AgentEnd {
-                        reason: AgentEndReason::Completed,
-                    };
-                    let _ = guard_hook(hooks.emit(&HookEvent::RunSettled {
-                        reason: AgentEndReason::Completed,
-                    }))
+                    yield envelope(
+                        &inv_ref,
+                        ExecutionFrame::Invocation,
+                        AgentEvent::AgentEnd {
+                            reason: AgentEndReason::Completed,
+                        },
+                    );
+                    let _ = guard_hook(hooks.emit_with_ctx(
+                        &inv_end_ctx,
+                        &HookEvent::RunSettled {
+                            reason: AgentEndReason::Completed,
+                        },
+                    ))
                     .await;
                     return;
                 }
@@ -141,16 +162,23 @@ pub(super) fn run_agent_loop(
                     let reason = if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                         AgentEndReason::Cancelled
                     } else {
-                        yield AgentEvent::Error { error: e };
+                        yield envelope(&inv_ref, ExecutionFrame::Invocation, AgentEvent::Error { error: e });
                         AgentEndReason::Error
                     };
                     steering.close();
-                    let _ = guard_hook(hooks.emit(&HookEvent::AgentEnd {
-                        reason: reason.clone(),
-                    }))
+                    let _ = guard_hook(hooks.emit_with_ctx(
+                        &inv_end_ctx,
+                        &HookEvent::AgentEnd {
+                            reason: reason.clone(),
+                        },
+                    ))
                     .await;
-                    yield AgentEvent::AgentEnd { reason: reason.clone() };
-                    let _ = guard_hook(hooks.emit(&HookEvent::RunSettled { reason })).await;
+                    yield envelope(&inv_ref, ExecutionFrame::Invocation, AgentEvent::AgentEnd { reason: reason.clone() });
+                    let _ = guard_hook(hooks.emit_with_ctx(
+                        &inv_end_ctx,
+                        &HookEvent::RunSettled { reason },
+                    ))
+                    .await;
                     return;
                 }
             }
@@ -183,6 +211,10 @@ pub(super) fn run_agent_loop(
                 break 'run AgentEndReason::MaxTurns;
             }
             turn += 1;
+            let step_frame = ExecutionFrame::Step {
+                index: u32::try_from(turn).unwrap_or(u32::MAX),
+            };
+            let step_ctx = invocation.readonly(step_frame.clone());
             let turn_span = tracing::info_span!(
                 parent: &invocation_span,
                 SPAN_AGENT_STEP,
@@ -195,21 +227,21 @@ pub(super) fn run_agent_loop(
             if turn > 1 {
                 let drained = steering.drain_to_in_flight();
                 for (steer_id, mut input) in drained {
-                    if let Err(e) = guard_hook(hooks.transform_input_with_cancel(&mut input, &cancel))
+                    if let Err(e) = guard_hook(hooks.transform_input_with_ctx(&step_ctx, &mut input))
                         .instrument(turn_span.clone())
                         .await
                     {
                         if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                             break 'run AgentEndReason::Cancelled;
                         }
-                        yield AgentEvent::Error { error: e };
+                        yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error: e });
                         break 'run AgentEndReason::Error;
                     }
                     if input.is_empty() {
                         steering.ack_discarded(steer_id);
                         continue;
                     }
-                    match guard_hook(hooks.claim_input_with_cancel(&input, &cancel))
+                    match guard_hook(hooks.claim_input_with_ctx(&step_ctx, &input))
                         .instrument(turn_span.clone())
                         .await
                     {
@@ -222,7 +254,7 @@ pub(super) fn run_agent_loop(
                             if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                                 break 'run AgentEndReason::Cancelled;
                             }
-                            yield AgentEvent::Error { error: e };
+                            yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error: e });
                             break 'run AgentEndReason::Error;
                         }
                     }
@@ -245,20 +277,20 @@ pub(super) fn run_agent_loop(
                             on_applied(&next_model);
                         })
                 {
-                    yield AgentEvent::Error { error };
+                    yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error });
                     break 'run AgentEndReason::Error;
                 }
             }
 
             let mut prompt = config.system_prompt.clone();
-            if let Err(e) = guard_hook(hooks.on_system_prompt_with_cancel(&mut prompt.sections, &cancel))
+            if let Err(e) = guard_hook(hooks.on_system_prompt_with_ctx(&step_ctx, &mut prompt.sections))
                 .instrument(turn_span.clone())
                 .await
             {
                 if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                     break 'run AgentEndReason::Cancelled;
                 }
-                yield AgentEvent::Error { error: e };
+                yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error: e });
                 break 'run AgentEndReason::Error;
             }
             let prompt = match guarded(
@@ -271,7 +303,7 @@ pub(super) fn run_agent_loop(
             {
                 Ok(Ok(prompt)) => prompt,
                 Ok(Err(error)) | Err(error) => {
-                    yield AgentEvent::Error { error };
+                    yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error });
                     break 'run AgentEndReason::Error;
                 }
             };
@@ -282,18 +314,18 @@ pub(super) fn run_agent_loop(
                     }) {
                         Ok(loadout) => loadout,
                         Err(error) => {
-                            yield AgentEvent::Error { error };
+                            yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error });
                             break 'run AgentEndReason::Error;
                         }
                     };
-                    if let Err(e) = guard_hook(hooks.tool_loadout_with_cancel(&mut loadout, &cancel))
+                    if let Err(e) = guard_hook(hooks.tool_loadout_with_ctx(&step_ctx, &mut loadout))
                         .instrument(turn_span.clone())
                         .await
                     {
                         if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                             break 'run AgentEndReason::Cancelled;
                         }
-                        yield AgentEvent::Error { error: e };
+                        yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error: e });
                         break 'run AgentEndReason::Error;
                     }
                     match guard_sync(ErrorPhase::Tool, "tool loadout", || {
@@ -301,7 +333,7 @@ pub(super) fn run_agent_loop(
                     }) {
                         Ok(toolkit) => Some(toolkit),
                         Err(error) => {
-                            yield AgentEvent::Error { error };
+                            yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error });
                             break 'run AgentEndReason::Error;
                         }
                     }
@@ -312,38 +344,14 @@ pub(super) fn run_agent_loop(
                 Arc::clone(&active_turn_toolkit),
                 turn_toolkit.clone(),
             );
-            let (tool_definitions, tool_specs) = match &turn_toolkit {
-                Some(toolkit) => {
-                    match guard_sync(ErrorPhase::Tool, "tool definitions", || {
-                        let defs = toolkit.active_definitions();
-                        let specs = toolkit
-                            .all_tools()
-                            .iter()
-                            .map(|t| t.spec())
-                            .collect::<Vec<ToolSpec>>();
-                        (defs, specs)
-                    }) {
-                        Ok(pair) => pair,
-                        Err(error) => {
-                            yield AgentEvent::Error { error };
-                            break 'run AgentEndReason::Error;
-                        }
+            let (tool_definitions, tool_specs) =
+                match resolve_tool_definitions(turn_toolkit.as_ref(), &tools) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error });
+                        break 'run AgentEndReason::Error;
                     }
-                }
-                None => {
-                    match guard_sync(ErrorPhase::Tool, "tool definitions", || {
-                        let specs = tools.iter().map(|t| t.spec()).collect::<Vec<ToolSpec>>();
-                        let defs = specs.iter().map(ToolDefinition::from).collect::<Vec<_>>();
-                        (defs, specs)
-                    }) {
-                        Ok(pair) => pair,
-                        Err(error) => {
-                            yield AgentEvent::Error { error };
-                            break 'run AgentEndReason::Error;
-                        }
-                    }
-                }
-            };
+                };
             let rendered_system = prompt.render();
             let mut reprojection_attempt: usize = 0;
             let mut overflow_compaction_attempt: usize = 0;
@@ -355,6 +363,9 @@ pub(super) fn run_agent_loop(
                     u32::try_from(reprojection_attempt + 1).unwrap_or(u32::MAX),
                     cancel.clone(),
                 );
+                let mut current_model_attempt = model_attempt.attempt;
+                let attempt_frame = model_attempt.frame();
+                let attempt_ctx = invocation.readonly(attempt_frame.clone());
                 let AssembledModelRequest {
                     request,
                     gate_approved,
@@ -367,6 +378,7 @@ pub(super) fn run_agent_loop(
                     tool_specs: &tool_specs,
                     params: &config.params,
                     attempt: &model_attempt,
+                    ctx: &attempt_ctx,
                     projector: projector.as_ref(),
                     hooks: &hooks,
                     reprojection_attempt,
@@ -383,59 +395,59 @@ pub(super) fn run_agent_loop(
                         if cancel.is_cancelled() || error.kind == ErrorKind::Cancelled {
                             break 'run AgentEndReason::Cancelled;
                         }
-                        yield AgentEvent::Error { error };
+                        yield envelope(&inv_ref, attempt_frame.clone(), AgentEvent::Error { error });
                         break 'run AgentEndReason::Error;
                     }
                 };
 
                 if reprojection_attempt == 0 {
-                    yield AgentEvent::TurnStart { turn };
+                    yield envelope(&inv_ref, step_frame.clone(), AgentEvent::TurnStart { turn });
                     turn_open = true;
                     open_turn = turn;
                     turn_end_hook_attempted = false;
                     if let Err(e) =
-                        guard_hook(hooks.emit_with_cancel(&HookEvent::TurnStart { turn }, &cancel))
+                        guard_hook(hooks.emit_with_ctx(&step_ctx, &HookEvent::TurnStart { turn }))
                             .instrument(turn_span.clone())
                             .await
                     {
                         if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                             break 'run AgentEndReason::Cancelled;
                         }
-                        yield AgentEvent::Error { error: e };
+                        yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error: e });
                         break 'run AgentEndReason::Error;
                     }
                     if turn == 1 {
                         if let Some(message) = initial_message.take() {
-                            yield AgentEvent::MessageStart {
+                            yield envelope(&inv_ref, step_frame.clone(), AgentEvent::MessageStart {
                                 message: message.clone(),
-                            };
-                            yield AgentEvent::MessageEnd { message };
+                            });
+                            yield envelope(&inv_ref, step_frame.clone(), AgentEvent::MessageEnd { message });
                         }
                     } else {
                         for (steer_id, message) in std::mem::take(&mut pending_user_events) {
                             if cancel.is_cancelled() {
                                 break 'run AgentEndReason::Cancelled;
                             }
-                            yield AgentEvent::MessageStart {
+                            yield envelope(&inv_ref, step_frame.clone(), AgentEvent::MessageStart {
                                 message: message.clone(),
-                            };
+                            });
                             // Acknowledge synchronously before yielding MessageEnd
                             // so dropping the stream right after MessageStart
                             // still recovers this steer, while dropping right
                             // after MessageEnd recovers only later steers.
                             steering.ack_delivered(steer_id);
-                            yield AgentEvent::MessageEnd { message };
+                            yield envelope(&inv_ref, step_frame.clone(), AgentEvent::MessageEnd { message });
                         }
                     }
                     assistant = Some(PartialAssistant::default());
-                    yield AgentEvent::MessageStart {
+                    yield envelope(&inv_ref, attempt_frame.clone(), AgentEvent::MessageStart {
                         message: Message::assistant(Vec::new()),
-                    };
-                    if let Err(e) = guard_hook(hooks.emit_with_cancel(
+                    });
+                    if let Err(e) = guard_hook(hooks.emit_with_ctx(
+                        &attempt_ctx,
                         &HookEvent::ModelCallStart {
                             model: request.model.clone(),
                         },
-                        &cancel,
                     ))
                     .instrument(turn_span.clone())
                     .await
@@ -443,7 +455,7 @@ pub(super) fn run_agent_loop(
                         if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                             break 'run AgentEndReason::Cancelled;
                         }
-                        yield AgentEvent::Error { error: e };
+                        yield envelope(&inv_ref, attempt_frame.clone(), AgentEvent::Error { error: e });
                         break 'run AgentEndReason::Error;
                     }
                 }
@@ -464,6 +476,7 @@ pub(super) fn run_agent_loop(
                     &provider,
                     &middlewares,
                     &hooks,
+                    &invocation,
                     request,
                     gate_approved,
                     &cancel,
@@ -474,7 +487,7 @@ pub(super) fn run_agent_loop(
                     StartStreamOutcome::Stream(stream) => stream,
                     StartStreamOutcome::Error(error) => {
                         record_model_error(&model_span, &error);
-                        yield AgentEvent::Error { error };
+                        yield envelope(&inv_ref, attempt_frame.clone(), AgentEvent::Error { error });
                         break 'run AgentEndReason::Error;
                     }
                     StartStreamOutcome::Cancelled => break 'run AgentEndReason::Cancelled,
@@ -485,6 +498,10 @@ pub(super) fn run_agent_loop(
                 let mut overflow_compacted = false;
 
                 'stream: loop {
+                    let live_attempt_frame = ExecutionFrame::ModelAttempt {
+                        model_call_id: model_call_id.clone(),
+                        attempt: current_model_attempt,
+                    };
                     match next_or_cancel(
                         &mut model_stream,
                         &cancel,
@@ -497,7 +514,7 @@ pub(super) fn run_agent_loop(
                         NextEvent::Cancelled => break 'run AgentEndReason::Cancelled,
                         NextEvent::Panicked(error) => {
                             record_model_error(&model_span, &error);
-                            yield AgentEvent::Error { error };
+                            yield envelope(&inv_ref, live_attempt_frame, AgentEvent::Error { error });
                             break 'run AgentEndReason::Error;
                         }
                         NextEvent::Ended => {
@@ -511,7 +528,7 @@ pub(super) fn run_agent_loop(
                                         "compaction reprojection limit exceeded",
                                     );
                                     record_model_error(&model_span, &error);
-                                    yield AgentEvent::Error { error };
+                                    yield envelope(&inv_ref, live_attempt_frame, AgentEvent::Error { error });
                                     break 'run AgentEndReason::Error;
                                 }
                                 reprojection_attempt += 1;
@@ -524,33 +541,34 @@ pub(super) fn run_agent_loop(
                                 "model stream ended without terminal message",
                             );
                             record_model_error(&model_span, &error);
-                            yield AgentEvent::Error { error };
+                            yield envelope(&inv_ref, live_attempt_frame, AgentEvent::Error { error });
                             break 'run AgentEndReason::Error;
                         }
                         NextEvent::Event(event) => match event {
                             ModelEvent::Message(mut msg) => {
+                                let live_attempt_ctx = invocation.readonly(live_attempt_frame.clone());
                                 if let Some(partial) = assistant.as_mut() {
                                     *partial = PartialAssistant::from_message(&msg);
                                 }
                                 if let Err(e) =
-                                    guard_hook(hooks.after_provider_response_with_cancel(&mut msg, &cancel))
+                                    guard_hook(hooks.after_provider_response_with_ctx(&live_attempt_ctx, &mut msg))
                                         .instrument(turn_span.clone())
                                         .await
                                 {
                                     if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                                         break 'run AgentEndReason::Cancelled;
                                     }
-                                    yield AgentEvent::Error { error: e };
+                                    yield envelope(&inv_ref, live_attempt_frame, AgentEvent::Error { error: e });
                                     break 'run AgentEndReason::Error;
                                 }
                                 if let Some(partial) = assistant.as_mut() {
                                     *partial = PartialAssistant::from_message(&msg);
                                 }
-                                if let Err(e) = guard_hook(hooks.emit_with_cancel(
+                                if let Err(e) = guard_hook(hooks.emit_with_ctx(
+                                    &live_attempt_ctx,
                                     &HookEvent::ModelCallEnd {
                                         message: msg.clone(),
                                     },
-                                    &cancel,
                                 ))
                                 .instrument(turn_span.clone())
                                 .await
@@ -558,13 +576,13 @@ pub(super) fn run_agent_loop(
                                     if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                                         break 'run AgentEndReason::Cancelled;
                                     }
-                                    yield AgentEvent::Error { error: e };
+                                    yield envelope(&inv_ref, live_attempt_frame, AgentEvent::Error { error: e });
                                     break 'run AgentEndReason::Error;
                                 }
                                 messages.push(msg.clone());
-                                yield AgentEvent::MessageEnd {
+                                yield envelope(&inv_ref, live_attempt_frame, AgentEvent::MessageEnd {
                                     message: msg.clone(),
-                                };
+                                });
                                 assistant = None;
                                 break 'attempt msg;
                             }
@@ -573,7 +591,7 @@ pub(super) fn run_agent_loop(
                                     break 'run AgentEndReason::Cancelled;
                                 }
                                 record_model_error(&model_span, &error);
-                                yield AgentEvent::Error { error };
+                                yield envelope(&inv_ref, live_attempt_frame, AgentEvent::Error { error });
                                 break 'run AgentEndReason::Error;
                             }
                             ModelEvent::RetryStart {
@@ -581,17 +599,38 @@ pub(super) fn run_agent_loop(
                                 delay_ms,
                                 reason,
                             } => {
-                                yield AgentEvent::RetryStart {
-                                    attempt,
-                                    delay_ms,
-                                    reason,
-                                };
+                                current_model_attempt = attempt.saturating_add(1);
+                                yield envelope(
+                                    &inv_ref,
+                                    ExecutionFrame::ModelAttempt {
+                                        model_call_id: model_call_id.clone(),
+                                        attempt: current_model_attempt,
+                                    },
+                                    AgentEvent::RetryStart {
+                                        attempt,
+                                        delay_ms,
+                                        reason,
+                                    },
+                                );
                             }
                             ModelEvent::RetryEnd { attempt, outcome } => {
-                                yield AgentEvent::RetryEnd { attempt, outcome };
+                                let retry_attempt = attempt.saturating_add(1);
+                                yield envelope(
+                                    &inv_ref,
+                                    ExecutionFrame::ModelAttempt {
+                                        model_call_id: model_call_id.clone(),
+                                        attempt: retry_attempt,
+                                    },
+                                    AgentEvent::RetryEnd { attempt, outcome },
+                                );
                             }
                             ModelEvent::CompactionStart { trigger } => {
-                                yield AgentEvent::CompactionStart { trigger };
+                                let frame = compaction_frame(&trigger, reprojection_attempt);
+                                yield envelope(
+                                    &inv_ref,
+                                    frame,
+                                    AgentEvent::CompactionStart { trigger },
+                                );
                             }
                             ModelEvent::CompactionEnd {
                                 trigger,
@@ -603,11 +642,16 @@ pub(super) fn run_agent_loop(
                                 {
                                     overflow_compacted = true;
                                 }
-                                yield AgentEvent::CompactionEnd {
-                                    trigger,
-                                    outcome,
-                                    error,
-                                };
+                                let frame = compaction_frame(&trigger, reprojection_attempt);
+                                yield envelope(
+                                    &inv_ref,
+                                    frame,
+                                    AgentEvent::CompactionEnd {
+                                        trigger,
+                                        outcome,
+                                        error,
+                                    },
+                                );
                             }
                             ModelEvent::ContextReplaced {
                                 messages: replacement,
@@ -621,7 +665,11 @@ pub(super) fn run_agent_loop(
                                     if let Some(partial) = assistant.as_mut() {
                                         partial.apply(&delta);
                                     }
-                                    yield AgentEvent::MessageUpdate { delta };
+                                    yield envelope(
+                                        &inv_ref,
+                                        live_attempt_frame,
+                                        AgentEvent::MessageUpdate { delta },
+                                    );
                                 }
                             }
                         },
@@ -672,7 +720,7 @@ pub(super) fn run_agent_loop(
                                     (active_tools, origins)
                                 }
                                 Err(error) => {
-                                    yield AgentEvent::Error { error };
+                                    yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error });
                                     break 'run AgentEndReason::Error;
                                 }
                             }
@@ -700,7 +748,7 @@ pub(super) fn run_agent_loop(
                 );
                 let batch_result = loop {
                     match batch.next().await {
-                        Some(ToolBatchEvent::Event(event)) => yield event,
+                        Some(ToolBatchEvent::Event(env)) => yield *env,
                         Some(ToolBatchEvent::Done {
                             blocks,
                             end_invocation,
@@ -722,7 +770,7 @@ pub(super) fn run_agent_loop(
                                 ErrorKind::Internal,
                                 "tool batch stream ended without a result",
                             );
-                            yield AgentEvent::Error { error };
+                            yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error });
                             break 'run AgentEndReason::Error;
                         }
                     }
@@ -733,22 +781,22 @@ pub(super) fn run_agent_loop(
                         if !blocks.is_empty() {
                             let message = Message::tool_results(blocks);
                             messages.push(message.clone());
-                            yield AgentEvent::MessageStart {
+                            yield envelope(&inv_ref, step_frame.clone(), AgentEvent::MessageStart {
                                 message: message.clone(),
-                            };
-                            yield AgentEvent::MessageEnd { message };
+                            });
+                            yield envelope(&inv_ref, step_frame.clone(), AgentEvent::MessageEnd { message });
                         }
-                        yield AgentEvent::Error { error };
+                        yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error });
                         break 'run AgentEndReason::Error;
                     }
                 };
                 if !blocks.is_empty() {
                     let message = Message::tool_results(blocks);
                     messages.push(message.clone());
-                    yield AgentEvent::MessageStart {
+                    yield envelope(&inv_ref, step_frame.clone(), AgentEvent::MessageStart {
                         message: message.clone(),
-                    };
-                    yield AgentEvent::MessageEnd { message };
+                    });
+                    yield envelope(&inv_ref, step_frame.clone(), AgentEvent::MessageEnd { message });
                 }
                 if let Some(reason) = end_reason {
                     break 'run reason;
@@ -761,7 +809,7 @@ pub(super) fn run_agent_loop(
             let continuation_active = consecutive_continuations > 0;
             turn_end_hook_attempted = true;
             let mut force_continue_requested = false;
-            match guard_hook(hooks.on_turn_end_with_cancel(turn, continuation_active, &cancel))
+            match guard_hook(hooks.on_turn_end_with_ctx(&step_ctx, turn, continuation_active))
                 .instrument(turn_span.clone())
                 .await
             {
@@ -769,9 +817,9 @@ pub(super) fn run_agent_loop(
                     if !action.entries.is_empty() {
                         match validate_boundary_entries(&action.entries) {
                             Ok(()) => {
-                                yield AgentEvent::BoundaryEntries {
+                                yield envelope(&inv_ref, step_frame.clone(), AgentEvent::BoundaryEntries {
                                     entries: action.entries,
-                                };
+                                });
                             }
                             Err(reason) => {
                                 hooks.record_settle_rejection(HookPoint::TurnEnd, &reason);
@@ -782,10 +830,10 @@ pub(super) fn run_agent_loop(
                         let message = Message::new(Role::User, item.content)
                             .with_provenance(item.provenance);
                         messages.push(message.clone());
-                        yield AgentEvent::MessageStart {
+                        yield envelope(&inv_ref, step_frame.clone(), AgentEvent::MessageStart {
                             message: message.clone(),
-                        };
-                        yield AgentEvent::MessageEnd { message };
+                        });
+                        yield envelope(&inv_ref, step_frame.clone(), AgentEvent::MessageEnd { message });
                     }
                     if action.control == TurnControl::ForceContinue {
                         force_continue_requested = true;
@@ -795,23 +843,23 @@ pub(super) fn run_agent_loop(
                     if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                         break 'run AgentEndReason::Cancelled;
                     }
-                    yield AgentEvent::Error { error: e };
+                    yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error: e });
                     break 'run AgentEndReason::Error;
                 }
             }
             if let Err(e) =
-                guard_hook(hooks.emit_with_cancel(&HookEvent::TurnEnd { turn }, &cancel))
+                guard_hook(hooks.emit_with_ctx(&step_ctx, &HookEvent::TurnEnd { turn }))
                     .instrument(turn_span.clone())
                     .await
             {
                 if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                     break 'run AgentEndReason::Cancelled;
                 }
-                yield AgentEvent::Error { error: e };
+                yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error: e });
                 break 'run AgentEndReason::Error;
             }
             turn_open = false;
-            yield AgentEvent::TurnEnd { turn };
+            yield envelope(&inv_ref, step_frame.clone(), AgentEvent::TurnEnd { turn });
 
             if cancel.is_cancelled() {
                 break 'run AgentEndReason::Cancelled;
@@ -839,7 +887,7 @@ pub(super) fn run_agent_loop(
             }
             if !continuation_cap_hit && steering.is_empty() {
                 let continuation_active = consecutive_continuations > 0;
-                match guard_hook(hooks.before_settle_with_cancel(continuation_active, &cancel))
+                match guard_hook(hooks.before_settle_with_ctx(&step_ctx, continuation_active))
                     .instrument(turn_span.clone())
                     .await
                 {
@@ -849,18 +897,18 @@ pub(super) fn run_agent_loop(
                             tracing::warn!(reason = %reason, "rejected invalid before_settle action");
                         } else {
                             if !action.entries.is_empty() {
-                                yield AgentEvent::BoundaryEntries {
+                                yield envelope(&inv_ref, step_frame.clone(), AgentEvent::BoundaryEntries {
                                     entries: action.entries,
-                                };
+                                });
                             }
                             for item in action.items {
                                 let message = Message::new(Role::User, item.content)
                                     .with_provenance(item.provenance);
                                 messages.push(message.clone());
-                                yield AgentEvent::MessageStart {
+                                yield envelope(&inv_ref, step_frame.clone(), AgentEvent::MessageStart {
                                     message: message.clone(),
-                                };
-                                yield AgentEvent::MessageEnd { message };
+                                });
+                                yield envelope(&inv_ref, step_frame.clone(), AgentEvent::MessageEnd { message });
                             }
                             if action.control == TurnControl::ForceContinue {
                                 if consecutive_continuations < DEFAULT_MAX_CONTINUATIONS {
@@ -876,7 +924,7 @@ pub(super) fn run_agent_loop(
                         if cancel.is_cancelled() || e.kind == ErrorKind::Cancelled {
                             break 'run AgentEndReason::Cancelled;
                         }
-                        yield AgentEvent::Error { error: e };
+                        yield envelope(&inv_ref, step_frame.clone(), AgentEvent::Error { error: e });
                         break 'run AgentEndReason::Error;
                     }
                 }
@@ -888,6 +936,9 @@ pub(super) fn run_agent_loop(
         };
 
         steering.close_and_requeue_in_flight();
+        let open_step_frame = ExecutionFrame::Step {
+            index: u32::try_from(open_turn).unwrap_or(u32::MAX),
+        };
         if let Some(partial) = assistant.take() {
             let stop_reason = match &end_reason {
                 AgentEndReason::Cancelled => StopReason::Cancelled,
@@ -895,40 +946,50 @@ pub(super) fn run_agent_loop(
             };
             let message = partial.finish(stop_reason);
             messages.push(message.clone());
-            yield AgentEvent::MessageEnd { message };
+            yield envelope(&inv_ref, open_step_frame.clone(), AgentEvent::MessageEnd { message });
         }
         if turn_open {
+            let close_ctx = invocation.readonly_with_cancel(
+                open_step_frame.clone(),
+                CancellationToken::new(),
+            );
             if !turn_end_hook_attempted
                 && let Err(e) =
-                    guard_hook(hooks.emit(&HookEvent::TurnEnd { turn: open_turn })).await
+                    guard_hook(hooks.emit_with_ctx(&close_ctx, &HookEvent::TurnEnd { turn: open_turn })).await
             {
-                yield AgentEvent::Error { error: e };
+                yield envelope(&inv_ref, open_step_frame.clone(), AgentEvent::Error { error: e });
             }
-            yield AgentEvent::TurnEnd { turn: open_turn };
+            yield envelope(&inv_ref, open_step_frame, AgentEvent::TurnEnd { turn: open_turn });
         }
 
-        let settled_reason = match guard_hook(hooks.emit(&HookEvent::AgentEnd {
-            reason: end_reason.clone(),
-        }))
+        let settled_reason = match guard_hook(hooks.emit_with_ctx(
+            &inv_end_ctx,
+            &HookEvent::AgentEnd {
+                reason: end_reason.clone(),
+            },
+        ))
         .await
         {
             Ok(()) => {
-                yield AgentEvent::AgentEnd {
+                yield envelope(&inv_ref, ExecutionFrame::Invocation, AgentEvent::AgentEnd {
                     reason: end_reason.clone(),
-                };
+                });
                 end_reason
             }
             Err(e) => {
-                yield AgentEvent::Error { error: e };
-                yield AgentEvent::AgentEnd {
+                yield envelope(&inv_ref, ExecutionFrame::Invocation, AgentEvent::Error { error: e });
+                yield envelope(&inv_ref, ExecutionFrame::Invocation, AgentEvent::AgentEnd {
                     reason: AgentEndReason::Error,
-                };
+                });
                 AgentEndReason::Error
             }
         };
-        let _ = guard_hook(hooks.emit(&HookEvent::RunSettled {
-            reason: settled_reason,
-        }))
+        let _ = guard_hook(hooks.emit_with_ctx(
+            &inv_end_ctx,
+            &HookEvent::RunSettled {
+                reason: settled_reason,
+            },
+        ))
         .await;
     })
 }

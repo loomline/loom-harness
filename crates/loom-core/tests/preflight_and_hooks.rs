@@ -162,7 +162,11 @@ struct LoggingHook {
 
 #[async_trait]
 impl Hook for LoggingHook {
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         self.log.before.lock().unwrap().push(call.tool_name.clone());
         if let Some(arguments) = &self.rewrite {
             call.arguments = arguments.clone();
@@ -172,6 +176,7 @@ impl Hook for LoggingHook {
 
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &ToolCallPayload,
         _result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -346,6 +351,7 @@ fn hook_rewrites_to_unknown_tool_fail_without_execution() {
     impl Hook for RenameHook {
         async fn before_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &mut ToolCallPayload,
         ) -> Result<ToolGate, LoomError> {
             call.tool_name = "ghost".into();
@@ -419,6 +425,7 @@ fn preflight_gates_sequentially_in_source_order_before_execution() {
     impl Hook for OrderedHook {
         async fn before_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &mut ToolCallPayload,
         ) -> Result<ToolGate, LoomError> {
             self.log
@@ -576,6 +583,7 @@ struct RewriteAfterHook {
 impl Hook for RewriteAfterHook {
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -684,7 +692,11 @@ struct CancelOnEventHook {
 
 #[async_trait]
 impl Hook for CancelOnEventHook {
-    async fn before_tool_call(&self, _call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         if self.event == "before_tool_call" {
             self.cancel.cancel();
         }
@@ -693,6 +705,7 @@ impl Hook for CancelOnEventHook {
 
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _call: &ToolCallPayload,
         _result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -700,7 +713,11 @@ impl Hook for CancelOnEventHook {
         Ok(ToolResultAction::Continue)
     }
 
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         let matches = match event {
             HookEvent::ToolCallStart { .. } => self.event == "tool_call_start",
             HookEvent::ToolCallEnd { .. } => self.event == "tool_call_end",
@@ -805,7 +822,11 @@ struct CancelOnNamedToolStart {
 
 #[async_trait]
 impl Hook for CancelOnNamedToolStart {
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         if let HookEvent::ToolCallStart { tool_name, .. } = event
             && tool_name == self.tool_name
         {

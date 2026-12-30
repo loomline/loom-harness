@@ -594,7 +594,10 @@ async fn goal_request_context_emits_s3_priority_and_dedupe_metadata() {
         tools: &[],
         params: &params,
     };
-    let items = hook.request_context(&req_ctx).await.unwrap();
+    let items = hook
+        .request_context(&loom_core::ReadonlyContext::default(), &req_ctx)
+        .await
+        .unwrap();
     assert_eq!(items.len(), 2);
 
     assert_eq!(items[0].provenance.source, "extension:loom-goal");

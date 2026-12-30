@@ -22,7 +22,11 @@ fn system_prompt_assembled_notify_error_fails_open_and_run_completes() {
 
     #[async_trait]
     impl Hook for FailingPromptNotifyHook {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             if matches!(event, HookEvent::SystemPromptAssembled { .. }) {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 return Err(LoomError::config("prompt assembled observer failed"));
@@ -37,7 +41,11 @@ fn system_prompt_assembled_notify_error_fails_open_and_run_completes() {
 
     #[async_trait]
     impl Hook for FollowingObserverHook {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             if let HookEvent::SystemPromptAssembled { prompt } = event {
                 self.seen_prompts.lock().unwrap().push(prompt.clone());
             }
@@ -111,7 +119,11 @@ fn system_prompt_assembled_notify_timeout_fails_open_and_run_completes() {
 
     #[async_trait]
     impl Hook for HangingPromptNotifyHook {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             if matches!(event, HookEvent::SystemPromptAssembled { .. }) {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 futures::future::pending::<()>().await;
@@ -183,6 +195,7 @@ fn system_prompt_assembled_notify_quarantines_without_affecting_prompt_assemble_
     impl Hook for DualPromptHook {
         async fn on_system_prompt(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             sections: &mut Vec<PromptSection>,
         ) -> Result<(), LoomError> {
             self.transform_calls.fetch_add(1, Ordering::SeqCst);
@@ -190,7 +203,11 @@ fn system_prompt_assembled_notify_quarantines_without_affecting_prompt_assemble_
             Ok(())
         }
 
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             if matches!(event, HookEvent::SystemPromptAssembled { .. }) {
                 self.notify_calls.fetch_add(1, Ordering::SeqCst);
                 return Err(LoomError::config("notify boom"));
@@ -272,6 +289,7 @@ fn turn_end_notify_and_transform_quarantine_channels_are_isolated() {
     impl Hook for AlternatingTurnEndHook {
         async fn on_turn_end(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _turn: usize,
             _continuation_active: bool,
         ) -> Result<TurnEndAction, LoomError> {
@@ -283,7 +301,11 @@ fn turn_end_notify_and_transform_quarantine_channels_are_isolated() {
             }
         }
 
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             if matches!(event, HookEvent::TurnEnd { .. }) {
                 self.notify_calls.fetch_add(1, Ordering::SeqCst);
                 if self.fail_notify {
@@ -379,6 +401,7 @@ fn actionable_once_hooks_are_not_consumed_by_notify_dispatch_and_vice_versa() {
     impl Hook for CountingHook {
         async fn on_turn_end(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _turn: usize,
             _continuation_active: bool,
         ) -> Result<TurnEndAction, LoomError> {
@@ -388,13 +411,18 @@ fn actionable_once_hooks_are_not_consumed_by_notify_dispatch_and_vice_versa() {
 
         async fn on_system_prompt(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _sections: &mut Vec<PromptSection>,
         ) -> Result<(), LoomError> {
             self.prompt_action_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
-        async fn on_event(&self, _event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            _event: &HookEvent,
+        ) -> Result<(), LoomError> {
             self.event_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -465,6 +493,7 @@ fn actionable_turn_end_once_survives_error_turn_notify_in_agent_loop() {
     impl Hook for OnceTurnEndHook {
         async fn on_turn_end(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _turn: usize,
             _continuation_active: bool,
         ) -> Result<TurnEndAction, LoomError> {
@@ -472,7 +501,11 @@ fn actionable_turn_end_once_survives_error_turn_notify_in_agent_loop() {
             Ok(TurnEndAction::default())
         }
 
-        async fn on_event(&self, _event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            _event: &HookEvent,
+        ) -> Result<(), LoomError> {
             self.event_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -544,6 +577,7 @@ fn prompt_assemble_transform_error_and_timeout_still_fail_closed() {
     impl Hook for FailingPromptTransformHook {
         async fn on_system_prompt(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _sections: &mut Vec<PromptSection>,
         ) -> Result<(), LoomError> {
             Err(LoomError::config("prompt transform error"))
@@ -556,6 +590,7 @@ fn prompt_assemble_transform_error_and_timeout_still_fail_closed() {
     impl Hook for HangingPromptTransformHook {
         async fn on_system_prompt(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _sections: &mut Vec<PromptSection>,
         ) -> Result<(), LoomError> {
             futures::future::pending::<()>().await;
@@ -664,6 +699,7 @@ fn pinned_notify_once_observers_on_overlapping_points_and_unscoped_notify_once()
     impl Hook for DualCounterHook {
         async fn on_system_prompt(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _sections: &mut Vec<PromptSection>,
         ) -> Result<(), LoomError> {
             self.prompt_action_calls.fetch_add(1, Ordering::SeqCst);
@@ -672,6 +708,7 @@ fn pinned_notify_once_observers_on_overlapping_points_and_unscoped_notify_once()
 
         async fn on_turn_end(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _turn: usize,
             _continuation_active: bool,
         ) -> Result<TurnEndAction, LoomError> {
@@ -679,7 +716,11 @@ fn pinned_notify_once_observers_on_overlapping_points_and_unscoped_notify_once()
             Ok(TurnEndAction::default())
         }
 
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             match event {
                 HookEvent::SystemPromptAssembled { .. } => {
                     self.prompt_event_calls.fetch_add(1, Ordering::SeqCst);
@@ -761,7 +802,11 @@ fn system_prompt_assembled_notify_cancel_and_panic_propagate() {
 
     #[async_trait]
     impl Hook for CancelOnPromptNotifyHook {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             if matches!(event, HookEvent::SystemPromptAssembled { .. }) {
                 self.cancel.cancel();
                 futures::future::pending::<()>().await;
@@ -774,7 +819,11 @@ fn system_prompt_assembled_notify_cancel_and_panic_propagate() {
 
     #[async_trait]
     impl Hook for PanicOnPromptNotifyHook {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             if matches!(event, HookEvent::SystemPromptAssembled { .. }) {
                 panic!("prompt observer panic");
             }

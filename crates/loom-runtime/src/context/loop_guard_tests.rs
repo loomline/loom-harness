@@ -301,17 +301,18 @@ async fn deny_to_model_ask_reset_and_abort_run_escalations() {
     ));
     let state = Arc::new(Mutex::new(FailureLoopState::new()));
     let hook = RuntimeFailureLoopGuardHook::new(Arc::clone(&cfg), Arc::clone(&state));
+    let ctx = loom_core::ReadonlyContext::default();
     for i in 1..=2 {
         let mut call = make_payload(&format!("c{i}"), "fail", json!({"k": 1}));
         assert_eq!(
-            hook.before_tool_call(&mut call).await.unwrap(),
+            hook.before_tool_call(&ctx, &mut call).await.unwrap(),
             ToolGate::Allow
         );
         let mut res = fail_res();
-        hook.after_tool_call(&call, &mut res).await.unwrap();
+        hook.after_tool_call(&ctx, &call, &mut res).await.unwrap();
     }
     let mut call3 = make_payload("c3", "fail", json!({"k": 1}));
-    let err = hook.before_tool_call(&mut call3).await.unwrap_err();
+    let err = hook.before_tool_call(&ctx, &mut call3).await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::Conflict);
     assert_eq!(
         err.details
@@ -327,16 +328,16 @@ async fn deny_to_model_ask_reset_and_abort_run_escalations() {
         .with_escalation(LoopEscalation::Ask);
     let mut call4 = make_payload("c4", "fail", json!({"k": 1}));
     assert!(matches!(
-        hook.before_tool_call(&mut call4).await.unwrap(),
+        hook.before_tool_call(&ctx, &mut call4).await.unwrap(),
         ToolGate::Ask { .. }
     ));
     let mut approved_res = fail_res();
-    hook.after_tool_call(&call4, &mut approved_res)
+    hook.after_tool_call(&ctx, &call4, &mut approved_res)
         .await
         .unwrap();
     let mut call5 = make_payload("c5", "fail", json!({"k": 1}));
     assert_eq!(
-        hook.before_tool_call(&mut call5).await.unwrap(),
+        hook.before_tool_call(&ctx, &mut call5).await.unwrap(),
         ToolGate::Allow
     );
 
@@ -346,7 +347,7 @@ async fn deny_to_model_ask_reset_and_abort_run_escalations() {
         .with_escalation(LoopEscalation::AbortRun);
     let mut call6 = make_payload("c6", "fail", json!({"k": 1}));
     assert!(matches!(
-        hook.before_tool_call(&mut call6).await.unwrap(),
+        hook.before_tool_call(&ctx, &mut call6).await.unwrap(),
         ToolGate::AbortRun { .. }
     ));
     let record = state
@@ -398,18 +399,19 @@ async fn disabled_tier_and_in_flight_cleanup() {
     let state = Arc::new(Mutex::new(FailureLoopState::new()));
     let hook = RuntimeFailureLoopGuardHook::new(Arc::clone(&cfg), Arc::clone(&state));
 
+    let ctx = loom_core::ReadonlyContext::default();
     let mut c1 = make_payload("c1", "ok", json!({}));
     assert_eq!(
-        hook.before_tool_call(&mut c1).await.unwrap(),
+        hook.before_tool_call(&ctx, &mut c1).await.unwrap(),
         ToolGate::Allow
     );
     let mut r1 = ok_res();
-    hook.after_tool_call(&c1, &mut r1).await.unwrap();
+    hook.after_tool_call(&ctx, &c1, &mut r1).await.unwrap();
 
     // non_error_threshold == 0 skips non-error entries in escalation check.
     let mut c2 = make_payload("c2", "ok", json!({}));
     assert_eq!(
-        hook.before_tool_call(&mut c2).await.unwrap(),
+        hook.before_tool_call(&ctx, &mut c2).await.unwrap(),
         ToolGate::Allow
     );
     assert_eq!(state.lock().unwrap().in_flight_counts(), (1, 0));
@@ -421,13 +423,13 @@ async fn disabled_tier_and_in_flight_cleanup() {
     // DenyToModel removes its own call id from in_flight_calls immediately.
     let mut c3 = make_payload("c3", "fail", json!({}));
     assert_eq!(
-        hook.before_tool_call(&mut c3).await.unwrap(),
+        hook.before_tool_call(&ctx, &mut c3).await.unwrap(),
         ToolGate::Allow
     );
     let mut fail = ToolResult::error_kind(ErrorKind::ToolError, "boom");
-    hook.after_tool_call(&c3, &mut fail).await.unwrap();
+    hook.after_tool_call(&ctx, &c3, &mut fail).await.unwrap();
     let mut c4 = make_payload("c4", "fail", json!({}));
-    assert!(hook.before_tool_call(&mut c4).await.is_err());
+    assert!(hook.before_tool_call(&ctx, &mut c4).await.is_err());
     assert_eq!(state.lock().unwrap().in_flight_counts(), (0, 0));
 }
 

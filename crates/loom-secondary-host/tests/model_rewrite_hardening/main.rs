@@ -131,6 +131,7 @@ pub(crate) struct AskHook;
 impl Hook for AskHook {
     async fn before_provider_request(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         Ok(Verdict::Ask {
@@ -323,6 +324,7 @@ async fn runtime_session_rechecks_redacting_and_once_model_request_hooks_and_enf
     impl Hook for RedactSecretHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             request: &mut ModelRequest,
         ) -> Result<Verdict, LoomError> {
             for msg in &mut request.messages {
@@ -377,6 +379,7 @@ async fn runtime_session_rechecks_redacting_and_once_model_request_hooks_and_enf
     impl Hook for OnceDenyHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             request: &mut ModelRequest,
         ) -> Result<Verdict, LoomError> {
             let has_banned = request.all_messages().any(|m| {

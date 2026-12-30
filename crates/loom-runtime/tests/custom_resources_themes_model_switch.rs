@@ -436,6 +436,7 @@ impl loom_core::Hook for SelectionRecordingHook {
 
     async fn model_select(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         selection: &mut loom_core::ModelSelectionContext,
     ) -> Result<loom_core::ModelSelectionAction, loom_core::LoomError> {
         self.model_triggers
@@ -447,6 +448,7 @@ impl loom_core::Hook for SelectionRecordingHook {
 
     async fn thinking_select(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         selection: &mut loom_core::ModelSelectionContext,
     ) -> Result<loom_core::ModelSelectionAction, loom_core::LoomError> {
         self.thinking_triggers

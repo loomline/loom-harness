@@ -167,7 +167,11 @@ struct RecordingCompactionHook {
 
 #[async_trait]
 impl Hook for RecordingCompactionHook {
-    async fn compact_before(&self, _messages: &[Message]) -> Result<Verdict, LoomError> {
+    async fn compact_before(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _messages: &[Message],
+    ) -> Result<Verdict, LoomError> {
         self.before_calls.fetch_add(1, Ordering::SeqCst);
         if self.deny_before {
             Ok(Verdict::Deny {
@@ -178,12 +182,20 @@ impl Hook for RecordingCompactionHook {
         }
     }
 
-    async fn compact_summary(&self, _messages: &[Message]) -> Result<Option<String>, LoomError> {
+    async fn compact_summary(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _messages: &[Message],
+    ) -> Result<Option<String>, LoomError> {
         self.summary_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self.claim_summary.clone())
     }
 
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         self.events.lock().unwrap().push(event.clone());
         Ok(())
     }

@@ -455,6 +455,7 @@ struct UntrustedInjectionHook {
 impl Hook for UntrustedInjectionHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Ok(vec![
@@ -570,6 +571,7 @@ struct RunawayExtensionHook;
 impl Hook for RunawayExtensionHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         // ~15,000 estimated tokens across low-priority reminders and oversized retrieval.
@@ -606,6 +608,7 @@ struct ErrorEvidenceS3Hook;
 impl Hook for ErrorEvidenceS3Hook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Ok(vec![
@@ -697,6 +700,7 @@ struct S3GovernanceTestHook {
 impl Hook for S3GovernanceTestHook {
     async fn before_provider_request(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         let formatter = DefaultProvenanceFormatter;

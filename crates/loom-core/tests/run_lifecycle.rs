@@ -44,7 +44,11 @@ struct RecordingHook {
 
 #[async_trait]
 impl Hook for RecordingHook {
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         let label = match event {
             HookEvent::ToolCallEnd { tool_name, .. } => format!("tool_end:{tool_name}"),
             HookEvent::TurnEnd { turn } => format!("turn_end:{turn}"),
@@ -83,7 +87,11 @@ struct FailAfterProviderResponse;
 
 #[async_trait]
 impl Hook for FailAfterProviderResponse {
-    async fn after_provider_response(&self, _message: &mut Message) -> Result<(), LoomError> {
+    async fn after_provider_response(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _message: &mut Message,
+    ) -> Result<(), LoomError> {
         Err(LoomError::new(
             ErrorKind::InvalidRequest,
             "post-message policy stop",

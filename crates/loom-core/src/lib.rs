@@ -30,6 +30,7 @@ pub mod run;
 pub mod streaming_json;
 pub mod tool;
 mod tool_batch;
+mod tool_batch_types;
 mod tool_exec;
 mod tool_failure;
 pub mod tool_validate;

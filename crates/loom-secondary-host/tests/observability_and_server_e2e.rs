@@ -54,7 +54,11 @@ struct SecretReasonHook;
 
 #[async_trait]
 impl Hook for SecretReasonHook {
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         if call.tool_name == "guarded_fetch" {
             return Ok(ToolGate::DenyToModel {
                 reason: "blocked api_key=super-secret-value Bearer secret-bearer-tok call_lease=lease-raw-99".to_string(),

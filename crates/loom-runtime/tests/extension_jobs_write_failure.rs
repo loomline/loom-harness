@@ -123,6 +123,7 @@ async fn failing_store_on_started_write_propagates_and_retries_cleanly() {
         model: "test-model".to_string(),
         params: ModelParams::default(),
         max_output_tokens: Some(128),
+        execution: None,
     }));
 
     let service = ScopedJobService::new().with_runtime_handle(tokio::runtime::Handle::current());
@@ -204,6 +205,7 @@ async fn failing_store_on_terminal_cancel_write_propagates_and_retries_cleanly()
         model: "test-model".to_string(),
         params: ModelParams::default(),
         max_output_tokens: Some(128),
+        execution: None,
     }));
 
     let service = ScopedJobService::new().with_runtime_handle(tokio::runtime::Handle::current());
@@ -272,6 +274,7 @@ async fn idempotency_uses_stable_branch_id_across_turns() {
         model: "test-model".to_string(),
         params: ModelParams::default(),
         max_output_tokens: Some(128),
+        execution: None,
     }));
 
     let service = ScopedJobService::new().with_runtime_handle(tokio::runtime::Handle::current());

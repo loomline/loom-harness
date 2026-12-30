@@ -105,13 +105,18 @@ async fn rpc_before_settle_and_command_complete_enforce_contracts() {
 
     let hook = &contributions.hooks().next().expect("hook").hook;
     let action = hook
-        .before_settle(false)
+        .before_settle(&loom_core::ReadonlyContext::default(), false)
         .await
         .expect("valid before_settle")
         .expect("Some action");
     assert_eq!(action.control, TurnControl::ForceContinue);
     assert_eq!(action.reason.as_deref(), Some("pending verification"));
-    assert!(hook.before_settle(true).await.unwrap().is_none());
+    assert!(
+        hook.before_settle(&loom_core::ReadonlyContext::default(), true)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let _ = loaded.shutdown(Duration::from_millis(500)).await;
 
@@ -126,7 +131,7 @@ async fn rpc_before_settle_and_command_complete_enforce_contracts() {
         .expect("load blank-reason rpc extension");
     let blank_hook = &blank_gen.contributions().hooks().next().expect("hook").hook;
     let err = blank_hook
-        .before_settle(false)
+        .before_settle(&loom_core::ReadonlyContext::default(), false)
         .await
         .expect_err("blank reason over RPC must be rejected");
     assert_eq!(err.kind, ErrorKind::InvalidRequest);

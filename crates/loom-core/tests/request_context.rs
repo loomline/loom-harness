@@ -71,7 +71,11 @@ struct TransformHook {
 
 #[async_trait]
 impl Hook for TransformHook {
-    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+    async fn transform_context(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        context: &mut ContextTransform<'_>,
+    ) -> Result<(), LoomError> {
         self.log.lock().unwrap().push("transform_context".into());
         context.messages.push(Message::user("ctx-injected"));
         Ok(())
@@ -122,6 +126,7 @@ impl ContextHook {
 impl Hook for ContextHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         self.log
@@ -157,7 +162,11 @@ struct ConvertHook {
 
 #[async_trait]
 impl Hook for ConvertHook {
-    async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+    async fn convert_to_llm(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        messages: &mut Vec<Message>,
+    ) -> Result<(), LoomError> {
         self.log.lock().unwrap().push("convert_to_llm".into());
         self.observed
             .lock()
@@ -436,6 +445,7 @@ struct FailingContextHook {
 impl Hook for FailingContextHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Err(self.error.clone())
@@ -476,6 +486,7 @@ struct PanickingContextHook;
 impl Hook for PanickingContextHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         panic!("context boom");

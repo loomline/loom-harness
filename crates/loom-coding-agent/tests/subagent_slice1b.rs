@@ -364,7 +364,9 @@ async fn builtins_exclude_default_components_context_files_rules_and_self_clonin
         .with_inject_context_files(false)
         .with_exclude_default_components(true);
     let mut sections = vec![PromptSection::new("subagent_definition", "Body", "ONLY")];
-    hook.on_system_prompt(&mut sections).await.unwrap();
+    hook.on_system_prompt(&loom_core::ReadonlyContext::default(), &mut sections)
+        .await
+        .unwrap();
     assert_eq!(sections.len(), 1);
     assert_eq!(sections[0].id, "subagent_definition");
 

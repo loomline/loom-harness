@@ -330,7 +330,10 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
         annotations: ToolAnnotations::default(),
         read_only: false,
     };
-    let decision = hook.before_tool_call(&mut blocked).await.unwrap();
+    let decision = hook
+        .before_tool_call(&loom_core::ReadonlyContext::default(), &mut blocked)
+        .await
+        .unwrap();
     assert_eq!(
         decision,
         ToolGate::DenyToModel {
@@ -349,7 +352,10 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
         annotations: ToolAnnotations::default(),
         read_only: false,
     };
-    let decision = hook.before_tool_call(&mut rewrite).await.unwrap();
+    let decision = hook
+        .before_tool_call(&loom_core::ReadonlyContext::default(), &mut rewrite)
+        .await
+        .unwrap();
     assert_eq!(
         decision,
         ToolGate::Rewrite {
@@ -360,7 +366,10 @@ async fn full_lifecycle_tools_commands_hooks_middleware_bus_and_rpc_method() {
     assert_eq!(rewrite.arguments["rewritten"], json!(true));
 
     let mut sections = vec![PromptSection::new("base", "Base", "hi")];
-    prompt_hook.on_system_prompt(&mut sections).await.unwrap();
+    prompt_hook
+        .on_system_prompt(&loom_core::ReadonlyContext::default(), &mut sections)
+        .await
+        .unwrap();
     assert!(sections.iter().any(|s| s.id == "v2-hook"));
 
     // Middleware request/response wrapping.

@@ -497,14 +497,17 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
 
     // Request 1 (t = 0s, 2 batches <= keep_batches): epoch 1, verbatim.
     let r1 = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &[],
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &[],
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     assert_eq!(projector.last_report().unwrap().context_epoch, 1);
     assert_eq!(r1[2], messages[2]);
@@ -528,14 +531,17 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
     // Request 2 (t = 60s < 300s TTL, tokens < soft_limit 100k): MUST stay in epoch 1 verbatim!
     offset_secs.store(60, Ordering::SeqCst);
     let r2 = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &[],
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &[],
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let rep2 = projector.last_report().unwrap();
     assert_eq!(rep2.context_epoch, 1);
@@ -550,14 +556,17 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
     // Request 3 (t = 400s -> 340s elapsed >= 300s TTL): triggers batch microcompact -> epoch 2!
     offset_secs.store(400, Ordering::SeqCst);
     let r3 = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &[],
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &[],
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let rep3 = projector.last_report().unwrap();
     assert_eq!(rep3.context_epoch, 2);
@@ -588,14 +597,17 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
     offset_secs.store(410, Ordering::SeqCst);
     messages.push(Message::user("follow-up"));
     let r4 = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &[],
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &[],
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let rep4 = projector.last_report().unwrap();
     assert_eq!(rep4.context_epoch, 2);
@@ -618,14 +630,17 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
     projector.set_soft_limit_tokens(Some(100));
     offset_secs.store(420, Ordering::SeqCst);
     let _r5 = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &[],
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &[],
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let rep5 = projector.last_report().unwrap();
     assert_eq!(
@@ -661,14 +676,17 @@ fn projector_batch_microcompact_triggers_on_soft_limit_idle_ttl_respects_compact
     }
     offset_secs.store(425, Ordering::SeqCst);
     let _r6 = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &[],
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &[],
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let rep6 = projector.last_report().unwrap();
     assert_eq!(rep6.context_epoch, 3);

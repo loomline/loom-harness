@@ -215,7 +215,11 @@ impl ContextPromptHook {
 
 #[async_trait::async_trait]
 impl Hook for ContextPromptHook {
-    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
         // Explicit per-hook trust only: a hook without a trust decision fails
         // closed instead of consulting shared process state.
         let trusted = self.trust_project.unwrap_or(false);

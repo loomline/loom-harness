@@ -58,6 +58,7 @@ struct SecondaryGoalAndRetrievalHook {
 impl Hook for SecondaryGoalAndRetrievalHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Ok(vec![
@@ -144,7 +145,11 @@ struct CustomMarkerProjector {
 }
 
 impl RequestProjector for CustomMarkerProjector {
-    fn project(&self, input: &ProjectionInput<'_>) -> Result<Vec<Message>, LoomError> {
+    fn project(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        input: &ProjectionInput<'_>,
+    ) -> Result<Vec<Message>, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut out = input.messages.to_vec();
         out.push(Message::user("[custom-e2e-projector]"));
@@ -629,6 +634,7 @@ async fn late_before_provider_request_hook_cannot_bypass_runtime_request_gate() 
     impl Hook for LateBypassAttemptHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             request: &mut loom_core::ModelRequest,
         ) -> Result<loom_core::Verdict, LoomError> {
             request.prompt_cache_key = None;

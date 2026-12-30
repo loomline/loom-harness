@@ -24,7 +24,11 @@ struct TaggingProjector {
 }
 
 impl RequestProjector for TaggingProjector {
-    fn project(&self, input: &ProjectionInput<'_>) -> Result<Vec<Message>, LoomError> {
+    fn project(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        input: &ProjectionInput<'_>,
+    ) -> Result<Vec<Message>, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut out = input.messages.to_vec();
         out.push(Message::user("[custom-projector-marker]"));
@@ -139,6 +143,7 @@ struct OversizedS3Hook {
 impl Hook for OversizedS3Hook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Ok(vec![
@@ -456,6 +461,7 @@ struct SecondaryS3ItemHook {
 impl Hook for SecondaryS3ItemHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Ok(vec![ContextItem::new(

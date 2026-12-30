@@ -500,6 +500,7 @@ struct AfterRecorder {
 impl Hook for AfterRecorder {
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &loom_core::ToolCallPayload,
         _result: &mut ToolResult,
     ) -> Result<loom_core::ToolResultAction, LoomError> {
@@ -660,12 +661,20 @@ struct CaptureHook {
 
 #[async_trait]
 impl Hook for CaptureHook {
-    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
         sections.push(PromptSection::new("hook", "Hook", "added by hook"));
         Ok(())
     }
 
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         self.events.lock().unwrap().push(event.clone());
         Ok(())
     }
@@ -821,13 +830,18 @@ fn hook_emit_and_on_system_prompt_propagate_errors_and_stop_the_chain() {
     impl Hook for FailingHook {
         async fn on_system_prompt(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _sections: &mut Vec<PromptSection>,
         ) -> Result<(), LoomError> {
             self.log.lock().unwrap().push("failing:prompt".into());
             Err(LoomError::config("bad prompt"))
         }
 
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             self.log
                 .lock()
                 .unwrap()
@@ -874,6 +888,7 @@ fn hook_error_during_system_prompt_ends_run_with_error_event() {
     impl Hook for FailingPromptHook {
         async fn on_system_prompt(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _sections: &mut Vec<PromptSection>,
         ) -> Result<(), LoomError> {
             Err(LoomError::config("prompt hook failed"))
@@ -905,7 +920,11 @@ fn hook_emit_error_during_turn_fails_open() {
     struct FailingTurnHook;
     #[async_trait]
     impl Hook for FailingTurnHook {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             if matches!(event, HookEvent::TurnStart { .. }) {
                 Err(LoomError::config("turn hook failed"))
             } else {
@@ -937,7 +956,11 @@ fn agent_start_hook_error_fails_open_and_continues() {
     }
     #[async_trait]
     impl Hook for FailingAgentStartHook {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             self.events.lock().unwrap().push(event.clone());
             if matches!(event, HookEvent::AgentStart) {
                 Err(LoomError::config("agent start failed"))

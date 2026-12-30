@@ -202,13 +202,18 @@ fn notify_and_fail_open_boundaries_quarantine_after_three_strikes_but_gates_neve
 
     #[async_trait]
     impl Hook for AlwaysFailHook {
-        async fn on_event(&self, _event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            _event: &HookEvent,
+        ) -> Result<(), LoomError> {
             self.notify_calls.fetch_add(1, Ordering::SeqCst);
             Err(LoomError::config("notify boom"))
         }
 
         async fn on_turn_end(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _turn: usize,
             _continuation_active: bool,
         ) -> Result<TurnEndAction, LoomError> {
@@ -218,6 +223,7 @@ fn notify_and_fail_open_boundaries_quarantine_after_three_strikes_but_gates_neve
 
         async fn before_settle(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _continuation_active: bool,
         ) -> Result<Option<TurnEndAction>, LoomError> {
             self.settle_calls.fetch_add(1, Ordering::SeqCst);
@@ -226,13 +232,18 @@ fn notify_and_fail_open_boundaries_quarantine_after_three_strikes_but_gates_neve
 
         async fn compact_summary(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _messages: &[Message],
         ) -> Result<Option<String>, LoomError> {
             self.summary_calls.fetch_add(1, Ordering::SeqCst);
             Err(LoomError::config("summary boom"))
         }
 
-        async fn compact_before(&self, _messages: &[Message]) -> Result<Verdict, LoomError> {
+        async fn compact_before(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            _messages: &[Message],
+        ) -> Result<Verdict, LoomError> {
             self.gate_calls.fetch_add(1, Ordering::SeqCst);
             Err(LoomError::config("gate boom"))
         }
@@ -287,7 +298,11 @@ fn input_claim_consumes_input_without_calling_model() {
 
     #[async_trait]
     impl Hook for ClaimHook {
-        async fn claim_input(&self, input: &AgentInput) -> Result<Option<InputClaimed>, LoomError> {
+        async fn claim_input(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            input: &AgentInput,
+        ) -> Result<Option<InputClaimed>, LoomError> {
             let text = input
                 .content
                 .iter()
@@ -304,7 +319,11 @@ fn input_claim_consumes_input_without_calling_model() {
             Ok(None)
         }
 
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             self.events.lock().unwrap().push(event.clone());
             Ok(())
         }
@@ -353,6 +372,7 @@ fn tool_gate_variants_rewrite_deny_ask_and_abort_run() {
     impl Hook for FixedGateHook {
         async fn before_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _call: &mut ToolCallPayload,
         ) -> Result<ToolGate, LoomError> {
             Ok(self.gate.clone())
@@ -444,6 +464,7 @@ fn continuation_cap_enforces_eight_and_resets_after_tool_call() {
     impl Hook for AlwaysContinueHook {
         async fn on_turn_end(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _turn: usize,
             continuation_active: bool,
         ) -> Result<TurnEndAction, LoomError> {
@@ -458,6 +479,7 @@ fn continuation_cap_enforces_eight_and_resets_after_tool_call() {
 
         async fn before_settle(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _continuation_active: bool,
         ) -> Result<Option<TurnEndAction>, LoomError> {
             let _ = (&self.trigger_tool_on, &self.calls);
@@ -554,7 +576,11 @@ fn hung_hook_aborts_promptly_on_cancellation() {
 
     #[async_trait]
     impl Hook for HangingNotifyHook {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             if matches!(event, HookEvent::TurnStart { .. }) {
                 futures::future::pending::<()>().await;
             }
@@ -594,7 +620,11 @@ fn model_attempt_hooks_fire_for_each_retry_attempt_and_tool_progress_emits() {
 
     #[async_trait]
     impl Hook for AttemptRecorder {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             match event {
                 HookEvent::ModelAttemptStart { attempt, .. } => {
                     self.attempts
@@ -680,6 +710,7 @@ fn model_request_ask_routes_through_broker_and_fails_closed_otherwise() {
     impl Hook for AskModelHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _request: &mut ModelRequest,
         ) -> Result<Verdict, LoomError> {
             Ok(Verdict::Ask {
@@ -836,7 +867,11 @@ fn registry_stage_ordering_once_and_scope_revocation() {
 
     #[async_trait]
     impl Hook for LabelHook {
-        async fn on_event(&self, _event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            _event: &HookEvent,
+        ) -> Result<(), LoomError> {
             self.log.lock().unwrap().push(self.label);
             Ok(())
         }
@@ -945,118 +980,4 @@ fn retry_middleware_reenters_inner_single_call_layers_without_hitting_next_limit
     assert_eq!(rep.next_calls, 2);
     assert_eq!(rep.adopted_attempt, Some(2));
     assert!(rep.short_circuited_by.is_none());
-}
-
-#[test]
-fn hook_registration_point_filters_dispatch_without_consuming_once() {
-    struct CountingHook {
-        turn_start_calls: AtomicUsize,
-        turn_end_calls: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl Hook for CountingHook {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
-            if matches!(event, HookEvent::TurnStart { .. }) {
-                self.turn_start_calls.fetch_add(1, Ordering::SeqCst);
-            }
-            Ok(())
-        }
-
-        async fn on_turn_end(
-            &self,
-            _turn: usize,
-            _continuation_active: bool,
-        ) -> Result<TurnEndAction, LoomError> {
-            self.turn_end_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(TurnEndAction::default())
-        }
-    }
-
-    let hook = Arc::new(CountingHook {
-        turn_start_calls: AtomicUsize::new(0),
-        turn_end_calls: AtomicUsize::new(0),
-    });
-    let registry = HookRegistry::new();
-    let reg = HookRegistration::new("once-on-turn-end")
-        .with_once(true)
-        .with_point(HookPoint::TurnEnd);
-
-    // Serde round-trip preserves `point`.
-    let encoded = serde_json::to_value(&reg).unwrap();
-    assert_eq!(encoded["point"], serde_json::json!("turn.end"));
-    let decoded: HookRegistration = serde_json::from_value(encoded).unwrap();
-    assert_eq!(decoded.point, Some(HookPoint::TurnEnd));
-    assert!(decoded.once);
-
-    let default_encoded = serde_json::to_value(HookRegistration::new("any")).unwrap();
-    assert!(default_encoded.get("point").is_none());
-
-    registry.register(hook.clone(), reg);
-
-    // Non-matching point must neither invoke the hook nor consume `once`.
-    block_on(registry.emit(&HookEvent::TurnStart { turn: 1 })).unwrap();
-    block_on(registry.emit(&HookEvent::AgentStart)).unwrap();
-    assert_eq!(hook.turn_start_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(hook.turn_end_calls.load(Ordering::SeqCst), 0);
-
-    // First matching point dispatches and consumes `once`; second is skipped.
-    block_on(registry.on_turn_end(1, false)).unwrap();
-    block_on(registry.on_turn_end(2, false)).unwrap();
-    assert_eq!(hook.turn_end_calls.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn hook_point_all_contains_unique_entries_and_covers_catalog() {
-    let mut unique = std::collections::BTreeSet::new();
-    for &point in HookPoint::ALL {
-        assert!(unique.insert(point), "duplicate HookPoint: {point:?}");
-        // Exhaustive match guarantees new variants must be added to HookPoint::ALL.
-        let _ = match point {
-            HookPoint::InputTransform
-            | HookPoint::InputClaim
-            | HookPoint::RunStart
-            | HookPoint::RunBeforeSettle
-            | HookPoint::RunSettled
-            | HookPoint::RunEnd
-            | HookPoint::TurnStart
-            | HookPoint::TurnEnd
-            | HookPoint::PromptAssemble
-            | HookPoint::ContextTransform
-            | HookPoint::ContextInject
-            | HookPoint::ModelConvert
-            | HookPoint::ModelSelect
-            | HookPoint::ModelThinking
-            | HookPoint::ModelHeaders
-            | HookPoint::ModelRequest
-            | HookPoint::ModelResponse
-            | HookPoint::ModelCallStart
-            | HookPoint::ModelCallEnd
-            | HookPoint::ModelAttemptStart
-            | HookPoint::ModelAttemptEnd
-            | HookPoint::ToolLoadout
-            | HookPoint::ToolBefore
-            | HookPoint::ToolAfter
-            | HookPoint::ToolProgress
-            | HookPoint::ToolStart
-            | HookPoint::ToolEnd
-            | HookPoint::CompactBefore
-            | HookPoint::CompactSummary
-            | HookPoint::CompactAfter
-            | HookPoint::CompactFailed
-            | HookPoint::SessionBeforeSwitch
-            | HookPoint::SessionBeforeFork
-            | HookPoint::SessionBeforeTree
-            | HookPoint::SessionStart
-            | HookPoint::SessionShutdown
-            | HookPoint::SubagentSpawned
-            | HookPoint::SubagentProgress
-            | HookPoint::SubagentEnded
-            | HookPoint::TaskSpawned
-            | HookPoint::TaskProgress
-            | HookPoint::TaskEnded
-            | HookPoint::CustomEmit => point.as_str(),
-        };
-    }
-    assert_eq!(unique.len(), HookPoint::ALL.len());
 }

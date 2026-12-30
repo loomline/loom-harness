@@ -68,7 +68,11 @@ struct MutatingPostProjectorHook {
 
 #[async_trait]
 impl Hook for MutatingPostProjectorHook {
-    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+    async fn transform_context(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        context: &mut ContextTransform<'_>,
+    ) -> Result<(), LoomError> {
         if self.mutate_transform_context.load(Ordering::SeqCst)
             && let Some(first) = context.messages.first_mut()
         {
@@ -79,6 +83,7 @@ impl Hook for MutatingPostProjectorHook {
 
     async fn before_provider_request(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         if self.mutate_before_provider.load(Ordering::SeqCst)
@@ -184,6 +189,7 @@ struct ControllableAbortHook {
 impl Hook for ControllableAbortHook {
     async fn transform_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &mut ContextTransform<'_>,
     ) -> Result<(), LoomError> {
         if matches!(*self.mode.lock().unwrap(), HookAbortMode::TransformErr) {
@@ -197,6 +203,7 @@ impl Hook for ControllableAbortHook {
 
     async fn before_provider_request(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         match *self.mode.lock().unwrap() {
@@ -399,6 +406,7 @@ async fn deterministic_post_projector_system_and_tool_hook_does_not_thrash_epoch
     impl Hook for StableFooterAndToolHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             request: &mut ModelRequest,
         ) -> Result<Verdict, LoomError> {
             let sys = request.system.get_or_insert_with(String::new);
@@ -456,6 +464,7 @@ async fn post_projector_system_mutation_with_active_frozen_overrides_preserves_o
     impl Hook for ToggleSystemHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             request: &mut ModelRequest,
         ) -> Result<Verdict, LoomError> {
             let tag = self.tag.lock().unwrap().clone();
@@ -640,6 +649,7 @@ async fn late_before_provider_request_s3_items_are_wrapped_capped_and_cache_key_
     impl Hook for LateUntrustedS3Hook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             request: &mut ModelRequest,
         ) -> Result<Verdict, LoomError> {
             request.prompt_cache_key = None;

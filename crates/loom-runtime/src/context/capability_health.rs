@@ -146,6 +146,7 @@ impl CapabilityHealthHook {
 impl Hook for CapabilityHealthHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         let snapshot = self

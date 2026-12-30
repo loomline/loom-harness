@@ -43,7 +43,11 @@ impl PlanBeforeToolCallHook {
 
 #[async_trait]
 impl Hook for PlanBeforeToolCallHook {
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         if !self.plan.is_active() {
             return Ok(ToolGate::Allow);
         }
@@ -107,6 +111,7 @@ impl PlanRequestContextHook {
 impl Hook for PlanRequestContextHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         let active = self.plan.is_active();

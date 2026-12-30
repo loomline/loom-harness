@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use loom_core::{
-    CancellationToken, ErrorKind, LoomError, ModelEvent, ModelRequest, ModelStream, Usage,
+    CancellationToken, ErrorKind, ErrorPhase, LoomError, ModelEvent, ModelRequest, ModelStream,
+    Usage,
 };
 use serde_json::Value;
 use tracing::Instrument;
@@ -248,8 +249,54 @@ fn apply_response_retry_headers(mut error: LoomError, retry_headers: &RetryHeade
     error
 }
 
+fn parse_traceparent_ids(traceparent: &str) -> (Option<&str>, Option<&str>) {
+    let mut parts = traceparent.split('-');
+    let Some(_version) = parts.next() else {
+        return (None, None);
+    };
+    let trace_id = parts.next().filter(|s| !s.is_empty());
+    let span_id = parts.next().filter(|s| !s.is_empty());
+    (trace_id, span_id)
+}
+
+fn effective_read_timeout(
+    idle_timeout: Option<Duration>,
+    deadline: Option<loom_core::Deadline>,
+) -> (Option<Duration>, bool) {
+    match (idle_timeout, deadline) {
+        (Some(idle), Some(dl)) => {
+            let rem = dl.remaining();
+            if rem <= idle {
+                (Some(rem), true)
+            } else {
+                (Some(idle), false)
+            }
+        }
+        (Some(idle), None) => (Some(idle), false),
+        (None, Some(dl)) => (Some(dl.remaining()), true),
+        (None, None) => (None, false),
+    }
+}
+
+async fn race_deadline<F, T>(fut: F, deadline: loom_core::Deadline) -> Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    if deadline.is_expired() {
+        return Err(());
+    }
+    let delay = futures_timer::Delay::new(deadline.remaining());
+    futures::pin_mut!(fut);
+    futures::pin_mut!(delay);
+    match futures::future::select(fut, delay).await {
+        futures::future::Either::Left((value, _)) => Ok(value),
+        futures::future::Either::Right((_, _)) => Err(()),
+    }
+}
+
 /// Execute a single streaming SSE POST request with validation, header hooks,
-/// one-shot 401 refresh signaling, idle timeout, and cancellation handling.
+/// one-shot 401 refresh signaling, idle timeout, deadline enforcement, trace
+/// propagation, and cancellation handling.
 pub(crate) fn stream_sse<B, D, M>(
     config: SseTransportConfig,
     request: ModelRequest,
@@ -264,12 +311,27 @@ where
     D: StreamDecoder + 'static,
 {
     Box::pin(async_stream::stream! {
+        let traceparent = request.attempt.trace.traceparent.clone();
+        let (trace_id, span_id) = traceparent
+            .as_deref()
+            .map(parse_traceparent_ids)
+            .unwrap_or((None, None));
         let request_span = tracing::debug_span!(
             "provider.request",
             provider = %config.provider_name,
             model = %request.model,
+            trace_id = trace_id.unwrap_or(""),
+            span_id = span_id.unwrap_or(""),
             status = tracing::field::Empty,
         );
+        let deadline = request.attempt.deadline;
+        if deadline.is_some_and(loom_core::Deadline::is_expired) {
+            yield ModelEvent::Error(
+                LoomError::deadline_exceeded("provider request deadline exceeded before start")
+                    .with_phase(ErrorPhase::Transport),
+            );
+            return;
+        }
         if let Err(error) = validate_request_media(&request, config.media_limits) {
             yield ModelEvent::Error(error);
             return;
@@ -289,7 +351,7 @@ where
         };
         let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
         let cancel = request.attempt.cancel.clone();
-        let mut headers = match prepare_request_headers_for_spec(
+        let header_fut = prepare_request_headers_for_spec(
             &config.auth,
             &config.extra_headers,
             &config.client,
@@ -298,15 +360,33 @@ where
             &config.url,
             body_text.as_bytes(),
             &cancel,
-        )
-        .await
-        {
-            Ok(headers) => headers,
-            Err(error) if error.kind == ErrorKind::Cancelled => return,
-            Err(error) => {
-                yield ModelEvent::Error(error);
-                return;
-            }
+        );
+        let mut headers = match deadline {
+            Some(dl) => match race_deadline(header_fut, dl).await {
+                Ok(Ok(headers)) => headers,
+                Ok(Err(error)) if error.kind == ErrorKind::Cancelled => return,
+                Ok(Err(error)) => {
+                    yield ModelEvent::Error(error);
+                    return;
+                }
+                Err(()) => {
+                    yield ModelEvent::Error(
+                        LoomError::deadline_exceeded(
+                            "provider request deadline exceeded while resolving headers",
+                        )
+                        .with_phase(ErrorPhase::Transport),
+                    );
+                    return;
+                }
+            },
+            None => match header_fut.await {
+                Ok(headers) => headers,
+                Err(error) if error.kind == ErrorKind::Cancelled => return,
+                Err(error) => {
+                    yield ModelEvent::Error(error);
+                    return;
+                }
+            },
         };
         if let Err(error) = apply_header_hooks(
             &config.header_hooks,
@@ -317,17 +397,38 @@ where
             yield ModelEvent::Error(error);
             return;
         }
+        if let Some(tp) = traceparent.as_deref() {
+            ensure_header(&mut headers, "traceparent", tp);
+        }
         for (name, value) in &config.merge_csv_headers {
             merge_csv_header(&mut headers, name, value);
         }
 
+        if deadline.is_some_and(loom_core::Deadline::is_expired) {
+            yield ModelEvent::Error(
+                LoomError::deadline_exceeded("provider request deadline exceeded before send")
+                    .with_phase(ErrorPhase::Transport),
+            );
+            return;
+        }
+
         // One attempt only: retries are owned by the core RetryMiddleware.
         let started_at = Instant::now();
-        let outcome = send_once(config.error_label, &cancel, || {
+        let send_fut = send_once(config.error_label, &cancel, || {
             apply_headers(config.client.post(&config.url), &headers).body(body_text.clone())
         })
-        .instrument(request_span.clone())
-        .await;
+        .instrument(request_span.clone());
+        let outcome = match deadline {
+            Some(dl) => match race_deadline(send_fut, dl).await {
+                Ok(outcome) => outcome,
+                Err(()) => SendOutcome::Error(
+                    LoomError::deadline_exceeded("provider request deadline exceeded")
+                        .with_phase(ErrorPhase::Transport),
+                    None,
+                ),
+            },
+            None => send_fut.await,
+        };
 
         let response = match outcome {
             SendOutcome::Cancelled => return,
@@ -389,10 +490,24 @@ where
         let mut cancelled = false;
 
         'read: loop {
+            if deadline.is_some_and(loom_core::Deadline::is_expired) {
+                let error = apply_response_retry_headers(
+                    LoomError::deadline_exceeded("provider stream deadline exceeded")
+                        .with_phase(ErrorPhase::Stream),
+                    &response_retry_headers,
+                );
+                observer_state.set_error(&error.message);
+                observer_state.emit_once();
+                yield ModelEvent::Error(error);
+                terminated = true;
+                break 'read;
+            }
+            let (read_timeout, limited_by_deadline) =
+                effective_read_timeout(config.idle_timeout, deadline);
             match next_stream_or_cancel_with_timeout(
                 byte_stream.as_mut(),
                 &cancel,
-                config.idle_timeout,
+                read_timeout,
             )
             .instrument(request_span.clone())
             .await
@@ -402,10 +517,13 @@ where
                     break 'read;
                 }
                 NextOutcome::TimedOut => {
-                    let error = apply_response_retry_headers(
-                        stream_idle_timeout_error(),
-                        &response_retry_headers,
-                    );
+                    let base_err = if limited_by_deadline {
+                        LoomError::deadline_exceeded("provider stream deadline exceeded")
+                            .with_phase(ErrorPhase::Stream)
+                    } else {
+                        stream_idle_timeout_error()
+                    };
+                    let error = apply_response_retry_headers(base_err, &response_retry_headers);
                     observer_state.set_error(&error.message);
                     observer_state.emit_once();
                     yield ModelEvent::Error(error);
@@ -714,5 +832,156 @@ mod tests {
         let disabled = apply_response_retry_headers(LoomError::provider("nope"), &no_retry);
         assert!(!disabled.retryable);
         assert_eq!(disabled.retry_after_ms, Some(5000));
+    }
+
+    #[tokio::test]
+    async fn stream_sse_fails_closed_on_pre_expired_deadline_without_network_io() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/test"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("data: [DONE]\n\n"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let config = base_config(
+            format!("{}/v1/test", server.uri()),
+            ProviderAuthSpec::api_key("sk-test"),
+        );
+        let mut request = test_request();
+        let expired = Instant::now() - Duration::from_secs(1);
+        request.attempt.deadline = Some(loom_core::Deadline::from_instant(expired));
+
+        let events: Vec<ModelEvent> = stream_sse(
+            config,
+            request,
+            |_, _| Ok(json!({"ok": true})),
+            |_| DummyDecoder { label: "openai" },
+        )
+        .collect()
+        .await;
+
+        match events.as_slice() {
+            [ModelEvent::Error(err)] => {
+                assert_eq!(err.kind, ErrorKind::Timeout);
+                assert_eq!(
+                    err.details
+                        .as_ref()
+                        .and_then(|d| d.get("code"))
+                        .and_then(Value::as_str),
+                    Some("deadline_exceeded")
+                );
+            }
+            other => panic!("expected deadline_exceeded error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_sse_enforces_mid_request_deadline() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/test"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(250))
+                    .set_body_string("data: [DONE]\n\n"),
+            )
+            .mount(&server)
+            .await;
+
+        let config = base_config(
+            format!("{}/v1/test", server.uri()),
+            ProviderAuthSpec::api_key("sk-test"),
+        );
+        let mut request = test_request();
+        request.attempt.deadline = loom_core::Deadline::from_duration(Duration::from_millis(50));
+
+        let events: Vec<ModelEvent> = stream_sse(
+            config,
+            request,
+            |_, _| Ok(json!({"ok": true})),
+            |_| DummyDecoder { label: "openai" },
+        )
+        .collect()
+        .await;
+
+        match events.as_slice() {
+            [ModelEvent::Error(err)] => {
+                assert_eq!(err.kind, ErrorKind::Timeout);
+                assert_eq!(
+                    err.details
+                        .as_ref()
+                        .and_then(|d| d.get("code"))
+                        .and_then(Value::as_str),
+                    Some("deadline_exceeded")
+                );
+            }
+            other => panic!("expected deadline_exceeded error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_sse_injects_traceparent_without_overwriting_explicit_header() {
+        let server = MockServer::start().await;
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        Mock::given(method("POST"))
+            .and(path("/v1/test"))
+            .and(header("traceparent", tp))
+            .respond_with(ResponseTemplate::new(200).set_body_string("data: [DONE]\n\n"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = base_config(
+            format!("{}/v1/test", server.uri()),
+            ProviderAuthSpec::api_key("sk-test"),
+        );
+        let mut request = test_request();
+        request.attempt.trace = loom_core::TraceContext::new()
+            .with_traceparent(tp)
+            .expect("valid traceparent");
+
+        let events: Vec<ModelEvent> = stream_sse(
+            config,
+            request,
+            |_, _| Ok(json!({"ok": true})),
+            |_| DummyDecoder { label: "openai" },
+        )
+        .collect()
+        .await;
+        assert!(matches!(events.last(), Some(ModelEvent::Message(_))));
+
+        // Explicit header wins over trace context.
+        let server2 = MockServer::start().await;
+        let override_tp = "00-11111111111111111111111111111111-2222222222222222-01";
+        Mock::given(method("POST"))
+            .and(path("/v1/test"))
+            .and(header("traceparent", override_tp))
+            .respond_with(ResponseTemplate::new(200).set_body_string("data: [DONE]\n\n"))
+            .expect(1)
+            .mount(&server2)
+            .await;
+
+        let mut config2 = base_config(
+            format!("{}/v1/test", server2.uri()),
+            ProviderAuthSpec::api_key("sk-test"),
+        );
+        config2
+            .extra_headers
+            .push(("traceparent".to_string(), override_tp.to_string()));
+        let mut request2 = test_request();
+        request2.attempt.trace = loom_core::TraceContext::new()
+            .with_traceparent(tp)
+            .expect("valid traceparent");
+
+        let events2: Vec<ModelEvent> = stream_sse(
+            config2,
+            request2,
+            |_, _| Ok(json!({"ok": true})),
+            |_| DummyDecoder { label: "openai" },
+        )
+        .collect()
+        .await;
+        assert!(matches!(events2.last(), Some(ModelEvent::Message(_))));
     }
 }

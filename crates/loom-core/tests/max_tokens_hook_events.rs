@@ -41,7 +41,11 @@ struct ToolEventCounter {
 
 #[async_trait]
 impl Hook for ToolEventCounter {
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         match event {
             HookEvent::ToolCallStart { .. } => {
                 self.starts.fetch_add(1, Ordering::SeqCst);

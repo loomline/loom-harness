@@ -67,6 +67,7 @@ struct RewriteFirstAfterHook {
 impl Hook for RewriteFirstAfterHook {
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -86,6 +87,7 @@ struct BlockFirstAfterHook {
 impl Hook for BlockFirstAfterHook {
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -109,6 +111,7 @@ struct CancelFirstAfterHook {
 impl Hook for CancelFirstAfterHook {
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &ToolCallPayload,
         _result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -584,6 +587,7 @@ async fn skill_cache_does_not_commit_when_after_tool_call_returns_block_action()
     impl Hook for BlockActionAfterHook {
         async fn after_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &ToolCallPayload,
             _result: &mut ToolResult,
         ) -> Result<ToolResultAction, LoomError> {

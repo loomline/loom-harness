@@ -175,7 +175,8 @@ async fn dispatch_event(
         let _ = AssertUnwindSafe(hooks.emit(&event)).catch_unwind().await;
     }
     for observer in observers {
-        let _ = AssertUnwindSafe(observer.on_event(&event))
+        let ctx = loom_core::ReadonlyContext::default();
+        let _ = AssertUnwindSafe(observer.on_event(&ctx, &event))
             .catch_unwind()
             .await;
     }

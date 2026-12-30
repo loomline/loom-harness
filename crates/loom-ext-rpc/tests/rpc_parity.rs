@@ -243,9 +243,10 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     let turn_end_hook = hook_for(loom_core::HookPoint::TurnEnd);
     let loadout_hook = hook_for(loom_core::HookPoint::ToolLoadout);
 
+    let ctx = loom_core::ReadonlyContext::default();
     let mut rewrite_call = make_tool_payload("typed_rewrite");
     let gate = before_tool
-        .before_tool_call(&mut rewrite_call)
+        .before_tool_call(&ctx, &mut rewrite_call)
         .await
         .unwrap();
     assert!(matches!(gate, ToolGate::Rewrite { .. }));
@@ -258,7 +259,7 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
 
     assert_eq!(
         before_tool
-            .before_tool_call(&mut make_tool_payload("abort_me"))
+            .before_tool_call(&ctx, &mut make_tool_payload("abort_me"))
             .await
             .unwrap(),
         ToolGate::AbortRun {
@@ -267,7 +268,7 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     );
     assert_eq!(
         before_tool
-            .before_tool_call(&mut make_tool_payload("typed_ask"))
+            .before_tool_call(&ctx, &mut make_tool_payload("typed_ask"))
             .await
             .unwrap(),
         ToolGate::Ask {
@@ -276,7 +277,7 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     );
     assert_eq!(
         before_tool
-            .before_tool_call(&mut make_tool_payload("typed_deny"))
+            .before_tool_call(&ctx, &mut make_tool_payload("typed_deny"))
             .await
             .unwrap(),
         ToolGate::DenyToModel {
@@ -287,7 +288,7 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     let mut res_to_block = ToolResult::text("secret");
     assert_eq!(
         after_tool
-            .after_tool_call(&make_tool_payload("block_result"), &mut res_to_block)
+            .after_tool_call(&ctx, &make_tool_payload("block_result"), &mut res_to_block)
             .await
             .unwrap(),
         ToolResultAction::Block {
@@ -296,7 +297,11 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     );
     let mut res_to_replace = ToolResult::text("raw");
     let replaced = after_tool
-        .after_tool_call(&make_tool_payload("replace_result"), &mut res_to_replace)
+        .after_tool_call(
+            &ctx,
+            &make_tool_payload("replace_result"),
+            &mut res_to_replace,
+        )
         .await
         .unwrap();
     assert!(matches!(replaced, ToolResultAction::Replace(_)));
@@ -309,7 +314,7 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     };
     assert_eq!(
         model_req_hook
-            .before_provider_request(&mut req_deny)
+            .before_provider_request(&ctx, &mut req_deny)
             .await
             .unwrap(),
         Verdict::Deny {
@@ -317,9 +322,9 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
         }
     );
 
-    let turn_action = turn_end_hook.on_turn_end(1, false).await.unwrap();
+    let turn_action = turn_end_hook.on_turn_end(&ctx, 1, false).await.unwrap();
     assert_eq!(turn_action.control, TurnControl::ForceContinue);
-    let turn_action_2 = turn_end_hook.on_turn_end(2, true).await.unwrap();
+    let turn_action_2 = turn_end_hook.on_turn_end(&ctx, 2, true).await.unwrap();
     assert_eq!(turn_action_2.control, TurnControl::Continue);
 
     let descriptors = vec![
@@ -347,7 +352,7 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
         },
     ];
     let mut loadout = ToolLoadout::new(descriptors, Vec::new());
-    loadout_hook.tool_loadout(&mut loadout).await.unwrap();
+    loadout_hook.tool_loadout(&ctx, &mut loadout).await.unwrap();
     let hook = before_tool;
     assert!(!loadout.active_tools().contains(&"s1".to_string()));
     assert!(loadout.active_tools().contains(&"e1".to_string()));
@@ -399,7 +404,7 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     ];
     let mut metadata_loadout = ToolLoadout::new(metadata_descriptors, Vec::new());
     loadout_hook
-        .tool_loadout(&mut metadata_loadout)
+        .tool_loadout(&ctx, &mut metadata_loadout)
         .await
         .unwrap();
     assert!(!metadata_loadout.is_available("edit_file"));
@@ -539,7 +544,10 @@ async fn rpc_parity_leases_typed_hooks_middleware_and_cancel() {
     let mut sleep_hook = make_tool_payload("sleep_hook");
     sleep_hook.cancel = hook_cancel;
     let started = Instant::now();
-    let hook_err = hook.before_tool_call(&mut sleep_hook).await.unwrap_err();
+    let hook_err = hook
+        .before_tool_call(&ctx, &mut sleep_hook)
+        .await
+        .unwrap_err();
     assert_eq!(hook_err.kind, ErrorKind::Cancelled);
     assert!(started.elapsed() < Duration::from_secs(1));
 
@@ -926,7 +934,12 @@ for line in sys.stdin:
         .find(|h| h.has_point(loom_core::HookPoint::RunBeforeSettle))
         .expect("before_settle hook");
     assert!(
-        bs_hook.hook.before_settle(false).await.unwrap().is_none(),
+        bs_hook
+            .hook
+            .before_settle(&loom_core::ReadonlyContext::default(), false)
+            .await
+            .unwrap()
+            .is_none(),
         "empty {{}} from before_settle must return None"
     );
 

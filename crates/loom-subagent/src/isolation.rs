@@ -195,6 +195,7 @@ impl ChildScopedHeaderHook {
 impl Hook for ChildScopedHeaderHook {
     async fn provider_headers(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         context: &ProviderHeaderContext,
     ) -> Result<Vec<(String, String)>, LoomError> {
         (self.delegate)(self.scope.clone(), context.clone()).await

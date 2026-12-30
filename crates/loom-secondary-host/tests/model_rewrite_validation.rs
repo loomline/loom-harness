@@ -126,6 +126,7 @@ struct AskApprovalModelHook;
 impl Hook for AskApprovalModelHook {
     async fn before_provider_request(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         Ok(Verdict::Ask {
@@ -459,6 +460,7 @@ async fn runtime_session_rechecks_model_request_gate_hooks_on_semantic_rewrites(
     impl Hook for PolicyGateHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             request: &mut ModelRequest,
         ) -> Result<Verdict, LoomError> {
             let body: String = request

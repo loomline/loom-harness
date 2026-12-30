@@ -324,14 +324,17 @@ async fn hard_input_limit_error_emits_terminal_context_report() {
     let prompt = SystemPrompt::default();
     let params = ModelParams::default();
     let projected = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &[],
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &[],
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let request = ModelRequest {
         model: "m".to_string(),

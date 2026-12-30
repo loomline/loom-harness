@@ -15,7 +15,11 @@ struct FailModelCallEndHook;
 
 #[async_trait]
 impl Hook for FailModelCallEndHook {
-    async fn after_provider_response(&self, _message: &mut Message) -> Result<(), LoomError> {
+    async fn after_provider_response(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _message: &mut Message,
+    ) -> Result<(), LoomError> {
         Err(LoomError::new(
             ErrorKind::Internal,
             "after_provider_response failed",

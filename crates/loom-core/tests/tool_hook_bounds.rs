@@ -46,6 +46,7 @@ struct HangingAfterHook;
 impl Hook for HangingAfterHook {
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _call: &loom_core::ToolCallPayload,
         _result: &mut ToolResult,
     ) -> Result<loom_core::ToolResultAction, LoomError> {
@@ -174,6 +175,7 @@ struct BlockThenCancelAfterHook;
 impl Hook for BlockThenCancelAfterHook {
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &loom_core::ToolCallPayload,
         _result: &mut ToolResult,
     ) -> Result<loom_core::ToolResultAction, LoomError> {

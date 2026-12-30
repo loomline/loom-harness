@@ -62,6 +62,7 @@ struct BlockAnswerHook {
 impl Hook for BlockAnswerHook {
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &ToolCallPayload,
         _result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -147,6 +148,7 @@ fn after_tool_call_error_rejects_final_answer() {
     impl Hook for ErrorOnSevenHook {
         async fn after_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &ToolCallPayload,
             _result: &mut ToolResult,
         ) -> Result<ToolResultAction, LoomError> {
@@ -195,6 +197,7 @@ fn after_tool_call_replace_or_mutate_to_error_rejects_final_answer() {
     impl Hook for RejectByErrorMutationHook {
         async fn after_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &ToolCallPayload,
             result: &mut ToolResult,
         ) -> Result<ToolResultAction, LoomError> {
@@ -257,6 +260,7 @@ fn after_tool_call_replace_with_valid_structured_output_is_honored() {
     impl Hook for RewriteStructuredHook {
         async fn after_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &ToolCallPayload,
             result: &mut ToolResult,
         ) -> Result<ToolResultAction, LoomError> {
@@ -309,6 +313,7 @@ fn after_tool_call_replace_with_invalid_structured_output_triggers_retry() {
     impl Hook for RewriteInvalidOnceHook {
         async fn after_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &ToolCallPayload,
             _result: &mut ToolResult,
         ) -> Result<ToolResultAction, LoomError> {
@@ -351,6 +356,7 @@ fn after_tool_call_replace_with_json_text_is_honored() {
     impl Hook for RewriteTextJsonHook {
         async fn after_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &ToolCallPayload,
             _result: &mut ToolResult,
         ) -> Result<ToolResultAction, LoomError> {
@@ -392,6 +398,7 @@ fn after_tool_call_replace_with_redacted_text_does_not_leak_pre_hook_args() {
     impl Hook for RedactFirstAnswerHook {
         async fn after_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &ToolCallPayload,
             _result: &mut ToolResult,
         ) -> Result<ToolResultAction, LoomError> {
@@ -431,6 +438,7 @@ fn after_tool_call_in_place_content_edit_preserves_structured_output() {
     impl Hook for AnnotateContentHook {
         async fn after_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &ToolCallPayload,
             result: &mut ToolResult,
         ) -> Result<ToolResultAction, LoomError> {
@@ -495,6 +503,7 @@ fn before_tool_call_deny_and_rewrite_are_respected_on_final_answer() {
     impl Hook for GateFinalAnswerHook {
         async fn before_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &mut ToolCallPayload,
         ) -> Result<ToolGate, LoomError> {
             if call.tool_name != "final_answer" {
@@ -579,6 +588,7 @@ fn after_tool_call_panic_rejects_final_answer() {
     impl Hook for PanicFirstHook {
         async fn after_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &ToolCallPayload,
             _result: &mut ToolResult,
         ) -> Result<ToolResultAction, LoomError> {
@@ -620,6 +630,7 @@ fn cancellation_during_after_tool_call_returns_cancelled() {
     impl Hook for CancelInAfterHook {
         async fn after_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _call: &ToolCallPayload,
             _result: &mut ToolResult,
         ) -> Result<ToolResultAction, LoomError> {
@@ -680,6 +691,7 @@ fn before_tool_call_redirect_away_from_final_answer_does_not_accept_other_tool()
     impl Hook for RedirectFirstCallHook {
         async fn before_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &mut ToolCallPayload,
         ) -> Result<ToolGate, LoomError> {
             if call.tool_name == "final_answer" && self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -722,6 +734,7 @@ fn after_tool_call_timeout_rejects_final_answer() {
     impl Hook for SlowFirstAfterHook {
         async fn after_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             call: &ToolCallPayload,
             _result: &mut ToolResult,
         ) -> Result<ToolResultAction, LoomError> {
@@ -899,7 +912,11 @@ fn run_structured_drains_stream_so_run_settled_hook_fires() {
 
     #[async_trait]
     impl Hook for SettledHook {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             if let HookEvent::RunSettled { reason } = event {
                 self.settled.lock().unwrap().push(reason.clone());
             }

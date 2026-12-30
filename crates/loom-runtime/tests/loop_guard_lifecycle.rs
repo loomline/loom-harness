@@ -50,7 +50,11 @@ struct AlwaysAskExtensionHook;
 
 #[async_trait]
 impl Hook for AlwaysAskExtensionHook {
-    async fn before_tool_call(&self, _call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         Ok(ToolGate::Ask {
             reason: "extension asks".to_string(),
         })
@@ -219,7 +223,11 @@ struct RewriteToSameArgsHook;
 
 #[async_trait]
 impl Hook for RewriteToSameArgsHook {
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         if call.tool_name == "flaky" {
             return Ok(ToolGate::Rewrite {
                 arguments: json!({"x": 1}),

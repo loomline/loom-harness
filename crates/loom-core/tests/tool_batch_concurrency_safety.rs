@@ -147,7 +147,11 @@ struct FailToolEndHook;
 
 #[async_trait]
 impl Hook for FailToolEndHook {
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         if let HookEvent::ToolCallEnd { tool_name, .. } = event
             && tool_name == "a"
         {

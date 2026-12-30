@@ -10,6 +10,7 @@ use futures::stream::{BoxStream, Stream, StreamExt};
 
 use crate::cancellation::CancellationToken;
 use crate::event::AgentEvent;
+use crate::execution::AgentEventEnvelope;
 use crate::message::AgentInput;
 
 struct SteerQueueState {
@@ -252,7 +253,7 @@ impl RunControl {
 /// tool call tokens via their own drop guards), and only then releases the
 /// agent's in-flight guard.
 pub struct RunHandle {
-    stream: Option<BoxStream<'static, AgentEvent>>,
+    stream: Option<BoxStream<'static, AgentEventEnvelope>>,
     control: Arc<RunControl>,
     steering: SteerHandle,
     in_flight: Arc<AtomicBool>,
@@ -261,7 +262,7 @@ pub struct RunHandle {
 
 impl RunHandle {
     pub(crate) fn new(
-        stream: BoxStream<'static, AgentEvent>,
+        stream: BoxStream<'static, AgentEventEnvelope>,
         control: Arc<RunControl>,
         steering: SteerHandle,
         in_flight: Arc<AtomicBool>,
@@ -273,6 +274,27 @@ impl RunHandle {
             in_flight,
             shutdown_done: false,
         }
+    }
+
+    /// Poll the next authoritative [`AgentEventEnvelope`] carrying the core
+    /// loop's exact `(ExecutionRef, ExecutionFrame)` alongside the event.
+    pub fn poll_next_envelope(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<AgentEventEnvelope>> {
+        let poll = match self.stream.as_mut() {
+            Some(stream) => stream.poll_next_unpin(cx),
+            None => return Poll::Ready(None),
+        };
+        if matches!(poll, Poll::Ready(None)) {
+            self.shutdown();
+        }
+        poll
+    }
+
+    /// Receive the next authoritative [`AgentEventEnvelope`] emitted by this run.
+    pub async fn next_envelope(&mut self) -> Option<AgentEventEnvelope> {
+        futures::future::poll_fn(|cx| Pin::new(&mut *self).poll_next_envelope(cx)).await
     }
 
     /// Request cancellation of this run.
@@ -324,14 +346,8 @@ impl Drop for RunHandle {
 impl Stream for RunHandle {
     type Item = AgentEvent;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let poll = match self.stream.as_mut() {
-            Some(stream) => stream.poll_next_unpin(cx),
-            None => return Poll::Ready(None),
-        };
-        if matches!(poll, Poll::Ready(None)) {
-            self.shutdown();
-        }
-        poll
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.poll_next_envelope(cx)
+            .map(|opt| opt.map(|env| env.event))
     }
 }

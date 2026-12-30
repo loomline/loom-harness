@@ -2005,6 +2005,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tracing",
  "uuid",
 ]
 
@@ -2040,6 +2041,7 @@ dependencies = [
  "serde_yaml_ng",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

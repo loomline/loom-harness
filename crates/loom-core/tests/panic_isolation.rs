@@ -92,6 +92,7 @@ struct RecordingAfterHook {
 impl Hook for RecordingAfterHook {
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &ToolCallPayload,
         _result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -182,7 +183,11 @@ struct PanicInputHook;
 
 #[async_trait]
 impl Hook for PanicInputHook {
-    async fn transform_input(&self, _input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         panic!("input hook boom");
     }
 }
@@ -193,6 +198,7 @@ struct PanicModelHook;
 impl Hook for PanicModelHook {
     async fn before_provider_request(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         panic!("model hook boom");

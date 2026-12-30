@@ -521,7 +521,11 @@ struct RecordingHook {
 
 #[async_trait]
 impl Hook for RecordingHook {
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         let label = match event {
             HookEvent::TaskSpawned { task_id, .. } => format!("spawned:{task_id}"),
             HookEvent::TaskProgress { task_id, .. } => format!("progress:{task_id}"),

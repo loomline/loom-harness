@@ -11,7 +11,7 @@ use tracing::Instrument;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::ModelEvent;
-use crate::execution::{ModelAttemptContext, sha256_hex};
+use crate::execution::{InvocationContext, ModelAttemptContext, ReadonlyContext, sha256_hex};
 use crate::guard::{guard_hook, guard_sync, guarded, panic_error};
 use crate::hooks::{ContextTransform, HookEvent, HookRegistry, RequestContext, Verdict};
 use crate::message::{Message, Role};
@@ -50,7 +50,11 @@ pub struct ProjectionInput<'a> {
 /// microcompaction, or context budgeting without mutating `Agent`'s canonical
 /// working messages.
 pub trait RequestProjector: Send + Sync {
-    fn project(&self, input: &ProjectionInput<'_>) -> Result<Vec<Message>, LoomError>;
+    fn project(
+        &self,
+        ctx: &ReadonlyContext,
+        input: &ProjectionInput<'_>,
+    ) -> Result<Vec<Message>, LoomError>;
 }
 
 /// Default [`RequestProjector`] that forwards a clone of the canonical working
@@ -59,7 +63,11 @@ pub trait RequestProjector: Send + Sync {
 pub struct IdentityRequestProjector;
 
 impl RequestProjector for IdentityRequestProjector {
-    fn project(&self, input: &ProjectionInput<'_>) -> Result<Vec<Message>, LoomError> {
+    fn project(
+        &self,
+        _ctx: &ReadonlyContext,
+        input: &ProjectionInput<'_>,
+    ) -> Result<Vec<Message>, LoomError> {
         Ok(input.messages.to_vec())
     }
 }
@@ -73,6 +81,7 @@ pub(crate) struct AssembleRequestArgs<'a> {
     pub tool_specs: &'a [ToolSpec],
     pub params: &'a ModelParams,
     pub attempt: &'a ModelAttemptContext,
+    pub ctx: &'a ReadonlyContext,
     pub projector: &'a dyn RequestProjector,
     pub hooks: &'a HookRegistry,
     pub reprojection_attempt: usize,
@@ -105,7 +114,7 @@ pub(crate) async fn assemble_model_request(
         compaction_attempt: args.reprojection_attempt,
     };
     let mut request_messages = match guard_sync(ErrorPhase::Setup, "request projector", || {
-        args.projector.project(&projection_input)
+        args.projector.project(args.ctx, &projection_input)
     }) {
         Ok(Ok(projected)) => projected,
         Ok(Err(error)) | Err(error) => return Err(error),
@@ -119,20 +128,20 @@ pub(crate) async fn assemble_model_request(
         tools: args.tool_definitions,
         params: args.params,
     };
-    let cancel = &args.attempt.cancel;
+    let cancel = args.ctx.cancel();
     guard_hook(
         args.hooks
-            .transform_context_with_cancel(&mut context, cancel),
+            .transform_context_with_ctx(args.ctx, &mut context),
     )
     .instrument(args.turn_span.clone())
     .await?;
 
     if args.emit_system_prompt_assembled {
-        guard_hook(args.hooks.emit_with_cancel(
+        guard_hook(args.hooks.emit_with_ctx(
+            args.ctx,
             &HookEvent::SystemPromptAssembled {
                 prompt: args.rendered_system.to_string(),
             },
-            cancel,
         ))
         .instrument(args.turn_span.clone())
         .await?;
@@ -146,7 +155,7 @@ pub(crate) async fn assemble_model_request(
     };
     let context_items = guard_hook(
         args.hooks
-            .request_context_with_cancel(&request_context, cancel),
+            .request_context_with_ctx(args.ctx, &request_context),
     )
     .instrument(args.turn_span.clone())
     .await?;
@@ -176,7 +185,7 @@ pub(crate) async fn assemble_model_request(
 
     guard_hook(
         args.hooks
-            .convert_to_llm_with_cancel(&mut request_messages, cancel),
+            .convert_to_llm_with_ctx(args.ctx, &mut request_messages),
     )
     .instrument(args.turn_span.clone())
     .await?;
@@ -204,7 +213,7 @@ pub(crate) async fn assemble_model_request(
 
     let verdict = guard_hook(
         args.hooks
-            .before_provider_request_with_cancel(&mut request, cancel),
+            .before_provider_request_with_ctx(args.ctx, &mut request),
     )
     .instrument(args.turn_span.clone())
     .await?;
@@ -295,10 +304,12 @@ pub(crate) enum StartStreamOutcome {
 /// `normalize_request_messages` runs at the innermost provider boundary right
 /// before `provider.stream(req)` and emitting `model.attempt_start` /
 /// `model.attempt_end` around every physical provider attempt (including retries).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_model_stream(
     provider: &Arc<dyn ModelProvider>,
     middlewares: &MiddlewareRegistry,
     hooks: &HookRegistry,
+    invocation: &InvocationContext,
     request: ModelRequest,
     gate_approved: bool,
     cancel: &CancellationToken,
@@ -306,22 +317,26 @@ pub(crate) async fn start_model_stream(
 ) -> StartStreamOutcome {
     let provider_for_call = Arc::clone(provider);
     let hooks_for_call = hooks.clone();
+    let invocation_for_call = invocation.clone();
     let (call_fut, report) =
         middlewares.run_model_call_with_report_and_gate(request, gate_approved, move |mut req| {
             let provider = Arc::clone(&provider_for_call);
             let hooks = hooks_for_call.clone();
+            let invocation = invocation_for_call.clone();
             Box::pin(async move {
                 let attempt_model = req.model.clone();
                 let model_call_id = req.attempt.model_call_id.clone();
                 let attempt_num = req.attempt.attempt;
                 let attempt_cancel = req.attempt.cancel.clone();
-                if let Err(error) = guard_hook(hooks.emit_with_cancel(
+                let attempt_ctx =
+                    invocation.readonly_with_cancel(req.attempt.frame(), attempt_cancel);
+                if let Err(error) = guard_hook(hooks.emit_with_ctx(
+                    &attempt_ctx,
                     &HookEvent::ModelAttemptStart {
                         model: attempt_model.clone(),
                         model_call_id: model_call_id.clone(),
                         attempt: attempt_num,
                     },
-                    &attempt_cancel,
                 ))
                 .await
                 {
@@ -346,7 +361,8 @@ pub(crate) async fn start_model_stream(
                 {
                     Ok(stream) => stream,
                     Err(error) => {
-                        let _ = guard_hook(hooks.emit_with_cancel(
+                        let _ = guard_hook(hooks.emit_with_ctx(
+                            &attempt_ctx,
                             &HookEvent::ModelAttemptEnd {
                                 model: attempt_model,
                                 model_call_id,
@@ -354,7 +370,6 @@ pub(crate) async fn start_model_stream(
                                 adopted: false,
                                 error: Some(error.message.clone()),
                             },
-                            &attempt_cancel,
                         ))
                         .await;
                         let stream: ModelStream =
@@ -372,7 +387,8 @@ pub(crate) async fn start_model_stream(
                             match &event {
                                 ModelEvent::Message(_) => {
                                     settled = true;
-                                    let _ = guard_hook(hooks.emit_with_cancel(
+                                    let _ = guard_hook(hooks.emit_with_ctx(
+                                        &attempt_ctx,
                                         &HookEvent::ModelAttemptEnd {
                                             model: attempt_model.clone(),
                                             model_call_id: model_call_id.clone(),
@@ -380,13 +396,13 @@ pub(crate) async fn start_model_stream(
                                             adopted: true,
                                             error: None,
                                         },
-                                        &attempt_cancel,
                                     ))
                                     .await;
                                 }
                                 ModelEvent::Error(err) => {
                                     settled = true;
-                                    let _ = guard_hook(hooks.emit_with_cancel(
+                                    let _ = guard_hook(hooks.emit_with_ctx(
+                                        &attempt_ctx,
                                         &HookEvent::ModelAttemptEnd {
                                             model: attempt_model.clone(),
                                             model_call_id: model_call_id.clone(),
@@ -394,7 +410,6 @@ pub(crate) async fn start_model_stream(
                                             adopted: false,
                                             error: Some(err.message.clone()),
                                         },
-                                        &attempt_cancel,
                                     ))
                                     .await;
                                 }
@@ -404,7 +419,8 @@ pub(crate) async fn start_model_stream(
                         yield event;
                     }
                     if !settled {
-                        let _ = guard_hook(hooks.emit_with_cancel(
+                        let _ = guard_hook(hooks.emit_with_ctx(
+                            &attempt_ctx,
                             &HookEvent::ModelAttemptEnd {
                                 model: attempt_model,
                                 model_call_id,
@@ -412,7 +428,6 @@ pub(crate) async fn start_model_stream(
                                 adopted: false,
                                 error: Some("stream ended without terminal message".to_string()),
                             },
-                            &attempt_cancel,
                         ))
                         .await;
                     }

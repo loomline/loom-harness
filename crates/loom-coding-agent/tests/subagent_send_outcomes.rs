@@ -175,6 +175,7 @@ async fn subagent_turn_end_and_before_settle_injected_user_messages_persist_with
     impl Hook for ChildBoundaryInjectHook {
         async fn on_turn_end(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             turn: usize,
             _continuation_active: bool,
         ) -> Result<TurnEndAction, LoomError> {
@@ -198,6 +199,7 @@ async fn subagent_turn_end_and_before_settle_injected_user_messages_persist_with
 
         async fn before_settle(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             continuation_active: bool,
         ) -> Result<Option<TurnEndAction>, LoomError> {
             if !continuation_active && self.before_settle_calls.fetch_add(1, Ordering::SeqCst) == 0

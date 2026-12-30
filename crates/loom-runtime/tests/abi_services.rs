@@ -602,6 +602,7 @@ async fn jobs_custom_namespace_usage_observer_recovery_and_model_complete() {
             model: "test-model".to_string(),
             params: ModelParams::default(),
             max_output_tokens: Some(128),
+            execution: None,
         }))
         .with_usage_observer(Some(Arc::new(move |usage| {
             observed_clone.fetch_add(usage.input_tokens + usage.output_tokens, Ordering::SeqCst);

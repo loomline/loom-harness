@@ -717,7 +717,7 @@ async fn trusted_session_does_not_leak_trust_to_other_prompt_builds() {
         dir.path().join("config"),
     );
     let mut sections = base_sections();
-    loom_core::Hook::on_system_prompt(&hook, &mut sections)
+    loom_core::Hook::on_system_prompt(&hook, &loom_core::ReadonlyContext::default(), &mut sections)
         .await
         .unwrap();
     assert!(

@@ -5,8 +5,8 @@ use loom_core::{
     AgentInput, CancellationToken, ContentBlock, ContextItem, ContextTransform, ErrorKind,
     ErrorPhase, Hook, HookEvent, HookRegistration, InputClaimed, LoomError, Message, ModelRequest,
     ModelSelectionAction, ModelSelectionContext, PromptSection, ProviderHeaderContext,
-    RequestContext, ToolCallPayload, ToolGate, ToolLoadout, ToolResult, ToolResultAction,
-    TurnEndAction, Verdict,
+    ReadonlyContext, RequestContext, ToolCallPayload, ToolGate, ToolLoadout, ToolResult,
+    ToolResultAction, TurnEndAction, Verdict,
 };
 use loom_ext::abi::{AbiExecutionScope, CallLease};
 use serde::Serialize;
@@ -137,6 +137,7 @@ impl IsolatedHook {
 
     async fn run_model_selection(
         &self,
+        ctx: &ReadonlyContext,
         kind: IsolatedHookKind,
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
@@ -152,7 +153,7 @@ impl IsolatedHook {
                 "thinking": selection.params.thinking,
                 "trigger": selection.trigger,
             });
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
             match apply_model_selection_reply(self, entry, reply, selection)? {
                 ModelSelectionAction::Continue => {}
                 ModelSelectionAction::Reject(reason) => {
@@ -167,7 +168,11 @@ impl IsolatedHook {
 
 #[async_trait]
 impl Hook for IsolatedHook {
-    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        ctx: &ReadonlyContext,
+        input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::TransformInput) {
             let single_text = match input.content.as_slice() {
                 [ContentBlock::Text { text }] => Some(text.clone()),
@@ -180,7 +185,7 @@ impl Hook for IsolatedHook {
                     "content": self.serialize(entry, "input", &input.content)?,
                 }),
             };
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
             if reply.is_pass() {
                 continue;
             }
@@ -189,7 +194,11 @@ impl Hook for IsolatedHook {
         Ok(())
     }
 
-    async fn claim_input(&self, input: &AgentInput) -> Result<Option<InputClaimed>, LoomError> {
+    async fn claim_input(
+        &self,
+        ctx: &ReadonlyContext,
+        input: &AgentInput,
+    ) -> Result<Option<InputClaimed>, LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::ClaimInput) {
             let single_text = match input.content.as_slice() {
                 [ContentBlock::Text { text }] => Some(text.clone()),
@@ -200,7 +209,7 @@ impl Hook for IsolatedHook {
                 "input": single_text,
                 "content": self.serialize(entry, "input", &input.content)?,
             });
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
             if let Some(claimed) = parse_claim_input_reply(self, entry, reply)? {
                 return Ok(Some(claimed));
             }
@@ -208,7 +217,11 @@ impl Hook for IsolatedHook {
         Ok(None)
     }
 
-    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+    async fn transform_context(
+        &self,
+        ctx: &ReadonlyContext,
+        context: &mut ContextTransform<'_>,
+    ) -> Result<(), LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::TransformContext) {
             let payload = json!({
                 "type": entry.event_name,
@@ -220,7 +233,7 @@ impl Hook for IsolatedHook {
                 "tools": self.serialize(entry, "tools", context.tools)?,
                 "params": self.serialize(entry, "params", context.params)?,
             });
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
             if reply.is_pass() {
                 continue;
             }
@@ -232,13 +245,17 @@ impl Hook for IsolatedHook {
         Ok(())
     }
 
-    async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+    async fn convert_to_llm(
+        &self,
+        ctx: &ReadonlyContext,
+        messages: &mut Vec<Message>,
+    ) -> Result<(), LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::ConvertToLlm) {
             let payload = json!({
                 "type": entry.event_name,
                 "messages": self.serialize(entry, "messages", &*messages)?,
             });
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
             if reply.is_pass() {
                 continue;
             }
@@ -252,8 +269,10 @@ impl Hook for IsolatedHook {
 
     async fn before_provider_request(
         &self,
+        ctx: &ReadonlyContext,
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
+        let _ = ctx;
         for entry in self.hooks_for(IsolatedHookKind::BeforeProviderRequest) {
             let mut payload = Map::new();
             payload.insert("type".to_string(), json!(entry.event_name));
@@ -343,13 +362,17 @@ impl Hook for IsolatedHook {
         Ok(Verdict::Continue)
     }
 
-    async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
+    async fn after_provider_response(
+        &self,
+        ctx: &ReadonlyContext,
+        message: &mut Message,
+    ) -> Result<(), LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::AfterProviderResponse) {
             let payload = json!({
                 "type": entry.event_name,
                 "message": self.serialize(entry, "message", &*message)?,
             });
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
             if reply.is_pass() {
                 continue;
             }
@@ -383,7 +406,11 @@ impl Hook for IsolatedHook {
         Ok(())
     }
 
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         let mut rewritten = false;
         for entry in self.hooks_for(IsolatedHookKind::BeforeToolCall) {
             let payload = typed_tool_event(entry, call, None);
@@ -421,6 +448,7 @@ impl Hook for IsolatedHook {
 
     async fn after_tool_call(
         &self,
+        _ctx: &ReadonlyContext,
         call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -447,6 +475,7 @@ impl Hook for IsolatedHook {
 
     async fn on_turn_end(
         &self,
+        ctx: &ReadonlyContext,
         turn: usize,
         continuation_active: bool,
     ) -> Result<TurnEndAction, LoomError> {
@@ -457,7 +486,7 @@ impl Hook for IsolatedHook {
                 "turn": turn,
                 "continuation_active": continuation_active,
             });
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
             if let Some(action) = parse_turn_end_reply(self, entry, reply)? {
                 combined.items.extend(action.items);
                 combined.entries.extend(action.entries);
@@ -474,6 +503,7 @@ impl Hook for IsolatedHook {
 
     async fn before_settle(
         &self,
+        ctx: &ReadonlyContext,
         continuation_active: bool,
     ) -> Result<Option<TurnEndAction>, LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::BeforeSettle) {
@@ -481,7 +511,7 @@ impl Hook for IsolatedHook {
                 "type": entry.event_name,
                 "continuation_active": continuation_active,
             });
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
             if let Some(action) = parse_turn_end_reply(self, entry, reply)? {
                 return Ok(Some(action));
             }
@@ -489,13 +519,17 @@ impl Hook for IsolatedHook {
         Ok(None)
     }
 
-    async fn compact_before(&self, messages: &[Message]) -> Result<Verdict, LoomError> {
+    async fn compact_before(
+        &self,
+        ctx: &ReadonlyContext,
+        messages: &[Message],
+    ) -> Result<Verdict, LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::CompactBefore) {
             let payload = json!({
                 "type": entry.event_name,
                 "messages": self.serialize(entry, "messages", messages)?,
             });
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
             let verdict = parse_compact_before_reply(self, entry, reply)?;
             if !matches!(verdict, Verdict::Continue) {
                 return Ok(verdict);
@@ -504,13 +538,17 @@ impl Hook for IsolatedHook {
         Ok(Verdict::Continue)
     }
 
-    async fn compact_summary(&self, messages: &[Message]) -> Result<Option<String>, LoomError> {
+    async fn compact_summary(
+        &self,
+        ctx: &ReadonlyContext,
+        messages: &[Message],
+    ) -> Result<Option<String>, LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::CompactSummary) {
             let payload = json!({
                 "type": entry.event_name,
                 "messages": self.serialize(entry, "messages", messages)?,
             });
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
             if let Some(summary) = parse_compact_summary_reply(self, entry, reply)? {
                 return Ok(Some(summary));
             }
@@ -518,13 +556,17 @@ impl Hook for IsolatedHook {
         Ok(None)
     }
 
-    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        ctx: &ReadonlyContext,
+        sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::OnSystemPrompt) {
             let payload = json!({
                 "type": entry.event_name,
                 "sections": self.serialize(entry, "sections", &*sections)?,
             });
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
             if reply.is_pass() {
                 continue;
             }
@@ -582,6 +624,7 @@ impl Hook for IsolatedHook {
 
     async fn request_context(
         &self,
+        ctx: &ReadonlyContext,
         context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         let mut items = Vec::new();
@@ -596,7 +639,7 @@ impl Hook for IsolatedHook {
                 "tools": self.serialize(entry, "tools", context.tools)?,
                 "params": self.serialize(entry, "params", context.params)?,
             });
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
             let parsed = parse_request_context_reply(reply, self.vm.extension_id())
                 .map_err(|e| self.fail(entry, e))?;
             items.extend(parsed);
@@ -604,10 +647,14 @@ impl Hook for IsolatedHook {
         Ok(items)
     }
 
-    async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+    async fn tool_loadout(
+        &self,
+        ctx: &ReadonlyContext,
+        loadout: &mut ToolLoadout,
+    ) -> Result<(), LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::ToolLoadout) {
             let payload = loadout_event(entry, loadout);
-            let reply = self.call(entry, payload, CancellationToken::new()).await?;
+            let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
             if reply.is_pass() {
                 continue;
             }
@@ -637,22 +684,25 @@ impl Hook for IsolatedHook {
 
     async fn model_select(
         &self,
+        ctx: &ReadonlyContext,
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
-        self.run_model_selection(IsolatedHookKind::ModelSelect, selection)
+        self.run_model_selection(ctx, IsolatedHookKind::ModelSelect, selection)
             .await
     }
 
     async fn thinking_select(
         &self,
+        ctx: &ReadonlyContext,
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
-        self.run_model_selection(IsolatedHookKind::ThinkingSelect, selection)
+        self.run_model_selection(ctx, IsolatedHookKind::ThinkingSelect, selection)
             .await
     }
 
     async fn provider_headers(
         &self,
+        ctx: &ReadonlyContext,
         context: &ProviderHeaderContext,
     ) -> Result<Vec<(String, String)>, LoomError> {
         let mut headers = Vec::new();
@@ -664,7 +714,7 @@ impl Hook for IsolatedHook {
                 "model": context.model,
             });
             let result = async {
-                let reply = self.call(entry, payload, CancellationToken::new()).await?;
+                let reply = self.call(entry, payload, ctx.cancel().clone()).await?;
                 parse_provider_headers(self, entry, reply, &mut headers)
             }
             .await;
@@ -673,10 +723,10 @@ impl Hook for IsolatedHook {
         Ok(headers)
     }
 
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(&self, ctx: &ReadonlyContext, event: &HookEvent) -> Result<(), LoomError> {
         for entry in self.hooks_for(IsolatedHookKind::OnEvent) {
             let payload = self.serialize(entry, "event", event)?;
-            let _ = self.call(entry, payload, CancellationToken::new()).await?;
+            let _ = self.call(entry, payload, ctx.cancel().clone()).await?;
         }
         Ok(())
     }

@@ -16,8 +16,10 @@ use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::ModelEvent;
 use crate::hooks::ToolCallContext;
 use crate::message::{Message, ToolResult};
+use crate::observability::SPAN_MIDDLEWARE_CALL;
 use crate::prompt::SystemPrompt;
 use crate::provider::{ModelRequest, ModelStream};
+use tracing::Instrument;
 
 use context::FrozenExecutionIdentity;
 pub use context::{
@@ -384,7 +386,15 @@ impl MiddlewareRegistry {
                 let report = Arc::clone(&report_outer);
                 let name = name.clone();
                 Box::pin(async move {
-                    let mut stream = middleware.model_call(req, tracked_prev).await;
+                    let mw_span = tracing::debug_span!(
+                        SPAN_MIDDLEWARE_CALL,
+                        middleware = %name,
+                        point = "model_call",
+                    );
+                    let mut stream = middleware
+                        .model_call(req, tracked_prev)
+                        .instrument(mw_span)
+                        .await;
                     let wrapped: ModelStream = Box::pin(async_stream::stream! {
                         while let Some(event) = stream.next().await {
                             yield event;
@@ -498,7 +508,15 @@ impl MiddlewareRegistry {
                 let report = Arc::clone(&report_outer);
                 let name = name.clone();
                 Box::pin(async move {
-                    let mut stream = middleware.model_call(req, tracked_prev).await;
+                    let mw_span = tracing::debug_span!(
+                        SPAN_MIDDLEWARE_CALL,
+                        middleware = %name,
+                        point = "model_call",
+                    );
+                    let mut stream = middleware
+                        .model_call(req, tracked_prev)
+                        .instrument(mw_span)
+                        .await;
                     let wrapped: ModelStream = Box::pin(async_stream::stream! {
                         while let Some(event) = stream.next().await {
                             yield event;
@@ -526,8 +544,14 @@ impl MiddlewareRegistry {
         for entry in self.middlewares.clone().into_iter().rev() {
             let prev = next;
             let middleware = entry.middleware;
+            let name = entry.registration.name.clone();
             next = Box::new(move |call| {
-                Box::pin(async move { middleware.tool_call(call, prev).await })
+                let mw_span = tracing::debug_span!(
+                    SPAN_MIDDLEWARE_CALL,
+                    middleware = %name,
+                    point = "tool_call",
+                );
+                Box::pin(async move { middleware.tool_call(call, prev).instrument(mw_span).await })
             });
         }
         next(call)
@@ -544,8 +568,19 @@ impl MiddlewareRegistry {
         for entry in self.middlewares.clone().into_iter().rev() {
             let prev = next;
             let middleware = entry.middleware;
+            let name = entry.registration.name.clone();
             next = Box::new(move |messages| {
-                Box::pin(async move { middleware.compaction(messages, prev).await })
+                let mw_span = tracing::debug_span!(
+                    SPAN_MIDDLEWARE_CALL,
+                    middleware = %name,
+                    point = "compaction",
+                );
+                Box::pin(async move {
+                    middleware
+                        .compaction(messages, prev)
+                        .instrument(mw_span)
+                        .await
+                })
             });
         }
         next(messages)
@@ -561,8 +596,19 @@ impl MiddlewareRegistry {
         for entry in self.middlewares.clone().into_iter().rev() {
             let prev = next;
             let middleware = entry.middleware;
+            let name = entry.registration.name.clone();
             next = Box::new(move |prompt| {
-                Box::pin(async move { middleware.system_prompt(prompt, prev).await })
+                let mw_span = tracing::debug_span!(
+                    SPAN_MIDDLEWARE_CALL,
+                    middleware = %name,
+                    point = "system_prompt",
+                );
+                Box::pin(async move {
+                    middleware
+                        .system_prompt(prompt, prev)
+                        .instrument(mw_span)
+                        .await
+                })
             });
         }
         next(prompt)

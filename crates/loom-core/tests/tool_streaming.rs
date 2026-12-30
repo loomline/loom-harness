@@ -391,6 +391,7 @@ struct DenyHook;
 impl Hook for DenyHook {
     async fn before_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &mut ToolCallPayload,
     ) -> Result<ToolGate, loom_core::LoomError> {
         if call.tool_name == "denied" {

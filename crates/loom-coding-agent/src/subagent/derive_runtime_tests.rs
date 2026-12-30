@@ -11,7 +11,11 @@ struct AuditClaimHook;
 
 #[async_trait::async_trait]
 impl Hook for AuditClaimHook {
-    async fn compact_summary(&self, _messages: &[Message]) -> Result<Option<String>, LoomError> {
+    async fn compact_summary(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _messages: &[Message],
+    ) -> Result<Option<String>, LoomError> {
         Ok(Some("shared-child-summary".to_string()))
     }
 }
@@ -262,14 +266,17 @@ async fn child_model_change_clears_anchor_updates_limits_and_preserves_cache_pre
     handles.set_projector(Arc::clone(&projector));
 
     let _ = projector
-        .project(&loom_core::ProjectionInput {
-            messages: &[Message::user("hi")],
-            system_prompt: &loom_core::SystemPrompt::default(),
-            tools: &[],
-            tool_specs: &[],
-            params: &context.params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &loom_core::ProjectionInput {
+                messages: &[Message::user("hi")],
+                system_prompt: &loom_core::SystemPrompt::default(),
+                tools: &[],
+                tool_specs: &[],
+                params: &context.params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     projector.record_epoch_usage_anchor(EpochUsageAnchor {
         epoch_id: projector.context_epoch(),
@@ -307,14 +314,17 @@ async fn child_model_change_clears_anchor_updates_limits_and_preserves_cache_pre
         ..Default::default()
     };
     let _ = projector
-        .project(&loom_core::ProjectionInput {
-            messages: &[Message::user("after switch")],
-            system_prompt: &loom_core::SystemPrompt::default(),
-            tools: &[],
-            tool_specs: &[],
-            params: &small_params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &loom_core::ProjectionInput {
+                messages: &[Message::user("after switch")],
+                system_prompt: &loom_core::SystemPrompt::default(),
+                tools: &[],
+                tool_specs: &[],
+                params: &small_params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let report = projector.last_report().expect("projection report present");
     assert_eq!(report.input_limit, Some(35_488));

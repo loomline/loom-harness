@@ -111,36 +111,74 @@ impl ModelAttemptContext {
     }
 }
 
-/// Immutable capability-scoped view for instruction providers and projectors.
+/// Immutable capability-scoped view for instruction providers, projectors, and
+/// hooks.
 ///
-/// Deliberately exposes no state mutation or suspension methods.
+/// Deliberately exposes no state mutation or suspension methods while carrying
+/// execution lineage, frame, read-only state, services, trace metadata, and
+/// cooperative cancellation.
 #[derive(Clone)]
 pub struct ReadonlyContext {
     identity: InvocationIdentity,
+    execution: ExecutionRef,
     frame: ExecutionFrame,
     state: Arc<dyn StateAccessor>,
     services: Arc<dyn ExecutionServices>,
     trace: TraceContext,
+    cancel: CancellationToken,
 }
 
 impl fmt::Debug for ReadonlyContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadonlyContext")
             .field("identity", &self.identity)
+            .field("execution", &self.execution)
             .field("frame", &self.frame)
             .field("service", &self.services.service_name())
             .field("trace", &self.trace)
+            .field("cancelled", &self.cancel.is_cancelled())
             .finish()
     }
 }
 
+impl Default for ReadonlyContext {
+    fn default() -> Self {
+        Self::from_cancel(CancellationToken::new())
+    }
+}
+
 impl ReadonlyContext {
+    pub fn from_cancel(cancel: CancellationToken) -> Self {
+        InvocationContext::minimal(cancel).readonly(ExecutionFrame::Invocation)
+    }
+
     pub fn identity(&self) -> &InvocationIdentity {
         &self.identity
     }
 
+    pub fn execution(&self) -> ExecutionRef {
+        self.execution.clone()
+    }
+
     pub fn frame(&self) -> &ExecutionFrame {
         &self.frame
+    }
+
+    pub fn cancel(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    pub fn with_frame(&self, frame: ExecutionFrame) -> Self {
+        let mut next = self.clone();
+        next.frame = frame;
+        next
+    }
+
+    pub fn with_execution(&self, execution: ExecutionRef, frame: ExecutionFrame) -> Self {
+        let mut next = self.clone();
+        next.execution = execution;
+        next.frame = frame;
+        next
     }
 
     pub fn get_state(&self, key: &StateKey) -> Option<Value> {
@@ -218,10 +256,12 @@ impl Context {
     pub fn readonly(&self) -> ReadonlyContext {
         ReadonlyContext {
             identity: self.invocation.identity.clone(),
+            execution: self.execution.clone(),
             frame: self.frame.clone(),
             state: Arc::clone(&self.invocation.state),
             services: Arc::clone(&self.invocation.services),
             trace: self.invocation.control.trace.clone(),
+            cancel: self.cancel.clone(),
         }
     }
 
@@ -362,12 +402,22 @@ impl InvocationContext {
     }
 
     pub fn readonly(&self, frame: ExecutionFrame) -> ReadonlyContext {
+        self.readonly_with_cancel(frame, self.control.cancel.clone())
+    }
+
+    pub fn readonly_with_cancel(
+        &self,
+        frame: ExecutionFrame,
+        cancel: CancellationToken,
+    ) -> ReadonlyContext {
         ReadonlyContext {
             identity: self.identity.clone(),
+            execution: self.execution_ref(),
             frame,
             state: Arc::clone(&self.state),
             services: Arc::clone(&self.services),
             trace: self.control.trace.clone(),
+            cancel,
         }
     }
 

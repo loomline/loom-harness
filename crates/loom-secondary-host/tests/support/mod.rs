@@ -188,7 +188,11 @@ pub struct HostPromptHook;
 
 #[async_trait]
 impl Hook for HostPromptHook {
-    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
         sections.push(PromptSection::new(
             "host-hook",
             "Host Hook",

@@ -70,6 +70,7 @@ async fn secondary_host_background_job_preserves_parent_usage_and_emits_epoch_sw
         model: "aux-alias".to_string(),
         params: ModelParams::default(),
         max_output_tokens: None,
+        execution: None,
     }));
     let job_service =
         ScopedJobService::new().with_runtime_handle(tokio::runtime::Handle::current());

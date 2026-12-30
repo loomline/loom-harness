@@ -626,6 +626,7 @@ struct DynamicContextPromptHook {
 impl loom_core::Hook for DynamicContextPromptHook {
     async fn on_system_prompt(
         &self,
+        ctx: &loom_core::ReadonlyContext,
         sections: &mut Vec<loom_core::PromptSection>,
     ) -> Result<(), LoomError> {
         let trusted = self.state.config().trust_project;
@@ -641,7 +642,7 @@ impl loom_core::Hook for DynamicContextPromptHook {
             .with_trust_project(trusted)
             .with_inject_context_files(inject_context_files)
             .with_exclude_default_components(exclude_default_components)
-            .on_system_prompt(sections)
+            .on_system_prompt(ctx, sections)
             .await
     }
 }

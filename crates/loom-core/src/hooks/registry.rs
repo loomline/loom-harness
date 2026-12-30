@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
+use crate::execution::ReadonlyContext;
 use crate::guard::guarded;
 use crate::loadout::ToolLoadout;
 use crate::message::{AgentInput, Message, ToolResult};
@@ -24,18 +25,27 @@ use super::decisions::{
 
 #[async_trait]
 pub trait Hook: Send + Sync {
-    async fn transform_input(&self, _input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        _ctx: &ReadonlyContext,
+        _input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 
     /// Claim user input after `input.transform` so it is acknowledged without
     /// calling the model. First `Some(claimed)` wins.
-    async fn claim_input(&self, _input: &AgentInput) -> Result<Option<InputClaimed>, LoomError> {
+    async fn claim_input(
+        &self,
+        _ctx: &ReadonlyContext,
+        _input: &AgentInput,
+    ) -> Result<Option<InputClaimed>, LoomError> {
         Ok(None)
     }
 
     async fn transform_context(
         &self,
+        _ctx: &ReadonlyContext,
         _context: &mut ContextTransform<'_>,
     ) -> Result<(), LoomError> {
         Ok(())
@@ -45,6 +55,7 @@ pub trait Hook: Send + Sync {
     /// [`ModelRequest::ephemeral_tail`] (S3) after `transform_context`.
     async fn request_context(
         &self,
+        _ctx: &ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Ok(Vec::new())
@@ -52,29 +63,43 @@ pub trait Hook: Send + Sync {
 
     /// Rewrite the model-visible copy of the messages after `transform_context`
     /// and before the provider request is built.
-    async fn convert_to_llm(&self, _messages: &mut Vec<Message>) -> Result<(), LoomError> {
+    async fn convert_to_llm(
+        &self,
+        _ctx: &ReadonlyContext,
+        _messages: &mut Vec<Message>,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 
     async fn before_provider_request(
         &self,
+        _ctx: &ReadonlyContext,
         _request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         Ok(Verdict::Continue)
     }
 
-    async fn after_provider_response(&self, _message: &mut Message) -> Result<(), LoomError> {
+    async fn after_provider_response(
+        &self,
+        _ctx: &ReadonlyContext,
+        _message: &mut Message,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 
     /// Unified typed `tool.before` gate hook.
-    async fn before_tool_call(&self, _call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &ReadonlyContext,
+        _call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         Ok(ToolGate::Allow)
     }
 
     /// Unified typed `tool.after` hook.
     async fn after_tool_call(
         &self,
+        _ctx: &ReadonlyContext,
         _call: &ToolCallPayload,
         _result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -86,6 +111,7 @@ pub trait Hook: Send + Sync {
     /// `ForceContinue`.
     async fn on_turn_end(
         &self,
+        _ctx: &ReadonlyContext,
         _turn: usize,
         _continuation_active: bool,
     ) -> Result<TurnEndAction, LoomError> {
@@ -96,6 +122,7 @@ pub trait Hook: Send + Sync {
     /// Invoked right before the loop settles as `Completed`.
     async fn before_settle(
         &self,
+        _ctx: &ReadonlyContext,
         _continuation_active: bool,
     ) -> Result<Option<TurnEndAction>, LoomError> {
         Ok(None)
@@ -103,22 +130,38 @@ pub trait Hook: Send + Sync {
 
     /// `compact.before` gate hook (`FailClosed`). Returning `Verdict::Deny`
     /// cancels the compaction cleanly without failing the run.
-    async fn compact_before(&self, _messages: &[Message]) -> Result<Verdict, LoomError> {
+    async fn compact_before(
+        &self,
+        _ctx: &ReadonlyContext,
+        _messages: &[Message],
+    ) -> Result<Verdict, LoomError> {
         Ok(Verdict::Continue)
     }
 
     /// `compact.summary` claim hook (`FailOpen`, quarantine-eligible). The
     /// first `Some(summary)` replaces the default LLM summarizer.
-    async fn compact_summary(&self, _messages: &[Message]) -> Result<Option<String>, LoomError> {
+    async fn compact_summary(
+        &self,
+        _ctx: &ReadonlyContext,
+        _messages: &[Message],
+    ) -> Result<Option<String>, LoomError> {
         Ok(None)
     }
 
     /// Mutate the per-turn tool loadout. Errors fail closed.
-    async fn tool_loadout(&self, _loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+    async fn tool_loadout(
+        &self,
+        _ctx: &ReadonlyContext,
+        _loadout: &mut ToolLoadout,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 
-    async fn on_system_prompt(&self, _sections: &mut PromptSections) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        _ctx: &ReadonlyContext,
+        _sections: &mut PromptSections,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 
@@ -128,6 +171,7 @@ pub trait Hook: Send + Sync {
 
     async fn model_select(
         &self,
+        _ctx: &ReadonlyContext,
         _selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         Ok(ModelSelectionAction::Continue)
@@ -135,6 +179,7 @@ pub trait Hook: Send + Sync {
 
     async fn thinking_select(
         &self,
+        _ctx: &ReadonlyContext,
         _selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         Ok(ModelSelectionAction::Continue)
@@ -142,12 +187,13 @@ pub trait Hook: Send + Sync {
 
     async fn provider_headers(
         &self,
+        _ctx: &ReadonlyContext,
         _context: &ProviderHeaderContext,
     ) -> Result<Vec<(String, String)>, LoomError> {
         Ok(Vec::new())
     }
 
-    async fn on_event(&self, _event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(&self, _ctx: &ReadonlyContext, _event: &HookEvent) -> Result<(), LoomError> {
         Ok(())
     }
 }

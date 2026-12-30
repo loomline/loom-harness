@@ -720,7 +720,10 @@ async fn teamwork_two_phase_ownership_milestones_handoff_and_templates() {
         file_edit.clone(),
     );
     assert!(matches!(
-        hook_a.before_tool_call(&mut call).await.unwrap(),
+        hook_a
+            .before_tool_call(&loom_core::ReadonlyContext::default(), &mut call)
+            .await
+            .unwrap(),
         ToolGate::Allow
     ));
 
@@ -731,7 +734,10 @@ async fn teamwork_two_phase_ownership_milestones_handoff_and_templates() {
         file_edit.clone(),
     );
     assert!(matches!(
-        hook_a.before_tool_call(&mut call).await.unwrap(),
+        hook_a
+            .before_tool_call(&loom_core::ReadonlyContext::default(), &mut call)
+            .await
+            .unwrap(),
         ToolGate::Allow
     ));
 
@@ -741,7 +747,11 @@ async fn teamwork_two_phase_ownership_milestones_handoff_and_templates() {
         json!({ "path": "src/a.rs", "content": "bad" }),
         file_edit.clone(),
     );
-    match hook_b.before_tool_call(&mut call).await.unwrap() {
+    match hook_b
+        .before_tool_call(&loom_core::ReadonlyContext::default(), &mut call)
+        .await
+        .unwrap()
+    {
         ToolGate::DenyToModel { reason } => {
             assert!(reason.contains("worker-a"), "{reason}");
             assert!(reason.contains("not OS sandboxing"), "{reason}");
@@ -755,7 +765,11 @@ async fn teamwork_two_phase_ownership_milestones_handoff_and_templates() {
         json!({ "path": "Cargo.toml", "content": "bad" }),
         file_edit.clone(),
     );
-    match hook_a.before_tool_call(&mut call).await.unwrap() {
+    match hook_a
+        .before_tool_call(&loom_core::ReadonlyContext::default(), &mut call)
+        .await
+        .unwrap()
+    {
         ToolGate::DenyToModel { reason } => {
             assert!(reason.contains("unowned"), "{reason}");
         }
@@ -774,7 +788,11 @@ async fn teamwork_two_phase_ownership_milestones_handoff_and_templates() {
         "git checkout -- src/b.rs",
     ] {
         let mut call = tool_call_payload("bash", json!({ "command": cmd }), bash_ann.clone());
-        match hook_a.before_tool_call(&mut call).await.unwrap() {
+        match hook_a
+            .before_tool_call(&loom_core::ReadonlyContext::default(), &mut call)
+            .await
+            .unwrap()
+        {
             ToolGate::DenyToModel { reason } => {
                 assert!(reason.contains("write-capable bash"), "{cmd}: {reason}");
                 assert!(reason.contains("not OS sandboxing"), "{cmd}: {reason}");
@@ -790,7 +808,10 @@ async fn teamwork_two_phase_ownership_milestones_handoff_and_templates() {
         bash_ann,
     );
     assert!(matches!(
-        hook_a.before_tool_call(&mut call).await.unwrap(),
+        hook_a
+            .before_tool_call(&loom_core::ReadonlyContext::default(), &mut call)
+            .await
+            .unwrap(),
         ToolGate::Allow
     ));
 
@@ -955,7 +976,10 @@ async fn teamwork_allows_write_capable_bash_when_enabled() {
         bash_ann,
     );
     assert!(matches!(
-        hook_x.before_tool_call(&mut call).await.unwrap(),
+        hook_x
+            .before_tool_call(&loom_core::ReadonlyContext::default(), &mut call)
+            .await
+            .unwrap(),
         ToolGate::Allow
     ));
 }

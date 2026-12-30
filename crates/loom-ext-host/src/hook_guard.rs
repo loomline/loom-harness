@@ -9,9 +9,9 @@ use loom_core::{
     AgentInput, CompactionNext, ContextItem, ContextTransform, Hook, HookDispatchTarget, HookEvent,
     HookPoint, InputClaimed, LoomError, Message, Middleware, MiddlewarePoint, ModelCallNext,
     ModelRequest, ModelSelectionAction, ModelSelectionContext, ModelStream, PromptSection,
-    ProviderHeaderContext, RequestContext, StreamMode, SystemPrompt, SystemPromptNext,
-    ToolCallContext, ToolCallNext, ToolCallPayload, ToolGate, ToolLoadout, ToolResult,
-    ToolResultAction, TurnEndAction, Verdict,
+    ProviderHeaderContext, ReadonlyContext, RequestContext, StreamMode, SystemPrompt,
+    SystemPromptNext, ToolCallContext, ToolCallNext, ToolCallPayload, ToolGate, ToolLoadout,
+    ToolResult, ToolResultAction, TurnEndAction, Verdict,
 };
 use loom_ext::abi::{
     COMMAND_REGISTER, COMPACTION_REGISTER, ExtensionContribution, ExtensionLoadError,
@@ -65,126 +65,171 @@ impl FilteredPointHook {
 
 #[async_trait]
 impl Hook for FilteredPointHook {
-    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        ctx: &ReadonlyContext,
+        input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         if !self.allows(HookPoint::InputTransform) {
             return Ok(());
         }
-        self.inner.transform_input(input).await
+        self.inner.transform_input(ctx, input).await
     }
 
-    async fn claim_input(&self, input: &AgentInput) -> Result<Option<InputClaimed>, LoomError> {
+    async fn claim_input(
+        &self,
+        ctx: &ReadonlyContext,
+        input: &AgentInput,
+    ) -> Result<Option<InputClaimed>, LoomError> {
         if !self.allows(HookPoint::InputClaim) {
             return Ok(None);
         }
-        self.inner.claim_input(input).await
+        self.inner.claim_input(ctx, input).await
     }
 
-    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+    async fn transform_context(
+        &self,
+        ctx: &ReadonlyContext,
+        context: &mut ContextTransform<'_>,
+    ) -> Result<(), LoomError> {
         if !self.allows(HookPoint::ContextTransform) {
             return Ok(());
         }
-        self.inner.transform_context(context).await
+        self.inner.transform_context(ctx, context).await
     }
 
     async fn request_context(
         &self,
+        ctx: &ReadonlyContext,
         context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         if !self.allows(HookPoint::ContextInject) {
             return Ok(Vec::new());
         }
-        self.inner.request_context(context).await
+        self.inner.request_context(ctx, context).await
     }
 
-    async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+    async fn convert_to_llm(
+        &self,
+        ctx: &ReadonlyContext,
+        messages: &mut Vec<Message>,
+    ) -> Result<(), LoomError> {
         if !self.allows(HookPoint::ModelConvert) {
             return Ok(());
         }
-        self.inner.convert_to_llm(messages).await
+        self.inner.convert_to_llm(ctx, messages).await
     }
 
     async fn before_provider_request(
         &self,
+        ctx: &ReadonlyContext,
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         if !self.allows(HookPoint::ModelRequest) {
             return Ok(Verdict::Continue);
         }
-        self.inner.before_provider_request(request).await
+        self.inner.before_provider_request(ctx, request).await
     }
 
-    async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
+    async fn after_provider_response(
+        &self,
+        ctx: &ReadonlyContext,
+        message: &mut Message,
+    ) -> Result<(), LoomError> {
         if !self.allows(HookPoint::ModelResponse) {
             return Ok(());
         }
-        self.inner.after_provider_response(message).await
+        self.inner.after_provider_response(ctx, message).await
     }
 
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        ctx: &ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         if !self.allows(HookPoint::ToolBefore) {
             return Ok(ToolGate::Allow);
         }
-        self.inner.before_tool_call(call).await
+        self.inner.before_tool_call(ctx, call).await
     }
 
     async fn after_tool_call(
         &self,
+        ctx: &ReadonlyContext,
         call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
         if !self.allows(HookPoint::ToolAfter) {
             return Ok(ToolResultAction::Continue);
         }
-        self.inner.after_tool_call(call, result).await
+        self.inner.after_tool_call(ctx, call, result).await
     }
 
     async fn on_turn_end(
         &self,
+        ctx: &ReadonlyContext,
         turn: usize,
         continuation_active: bool,
     ) -> Result<TurnEndAction, LoomError> {
         if !self.allows(HookPoint::TurnEnd) {
             return Ok(TurnEndAction::default());
         }
-        self.inner.on_turn_end(turn, continuation_active).await
+        self.inner.on_turn_end(ctx, turn, continuation_active).await
     }
 
     async fn before_settle(
         &self,
+        ctx: &ReadonlyContext,
         continuation_active: bool,
     ) -> Result<Option<TurnEndAction>, LoomError> {
         if !self.allows(HookPoint::RunBeforeSettle) {
             return Ok(None);
         }
-        self.inner.before_settle(continuation_active).await
+        self.inner.before_settle(ctx, continuation_active).await
     }
 
-    async fn compact_before(&self, messages: &[Message]) -> Result<Verdict, LoomError> {
+    async fn compact_before(
+        &self,
+        ctx: &ReadonlyContext,
+        messages: &[Message],
+    ) -> Result<Verdict, LoomError> {
         if !self.allows(HookPoint::CompactBefore) {
             return Ok(Verdict::Continue);
         }
-        self.inner.compact_before(messages).await
+        self.inner.compact_before(ctx, messages).await
     }
 
-    async fn compact_summary(&self, messages: &[Message]) -> Result<Option<String>, LoomError> {
+    async fn compact_summary(
+        &self,
+        ctx: &ReadonlyContext,
+        messages: &[Message],
+    ) -> Result<Option<String>, LoomError> {
         if !self.allows(HookPoint::CompactSummary) {
             return Ok(None);
         }
-        self.inner.compact_summary(messages).await
+        self.inner.compact_summary(ctx, messages).await
     }
 
-    async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+    async fn tool_loadout(
+        &self,
+        ctx: &ReadonlyContext,
+        loadout: &mut ToolLoadout,
+    ) -> Result<(), LoomError> {
         if !self.allows(HookPoint::ToolLoadout) {
             return Ok(());
         }
-        self.inner.tool_loadout(loadout).await
+        self.inner.tool_loadout(ctx, loadout).await
     }
 
-    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        ctx: &ReadonlyContext,
+        sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
         if !self.allows(HookPoint::PromptAssemble) {
             return Ok(());
         }
-        self.inner.on_system_prompt(sections).await
+        self.inner.on_system_prompt(ctx, sections).await
     }
 
     fn has_model_selection_hook(&self, thinking: bool) -> bool {
@@ -198,39 +243,42 @@ impl Hook for FilteredPointHook {
 
     async fn model_select(
         &self,
+        ctx: &ReadonlyContext,
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         if !self.allows(HookPoint::ModelSelect) {
             return Ok(ModelSelectionAction::Continue);
         }
-        self.inner.model_select(selection).await
+        self.inner.model_select(ctx, selection).await
     }
 
     async fn thinking_select(
         &self,
+        ctx: &ReadonlyContext,
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         if !self.allows(HookPoint::ModelThinking) {
             return Ok(ModelSelectionAction::Continue);
         }
-        self.inner.thinking_select(selection).await
+        self.inner.thinking_select(ctx, selection).await
     }
 
     async fn provider_headers(
         &self,
+        ctx: &ReadonlyContext,
         context: &ProviderHeaderContext,
     ) -> Result<Vec<(String, String)>, LoomError> {
         if !self.allows(HookPoint::ModelHeaders) {
             return Ok(Vec::new());
         }
-        self.inner.provider_headers(context).await
+        self.inner.provider_headers(ctx, context).await
     }
 
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(&self, ctx: &ReadonlyContext, event: &HookEvent) -> Result<(), LoomError> {
         if !self.allows_notify(event.point()) {
             return Ok(());
         }
-        self.inner.on_event(event).await
+        self.inner.on_event(ctx, event).await
     }
 }
 

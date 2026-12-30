@@ -49,26 +49,42 @@ impl RecordingHook {
 
 #[async_trait]
 impl Hook for RecordingHook {
-    async fn transform_context(&self, _ctx: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+    async fn transform_context(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _transform: &mut ContextTransform<'_>,
+    ) -> Result<(), LoomError> {
         self.context_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    async fn before_provider_request(&self, _req: &mut ModelRequest) -> Result<Verdict, LoomError> {
+    async fn before_provider_request(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _req: &mut ModelRequest,
+    ) -> Result<Verdict, LoomError> {
         self.before_request_calls.fetch_add(1, Ordering::SeqCst);
         Ok(Verdict::Deny {
             reason: "should not run when undeclared".to_string(),
         })
     }
 
-    async fn before_tool_call(&self, _call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         self.before_tool_calls.fetch_add(1, Ordering::SeqCst);
         Ok(ToolGate::DenyToModel {
             reason: "should not run when undeclared".to_string(),
         })
     }
 
-    async fn on_system_prompt(&self, _sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
         self.prompt_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -77,7 +93,11 @@ impl Hook for RecordingHook {
         true
     }
 
-    async fn on_event(&self, _event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _event: &HookEvent,
+    ) -> Result<(), LoomError> {
         self.event_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -156,21 +176,28 @@ async fn filtered_point_hook_blocks_all_undeclared_methods() {
     assert!(!wrapped.has_model_selection_hook(false));
     assert!(!wrapped.has_model_selection_hook(true));
 
+    let hook_ctx = loom_core::ReadonlyContext::default();
     assert!(matches!(
-        wrapped.before_tool_call(&mut tool_payload()).await.unwrap(),
+        wrapped
+            .before_tool_call(&hook_ctx, &mut tool_payload())
+            .await
+            .unwrap(),
         ToolGate::Allow
     ));
     assert!(matches!(
         wrapped
-            .before_provider_request(&mut ModelRequest::default())
+            .before_provider_request(&hook_ctx, &mut ModelRequest::default())
             .await
             .unwrap(),
         Verdict::Continue
     ));
     let mut sections = Vec::new();
-    wrapped.on_system_prompt(&mut sections).await.unwrap();
     wrapped
-        .on_event(&HookEvent::TurnStart { turn: 1 })
+        .on_system_prompt(&hook_ctx, &mut sections)
+        .await
+        .unwrap();
+    wrapped
+        .on_event(&hook_ctx, &HookEvent::TurnStart { turn: 1 })
         .await
         .unwrap();
 
@@ -776,6 +803,7 @@ async fn hook_contribution_for_point_and_for_points_have_no_single_point_notify_
     impl Hook for DualObserver {
         async fn on_turn_end(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _turn: usize,
             _continuation_active: bool,
         ) -> Result<TurnEndAction, LoomError> {
@@ -785,13 +813,18 @@ async fn hook_contribution_for_point_and_for_points_have_no_single_point_notify_
 
         async fn on_system_prompt(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _sections: &mut Vec<loom_core::PromptSection>,
         ) -> Result<(), LoomError> {
             self.prompt_actions.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             match event {
                 HookEvent::TurnEnd { .. } => {
                     self.turn_end_events.fetch_add(1, Ordering::SeqCst);

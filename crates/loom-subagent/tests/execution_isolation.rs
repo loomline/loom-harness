@@ -95,7 +95,11 @@ struct HookRecorder {
 
 #[async_trait]
 impl Hook for HookRecorder {
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         self.events.lock().unwrap().push(event.clone());
         if self.fail {
             return Err(LoomError::new(ErrorKind::Internal, "observer boom"));

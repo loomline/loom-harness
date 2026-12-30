@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use loom_core::{
     AgentInput, ContextItem, ContextTransform, ErrorKind, ErrorPhase, Hook, HookEvent,
     InputClaimed, LoomError, Message, ModelParams, ModelRequest, ModelSelectionAction,
-    ModelSelectionContext, PromptSection, ProviderHeaderContext, RequestContext, ToolCallPayload,
-    ToolGate, ToolLoadout, ToolResult, ToolResultAction, TurnEndAction, Verdict,
+    ModelSelectionContext, PromptSection, ProviderHeaderContext, ReadonlyContext, RequestContext,
+    ToolCallPayload, ToolGate, ToolLoadout, ToolResult, ToolResultAction, TurnEndAction, Verdict,
 };
 use loom_ext::abi::{AbiExecutionScope, CallLease, WireToolCallPayload};
 use serde_json::{Value, json};
@@ -108,75 +108,105 @@ impl RpcAbiHook {
 
 #[async_trait]
 impl Hook for RpcAbiHook {
-    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        ctx: &ReadonlyContext,
+        input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         if !self.supports("transform_input") {
             return Ok(());
         }
-        call_transform_input(self, input).await
+        call_transform_input(self, ctx, input).await
     }
 
-    async fn claim_input(&self, input: &AgentInput) -> Result<Option<InputClaimed>, LoomError> {
+    async fn claim_input(
+        &self,
+        ctx: &ReadonlyContext,
+        input: &AgentInput,
+    ) -> Result<Option<InputClaimed>, LoomError> {
         if !self.supports("claim_input") {
             return Ok(None);
         }
-        call_claim_input(self, input).await
+        call_claim_input(self, ctx, input).await
     }
 
     async fn request_context(
         &self,
+        ctx: &ReadonlyContext,
         context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         if !self.supports("request_context") {
             return Ok(Vec::new());
         }
-        call_request_context(self, context).await
+        call_request_context(self, ctx, context).await
     }
 
-    async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+    async fn convert_to_llm(
+        &self,
+        ctx: &ReadonlyContext,
+        messages: &mut Vec<Message>,
+    ) -> Result<(), LoomError> {
         if !self.supports("convert_to_llm") {
             return Ok(());
         }
-        call_convert_to_llm(self, messages).await
+        call_convert_to_llm(self, ctx, messages).await
     }
 
-    async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
+    async fn after_provider_response(
+        &self,
+        ctx: &ReadonlyContext,
+        message: &mut Message,
+    ) -> Result<(), LoomError> {
         if !self.supports("after_provider_response") {
             return Ok(());
         }
-        call_after_provider_response(self, message).await
+        call_after_provider_response(self, ctx, message).await
     }
 
     async fn before_settle(
         &self,
+        ctx: &ReadonlyContext,
         continuation_active: bool,
     ) -> Result<Option<TurnEndAction>, LoomError> {
         if !self.supports("before_settle") {
             return Ok(None);
         }
-        call_before_settle(self, continuation_active).await
+        call_before_settle(self, ctx, continuation_active).await
     }
 
-    async fn compact_before(&self, messages: &[Message]) -> Result<Verdict, LoomError> {
+    async fn compact_before(
+        &self,
+        ctx: &ReadonlyContext,
+        messages: &[Message],
+    ) -> Result<Verdict, LoomError> {
         if !self.supports("compact_before") {
             return Ok(Verdict::Continue);
         }
-        call_compact_before(self, messages).await
+        call_compact_before(self, ctx, messages).await
     }
 
-    async fn compact_summary(&self, messages: &[Message]) -> Result<Option<String>, LoomError> {
+    async fn compact_summary(
+        &self,
+        ctx: &ReadonlyContext,
+        messages: &[Message],
+    ) -> Result<Option<String>, LoomError> {
         if !self.supports("compact_summary") {
             return Ok(None);
         }
-        call_compact_summary(self, messages).await
+        call_compact_summary(self, ctx, messages).await
     }
 
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(&self, ctx: &ReadonlyContext, event: &HookEvent) -> Result<(), LoomError> {
         if !self.supports("on_event") {
             return Ok(());
         }
-        call_on_event(self, event).await
+        call_on_event(self, ctx, event).await
     }
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         if !self.supports("before_tool_call") {
             return Ok(ToolGate::Allow);
         }
@@ -258,6 +288,7 @@ impl Hook for RpcAbiHook {
 
     async fn after_tool_call(
         &self,
+        _ctx: &ReadonlyContext,
         call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -319,6 +350,7 @@ impl Hook for RpcAbiHook {
 
     async fn on_turn_end(
         &self,
+        ctx: &ReadonlyContext,
         turn: usize,
         continuation_active: bool,
     ) -> Result<TurnEndAction, LoomError> {
@@ -329,7 +361,9 @@ impl Hook for RpcAbiHook {
             "turn": turn,
             "continuation_active": continuation_active,
         });
-        let value = self.call_hook("on_turn_end", payload, None, None).await?;
+        let value = self
+            .call_hook("on_turn_end", payload, Some(ctx.cancel()), None)
+            .await?;
         if value.is_null() {
             return Ok(TurnEndAction::default());
         }
@@ -346,13 +380,17 @@ impl Hook for RpcAbiHook {
         Ok(action)
     }
 
-    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        ctx: &ReadonlyContext,
+        sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
         if !self.supports("on_system_prompt") {
             return Ok(());
         }
         let payload = json!({ "sections": &*sections });
         let value = self
-            .call_hook("on_system_prompt", payload, None, None)
+            .call_hook("on_system_prompt", payload, Some(ctx.cancel()), None)
             .await?;
         if let Some(raw_sections) = value.get("sections") {
             let updated: Vec<PromptSection> = serde_json::from_value(raw_sections.clone())
@@ -368,7 +406,11 @@ impl Hook for RpcAbiHook {
         Ok(())
     }
 
-    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+    async fn transform_context(
+        &self,
+        ctx: &ReadonlyContext,
+        context: &mut ContextTransform<'_>,
+    ) -> Result<(), LoomError> {
         if !self.supports("transform_context") {
             return Ok(());
         }
@@ -379,7 +421,7 @@ impl Hook for RpcAbiHook {
             "params": context.params,
         });
         let value = self
-            .call_hook("transform_context", payload, None, None)
+            .call_hook("transform_context", payload, Some(ctx.cancel()), None)
             .await?;
         if let Some(raw_messages) = value.get("messages") {
             let updated: Vec<Message> =
@@ -397,6 +439,7 @@ impl Hook for RpcAbiHook {
 
     async fn before_provider_request(
         &self,
+        _ctx: &ReadonlyContext,
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         if !self.supports("before_provider_request") {
@@ -464,25 +507,31 @@ impl Hook for RpcAbiHook {
 
     async fn model_select(
         &self,
+        ctx: &ReadonlyContext,
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         if !self.supports("model_select") {
             return Ok(ModelSelectionAction::Continue);
         }
-        call_model_selection(self, "model_select", selection).await
+        call_model_selection(self, ctx, "model_select", selection).await
     }
 
     async fn thinking_select(
         &self,
+        ctx: &ReadonlyContext,
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         if !self.supports("thinking_select") {
             return Ok(ModelSelectionAction::Continue);
         }
-        call_model_selection(self, "thinking_select", selection).await
+        call_model_selection(self, ctx, "thinking_select", selection).await
     }
 
-    async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+    async fn tool_loadout(
+        &self,
+        ctx: &ReadonlyContext,
+        loadout: &mut ToolLoadout,
+    ) -> Result<(), LoomError> {
         if !self.supports("tool_loadout") {
             return Ok(());
         }
@@ -527,12 +576,15 @@ impl Hook for RpcAbiHook {
             "hidden_declarations": loadout.hidden_declarations(),
             "description_overrides": loadout.description_overrides(),
         });
-        let value = self.call_hook("tool_loadout", payload, None, None).await?;
+        let value = self
+            .call_hook("tool_loadout", payload, Some(ctx.cancel()), None)
+            .await?;
         apply_loadout_patch(value, loadout)
     }
 
     async fn provider_headers(
         &self,
+        ctx: &ReadonlyContext,
         context: &ProviderHeaderContext,
     ) -> Result<Vec<(String, String)>, LoomError> {
         if !self.supports("provider_headers") {
@@ -543,7 +595,7 @@ impl Hook for RpcAbiHook {
             "model": context.model,
         });
         let value = self
-            .call_hook("provider_headers", payload, None, None)
+            .call_hook("provider_headers", payload, Some(ctx.cancel()), None)
             .await?;
         let Some(raw) = value.get("headers") else {
             return Ok(Vec::new());

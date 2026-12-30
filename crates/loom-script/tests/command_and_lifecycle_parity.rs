@@ -187,8 +187,9 @@ end)
         params: loom_core::ModelParams::default(),
         trigger: Some("run_start".to_string()),
     };
+    let ctx = loom_core::ReadonlyContext::default();
     assert_eq!(
-        ms_hook.hook.model_select(&mut sel).await.unwrap(),
+        ms_hook.hook.model_select(&ctx, &mut sel).await.unwrap(),
         ModelSelectionAction::Reject("policy blocked".to_string())
     );
 
@@ -198,7 +199,12 @@ end)
         .find(|h| h.has_point(loom_core::HookPoint::RunBeforeSettle))
         .expect("before_settle hook");
     assert!(
-        bs_hook.hook.before_settle(false).await.unwrap().is_none(),
+        bs_hook
+            .hook
+            .before_settle(&ctx, false)
+            .await
+            .unwrap()
+            .is_none(),
         "empty {{}} from before_settle must return None"
     );
 

@@ -659,12 +659,43 @@ impl RuntimeSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
+        let mut forward = |env: &loom_core::AgentEventEnvelope| on_event(&env.event);
+        self.execute_prepared_suspension_envelopes(plan, cancel, &mut forward)
+            .await
+    }
+
+    pub async fn execute_prepared_suspension_envelopes<
+        F: FnMut(&loom_core::AgentEventEnvelope) + ?Sized,
+    >(
+        &mut self,
+        plan: SuspensionResumePlan,
+        cancel: CancellationToken,
+        on_envelope: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
         let resolution = plan.resolution.clone();
+        let tool_exec_ref = plan.execution.clone();
+        let tool_frame = loom_core::ExecutionFrame::Operation {
+            kind: loom_core::OperationKind::Tool,
+            attempt: plan.next_attempt,
+        };
+        let inv_exec_ref = loom_core::ExecutionRef::new(
+            self.session_id.clone(),
+            "runtime",
+            plan.execution.invocation_id.clone(),
+        )
+        .with_branch(plan.execution.branch_id.clone());
         let sink = self.services.event_sink();
-        let mut emit = |event: &AgentEvent| {
-            on_event(event);
+        let mut emit = |execution: &loom_core::ExecutionRef,
+                        frame: loom_core::ExecutionFrame,
+                        event: AgentEvent| {
+            let env = loom_core::AgentEventEnvelope {
+                execution: execution.clone(),
+                frame,
+                event,
+            };
+            on_envelope(&env);
             if let Some(sink) = &sink {
-                sink.on_event(event);
+                sink.on_event(&env.event);
             }
         };
 
@@ -691,12 +722,16 @@ impl RuntimeSession {
                 }],
                 DurabilityLevel::PowerLoss,
             )?;
-            emit(&AgentEvent::ToolExecutionEnd {
-                tool_call_id: plan.tool_call_id,
-                tool_name,
-                result,
-                is_error: true,
-            });
+            emit(
+                &tool_exec_ref,
+                tool_frame.clone(),
+                AgentEvent::ToolExecutionEnd {
+                    tool_call_id: plan.tool_call_id,
+                    tool_name,
+                    result,
+                    is_error: true,
+                },
+            );
         } else {
             if let Some(expected_digest) = plan.argument_digest.as_deref() {
                 let actual_digest = canonical_arguments_digest(&plan.tool_arguments);
@@ -778,9 +813,13 @@ impl RuntimeSession {
                 .await?;
             match outcome {
                 ResumedToolOutcome::Suspended { .. } => {
-                    emit(&AgentEvent::AgentEnd {
-                        reason: AgentEndReason::Suspended,
-                    });
+                    emit(
+                        &inv_exec_ref,
+                        loom_core::ExecutionFrame::Invocation,
+                        AgentEvent::AgentEnd {
+                            reason: AgentEndReason::Suspended,
+                        },
+                    );
                     return Ok(AgentEndReason::Suspended);
                 }
                 ResumedToolOutcome::Cancelled => {
@@ -801,15 +840,23 @@ impl RuntimeSession {
                         }],
                         DurabilityLevel::PowerLoss,
                     )?;
-                    emit(&AgentEvent::ToolExecutionEnd {
-                        tool_call_id: plan.tool_call_id,
-                        tool_name,
-                        result,
-                        is_error: true,
-                    });
-                    emit(&AgentEvent::AgentEnd {
-                        reason: AgentEndReason::Cancelled,
-                    });
+                    emit(
+                        &tool_exec_ref,
+                        tool_frame.clone(),
+                        AgentEvent::ToolExecutionEnd {
+                            tool_call_id: plan.tool_call_id,
+                            tool_name,
+                            result,
+                            is_error: true,
+                        },
+                    );
+                    emit(
+                        &inv_exec_ref,
+                        loom_core::ExecutionFrame::Invocation,
+                        AgentEvent::AgentEnd {
+                            reason: AgentEndReason::Cancelled,
+                        },
+                    );
                     return Ok(AgentEndReason::Cancelled);
                 }
                 ResumedToolOutcome::Completed { result } => {
@@ -823,12 +870,16 @@ impl RuntimeSession {
                         }],
                         DurabilityLevel::PowerLoss,
                     )?;
-                    emit(&AgentEvent::ToolExecutionEnd {
-                        tool_call_id: plan.tool_call_id,
-                        tool_name,
-                        result: result.clone(),
-                        is_error: result.is_error,
-                    });
+                    emit(
+                        &tool_exec_ref,
+                        tool_frame.clone(),
+                        AgentEvent::ToolExecutionEnd {
+                            tool_call_id: plan.tool_call_id,
+                            tool_name,
+                            result: result.clone(),
+                            is_error: result.is_error,
+                        },
+                    );
                 }
             }
         }
@@ -838,9 +889,13 @@ impl RuntimeSession {
         let reloaded = self.load_session()?;
         let branch_id = self.update_branch_from_snapshot(&reloaded.branch_id);
         if !loom_session::pending_suspensions(&reloaded)?.is_empty() {
-            emit(&AgentEvent::AgentEnd {
-                reason: AgentEndReason::Suspended,
-            });
+            emit(
+                &inv_exec_ref,
+                loom_core::ExecutionFrame::Invocation,
+                AgentEvent::AgentEnd {
+                    reason: AgentEndReason::Suspended,
+                },
+            );
             return Ok(AgentEndReason::Suspended);
         }
 
@@ -855,7 +910,7 @@ impl RuntimeSession {
             plan.execution.invocation_id.clone(),
             plan.execution.invocation_id,
         );
-        self.run_continuation_turn(cont_identity, cancel, on_event)
+        self.run_continuation_turn_envelopes(cont_identity, cancel, on_envelope)
             .await
     }
 }

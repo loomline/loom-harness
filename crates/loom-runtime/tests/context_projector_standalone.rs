@@ -135,14 +135,17 @@ fn epoch_start_with_disabled_ttl_and_unmet_soft_limit_performs_zero_microcompact
 
     // Epoch 1 (Initial): MUST perform zero microcompaction.
     let p1 = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt_v1,
-            tools: &[],
-            tool_specs: &specs,
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt_v1,
+                tools: &[],
+                tool_specs: &specs,
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let r1 = projector.last_report().unwrap();
     assert_eq!(r1.context_epoch, 1);
@@ -157,14 +160,17 @@ fn epoch_start_with_disabled_ttl_and_unmet_soft_limit_performs_zero_microcompact
         sections: vec![PromptSection::new("role", "Role", "v2")],
     };
     let p2 = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt_v2,
-            tools: &[],
-            tool_specs: &specs,
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt_v2,
+                tools: &[],
+                tool_specs: &specs,
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let r2 = projector.last_report().unwrap();
     assert_eq!(r2.context_epoch, 2);
@@ -242,14 +248,17 @@ fn reused_tool_call_id_across_distinct_batches_does_not_clobber_override_or_hand
 
     // Turn 1: soft_limit triggers microcompact on batch 0 while keeping batch 1 verbatim.
     let p1 = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &specs,
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &specs,
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let r1 = projector.last_report().unwrap();
     assert_eq!(r1.microcompacted_count, 1);
@@ -281,14 +290,17 @@ fn reused_tool_call_id_across_distinct_batches_does_not_clobber_override_or_hand
         )
         .unwrap();
     let p2 = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &specs,
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &specs,
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let r2 = projector.last_report().unwrap();
     assert_eq!(r2.context_epoch, r1.context_epoch);
@@ -311,14 +323,17 @@ fn max_images_one_zero_one_restores_image_and_bumps_context_epoch() {
 
     // Step 1: max_images = 1 -> image present, epoch 1.
     let p1 = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &[],
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &[],
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let r1 = projector.last_report().unwrap();
     assert_eq!(r1.context_epoch, 1);
@@ -333,14 +348,17 @@ fn max_images_one_zero_one_restores_image_and_bumps_context_epoch() {
     // Step 2: max_images = 0 -> image omitted -> epoch bumps to 2.
     projector.set_max_context_images(0);
     let p2 = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &[],
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &[],
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let r2 = projector.last_report().unwrap();
     assert_eq!(r2.context_epoch, 2);
@@ -360,14 +378,17 @@ fn max_images_one_zero_one_restores_image_and_bumps_context_epoch() {
     // diverged -> MUST bump epoch to 3!
     projector.set_max_context_images(1);
     let p3 = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &[],
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &[],
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let r3 = projector.last_report().unwrap();
     assert_eq!(
@@ -405,14 +426,17 @@ fn tool_tail_append_combined_with_message_prefix_divergence_bumps_context_epoch(
 
     let msgs1 = vec![Message::user("original message")];
     projector
-        .project(&ProjectionInput {
-            messages: &msgs1,
-            system_prompt: &prompt,
-            tools: std::slice::from_ref(&tool_a),
-            tool_specs: &[],
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &msgs1,
+                system_prompt: &prompt,
+                tools: std::slice::from_ref(&tool_a),
+                tool_specs: &[],
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     assert_eq!(projector.last_report().unwrap().context_epoch, 1);
 
@@ -420,14 +444,17 @@ fn tool_tail_append_combined_with_message_prefix_divergence_bumps_context_epoch(
     // Tool tail-append MUST NOT mask the S2 prefix divergence!
     let msgs2 = vec![Message::user("mutated earlier message")];
     projector
-        .project(&ProjectionInput {
-            messages: &msgs2,
-            system_prompt: &prompt,
-            tools: &[tool_a, tool_b],
-            tool_specs: &[],
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &msgs2,
+                system_prompt: &prompt,
+                tools: &[tool_a, tool_b],
+                tool_specs: &[],
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     let r2 = projector.last_report().unwrap();
     assert_eq!(
@@ -518,14 +545,17 @@ fn standalone_projector_honors_result_compactability_and_defaults_unknown_tools_
         });
 
     let projected = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &SystemPrompt::default(),
-            tools: &defs,
-            tool_specs: &specs,
-            params: &ModelParams::default(),
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &SystemPrompt::default(),
+                tools: &defs,
+                tool_specs: &specs,
+                params: &ModelParams::default(),
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
 
     assert_eq!(projected[2].content[0], messages[2].content[0]);
@@ -570,14 +600,17 @@ fn media_cap_epoch_promotion_preserves_frozen_microcompact_overrides() {
     ];
 
     let first = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &specs,
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &specs,
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .expect("first projection");
     let first_report = projector.last_report().expect("first report");
     assert_eq!(first_report.context_epoch, 1);
@@ -587,14 +620,17 @@ fn media_cap_epoch_promotion_preserves_frozen_microcompact_overrides() {
     messages.push(Message::assistant(vec![ContentBlock::text("ack")]));
     messages.push(image_message("turn-3"));
     let second = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &specs,
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &specs,
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .expect("second projection");
     let second_report = projector.last_report().expect("second report");
     assert_eq!(second_report.context_epoch, 2);
@@ -609,14 +645,17 @@ fn media_cap_epoch_promotion_preserves_frozen_microcompact_overrides() {
     messages.push(Message::assistant(vec![ContentBlock::text("ack-2")]));
     messages.push(Message::user("turn-4"));
     let third = projector
-        .project(&ProjectionInput {
-            messages: &messages,
-            system_prompt: &prompt,
-            tools: &[],
-            tool_specs: &specs,
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages: &messages,
+                system_prompt: &prompt,
+                tools: &[],
+                tool_specs: &specs,
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .expect("third projection");
     let third_report = projector.last_report().expect("third report");
     assert_eq!(third_report.context_epoch, 2);

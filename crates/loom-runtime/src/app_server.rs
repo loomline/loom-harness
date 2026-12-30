@@ -579,6 +579,21 @@ impl SessionBackend for RuntimeSessionBackend {
         result
     }
 
+    async fn run_turn_envelopes(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_envelope: &mut (dyn for<'a> FnMut(&'a loom_core::AgentEventEnvelope) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        let mut forward = |env: &loom_core::AgentEventEnvelope| on_envelope(env);
+        let result = self
+            .session
+            .run_turn_envelopes(input, cancel, &mut forward)
+            .await;
+        self.sync_applied_model_switch();
+        result
+    }
+
     async fn run_wake_turn(
         &mut self,
         input: AgentInput,
@@ -594,6 +609,21 @@ impl SessionBackend for RuntimeSessionBackend {
         result
     }
 
+    async fn run_wake_turn_envelopes(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_envelope: &mut (dyn for<'a> FnMut(&'a loom_core::AgentEventEnvelope) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        let mut forward = |env: &loom_core::AgentEventEnvelope| on_envelope(env);
+        let result = self
+            .session
+            .run_wake_turn_envelopes(input, cancel, &mut forward)
+            .await;
+        self.sync_applied_model_switch();
+        result
+    }
+
     async fn resume_suspension(
         &mut self,
         interaction_id: &str,
@@ -601,6 +631,25 @@ impl SessionBackend for RuntimeSessionBackend {
         cancel: CancellationToken,
         on_prepared: Option<tokio::sync::oneshot::Sender<Result<(), LoomError>>>,
         on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        let mut forward = |env: &loom_core::AgentEventEnvelope| on_event(&env.event);
+        self.resume_suspension_envelopes(
+            interaction_id,
+            resolution,
+            cancel,
+            on_prepared,
+            &mut forward,
+        )
+        .await
+    }
+
+    async fn resume_suspension_envelopes(
+        &mut self,
+        interaction_id: &str,
+        resolution: loom_core::InteractionResolution,
+        cancel: CancellationToken,
+        on_prepared: Option<tokio::sync::oneshot::Sender<Result<(), LoomError>>>,
+        on_envelope: &mut (dyn for<'a> FnMut(&'a loom_core::AgentEventEnvelope) + Send),
     ) -> Result<AgentEndReason, LoomError> {
         let plan = match self
             .session
@@ -619,10 +668,10 @@ impl SessionBackend for RuntimeSessionBackend {
                 return Err(error);
             }
         };
-        let mut forward = |event: &AgentEvent| on_event(event);
+        let mut forward = |env: &loom_core::AgentEventEnvelope| on_envelope(env);
         let result = self
             .session
-            .execute_prepared_suspension(plan, cancel, &mut forward)
+            .execute_prepared_suspension_envelopes(plan, cancel, &mut forward)
             .await;
         self.sync_applied_model_switch();
         result

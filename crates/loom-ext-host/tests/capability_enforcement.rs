@@ -27,6 +27,7 @@ struct NoopHook;
 impl Hook for NoopHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Ok(Vec::new())
@@ -34,6 +35,7 @@ impl Hook for NoopHook {
 
     async fn on_turn_end(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _turn: usize,
         _continuation_active: bool,
     ) -> Result<TurnEndAction, LoomError> {

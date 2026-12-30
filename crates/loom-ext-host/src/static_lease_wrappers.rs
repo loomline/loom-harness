@@ -307,150 +307,199 @@ struct LeaseScopedHook {
 
 #[async_trait]
 impl Hook for LeaseScopedHook {
-    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        ctx: &loom_core::ReadonlyContext,
+        input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.transform_input(input),
+            self.inner.transform_input(ctx, input),
         )
         .await
     }
 
-    async fn claim_input(&self, input: &AgentInput) -> Result<Option<InputClaimed>, LoomError> {
-        with_scoped_native_leases(self.generation, &self.leases, self.inner.claim_input(input))
-            .await
-    }
-
-    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+    async fn claim_input(
+        &self,
+        ctx: &loom_core::ReadonlyContext,
+        input: &AgentInput,
+    ) -> Result<Option<InputClaimed>, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.transform_context(context),
+            self.inner.claim_input(ctx, input),
+        )
+        .await
+    }
+
+    async fn transform_context(
+        &self,
+        ctx: &loom_core::ReadonlyContext,
+        context: &mut ContextTransform<'_>,
+    ) -> Result<(), LoomError> {
+        with_scoped_native_leases(
+            self.generation,
+            &self.leases,
+            self.inner.transform_context(ctx, context),
         )
         .await
     }
 
     async fn request_context(
         &self,
+        ctx: &loom_core::ReadonlyContext,
         context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.request_context(context),
+            self.inner.request_context(ctx, context),
         )
         .await
     }
 
-    async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+    async fn convert_to_llm(
+        &self,
+        ctx: &loom_core::ReadonlyContext,
+        messages: &mut Vec<Message>,
+    ) -> Result<(), LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.convert_to_llm(messages),
+            self.inner.convert_to_llm(ctx, messages),
         )
         .await
     }
 
     async fn before_provider_request(
         &self,
+        ctx: &loom_core::ReadonlyContext,
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.before_provider_request(request),
+            self.inner.before_provider_request(ctx, request),
         )
         .await
     }
 
-    async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
+    async fn after_provider_response(
+        &self,
+        ctx: &loom_core::ReadonlyContext,
+        message: &mut Message,
+    ) -> Result<(), LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.after_provider_response(message),
+            self.inner.after_provider_response(ctx, message),
         )
         .await
     }
 
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.before_tool_call(call),
+            self.inner.before_tool_call(ctx, call),
         )
         .await
     }
 
     async fn after_tool_call(
         &self,
+        ctx: &loom_core::ReadonlyContext,
         call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.after_tool_call(call, result),
+            self.inner.after_tool_call(ctx, call, result),
         )
         .await
     }
 
     async fn on_turn_end(
         &self,
+        ctx: &loom_core::ReadonlyContext,
         turn: usize,
         continuation_active: bool,
     ) -> Result<TurnEndAction, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.on_turn_end(turn, continuation_active),
+            self.inner.on_turn_end(ctx, turn, continuation_active),
         )
         .await
     }
 
     async fn before_settle(
         &self,
+        ctx: &loom_core::ReadonlyContext,
         continuation_active: bool,
     ) -> Result<Option<TurnEndAction>, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.before_settle(continuation_active),
+            self.inner.before_settle(ctx, continuation_active),
         )
         .await
     }
 
-    async fn compact_before(&self, messages: &[Message]) -> Result<Verdict, LoomError> {
+    async fn compact_before(
+        &self,
+        ctx: &loom_core::ReadonlyContext,
+        messages: &[Message],
+    ) -> Result<Verdict, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.compact_before(messages),
+            self.inner.compact_before(ctx, messages),
         )
         .await
     }
 
-    async fn compact_summary(&self, messages: &[Message]) -> Result<Option<String>, LoomError> {
+    async fn compact_summary(
+        &self,
+        ctx: &loom_core::ReadonlyContext,
+        messages: &[Message],
+    ) -> Result<Option<String>, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.compact_summary(messages),
+            self.inner.compact_summary(ctx, messages),
         )
         .await
     }
 
-    async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+    async fn tool_loadout(
+        &self,
+        ctx: &loom_core::ReadonlyContext,
+        loadout: &mut ToolLoadout,
+    ) -> Result<(), LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.tool_loadout(loadout),
+            self.inner.tool_loadout(ctx, loadout),
         )
         .await
     }
 
-    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        ctx: &loom_core::ReadonlyContext,
+        sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.on_system_prompt(sections),
+            self.inner.on_system_prompt(ctx, sections),
         )
         .await
     }
@@ -461,42 +510,54 @@ impl Hook for LeaseScopedHook {
 
     async fn model_select(
         &self,
+        ctx: &loom_core::ReadonlyContext,
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.model_select(selection),
+            self.inner.model_select(ctx, selection),
         )
         .await
     }
 
     async fn thinking_select(
         &self,
+        ctx: &loom_core::ReadonlyContext,
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.thinking_select(selection),
+            self.inner.thinking_select(ctx, selection),
         )
         .await
     }
 
     async fn provider_headers(
         &self,
+        ctx: &loom_core::ReadonlyContext,
         context: &ProviderHeaderContext,
     ) -> Result<Vec<(String, String)>, LoomError> {
         with_scoped_native_leases(
             self.generation,
             &self.leases,
-            self.inner.provider_headers(context),
+            self.inner.provider_headers(ctx, context),
         )
         .await
     }
 
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
-        with_scoped_native_leases(self.generation, &self.leases, self.inner.on_event(event)).await
+    async fn on_event(
+        &self,
+        ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
+        with_scoped_native_leases(
+            self.generation,
+            &self.leases,
+            self.inner.on_event(ctx, event),
+        )
+        .await
     }
 }
 

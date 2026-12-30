@@ -33,7 +33,11 @@ struct StaticClaimHook {
 
 #[async_trait]
 impl Hook for StaticClaimHook {
-    async fn compact_summary(&self, _messages: &[Message]) -> Result<Option<String>, LoomError> {
+    async fn compact_summary(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _messages: &[Message],
+    ) -> Result<Option<String>, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.trace
             .lock()
@@ -51,7 +55,11 @@ struct FailingCompactSummaryHook {
 
 #[async_trait]
 impl Hook for FailingCompactSummaryHook {
-    async fn compact_summary(&self, _messages: &[Message]) -> Result<Option<String>, LoomError> {
+    async fn compact_summary(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _messages: &[Message],
+    ) -> Result<Option<String>, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.trace.lock().unwrap().push("hook:fail".to_string());
         Err(LoomError::new(
@@ -60,7 +68,11 @@ impl Hook for FailingCompactSummaryHook {
         ))
     }
 
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         if matches!(event, HookEvent::CompactAfter { .. }) {
             self.events
                 .lock()

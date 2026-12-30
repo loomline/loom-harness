@@ -65,7 +65,11 @@ struct CountTurnHook {
 
 #[async_trait]
 impl Hook for CountTurnHook {
-    async fn on_event(&self, event: &loom_core::HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &loom_core::HookEvent,
+    ) -> Result<(), LoomError> {
         if matches!(event, loom_core::HookEvent::TurnStart { .. }) {
             self.starts.fetch_add(1, Ordering::SeqCst);
         }
@@ -418,13 +422,18 @@ struct AlwaysFailHook;
 impl Hook for AlwaysFailHook {
     async fn on_turn_end(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _turn: usize,
         _continuation_active: bool,
     ) -> Result<TurnEndAction, LoomError> {
         Err(LoomError::new(ErrorKind::Internal, "turn.end boom"))
     }
 
-    async fn before_tool_call(&self, _call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         Err(LoomError::new(ErrorKind::Internal, "gate boom"))
     }
 }
@@ -479,6 +488,7 @@ struct InfiniteContinueHook {
 impl Hook for InfiniteContinueHook {
     async fn on_turn_end(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _turn: usize,
         _continuation_active: bool,
     ) -> Result<TurnEndAction, LoomError> {
@@ -588,6 +598,7 @@ async fn extension_jobs_fail_closed_on_store_errors_and_skip_scans_when_disabled
         model: "sec-model".to_string(),
         params: ModelParams::default(),
         max_output_tokens: Some(64),
+        execution: None,
     }));
     let svc = ScopedJobService::new().with_runtime_handle(tokio::runtime::Handle::current());
     svc.set_executor(executor);
@@ -627,6 +638,7 @@ async fn secondary_host_enforces_hook_points_data_plane_caps_and_single_load_rel
     impl Hook for UndeclaredMethodHook {
         async fn before_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _call: &mut ToolCallPayload,
         ) -> Result<ToolGate, LoomError> {
             self.before_tool_calls.fetch_add(1, Ordering::SeqCst);
@@ -637,6 +649,7 @@ async fn secondary_host_enforces_hook_points_data_plane_caps_and_single_load_rel
 
         async fn on_turn_end(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _turn: usize,
             _continuation_active: bool,
         ) -> Result<TurnEndAction, LoomError> {
@@ -768,11 +781,16 @@ async fn secondary_host_enforces_hook_points_data_plane_caps_and_single_load_rel
         annotations: loom_core::ToolAnnotations::default(),
         read_only: false,
     };
+    let ctx = loom_core::ReadonlyContext::default();
     assert!(matches!(
-        contrib.hook.before_tool_call(&mut payload).await.unwrap(),
+        contrib
+            .hook
+            .before_tool_call(&ctx, &mut payload)
+            .await
+            .unwrap(),
         ToolGate::Allow
     ));
-    contrib.hook.on_turn_end(1, false).await.unwrap();
+    contrib.hook.on_turn_end(&ctx, 1, false).await.unwrap();
     assert_eq!(hook.before_tool_calls.load(Ordering::SeqCst), 0);
     assert_eq!(hook.turn_end_calls.load(Ordering::SeqCst), 1);
 }

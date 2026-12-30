@@ -486,6 +486,30 @@ impl SessionBackend for CodingSessionBackend {
         result
     }
 
+    async fn run_turn_envelopes(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_envelope: &mut (dyn for<'a> FnMut(&'a loom_core::AgentEventEnvelope) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        self.paused.store(false, Ordering::SeqCst);
+        self.running.store(true, Ordering::SeqCst);
+        let _guard = RunningGuard(self.running.clone());
+        self.session.apply_pending_approvals_checked()?;
+        let result = self
+            .session
+            .runtime_backend_mut()
+            .run_turn_envelopes(input, cancel, on_envelope)
+            .await;
+        if let Err(err) = &result
+            && err.kind == ErrorKind::QuotaExhausted
+        {
+            self.paused.store(true, Ordering::SeqCst);
+        }
+        self.session.sync_config();
+        result
+    }
+
     async fn run_wake_turn(
         &mut self,
         input: AgentInput,
@@ -500,6 +524,30 @@ impl SessionBackend for CodingSessionBackend {
             .session
             .runtime_backend_mut()
             .run_wake_turn(input, cancel, on_event)
+            .await;
+        if let Err(err) = &result
+            && err.kind == ErrorKind::QuotaExhausted
+        {
+            self.paused.store(true, Ordering::SeqCst);
+        }
+        self.session.sync_config();
+        result
+    }
+
+    async fn run_wake_turn_envelopes(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_envelope: &mut (dyn for<'a> FnMut(&'a loom_core::AgentEventEnvelope) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        self.paused.store(false, Ordering::SeqCst);
+        self.running.store(true, Ordering::SeqCst);
+        let _guard = RunningGuard(self.running.clone());
+        self.session.apply_pending_approvals_checked()?;
+        let result = self
+            .session
+            .runtime_backend_mut()
+            .run_wake_turn_envelopes(input, cancel, on_envelope)
             .await;
         if let Err(err) = &result
             && err.kind == ErrorKind::QuotaExhausted

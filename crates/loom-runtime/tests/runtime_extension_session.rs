@@ -187,7 +187,11 @@ async fn extension_host_merges_resources_runs_discovery_and_aligns_scope_identit
         TestExt::new("fake-ext")
             .with_tool(Arc::new(NamedTool::new("ext-marker-tool")))
             .with_hook(Arc::new(MarkerHook))
-            .with_middleware("ext-marker-mw", Arc::new(MarkerMiddleware))
+            .with_middleware_for_points(
+                "ext-marker-mw",
+                [loom_core::MiddlewarePoint::SystemPrompt],
+                Arc::new(MarkerMiddleware),
+            )
             .with_skill("ext-skill", "Extension skill", "Extension body.")
             .with_template("ext-tpl", "Extension template", "Template $1")
             .with_discovery_hook(discovery.clone()),
@@ -592,6 +596,7 @@ async fn hook_contribution_metadata_stage_once_and_point_preserved_through_runti
     impl loom_core::Hook for StageHook {
         async fn on_turn_end(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _turn: usize,
             _continuation_active: bool,
         ) -> Result<loom_core::TurnEndAction, LoomError> {
@@ -599,7 +604,11 @@ async fn hook_contribution_metadata_stage_once_and_point_preserved_through_runti
             Ok(loom_core::TurnEndAction::default())
         }
 
-        async fn on_event(&self, _event: &loom_core::HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            _event: &loom_core::HookEvent,
+        ) -> Result<(), LoomError> {
             self.order.lock().unwrap().push("unexpected-event");
             Ok(())
         }

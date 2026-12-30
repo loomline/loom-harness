@@ -215,7 +215,8 @@ fn agent_s3_normalization_prevents_orphan_tool_wire_objects_across_all_three_pro
     impl Hook for OrphanToolS3Hook {
         async fn request_context(
             &self,
-            _ctx: &RequestContext<'_>,
+            _ctx: &loom_core::ReadonlyContext,
+            _req_ctx: &RequestContext<'_>,
         ) -> Result<Vec<ContextItem>, LoomError> {
             Ok(vec![ContextItem::new(
                 vec![

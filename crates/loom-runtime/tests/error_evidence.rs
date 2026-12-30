@@ -114,12 +114,15 @@ async fn untrusted_mcp_and_extension_error_text_gets_untrusted_envelope_and_esca
     let sys = SystemPrompt::default();
     let params = ModelParams::default();
     let items = hook
-        .request_context(&RequestContext {
-            messages: &messages,
-            system_prompt: &sys,
-            tools: &[],
-            params: &params,
-        })
+        .request_context(
+            &loom_core::ReadonlyContext::default(),
+            &RequestContext {
+                messages: &messages,
+                system_prompt: &sys,
+                tools: &[],
+                params: &params,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(

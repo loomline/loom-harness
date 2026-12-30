@@ -70,6 +70,7 @@ struct RecordingToolHooks {
 impl Hook for RecordingToolHooks {
     async fn before_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &mut loom_core::ToolCallPayload,
     ) -> Result<loom_core::ToolGate, LoomError> {
         self.before.lock().unwrap().push(call.call_id.clone());
@@ -78,6 +79,7 @@ impl Hook for RecordingToolHooks {
 
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &loom_core::ToolCallPayload,
         _result: &mut ToolResult,
     ) -> Result<loom_core::ToolResultAction, LoomError> {
@@ -869,7 +871,8 @@ fn ephemeral_tail_strips_orphan_tool_calls_and_results_at_innermost_boundary() {
     impl Hook for PoisoningS3Hook {
         async fn request_context(
             &self,
-            _ctx: &RequestContext<'_>,
+            _ctx: &loom_core::ReadonlyContext,
+            _req_ctx: &RequestContext<'_>,
         ) -> Result<Vec<ContextItem>, LoomError> {
             Ok(vec![
                 ContextItem::new(

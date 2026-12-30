@@ -19,7 +19,11 @@ struct RecordingCompactSummaryHook {
 
 #[async_trait]
 impl Hook for RecordingCompactSummaryHook {
-    async fn compact_summary(&self, _messages: &[Message]) -> Result<Option<String>, LoomError> {
+    async fn compact_summary(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _messages: &[Message],
+    ) -> Result<Option<String>, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.trace
             .lock()

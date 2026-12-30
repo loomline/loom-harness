@@ -494,7 +494,11 @@ struct ExtPrefixTransformHook;
 
 #[async_trait::async_trait]
 impl loom_core::Hook for ExtPrefixTransformHook {
-    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), loom_core::LoomError> {
+    async fn transform_input(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        input: &mut AgentInput,
+    ) -> Result<(), loom_core::LoomError> {
         for block in &mut input.content {
             if let ContentBlock::Text { text } = block {
                 *text = format!("[ext-xform] {text}");

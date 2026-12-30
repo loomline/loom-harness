@@ -312,7 +312,10 @@ async fn rpc_extension_leases_cover_initialize_lifecycle_and_bus_and_features() 
         annotations: ToolAnnotations::default(),
         read_only: false,
     };
-    let gate = hook.before_tool_call(&mut payload).await.unwrap();
+    let gate = hook
+        .before_tool_call(&loom_core::ReadonlyContext::default(), &mut payload)
+        .await
+        .unwrap();
     assert_eq!(payload.tool_name, "renamed_target");
     assert_eq!(
         gate,
@@ -771,11 +774,15 @@ async fn concurrent_dual_session_tool_and_hook_calls_with_same_provider_call_id_
 
     let ha = tokio::spawn(async move {
         let mut payload = make_payload();
-        hook_a.before_tool_call(&mut payload).await
+        hook_a
+            .before_tool_call(&loom_core::ReadonlyContext::default(), &mut payload)
+            .await
     });
     let hb = tokio::spawn(async move {
         let mut payload = make_payload();
-        hook_b.before_tool_call(&mut payload).await
+        hook_b
+            .before_tool_call(&loom_core::ReadonlyContext::default(), &mut payload)
+            .await
     });
 
     tokio::time::timeout(Duration::from_secs(3), both_entered.notified())

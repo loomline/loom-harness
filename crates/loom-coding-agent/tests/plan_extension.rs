@@ -323,10 +323,19 @@ async fn plan_request_context_hook_skips_inactive_plan_unless_opted_in() {
     };
 
     let default_hook = PlanRequestContextHook::new(state.clone());
-    assert!(default_hook.request_context(&ctx).await.unwrap().is_empty());
+    assert!(
+        default_hook
+            .request_context(&loom_core::ReadonlyContext::default(), &ctx)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let opt_in_hook = PlanRequestContextHook::new(state).with_inject_when_inactive(true);
-    let items = opt_in_hook.request_context(&ctx).await.unwrap();
+    let items = opt_in_hook
+        .request_context(&loom_core::ReadonlyContext::default(), &ctx)
+        .await
+        .unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].provenance.source, "coding_agent:plan");
 }
@@ -696,7 +705,10 @@ async fn plan_before_tool_call_rejects_symlink_parent_traversal() {
         annotations: ToolAnnotations::default().with_file_edit_hint(true),
         read_only: false,
     };
-    let gate = hook.before_tool_call(&mut call).await.expect("hook runs");
+    let gate = hook
+        .before_tool_call(&loom_core::ReadonlyContext::default(), &mut call)
+        .await
+        .expect("hook runs");
     assert!(
         matches!(gate, ToolGate::Unavailable { ref state, .. } if state == "plan_mode"),
         "expected Unavailable(plan_mode) for symlink parent traversal, got: {gate:?}"

@@ -430,6 +430,7 @@ struct SecondaryRewriteHook;
 impl Hook for SecondaryRewriteHook {
     async fn before_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _payload: &mut ToolCallPayload,
     ) -> Result<ToolGate, LoomError> {
         Ok(ToolGate::Rewrite {

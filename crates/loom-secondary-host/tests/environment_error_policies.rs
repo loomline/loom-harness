@@ -183,6 +183,7 @@ struct CustomErrorEvidenceHook {
 impl Hook for CustomErrorEvidenceHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Ok(vec![
@@ -207,7 +208,11 @@ struct DomainStateGateHook {
 
 #[async_trait]
 impl Hook for DomainStateGateHook {
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         if self.restricted.load(Ordering::SeqCst)
             && !(call.read_only
                 && call.annotations.read_only_hint
@@ -407,7 +412,11 @@ struct CustomLoopPolicyHook {
 
 #[async_trait]
 impl Hook for CustomLoopPolicyHook {
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         if call.tool_name == "op_a" {
             return Ok(ToolGate::DenyToModel {
                 reason: self.reason.to_string(),

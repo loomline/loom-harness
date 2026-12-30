@@ -17,7 +17,11 @@ struct FailOnSecondSystemPrompt {
 
 #[async_trait]
 impl Hook for FailOnSecondSystemPrompt {
-    async fn on_system_prompt(&self, _sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
             return Err(LoomError::new(
                 ErrorKind::Internal,

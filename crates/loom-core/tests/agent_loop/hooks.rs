@@ -25,7 +25,11 @@ struct RecordingHook {
 
 #[async_trait]
 impl Hook for RecordingHook {
-    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         self.log
             .lock()
             .unwrap()
@@ -36,7 +40,11 @@ impl Hook for RecordingHook {
         Ok(())
     }
 
-    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+    async fn transform_context(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        context: &mut ContextTransform<'_>,
+    ) -> Result<(), LoomError> {
         self.log.lock().unwrap().push("transform_context".into());
         for message in context.messages.iter_mut() {
             if message.role == Role::User {
@@ -55,6 +63,7 @@ impl Hook for RecordingHook {
 
     async fn before_provider_request(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         self.log
@@ -65,7 +74,11 @@ impl Hook for RecordingHook {
         Ok(Verdict::Continue)
     }
 
-    async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
+    async fn after_provider_response(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        message: &mut Message,
+    ) -> Result<(), LoomError> {
         self.log
             .lock()
             .unwrap()
@@ -76,7 +89,11 @@ impl Hook for RecordingHook {
         Ok(())
     }
 
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         self.log
             .lock()
             .unwrap()
@@ -94,6 +111,7 @@ impl Hook for RecordingHook {
 
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -265,7 +283,11 @@ struct FailingInputHook;
 
 #[async_trait]
 impl Hook for FailingInputHook {
-    async fn transform_input(&self, _input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         Err(LoomError::config("bad input"))
     }
 }
@@ -331,6 +353,7 @@ fn stage_final_runs_after_stage_late_and_stage_default() {
     impl Hook for OrderHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _request: &mut ModelRequest,
         ) -> Result<Verdict, LoomError> {
             self.log.lock().unwrap().push(self.label);

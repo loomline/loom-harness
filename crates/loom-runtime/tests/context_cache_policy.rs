@@ -93,14 +93,17 @@ fn project(
     specs: &[ToolSpec],
 ) -> Vec<Message> {
     projector
-        .project(&ProjectionInput {
-            messages,
-            system_prompt: &SystemPrompt::default(),
-            tools: &[],
-            tool_specs: specs,
-            params: &ModelParams::default(),
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                messages,
+                system_prompt: &SystemPrompt::default(),
+                tools: &[],
+                tool_specs: specs,
+                params: &ModelParams::default(),
+                compaction_attempt: 0,
+            },
+        )
         .unwrap()
 }
 

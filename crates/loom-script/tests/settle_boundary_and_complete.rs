@@ -90,8 +90,9 @@ end)
         .expect("load lua extension");
     let hook = loaded.contributions().hooks().next().unwrap().hook.clone();
 
+    let ctx = loom_core::ReadonlyContext::default();
     let ok_action = hook
-        .before_settle(false)
+        .before_settle(&ctx, false)
         .await
         .expect("valid settle action")
         .expect("Some action");
@@ -114,7 +115,7 @@ end)
     );
 
     let err = hook
-        .before_settle(true)
+        .before_settle(&ctx, true)
         .await
         .expect_err("blank reason must fail");
     assert_eq!(err.kind, ErrorKind::InvalidRequest);

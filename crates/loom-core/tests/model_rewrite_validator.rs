@@ -184,6 +184,7 @@ fn post_model_request_ask_approval_rejects_middleware_rewrite_without_custom_val
     impl Hook for AskModelHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _request: &mut ModelRequest,
         ) -> Result<Verdict, LoomError> {
             Ok(Verdict::Ask {
@@ -385,6 +386,7 @@ fn post_model_request_ask_approval_rejects_system_params_and_cache_key_rewrites(
     impl Hook for AskHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _request: &mut ModelRequest,
         ) -> Result<Verdict, LoomError> {
             Ok(Verdict::Ask {
@@ -469,6 +471,7 @@ fn post_model_request_hook_append_normalizes_before_ask_digest_and_post_validati
     impl Hook for AppendUserAndAskHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             request: &mut ModelRequest,
         ) -> Result<Verdict, LoomError> {
             // Appending a second adjacent User message leaves messages unmerged

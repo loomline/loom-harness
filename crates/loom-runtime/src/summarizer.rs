@@ -6,15 +6,17 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_artifacts::extract_context_handle_refs;
 use loom_core::observability::{redact_json, redact_text};
 use loom_core::{
-    CancellationToken, ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, MediaSource,
-    Message, ModelEvent, ModelParams, ModelProvider, ModelRequest, RetryConfig, Role, StopReason,
-    ToolChoice, ToolDefinition, ToolFailure, retry_with_backoff,
+    CancellationToken, ContentBlock, Deadline, ErrorKind, ErrorPhase, ExecutionRef, LoomError,
+    MediaKind, MediaSource, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest,
+    RetryConfig, Role, StopReason, ToolChoice, ToolDefinition, ToolFailure, TraceContext,
+    retry_with_backoff,
 };
 use loom_session::Summarizer;
 use loom_subagent::RolloutBudget;
@@ -116,6 +118,10 @@ pub struct ProviderSummarizer {
     prompt_cache_key: Option<String>,
     provenance_formatter: Option<Arc<dyn crate::context::ProvenanceFormatter>>,
     skip_cache_write: bool,
+    execution: Option<ExecutionRef>,
+    trace: Option<TraceContext>,
+    deadline: Option<Deadline>,
+    call_seq: AtomicU64,
 }
 
 /// Project `messages` as a valid provider conversation prefix (with
@@ -239,7 +245,31 @@ impl ProviderSummarizer {
             prompt_cache_key: None,
             provenance_formatter: None,
             skip_cache_write: true,
+            execution: None,
+            trace: None,
+            deadline: None,
+            call_seq: AtomicU64::new(0),
         }
+    }
+
+    /// Attach parent execution lineage so auxiliary summarization requests
+    /// preserve `session_id`, `branch_id`, `agent_id`, and `invocation_id`
+    /// with a derived `model_call_id`.
+    pub fn with_execution(mut self, execution: ExecutionRef) -> Self {
+        self.execution = Some(execution);
+        self
+    }
+
+    /// Propagate distributed trace context into summarization requests.
+    pub fn with_trace(mut self, trace: TraceContext) -> Self {
+        self.trace = Some(trace);
+        self
+    }
+
+    /// Propagate an upper-bound deadline into summarization requests.
+    pub fn with_deadline(mut self, deadline: Option<Deadline>) -> Self {
+        self.deadline = deadline;
+        self
     }
 
     /// Pass the main loop's `tools[]` prefix so summarization hits the warm
@@ -392,7 +422,24 @@ impl ProviderSummarizer {
             _ => base_prompt.to_string(),
         };
         let params = summarizer_params(&self.params, !self.tools.is_empty());
-        let base_attempt = loom_core::ModelAttemptContext::from_cancel(cancel.clone());
+        let call_seq = self.call_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut base_attempt = match &self.execution {
+            Some(exec) => {
+                let model_call_id = if exec.invocation_id.is_empty() {
+                    format!("summary-{call_seq}")
+                } else {
+                    format!("{}-summary-{call_seq}", exec.invocation_id)
+                };
+                loom_core::ModelAttemptContext::new(exec.clone(), model_call_id, 1, cancel.clone())
+            }
+            None => loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
+        };
+        if let Some(trace) = &self.trace {
+            base_attempt = base_attempt.with_trace(trace.clone());
+        }
+        if let Some(deadline) = self.deadline {
+            base_attempt = base_attempt.with_deadline(Some(deadline));
+        }
         let system_prefix = self
             .system_prefix
             .as_deref()

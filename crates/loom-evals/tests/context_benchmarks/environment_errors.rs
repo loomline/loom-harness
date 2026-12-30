@@ -136,7 +136,11 @@ struct ToggleStateGateHook {
 
 #[async_trait]
 impl Hook for ToggleStateGateHook {
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         if self.restricted.load(Ordering::SeqCst)
             && !(call.read_only
                 && call.annotations.read_only_hint

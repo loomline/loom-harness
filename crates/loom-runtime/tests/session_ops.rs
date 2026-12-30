@@ -414,7 +414,11 @@ async fn post_commit_compaction_cancellation_completes_cleanly_without_compact_f
 
     #[async_trait]
     impl Hook for RecordingCompactHook {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             if matches!(
                 event,
                 HookEvent::CompactAfter { .. } | HookEvent::CompactFailed { .. }

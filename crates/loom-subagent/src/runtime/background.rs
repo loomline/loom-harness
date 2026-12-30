@@ -4,10 +4,12 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures::FutureExt;
+use tracing::Instrument;
 
 use loom_core::HookEvent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
+use loom_core::observability::SPAN_SUBAGENT_INVOCATION;
 
 use crate::budget::bound_child_notification;
 use crate::contracts::{
@@ -512,6 +514,10 @@ pub(super) async fn run_background_attempt(
             .inner
             .wrap_progress(run.child_session_id.clone(), run.setup.progress.clone());
         let run_cancel = cancel.clone();
+        let attempt_kind = match attempt {
+            BackgroundAttempt::Initial => "initial",
+            BackgroundAttempt::Resume => "resume",
+        };
         let run_fut = async move {
             match attempt {
                 BackgroundAttempt::Initial => {
@@ -522,7 +528,16 @@ pub(super) async fn run_background_attempt(
                 }
             }
         };
-        let guarded = AssertUnwindSafe(run_fut).catch_unwind();
+        let subagent_span = tracing::info_span!(
+            SPAN_SUBAGENT_INVOCATION,
+            child_session_id = %run.child_session_id,
+            parent_session_id = %run.setup.spec.parent_session_id,
+            definition = %run.setup.spec.definition.name,
+            depth = run.setup.spec.depth,
+            mode = "background",
+            attempt = attempt_kind,
+        );
+        let guarded = AssertUnwindSafe(run_fut.instrument(subagent_span)).catch_unwind();
         futures::pin_mut!(guarded);
         let timeout_ms = run.setup.timeout_ms;
         match timeout_ms {

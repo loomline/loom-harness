@@ -120,6 +120,7 @@ async fn turn_one_records_single_post_hook_prompt_snapshot_without_duplicate() {
     impl loom_core::Hook for AppendSectionHook {
         async fn on_system_prompt(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             sections: &mut Vec<PromptSection>,
         ) -> Result<(), loom_core::LoomError> {
             sections.push(PromptSection::new(
@@ -181,6 +182,7 @@ async fn before_provider_request_system_mutation_records_changed_sections() {
     impl loom_core::Hook for RewriteSystemHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             request: &mut loom_core::ModelRequest,
         ) -> Result<loom_core::Verdict, loom_core::LoomError> {
             if self.enabled.load(Ordering::SeqCst) {
@@ -253,6 +255,7 @@ async fn capture_on_accept_ignores_metadata_events_on_failed_turn() {
     impl loom_core::Hook for RewriteOnTurnHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             request: &mut loom_core::ModelRequest,
         ) -> Result<loom_core::Verdict, loom_core::LoomError> {
             request.system = Some("REJECTED_SYSTEM_PROMPT".to_string());
@@ -304,6 +307,7 @@ async fn manual_compaction_passes_post_hook_system_prompt_to_summarizer() {
     impl loom_core::Hook for PostHookSystemSuffix {
         async fn on_system_prompt(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             sections: &mut Vec<PromptSection>,
         ) -> Result<(), loom_core::LoomError> {
             sections.push(PromptSection::new(
@@ -383,6 +387,7 @@ async fn cancelling_turn_one_before_provider_acceptance_skips_fallback_prompt_sn
     impl loom_core::Hook for MutateBeforeSendHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             request: &mut loom_core::ModelRequest,
         ) -> Result<loom_core::Verdict, loom_core::LoomError> {
             request.system = Some("MUTATED_BY_BEFORE_SEND".to_string());
@@ -432,6 +437,7 @@ async fn session_reset_switch_and_rebuild_clear_stale_post_hook_prompt_for_compa
     impl loom_core::Hook for ConditionalHookSection {
         async fn on_system_prompt(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             sections: &mut Vec<PromptSection>,
         ) -> Result<(), loom_core::LoomError> {
             if self.enabled.load(Ordering::SeqCst) {

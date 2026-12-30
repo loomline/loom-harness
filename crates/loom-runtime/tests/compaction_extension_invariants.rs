@@ -26,7 +26,11 @@ enum HookBehavior {
 
 #[async_trait]
 impl Hook for RecordingSummaryHook {
-    async fn compact_summary(&self, _messages: &[Message]) -> Result<Option<String>, LoomError> {
+    async fn compact_summary(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _messages: &[Message],
+    ) -> Result<Option<String>, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         match &self.behavior {
             HookBehavior::Claim(text) => {

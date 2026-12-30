@@ -1,5 +1,6 @@
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, LoomError};
+use crate::execution::ReadonlyContext;
 use crate::loadout::ToolLoadout;
 use crate::message::{AgentInput, Message, ToolResult};
 use crate::provider::ModelRequest;
@@ -14,7 +15,7 @@ use super::registry::{HookRegistry, apply_selection_action};
 
 impl HookRegistry {
     pub async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
-        self.transform_input_with_cancel(input, &CancellationToken::new())
+        self.transform_input_with_ctx(&ReadonlyContext::default(), input)
             .await
     }
 
@@ -22,6 +23,15 @@ impl HookRegistry {
         &self,
         input: &mut AgentInput,
         cancel: &CancellationToken,
+    ) -> Result<(), LoomError> {
+        self.transform_input_with_ctx(&ReadonlyContext::from_cancel(cancel.clone()), input)
+            .await
+    }
+
+    pub async fn transform_input_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        input: &mut AgentInput,
     ) -> Result<(), LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
@@ -31,8 +41,8 @@ impl HookRegistry {
             self.call_entry(
                 entry,
                 HookPoint::InputTransform,
-                cancel,
-                entry.hook.transform_input(input),
+                ctx.cancel(),
+                entry.hook.transform_input(ctx, input),
             )
             .await?;
         }
@@ -40,7 +50,7 @@ impl HookRegistry {
     }
 
     pub async fn claim_input(&self, input: &AgentInput) -> Result<Option<InputClaimed>, LoomError> {
-        self.claim_input_with_cancel(input, &CancellationToken::new())
+        self.claim_input_with_ctx(&ReadonlyContext::default(), input)
             .await
     }
 
@@ -48,6 +58,15 @@ impl HookRegistry {
         &self,
         input: &AgentInput,
         cancel: &CancellationToken,
+    ) -> Result<Option<InputClaimed>, LoomError> {
+        self.claim_input_with_ctx(&ReadonlyContext::from_cancel(cancel.clone()), input)
+            .await
+    }
+
+    pub async fn claim_input_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        input: &AgentInput,
     ) -> Result<Option<InputClaimed>, LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
@@ -58,8 +77,8 @@ impl HookRegistry {
                 .call_entry(
                     entry,
                     HookPoint::InputClaim,
-                    cancel,
-                    entry.hook.claim_input(input),
+                    ctx.cancel(),
+                    entry.hook.claim_input(ctx, input),
                 )
                 .await?
             {
@@ -80,7 +99,7 @@ impl HookRegistry {
         &self,
         context: &mut ContextTransform<'_>,
     ) -> Result<(), LoomError> {
-        self.transform_context_with_cancel(context, &CancellationToken::new())
+        self.transform_context_with_ctx(&ReadonlyContext::default(), context)
             .await
     }
 
@@ -88,6 +107,15 @@ impl HookRegistry {
         &self,
         context: &mut ContextTransform<'_>,
         cancel: &CancellationToken,
+    ) -> Result<(), LoomError> {
+        self.transform_context_with_ctx(&ReadonlyContext::from_cancel(cancel.clone()), context)
+            .await
+    }
+
+    pub async fn transform_context_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        context: &mut ContextTransform<'_>,
     ) -> Result<(), LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
@@ -97,8 +125,8 @@ impl HookRegistry {
             self.call_entry(
                 entry,
                 HookPoint::ContextTransform,
-                cancel,
-                entry.hook.transform_context(context),
+                ctx.cancel(),
+                entry.hook.transform_context(ctx, context),
             )
             .await?;
         }
@@ -109,7 +137,7 @@ impl HookRegistry {
         &self,
         context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
-        self.request_context_with_cancel(context, &CancellationToken::new())
+        self.request_context_with_ctx(&ReadonlyContext::default(), context)
             .await
     }
 
@@ -117,6 +145,15 @@ impl HookRegistry {
         &self,
         context: &RequestContext<'_>,
         cancel: &CancellationToken,
+    ) -> Result<Vec<ContextItem>, LoomError> {
+        self.request_context_with_ctx(&ReadonlyContext::from_cancel(cancel.clone()), context)
+            .await
+    }
+
+    pub async fn request_context_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         let plan = self.inner.snapshot();
         let mut items = Vec::new();
@@ -128,8 +165,8 @@ impl HookRegistry {
                 .call_entry(
                     entry,
                     HookPoint::ContextInject,
-                    cancel,
-                    entry.hook.request_context(context),
+                    ctx.cancel(),
+                    entry.hook.request_context(ctx, context),
                 )
                 .await?
             {
@@ -140,7 +177,7 @@ impl HookRegistry {
     }
 
     pub async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
-        self.convert_to_llm_with_cancel(messages, &CancellationToken::new())
+        self.convert_to_llm_with_ctx(&ReadonlyContext::default(), messages)
             .await
     }
 
@@ -148,6 +185,15 @@ impl HookRegistry {
         &self,
         messages: &mut Vec<Message>,
         cancel: &CancellationToken,
+    ) -> Result<(), LoomError> {
+        self.convert_to_llm_with_ctx(&ReadonlyContext::from_cancel(cancel.clone()), messages)
+            .await
+    }
+
+    pub async fn convert_to_llm_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        messages: &mut Vec<Message>,
     ) -> Result<(), LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
@@ -157,8 +203,8 @@ impl HookRegistry {
             self.call_entry(
                 entry,
                 HookPoint::ModelConvert,
-                cancel,
-                entry.hook.convert_to_llm(messages),
+                ctx.cancel(),
+                entry.hook.convert_to_llm(ctx, messages),
             )
             .await?;
         }
@@ -169,9 +215,8 @@ impl HookRegistry {
         &self,
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
-        let cancel = request.attempt.cancel.clone();
-        self.before_provider_request_with_cancel(request, &cancel)
-            .await
+        let ctx = ReadonlyContext::from_cancel(request.attempt.cancel.clone());
+        self.before_provider_request_with_ctx(&ctx, request).await
     }
 
     pub async fn before_provider_request_with_cancel(
@@ -179,7 +224,16 @@ impl HookRegistry {
         request: &mut ModelRequest,
         cancel: &CancellationToken,
     ) -> Result<Verdict, LoomError> {
-        self.dispatch_before_provider_request(request, cancel, false)
+        let ctx = ReadonlyContext::from_cancel(cancel.clone());
+        self.before_provider_request_with_ctx(&ctx, request).await
+    }
+
+    pub async fn before_provider_request_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        request: &mut ModelRequest,
+    ) -> Result<Verdict, LoomError> {
+        self.dispatch_before_provider_request(ctx, request, false)
             .await
     }
 
@@ -191,14 +245,24 @@ impl HookRegistry {
         request: &mut ModelRequest,
         cancel: &CancellationToken,
     ) -> Result<Verdict, LoomError> {
-        self.dispatch_before_provider_request(request, cancel, true)
+        let ctx = ReadonlyContext::from_cancel(cancel.clone());
+        self.dispatch_before_provider_request(&ctx, request, true)
+            .await
+    }
+
+    pub async fn recheck_before_provider_request_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        request: &mut ModelRequest,
+    ) -> Result<Verdict, LoomError> {
+        self.dispatch_before_provider_request(ctx, request, true)
             .await
     }
 
     async fn dispatch_before_provider_request(
         &self,
+        ctx: &ReadonlyContext,
         request: &mut ModelRequest,
-        cancel: &CancellationToken,
         ignore_once: bool,
     ) -> Result<Verdict, LoomError> {
         let plan = self.inner.snapshot();
@@ -215,8 +279,8 @@ impl HookRegistry {
                 .call_entry(
                     entry,
                     HookPoint::ModelRequest,
-                    cancel,
-                    entry.hook.before_provider_request(request),
+                    ctx.cancel(),
+                    entry.hook.before_provider_request(ctx, request),
                 )
                 .await?
             {
@@ -244,7 +308,7 @@ impl HookRegistry {
     }
 
     pub async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
-        self.after_provider_response_with_cancel(message, &CancellationToken::new())
+        self.after_provider_response_with_ctx(&ReadonlyContext::default(), message)
             .await
     }
 
@@ -252,6 +316,18 @@ impl HookRegistry {
         &self,
         message: &mut Message,
         cancel: &CancellationToken,
+    ) -> Result<(), LoomError> {
+        self.after_provider_response_with_ctx(
+            &ReadonlyContext::from_cancel(cancel.clone()),
+            message,
+        )
+        .await
+    }
+
+    pub async fn after_provider_response_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        message: &mut Message,
     ) -> Result<(), LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
@@ -261,8 +337,8 @@ impl HookRegistry {
             self.call_entry(
                 entry,
                 HookPoint::ModelResponse,
-                cancel,
-                entry.hook.after_provider_response(message),
+                ctx.cancel(),
+                entry.hook.after_provider_response(ctx, message),
             )
             .await?;
         }
@@ -272,12 +348,24 @@ impl HookRegistry {
     pub async fn before_tool_call_with<F>(
         &self,
         call: &mut ToolCallPayload,
+        refresh: F,
+    ) -> Result<ToolGate, LoomError>
+    where
+        F: FnMut(&mut ToolCallPayload) -> Result<(), LoomError>,
+    {
+        let ctx = ReadonlyContext::from_cancel(call.cancel.clone());
+        self.before_tool_call_with_ctx(&ctx, call, refresh).await
+    }
+
+    pub async fn before_tool_call_with_ctx<F>(
+        &self,
+        ctx: &ReadonlyContext,
+        call: &mut ToolCallPayload,
         mut refresh: F,
     ) -> Result<ToolGate, LoomError>
     where
         F: FnMut(&mut ToolCallPayload) -> Result<(), LoomError>,
     {
-        let cancel = call.cancel.clone();
         let plan = self.inner.snapshot();
         // Defer `ToolGate::Ask` so later hooks (for example loop-guard
         // escalations returning `DenyToModel`, `Unavailable`, `AbortRun`, or
@@ -292,8 +380,8 @@ impl HookRegistry {
                 .call_entry(
                     entry,
                     HookPoint::ToolBefore,
-                    &cancel,
-                    entry.hook.before_tool_call(call),
+                    ctx.cancel(),
+                    entry.hook.before_tool_call(ctx, call),
                 )
                 .await?
             {
@@ -365,7 +453,16 @@ impl HookRegistry {
         call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<(), LoomError> {
-        let cancel = call.cancel.clone();
+        let ctx = ReadonlyContext::from_cancel(call.cancel.clone());
+        self.after_tool_call_with_ctx(&ctx, call, result).await
+    }
+
+    pub async fn after_tool_call_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        call: &ToolCallPayload,
+        result: &mut ToolResult,
+    ) -> Result<(), LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
             if !self.should_dispatch(entry, HookPoint::ToolAfter) {
@@ -375,8 +472,8 @@ impl HookRegistry {
                 .call_entry(
                     entry,
                     HookPoint::ToolAfter,
-                    &cancel,
-                    entry.hook.after_tool_call(call, result),
+                    ctx.cancel(),
+                    entry.hook.after_tool_call(ctx, call, result),
                 )
                 .await?
             {
@@ -408,7 +505,7 @@ impl HookRegistry {
         turn: usize,
         continuation_active: bool,
     ) -> Result<TurnEndAction, LoomError> {
-        self.on_turn_end_with_cancel(turn, continuation_active, &CancellationToken::new())
+        self.on_turn_end_with_ctx(&ReadonlyContext::default(), turn, continuation_active)
             .await
     }
 
@@ -417,6 +514,20 @@ impl HookRegistry {
         turn: usize,
         continuation_active: bool,
         cancel: &CancellationToken,
+    ) -> Result<TurnEndAction, LoomError> {
+        self.on_turn_end_with_ctx(
+            &ReadonlyContext::from_cancel(cancel.clone()),
+            turn,
+            continuation_active,
+        )
+        .await
+    }
+
+    pub async fn on_turn_end_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        turn: usize,
+        continuation_active: bool,
     ) -> Result<TurnEndAction, LoomError> {
         let plan = self.inner.snapshot();
         let mut combined = TurnEndAction::default();
@@ -428,8 +539,8 @@ impl HookRegistry {
                 .call_entry(
                     entry,
                     HookPoint::TurnEnd,
-                    cancel,
-                    entry.hook.on_turn_end(turn, continuation_active),
+                    ctx.cancel(),
+                    entry.hook.on_turn_end(ctx, turn, continuation_active),
                 )
                 .await?
             {
@@ -450,7 +561,7 @@ impl HookRegistry {
         &self,
         continuation_active: bool,
     ) -> Result<Option<TurnEndAction>, LoomError> {
-        self.before_settle_with_cancel(continuation_active, &CancellationToken::new())
+        self.before_settle_with_ctx(&ReadonlyContext::default(), continuation_active)
             .await
     }
 
@@ -458,6 +569,18 @@ impl HookRegistry {
         &self,
         continuation_active: bool,
         cancel: &CancellationToken,
+    ) -> Result<Option<TurnEndAction>, LoomError> {
+        self.before_settle_with_ctx(
+            &ReadonlyContext::from_cancel(cancel.clone()),
+            continuation_active,
+        )
+        .await
+    }
+
+    pub async fn before_settle_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        continuation_active: bool,
     ) -> Result<Option<TurnEndAction>, LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
@@ -468,8 +591,8 @@ impl HookRegistry {
                 .call_entry(
                     entry,
                     HookPoint::RunBeforeSettle,
-                    cancel,
-                    entry.hook.before_settle(continuation_active),
+                    ctx.cancel(),
+                    entry.hook.before_settle(ctx, continuation_active),
                 )
                 .await?
             {
@@ -480,7 +603,7 @@ impl HookRegistry {
     }
 
     pub async fn compact_before(&self, messages: &[Message]) -> Result<Verdict, LoomError> {
-        self.compact_before_with_cancel(messages, &CancellationToken::new())
+        self.compact_before_with_ctx(&ReadonlyContext::default(), messages)
             .await
     }
 
@@ -488,6 +611,15 @@ impl HookRegistry {
         &self,
         messages: &[Message],
         cancel: &CancellationToken,
+    ) -> Result<Verdict, LoomError> {
+        self.compact_before_with_ctx(&ReadonlyContext::from_cancel(cancel.clone()), messages)
+            .await
+    }
+
+    pub async fn compact_before_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        messages: &[Message],
     ) -> Result<Verdict, LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
@@ -498,8 +630,8 @@ impl HookRegistry {
                 .call_entry(
                     entry,
                     HookPoint::CompactBefore,
-                    cancel,
-                    entry.hook.compact_before(messages),
+                    ctx.cancel(),
+                    entry.hook.compact_before(ctx, messages),
                 )
                 .await?
             {
@@ -513,7 +645,7 @@ impl HookRegistry {
     }
 
     pub async fn compact_summary(&self, messages: &[Message]) -> Result<Option<String>, LoomError> {
-        self.compact_summary_with_cancel(messages, &CancellationToken::new())
+        self.compact_summary_with_ctx(&ReadonlyContext::default(), messages)
             .await
     }
 
@@ -521,6 +653,15 @@ impl HookRegistry {
         &self,
         messages: &[Message],
         cancel: &CancellationToken,
+    ) -> Result<Option<String>, LoomError> {
+        self.compact_summary_with_ctx(&ReadonlyContext::from_cancel(cancel.clone()), messages)
+            .await
+    }
+
+    pub async fn compact_summary_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        messages: &[Message],
     ) -> Result<Option<String>, LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
@@ -531,8 +672,8 @@ impl HookRegistry {
                 .call_entry(
                     entry,
                     HookPoint::CompactSummary,
-                    cancel,
-                    entry.hook.compact_summary(messages),
+                    ctx.cancel(),
+                    entry.hook.compact_summary(ctx, messages),
                 )
                 .await?
             {
@@ -546,7 +687,15 @@ impl HookRegistry {
         &self,
         selection: &mut ModelSelectionContext,
     ) -> Result<(), LoomError> {
-        let cancel = CancellationToken::new();
+        self.model_select_with_ctx(&ReadonlyContext::default(), selection)
+            .await
+    }
+
+    pub async fn model_select_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        selection: &mut ModelSelectionContext,
+    ) -> Result<(), LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
             if !self.should_dispatch(entry, HookPoint::ModelSelect) {
@@ -556,8 +705,8 @@ impl HookRegistry {
                 .call_entry(
                     entry,
                     HookPoint::ModelSelect,
-                    &cancel,
-                    entry.hook.model_select(selection),
+                    ctx.cancel(),
+                    entry.hook.model_select(ctx, selection),
                 )
                 .await?
             {
@@ -571,7 +720,15 @@ impl HookRegistry {
         &self,
         selection: &mut ModelSelectionContext,
     ) -> Result<(), LoomError> {
-        let cancel = CancellationToken::new();
+        self.thinking_select_with_ctx(&ReadonlyContext::default(), selection)
+            .await
+    }
+
+    pub async fn thinking_select_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        selection: &mut ModelSelectionContext,
+    ) -> Result<(), LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
             if !self.should_dispatch(entry, HookPoint::ModelThinking) {
@@ -581,8 +738,8 @@ impl HookRegistry {
                 .call_entry(
                     entry,
                     HookPoint::ModelThinking,
-                    &cancel,
-                    entry.hook.thinking_select(selection),
+                    ctx.cancel(),
+                    entry.hook.thinking_select(ctx, selection),
                 )
                 .await?
             {
@@ -596,7 +753,15 @@ impl HookRegistry {
         &self,
         context: &ProviderHeaderContext,
     ) -> Result<Vec<(String, String)>, LoomError> {
-        let cancel = CancellationToken::new();
+        self.provider_headers_with_ctx(&ReadonlyContext::default(), context)
+            .await
+    }
+
+    pub async fn provider_headers_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        context: &ProviderHeaderContext,
+    ) -> Result<Vec<(String, String)>, LoomError> {
         let plan = self.inner.snapshot();
         let mut headers = Vec::new();
         for entry in plan.iter() {
@@ -607,8 +772,8 @@ impl HookRegistry {
                 .call_entry(
                     entry,
                     HookPoint::ModelHeaders,
-                    &cancel,
-                    entry.hook.provider_headers(context),
+                    ctx.cancel(),
+                    entry.hook.provider_headers(ctx, context),
                 )
                 .await?
             {
@@ -619,7 +784,7 @@ impl HookRegistry {
     }
 
     pub async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
-        self.tool_loadout_with_cancel(loadout, &CancellationToken::new())
+        self.tool_loadout_with_ctx(&ReadonlyContext::default(), loadout)
             .await
     }
 
@@ -627,6 +792,15 @@ impl HookRegistry {
         &self,
         loadout: &mut ToolLoadout,
         cancel: &CancellationToken,
+    ) -> Result<(), LoomError> {
+        self.tool_loadout_with_ctx(&ReadonlyContext::from_cancel(cancel.clone()), loadout)
+            .await
+    }
+
+    pub async fn tool_loadout_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        loadout: &mut ToolLoadout,
     ) -> Result<(), LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
@@ -636,8 +810,8 @@ impl HookRegistry {
             self.call_entry(
                 entry,
                 HookPoint::ToolLoadout,
-                cancel,
-                entry.hook.tool_loadout(loadout),
+                ctx.cancel(),
+                entry.hook.tool_loadout(ctx, loadout),
             )
             .await?;
         }
@@ -645,7 +819,7 @@ impl HookRegistry {
     }
 
     pub async fn on_system_prompt(&self, sections: &mut PromptSections) -> Result<(), LoomError> {
-        self.on_system_prompt_with_cancel(sections, &CancellationToken::new())
+        self.on_system_prompt_with_ctx(&ReadonlyContext::default(), sections)
             .await
     }
 
@@ -653,6 +827,15 @@ impl HookRegistry {
         &self,
         sections: &mut PromptSections,
         cancel: &CancellationToken,
+    ) -> Result<(), LoomError> {
+        self.on_system_prompt_with_ctx(&ReadonlyContext::from_cancel(cancel.clone()), sections)
+            .await
+    }
+
+    pub async fn on_system_prompt_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        sections: &mut PromptSections,
     ) -> Result<(), LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
@@ -662,8 +845,8 @@ impl HookRegistry {
             self.call_entry(
                 entry,
                 HookPoint::PromptAssemble,
-                cancel,
-                entry.hook.on_system_prompt(sections),
+                ctx.cancel(),
+                entry.hook.on_system_prompt(ctx, sections),
             )
             .await?;
         }
@@ -673,8 +856,7 @@ impl HookRegistry {
     /// Dispatch a `Notify` event. Errors and timeouts are recorded (and
     /// quarantine-tracked) and swallowed; panics and cancellations propagate.
     pub async fn emit(&self, event: &HookEvent) -> Result<(), LoomError> {
-        self.emit_with_cancel(event, &CancellationToken::new())
-            .await
+        self.emit_with_ctx(&ReadonlyContext::default(), event).await
     }
 
     pub async fn emit_with_cancel(
@@ -682,12 +864,21 @@ impl HookRegistry {
         event: &HookEvent,
         cancel: &CancellationToken,
     ) -> Result<(), LoomError> {
+        self.emit_with_ctx(&ReadonlyContext::from_cancel(cancel.clone()), event)
+            .await
+    }
+
+    pub async fn emit_with_ctx(
+        &self,
+        ctx: &ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         let plan = self.inner.snapshot();
         for entry in plan.iter() {
             if !self.should_dispatch_notify(entry, event) {
                 continue;
             }
-            self.call_notify_entry(entry, event, cancel, entry.hook.on_event(event))
+            self.call_notify_entry(entry, event, ctx.cancel(), entry.hook.on_event(ctx, event))
                 .await?;
         }
         Ok(())

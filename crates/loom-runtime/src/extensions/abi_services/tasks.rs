@@ -133,7 +133,11 @@ impl TaskLifecycleBridgeHook {
 
 #[async_trait]
 impl Hook for TaskLifecycleBridgeHook {
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         let (event_session_id, lifecycle) = match event {
             HookEvent::TaskSpawned {
                 session_id,

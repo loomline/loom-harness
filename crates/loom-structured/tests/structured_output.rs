@@ -676,7 +676,11 @@ fn final_answer_fires_terminal_hooks_without_extra_model_turn() {
 
     #[async_trait]
     impl Hook for RecordingHook {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), loom_core::LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), loom_core::LoomError> {
             let label = match event {
                 HookEvent::ToolCallEnd { tool_name, .. } => format!("tool_end:{tool_name}"),
                 HookEvent::TurnEnd { turn } => format!("turn_end:{turn}"),

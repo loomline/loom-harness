@@ -111,6 +111,7 @@ struct RecordHook {
 impl Hook for RecordHook {
     async fn before_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &mut ToolCallPayload,
     ) -> Result<ToolGate, loom_core::LoomError> {
         self.payloads.lock().unwrap().push(call.clone());
@@ -119,6 +120,7 @@ impl Hook for RecordHook {
 
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<ToolResultAction, loom_core::LoomError> {
@@ -325,6 +327,7 @@ struct DisableLoadoutHook {
 impl Hook for DisableLoadoutHook {
     async fn tool_loadout(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         loadout: &mut loom_core::ToolLoadout,
     ) -> Result<(), loom_core::LoomError> {
         loadout.disable(self.disabled);

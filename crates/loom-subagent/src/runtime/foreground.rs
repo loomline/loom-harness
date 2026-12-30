@@ -3,10 +3,12 @@ use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use futures::FutureExt;
+use tracing::Instrument;
 
 use loom_core::HookEvent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
+use loom_core::observability::SPAN_SUBAGENT_INVOCATION;
 
 use crate::budget::{bound_failure_with_diff, bound_subagent_payload};
 use crate::contracts::{
@@ -326,12 +328,20 @@ impl SubagentRuntime {
             context_manifest: context_manifest.clone(),
             extra_content: Vec::new(),
         };
+        let subagent_span = tracing::info_span!(
+            SPAN_SUBAGENT_INVOCATION,
+            child_session_id = %child_session_id,
+            parent_session_id = %spec.parent_session_id,
+            definition = %definition.name,
+            depth,
+            mode = "foreground",
+        );
         let run_result = {
-            let run = AssertUnwindSafe(runner.run_child(
-                run_spec,
-                child_cancel.clone(),
-                wrapped_progress,
-            ))
+            let run = AssertUnwindSafe(
+                runner
+                    .run_child(run_spec, child_cancel.clone(), wrapped_progress)
+                    .instrument(subagent_span),
+            )
             .catch_unwind();
             futures::pin_mut!(run);
             match timeout_ms {

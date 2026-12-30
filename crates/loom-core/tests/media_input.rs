@@ -212,7 +212,11 @@ struct RecordingTransformHook {
 
 #[async_trait]
 impl Hook for RecordingTransformHook {
-    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         self.seen.lock().unwrap().push(input.content.clone());
         input.content.push(ContentBlock::hint("hooked"));
         Ok(())

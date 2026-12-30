@@ -468,6 +468,7 @@ impl Hook for RecordingSelectionHook {
 
     async fn model_select(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         self.record("model", selection);
@@ -483,6 +484,7 @@ impl Hook for RecordingSelectionHook {
 
     async fn thinking_select(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         self.record("thinking", selection);

@@ -293,6 +293,7 @@ async fn verdict_ask_with_before_provider_request_append_succeeds_when_runtime_v
     impl Hook for AppendAndAskHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             request: &mut ModelRequest,
         ) -> Result<Verdict, LoomError> {
             request.messages.push(Message::user("added by hook"));

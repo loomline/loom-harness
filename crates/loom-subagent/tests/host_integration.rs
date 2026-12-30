@@ -75,12 +75,17 @@ struct MarkerHook;
 
 #[async_trait]
 impl Hook for MarkerHook {
-    async fn transform_input(&self, _input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 
     async fn transform_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &mut ContextTransform<'_>,
     ) -> Result<(), LoomError> {
         Ok(())
@@ -88,12 +93,17 @@ impl Hook for MarkerHook {
 
     async fn before_provider_request(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _request: &mut loom_core::ModelRequest,
     ) -> Result<Verdict, LoomError> {
         Ok(Verdict::Continue)
     }
 
-    async fn on_event(&self, _event: &loom_core::HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _event: &loom_core::HookEvent,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 }

@@ -25,7 +25,11 @@ struct ExtPromptHook;
 
 #[async_trait]
 impl Hook for ExtPromptHook {
-    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
         sections.push(PromptSection::new(
             "extension",
             "Extension",
@@ -156,12 +160,16 @@ async fn extension_supplies_tools_provider_hooks_commands_and_reload() {
     };
     let middleware_calls = Arc::new(AtomicUsize::new(0));
     let include_extra_tool = Arc::new(AtomicBool::new(false));
+    let mut requires = extension_support::standard_requires();
+    requires.push(loom_ext::abi::MODEL_REQUEST.to_string());
     let ext_v1 = Arc::new(
         TestExt::new("ext-one")
+            .with_requires(requires)
             .with_tool(Arc::new(TestTool::new("ext-tool").result("ext-tool:ok")))
             .with_hook(Arc::new(ExtPromptHook))
-            .with_middleware(
+            .with_middleware_for_points(
                 "counting-mw",
+                [loom_core::MiddlewarePoint::ModelCall],
                 Arc::new(CountingMiddleware {
                     calls: middleware_calls.clone(),
                 }),
@@ -194,9 +202,9 @@ async fn extension_supplies_tools_provider_hooks_commands_and_reload() {
     config.model = Some("model-a".into());
     config.permission_mode = Some("bypass".into());
     let resolved = env.resolved(&config, "model-a");
-    let options = env
-        .options()
-        .with_extension_host_spec(spec_with(adapter.clone(), source.clone()));
+    let options = env.options().with_extension_host_spec(
+        spec_with(adapter.clone(), source.clone()).with_capability(loom_ext::abi::MODEL_REQUEST),
+    );
     let mut session =
         loom_runtime::RuntimeSession::new(env.paths(), config, resolved, None, options, hooks)
             .unwrap();

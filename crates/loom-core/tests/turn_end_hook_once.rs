@@ -16,7 +16,11 @@ struct FailingTurnEndHook {
 
 #[async_trait]
 impl Hook for FailingTurnEndHook {
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         if matches!(event, HookEvent::TurnEnd { .. }) {
             *self.calls.lock().unwrap() += 1;
             return Err(LoomError::new(ErrorKind::Internal, "turn end hook failed"));

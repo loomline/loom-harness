@@ -117,7 +117,11 @@ struct InjectHook {
 
 #[async_trait]
 impl Hook for InjectHook {
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         self.log
             .lock()
             .unwrap()
@@ -125,7 +129,11 @@ impl Hook for InjectHook {
         Ok(ToolGate::Allow)
     }
 
-    async fn on_event(&self, _event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _event: &HookEvent,
+    ) -> Result<(), LoomError> {
         self.log.lock().unwrap().push("event".to_string());
         Ok(())
     }

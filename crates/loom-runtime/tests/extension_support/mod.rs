@@ -259,6 +259,17 @@ impl TestExt {
         self
     }
 
+    pub fn with_middleware_for_points(
+        mut self,
+        id: impl Into<String>,
+        points: impl IntoIterator<Item = loom_core::MiddlewarePoint>,
+        mw: Arc<dyn Middleware>,
+    ) -> Self {
+        self.middlewares
+            .push(NamedMiddleware::for_points(id, points, mw));
+        self
+    }
+
     pub fn with_provider(
         mut self,
         name: impl Into<String>,
@@ -482,7 +493,11 @@ pub struct MarkerHook;
 
 #[async_trait]
 impl Hook for MarkerHook {
-    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
         sections.push(PromptSection::new(
             "ext-marker-hook",
             "Extension Hook",

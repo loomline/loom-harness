@@ -22,6 +22,8 @@ pub mod facets;
 pub mod handlers;
 pub mod journal;
 pub mod ownership;
+mod ownership_correlation;
+mod ownership_idempotency;
 mod ownership_timers;
 pub mod permission_control;
 pub mod runtime;

@@ -30,6 +30,7 @@ impl GoalS3Hook {
 impl Hook for GoalS3Hook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         let step = self.step_counter.fetch_add(1, Ordering::SeqCst) + 1;

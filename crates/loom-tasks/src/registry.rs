@@ -676,17 +676,15 @@ impl TaskRegistry {
         }
         entry.attach_running(Arc::clone(&running));
 
-        let spawned_task_id = entry
-            .record
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .id
-            .to_string();
+        let (spawned_task_id, spawned_kind) = {
+            let record = entry.record.lock().unwrap_or_else(|e| e.into_inner());
+            (record.id.to_string(), format!("{:?}", record.kind))
+        };
         self.inner
             .observers
             .emit_async(HookEvent::TaskSpawned {
                 session_id: Some(session_id.clone()),
-                task_id: spawned_task_id,
+                task_id: spawned_task_id.clone(),
             })
             .await;
 
@@ -696,12 +694,21 @@ impl TaskRegistry {
         // future before its first poll still finalizes the task exactly once.
         let mut guard =
             TaskFinalizeGuard::new(Arc::clone(&supervisor_inner), Arc::clone(&supervisor_entry));
+        let task_span = tracing::info_span!(
+            loom_core::observability::SPAN_TASK_RUN,
+            session_id = %session_id,
+            task_id = %spawned_task_id,
+            kind = %spawned_kind,
+        );
         self.inner.spawner.spawn(Box::pin(async move {
-            let outcome = AssertUnwindSafe(supervise_task(
-                Arc::clone(&running),
-                Arc::clone(&supervisor_entry),
-                cancel,
-                clocks,
+            let outcome = AssertUnwindSafe(tracing::Instrument::instrument(
+                supervise_task(
+                    Arc::clone(&running),
+                    Arc::clone(&supervisor_entry),
+                    cancel,
+                    clocks,
+                ),
+                task_span,
             ))
             .catch_unwind()
             .await;

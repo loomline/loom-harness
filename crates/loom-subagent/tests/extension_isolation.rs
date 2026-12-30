@@ -650,10 +650,13 @@ async fn child_scoped_header_hook_invokes_delegate_under_child_scope() {
     });
 
     let headers = hook
-        .provider_headers(&ProviderHeaderContext {
-            provider: "anthropic".to_string(),
-            model: "claude-test".to_string(),
-        })
+        .provider_headers(
+            &loom_core::ReadonlyContext::default(),
+            &ProviderHeaderContext {
+                provider: "anthropic".to_string(),
+                model: "claude-test".to_string(),
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -676,10 +679,13 @@ async fn child_scoped_header_hook_invokes_delegate_under_child_scope() {
         },
     );
     let reg_headers = registry_hook
-        .provider_headers(&ProviderHeaderContext {
-            provider: "openai".to_string(),
-            model: "gpt-test".to_string(),
-        })
+        .provider_headers(
+            &loom_core::ReadonlyContext::default(),
+            &ProviderHeaderContext {
+                provider: "openai".to_string(),
+                model: "gpt-test".to_string(),
+            },
+        )
         .await
         .unwrap();
     assert_eq!(

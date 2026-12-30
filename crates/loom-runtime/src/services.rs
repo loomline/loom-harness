@@ -971,6 +971,31 @@ impl SessionServices {
         retry: Option<loom_core::RetryConfig>,
         cache_prefix: Option<SummarizerCachePrefix>,
     ) -> Arc<dyn Summarizer> {
+        self.summarizer_with_cache_prefix_and_execution(
+            provider,
+            resolved,
+            budget,
+            cancel,
+            retry,
+            cache_prefix,
+            None,
+        )
+    }
+
+    /// Like [`Self::summarizer_with_cache_prefix`], also attaching parent
+    /// execution lineage so auxiliary compaction calls preserve
+    /// `session_id`, `branch_id`, `agent_id`, and `invocation_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn summarizer_with_cache_prefix_and_execution(
+        &self,
+        provider: Arc<dyn ModelProvider>,
+        resolved: &ResolvedModel,
+        budget: Option<Arc<RolloutBudget>>,
+        cancel: Option<CancellationToken>,
+        retry: Option<loom_core::RetryConfig>,
+        cache_prefix: Option<SummarizerCachePrefix>,
+        execution: Option<loom_core::ExecutionRef>,
+    ) -> Arc<dyn Summarizer> {
         if let Some(summarizer) = &self.summarizer {
             return summarizer.clone();
         }
@@ -985,6 +1010,9 @@ impl SessionServices {
         }
         if let Some(prefix) = cache_prefix {
             summarizer = summarizer.with_cache_prefix(prefix);
+        }
+        if let Some(execution) = execution {
+            summarizer = summarizer.with_execution(execution);
         }
         Arc::new(summarizer)
     }

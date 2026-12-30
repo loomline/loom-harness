@@ -104,6 +104,95 @@ impl Drop for ActiveTurnGuard {
     }
 }
 
+pub(super) enum TurnMode {
+    Prompt,
+    Wake,
+}
+
+/// Tracks the origin phase of `Role::User` `MessageEnd` events within an active
+/// run so initial prompts, mid-turn steers, and `on_turn_end`/`before_settle`
+/// hook injections are persisted without colliding or duplicating.
+pub(super) enum UserMessagePhase {
+    InitialPrompt,
+    Steer,
+    HookInjected,
+}
+
+pub(super) fn error_source_name<'a>(
+    error: &'a LoomError,
+    origin: loom_core::FailureOrigin,
+    provider_name: &'a str,
+) -> Option<&'a str> {
+    let detail_str = |key: &str| {
+        error
+            .details
+            .as_ref()
+            .and_then(|d| d.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    match origin {
+        loom_core::FailureOrigin::Tool => detail_str("tool_name").or_else(|| detail_str("tool")),
+        loom_core::FailureOrigin::Extension => {
+            detail_str("extension_id").or_else(|| detail_str("extension"))
+        }
+        loom_core::FailureOrigin::Delegation => {
+            detail_str("delegation_id").or_else(|| detail_str("child_session_id"))
+        }
+        loom_core::FailureOrigin::Provider => detail_str("provider")
+            .or_else(|| (!provider_name.trim().is_empty()).then_some(provider_name.trim())),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "extensions")]
+pub(super) fn lifecycle_event_for(
+    event: &loom_core::AgentEvent,
+    model: &str,
+) -> Option<loom_ext::abi::LifecycleEvent> {
+    use loom_core::{AgentEvent, Role};
+    use loom_ext::abi::LifecycleEvent;
+    match event {
+        AgentEvent::AgentStart => Some(LifecycleEvent::AgentStart),
+        AgentEvent::TurnStart { turn } => Some(LifecycleEvent::TurnStart { turn: *turn }),
+        AgentEvent::TurnEnd { turn } => Some(LifecycleEvent::TurnEnd { turn: *turn }),
+        AgentEvent::AgentEnd { reason } => Some(LifecycleEvent::AgentEnd {
+            reason: reason.clone(),
+        }),
+        AgentEvent::MessageStart { message } if message.role == Role::Assistant => {
+            Some(LifecycleEvent::ModelCallStart {
+                model: model.to_string(),
+            })
+        }
+        AgentEvent::MessageEnd { message } if message.role == Role::Assistant => {
+            Some(LifecycleEvent::ModelCallEnd {
+                message: message.clone(),
+            })
+        }
+        AgentEvent::ToolExecutionStart {
+            tool_call_id,
+            tool_name,
+            arguments,
+        } => Some(LifecycleEvent::ToolCallStart {
+            tool_call_id: tool_call_id.clone(),
+            tool_name: tool_name.clone(),
+            arguments: arguments.clone(),
+        }),
+        AgentEvent::ToolExecutionEnd {
+            tool_call_id,
+            tool_name,
+            is_error,
+            ..
+        } => Some(LifecycleEvent::ToolCallEnd {
+            tool_call_id: tool_call_id.clone(),
+            tool_name: tool_name.clone(),
+            is_error: *is_error,
+        }),
+        _ => None,
+    }
+}
+
 pub(super) fn end_status_for_reason(reason: &AgentEndReason) -> InvocationEndStatus {
     match reason {
         AgentEndReason::Completed | AgentEndReason::MaxTurns => InvocationEndStatus::Completed,

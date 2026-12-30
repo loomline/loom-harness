@@ -52,6 +52,7 @@ struct StaticS3Hook {
 impl Hook for StaticS3Hook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Ok(self.items.clone())
@@ -744,7 +745,11 @@ async fn untrusted_s2_role_tool_is_wrapped_under_identity_projector_and_transfor
 
     #[async_trait]
     impl Hook for InjectUntrustedToolHook {
-        async fn transform_context(&self, ctx: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+        async fn transform_context(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            ctx: &mut ContextTransform<'_>,
+        ) -> Result<(), LoomError> {
             ctx.messages
                 .push(Message::assistant(vec![ContentBlock::tool_call(
                     "injected-1",
@@ -817,7 +822,11 @@ async fn non_idempotent_custom_formatter_wraps_mixed_untrusted_s2_user_message_o
 
     #[async_trait]
     impl Hook for MutateSiblingHook {
-        async fn transform_context(&self, ctx: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+        async fn transform_context(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            ctx: &mut ContextTransform<'_>,
+        ) -> Result<(), LoomError> {
             // Append a sibling message AND push a Media block onto the untrusted message.
             if let Some(msg) = ctx.messages.iter_mut().find(|m| m.provenance.is_some()) {
                 msg.content.push(ContentBlock::image("image/png", "AAAA"));
@@ -935,7 +944,11 @@ async fn untrusted_s2_mixed_peeled_relocated_and_appended_blocks_all_get_wrapped
 
     #[async_trait]
     impl Hook for AppendUntrustedBlocksHook {
-        async fn transform_context(&self, ctx: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+        async fn transform_context(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            ctx: &mut ContextTransform<'_>,
+        ) -> Result<(), LoomError> {
             if let Some(user_msg) = ctx.messages.iter_mut().find(|m| {
                 m.role == Role::User
                     && m.provenance

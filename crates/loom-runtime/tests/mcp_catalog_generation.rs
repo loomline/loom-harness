@@ -76,14 +76,17 @@ fn c9_catalog_generation_and_context_epoch_dichotomy() {
     let project_now = |tk: &Toolkit| {
         let defs = tk.active_definitions();
         projector
-            .project(&ProjectionInput {
-                messages: &[],
-                system_prompt: &prompt,
-                tools: &defs,
-                tool_specs: &[],
-                params: &params,
-                compaction_attempt: 0,
-            })
+            .project(
+                &loom_core::ReadonlyContext::default(),
+                &ProjectionInput {
+                    messages: &[],
+                    system_prompt: &prompt,
+                    tools: &defs,
+                    tool_specs: &[],
+                    params: &params,
+                    compaction_attempt: 0,
+                },
+            )
             .unwrap();
         projector.last_report().unwrap()
     };

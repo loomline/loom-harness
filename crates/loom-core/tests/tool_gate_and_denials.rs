@@ -75,7 +75,11 @@ struct GateHook {
 
 #[async_trait]
 impl Hook for GateHook {
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         self.seen_read_only
             .lock()
             .unwrap()
@@ -92,7 +96,11 @@ struct NamedGateHook {
 
 #[async_trait]
 impl Hook for NamedGateHook {
-    async fn before_tool_call(&self, _call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         self.order.lock().unwrap().push(self.label);
         Ok(self.gate.clone())
     }

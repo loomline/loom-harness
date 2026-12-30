@@ -205,7 +205,7 @@ pub async fn run_hook_and_middleware_conformance(
     ] {
         let mut payload = make_tool_payload(tool_name, CancellationToken::new());
         let gate = before_tool
-            .before_tool_call(&mut payload)
+            .before_tool_call(&loom_core::ReadonlyContext::default(), &mut payload)
             .await
             .unwrap_or_else(|e| panic!("{runtime_kind} before_tool_call({tool_name}): {e}"));
         tool_before.insert(
@@ -219,7 +219,11 @@ pub async fn run_hook_and_middleware_conformance(
         let payload = make_tool_payload(tool_name, CancellationToken::new());
         let mut result = ToolResult::text("raw");
         let action = after_tool
-            .after_tool_call(&payload, &mut result)
+            .after_tool_call(
+                &loom_core::ReadonlyContext::default(),
+                &payload,
+                &mut result,
+            )
             .await
             .unwrap_or_else(|e| panic!("{runtime_kind} after_tool_call({tool_name}): {e}"));
         tool_after.insert(
@@ -240,7 +244,7 @@ pub async fn run_hook_and_middleware_conformance(
             ..Default::default()
         };
         let verdict = model_req
-            .before_provider_request(&mut req)
+            .before_provider_request(&loom_core::ReadonlyContext::default(), &mut req)
             .await
             .unwrap_or_else(|e| {
                 panic!("{runtime_kind} before_provider_request({model_name}): {e}")
@@ -254,7 +258,10 @@ pub async fn run_hook_and_middleware_conformance(
     let mut claim_input = BTreeMap::new();
     for text in ["claim_handled", "claim_unclaimed"] {
         let outcome = claim_hook
-            .claim_input(&AgentInput::text(text))
+            .claim_input(
+                &loom_core::ReadonlyContext::default(),
+                &AgentInput::text(text),
+            )
             .await
             .unwrap_or_else(|e| panic!("{runtime_kind} claim_input({text}): {e}"));
         claim_input.insert(text.to_string(), serde_json::to_value(&outcome).unwrap());
@@ -263,7 +270,7 @@ pub async fn run_hook_and_middleware_conformance(
     let mut turn_end = BTreeMap::new();
     for (turn, active) in [(1usize, false), (2usize, true)] {
         let action = turn_end_hook
-            .on_turn_end(turn, active)
+            .on_turn_end(&loom_core::ReadonlyContext::default(), turn, active)
             .await
             .unwrap_or_else(|e| panic!("{runtime_kind} on_turn_end({turn}): {e}"));
         turn_end.insert(
@@ -275,7 +282,7 @@ pub async fn run_hook_and_middleware_conformance(
     let mut before_settle = BTreeMap::new();
     for active in [false, true] {
         let action = settle_hook
-            .before_settle(active)
+            .before_settle(&loom_core::ReadonlyContext::default(), active)
             .await
             .unwrap_or_else(|e| panic!("{runtime_kind} before_settle({active}): {e}"));
         before_settle.insert(
@@ -287,7 +294,10 @@ pub async fn run_hook_and_middleware_conformance(
     let mut compact_before = BTreeMap::new();
     for text in ["ok_compact", "deny_compact"] {
         let verdict = compact_before_hook
-            .compact_before(&[Message::user(text)])
+            .compact_before(
+                &loom_core::ReadonlyContext::default(),
+                &[Message::user(text)],
+            )
             .await
             .unwrap_or_else(|e| panic!("{runtime_kind} compact_before({text}): {e}"));
         compact_before.insert(
@@ -299,7 +309,10 @@ pub async fn run_hook_and_middleware_conformance(
     let mut compact_summary = BTreeMap::new();
     for text in ["summarize_me", "skip_summary"] {
         let summary = compact_summary_hook
-            .compact_summary(&[Message::user(text)])
+            .compact_summary(
+                &loom_core::ReadonlyContext::default(),
+                &[Message::user(text)],
+            )
             .await
             .unwrap_or_else(|e| panic!("{runtime_kind} compact_summary({text}): {e}"));
         compact_summary.insert(text.to_string(), json!(summary));
@@ -314,7 +327,7 @@ pub async fn run_hook_and_middleware_conformance(
             trigger: Some("turn".to_string()),
         };
         let action = model_select_hook
-            .model_select(&mut ctx)
+            .model_select(&loom_core::ReadonlyContext::default(), &mut ctx)
             .await
             .unwrap_or_else(|e| panic!("{runtime_kind} model_select({model_name}): {e}"));
         model_select.insert(model_name.to_string(), model_selection_json(&action));
@@ -348,7 +361,7 @@ pub async fn run_hook_and_middleware_conformance(
         Vec::new(),
     );
     loadout_hook
-        .tool_loadout(&mut loadout)
+        .tool_loadout(&loom_core::ReadonlyContext::default(), &mut loadout)
         .await
         .unwrap_or_else(|e| panic!("{runtime_kind} tool_loadout: {e}"));
     let mut active_tools = loadout.active_tools();
@@ -434,7 +447,7 @@ pub async fn run_hook_and_middleware_conformance(
     let mut sleep_hook = make_tool_payload("sleep_hook", hook_cancel);
     let started = Instant::now();
     let hook_err = before_tool
-        .before_tool_call(&mut sleep_hook)
+        .before_tool_call(&loom_core::ReadonlyContext::default(), &mut sleep_hook)
         .await
         .expect_err("sleep_hook must fail when cancelled");
     assert!(
@@ -476,7 +489,7 @@ pub async fn run_hook_and_middleware_conformance(
     // errors, and cancellations.
     let mut post_payload = make_tool_payload("typed_allow", CancellationToken::new());
     let post_gate = before_tool
-        .before_tool_call(&mut post_payload)
+        .before_tool_call(&loom_core::ReadonlyContext::default(), &mut post_payload)
         .await
         .unwrap_or_else(|e| panic!("{runtime_kind}: generation unusable after errors: {e}"));
     assert_eq!(
@@ -715,11 +728,12 @@ async fn run_malformed_matrix(
 ) -> BTreeMap<String, String> {
     let mut failures = BTreeMap::new();
 
+    let ctx = loom_core::ReadonlyContext::default();
     let err = before_tool
-        .before_tool_call(&mut make_tool_payload(
-            "malformed_tool_before",
-            CancellationToken::new(),
-        ))
+        .before_tool_call(
+            &ctx,
+            &mut make_tool_payload("malformed_tool_before", CancellationToken::new()),
+        )
         .await
         .unwrap_err();
     failures.insert("tool_before".to_string(), error_kind_str(err.kind));
@@ -727,6 +741,7 @@ async fn run_malformed_matrix(
     let mut res = ToolResult::text("raw");
     let err = after_tool
         .after_tool_call(
+            &ctx,
             &make_tool_payload("malformed_tool_after", CancellationToken::new()),
             &mut res,
         )
@@ -740,22 +755,25 @@ async fn run_malformed_matrix(
         ..Default::default()
     };
     let err = model_req
-        .before_provider_request(&mut req)
+        .before_provider_request(&ctx, &mut req)
         .await
         .unwrap_err();
     failures.insert("model_request".to_string(), error_kind_str(err.kind));
 
     let err = claim_hook
-        .claim_input(&AgentInput::text("malformed_claim_input"))
+        .claim_input(&ctx, &AgentInput::text("malformed_claim_input"))
         .await
         .unwrap_err();
     failures.insert("claim_input".to_string(), error_kind_str(err.kind));
 
-    let err = turn_end_hook.on_turn_end(999, false).await.unwrap_err();
+    let err = turn_end_hook
+        .on_turn_end(&ctx, 999, false)
+        .await
+        .unwrap_err();
     failures.insert("turn_end".to_string(), error_kind_str(err.kind));
 
     let err = compact_before_hook
-        .compact_before(&[Message::user("malformed_compact_before")])
+        .compact_before(&ctx, &[Message::user("malformed_compact_before")])
         .await
         .unwrap_err();
     failures.insert("compact_before".to_string(), error_kind_str(err.kind));
@@ -766,7 +784,10 @@ async fn run_malformed_matrix(
         params: ModelParams::default(),
         trigger: None,
     };
-    let err = model_select_hook.model_select(&mut sel).await.unwrap_err();
+    let err = model_select_hook
+        .model_select(&ctx, &mut sel)
+        .await
+        .unwrap_err();
     failures.insert("model_select".to_string(), error_kind_str(err.kind));
 
     let mut bad_loadout = ToolLoadout::new(
@@ -784,7 +805,7 @@ async fn run_malformed_matrix(
         Vec::new(),
     );
     let err = loadout_hook
-        .tool_loadout(&mut bad_loadout)
+        .tool_loadout(&ctx, &mut bad_loadout)
         .await
         .unwrap_err();
     failures.insert("tool_loadout".to_string(), error_kind_str(err.kind));

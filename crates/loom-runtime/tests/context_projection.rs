@@ -94,7 +94,11 @@ struct PrefixTransformHook {
 
 #[async_trait]
 impl Hook for PrefixTransformHook {
-    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         for block in &mut input.content {
             if let ContentBlock::Text { text } = block {
                 *text = format!("{}{text}", self.prefix);
@@ -108,7 +112,11 @@ struct FailingTransformHook;
 
 #[async_trait]
 impl Hook for FailingTransformHook {
-    async fn transform_input(&self, _input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         Err(LoomError::new(
             ErrorKind::InvalidRequest,
             "blocked by transform_input",
@@ -122,7 +130,11 @@ struct EmptyFirstInputHook {
 
 #[async_trait]
 impl Hook for EmptyFirstInputHook {
-    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         let count = self.calls.fetch_add(1, Ordering::SeqCst);
         if count == 0 {
             input.content.clear();
@@ -394,7 +406,11 @@ struct DynamicS0Hook {
 
 #[async_trait]
 impl Hook for DynamicS0Hook {
-    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
         let version = self.prompt_variant.load(Ordering::SeqCst);
         sections.push(PromptSection::new(
             "dynamic",
@@ -404,7 +420,11 @@ impl Hook for DynamicS0Hook {
         Ok(())
     }
 
-    async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+    async fn tool_loadout(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        loadout: &mut ToolLoadout,
+    ) -> Result<(), LoomError> {
         if self.disable_tool.load(Ordering::SeqCst) {
             loadout.disable("removable");
         }

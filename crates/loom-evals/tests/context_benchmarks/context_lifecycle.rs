@@ -605,7 +605,11 @@ struct RevokingLoadoutHook {
 
 #[async_trait]
 impl Hook for RevokingLoadoutHook {
-    async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+    async fn tool_loadout(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        loadout: &mut ToolLoadout,
+    ) -> Result<(), LoomError> {
         if self.revoke_beta.load(Ordering::SeqCst) {
             loadout.disable("beta");
         }

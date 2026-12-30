@@ -544,7 +544,8 @@ struct DynamicS3CounterHook {
 impl loom_core::Hook for DynamicS3CounterHook {
     async fn request_context(
         &self,
-        _ctx: &loom_core::RequestContext<'_>,
+        _ctx: &loom_core::ReadonlyContext,
+        _hook_arg: &loom_core::RequestContext<'_>,
     ) -> Result<Vec<loom_core::ContextItem>, LoomError> {
         let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         Ok(vec![

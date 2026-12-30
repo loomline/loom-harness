@@ -614,13 +614,17 @@ impl RuntimeSession {
                 let compaction_config = self.config.compaction_config(&self.resolved.info);
                 let max_output_tokens = compaction_config.max_output_tokens;
                 let cache_prefix = self.summarizer_cache_prefix();
-                let summarizer = self.services.summarizer_with_cache_prefix(
+                let summarizer = self.services.summarizer_with_cache_prefix_and_execution(
                     Arc::clone(&self.provider),
                     &self.resolved,
                     self.hook_config.summarizer_budget.clone(),
                     Some(cancel.clone()),
                     Some(self.config.retry.resolved()),
                     Some(cache_prefix),
+                    Some(
+                        loom_core::ExecutionRef::new(&self.session_id, "runtime", "compact")
+                            .with_branch(Some(self.branch_id.clone())),
+                    ),
                 );
                 let resolver = compaction_middleware_resolver(&self.compaction_middlewares);
                 Arc::new(
@@ -775,13 +779,17 @@ impl RuntimeSession {
             return Ok(summary_text(outcome.summary_entry));
         }
         let cache_prefix = self.summarizer_cache_prefix();
-        let summarizer = self.services.summarizer_with_cache_prefix(
+        let summarizer = self.services.summarizer_with_cache_prefix_and_execution(
             Arc::clone(&self.provider),
             &self.resolved,
             self.hook_config.summarizer_budget.clone(),
             Some(cancel),
             Some(self.config.retry.resolved()),
             Some(cache_prefix),
+            Some(
+                loom_core::ExecutionRef::new(&self.session_id, "runtime", "branch-summary")
+                    .with_branch(Some(self.branch_id.clone())),
+            ),
         );
         let compaction = self.config.compaction_config(&self.resolved.info);
         let budget = (compaction.context_window > 0).then(|| compaction.input_budget());
@@ -868,13 +876,17 @@ impl RuntimeSession {
             controller.jobs.cancel_session(&self.session_id).await;
         }
         let cache_prefix = self.summarizer_cache_prefix();
-        let summarizer = self.services.summarizer_with_cache_prefix(
+        let summarizer = self.services.summarizer_with_cache_prefix_and_execution(
             Arc::clone(&self.provider),
             &self.resolved,
             self.hook_config.summarizer_budget.clone(),
             Some(cancel),
             Some(self.config.retry.resolved()),
             Some(cache_prefix),
+            Some(
+                loom_core::ExecutionRef::new(&self.session_id, "runtime", "branch-summary")
+                    .with_branch(Some(self.branch_id.clone())),
+            ),
         );
         let compaction = self.config.compaction_config(&self.resolved.info);
         let budget = (compaction.context_window > 0).then(|| compaction.input_budget());

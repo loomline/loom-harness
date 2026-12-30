@@ -142,7 +142,11 @@ mod inner {
 
     #[async_trait]
     impl Hook for TaskEventForwarder {
-        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &HookEvent,
+        ) -> Result<(), LoomError> {
             let (event_session_id, task_id) = match event {
                 HookEvent::TaskSpawned {
                     session_id,

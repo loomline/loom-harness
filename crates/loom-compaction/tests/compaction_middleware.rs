@@ -777,7 +777,11 @@ fn compaction_reprojection_reruns_projector_hooks_outer_middleware_and_normalize
     }
 
     impl RequestProjector for RecordingProjector {
-        fn project(&self, input: &ProjectionInput<'_>) -> Result<Vec<Message>, LoomError> {
+        fn project(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            input: &ProjectionInput<'_>,
+        ) -> Result<Vec<Message>, LoomError> {
             self.attempts.lock().unwrap().push(input.compaction_attempt);
             let mut out = input.messages.to_vec();
             out.push(Message::user(format!(
@@ -796,6 +800,7 @@ fn compaction_reprojection_reruns_projector_hooks_outer_middleware_and_normalize
     impl Hook for PipelineSpyHook {
         async fn transform_context(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             context: &mut ContextTransform<'_>,
         ) -> Result<(), LoomError> {
             self.stages.lock().unwrap().push("transform_context".into());
@@ -805,6 +810,7 @@ fn compaction_reprojection_reruns_projector_hooks_outer_middleware_and_normalize
 
         async fn request_context(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _context: &RequestContext<'_>,
         ) -> Result<Vec<ContextItem>, LoomError> {
             self.stages.lock().unwrap().push("request_context".into());
@@ -818,7 +824,11 @@ fn compaction_reprojection_reruns_projector_hooks_outer_middleware_and_normalize
             )])
         }
 
-        async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+        async fn convert_to_llm(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            messages: &mut Vec<Message>,
+        ) -> Result<(), LoomError> {
             self.stages.lock().unwrap().push("convert_to_llm".into());
             messages.push(Message::user("converted"));
             Ok(())
@@ -826,6 +836,7 @@ fn compaction_reprojection_reruns_projector_hooks_outer_middleware_and_normalize
 
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _request: &mut ModelRequest,
         ) -> Result<Verdict, LoomError> {
             self.stages

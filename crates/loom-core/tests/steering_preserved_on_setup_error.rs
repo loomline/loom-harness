@@ -19,6 +19,7 @@ struct FailFirstTurnEndHook {
 impl Hook for FailFirstTurnEndHook {
     async fn on_system_prompt(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _sections: &mut Vec<loom_core::PromptSection>,
     ) -> Result<(), LoomError> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {

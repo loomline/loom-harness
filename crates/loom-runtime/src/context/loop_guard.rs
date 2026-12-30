@@ -449,6 +449,7 @@ impl FailureLoopGuard {
 impl Hook for FailureLoopGuard {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Ok(self.detect(context.messages).into_iter().collect())
@@ -475,6 +476,7 @@ impl RuntimeFailureLoopGuardHook {
 impl Hook for RuntimeFailureLoopGuardHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         let cfg = *self.config.lock().unwrap_or_else(|e| e.into_inner());
@@ -485,7 +487,11 @@ impl Hook for RuntimeFailureLoopGuardHook {
             .collect())
     }
 
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         let cfg = *self.config.lock().unwrap_or_else(|e| e.into_inner());
         if !cfg.enabled || cfg.window_size == 0 {
             return Ok(ToolGate::Allow);
@@ -568,6 +574,7 @@ impl Hook for RuntimeFailureLoopGuardHook {
 
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {

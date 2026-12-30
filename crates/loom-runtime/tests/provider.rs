@@ -335,6 +335,7 @@ struct HeaderHook {
 impl Hook for HeaderHook {
     async fn provider_headers(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &ProviderHeaderContext,
     ) -> Result<Vec<(String, String)>, LoomError> {
         if self.fail {
@@ -648,6 +649,7 @@ fn anthropic_messages_api_without_kind_defaults_max_tokens_in_selection_hook() {
 
         async fn model_select(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _context: &mut loom_core::ModelSelectionContext,
         ) -> Result<loom_core::ModelSelectionAction, LoomError> {
             Ok(loom_core::ModelSelectionAction::Replace {

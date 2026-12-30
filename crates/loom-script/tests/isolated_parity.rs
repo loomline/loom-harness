@@ -343,9 +343,10 @@ end)
             .clone()
     };
 
+    let ctx = loom_core::ReadonlyContext::default();
     let mut input = AgentInput::text("hi");
     hook_for(loom_core::HookPoint::InputTransform)
-        .transform_input(&mut input)
+        .transform_input(&ctx, &mut input)
         .await
         .unwrap();
     assert!(matches!(input.content.first(), Some(ContentBlock::Text { text }) if text == "hi!"));
@@ -363,7 +364,7 @@ end)
         params: &params,
     };
     hook_for(loom_core::HookPoint::ContextTransform)
-        .transform_context(&mut ctx_t)
+        .transform_context(&ctx, &mut ctx_t)
         .await
         .unwrap();
     assert_eq!(messages.len(), 1);
@@ -375,7 +376,7 @@ end)
         params: &params,
     };
     let items = hook_for(loom_core::HookPoint::ContextInject)
-        .request_context(&req_ctx)
+        .request_context(&ctx, &req_ctx)
         .await
         .unwrap();
     assert_eq!(items.len(), 1);
@@ -383,7 +384,7 @@ end)
     assert_eq!(items[0].provenance.source, "extension:hooks");
 
     hook_for(loom_core::HookPoint::ModelConvert)
-        .convert_to_llm(&mut messages)
+        .convert_to_llm(&ctx, &mut messages)
         .await
         .unwrap();
     assert_eq!(messages.len(), 2);
@@ -398,14 +399,14 @@ end)
         ..Default::default()
     };
     hook_for(loom_core::HookPoint::ModelRequest)
-        .before_provider_request(&mut req)
+        .before_provider_request(&ctx, &mut req)
         .await
         .unwrap();
     assert_eq!(req.model, "m-mod");
 
     let mut resp = Message::assistant_text("orig");
     hook_for(loom_core::HookPoint::ModelResponse)
-        .after_provider_response(&mut resp)
+        .after_provider_response(&ctx, &mut resp)
         .await
         .unwrap();
     assert!(
@@ -419,7 +420,7 @@ end)
         trigger: Some("turn".into()),
     };
     hook_for(loom_core::HookPoint::ModelSelect)
-        .model_select(&mut sel)
+        .model_select(&ctx, &mut sel)
         .await
         .unwrap();
     assert_eq!(sel.provider, "p2");
@@ -427,10 +428,13 @@ end)
     assert!(sel.params.thinking.is_some());
 
     let headers = hook_for(loom_core::HookPoint::ModelHeaders)
-        .provider_headers(&ProviderHeaderContext {
-            provider: "anthropic".into(),
-            model: "claude".into(),
-        })
+        .provider_headers(
+            &ctx,
+            &ProviderHeaderContext {
+                provider: "anthropic".into(),
+                model: "claude".into(),
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -440,7 +444,7 @@ end)
 
     let mut loadout = ToolLoadout::new(Vec::new(), Vec::new());
     hook_for(loom_core::HookPoint::ToolLoadout)
-        .tool_loadout(&mut loadout)
+        .tool_loadout(&ctx, &mut loadout)
         .await
         .unwrap();
 

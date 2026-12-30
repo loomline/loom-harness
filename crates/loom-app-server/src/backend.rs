@@ -5,9 +5,9 @@ use std::sync::atomic::AtomicBool;
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, InteractionResolution,
-    LoomError, MediaKind, PendingInteraction, PermissionBroker, PermissionMode, PermissionRequest,
-    UserInputBroker,
+    AgentEndReason, AgentEvent, AgentEventEnvelope, AgentInput, CancellationToken, ErrorKind,
+    ExecutionFrame, ExecutionRef, InteractionResolution, LoomError, MediaKind, PendingInteraction,
+    PermissionBroker, PermissionMode, PermissionRequest, UserInputBroker,
 };
 use loom_protocol::methods;
 use loom_protocol::params::StreamingBehavior;
@@ -792,6 +792,25 @@ pub trait SessionBackend: Send {
         on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
     ) -> Result<AgentEndReason, LoomError>;
 
+    /// Variant of [`Self::run_turn`] forwarding authoritative
+    /// [`AgentEventEnvelope`] values carrying the core loop's exact
+    /// `(ExecutionRef, ExecutionFrame)`.
+    async fn run_turn_envelopes(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_envelope: &mut (dyn for<'a> FnMut(&'a AgentEventEnvelope) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        let mut adapt = |event: &AgentEvent| {
+            on_envelope(&AgentEventEnvelope {
+                execution: ExecutionRef::default(),
+                frame: ExecutionFrame::Invocation,
+                event: event.clone(),
+            });
+        };
+        self.run_turn(input, cancel, &mut adapt).await
+    }
+
     /// Runs a turn initiated by a backend wake input rather than an external
     /// prompt. Backends override this when persistence or projection of the
     /// wake input differs from a prompt; the default falls back to
@@ -803,6 +822,24 @@ pub trait SessionBackend: Send {
         on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
     ) -> Result<AgentEndReason, LoomError> {
         self.run_turn(input, cancel, on_event).await
+    }
+
+    /// Variant of [`Self::run_wake_turn`] forwarding authoritative
+    /// [`AgentEventEnvelope`] values.
+    async fn run_wake_turn_envelopes(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_envelope: &mut (dyn for<'a> FnMut(&'a AgentEventEnvelope) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        let mut adapt = |event: &AgentEvent| {
+            on_envelope(&AgentEventEnvelope {
+                execution: ExecutionRef::default(),
+                frame: ExecutionFrame::Invocation,
+                event: event.clone(),
+            });
+        };
+        self.run_wake_turn(input, cancel, &mut adapt).await
     }
 
     /// Resolve and resume a durable `EntryKind::SuspensionRecord` interaction.
@@ -822,6 +859,27 @@ pub trait SessionBackend: Send {
             ErrorKind::InvalidRequest,
             "backend does not support durable suspension resume",
         ))
+    }
+
+    /// Variant of [`Self::resume_suspension`] forwarding authoritative
+    /// [`AgentEventEnvelope`] values.
+    async fn resume_suspension_envelopes(
+        &mut self,
+        interaction_id: &str,
+        resolution: InteractionResolution,
+        cancel: CancellationToken,
+        on_prepared: Option<tokio::sync::oneshot::Sender<Result<(), LoomError>>>,
+        on_envelope: &mut (dyn for<'a> FnMut(&'a AgentEventEnvelope) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        let mut adapt = |event: &AgentEvent| {
+            on_envelope(&AgentEventEnvelope {
+                execution: ExecutionRef::default(),
+                frame: ExecutionFrame::Invocation,
+                event: event.clone(),
+            });
+        };
+        self.resume_suspension(interaction_id, resolution, cancel, on_prepared, &mut adapt)
+            .await
     }
 
     async fn compact(&mut self, cancel: CancellationToken) -> Result<bool, LoomError>;

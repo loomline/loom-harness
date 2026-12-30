@@ -76,13 +76,21 @@ struct PipelineHook {
 
 #[async_trait]
 impl Hook for PipelineHook {
-    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+    async fn on_system_prompt(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
         self.log.lock().unwrap().push("on_system_prompt".into());
         sections.push(PromptSection::new("hook", "Hook", "hook body"));
         Ok(())
     }
 
-    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+    async fn transform_context(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        context: &mut ContextTransform<'_>,
+    ) -> Result<(), LoomError> {
         self.log.lock().unwrap().push("transform_context".into());
         let mut seen = self.seen.lock().unwrap();
         let sections = context
@@ -120,7 +128,11 @@ impl Hook for PipelineHook {
         Ok(())
     }
 
-    async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+    async fn convert_to_llm(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        messages: &mut Vec<Message>,
+    ) -> Result<(), LoomError> {
         self.log.lock().unwrap().push("convert_to_llm".into());
         messages.push(Message::user("llm-only"));
         Ok(())
@@ -128,6 +140,7 @@ impl Hook for PipelineHook {
 
     async fn before_provider_request(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         self.log
@@ -151,7 +164,11 @@ impl Hook for PipelineHook {
         Ok(Verdict::Continue)
     }
 
-    async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
+    async fn after_provider_response(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        message: &mut Message,
+    ) -> Result<(), LoomError> {
         self.log
             .lock()
             .unwrap()
@@ -166,7 +183,11 @@ impl Hook for PipelineHook {
         Ok(())
     }
 
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         let name = match event {
             HookEvent::AgentStart => "AgentStart",
             HookEvent::SystemPromptAssembled { .. } => "SystemPromptAssembled",
@@ -349,12 +370,20 @@ struct ConvertOnlyHook {
 
 #[async_trait]
 impl Hook for ConvertOnlyHook {
-    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+    async fn transform_context(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        context: &mut ContextTransform<'_>,
+    ) -> Result<(), LoomError> {
         self.observed.lock().unwrap().push(context.messages.clone());
         Ok(())
     }
 
-    async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+    async fn convert_to_llm(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        messages: &mut Vec<Message>,
+    ) -> Result<(), LoomError> {
         for message in messages.iter_mut() {
             message
                 .content
@@ -459,7 +488,11 @@ struct FailingConvertHook;
 
 #[async_trait]
 impl Hook for FailingConvertHook {
-    async fn convert_to_llm(&self, _messages: &mut Vec<Message>) -> Result<(), LoomError> {
+    async fn convert_to_llm(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _messages: &mut Vec<Message>,
+    ) -> Result<(), LoomError> {
         Err(LoomError::new(
             loom_core::ErrorKind::InvalidRequest,
             "convert failed",
@@ -506,6 +539,7 @@ struct GateHook {
 impl Hook for GateHook {
     async fn before_provider_request(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         self.log.lock().unwrap().push(self.name.to_string());
@@ -603,7 +637,11 @@ struct LifecycleHook {
 
 #[async_trait]
 impl Hook for LifecycleHook {
-    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &HookEvent,
+    ) -> Result<(), LoomError> {
         let entry = match event {
             HookEvent::AgentStart => "AgentStart".to_string(),
             HookEvent::TurnStart { turn } => format!("TurnStart:{turn}"),
@@ -650,6 +688,7 @@ fn transform_context_does_not_mutate_canonical_working_messages_across_turns() {
     impl Hook for InjectOncePerAttemptHook {
         async fn transform_context(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             context: &mut ContextTransform<'_>,
         ) -> Result<(), LoomError> {
             self.seen_counts
@@ -722,7 +761,11 @@ fn transform_input_runs_on_steered_inputs_and_requeues_raw_on_error() {
 
     #[async_trait]
     impl Hook for PrefixOrFailInputHook {
-        async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+        async fn transform_input(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            input: &mut AgentInput,
+        ) -> Result<(), LoomError> {
             for block in &mut input.content {
                 if let ContentBlock::Text { text } = block {
                     if self.fail_on == Some(text.as_str()) {

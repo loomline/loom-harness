@@ -159,6 +159,7 @@ async fn turn_end_and_before_settle_injected_user_messages_persist_and_survive_c
     impl Hook for InjectBoundaryMessagesHook {
         async fn on_turn_end(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             turn: usize,
             _continuation_active: bool,
         ) -> Result<TurnEndAction, LoomError> {
@@ -183,6 +184,7 @@ async fn turn_end_and_before_settle_injected_user_messages_persist_and_survive_c
 
         async fn before_settle(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             continuation_active: bool,
         ) -> Result<Option<TurnEndAction>, LoomError> {
             let n = self.before_settle_calls.fetch_add(1, Ordering::SeqCst);
@@ -352,6 +354,7 @@ async fn turn_end_injected_user_message_does_not_steal_queued_steer_slot() {
     impl Hook for TurnEndInjectOnceHook {
         async fn on_turn_end(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             turn: usize,
             _continuation_active: bool,
         ) -> Result<TurnEndAction, LoomError> {

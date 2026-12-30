@@ -222,6 +222,14 @@ impl FileSessionStore {
             new_entries.last().map(|entry| entry.id.clone())
         };
         let commit_seq = session.commit_seq.next();
+        let _commit_span = tracing::info_span!(
+            loom_core::observability::SPAN_SESSION_COMMIT,
+            session_id = %id,
+            branch_id = %effective_branch,
+            commit_seq = commit_seq.as_u64(),
+            entry_count = new_entries.len(),
+        )
+        .entered();
         let commit = CommitRecord::new(
             commit_seq,
             writer_epoch,
@@ -754,6 +762,14 @@ impl SessionStore for FileSessionStore {
             },
         );
         let commit_seq = session.commit_seq.next();
+        let _commit_span = tracing::info_span!(
+            loom_core::observability::SPAN_SESSION_COMMIT,
+            session_id = %id,
+            branch_id = %session.branch_id,
+            commit_seq = commit_seq.as_u64(),
+            entry_count = 1usize,
+        )
+        .entered();
         let commit = CommitRecord::new(
             commit_seq,
             writer_epoch,

@@ -30,6 +30,7 @@ pub struct ModelRuntimeContext {
     pub model: String,
     pub params: ModelParams,
     pub max_output_tokens: Option<u32>,
+    pub execution: Option<loom_core::ExecutionRef>,
 }
 
 /// Host [`JobExecutor`] executing tool-less model completion jobs under the
@@ -385,16 +386,39 @@ impl JobExecutor for RuntimeJobExecutor {
         if let Some(max_tokens) = parsed.max_tokens {
             params.max_tokens = Some(max_tokens);
         }
+        let mut job_exec = context
+            .execution
+            .clone()
+            .unwrap_or_else(|| {
+                loom_core::ExecutionRef::new(
+                    record.session_id.clone(),
+                    format!("ext:{}", record.extension_id),
+                    record.job_id.clone(),
+                )
+                .with_branch(record.branch_id.clone())
+            })
+            .for_operation(record.job_id.clone());
+        if job_exec.session_id.is_empty() {
+            job_exec.session_id = record.session_id.clone();
+        }
+        let model_call_id = format!("job-{}", record.job_id);
+        let timeout = self.settings.model_job_timeout();
+        let deadline = loom_core::Deadline::from_duration(timeout);
         let model_request = ModelRequest {
             model: context.model.clone(),
             system: parsed.system,
             messages: parsed.messages,
             tools: Vec::new(),
             params,
-            attempt: loom_core::ModelAttemptContext::from_cancel(cancel.clone()),
+            attempt: loom_core::ModelAttemptContext::new(
+                job_exec,
+                model_call_id,
+                1,
+                cancel.clone(),
+            )
+            .with_deadline(deadline),
             ..Default::default()
         };
-        let timeout = self.settings.model_job_timeout();
         let outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => JobOutcome::Cancelled,

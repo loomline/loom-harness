@@ -35,7 +35,8 @@ impl Hook for SwitchModelOnceHook {
 
     async fn model_select(
         &self,
-        _ctx: &mut ModelSelectionContext,
+        _ctx: &loom_core::ReadonlyContext,
+        _selection: &mut ModelSelectionContext,
     ) -> Result<ModelSelectionAction, LoomError> {
         if self.armed.load(Ordering::SeqCst) && !self.switched.swap(true, Ordering::SeqCst) {
             if let Some(cb) = &self.before_switch {
@@ -335,7 +336,11 @@ struct PrefixInputHook;
 
 #[async_trait]
 impl Hook for PrefixInputHook {
-    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         for block in &mut input.content {
             if let ContentBlock::Text { text } = block {
                 *text = format!("[tx:{text}]");
@@ -455,7 +460,11 @@ struct ClaimOrEmptyAndTransformHook;
 
 #[async_trait]
 impl Hook for ClaimOrEmptyAndTransformHook {
-    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
+    async fn transform_input(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        input: &mut AgentInput,
+    ) -> Result<(), LoomError> {
         let joined = input
             .content
             .iter()
@@ -479,6 +488,7 @@ impl Hook for ClaimOrEmptyAndTransformHook {
 
     async fn claim_input(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         input: &AgentInput,
     ) -> Result<Option<loom_core::InputClaimed>, LoomError> {
         let joined = input
@@ -612,6 +622,7 @@ async fn claimed_and_emptied_steers_prune_router_in_flight_and_preserve_origin_a
     impl Hook for ClaimFirstPingThenCancelHook {
         async fn claim_input(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             input: &AgentInput,
         ) -> Result<Option<loom_core::InputClaimed>, LoomError> {
             let text = input

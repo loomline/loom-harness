@@ -396,6 +396,7 @@ impl RuntimeErrorEvidenceHook {
 impl Hook for RuntimeErrorEvidenceHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Ok(self.collect(context.messages))

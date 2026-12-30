@@ -132,6 +132,7 @@ pub(crate) fn compute_policy_fingerprint(
 #[derive(Clone)]
 pub(crate) struct LivePermissionHandle {
     state: Arc<RwLock<LivePermissionPolicyState>>,
+    #[cfg(feature = "app-server")]
     mode_switch_lock: Arc<std::sync::Mutex<()>>,
     session_grants: SessionGrantCache,
     overlay: Option<Arc<dyn PermissionOverlay>>,
@@ -147,6 +148,7 @@ impl LivePermissionHandle {
     ) -> Self {
         Self {
             state: Arc::new(RwLock::new(state)),
+            #[cfg(feature = "app-server")]
             mode_switch_lock: Arc::new(std::sync::Mutex::new(())),
             session_grants,
             overlay,
@@ -176,6 +178,7 @@ impl LivePermissionHandle {
         guard.recompute_fingerprint();
     }
 
+    #[cfg(feature = "app-server")]
     pub(crate) fn set_mode_atomic(
         &self,
         mode: PermissionMode,
@@ -207,6 +210,7 @@ impl LivePermissionHandle {
         Ok(())
     }
 
+    #[cfg(feature = "app-server")]
     pub(crate) fn grant_store(&self) -> Option<Arc<dyn GrantStore>> {
         self.grant_store.clone()
     }

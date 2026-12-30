@@ -496,6 +496,7 @@ fn runtime_session_switch_model_and_selection_hooks_preserve_responses_provider(
 
         async fn model_select(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             context: &mut ModelSelectionContext,
         ) -> Result<ModelSelectionAction, LoomError> {
             if context.trigger.as_deref() == Some("user") {

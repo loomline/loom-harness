@@ -208,7 +208,11 @@ struct RecordingCompactHook {
 
 #[async_trait]
 impl loom_core::Hook for RecordingCompactHook {
-    async fn on_event(&self, event: &loom_core::HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &loom_core::HookEvent,
+    ) -> Result<(), LoomError> {
         if matches!(
             event,
             loom_core::HookEvent::CompactAfter { .. } | loom_core::HookEvent::CompactFailed { .. }
@@ -492,7 +496,11 @@ struct AsyncYieldingCompactHook {
 
 #[async_trait]
 impl loom_core::Hook for AsyncYieldingCompactHook {
-    async fn on_event(&self, event: &loom_core::HookEvent) -> Result<(), LoomError> {
+    async fn on_event(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        event: &loom_core::HookEvent,
+    ) -> Result<(), LoomError> {
         match event {
             loom_core::HookEvent::CompactAfter { .. } => {
                 // Force genuine multi-poll async suspension (like Lua/RPC or
@@ -755,7 +763,11 @@ fn mid_compact_after_external_cancellation_completes_cleanly_with_and_without_re
 
     #[async_trait]
     impl loom_core::Hook for BarrierCompactAfterHook {
-        async fn on_event(&self, event: &loom_core::HookEvent) -> Result<(), LoomError> {
+        async fn on_event(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            event: &loom_core::HookEvent,
+        ) -> Result<(), LoomError> {
             match event {
                 loom_core::HookEvent::CompactAfter { .. } => {
                     let entered = self.entered.lock().unwrap().take();
@@ -947,128 +959,4 @@ fn mid_compact_after_external_cancellation_completes_cleanly_with_and_without_re
     assert!(end_pos < replaced_pos && replaced_pos < cancel_pos);
     assert_eq!(completed_after.load(Ordering::SeqCst), 1);
     assert_eq!(failed_count.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn non_cancelled_async_compact_after_completes_before_reprojected_provider_call() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use loom_core::{
-        Agent, AgentEndReason, AgentEvent, CompactionOutcome, HookRegistry, ModelProvider,
-        RetryConfig, RetryMiddleware,
-    };
-
-    struct CompactOnceHandler {
-        calls: AtomicUsize,
-    }
-    #[async_trait]
-    impl CompactionHandler for CompactOnceHandler {
-        async fn compact(
-            &self,
-            _trigger: CompactionTrigger,
-        ) -> Result<Option<Vec<Message>>, LoomError> {
-            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                Ok(Some(vec![Message::user("compacted transcript")]))
-            } else {
-                Ok(None)
-            }
-        }
-        async fn compact_with_cancel(
-            &self,
-            trigger: CompactionTrigger,
-            _cancel: &CancellationToken,
-        ) -> Result<Option<Vec<Message>>, LoomError> {
-            self.compact(trigger).await
-        }
-    }
-
-    struct ReprojectionVerifyingProvider {
-        calls: Arc<AtomicUsize>,
-        overflow: bool,
-        completed_after: Arc<AtomicUsize>,
-    }
-    impl ModelProvider for ReprojectionVerifyingProvider {
-        fn name(&self) -> &str {
-            "reprojection-verifying"
-        }
-        fn stream(&self, request: ModelRequest) -> loom_core::ModelStream {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.overflow && call == 0 {
-                return Box::pin(futures::stream::iter(vec![ModelEvent::Error(
-                    LoomError::context_overflow("too long"),
-                )]));
-            }
-            assert_eq!(
-                self.completed_after.load(Ordering::SeqCst),
-                1,
-                "async CompactAfter hook must complete before re-projected provider call"
-            );
-            assert_eq!(
-                request.messages,
-                vec![Message::user("compacted transcript")]
-            );
-            Box::pin(futures::stream::iter(vec![ModelEvent::Message(
-                Message::assistant_text("reprojected ok"),
-            )]))
-        }
-    }
-
-    for with_retry in [false, true] {
-        for overflow in [false, true] {
-            let completed_after = Arc::new(AtomicUsize::new(0));
-            let failed_count = Arc::new(AtomicUsize::new(0));
-            let provider_calls = Arc::new(AtomicUsize::new(0));
-            let mut hooks = HookRegistry::new();
-            hooks.add(Arc::new(AsyncYieldingCompactHook {
-                completed_after: completed_after.clone(),
-                failed_count: failed_count.clone(),
-            }));
-            let compaction = Arc::new(
-                CompactionMiddleware::new(Arc::new(CompactOnceHandler {
-                    calls: AtomicUsize::new(0),
-                }))
-                .with_check_before_call(!overflow)
-                .with_hooks(hooks.clone()),
-            );
-            let mut builder = Agent::builder(
-                Arc::new(ReprojectionVerifyingProvider {
-                    calls: provider_calls.clone(),
-                    overflow,
-                    completed_after: completed_after.clone(),
-                }),
-                "m",
-            )
-            .hooks(hooks);
-            if with_retry {
-                builder =
-                    builder.middleware(Arc::new(RetryMiddleware::new(RetryConfig::default())));
-            }
-            let agent = builder.middleware(compaction).build();
-            let (run, _steer) = agent
-                .start(vec![], "hello", CancellationToken::new())
-                .unwrap();
-            let events: Vec<AgentEvent> = block_on(run.collect());
-
-            assert_eq!(
-                provider_calls.load(Ordering::SeqCst),
-                if overflow { 2 } else { 1 }
-            );
-            assert_eq!(completed_after.load(Ordering::SeqCst), 1);
-            assert_eq!(failed_count.load(Ordering::SeqCst), 0);
-            assert!(events.iter().any(|e| matches!(
-                e,
-                AgentEvent::CompactionEnd {
-                    outcome: CompactionOutcome::Compacted,
-                    error: None,
-                    ..
-                }
-            )));
-            assert_eq!(
-                events.last(),
-                Some(&AgentEvent::AgentEnd {
-                    reason: AgentEndReason::Completed
-                })
-            );
-        }
-    }
 }

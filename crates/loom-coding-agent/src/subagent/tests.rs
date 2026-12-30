@@ -624,7 +624,11 @@ struct FailAfterResponse;
 
 #[async_trait::async_trait]
 impl loom_core::Hook for FailAfterResponse {
-    async fn after_provider_response(&self, _message: &mut Message) -> Result<(), LoomError> {
+    async fn after_provider_response(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _message: &mut Message,
+    ) -> Result<(), LoomError> {
         Err(LoomError::new(
             ErrorKind::Internal,
             "fail after provider response",

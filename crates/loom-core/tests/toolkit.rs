@@ -466,7 +466,11 @@ fn sticky_tail_append_activation_order_and_immediate_loadout_removal() {
 
     #[async_trait]
     impl Hook for RemoveDirectBHook {
-        async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+        async fn tool_loadout(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            loadout: &mut ToolLoadout,
+        ) -> Result<(), LoomError> {
             loadout.disable("direct_b");
             Ok(())
         }

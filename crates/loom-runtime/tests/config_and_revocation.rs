@@ -51,14 +51,17 @@ fn project(projector: &RuntimeRequestProjector, toolkit: &Toolkit) -> Option<Epo
     let params = ModelParams::default();
     let messages = vec![Message::user("hi")];
     projector
-        .project(&ProjectionInput {
-            system_prompt: &sys,
-            tools: &tools,
-            tool_specs: &tool_specs,
-            messages: &messages,
-            params: &params,
-            compaction_attempt: 0,
-        })
+        .project(
+            &loom_core::ReadonlyContext::default(),
+            &ProjectionInput {
+                system_prompt: &sys,
+                tools: &tools,
+                tool_specs: &tool_specs,
+                messages: &messages,
+                params: &params,
+                compaction_attempt: 0,
+            },
+        )
         .unwrap();
     projector
         .last_report()

@@ -1094,6 +1094,7 @@ impl RuntimeRequestHook {
 impl Hook for RuntimeRequestHook {
     async fn before_provider_request(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         let s3_config = *self.s3_budget.lock().unwrap_or_else(|e| e.into_inner());

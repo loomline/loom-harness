@@ -463,11 +463,35 @@ impl RuntimeShared {
         }
     }
 
+    /// Emit a session event stamped with authoritative `(execution, frame)`
+    /// lineage from the core loop rather than post-hoc correlation guessing.
+    pub async fn emit_with_envelope(
+        &self,
+        event: SessionEvent,
+        execution: loom_core::ExecutionRef,
+        frame: loom_core::ExecutionFrame,
+    ) {
+        let mut state = self.state.lock().await;
+        self.emit_raw_locked_with_corr(&mut state, event, true, Some((execution, frame)))
+            .await;
+    }
+
     async fn emit_raw_locked(
         &self,
         state: &mut RuntimeState,
         event: SessionEvent,
         bubble_to_parent: bool,
+    ) {
+        self.emit_raw_locked_with_corr(state, event, bubble_to_parent, None)
+            .await;
+    }
+
+    async fn emit_raw_locked_with_corr(
+        &self,
+        state: &mut RuntimeState,
+        event: SessionEvent,
+        bubble_to_parent: bool,
+        authoritative_corr: Option<(loom_core::ExecutionRef, loom_core::ExecutionFrame)>,
     ) {
         if self.is_deleted() || self.is_unsubscribed() || self.outbound_close.is_cancelled() {
             return;
@@ -481,8 +505,13 @@ impl RuntimeShared {
             self.last_seq.store(state.seq, Ordering::SeqCst);
         }
         let seq = state.seq;
-        let active_turn_id = state.active.as_ref().map(|active| active.turn_id.as_str());
-        let (execution, frame) = event_correlation(&self.session_id, active_turn_id, &event);
+        let (execution, frame) = match authoritative_corr {
+            Some(pair) => pair,
+            None => {
+                let active_turn_id = state.active.as_ref().map(|active| active.turn_id.as_str());
+                event_correlation(&self.session_id, active_turn_id, &event)
+            }
+        };
         let params = SessionEventParams {
             session_id: self.session_id.clone(),
             log_epoch: state.log_epoch,

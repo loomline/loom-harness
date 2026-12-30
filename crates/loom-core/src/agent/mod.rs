@@ -29,6 +29,7 @@ use crate::tool_exec::{
 };
 use crate::toolkit::Toolkit;
 
+mod loop_helpers;
 mod loop_runner;
 mod model_switch;
 
@@ -765,8 +766,8 @@ impl Agent {
         );
 
         let stream = Box::pin(async_stream::stream! {
-            while let Some(event) = inner.next().instrument(run_span.clone()).await {
-                yield event;
+            while let Some(envelope) = inner.next().instrument(run_span.clone()).await {
+                yield envelope;
             }
         });
         Ok((

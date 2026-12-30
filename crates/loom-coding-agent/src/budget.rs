@@ -71,6 +71,7 @@ impl BudgetRequestContextHook {
 impl Hook for BudgetRequestContextHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         if self.budget.reminder_at_remaining().is_none() {
@@ -108,7 +109,11 @@ impl BudgetUsageHook {
 
 #[async_trait]
 impl Hook for BudgetUsageHook {
-    async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
+    async fn after_provider_response(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        message: &mut Message,
+    ) -> Result<(), LoomError> {
         if let Some(usage) = &message.usage {
             self.budget.record_usage(usage);
         }

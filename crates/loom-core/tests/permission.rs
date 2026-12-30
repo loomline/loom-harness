@@ -223,7 +223,11 @@ struct FixedToolHook {
 
 #[async_trait]
 impl Hook for FixedToolHook {
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         if let Some((name, arguments)) = &self.rewrite {
             call.tool_name = name.clone();
             call.arguments = arguments.clone();
@@ -240,6 +244,7 @@ struct FixedModelHook {
 impl Hook for FixedModelHook {
     async fn before_provider_request(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _request: &mut ModelRequest,
     ) -> Result<Verdict, LoomError> {
         Ok(self.decision.clone())
@@ -254,6 +259,7 @@ struct CountingAfterHook {
 impl Hook for CountingAfterHook {
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _call: &ToolCallPayload,
         _result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -1013,6 +1019,7 @@ fn tool_exec_populates_hook_ask_reason_for_broker() {
     impl loom_core::Hook for AskHook {
         async fn before_tool_call(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             _payload: &mut loom_core::ToolCallPayload,
         ) -> Result<loom_core::ToolGate, loom_core::LoomError> {
             Ok(loom_core::ToolGate::Ask {

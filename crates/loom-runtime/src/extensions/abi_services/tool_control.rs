@@ -353,7 +353,11 @@ struct ToolControlLoadoutHook {
 
 #[async_trait]
 impl Hook for ToolControlLoadoutHook {
-    async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+    async fn tool_loadout(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        loadout: &mut ToolLoadout,
+    ) -> Result<(), LoomError> {
         let state = self.registry.state_for(&self.session_id);
         state.apply_to(loadout);
         Ok(())

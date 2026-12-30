@@ -224,9 +224,10 @@ loom.register_middleware({
     let before_tool = hook_for(loom_core::HookPoint::ToolBefore);
     let after_tool = hook_for(loom_core::HookPoint::ToolAfter);
     let hook = hook_for(loom_core::HookPoint::ModelRequest);
+    let ctx = loom_core::ReadonlyContext::default();
     assert_eq!(
         before_tool
-            .before_tool_call(&mut tool_payload("abort_it"))
+            .before_tool_call(&ctx, &mut tool_payload("abort_it"))
             .await
             .unwrap(),
         ToolGate::AbortRun {
@@ -235,7 +236,7 @@ loom.register_middleware({
     );
     let mut rw = tool_payload("rewrite_it");
     assert_eq!(
-        before_tool.before_tool_call(&mut rw).await.unwrap(),
+        before_tool.before_tool_call(&ctx, &mut rw).await.unwrap(),
         ToolGate::Rewrite {
             arguments: json!({ "rewritten": true })
         }
@@ -245,7 +246,7 @@ loom.register_middleware({
     let mut res = ToolResult::text("secret");
     assert_eq!(
         after_tool
-            .after_tool_call(&tool_payload("block_it"), &mut res)
+            .after_tool_call(&ctx, &tool_payload("block_it"), &mut res)
             .await
             .unwrap(),
         ToolResultAction::Block {
@@ -259,7 +260,9 @@ loom.register_middleware({
         ..Default::default()
     };
     assert_eq!(
-        hook.before_provider_request(&mut deny_req).await.unwrap(),
+        hook.before_provider_request(&ctx, &mut deny_req)
+            .await
+            .unwrap(),
         Verdict::Deny {
             reason: "lua denied".to_string()
         }
@@ -278,7 +281,7 @@ loom.register_middleware({
         ..Default::default()
     };
     let err = hook
-        .before_provider_request(&mut spin_req)
+        .before_provider_request(&ctx, &mut spin_req)
         .await
         .unwrap_err();
     assert!(err.message.contains("cancelled"), "unexpected: {err}");

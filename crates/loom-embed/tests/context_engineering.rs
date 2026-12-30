@@ -42,6 +42,7 @@ struct EmbedGoalHook;
 impl Hook for EmbedGoalHook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Ok(vec![

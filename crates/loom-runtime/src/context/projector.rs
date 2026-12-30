@@ -766,7 +766,11 @@ impl RuntimeRequestProjector {
 }
 
 impl RequestProjector for RuntimeRequestProjector {
-    fn project(&self, input: &ProjectionInput<'_>) -> Result<Vec<Message>, LoomError> {
+    fn project(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        input: &ProjectionInput<'_>,
+    ) -> Result<Vec<Message>, LoomError> {
         let now = (self.clock)();
         let anchors = self.inspect_session_anchors();
         let entry_ids = align_message_entry_ids(input.messages, &anchors.effective_entries);

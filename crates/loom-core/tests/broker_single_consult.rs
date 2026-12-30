@@ -50,7 +50,11 @@ struct AskHook;
 
 #[async_trait]
 impl Hook for AskHook {
-    async fn before_tool_call(&self, _call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         Ok(ToolGate::Ask {
             reason: "hook asks".into(),
         })

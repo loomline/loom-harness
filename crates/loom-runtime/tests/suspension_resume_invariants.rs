@@ -364,6 +364,7 @@ struct CountingRewriteHook {
 impl Hook for CountingRewriteHook {
     async fn before_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _payload: &mut ToolCallPayload,
     ) -> Result<ToolGate, LoomError> {
         self.calls.fetch_add(1, Ordering::SeqCst);

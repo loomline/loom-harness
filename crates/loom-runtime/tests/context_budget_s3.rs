@@ -421,6 +421,7 @@ struct RunawayS3Hook {
 impl Hook for RunawayS3Hook {
     async fn request_context(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _context: &RequestContext<'_>,
     ) -> Result<Vec<ContextItem>, LoomError> {
         Ok(self.items.clone())

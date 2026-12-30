@@ -92,6 +92,7 @@ async fn runtime_job_executor_tags_auxiliary_usage_and_records_provider_model() 
         model: "configured-alias".to_string(),
         params: ModelParams::default(),
         max_output_tokens: None,
+        execution: None,
     }));
 
     let service = ScopedJobService::new().with_runtime_handle(tokio::runtime::Handle::current());
@@ -158,6 +159,7 @@ async fn runtime_job_executor_falls_back_to_context_model_when_response_model_bl
         model: "fallback-model".to_string(),
         params: ModelParams::default(),
         max_output_tokens: None,
+        execution: None,
     }));
 
     let service = ScopedJobService::new().with_runtime_handle(tokio::runtime::Handle::current());
@@ -229,14 +231,17 @@ async fn epoch_switch_event_and_cache_miss_diagnostic_emit_with_attribution() {
                     sections: vec![PromptSection::new("base", "Base", prompt_text)],
                 };
                 let projected = projector
-                    .project(&ProjectionInput {
-                        messages: &msgs,
-                        system_prompt: &system,
-                        tools: &[],
-                        tool_specs: &[],
-                        params: &params,
-                        compaction_attempt: 0,
-                    })
+                    .project(
+                        &loom_core::ReadonlyContext::default(),
+                        &ProjectionInput {
+                            messages: &msgs,
+                            system_prompt: &system,
+                            tools: &[],
+                            tool_specs: &[],
+                            params: &params,
+                            compaction_attempt: 0,
+                        },
+                    )
                     .unwrap();
                 let req = ModelRequest {
                     model: model.to_string(),
@@ -426,14 +431,17 @@ async fn durable_compaction_epoch_event_reports_saved_and_invalidated_estimates(
                 sections: vec![PromptSection::new("base", "Base", "stable prompt")],
             };
             let projected = projector
-                .project(&ProjectionInput {
-                    messages: &messages,
-                    system_prompt: &system,
-                    tools: &[],
-                    tool_specs: &[],
-                    params: &params,
-                    compaction_attempt,
-                })
+                .project(
+                    &loom_core::ReadonlyContext::default(),
+                    &ProjectionInput {
+                        messages: &messages,
+                        system_prompt: &system,
+                        tools: &[],
+                        tool_specs: &[],
+                        params: &params,
+                        compaction_attempt,
+                    },
+                )
                 .unwrap();
             let req = ModelRequest {
                 model: "model-a".to_string(),

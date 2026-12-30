@@ -22,6 +22,7 @@ struct SettleActionHook {
 impl Hook for SettleActionHook {
     async fn before_settle(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         continuation_active: bool,
     ) -> Result<Option<TurnEndAction>, LoomError> {
         let count = self.calls.fetch_add(1, Ordering::SeqCst);

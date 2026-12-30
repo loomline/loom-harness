@@ -3,11 +3,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use futures::StreamExt;
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, EffectCommitPort,
-    ExecutionControl, ExecutionTrigger, InvocationContext, InvocationIdentity, LoomError, Message,
-    OperationCommitPort, PendingBoundaryEntry, Role,
+    AgentEndReason, AgentEvent, AgentEventEnvelope, AgentInput, CancellationToken, ContentBlock,
+    EffectCommitPort, ExecutionControl, ExecutionTrigger, InvocationContext, InvocationIdentity,
+    LoomError, Message, OperationCommitPort, PendingBoundaryEntry, Role,
 };
 #[cfg(feature = "extensions")]
 use loom_ext::abi::LifecycleEvent;
@@ -24,52 +23,12 @@ use super::RuntimeSession;
 use super::build::{select_provider, tool_names_from_definitions};
 use super::selection;
 use super::steer::{SteerHandle, SteerOrigin};
+#[cfg(feature = "extensions")]
+use super::turn_helpers::lifecycle_event_for;
 use super::turn_helpers::{
-    ActiveTurnGuard, InvocationStateCleanup, convert_boundary_entries, end_status_for_reason,
-    find_admitted_request_outcome,
+    ActiveTurnGuard, InvocationStateCleanup, TurnMode, UserMessagePhase, convert_boundary_entries,
+    end_status_for_reason, error_source_name, find_admitted_request_outcome,
 };
-
-enum TurnMode {
-    Prompt,
-    Wake,
-}
-
-/// Tracks the origin phase of `Role::User` `MessageEnd` events within an active
-/// run so initial prompts, mid-turn steers, and `on_turn_end`/`before_settle`
-/// hook injections are persisted without colliding or duplicating.
-enum UserMessagePhase {
-    InitialPrompt,
-    Steer,
-    HookInjected,
-}
-
-fn error_source_name<'a>(
-    error: &'a LoomError,
-    origin: loom_core::FailureOrigin,
-    provider_name: &'a str,
-) -> Option<&'a str> {
-    let detail_str = |key: &str| {
-        error
-            .details
-            .as_ref()
-            .and_then(|d| d.get(key))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    };
-    match origin {
-        loom_core::FailureOrigin::Tool => detail_str("tool_name").or_else(|| detail_str("tool")),
-        loom_core::FailureOrigin::Extension => {
-            detail_str("extension_id").or_else(|| detail_str("extension"))
-        }
-        loom_core::FailureOrigin::Delegation => {
-            detail_str("delegation_id").or_else(|| detail_str("child_session_id"))
-        }
-        loom_core::FailureOrigin::Provider => detail_str("provider")
-            .or_else(|| (!provider_name.trim().is_empty()).then_some(provider_name.trim())),
-        _ => None,
-    }
-}
 
 impl RuntimeSession {
     /// Validate every [`PendingBoundaryEntry`] first, then commit the entire
@@ -161,7 +120,19 @@ impl RuntimeSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
-        self.run_turn_with_request_id(input, None, cancel, on_event)
+        let mut forward = |env: &AgentEventEnvelope| on_event(&env.event);
+        self.run_turn_envelopes(input, cancel, &mut forward).await
+    }
+
+    /// Variant of [`Self::run_turn`] forwarding authoritative
+    /// [`AgentEventEnvelope`] values from the core loop.
+    pub async fn run_turn_envelopes<F: FnMut(&AgentEventEnvelope) + ?Sized>(
+        &mut self,
+        input: impl Into<AgentInput>,
+        cancel: CancellationToken,
+        on_envelope: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
+        self.run_turn_with_request_id_envelopes(input, None, cancel, on_envelope)
             .await
     }
 
@@ -177,6 +148,20 @@ impl RuntimeSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
+        let mut forward = |env: &AgentEventEnvelope| on_event(&env.event);
+        self.run_turn_with_request_id_envelopes(input, client_request_id, cancel, &mut forward)
+            .await
+    }
+
+    /// Variant of [`Self::run_turn_with_request_id`] forwarding authoritative
+    /// [`AgentEventEnvelope`] values.
+    pub async fn run_turn_with_request_id_envelopes<F: FnMut(&AgentEventEnvelope) + ?Sized>(
+        &mut self,
+        input: impl Into<AgentInput>,
+        client_request_id: Option<String>,
+        cancel: CancellationToken,
+        on_envelope: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
         let loaded = self.load_session()?;
         let branch_id = self.update_branch_from_snapshot(&loaded.branch_id);
         if let Some(ref req_id) = client_request_id
@@ -191,8 +176,14 @@ impl RuntimeSession {
             ExecutionTrigger::UserInput,
         )
         .with_branch(Some(branch_id));
-        self.run_turn_with_identity(input, identity, client_request_id, cancel, on_event)
-            .await
+        self.run_turn_with_identity_envelopes(
+            input,
+            identity,
+            client_request_id,
+            cancel,
+            on_envelope,
+        )
+        .await
     }
 
     pub(crate) async fn run_turn_with_identity<F: FnMut(&AgentEvent) + ?Sized>(
@@ -202,6 +193,25 @@ impl RuntimeSession {
         client_request_id: Option<String>,
         cancel: CancellationToken,
         on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
+        let mut forward = |env: &AgentEventEnvelope| on_event(&env.event);
+        self.run_turn_with_identity_envelopes(
+            input,
+            identity,
+            client_request_id,
+            cancel,
+            &mut forward,
+        )
+        .await
+    }
+
+    pub(crate) async fn run_turn_with_identity_envelopes<F: FnMut(&AgentEventEnvelope) + ?Sized>(
+        &mut self,
+        input: impl Into<AgentInput>,
+        identity: InvocationIdentity,
+        client_request_id: Option<String>,
+        cancel: CancellationToken,
+        on_envelope: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         let input: AgentInput = input.into();
         self.maybe_reload_resources_before_turn();
@@ -216,10 +226,10 @@ impl RuntimeSession {
             ui.clear_ephemeral_for_session(&self.session_id);
         }
         let sink = self.services.event_sink();
-        let mut forward = |event: &AgentEvent| {
-            on_event(event);
+        let mut forward = |env: &AgentEventEnvelope| {
+            on_envelope(env);
             if let Some(sink) = &sink {
-                sink.on_event(event);
+                sink.on_event(&env.event);
             }
         };
         let result = self
@@ -243,6 +253,19 @@ impl RuntimeSession {
         input: AgentInput,
         cancel: CancellationToken,
         on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
+        let mut forward = |env: &AgentEventEnvelope| on_event(&env.event);
+        self.run_wake_turn_envelopes(input, cancel, &mut forward)
+            .await
+    }
+
+    /// Variant of [`Self::run_wake_turn`] forwarding authoritative
+    /// [`AgentEventEnvelope`] values.
+    pub async fn run_wake_turn_envelopes<F: FnMut(&AgentEventEnvelope) + ?Sized>(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_envelope: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         #[cfg(feature = "extensions")]
         let trigger = {
@@ -278,10 +301,10 @@ impl RuntimeSession {
         self.set_last_trigger(trigger);
         self.refresh_extension_scope();
         let sink = self.services.event_sink();
-        let mut forward = |event: &AgentEvent| {
-            on_event(event);
+        let mut forward = |env: &AgentEventEnvelope| {
+            on_envelope(env);
             if let Some(sink) = &sink {
-                sink.on_event(event);
+                sink.on_event(&env.event);
             }
         };
         let branch_id = self.sync_branch_from_store()?;
@@ -305,7 +328,7 @@ impl RuntimeSession {
         self.process_controls_keep_result(result).await
     }
 
-    async fn run_turn_inner<F: FnMut(&AgentEvent) + ?Sized>(
+    async fn run_turn_inner<F: FnMut(&AgentEventEnvelope) + ?Sized>(
         &mut self,
         input: AgentInput,
         mode: TurnMode,
@@ -470,48 +493,10 @@ impl RuntimeSession {
         let run_loop = async {
             let (mut run, core_steer) = agent.start(context, agent_input, cancel)?;
             steer_router.attach(core_steer);
-            while let Some(event) = run.next().await {
+            while let Some(envelope) = run.next_envelope().await {
+                let event = &envelope.event;
                 #[cfg(feature = "extensions")]
-                let lifecycle_event = match &event {
-                    AgentEvent::AgentStart => Some(LifecycleEvent::AgentStart),
-                    AgentEvent::TurnStart { turn } => {
-                        Some(LifecycleEvent::TurnStart { turn: *turn })
-                    }
-                    AgentEvent::TurnEnd { turn } => Some(LifecycleEvent::TurnEnd { turn: *turn }),
-                    AgentEvent::AgentEnd { reason } => Some(LifecycleEvent::AgentEnd {
-                        reason: reason.clone(),
-                    }),
-                    AgentEvent::MessageStart { message } if message.role == Role::Assistant => {
-                        Some(LifecycleEvent::ModelCallStart {
-                            model: model_for_events.clone(),
-                        })
-                    }
-                    AgentEvent::MessageEnd { message } if message.role == Role::Assistant => {
-                        Some(LifecycleEvent::ModelCallEnd {
-                            message: message.clone(),
-                        })
-                    }
-                    AgentEvent::ToolExecutionStart {
-                        tool_call_id,
-                        tool_name,
-                        arguments,
-                    } => Some(LifecycleEvent::ToolCallStart {
-                        tool_call_id: tool_call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        arguments: arguments.clone(),
-                    }),
-                    AgentEvent::ToolExecutionEnd {
-                        tool_call_id,
-                        tool_name,
-                        is_error,
-                        ..
-                    } => Some(LifecycleEvent::ToolCallEnd {
-                        tool_call_id: tool_call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        is_error: *is_error,
-                    }),
-                    _ => None,
-                };
+                let lifecycle_event = lifecycle_event_for(event, &model_for_events);
                 match &event {
                     AgentEvent::ToolExecutionEnd {
                         tool_call_id,
@@ -751,7 +736,7 @@ impl RuntimeSession {
                         .dispatch_lifecycle(ev, scope_for_events.clone())
                         .await;
                 }
-                on_event(&event);
+                on_event(&envelope);
             }
             Ok::<(), LoomError>(())
         };
@@ -996,17 +981,17 @@ impl RuntimeSession {
         Ok(final_reason)
     }
 
-    pub(crate) async fn run_continuation_turn<F: FnMut(&AgentEvent) + ?Sized>(
+    pub(crate) async fn run_continuation_turn_envelopes<F: FnMut(&AgentEventEnvelope) + ?Sized>(
         &mut self,
         identity: InvocationIdentity,
         cancel: CancellationToken,
-        on_event: &mut F,
+        on_envelope: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         let sink = self.services.event_sink();
-        let mut forward = |event: &AgentEvent| {
-            on_event(event);
+        let mut forward = |env: &AgentEventEnvelope| {
+            on_envelope(env);
             if let Some(sink) = &sink {
-                sink.on_event(event);
+                sink.on_event(&env.event);
             }
         };
         let result = self

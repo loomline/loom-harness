@@ -35,10 +35,11 @@ impl ModelSelectionHook for HookSelectionAdapter {
             params: selection.params.clone(),
             trigger: selection.trigger.clone(),
         };
+        let ctx = loom_core::ReadonlyContext::default();
         let action = if self.thinking {
-            self.hook.thinking_select(&mut context).await?
+            self.hook.thinking_select(&ctx, &mut context).await?
         } else {
-            self.hook.model_select(&mut context).await?
+            self.hook.model_select(&ctx, &mut context).await?
         };
         match action {
             ModelSelectionAction::Continue => {

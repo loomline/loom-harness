@@ -395,9 +395,23 @@ pub(crate) async fn preflight_tool_call(
             };
         }
     };
-    let hook_result = guard_hook(hooks.before_tool_call_with(&mut payload, |payload| {
-        refresh_payload(payload, tools, origins)
-    }))
+    let attempt = exec
+        .resume_contexts
+        .get(&ctx.call_id)
+        .map_or(1, |r| r.attempt);
+    let op_frame = ExecutionFrame::Operation {
+        kind: OperationKind::Tool,
+        attempt,
+    };
+    let hook_ctx = exec
+        .invocation
+        .readonly_with_cancel(op_frame.clone(), tool_cancel.clone())
+        .with_execution(operation_execution.clone(), op_frame);
+    let hook_result = guard_hook(hooks.before_tool_call_with_ctx(
+        &hook_ctx,
+        &mut payload,
+        |payload| refresh_payload(payload, tools, origins),
+    ))
     .await;
     ctx.tool_name = payload.tool_name;
     ctx.arguments = payload.arguments;
@@ -949,10 +963,13 @@ async fn execute_tool_call_inner(
                 };
             }
         };
+        let after_hook_ctx = op_ctx.readonly();
         let hook_outcome = {
-            let hook = Box::pin(guard_hook(
-                hooks.after_tool_call(&after_payload, &mut result),
-            ));
+            let hook = Box::pin(guard_hook(hooks.after_tool_call_with_ctx(
+                &after_hook_ctx,
+                &after_payload,
+                &mut result,
+            )));
             match deadline {
                 Some(deadline) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());

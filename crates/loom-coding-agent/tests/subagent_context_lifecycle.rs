@@ -516,6 +516,7 @@ async fn child_run_enforces_s3_budget_and_provenance_formatting() {
     impl loom_core::Hook for UntrustedS3ChildHook {
         async fn before_provider_request(
             &self,
+            _ctx: &loom_core::ReadonlyContext,
             request: &mut loom_core::ModelRequest,
         ) -> Result<loom_core::Verdict, loom_core::LoomError> {
             request.ephemeral_tail.push(Message {

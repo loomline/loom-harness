@@ -541,6 +541,10 @@ impl RuntimeSession {
                         )
                         .ok()
                         .filter(|limit| *limit > 0),
+                        execution: Some(
+                            loom_core::ExecutionRef::new(&self.session_id, "runtime", "session")
+                                .with_branch(Some(self.branch_id.clone())),
+                        ),
                     },
                 ));
                 let background_hook = self.hook_config.background_input_hook.clone();

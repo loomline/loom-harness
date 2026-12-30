@@ -640,7 +640,11 @@ struct NarrowingLoadoutHook {
 
 #[async_trait]
 impl Hook for NarrowingLoadoutHook {
-    async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+    async fn tool_loadout(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        loadout: &mut ToolLoadout,
+    ) -> Result<(), LoomError> {
         self.log
             .lock()
             .unwrap()
@@ -657,7 +661,11 @@ struct FailingLoadoutHook;
 
 #[async_trait]
 impl Hook for FailingLoadoutHook {
-    async fn tool_loadout(&self, _loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+    async fn tool_loadout(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        _loadout: &mut ToolLoadout,
+    ) -> Result<(), LoomError> {
         Err(LoomError::config("loadout rejected"))
     }
 }
@@ -706,7 +714,11 @@ fn agent_applies_loadout_hooks_and_filters_definitions() {
     struct HideReadHook;
     #[async_trait]
     impl Hook for HideReadHook {
-        async fn tool_loadout(&self, loadout: &mut ToolLoadout) -> Result<(), LoomError> {
+        async fn tool_loadout(
+            &self,
+            _ctx: &loom_core::ReadonlyContext,
+            loadout: &mut ToolLoadout,
+        ) -> Result<(), LoomError> {
             loadout.disable("read");
             Ok(())
         }
@@ -772,7 +784,11 @@ struct TypedBeforeHook {
 
 #[async_trait]
 impl Hook for TypedBeforeHook {
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         self.seen.lock().unwrap().push((
             call.tool_name.clone(),
             call.origin.clone(),
@@ -797,7 +813,11 @@ struct RecordingLegacyHook {
 
 #[async_trait]
 impl Hook for RecordingLegacyHook {
-    async fn before_tool_call(&self, call: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        call: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         self.log
             .lock()
             .unwrap()
@@ -807,6 +827,7 @@ impl Hook for RecordingLegacyHook {
 
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         call: &ToolCallPayload,
         result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {
@@ -956,6 +977,7 @@ struct TypedAfterActionHook {
 impl Hook for TypedAfterActionHook {
     async fn after_tool_call(
         &self,
+        _ctx: &loom_core::ReadonlyContext,
         _call: &ToolCallPayload,
         _result: &mut ToolResult,
     ) -> Result<ToolResultAction, LoomError> {

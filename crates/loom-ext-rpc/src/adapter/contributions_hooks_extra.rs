@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use loom_core::{
     AgentInput, ContentBlock, ContextItem, ErrorKind, ErrorPhase, HookDispatchKind, HookEvent,
     HookPoint, InputClaimOutcome, InputClaimed, LoomError, Message, ModelSelectionAction,
-    ModelSelectionContext, RequestContext, ToolLoadout, TurnEndAction, Verdict,
+    ModelSelectionContext, ReadonlyContext, RequestContext, ToolLoadout, TurnEndAction, Verdict,
 };
 use loom_ext::abi::wire::{WireModelSelectionAction, WireToolLoadoutPatch};
 use serde_json::{Map, Value, json};
@@ -71,6 +71,7 @@ pub(crate) fn primary_hook_point_for_name(name: &str) -> Option<HookPoint> {
 
 pub(super) async fn call_transform_input(
     hook: &RpcAbiHook,
+    ctx: &ReadonlyContext,
     input: &mut AgentInput,
 ) -> Result<(), LoomError> {
     let single_text = match input.content.as_slice() {
@@ -82,7 +83,7 @@ pub(super) async fn call_transform_input(
         "content": input.content,
     });
     let value = hook
-        .call_hook("transform_input", payload, None, None)
+        .call_hook("transform_input", payload, Some(ctx.cancel()), None)
         .await?;
     if value.is_null() {
         return Ok(());
@@ -131,6 +132,7 @@ pub(super) async fn call_transform_input(
 
 pub(super) async fn call_claim_input(
     hook: &RpcAbiHook,
+    ctx: &ReadonlyContext,
     input: &AgentInput,
 ) -> Result<Option<InputClaimed>, LoomError> {
     let single_text = match input.content.as_slice() {
@@ -141,7 +143,9 @@ pub(super) async fn call_claim_input(
         "input": single_text,
         "content": input.content,
     });
-    let value = hook.call_hook("claim_input", payload, None, None).await?;
+    let value = hook
+        .call_hook("claim_input", payload, Some(ctx.cancel()), None)
+        .await?;
     if value.is_null() {
         return Ok(None);
     }
@@ -153,6 +157,7 @@ pub(super) async fn call_claim_input(
 
 pub(super) async fn call_request_context(
     hook: &RpcAbiHook,
+    ctx: &ReadonlyContext,
     context: &RequestContext<'_>,
 ) -> Result<Vec<ContextItem>, LoomError> {
     let payload = json!({
@@ -162,7 +167,7 @@ pub(super) async fn call_request_context(
         "params": context.params,
     });
     let value = hook
-        .call_hook("request_context", payload, None, None)
+        .call_hook("request_context", payload, Some(ctx.cancel()), None)
         .await?;
     if value.is_null() {
         return Ok(Vec::new());
@@ -179,11 +184,12 @@ pub(super) async fn call_request_context(
 
 pub(super) async fn call_convert_to_llm(
     hook: &RpcAbiHook,
+    ctx: &ReadonlyContext,
     messages: &mut Vec<Message>,
 ) -> Result<(), LoomError> {
     let payload = json!({ "messages": &*messages });
     let value = hook
-        .call_hook("convert_to_llm", payload, None, None)
+        .call_hook("convert_to_llm", payload, Some(ctx.cancel()), None)
         .await?;
     if value.is_null() {
         return Ok(());
@@ -200,11 +206,12 @@ pub(super) async fn call_convert_to_llm(
 
 pub(super) async fn call_after_provider_response(
     hook: &RpcAbiHook,
+    ctx: &ReadonlyContext,
     message: &mut Message,
 ) -> Result<(), LoomError> {
     let payload = json!({ "message": &*message });
     let value = hook
-        .call_hook("after_provider_response", payload, None, None)
+        .call_hook("after_provider_response", payload, Some(ctx.cancel()), None)
         .await?;
     if value.is_null() {
         return Ok(());
@@ -222,10 +229,13 @@ pub(super) async fn call_after_provider_response(
 
 pub(super) async fn call_before_settle(
     hook: &RpcAbiHook,
+    ctx: &ReadonlyContext,
     continuation_active: bool,
 ) -> Result<Option<TurnEndAction>, LoomError> {
     let payload = json!({ "continuation_active": continuation_active });
-    let value = hook.call_hook("before_settle", payload, None, None).await?;
+    let value = hook
+        .call_hook("before_settle", payload, Some(ctx.cancel()), None)
+        .await?;
     if value.is_null() || matches!(&value, Value::Object(map) if map.is_empty()) {
         return Ok(None);
     }
@@ -240,11 +250,12 @@ pub(super) async fn call_before_settle(
 
 pub(super) async fn call_compact_before(
     hook: &RpcAbiHook,
+    ctx: &ReadonlyContext,
     messages: &[Message],
 ) -> Result<Verdict, LoomError> {
     let payload = json!({ "messages": messages });
     let value = hook
-        .call_hook("compact_before", payload, None, None)
+        .call_hook("compact_before", payload, Some(ctx.cancel()), None)
         .await?;
     if value.is_null() {
         return Ok(Verdict::Continue);
@@ -255,11 +266,12 @@ pub(super) async fn call_compact_before(
 
 pub(super) async fn call_compact_summary(
     hook: &RpcAbiHook,
+    ctx: &ReadonlyContext,
     messages: &[Message],
 ) -> Result<Option<String>, LoomError> {
     let payload = json!({ "messages": messages });
     let value = hook
-        .call_hook("compact_summary", payload, None, None)
+        .call_hook("compact_summary", payload, Some(ctx.cancel()), None)
         .await?;
     match value {
         Value::Null => Ok(None),
@@ -281,6 +293,7 @@ pub(super) async fn call_compact_summary(
 
 pub(super) async fn call_model_selection(
     hook: &RpcAbiHook,
+    ctx: &ReadonlyContext,
     hook_name: &str,
     selection: &mut ModelSelectionContext,
 ) -> Result<ModelSelectionAction, LoomError> {
@@ -291,7 +304,9 @@ pub(super) async fn call_model_selection(
         "thinking": selection.params.thinking,
         "trigger": selection.trigger,
     });
-    let value = hook.call_hook(hook_name, payload, None, None).await?;
+    let value = hook
+        .call_hook(hook_name, payload, Some(ctx.cancel()), None)
+        .await?;
     if value.is_null() {
         return Ok(ModelSelectionAction::Continue);
     }
@@ -330,7 +345,11 @@ pub(super) async fn call_model_selection(
     Ok(action)
 }
 
-pub(super) async fn call_on_event(hook: &RpcAbiHook, event: &HookEvent) -> Result<(), LoomError> {
+pub(super) async fn call_on_event(
+    hook: &RpcAbiHook,
+    ctx: &ReadonlyContext,
+    event: &HookEvent,
+) -> Result<(), LoomError> {
     let payload = serde_json::to_value(event).map_err(|error| {
         LoomError::new(
             ErrorKind::Internal,
@@ -338,7 +357,9 @@ pub(super) async fn call_on_event(hook: &RpcAbiHook, event: &HookEvent) -> Resul
         )
         .with_phase(ErrorPhase::Hook)
     })?;
-    let _ = hook.call_hook("on_event", payload, None, None).await?;
+    let _ = hook
+        .call_hook("on_event", payload, Some(ctx.cancel()), None)
+        .await?;
     Ok(())
 }
 

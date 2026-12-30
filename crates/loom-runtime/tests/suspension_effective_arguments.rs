@@ -142,7 +142,11 @@ struct RewriteArgsHook {
 
 #[async_trait]
 impl Hook for RewriteArgsHook {
-    async fn before_tool_call(&self, payload: &mut ToolCallPayload) -> Result<ToolGate, LoomError> {
+    async fn before_tool_call(
+        &self,
+        _ctx: &loom_core::ReadonlyContext,
+        payload: &mut ToolCallPayload,
+    ) -> Result<ToolGate, LoomError> {
         if let Some(name) = self.new_name {
             payload.tool_name = name.to_string();
         }
