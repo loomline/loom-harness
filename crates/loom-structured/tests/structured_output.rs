@@ -724,3 +724,110 @@ fn final_answer_fires_terminal_hooks_without_extra_model_turn() {
         ]
     );
 }
+
+#[test]
+fn structured_options_native_sets_response_schema_without_final_answer_tool() {
+    let provider = Arc::new(ScriptedProvider::new(vec![text_response(
+        "{\"answer\": 42}",
+    )]));
+    let agent = Agent::builder(provider.clone(), "test-model").build();
+
+    let answer: Answer = block_on(loom_structured::run_structured_with_options(
+        &agent,
+        vec![],
+        "give me an answer",
+        loom_structured::StructuredOptions::new(loom_structured::StructuredOutputSupport::Native),
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(answer, Answer { answer: 42 });
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].params.response_schema.is_some(),
+        "Native mode must set params.response_schema"
+    );
+    assert!(
+        !requests[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "final_answer"),
+        "Native mode must NOT attach final_answer tool"
+    );
+}
+
+#[test]
+fn structured_options_tool_attaches_final_answer_without_response_schema() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant(vec![ContentBlock::tool_call(
+            "call_tool_only",
+            "final_answer",
+            json!({"answer": 19}),
+        )]),
+    )]]));
+    let agent = Agent::builder(provider.clone(), "test-model").build();
+
+    let answer: Answer = block_on(loom_structured::run_structured_with_options(
+        &agent,
+        vec![],
+        "give me an answer",
+        loom_structured::StructuredOptions::new(loom_structured::StructuredOutputSupport::Tool),
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(answer, Answer { answer: 19 });
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].params.response_schema.is_none(),
+        "Tool mode must NOT set params.response_schema"
+    );
+    assert!(
+        requests[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "final_answer"),
+        "Tool mode must attach final_answer tool"
+    );
+}
+
+#[test]
+fn structured_options_none_uses_prompt_guided_json_only() {
+    let provider = Arc::new(ScriptedProvider::new(vec![text_response(
+        "{\"answer\": 88}",
+    )]));
+    let agent = Agent::builder(provider.clone(), "test-model").build();
+
+    let answer: Answer = block_on(loom_structured::run_structured_with_options(
+        &agent,
+        vec![],
+        "give me an answer",
+        loom_structured::StructuredOptions::new(loom_structured::StructuredOutputSupport::None),
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(answer, Answer { answer: 88 });
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].params.response_schema.is_none(),
+        "None mode must NOT set params.response_schema"
+    );
+    assert!(
+        !requests[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "final_answer"),
+        "None mode must NOT attach final_answer tool"
+    );
+    assert!(
+        requests[0]
+            .messages
+            .iter()
+            .any(|m| m.role == Role::User && message_contains(m, "JSON schema")),
+        "None mode must include prompt-guided JSON schema instructions"
+    );
+}

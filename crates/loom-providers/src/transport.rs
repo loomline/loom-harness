@@ -100,33 +100,6 @@ pub(crate) async fn prepare_request_headers_for_spec(
     Ok(headers)
 }
 
-async fn maybe_refresh_on_401_for_spec(
-    mut error: LoomError,
-    attempt: u32,
-    auth: &ProviderAuthSpec,
-    client: &reqwest::Client,
-    cancel: &CancellationToken,
-) -> LoomError {
-    if attempt > 1 || http_status_of(&error) != Some(401) {
-        return error;
-    }
-    let refresh_fut = async {
-        match auth {
-            ProviderAuthSpec::Standard(standard) => standard.force_refresh(client).await,
-            ProviderAuthSpec::Custom(signer) => signer.on_unauthorized().await,
-        }
-    };
-    match race_cancel(refresh_fut, cancel).await {
-        Ok(Ok(true)) => {
-            error.retryable = true;
-            error
-        }
-        Ok(Ok(false)) => error,
-        Ok(Err(refresh_error)) => refresh_error,
-        Err(()) => LoomError::cancel(),
-    }
-}
-
 fn elapsed_ms(started_at: Instant) -> u64 {
     u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -295,8 +268,10 @@ where
 }
 
 /// Execute a single streaming SSE POST request with validation, header hooks,
-/// one-shot 401 refresh signaling, idle timeout, deadline enforcement, trace
-/// propagation, and cancellation handling.
+/// idle timeout, deadline enforcement, trace propagation, and cancellation
+/// handling. Never retries or refreshes credentials internally; 401 refresh
+/// belongs to [`crate::CredentialRefreshMiddleware`] and transient backoff
+/// retries belong to core `RetryMiddleware`.
 pub(crate) fn stream_sse<B, D, M>(
     config: SseTransportConfig,
     request: ModelRequest,
@@ -448,17 +423,6 @@ where
                 }
                 if let Some(status) = http_status_of(&error) {
                     request_span.record("status", status);
-                }
-                let error = maybe_refresh_on_401_for_spec(
-                    error,
-                    request.attempt.attempt,
-                    &config.auth,
-                    &config.client,
-                    &cancel,
-                )
-                .await;
-                if error.kind == ErrorKind::Cancelled {
-                    return;
                 }
                 {
                     let _enter = request_span.enter();
@@ -740,7 +704,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_sse_uses_error_label_and_refreshes_on_401_first_attempt() {
+    async fn stream_sse_uses_error_label_and_stays_single_attempt_on_401() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/test"))
@@ -765,11 +729,12 @@ mod tests {
         )
         .collect()
         .await;
-        assert_eq!(signer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
         match events.as_slice() {
             [ModelEvent::Error(error)] => {
                 assert_eq!(error.kind, ErrorKind::Auth);
-                assert!(error.retryable);
+                assert!(!error.retryable);
+                assert_eq!(http_status_of(error), Some(401));
                 assert_eq!(error.phase, Some(ErrorPhase::Transport));
                 assert!(error.message.starts_with("openai API error (HTTP 401):"));
             }

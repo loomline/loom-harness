@@ -476,25 +476,69 @@ async fn http_401_refresh_proceeds_even_with_should_retry_false() {
         .mount(&server)
         .await;
     let auth = Arc::new(OneShotRefresh(AtomicUsize::new(0)));
-    let provider = AnthropicMessagesProvider::from_api_key("ignored")
-        .with_auth_provider(auth.clone())
-        .with_base_url(server.uri());
-    let events: Vec<ModelEvent> = provider
+    let provider: Arc<dyn ModelProvider> = Arc::new(
+        AnthropicMessagesProvider::from_api_key("ignored")
+            .with_auth_provider(auth.clone())
+            .with_base_url(server.uri()),
+    );
+    // Raw transport stays strictly single-attempt (no refresh, non-retryable).
+    let raw_events: Vec<ModelEvent> = provider
         .stream(anthropic_request("claude-sonnet-4-5"))
+        .collect()
+        .await;
+    assert_eq!(auth.0.load(Ordering::SeqCst), 0);
+    match raw_events.as_slice() {
+        [ModelEvent::Error(err)] => {
+            assert_eq!(err.kind, ErrorKind::Auth);
+            assert!(!err.retryable);
+            assert_eq!(loom_providers::http_status_of(err), Some(401));
+            assert_eq!(err.request_id.as_deref(), Some("req_401"));
+        }
+        other => panic!("expected single non-retryable auth error, got {other:?}"),
+    }
+
+    // CredentialRefreshMiddleware still refreshes once even when x-should-retry: false.
+    let middleware = loom_providers::CredentialRefreshMiddleware::new(auth.clone());
+    let req = anthropic_request("claude-sonnet-4-5");
+    let attempt = req.attempt.clone();
+    let exec = loom_core::ExecutionRef::new("t", "a", "i");
+    let ctrl = loom_core::ExecutionControl::new(attempt.cancel.clone());
+    let ctx = loom_core::MiddlewareContext::new(
+        &exec,
+        &ctrl,
+        Some(&attempt),
+        loom_core::MiddlewarePoint::ModelCall,
+        4,
+    );
+    let provider_for_next = Arc::clone(&provider);
+    let next = loom_core::Next::new(
+        loom_core::MiddlewarePoint::ModelCall,
+        "credential_refresh",
+        4,
+        move |req| {
+            let p = Arc::clone(&provider_for_next);
+            Box::pin(async move { p.stream(req) })
+        },
+    );
+    let events: Vec<ModelEvent> = loom_core::Middleware::model_call(&middleware, &ctx, req, next)
+        .await
         .collect()
         .await;
     assert_eq!(auth.0.load(Ordering::SeqCst), 1);
     match events.as_slice() {
         [ModelEvent::Error(err)] => {
             assert_eq!(err.kind, ErrorKind::Auth);
-            assert!(
-                err.retryable,
-                "401 refresh must still allow single-shot retry even with x-should-retry: false"
-            );
+            assert!(!err.retryable);
+            assert_eq!(loom_providers::http_status_of(err), Some(401));
             assert_eq!(err.request_id.as_deref(), Some("req_401"));
         }
-        other => panic!("expected single error event, got {other:?}"),
+        other => panic!("expected single error event after refresh, got {other:?}"),
     }
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        3,
+        "1 raw request + 1 initial + 1 post-refresh retry"
+    );
 }
 
 #[tokio::test]

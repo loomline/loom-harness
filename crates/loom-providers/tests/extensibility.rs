@@ -69,6 +69,7 @@ fn caps(context_window: usize, max_output_tokens: usize) -> ModelCapabilities {
             cache_write_per_million: None,
             cache_write_1h_per_million: None,
         }),
+        ..Default::default()
     }
 }
 

@@ -1,7 +1,8 @@
 use super::chat::OpenAiChatProvider;
 use super::responses::OpenAiResponsesProvider;
 use crate::catalog::{
-    Modality, ModelCapabilities, ModelInfo, ModelPricing, StructuredOutputSupport, WireApi,
+    Modality, ModelCapabilities, ModelInfo, ModelPricing, PromptCachingMode,
+    StructuredOutputSupport, WireApi,
 };
 
 fn openai_capabilities(
@@ -16,7 +17,9 @@ fn openai_capabilities(
         output_modalities: vec![Modality::Text],
         tool_call: true,
         reasoning: false,
+        reasoning_levels: Vec::new(),
         prompt_caching: true,
+        prompt_caching_mode: PromptCachingMode::Implicit,
         structured_output: StructuredOutputSupport::Native,
         pricing: Some(pricing),
     }

@@ -460,8 +460,9 @@ impl RequestParts {
 }
 
 /// Request-signing authentication seam. Providers call [`Self::apply_auth`]
-/// before sending each HTTP request, and [`Self::on_unauthorized`] once on
-/// HTTP 401 (`attempt == 0`) so `RetryMiddleware` can perform a single retry.
+/// before sending each HTTP request. [`Self::on_unauthorized`] is invoked once
+/// on HTTP 401 (`attempt <= 1`) by [`crate::CredentialRefreshMiddleware`],
+/// keeping HTTP transports strictly single-attempt.
 #[async_trait]
 pub trait AuthProvider: Send + Sync {
     async fn apply_auth(&self, parts: &mut RequestParts) -> Result<(), LoomError>;

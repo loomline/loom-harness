@@ -2,7 +2,7 @@
 
 English | [中文](zh/system-optimization-plan.md)
 
-> Companion design record: [2026-12-23-system-optimization-roadmap.md](../.agents/notes/proposed/architecture/2026-12-23-system-optimization-roadmap.md)
+> Companion design record: [2026-12-23-system-optimization-roadmap.md](../.agents/notes/implemented/architecture/2026-12-23-system-optimization-roadmap.md)
 >
 > Status: authoritative cross-cutting plan and conflict-resolution index for the 11 subsystem architecture specifications in `docs/`. Phases 0–6 are implemented on this branch; the 5 capabilities in Section 6 remain explicitly Deferred. This document reconciles cross-subsystem contracts, defines shared cross-cutting standards (persistence, wire protocol, observability, crate topology), establishes four engineering governance pillars, and unifies implementation into one dependency-ordered roadmap (Phase 0–6).
 
@@ -63,7 +63,7 @@ flowchart TD
 | **Reference Host Default Mode** | **`loom-coding-agent` defaults `permission_mode` to `default`** | Workspace read-only calls allow; mutating tools and shell commands prompt. `bypass` is an explicit opt-in configuration or CLI flag (and still enforces `deny` rules, protected paths, and host ceilings). Harness crates define no default permission mode. |
 | **Workspace Crate Topology** | **Add only optional `loom-tasks`** (29 → 30 crates) | No `loom-sandbox` and no standalone `loom-telemetry` crate. Unified observability pure types live in `loom-core`; aggregation and export live in `loom-runtime`. |
 | **Microkernel Purity** | **Strict secondary-host composability** | Every capability must be enableable, replaceable, and completely disableable without `loom-coding-agent`. No harness crate may hardcode `.loom`, plan-mode internals, coding tool names (`ask_user`, `enter_plan_mode`, `exit_plan_mode`, `bash`), or vendor/model defaults. |
-| **Documentation Authority** | **English `docs/*.md` authoritative; `docs/zh/` batch-synced after stabilization** | All 11 subsystem docs calibrate section-level status (`Implemented`, `Partially Implemented`, `Proposed`, `Deferred`) against `main` and maintain companion notes under `.agents/notes/proposed/architecture/`. |
+| **Documentation Authority** | **English `docs/*.md` authoritative; `docs/zh/` batch-synced after stabilization** | All 11 subsystem docs calibrate section-level status (`Implemented`, `Partially Implemented`, `Proposed`, `Deferred`) against `main` and maintain companion notes under `.agents/notes/implemented/architecture/`. |
 
 ---
 
@@ -212,7 +212,7 @@ To keep Phases 0–6 tightly focused on the core microkernel foundation, the fol
 | [Middleware](middleware.md) | Implemented | [2026-12-23-middleware-system.md](../.agents/notes/implemented/architecture/2026-12-23-middleware-system.md) | Phase 2, 6 |
 | [Extension System](extension-system.md) | Implemented (advanced package ecosystem & builtin migration deferred) | [2026-12-21-microkernel-extension-architecture-redesign.md](../.agents/notes/implemented/architecture/2026-12-21-microkernel-extension-architecture-redesign.md) | Phase 2, 4B, 5 |
 | [Approval & Permission](approval.md) | Implemented (`AutoReviewer` deferred) | [2026-12-23-approval-system.md](../.agents/notes/implemented/architecture/2026-12-23-approval-system.md) | Phase 3, 5, 6 |
-| [Model & Provider Layer](model-provider.md) | Implemented (optional routing/fallback middleware deferred) | [2026-12-23-model-provider-layer.md](../.agents/notes/proposed/architecture/2026-12-23-model-provider-layer.md) | Phase 4A, 6 |
+| [Model & Provider Layer](model-provider.md) | Implemented (optional routing/fallback middleware deferred) | [2026-12-23-model-provider-layer.md](../.agents/notes/implemented/architecture/2026-12-23-model-provider-layer.md) | Phase 4A, 6 |
 | [Tools, Skills & MCP](tools-skills-mcp.md) | Implemented (MCP 2026-07-28 stateless revision deferred) | [2026-12-23-tools-skills-mcp.md](../.agents/notes/implemented/architecture/2026-12-23-tools-skills-mcp.md) | Phase 4B |
 | [Subagent Architecture](subagent.md) | Implemented | [2026-12-23-subagent-system.md](../.agents/notes/implemented/architecture/2026-12-23-subagent-system.md) | Phase 5, 6 |
 | [Background Tasks](background-tasks.md) | Implemented (`loom-tasks` optional crate) | [2026-12-23-background-tasks.md](../.agents/notes/implemented/architecture/2026-12-23-background-tasks.md) | Phase 5, 6 |

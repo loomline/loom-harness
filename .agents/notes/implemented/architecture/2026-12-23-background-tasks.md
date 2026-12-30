@@ -138,7 +138,7 @@ Model-visible completion needs a typed projection. Hiding it in `Custom` or `Ext
 
 ## Related
 
-- [System Optimization Roadmap](../../proposed/architecture/2026-12-23-system-optimization-roadmap.md)
+- [System Optimization Roadmap](2026-12-23-system-optimization-roadmap.md)
 - [Execution Context](2026-12-23-execution-context.md)
 - [Session Persistence](2026-12-23-session-persistence.md)
 - [Approval System](2026-12-23-approval-system.md)

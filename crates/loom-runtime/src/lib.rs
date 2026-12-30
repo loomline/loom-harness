@@ -46,9 +46,11 @@ pub mod permission;
 pub mod permission_grants;
 pub mod prompt;
 pub mod provider;
+pub mod resolver;
 pub mod services;
 pub mod session;
 pub mod summarizer;
+pub mod token_counter;
 pub mod tools;
 pub mod trust;
 
@@ -75,8 +77,9 @@ pub use config::{
     CompactionSettings, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BASE64_BYTES,
     DEFAULT_READ_MAX_IMAGE_BYTES, DEFAULT_READ_MAX_IMAGE_DIMENSION, FALLBACK_CONTEXT_WINDOW,
     FALLBACK_MAX_OUTPUT_TOKENS, MediaSettings, ModelOverride, PermissionRuleConfig,
-    PermissionsSettings, ProviderModelConfig, ProviderSettings, RetrySettings, RuntimeConfig,
-    ToolsSettings, load_config_file, load_config_layers, load_layered_toml, merge_params,
+    PermissionsSettings, ProviderAuthConfig, ProviderModelConfig, ProviderSettings,
+    ProviderTimeoutConfig, RetrySettings, RuntimeConfig, ToolsSettings, load_config_file,
+    load_config_layers, load_layered_toml, merge_params,
 };
 pub use context::{
     AnchorState, CAPABILITY_HEALTH_KIND, CAPABILITY_HEALTH_SOURCE, CacheMissEvent,
@@ -130,6 +133,10 @@ pub use extensions::{RuntimeBoardService, RuntimeMilestoneArtifactsService};
 pub use loom_packages::PackageValidator;
 pub use loom_providers::CacheRetention;
 pub use loom_providers::ProviderFactory;
+pub use loom_providers::{
+    CREDENTIAL_REFRESH_MIDDLEWARE_NAME, CatalogSource, CredentialRefreshMiddleware,
+    CredentialStore, ModelRef, PromptCachingMode, TransportConfig,
+};
 #[cfg(feature = "tasks")]
 pub use loom_tasks::{
     LaunchAuthorityDescriptor, RunningTask, TASK_INPUT_TOOL_NAME, TASK_LIST_TOOL_NAME,
@@ -175,9 +182,10 @@ pub use permission_grants::{
 pub use prompt::{PromptParts, build_prompt};
 pub use provider::{
     DEFAULT_UNCONFIGURED_MESSAGE, ProviderBuildRequest, RequestHeaderBridge,
-    UNCONFIGURED_PROVIDER_NAME, UnconfiguredProvider, build_provider, effective_cache_retention,
-    effective_prompt_cache, is_missing_credentials_error,
+    UNCONFIGURED_PROVIDER_NAME, UnconfiguredProvider, build_provider, build_provider_with_auth,
+    effective_cache_retention, effective_prompt_cache, is_missing_credentials_error,
 };
+pub use resolver::{CatalogModelResolver, ModelResolveRequest, ModelResolver};
 pub use services::{
     Clock, DEFAULT_MAX_SETTLED_WAKE_CONTINUATIONS, DEFAULT_SESSIONS_SUBDIR, SessionEventSink,
     SessionOptions, SessionServices, SystemClock, UserInputSlot, options_api_key_store,
@@ -202,6 +210,7 @@ pub use session::{
     latest_relevant_usage_and_delta, merge_contributions_into_hooks, should_compact_for_threshold,
 };
 pub use summarizer::{ProviderSummarizer, SummarizerCachePrefix, render_transcript};
+pub use token_counter::{AnthropicTokenCounter, HeuristicTokenCounter, TokenCounter};
 pub use tools::{
     AllowAllToolPolicy, ContextHandleRef, ContextReadTool, ContextSearchTool, ContextToolsConfig,
     DefaultBm25ToolSearchIndex, HandleAccessPolicy, LazyGroupLoadOutcome, LazyGroupLoader,

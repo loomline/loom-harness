@@ -28,7 +28,7 @@ Three latent bugs surfaced during the audit:
 
 Introduce a wire-protocol factory seam while keeping `loom-core` untouched.
 Companion target architecture remains in
-[2026-12-23-model-provider-layer.md](../../proposed/architecture/2026-12-23-model-provider-layer.md).
+[2026-12-23-model-provider-layer.md](2026-12-23-model-provider-layer.md).
 
 ### Placement gate
 
@@ -121,16 +121,18 @@ Companion target architecture remains in
   `AnthropicMessagesProvider` and `OpenAiChatProvider`; `OpenAiCompat` is
   `OpenAiChatCompat`.
 
-### Deferred follow-up items
+### Follow-up status
 
-These items from [2026-12-23-model-provider-layer.md](../../proposed/architecture/2026-12-23-model-provider-layer.md)
-remain outside this refactoring:
+All follow-up items from [2026-12-23-model-provider-layer.md](2026-12-23-model-provider-layer.md)
+have landed (recorded in that implemented note), except optional
+cross-provider routing/fallback middleware tracked in
+[System Optimization Roadmap](2026-12-23-system-optimization-roadmap.md):
 
-- `ModelAttemptContext` extensions (attempt id, deadline, trace context) in `loom-core`.
-- Runtime `ModelResolver` for aliases and roles.
-- Protocol `model/list` first-class capability and pricing fields.
-- Extension `ProviderContribution.catalog_models` merge into the effective catalog.
-- `[providers]` TOML fields for auth mode, static headers, and timeouts.
-- OAuth configuration wiring and 401 refresh policy at the attempt boundary.
-- Runtime wiring for `AnthropicMessagesProvider::count_tokens` and catalog `refresh_from_url`.
-- Optional routing/fallback middleware.
+- `ModelAttemptContext` extensions (attempt id, deadline, trace context) in `loom-core` — landed.
+- Runtime `ModelResolver` for aliases and roles — landed.
+- Protocol `model/list` first-class capability and pricing fields — landed.
+- Extension `ProviderContribution.catalog_models` merge into the effective catalog — landed.
+- `[providers]` TOML fields for auth mode, static headers, and timeouts — landed.
+- OAuth configuration wiring and 401 refresh policy via `CredentialRefreshMiddleware` — landed.
+- Runtime wiring for `AnthropicMessagesProvider::count_tokens` and catalog `refresh_from_url` — landed.
+- Optional routing/fallback middleware — deferred to [System Optimization Roadmap](2026-12-23-system-optimization-roadmap.md).

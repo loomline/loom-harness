@@ -23,6 +23,7 @@ fn custom_provider_config() -> RuntimeConfig {
             prompt_caching: None,
             supports_tool_call: None,
             pricing: None,
+            ..Default::default()
         },
         ProviderModelConfig {
             id: "second-model".into(),
@@ -33,6 +34,7 @@ fn custom_provider_config() -> RuntimeConfig {
             prompt_caching: Some(true),
             supports_tool_call: Some(false),
             pricing: None,
+            ..Default::default()
         },
     ];
     config.providers.insert(
@@ -47,6 +49,7 @@ fn custom_provider_config() -> RuntimeConfig {
             request_flavor: None,
             compat: None,
             models,
+            ..Default::default()
         },
     );
     config

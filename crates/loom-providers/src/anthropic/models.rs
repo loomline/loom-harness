@@ -1,6 +1,7 @@
 use super::provider::AnthropicMessagesProvider;
 use crate::catalog::{
-    Modality, ModelCapabilities, ModelInfo, ModelPricing, StructuredOutputSupport, WireApi,
+    Modality, ModelCapabilities, ModelInfo, ModelPricing, PromptCachingMode,
+    StructuredOutputSupport, WireApi,
 };
 
 fn anthropic_capabilities(
@@ -15,7 +16,9 @@ fn anthropic_capabilities(
         output_modalities: vec![Modality::Text],
         tool_call: true,
         reasoning: true,
+        reasoning_levels: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
         prompt_caching: true,
+        prompt_caching_mode: PromptCachingMode::ExplicitBreakpoints,
         structured_output: StructuredOutputSupport::Tool,
         pricing: Some(pricing),
     }

@@ -79,7 +79,13 @@ impl ProviderCore {
             .or(auth_base_url)
             .unwrap_or(default_base_url)
             .to_string();
-        let client = spec.client.clone().unwrap_or_default();
+        let client = match spec.client.clone() {
+            Some(client) => client,
+            None => spec.transport.build_client()?,
+        };
+        let stream_idle_timeout = spec
+            .stream_idle_timeout
+            .or(spec.transport.stream_idle_timeout);
 
         Ok(Self {
             provider_name,
@@ -89,7 +95,7 @@ impl ProviderCore {
             base_url,
             model_capabilities: spec.capabilities.clone(),
             catalog: spec.catalog.clone(),
-            stream_idle_timeout: spec.stream_idle_timeout,
+            stream_idle_timeout,
             header_hooks: spec.header_hooks.clone(),
             response_observers: spec.response_observers.clone(),
         })

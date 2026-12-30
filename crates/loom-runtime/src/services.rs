@@ -25,8 +25,8 @@ use loom_mcp::OAuthTokenStore;
 #[cfg(feature = "packages")]
 use loom_packages::PackageValidator;
 use loom_providers::{
-    ApiKeyStore, EnvApiKeyStore, ModelCatalog, ProviderFactory, ProviderResponseObserver,
-    RequestHeaderHook,
+    ApiKeyStore, AuthProvider, CredentialStore, EnvApiKeyStore, ModelCatalog, ProviderFactory,
+    ProviderResponseObserver, RequestHeaderHook,
 };
 use loom_resources::{DefaultResourceLoader, ResourceLoader, ResourceSet};
 use loom_session::{FileSessionStore, SessionStore, Summarizer};
@@ -42,7 +42,9 @@ use crate::observability::ObservabilitySinkSlot;
 use crate::paths::SessionPaths;
 use crate::permission_grants::{ApprovalAuditObserver, GrantStore};
 use crate::provider::RequestHeaderBridge;
+use crate::resolver::{CatalogModelResolver, ModelResolver};
 use crate::summarizer::{ProviderSummarizer, SummarizerCachePrefix};
+use crate::token_counter::{HeuristicTokenCounter, TokenCounter};
 
 /// Default subdirectory under the project state directory for session logs.
 pub const DEFAULT_SESSIONS_SUBDIR: &str = "sessions";
@@ -99,6 +101,16 @@ pub struct SessionOptions {
     pub blob_store: Option<Arc<dyn BlobStore>>,
     pub summarizer: Option<Arc<dyn Summarizer>>,
     pub api_key_store: Option<Arc<dyn ApiKeyStore>>,
+    /// Injectable OAuth credential store backing `[providers.<name>.auth]` when
+    /// `kind = "oauth"`. Fails closed with `ErrorKind::Auth` when unset.
+    pub provider_oauth_store: Option<Arc<dyn CredentialStore>>,
+    /// Optional [`AuthProvider`] attached directly to `CredentialRefreshMiddleware`
+    /// when a host injects a custom `ModelProvider`.
+    pub provider_auth: Option<Arc<dyn AuthProvider>>,
+    /// Injectable model resolver used for startup selection and model switching.
+    pub model_resolver: Option<Arc<dyn ModelResolver>>,
+    /// Injectable async token counter backing `RuntimeSession::count_tokens`.
+    pub token_counter: Option<Arc<dyn TokenCounter>>,
     #[cfg(feature = "mcp")]
     pub mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     /// Host-supplied MCP configuration. `None` disables MCP entirely: no
@@ -186,6 +198,10 @@ impl Default for SessionOptions {
             blob_store: None,
             summarizer: None,
             api_key_store: None,
+            provider_oauth_store: None,
+            provider_auth: None,
+            model_resolver: None,
+            token_counter: None,
             #[cfg(feature = "mcp")]
             mcp_oauth_store: None,
             #[cfg(feature = "mcp")]
@@ -245,6 +261,26 @@ impl SessionOptions {
 
     pub fn with_api_key_store(mut self, store: Arc<dyn ApiKeyStore>) -> Self {
         self.api_key_store = Some(store);
+        self
+    }
+
+    pub fn with_provider_oauth_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
+        self.provider_oauth_store = Some(store);
+        self
+    }
+
+    pub fn with_provider_auth(mut self, auth: Arc<dyn AuthProvider>) -> Self {
+        self.provider_auth = Some(auth);
+        self
+    }
+
+    pub fn with_model_resolver(mut self, resolver: Arc<dyn ModelResolver>) -> Self {
+        self.model_resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_token_counter(mut self, counter: Arc<dyn TokenCounter>) -> Self {
+        self.token_counter = Some(counter);
         self
     }
 
@@ -535,6 +571,10 @@ pub struct SessionServices {
     explicit_blob_store: bool,
     summarizer: Option<Arc<dyn Summarizer>>,
     api_key_store: Arc<dyn ApiKeyStore>,
+    provider_oauth_store: Option<Arc<dyn CredentialStore>>,
+    provider_auth: Option<Arc<dyn AuthProvider>>,
+    model_resolver: Arc<dyn ModelResolver>,
+    token_counter: Arc<dyn TokenCounter>,
     #[cfg(feature = "mcp")]
     mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     #[cfg(feature = "mcp")]
@@ -615,6 +655,14 @@ impl SessionServices {
             explicit_blob_store,
             summarizer: options.summarizer,
             api_key_store,
+            provider_oauth_store: options.provider_oauth_store,
+            provider_auth: options.provider_auth,
+            model_resolver: options
+                .model_resolver
+                .unwrap_or_else(|| Arc::new(CatalogModelResolver::new())),
+            token_counter: options
+                .token_counter
+                .unwrap_or_else(|| Arc::new(HeuristicTokenCounter::new())),
             #[cfg(feature = "mcp")]
             mcp_oauth_store: options.mcp_oauth_store,
             #[cfg(feature = "mcp")]
@@ -781,6 +829,22 @@ impl SessionServices {
 
     pub fn api_key_store(&self) -> Arc<dyn ApiKeyStore> {
         self.api_key_store.clone()
+    }
+
+    pub fn provider_oauth_store(&self) -> Option<Arc<dyn CredentialStore>> {
+        self.provider_oauth_store.clone()
+    }
+
+    pub fn provider_auth(&self) -> Option<Arc<dyn AuthProvider>> {
+        self.provider_auth.clone()
+    }
+
+    pub fn model_resolver(&self) -> Arc<dyn ModelResolver> {
+        Arc::clone(&self.model_resolver)
+    }
+
+    pub fn token_counter(&self) -> Arc<dyn TokenCounter> {
+        Arc::clone(&self.token_counter)
     }
 
     #[cfg(feature = "mcp")]

@@ -109,6 +109,7 @@ fn two_model_config() -> RuntimeConfig {
                     prompt_caching: None,
                     supports_tool_call: None,
                     pricing: None,
+                    ..Default::default()
                 },
                 ProviderModelConfig {
                     id: "model-b".to_string(),
@@ -119,8 +120,10 @@ fn two_model_config() -> RuntimeConfig {
                     prompt_caching: None,
                     supports_tool_call: None,
                     pricing: None,
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         },
     );
     config

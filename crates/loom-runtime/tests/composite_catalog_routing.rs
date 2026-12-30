@@ -794,6 +794,7 @@ fn lookup_model_for_provider_rejects_wrong_wire_api_and_persisted_model_checks_c
                 prompt_caching: false,
                 structured_output: StructuredOutputSupport::Tool,
                 pricing: None,
+                ..Default::default()
             },
         )
         .with_api(WireApi::OpenAiChat),

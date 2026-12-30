@@ -20,12 +20,13 @@ use loom_session::{
 };
 use serde_json::Value;
 
-use crate::catalog::{EnvKeys, resolve_switched_model_with_provider, resolved_thinking};
+use crate::catalog::EnvKeys;
 use crate::context::EpochSwitchReason;
 
 use super::RuntimeSession;
-use super::build::{compaction_middleware_resolver, select_provider};
+use super::build::compaction_middleware_resolver;
 use super::compaction::{RuntimeCompactionHandler, latest_relevant_usage_and_delta};
+use super::provider_ops::select_provider_with_auth;
 use super::selection;
 
 impl RuntimeSession {
@@ -86,8 +87,8 @@ impl RuntimeSession {
                 api_key_store.get(key)
             }
         };
-        let mut new_resolved = resolve_switched_model_with_provider(
-            &mut new_config,
+        let resolve_req = crate::resolver::ModelResolveRequest::switch(
+            &new_config,
             &new_catalog,
             &env_keys,
             Some(&self.resolved.provider),
@@ -95,8 +96,10 @@ impl RuntimeSession {
             provider,
             false,
             &env,
-        )?;
-        new_resolved.params.thinking = resolved_thinking(&new_config)?;
+        );
+        let mut new_resolved = self.services.model_resolver().resolve(&resolve_req)?;
+        new_config.model = Some(new_resolved.model.clone());
+        new_config.provider = Some(new_resolved.provider.clone());
         selection::apply_selection_hooks_sync(
             &self.hooks,
             &new_catalog,
@@ -113,9 +116,9 @@ impl RuntimeSession {
             validator.validate(&new_config, &new_catalog, &new_resolved)?;
         }
         let _ = new_config.validated_context_budget(&new_resolved.info)?;
-        let new_provider = match &self.provider_override {
-            Some(provider) => Arc::clone(provider),
-            None => select_provider(
+        let (new_provider, new_provider_auth) = match &self.provider_override {
+            Some(provider) => (Arc::clone(provider), self.services.provider_auth()),
+            None => select_provider_with_auth(
                 &self.services,
                 &new_config,
                 &new_resolved,
@@ -130,11 +133,13 @@ impl RuntimeSession {
         let previous_catalog = std::mem::replace(&mut self.catalog, new_catalog);
         let previous_resolved = std::mem::replace(&mut self.resolved, new_resolved);
         let previous_provider = std::mem::replace(&mut self.provider, new_provider);
+        let previous_provider_auth = std::mem::replace(&mut self.provider_auth, new_provider_auth);
         if let Err(error) = self.rebuild_agent() {
             self.config = previous_config;
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
             self.provider = previous_provider;
+            self.provider_auth = previous_provider_auth;
             return Err(error);
         }
         if target_changed
@@ -150,6 +155,7 @@ impl RuntimeSession {
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
             self.provider = previous_provider;
+            self.provider_auth = previous_provider_auth;
             let _ = self.rebuild_agent();
             return Err(error);
         }
@@ -202,14 +208,14 @@ impl RuntimeSession {
             }
         };
         let fallback_model = self.resolved.model.clone();
-        let mut new_resolved = crate::catalog::resolve_model(
+        let resolve_req = crate::resolver::ModelResolveRequest::startup(
             &new_config,
             &new_catalog,
             &env_keys,
             &fallback_model,
             &env,
-        )?;
-        new_resolved.params.thinking = resolved_thinking(&new_config)?;
+        );
+        let mut new_resolved = self.services.model_resolver().resolve(&resolve_req)?;
         selection::apply_selection_hooks_sync(
             &self.hooks,
             &new_catalog,
@@ -246,9 +252,9 @@ impl RuntimeSession {
             &mut new_permission_rules,
             self.hook_config.grant_store.as_deref(),
         )?;
-        let new_provider = match &self.provider_override {
-            Some(provider) => Arc::clone(provider),
-            None => select_provider(
+        let (new_provider, new_provider_auth) = match &self.provider_override {
+            Some(provider) => (Arc::clone(provider), self.services.provider_auth()),
+            None => select_provider_with_auth(
                 &self.services,
                 &new_config,
                 &new_resolved,
@@ -288,6 +294,7 @@ impl RuntimeSession {
         let previous_catalog = std::mem::replace(&mut self.catalog, new_catalog);
         let previous_resolved = std::mem::replace(&mut self.resolved, new_resolved);
         let previous_provider = std::mem::replace(&mut self.provider, new_provider);
+        let previous_provider_auth = std::mem::replace(&mut self.provider_auth, new_provider_auth);
         let previous_permission_mode =
             std::mem::replace(&mut self.permission_mode, new_permission_mode.clone());
         let previous_permission_rules = self.live_permissions.snapshot_state().rules;
@@ -304,6 +311,7 @@ impl RuntimeSession {
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
             self.provider = previous_provider;
+            self.provider_auth = previous_provider_auth;
             self.live_permissions.set_mode_and_rules(
                 previous_permission_mode.clone(),
                 previous_permission_rules.clone(),
@@ -334,6 +342,7 @@ impl RuntimeSession {
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
             self.provider = previous_provider;
+            self.provider_auth = previous_provider_auth;
             self.live_permissions.set_mode_and_rules(
                 previous_permission_mode.clone(),
                 previous_permission_rules.clone(),
@@ -364,6 +373,7 @@ impl RuntimeSession {
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
             self.provider = previous_provider;
+            self.provider_auth = previous_provider_auth;
             self.live_permissions.set_mode_and_rules(
                 previous_permission_mode.clone(),
                 previous_permission_rules.clone(),

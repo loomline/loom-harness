@@ -82,6 +82,50 @@ impl Tool for FinalAnswerTool {
     }
 }
 
+/// Structured-output capability strategy controlling what is attached to
+/// outbound model requests in [`run_structured_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StructuredOutputSupport {
+    /// Emit `params.response_schema` only; do not attach the `final_answer` tool.
+    Native,
+    /// Attach the `final_answer` tool only; do not set `params.response_schema`.
+    #[default]
+    Tool,
+    /// Prompt-guided JSON text fallback only; set neither `response_schema`
+    /// nor `final_answer`.
+    None,
+}
+
+/// Options controlling [`run_structured_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StructuredOptions {
+    pub support: StructuredOutputSupport,
+    pub max_attempts: usize,
+}
+
+impl Default for StructuredOptions {
+    fn default() -> Self {
+        Self {
+            support: StructuredOutputSupport::default(),
+            max_attempts: MAX_ATTEMPTS,
+        }
+    }
+}
+
+impl StructuredOptions {
+    pub fn new(support: StructuredOutputSupport) -> Self {
+        Self {
+            support,
+            max_attempts: MAX_ATTEMPTS,
+        }
+    }
+
+    pub fn with_max_attempts(mut self, max_attempts: usize) -> Self {
+        self.max_attempts = max_attempts.max(1);
+        self
+    }
+}
+
 /// Runs `agent` and deserializes the final answer into `T`. The schema is sent
 /// natively when the provider supports it, and a `final_answer` tool carries
 /// the schema as a fallback for providers that do not.
@@ -94,20 +138,75 @@ pub async fn run_structured<T>(
 where
     T: DeserializeOwned + JsonSchema,
 {
+    run_structured_inner(agent, context, input, None, MAX_ATTEMPTS, cancel).await
+}
+
+/// Runs `agent` with an explicit [`StructuredOutputSupport`] strategy via
+/// [`StructuredOptions`], routing strictly to native `response_schema`, the
+/// `final_answer` tool, or prompt-guided JSON text fallback.
+pub async fn run_structured_with_options<T>(
+    agent: &Agent,
+    context: Vec<Message>,
+    input: impl Into<AgentInput>,
+    options: StructuredOptions,
+    cancel: CancellationToken,
+) -> Result<T, LoomError>
+where
+    T: DeserializeOwned + JsonSchema,
+{
+    run_structured_inner(
+        agent,
+        context,
+        input,
+        Some(options.support),
+        options.max_attempts.max(1),
+        cancel,
+    )
+    .await
+}
+
+async fn run_structured_inner<T>(
+    agent: &Agent,
+    context: Vec<Message>,
+    input: impl Into<AgentInput>,
+    mode: Option<StructuredOutputSupport>,
+    max_attempts: usize,
+    cancel: CancellationToken,
+) -> Result<T, LoomError>
+where
+    T: DeserializeOwned + JsonSchema,
+{
     let schema = serde_json::to_value(schemars::schema_for!(T)).map_err(|error| {
         LoomError::new(
             ErrorKind::Internal,
             format!("failed to serialize response schema: {error}"),
         )
     })?;
+    let attach_schema = matches!(mode, None | Some(StructuredOutputSupport::Native));
+    let attach_tool = matches!(mode, None | Some(StructuredOutputSupport::Tool));
+    let prompt_fallback = matches!(mode, Some(StructuredOutputSupport::None));
+
     let delivered: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
-    let tool = Arc::new(FinalAnswerTool::new(schema.clone(), delivered.clone()));
     let mut params = agent.params().clone();
-    params.response_schema = Some(schema.clone());
-    let derived = agent.with_params(params).with_replaced_tool(tool);
+    params.response_schema = attach_schema.then(|| schema.clone());
+    let derived = agent.with_params(params);
+    let derived = if attach_tool {
+        let tool = Arc::new(FinalAnswerTool::new(schema.clone(), delivered.clone()));
+        derived.with_replaced_tool(tool)
+    } else {
+        derived
+    };
 
     let mut attempt_context = context;
     let mut attempt_input: AgentInput = input.into();
+    if prompt_fallback {
+        let guidance = format!(
+            "Respond with a single JSON value matching this JSON schema:\n```json\n{schema}\n```"
+        );
+        let mut blocks = attempt_input.content;
+        blocks.push(ContentBlock::text(guidance));
+        attempt_input = AgentInput::new(blocks);
+    }
     let original_input = if attempt_input.is_empty() {
         None
     } else {
@@ -115,7 +214,7 @@ where
     };
     let mut original_input_recorded = false;
 
-    for attempt in 0..MAX_ATTEMPTS {
+    for attempt in 0..max_attempts {
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }
@@ -260,11 +359,11 @@ where
         match validation {
             Ok(value) => return Ok(value),
             Err(error) => {
-                if attempt + 1 >= MAX_ATTEMPTS {
+                if attempt + 1 >= max_attempts {
                     return Err(LoomError::new(
                         ErrorKind::InvalidRequest,
                         format!(
-                            "structured output failed validation after {MAX_ATTEMPTS} attempts: {error}"
+                            "structured output failed validation after {max_attempts} attempts: {error}"
                         ),
                     ));
                 }
@@ -287,7 +386,7 @@ where
 
     Err(LoomError::new(
         ErrorKind::InvalidRequest,
-        format!("structured output failed validation after {MAX_ATTEMPTS} attempts"),
+        format!("structured output failed validation after {max_attempts} attempts"),
     ))
 }
 

@@ -22,6 +22,7 @@ pub(crate) mod extensions_load;
 pub mod hooks;
 pub mod mutations;
 pub mod ops;
+pub(crate) mod provider_ops;
 pub mod recovery;
 pub mod reload;
 pub mod resources;
@@ -143,8 +144,11 @@ pub struct RuntimeSession {
     pub(crate) workspace: PathBuf,
     pub(crate) config: RuntimeConfig,
     pub(crate) catalog: ModelCatalog,
+    pub(crate) catalog_cache_state: loom_providers::CatalogCacheState,
+    pub(crate) remote_catalog_models: Vec<ModelInfo>,
     pub(crate) resolved: ResolvedModel,
     pub(crate) provider: Arc<dyn ModelProvider>,
+    pub(crate) provider_auth: Option<Arc<dyn loom_providers::AuthProvider>>,
     pub(crate) provider_override: Option<Arc<dyn ModelProvider>>,
     pub(crate) services: SessionServices,
     pub(crate) raw_store: Arc<dyn SessionStore>,
@@ -456,9 +460,9 @@ impl RuntimeSession {
             .as_ref()
             .and_then(|policy| policy.source_fingerprint());
         let provider_override = provider.clone();
-        let provider = match provider {
-            Some(provider) => provider,
-            None => build::select_provider(
+        let (provider, provider_auth) = match provider {
+            Some(provider) => (provider, services.provider_auth()),
+            None => provider_ops::select_provider_with_auth(
                 &services,
                 &config,
                 &resolved,
@@ -583,8 +587,11 @@ impl RuntimeSession {
             workspace,
             config,
             catalog,
+            catalog_cache_state: loom_providers::CatalogCacheState::default(),
+            remote_catalog_models: Vec::new(),
             resolved,
             provider,
+            provider_auth,
             provider_override,
             services,
             raw_store,

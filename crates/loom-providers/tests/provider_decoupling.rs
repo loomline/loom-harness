@@ -35,6 +35,7 @@ fn text_only_caps(structured_output: StructuredOutputSupport) -> ModelCapabiliti
         prompt_caching: true,
         structured_output,
         pricing: None,
+        ..Default::default()
     }
 }
 
@@ -371,21 +372,50 @@ async fn custom_auth_provider_signs_body_and_refreshes_once_on_401() {
             .with_base_url(server.uri())
             .with_auth_provider(signer.clone()),
     );
+    let refresh = Arc::new(loom_providers::CredentialRefreshMiddleware::new(
+        signer.clone(),
+    ));
     let retry = RetryMiddleware::new(RetryConfig {
         max_retries: 1,
         initial_backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(5),
         jitter: false,
     });
-    let next = Next::new(MiddlewarePoint::ModelCall, "retry", 16, move |req| {
-        let provider = Arc::clone(&provider);
-        Box::pin(async move { provider.stream(req) })
-    });
     let req = basic_request("gpt-4o");
     let attempt = req.attempt.clone();
     let exec = ExecutionRef::new("t", "a", "i");
     let ctrl = ExecutionControl::new(attempt.cancel.clone());
     let ctx = MiddlewareContext::new(&exec, &ctrl, Some(&attempt), MiddlewarePoint::ModelCall, 16);
+    let provider_for_refresh = Arc::clone(&provider);
+    let inner_exec = exec.clone();
+    let inner_ctrl = ExecutionControl::new(attempt.cancel.clone());
+    let inner_attempt = attempt.clone();
+    let next = Next::new(MiddlewarePoint::ModelCall, "retry", 16, move |req| {
+        let provider = Arc::clone(&provider_for_refresh);
+        let refresh = Arc::clone(&refresh);
+        let inner_exec = inner_exec.clone();
+        let inner_ctrl = ExecutionControl::new(inner_ctrl.cancel.clone());
+        let inner_attempt = inner_attempt.clone();
+        Box::pin(async move {
+            let inner_ctx = MiddlewareContext::new(
+                &inner_exec,
+                &inner_ctrl,
+                Some(&inner_attempt),
+                MiddlewarePoint::ModelCall,
+                4,
+            );
+            let inner_next = Next::new(
+                MiddlewarePoint::ModelCall,
+                "credential_refresh",
+                4,
+                move |inner_req| {
+                    let provider = Arc::clone(&provider);
+                    Box::pin(async move { provider.stream(inner_req) })
+                },
+            );
+            refresh.model_call(&inner_ctx, req, inner_next).await
+        })
+    });
     let events: Vec<ModelEvent> = retry.model_call(&ctx, req, next).await.collect().await;
     assert!(
         events

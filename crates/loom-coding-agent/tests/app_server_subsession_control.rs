@@ -345,6 +345,7 @@ async fn child_backend_exposes_provider_switches_provider_and_rejects_persisted_
         reasoning: Some(false),
         supports_tool_call: Some(true),
         pricing: None,
+        ..Default::default()
     };
     let mut config = test_config();
     config.model = Some("shared-model".to_string());
@@ -361,6 +362,7 @@ async fn child_backend_exposes_provider_switches_provider_and_rejects_persisted_
             request_flavor: None,
             compat: None,
             models: vec![model.clone()],
+            ..Default::default()
         },
     );
     config.providers.insert(
@@ -375,6 +377,7 @@ async fn child_backend_exposes_provider_switches_provider_and_rejects_persisted_
             request_flavor: None,
             compat: None,
             models: vec![model],
+            ..Default::default()
         },
     );
 

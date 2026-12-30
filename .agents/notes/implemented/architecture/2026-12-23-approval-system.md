@@ -40,7 +40,7 @@ Approval is implemented as a durable, composable harness contract across `loom-c
 - **Full REPL approval argument display.** `repl.rs` renders complete formatted approval arguments without the 200-character truncation so tail flags and parameters are never hidden.
 - **External-host isolation boundary.** `loom-harness` ships no `loom-sandbox` crate or `SandboxPolicy`/`SandboxBackend` seam; OS/container/VM isolation remains an external host responsibility wrapped around injectable execution seams.
 
-Related notes: [System Optimization Roadmap](../../proposed/architecture/2026-12-23-system-optimization-roadmap.md), [Execution Context](2026-12-23-execution-context.md), [Session Persistence](2026-12-23-session-persistence.md), [Hooks System](2026-12-23-hooks-system.md), [Permission Model](2026-12-16-permission-model.md), [Permission modes, shell classification, and approval ergonomics](2026-12-29-permission-modes-and-approval-ergonomics.md). Full contract reference: [Approval Architecture](../../../../docs/approval.md) and [Chinese translation](../../../../docs/zh/approval.md).
+Related notes: [System Optimization Roadmap](2026-12-23-system-optimization-roadmap.md), [Execution Context](2026-12-23-execution-context.md), [Session Persistence](2026-12-23-session-persistence.md), [Hooks System](2026-12-23-hooks-system.md), [Permission Model](2026-12-16-permission-model.md), [Permission modes, shell classification, and approval ergonomics](2026-12-29-permission-modes-and-approval-ergonomics.md). Full contract reference: [Approval Architecture](../../../../docs/approval.md) and [Chinese translation](../../../../docs/zh/approval.md).
 
 ## Alternatives considered
 
@@ -60,7 +60,7 @@ Related notes: [System Optimization Roadmap](../../proposed/architecture/2026-12
 
 ## Deferred
 
-- **Automated approval reviewer (`AutoReviewer` / `auto` mode).** Deferred per [System Optimization Roadmap](../../proposed/architecture/2026-12-23-system-optimization-roadmap.md); deterministic policy, suspension, and grant foundations ship first. If added later, an `AutoReviewer` must stay blind to tool outputs and assistant prose, fail closed on error/timeout, and never satisfy human-only checkpoints.
+- **Automated approval reviewer (`AutoReviewer` / `auto` mode).** Deferred per [System Optimization Roadmap](2026-12-23-system-optimization-roadmap.md); deterministic policy, suspension, and grant foundations ship first. If added later, an `AutoReviewer` must stay blind to tool outputs and assistant prose, fail closed on error/timeout, and never satisfy human-only checkpoints.
 
 ## Verification
 

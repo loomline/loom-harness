@@ -99,7 +99,9 @@ fn two_provider_config() -> RuntimeConfig {
                 prompt_caching: None,
                 supports_tool_call: None,
                 pricing: None,
+                ..Default::default()
             }],
+            ..Default::default()
         },
     );
     config.providers.insert(
@@ -122,7 +124,9 @@ fn two_provider_config() -> RuntimeConfig {
                 prompt_caching: None,
                 supports_tool_call: None,
                 pricing: None,
+                ..Default::default()
             }],
+            ..Default::default()
         },
     );
     config.model = Some("model-a".to_string());
@@ -397,6 +401,7 @@ fn selection_hook_model_only_switch_preserves_provider() {
             prompt_caching: None,
             supports_tool_call: None,
             pricing: None,
+            ..Default::default()
         });
     let log = shared_log();
     let controls = Arc::new(Mutex::new(SelectionControls {

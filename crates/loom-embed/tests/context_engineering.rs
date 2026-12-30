@@ -99,6 +99,7 @@ fn embed_catalog() -> ModelCatalog {
             prompt_caching: true,
             structured_output: Default::default(),
             pricing: None,
+            ..Default::default()
         },
     ));
     catalog

@@ -230,6 +230,7 @@ fn model_catalog(model: &str) -> ModelCatalog {
             prompt_caching: false,
             structured_output: Default::default(),
             pricing: None,
+            ..Default::default()
         },
     ));
     catalog

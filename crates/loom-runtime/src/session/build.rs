@@ -26,7 +26,6 @@ use crate::middleware::{
     MiddlewareLayer, MiddlewareSlot, order_middlewares, order_middlewares_for_point_with_rank,
 };
 use crate::prompt::{PromptParts, build_prompt};
-use crate::provider::ProviderBuildRequest;
 use crate::services::SessionServices;
 use crate::tools::{ContextReadTool, ContextSearchTool, ToolOverlayPolicy, overlay_tools};
 
@@ -79,16 +78,15 @@ pub(crate) fn select_provider(
     >,
     hooks: &RuntimeHooks,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    #[cfg(feature = "extensions")]
-    let contributions = composite_host.map(|host| host.contributions());
-    select_provider_with_contributions(
+    super::provider_ops::select_provider_with_auth(
         services,
         config,
         resolved,
         #[cfg(feature = "extensions")]
-        contributions.as_ref(),
+        composite_host,
         hooks,
     )
+    .map(|(provider, _)| provider)
 }
 
 /// Like [`select_provider`], consulting an explicit candidate or committed
@@ -100,42 +98,15 @@ pub(crate) fn select_provider_with_contributions(
     #[cfg(feature = "extensions")] contributions: Option<&loom_ext::abi::ExtensionContributionSet>,
     hooks: &RuntimeHooks,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    #[cfg(feature = "extensions")]
-    if let Some(contributions) = contributions
-        && let Some(entry) = contributions
-            .providers()
-            .find(|provider| provider.name == resolved.provider)
-    {
-        return Ok(Arc::clone(&entry.provider));
-    }
-    if let Some(policy) = &hooks.provider_policy {
-        policy(resolved)?;
-    }
-    let keys = services.api_key_store();
-    let header_hook = services.header_hook();
-    let mut response_observers = Vec::new();
-    if let Some(observer) = services.response_observer() {
-        response_observers.push(observer);
-    }
-    if let Some(observer) = &hooks.response_observer {
-        response_observers.push(Arc::clone(observer));
-    }
-    let base_url_key = hooks
-        .env_keys
-        .as_ref()
-        .map(|env_keys| env_keys.base_url_key_for(&resolved.provider, &|k| keys.get(k)));
-    let request = ProviderBuildRequest::from_keys(keys.as_ref())
-        .with_header_hook(Some(header_hook))
-        .with_base_url_env_key_opt(base_url_key)
-        .with_factory(services.provider_factory())
-        .with_response_observers(response_observers);
-    crate::provider::build_or_unconfigured_provider(
+    super::provider_ops::select_provider_with_contributions_and_auth(
+        services,
         config,
         resolved,
-        request,
-        services.allow_unconfigured_provider(),
-        services.unconfigured_provider_message(),
+        #[cfg(feature = "extensions")]
+        contributions,
+        hooks,
     )
+    .map(|(provider, _)| provider)
 }
 
 #[derive(Default)]
@@ -238,6 +209,11 @@ impl RuntimeSession {
                 Arc::new(retry),
             ));
         }
+        super::provider_ops::maybe_push_credential_refresh_layer(
+            &mut layers,
+            &self.config,
+            self.provider_auth.as_ref(),
+        );
         if !self.config.is_middleware_disabled("compaction") {
             #[cfg(feature = "extensions")]
             let ext_compaction = extension_contributions.and_then(|contributions| {

@@ -300,14 +300,46 @@ pub fn conservative_virtual_model_info(
         .map(|target| target.effective.structured_output)
         .min_by_key(|support| structured_output_rank(*support))
         .expect("targets is non-empty");
+    let reasoning = targets.iter().all(|target| target.effective.reasoning);
+    let reasoning_levels = if reasoning {
+        first
+            .effective
+            .reasoning_levels
+            .iter()
+            .filter(|level| {
+                targets
+                    .iter()
+                    .all(|target| target.effective.reasoning_levels.contains(level))
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let prompt_caching = targets.iter().all(|target| target.effective.prompt_caching);
+    let prompt_caching_mode = if prompt_caching {
+        let first_mode = first.effective.effective_prompt_caching_mode();
+        if targets
+            .iter()
+            .all(|target| target.effective.effective_prompt_caching_mode() == first_mode)
+        {
+            first_mode
+        } else {
+            crate::catalog::PromptCachingMode::Implicit
+        }
+    } else {
+        crate::catalog::PromptCachingMode::None
+    };
     let capabilities = ModelCapabilities {
         context_window,
         max_output_tokens,
         input_modalities,
         output_modalities,
         tool_call: targets.iter().all(|target| target.effective.tool_call),
-        reasoning: targets.iter().all(|target| target.effective.reasoning),
-        prompt_caching: targets.iter().all(|target| target.effective.prompt_caching),
+        reasoning,
+        reasoning_levels,
+        prompt_caching,
+        prompt_caching_mode,
         structured_output,
         pricing: None,
     };

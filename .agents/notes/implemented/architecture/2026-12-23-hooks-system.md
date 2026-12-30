@@ -58,7 +58,7 @@ stop-hook infinite loops, and timeouts that abandon awaits without cancelling
 work.
 
 This proposal complements
-[System Optimization Roadmap](../../proposed/architecture/2026-12-23-system-optimization-roadmap.md)
+[System Optimization Roadmap](2026-12-23-system-optimization-roadmap.md)
 (authoritative conflict resolutions `C2`, `C6`, `C7` and 0.1.0 clean trait refactor),
 [2026-12-21-microkernel-extension-architecture-redesign.md](2026-12-21-microkernel-extension-architecture-redesign.md)
 (extension host boundary and capabilities, unchanged), and

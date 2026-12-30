@@ -20,6 +20,7 @@ fn capabilities(context_window: usize) -> ModelCapabilities {
         prompt_caching: false,
         structured_output: Default::default(),
         pricing: None,
+        ..Default::default()
     }
 }
 

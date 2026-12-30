@@ -8,8 +8,8 @@
 
 use loom_core::{ErrorKind, ErrorPhase, LoomError, ModelParams, ThinkingConfig};
 use loom_providers::{
-    Modality, ModelCapabilities, ModelCatalog, ModelInfo, ProviderConfig, ProviderFactory,
-    StructuredOutputSupport, WireApi,
+    CatalogSource, Modality, ModelCapabilities, ModelCatalog, ModelInfo, PromptCachingMode,
+    ProviderConfig, ProviderFactory, StructuredOutputSupport, WireApi,
 };
 
 pub use crate::catalog_ext::{
@@ -102,7 +102,9 @@ pub(crate) fn fallback_capabilities(
         output_modalities: vec![Modality::Text],
         tool_call: true,
         reasoning: false,
+        reasoning_levels: Vec::new(),
         prompt_caching: false,
+        prompt_caching_mode: PromptCachingMode::None,
         structured_output: StructuredOutputSupport::Tool,
         pricing: None,
     }
@@ -139,7 +141,11 @@ fn seed_catalog_with_base(
 ) -> ModelCatalog {
     // Precedence: base/builtin < extension catalog_models < config providers < config models/overrides.
     for model in extension_models {
-        catalog.insert(model.clone());
+        let mut entry = model.clone();
+        if entry.source == CatalogSource::Builtin {
+            entry.source = CatalogSource::Extension;
+        }
+        catalog.insert(entry);
     }
     for (provider_name, settings) in &config.providers {
         let api = settings.effective_api(provider_name);
@@ -147,7 +153,9 @@ fn seed_catalog_with_base(
             let capabilities = capabilities_from_provider_model(model);
             catalog.insert(
                 ModelInfo::new(model.id.clone(), provider_name.clone(), capabilities)
-                    .with_api(api.clone()),
+                    .with_api(api.clone())
+                    .with_aliases(model.aliases.iter().cloned())
+                    .with_source(CatalogSource::Config),
             );
         }
     }
@@ -155,6 +163,12 @@ fn seed_catalog_with_base(
 }
 
 fn capabilities_from_provider_model(model: &ProviderModelConfig) -> ModelCapabilities {
+    let (prompt_caching, prompt_caching_mode) =
+        match (model.prompt_caching_mode, model.prompt_caching) {
+            (Some(mode), _) => (mode != PromptCachingMode::None, mode),
+            (None, Some(true)) => (true, PromptCachingMode::Implicit),
+            (None, Some(false)) | (None, None) => (false, PromptCachingMode::None),
+        };
     ModelCapabilities {
         context_window: model.context_window.unwrap_or(FALLBACK_CONTEXT_WINDOW),
         max_output_tokens: model
@@ -167,8 +181,12 @@ fn capabilities_from_provider_model(model: &ProviderModelConfig) -> ModelCapabil
         },
         output_modalities: vec![Modality::Text],
         tool_call: model.supports_tool_call.unwrap_or(true),
-        reasoning: model.reasoning.unwrap_or(false),
-        prompt_caching: model.prompt_caching.unwrap_or(false),
+        reasoning: model
+            .reasoning
+            .unwrap_or(!model.reasoning_levels.is_empty()),
+        reasoning_levels: model.reasoning_levels.clone(),
+        prompt_caching,
+        prompt_caching_mode,
         structured_output: StructuredOutputSupport::Tool,
         pricing: model.pricing.clone(),
     }
@@ -258,6 +276,23 @@ pub fn validate_providers_with_factory(
         }
         if let Some(compat) = &explicit_compat {
             cfg = cfg.with_openai_chat_compat(compat);
+        }
+        if let Some(crate::config::ProviderAuthConfig::Oauth {
+            token_url,
+            client_id,
+            ..
+        }) = &settings.auth
+        {
+            if token_url.trim().is_empty() {
+                return Err(LoomError::config(format!(
+                    "provider `{name}` oauth auth requires non-empty `token_url`"
+                )));
+            }
+            if client_id.trim().is_empty() {
+                return Err(LoomError::config(format!(
+                    "provider `{name}` oauth auth requires non-empty `client_id`"
+                )));
+            }
         }
         factory.validate(&cfg)?;
     }
@@ -370,8 +405,7 @@ fn resolve_info_for_provider(
 
 /// Refresh `resolved.info` from `catalog` using the same composite lookup and
 /// custom-gateway fallback chain as model resolution.
-#[cfg(feature = "extensions")]
-pub(crate) fn refresh_resolved_model_info(
+pub(crate) fn refresh_resolved_model_info_always(
     config: &RuntimeConfig,
     catalog: &ModelCatalog,
     resolved: &mut ResolvedModel,
@@ -381,6 +415,15 @@ pub(crate) fn refresh_resolved_model_info(
     {
         resolved.info = info;
     }
+}
+
+#[cfg(feature = "extensions")]
+pub(crate) fn refresh_resolved_model_info(
+    config: &RuntimeConfig,
+    catalog: &ModelCatalog,
+    resolved: &mut ResolvedModel,
+) {
+    refresh_resolved_model_info_always(config, catalog, resolved);
 }
 
 /// Split an optional `provider/model` reference when `reference` is not itself

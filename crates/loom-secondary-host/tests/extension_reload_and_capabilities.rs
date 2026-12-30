@@ -57,7 +57,9 @@ fn secondary_config(trust_project: bool) -> RuntimeConfig {
                 prompt_caching: None,
                 supports_tool_call: None,
                 pricing: None,
+                ..Default::default()
             }],
+            ..Default::default()
         },
     );
     config

@@ -184,7 +184,9 @@ async fn factory_resolves_requested_model_resumes_and_maps_missing_session() {
                 reasoning: None,
                 supports_tool_call: None,
                 pricing: None,
+                ..Default::default()
             }],
+            ..Default::default()
         },
     );
     let factory = factory_for(&env, config, Some(provider));

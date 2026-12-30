@@ -16,6 +16,7 @@ fn capabilities(context_window: usize, max_output_tokens: usize) -> ModelCapabil
         prompt_caching: false,
         structured_output: StructuredOutputSupport::Tool,
         pricing: None,
+        ..Default::default()
     }
 }
 

@@ -767,6 +767,7 @@ fn build_provider_unknown_provider_errors() {
                 prompt_caching: false,
                 structured_output: Default::default(),
                 pricing: None,
+                ..Default::default()
             },
         ),
     };

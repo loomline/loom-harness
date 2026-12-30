@@ -2,7 +2,7 @@
 
 [English](../system-optimization-plan.md) | 中文
 
-> 配套设计记录：[2026-12-23-system-optimization-roadmap.md](../../.agents/notes/proposed/architecture/2026-12-23-system-optimization-roadmap.md)
+> 配套设计记录：[2026-12-23-system-optimization-roadmap.md](../../.agents/notes/implemented/architecture/2026-12-23-system-optimization-roadmap.md)
 >
 > 状态：`docs/` 下 11 份子系统架构规范的权威跨领域方案与冲突裁决索引。当前分支已完成 Phase 0–6；第 6 节列出的 5 项能力保持明确 Deferred。本文协调跨子系统契约，定义共享的跨领域标准（持久化、线协议、可观测性、crate 拓扑），确立四大工程治理支柱，并将实现统一纳入一条按依赖排序的路线图（Phase 0–6）。
 
@@ -63,7 +63,7 @@ flowchart TD
 | **参考宿主默认模式** | **`loom-coding-agent` 默认 `permission_mode` 为 `default`** | 工作区只读调用放行；变更性工具与 shell 命令提示确认。`bypass` 为显式 opt-in 配置或 CLI 标志（且仍强制执行 `deny` 规则、受保护路径与宿主上限）。Harness crate 不定义默认权限模式。 |
 | **工作区 Crate 拓扑** | **仅新增可选 `loom-tasks`**（29 → 30 个 crate） | 不新增 `loom-sandbox`，也不拆出独立的 `loom-telemetry` crate。统一可观测性纯类型位于 `loom-core`；聚合与导出位于 `loom-runtime`。 |
 | **微内核纯净度** | **严格的二级宿主可组合性** | 每项能力都必须能够在不依赖 `loom-coding-agent` 的情况下启用、替换与完全禁用。任何 harness crate 不得硬编码 `.loom`、plan-mode 内部逻辑、coding 工具名（`ask_user`、`enter_plan_mode`、`exit_plan_mode`、`bash`）或厂商/模型默认值。 |
-| **文档权威性** | **英文 `docs/*.md` 为权威来源；稳定后批量同步 `docs/zh/`** | 全部 11 份子系统文档对照 `main` 校准章节级状态（`Implemented`、`Partially Implemented`、`Proposed`、`Deferred`），并在 `.agents/notes/proposed/architecture/` 下维护配套设计记录。 |
+| **文档权威性** | **英文 `docs/*.md` 为权威来源；稳定后批量同步 `docs/zh/`** | 全部 11 份子系统文档对照 `main` 校准章节级状态（`Implemented`、`Partially Implemented`、`Proposed`、`Deferred`），并在 `.agents/notes/implemented/architecture/` 下维护配套设计记录。 |
 
 ---
 
@@ -212,7 +212,7 @@ flowchart TD
 | [Middleware](middleware.md) | 已实现 | [2026-12-23-middleware-system.md](../../.agents/notes/implemented/architecture/2026-12-23-middleware-system.md) | Phase 2、6 |
 | [扩展系统](extension-system.md) | 已实现（高级包生态与内建能力迁移已延后） | [2026-12-21-microkernel-extension-architecture-redesign.md](../../.agents/notes/implemented/architecture/2026-12-21-microkernel-extension-architecture-redesign.md) | Phase 2、4B、5 |
 | [审批与权限](approval.md) | 已实现（`AutoReviewer` 已延后） | [2026-12-23-approval-system.md](../../.agents/notes/implemented/architecture/2026-12-23-approval-system.md) | Phase 3、5、6 |
-| [模型与 Provider 层](model-provider.md) | 已实现（可选路由/回退 middleware 已延后） | [2026-12-23-model-provider-layer.md](../../.agents/notes/proposed/architecture/2026-12-23-model-provider-layer.md) | Phase 4A、6 |
+| [模型与 Provider 层](model-provider.md) | 已实现（可选路由/回退 middleware 已延后） | [2026-12-23-model-provider-layer.md](../../.agents/notes/implemented/architecture/2026-12-23-model-provider-layer.md) | Phase 4A、6 |
 | [工具、技能与 MCP](tools-skills-mcp.md) | 已实现（MCP 2026-07-28 无状态修订版已延后） | [2026-12-23-tools-skills-mcp.md](../../.agents/notes/implemented/architecture/2026-12-23-tools-skills-mcp.md) | Phase 4B |
 | [子 Agent 架构](subagent.md) | 已实现 | [2026-12-23-subagent-system.md](../../.agents/notes/implemented/architecture/2026-12-23-subagent-system.md) | Phase 5、6 |
 | [后台任务](background-tasks.md) | 已实现（可选 `loom-tasks` crate） | [2026-12-23-background-tasks.md](../../.agents/notes/implemented/architecture/2026-12-23-background-tasks.md) | Phase 5、6 |

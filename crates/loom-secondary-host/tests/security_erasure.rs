@@ -43,7 +43,9 @@ async fn secondary_host_performs_security_erasure_and_enforces_scoped_blob_erase
                 prompt_caching: None,
                 supports_tool_call: None,
                 pricing: None,
+                ..Default::default()
             }],
+            ..Default::default()
         },
     );
     config.model = Some("secondary-model".to_string());

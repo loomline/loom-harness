@@ -83,7 +83,9 @@ fn repeated_agent_rebuilds_revoke_previous_scoped_leases() {
                 prompt_caching: None,
                 supports_tool_call: None,
                 pricing: None,
+                ..Default::default()
             }],
+            ..Default::default()
         },
     );
     let catalog = try_build_catalog_with_base(&config, ModelCatalog::builtin()).unwrap();

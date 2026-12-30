@@ -13,7 +13,8 @@ use loom_core::{LoomError, ModelParams, PermissionDecision, PermissionMode, Retr
 use loom_ext::abi::ExtensionRuntimeSettings;
 use loom_policy::PermissionRule;
 use loom_providers::{
-    CacheRetention, Modality, ModelCapabilities, ModelInfo, ModelPricing, OpenAiChatCompat, WireApi,
+    CacheRetention, Modality, ModelCapabilities, ModelInfo, ModelPricing, OpenAiChatCompat,
+    PromptCachingMode, WireApi,
 };
 use loom_session::CompactionConfig;
 
@@ -315,6 +316,61 @@ impl ModelOverride {
     }
 }
 
+/// Authentication configuration for `[providers.<name>.auth]`.
+///
+/// Never embeds raw secrets: API keys and OAuth client secrets are referenced
+/// by store/env key name only.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProviderAuthConfig {
+    ApiKey {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_key_env: Option<String>,
+    },
+    Oauth {
+        token_url: String,
+        client_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_secret_env: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scopes: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
+}
+
+/// HTTP/SSE timeout overrides in milliseconds for `[providers.<name>.timeouts]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderTimeoutConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_idle_ms: Option<u64>,
+}
+
+impl ProviderTimeoutConfig {
+    fn merged_with(&self, overlay: &ProviderTimeoutConfig) -> ProviderTimeoutConfig {
+        ProviderTimeoutConfig {
+            connect_ms: overlay.connect_ms.or(self.connect_ms),
+            request_ms: overlay.request_ms.or(self.request_ms),
+            stream_idle_ms: overlay.stream_idle_ms.or(self.stream_idle_ms),
+        }
+    }
+
+    /// Convert millisecond config values to [`loom_providers::TransportConfig`].
+    pub fn to_transport_config(&self) -> loom_providers::TransportConfig {
+        loom_providers::TransportConfig {
+            connect_timeout: self.connect_ms.map(Duration::from_millis),
+            request_timeout: self.request_ms.map(Duration::from_millis),
+            stream_idle_timeout: self.stream_idle_ms.map(Duration::from_millis),
+        }
+    }
+}
+
 /// `[providers.<name>]`: a named provider backend and its model entries.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProviderSettings {
@@ -328,6 +384,15 @@ pub struct ProviderSettings {
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    /// Structured authentication configuration (`api_key` or `oauth`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ProviderAuthConfig>,
+    /// Static HTTP headers forwarded into outbound provider requests.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// HTTP/SSE timeout overrides in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeouts: Option<ProviderTimeoutConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,6 +419,16 @@ impl ProviderSettings {
                 models.push(overlay_model.clone());
             }
         }
+        let mut headers = self.headers.clone();
+        for (name, value) in &overlay.headers {
+            headers.insert(name.clone(), value.clone());
+        }
+        let timeouts = match (&self.timeouts, &overlay.timeouts) {
+            (Some(base), Some(over)) => Some(base.merged_with(over)),
+            (Some(base), None) => Some(base.clone()),
+            (None, Some(over)) => Some(over.clone()),
+            (None, None) => None,
+        };
         ProviderSettings {
             kind: if overlay.kind.trim().is_empty() {
                 self.kind.clone()
@@ -366,6 +441,9 @@ impl ProviderSettings {
                 .api_key_env
                 .clone()
                 .or_else(|| self.api_key_env.clone()),
+            auth: overlay.auth.clone().or_else(|| self.auth.clone()),
+            headers,
+            timeouts,
             prompt_cache: overlay.prompt_cache.or(self.prompt_cache),
             cache_retention: overlay.cache_retention.or(self.cache_retention),
             request_flavor: overlay
@@ -434,7 +512,13 @@ pub struct ProviderModelConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_caching: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_caching_mode: Option<PromptCachingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_tool_call: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -453,7 +537,18 @@ impl ProviderModelConfig {
             max_output_tokens: overlay.max_output_tokens.or(self.max_output_tokens),
             supports_images: overlay.supports_images.or(self.supports_images),
             prompt_caching: overlay.prompt_caching.or(self.prompt_caching),
+            prompt_caching_mode: overlay.prompt_caching_mode.or(self.prompt_caching_mode),
             reasoning: overlay.reasoning.or(self.reasoning),
+            reasoning_levels: if overlay.reasoning_levels.is_empty() {
+                self.reasoning_levels.clone()
+            } else {
+                overlay.reasoning_levels.clone()
+            },
+            aliases: if overlay.aliases.is_empty() {
+                self.aliases.clone()
+            } else {
+                overlay.aliases.clone()
+            },
             supports_tool_call: overlay.supports_tool_call.or(self.supports_tool_call),
             pricing: overlay.pricing.clone().or_else(|| self.pricing.clone()),
         }

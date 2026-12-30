@@ -25,6 +25,7 @@ fn duplicate_model_config() -> RuntimeConfig {
         reasoning: Some(false),
         supports_tool_call: Some(true),
         pricing: None,
+        ..Default::default()
     };
     let mut config = RuntimeConfig {
         model: Some("shared-model".to_string()),
@@ -44,6 +45,7 @@ fn duplicate_model_config() -> RuntimeConfig {
             request_flavor: None,
             compat: None,
             models: vec![model.clone()],
+            ..Default::default()
         },
     );
     config.providers.insert(
@@ -58,6 +60,7 @@ fn duplicate_model_config() -> RuntimeConfig {
             request_flavor: None,
             compat: None,
             models: vec![model],
+            ..Default::default()
         },
     );
     config

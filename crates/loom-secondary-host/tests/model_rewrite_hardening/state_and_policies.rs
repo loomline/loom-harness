@@ -189,6 +189,7 @@ async fn mid_run_model_switch_refreshes_live_rewrite_context_and_checks_full_cap
             prompt_caching: false,
             structured_output: StructuredOutputSupport::None,
             pricing: None,
+            ..Default::default()
         },
     ));
     let no_so_config = RuntimeConfig {
@@ -482,6 +483,7 @@ async fn params_only_rewrite_invokes_model_config_validator_and_provider_policy(
                         prompt_caching: false,
                         structured_output: StructuredOutputSupport::Tool,
                         pricing: None,
+                        ..Default::default()
                     },
                 )
                 .with_api(self.api()),

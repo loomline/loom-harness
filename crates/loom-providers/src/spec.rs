@@ -166,6 +166,31 @@ impl ProviderAuthSpec {
     }
 }
 
+/// HTTP and SSE timeout settings forwarded into provider transport construction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransportConfig {
+    pub connect_timeout: Option<Duration>,
+    pub request_timeout: Option<Duration>,
+    pub stream_idle_timeout: Option<Duration>,
+}
+
+impl TransportConfig {
+    /// Build a [`reqwest::Client`] reflecting `connect_timeout` and
+    /// `request_timeout`.
+    pub fn build_client(&self) -> Result<reqwest::Client, LoomError> {
+        let mut builder = reqwest::Client::builder();
+        if let Some(connect) = self.connect_timeout {
+            builder = builder.connect_timeout(connect);
+        }
+        if let Some(request) = self.request_timeout {
+            builder = builder.timeout(request);
+        }
+        builder
+            .build()
+            .map_err(|error| LoomError::config(format!("failed to build HTTP client: {error}")))
+    }
+}
+
 /// Complete specification passed to [`crate::factory::WireAdapter::build`].
 #[derive(Clone)]
 pub struct ProviderSpec {
@@ -176,6 +201,7 @@ pub struct ProviderSpec {
     pub capabilities: Option<ModelCapabilities>,
     pub catalog: Option<ModelCatalog>,
     pub stream_idle_timeout: Option<Duration>,
+    pub transport: TransportConfig,
     pub header_hooks: Vec<Arc<dyn RequestHeaderHook>>,
     pub response_observers: Vec<Arc<dyn ProviderResponseObserver>>,
 }
@@ -190,6 +216,7 @@ impl ProviderSpec {
             capabilities: None,
             catalog: None,
             stream_idle_timeout: None,
+            transport: TransportConfig::default(),
             header_hooks: Vec::new(),
             response_observers: Vec::new(),
         }
@@ -235,6 +262,15 @@ impl ProviderSpec {
 
     pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
         self.stream_idle_timeout = Some(timeout);
+        self.transport.stream_idle_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_transport_config(mut self, transport: TransportConfig) -> Self {
+        if let Some(idle) = transport.stream_idle_timeout {
+            self.stream_idle_timeout = Some(idle);
+        }
+        self.transport = transport;
         self
     }
 

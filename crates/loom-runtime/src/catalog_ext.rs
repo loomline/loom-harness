@@ -2,14 +2,18 @@
 //! entries into [`ModelInfo`].
 
 use loom_core::LoomError;
-use loom_providers::{Modality, ModelCapabilities, ModelInfo, StructuredOutputSupport, WireApi};
+use loom_providers::{
+    CatalogSource, Modality, ModelCapabilities, ModelInfo, PromptCachingMode,
+    StructuredOutputSupport, WireApi,
+};
 
 use crate::config::{FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS};
 
 /// Parse a single `ProviderContribution.catalog_models` JSON descriptor into a
 /// [`ModelInfo`]. Accepts either a full serialized `ModelInfo` or a flat model
-/// descriptor (`id`, optional `provider`, `api`, `context_window`,
-/// `max_output_tokens`, modalities, `tool_call`, `reasoning`, `prompt_caching`,
+/// descriptor (`id`, optional `provider`, `api`, `aliases`, `source`,
+/// `context_window`, `max_output_tokens`, modalities, `tool_call`, `reasoning`,
+/// `reasoning_levels`, `prompt_caching`, `prompt_caching_mode`,
 /// `structured_output`, `pricing`).
 pub fn parse_extension_catalog_model(
     provider_name: &str,
@@ -23,6 +27,9 @@ pub fn parse_extension_catalog_model(
         })?;
         if info.provider.trim().is_empty() {
             info.provider = provider_name.to_string();
+        }
+        if value.get("source").is_none() {
+            info.source = CatalogSource::Extension;
         }
         return Ok(info);
     }
@@ -55,6 +62,22 @@ pub fn parse_extension_catalog_model(
         .map(str::trim)
         .filter(|api| !api.is_empty())
         .map(WireApi::parse);
+    let aliases: Vec<String> = match obj.get("aliases") {
+        Some(raw) => serde_json::from_value(raw.clone()).map_err(|error| {
+            LoomError::config(format!(
+                "extension catalog model `{id}` has invalid `aliases`: {error}"
+            ))
+        })?,
+        None => Vec::new(),
+    };
+    let source: CatalogSource = match obj.get("source") {
+        Some(raw) => serde_json::from_value(raw.clone()).map_err(|error| {
+            LoomError::config(format!(
+                "extension catalog model `{id}` has invalid `source`: {error}"
+            ))
+        })?,
+        None => CatalogSource::Extension,
+    };
     let context_window = obj
         .get("context_window")
         .and_then(serde_json::Value::as_u64)
@@ -88,6 +111,30 @@ pub fn parse_extension_catalog_model(
         })?,
         None => vec![Modality::Text],
     };
+    let reasoning_levels: Vec<String> = match obj.get("reasoning_levels") {
+        Some(raw) => serde_json::from_value(raw.clone()).map_err(|error| {
+            LoomError::config(format!(
+                "extension catalog model `{id}` has invalid `reasoning_levels`: {error}"
+            ))
+        })?,
+        None => Vec::new(),
+    };
+    let explicit_caching_mode: Option<PromptCachingMode> = match obj.get("prompt_caching_mode") {
+        Some(raw) => Some(serde_json::from_value(raw.clone()).map_err(|error| {
+            LoomError::config(format!(
+                "extension catalog model `{id}` has invalid `prompt_caching_mode`: {error}"
+            ))
+        })?),
+        None => None,
+    };
+    let bool_caching = obj
+        .get("prompt_caching")
+        .and_then(serde_json::Value::as_bool);
+    let (prompt_caching, prompt_caching_mode) = match (explicit_caching_mode, bool_caching) {
+        (Some(mode), _) => (mode != PromptCachingMode::None, mode),
+        (None, Some(true)) => (true, PromptCachingMode::Implicit),
+        (None, Some(false)) | (None, None) => (false, PromptCachingMode::None),
+    };
     let structured_output = match obj.get("structured_output") {
         Some(raw) => serde_json::from_value(raw.clone()).map_err(|error| {
             LoomError::config(format!(
@@ -119,15 +166,16 @@ pub fn parse_extension_catalog_model(
         reasoning: obj
             .get("reasoning")
             .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        prompt_caching: obj
-            .get("prompt_caching")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(!reasoning_levels.is_empty()),
+        reasoning_levels,
+        prompt_caching,
+        prompt_caching_mode,
         structured_output,
         pricing,
     };
-    let mut info = ModelInfo::new(id, provider, capabilities);
+    let mut info = ModelInfo::new(id, provider, capabilities)
+        .with_aliases(aliases)
+        .with_source(source);
     if let Some(api) = api {
         info = info.with_api(api);
     }

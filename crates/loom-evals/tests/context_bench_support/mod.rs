@@ -123,6 +123,7 @@ pub fn bench_config() -> RuntimeConfig {
                 max_output_tokens: Some(4_096),
                 ..ProviderModelConfig::default()
             }],
+            ..Default::default()
         },
     );
     config

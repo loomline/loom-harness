@@ -336,6 +336,7 @@ fn resolve_subagent_model_rejects_mismatched_wire_api_on_pinned_provider() {
                 prompt_caching: false,
                 structured_output: loom_providers::StructuredOutputSupport::Tool,
                 pricing: None,
+                ..Default::default()
             },
         )
         .with_api(loom_providers::WireApi::OpenAiChat),

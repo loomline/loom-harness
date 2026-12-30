@@ -32,11 +32,16 @@ loom-protocol = { path = "../loom-protocol" }
 loom-providers = { path = "../loom-providers" }
 loom-resources = { path = "../loom-resources" }
 loom-session = { path = "../loom-session" }
+loom-structured = { path = "../loom-structured" }
 loom-subagent = { path = "../loom-subagent" }
 loom-tasks = { path = "../loom-tasks" }
 loom-tools = { path = "../loom-tools" }
+schemars.workspace = true
+serde.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+toml.workspace = true
+wiremock.workspace = true
 
 [[test]]
 name = "collab_and_services"

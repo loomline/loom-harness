@@ -213,6 +213,7 @@ fn test_catalog() -> ModelCatalog {
             prompt_caching: false,
             structured_output: Default::default(),
             pricing: None,
+            ..Default::default()
         },
     ));
     catalog

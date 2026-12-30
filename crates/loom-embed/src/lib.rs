@@ -62,8 +62,11 @@ pub use loom_ext_host::CompositeExtensionHost;
 pub use loom_mcp::OAuthTokenStore;
 pub use loom_protocol::{ModelSummary, WorkspaceInfo};
 pub use loom_providers::{
-    ApiKeyStore, EnvApiKeyStore, MemoryApiKeyStore, ModelCapabilities, ModelCatalog, ModelInfo,
-    ProviderAuthSpec, ProviderConfig, ProviderFactory, ProviderSpec, WireAdapter, WireApi,
+    ApiKeyStore, AuthProvider, CREDENTIAL_REFRESH_MIDDLEWARE_NAME, CatalogCacheState,
+    CatalogRefreshOutcome, CatalogSource, CredentialRefreshMiddleware, CredentialStore,
+    EnvApiKeyStore, MemoryApiKeyStore, MemoryCredentialStore, ModelCapabilities, ModelCatalog,
+    ModelInfo, ModelRef, PromptCachingMode, ProviderAuthSpec, ProviderConfig, ProviderFactory,
+    ProviderSpec, TokenEstimate, TransportConfig, WireAdapter, WireApi,
 };
 pub use loom_resources::{
     BoundedSkillLoadCache, BundleManifestOptions, DEFAULT_MAX_SKILL_FILE_BYTES,
@@ -83,28 +86,30 @@ pub use loom_resources::{
 pub use loom_runtime::PackageValidator;
 pub use loom_runtime::SessionEventSink;
 pub use loom_runtime::session::ShutdownHook;
+pub use loom_runtime::{
+    AnthropicTokenCounter, AsyncShutdownHook, CatalogModelResolver, Clock, CommandContext,
+    CommandExecution, CommandExecutionOutcome, CommandHandler, CommandRegistry, CommandSpec,
+    DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT, DiagnosticSnapshot, HeuristicTokenCounter,
+    HostUiDescriptorsProvider, InMemoryObservabilitySink, JsonlObservabilitySink,
+    LiveModelRewriteState, ModelResolveRequest, ModelResolver, ModelRewritePolicy,
+    PermissionOverlay, PermissionOverlayChain, PermissionOverlayFn, ProviderAuthConfig,
+    ProviderBuildRequest, ProviderTimeoutConfig, ResolvedCommandCatalog, ResourceReloadPolicy,
+    ResourceReloadReport, RuntimeCommandHandler, RuntimeConfig, RuntimeHooks,
+    RuntimeModelRewriteContext, RuntimeSession, SessionAttachContext, SessionContribution,
+    SessionContributor, SessionEventSink as EventSink, SessionOptions, SessionPaths,
+    SessionServices, SkillsRuntimeConfig, StatelessCommandAdapter, SystemClock, TokenCounter,
+    UserInputSlot, attach_session_contributors, attach_session_contributors_with_timeout,
+    build_catalog_with_base, build_skill_tool, build_skill_tool_from_handle,
+    cleanup_contributions_reverse, is_reserved_skill_prefix, merge_contributions_into_hooks,
+    options_api_key_store, resolve_model_rewrite_validator, runtime_model_rewrite_validator,
+    validate_providers_with_factory,
+};
 #[cfg(feature = "app-server")]
 pub use loom_runtime::{
     ApprovalRecorderWrapper, RuntimeSessionBackend, app_server_factory, app_server_factory_async,
     app_server_factory_async_with_approval_recorder, app_server_factory_async_with_default_model,
     app_server_factory_with_approval_recorder, app_server_factory_with_default_model,
     apply_approval_recorder_wrappers, model_list_summaries,
-};
-pub use loom_runtime::{
-    AsyncShutdownHook, Clock, CommandContext, CommandExecution, CommandExecutionOutcome,
-    CommandHandler, CommandRegistry, CommandSpec, DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT,
-    DiagnosticSnapshot, HostUiDescriptorsProvider, InMemoryObservabilitySink,
-    JsonlObservabilitySink, LiveModelRewriteState, ModelRewritePolicy, PermissionOverlay,
-    PermissionOverlayChain, PermissionOverlayFn, ProviderBuildRequest, ResolvedCommandCatalog,
-    ResourceReloadPolicy, ResourceReloadReport, RuntimeCommandHandler, RuntimeConfig, RuntimeHooks,
-    RuntimeModelRewriteContext, RuntimeSession, SessionAttachContext, SessionContribution,
-    SessionContributor, SessionEventSink as EventSink, SessionOptions, SessionPaths,
-    SessionServices, SkillsRuntimeConfig, StatelessCommandAdapter, SystemClock, UserInputSlot,
-    attach_session_contributors, attach_session_contributors_with_timeout, build_catalog_with_base,
-    build_skill_tool, build_skill_tool_from_handle, cleanup_contributions_reverse,
-    is_reserved_skill_prefix, merge_contributions_into_hooks, options_api_key_store,
-    resolve_model_rewrite_validator, runtime_model_rewrite_validator,
-    validate_providers_with_factory,
 };
 #[cfg(feature = "extensions")]
 pub use loom_runtime::{

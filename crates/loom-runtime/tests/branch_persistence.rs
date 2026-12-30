@@ -154,6 +154,7 @@ async fn resumed_non_main_branch_turn_persists_all_entries_on_same_branch() {
             prompt_caching: None,
             supports_tool_call: None,
             pricing: None,
+            ..Default::default()
         });
     let resolved = env.resolved(&config, "gpt-4o-mini");
     let options = env.options().with_session_store(file_store.clone());

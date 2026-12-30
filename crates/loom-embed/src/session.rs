@@ -100,6 +100,24 @@ impl EmbeddedSession {
         self.session.switch_model(model)
     }
 
+    pub async fn count_tokens(
+        &self,
+        request: &loom_core::ModelRequest,
+    ) -> Result<loom_providers::TokenEstimate, LoomError> {
+        self.session.count_tokens(request).await
+    }
+
+    pub async fn refresh_model_catalog(
+        &mut self,
+        url: &str,
+    ) -> Result<loom_providers::CatalogRefreshOutcome, LoomError> {
+        self.session.refresh_model_catalog(url).await
+    }
+
+    pub fn catalog_cache_state(&self) -> &loom_providers::CatalogCacheState {
+        self.session.catalog_cache_state()
+    }
+
     pub fn services(&self) -> &SessionServices {
         self.session.services()
     }

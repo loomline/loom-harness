@@ -304,6 +304,7 @@ fn conservative_virtual_model_info_computes_safe_minimums_and_capability_interse
             prompt_caching: true,
             structured_output: StructuredOutputSupport::Native,
             pricing: None,
+            ..Default::default()
         },
     );
     let small = ModelInfo::new(
@@ -319,6 +320,7 @@ fn conservative_virtual_model_info_computes_safe_minimums_and_capability_interse
             prompt_caching: false,
             structured_output: StructuredOutputSupport::Tool,
             pricing: None,
+            ..Default::default()
         },
     );
 

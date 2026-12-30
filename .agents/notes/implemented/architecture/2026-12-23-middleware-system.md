@@ -57,7 +57,7 @@ selection, response-only interceptors with ad-hoc composition, fail-open
 defaults, truthiness decision protocols, and transforms leaking into durable
 state or traces.
 
-This note complements [System Optimization Roadmap](../../proposed/architecture/2026-12-23-system-optimization-roadmap.md)
+This note complements [System Optimization Roadmap](2026-12-23-system-optimization-roadmap.md)
 (authoritative conflict resolutions `C1`, `C3`, `C5`, `C8`, `C11`),
 [Unified Hooks Architecture](2026-12-23-hooks-system.md)
 (which keeps `Around` as the middleware onion and owns flat dispatch

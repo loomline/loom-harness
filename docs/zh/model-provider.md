@@ -2,11 +2,11 @@
 
 [English](../model-provider.md) | 中文
 
-> 配套设计记录：[2026-12-23-model-provider-layer.md](../../.agents/notes/proposed/architecture/2026-12-23-model-provider-layer.md)
+> 配套设计记录：[2026-12-23-model-provider-layer.md](../../.agents/notes/implemented/architecture/2026-12-23-model-provider-layer.md)
 >
 > 横切规划：[系统优化计划](system-optimization-plan.md)
 >
-> 状态：拟议架构。本文定义模型与提供方层的目标契约，不代表这些 API 已经落地。本文建立在[上下文工程](context-engineering.md)、[执行上下文](execution-context.md)、[中间件](middleware.md)、[钩子](hooks.md)、[工具、技能与 MCP](tools-skills-mcp.md)与[子代理](subagent.md)之上，并保留历史设计记录中已经确定的决策。
+> 状态：已实现架构。本文定义模型与提供方层的契约。本文建立在[上下文工程](context-engineering.md)、[执行上下文](execution-context.md)、[中间件](middleware.md)、[钩子](hooks.md)、[工具、技能与 MCP](tools-skills-mcp.md)与[子代理](subagent.md)之上，并保留历史设计记录中已经确定的决策。
 
 模型与提供方层是 harness 循环与各模型厂商之间的接缝。它负责把与厂商无关的 `ModelRequest` 转成提供方期望的精确报文，把提供方的流还原为按 block 索引的 `ModelEvent` 和一个终态 `Message`，并描述每个模型具备哪些能力。循环、压缩、结构化输出、子代理以及各宿主都依赖这条接缝，而不需要知道对面是哪家厂商。
 

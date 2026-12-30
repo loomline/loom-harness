@@ -68,6 +68,7 @@ pub(crate) fn hardening_config() -> RuntimeConfig {
                     ..ProviderModelConfig::default()
                 },
             ],
+            ..Default::default()
         },
     );
     config.providers.insert(
@@ -101,6 +102,7 @@ pub(crate) fn hardening_config() -> RuntimeConfig {
                     ..ProviderModelConfig::default()
                 },
             ],
+            ..Default::default()
         },
     );
     config

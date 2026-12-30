@@ -154,7 +154,9 @@ async fn secondary_host_uses_bm25_tool_search_lazy_loader_and_persisted_activati
                 prompt_caching: None,
                 supports_tool_call: None,
                 pricing: None,
+                ..Default::default()
             }],
+            ..Default::default()
         },
     );
     config.model = Some("m1".to_string());

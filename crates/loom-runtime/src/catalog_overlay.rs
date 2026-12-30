@@ -307,6 +307,11 @@ fn apply_capability_overrides(capabilities: &mut ModelCapabilities, item: &Model
     }
     if let Some(prompt_caching) = item.prompt_caching {
         capabilities.prompt_caching = prompt_caching;
+        if !prompt_caching {
+            capabilities.prompt_caching_mode = loom_providers::PromptCachingMode::None;
+        } else if capabilities.prompt_caching_mode == loom_providers::PromptCachingMode::None {
+            capabilities.prompt_caching_mode = loom_providers::PromptCachingMode::Implicit;
+        }
     }
     if let Some(pricing) = &item.pricing {
         capabilities.pricing = Some(pricing.clone());

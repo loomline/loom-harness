@@ -1982,13 +1982,18 @@ dependencies = [
  "loom-resources",
  "loom-runtime",
  "loom-session",
+ "loom-structured",
  "loom-subagent",
  "loom-tasks",
  "loom-testing",
  "loom-tools",
+ "schemars",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
+ "wiremock",
 ]
 
 [[package]]

@@ -125,6 +125,65 @@ pub enum StructuredOutputSupport {
     None,
 }
 
+/// Prompt-caching mechanism supported by a model/protocol pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCachingMode {
+    /// No prompt caching support.
+    #[default]
+    None,
+    /// Automatic prefix caching (e.g. OpenAI `prompt_cache_key`).
+    Implicit,
+    /// Explicit cache breakpoint markers on prompt blocks (e.g. Anthropic `cache_control`).
+    ExplicitBreakpoints,
+}
+
+/// Provider-qualified model reference (`provider` + `model` id or alias).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ModelRef {
+    pub provider: String,
+    pub model: String,
+}
+
+impl ModelRef {
+    pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            model: model.into(),
+        }
+    }
+
+    /// Parse a `provider/model` string into a [`ModelRef`]. Returns `None` when
+    /// the delimiter is missing or either side is blank.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let (provider, model) = raw.trim().split_once('/')?;
+        let provider = provider.trim();
+        let model = model.trim();
+        (!provider.is_empty() && !model.is_empty()).then(|| Self {
+            provider: provider.to_string(),
+            model: model.to_string(),
+        })
+    }
+}
+
+impl fmt::Display for ModelRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{}", self.provider, self.model)
+    }
+}
+
+/// Provenance tracking which layer introduced or last replaced a catalog entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogSource {
+    #[default]
+    Builtin,
+    Config,
+    Extension,
+    Remote,
+    Custom(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Modality {
@@ -258,8 +317,12 @@ pub struct ModelCapabilities {
     pub tool_call: bool,
     #[serde(default)]
     pub reasoning: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<String>,
     #[serde(default)]
     pub prompt_caching: bool,
+    #[serde(default)]
+    pub prompt_caching_mode: PromptCachingMode,
     #[serde(default)]
     pub structured_output: StructuredOutputSupport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,6 +339,40 @@ impl ModelCapabilities {
             .as_ref()
             .map(|pricing| pricing.estimate_cost(usage))
     }
+
+    /// Set `prompt_caching_mode` while keeping the `prompt_caching` boolean coherent.
+    pub fn with_prompt_caching_mode(mut self, mode: PromptCachingMode) -> Self {
+        self.prompt_caching_mode = mode;
+        self.prompt_caching = mode != PromptCachingMode::None;
+        self
+    }
+
+    /// Effective caching mode, falling back to `Implicit` when a caller set
+    /// only the boolean `prompt_caching: true`.
+    pub fn effective_prompt_caching_mode(&self) -> PromptCachingMode {
+        if self.prompt_caching_mode != PromptCachingMode::None {
+            self.prompt_caching_mode
+        } else if self.prompt_caching {
+            PromptCachingMode::Implicit
+        } else {
+            PromptCachingMode::None
+        }
+    }
+
+    /// Whether prompt caching is supported via either the boolean or mode field.
+    pub fn supports_prompt_caching(&self) -> bool {
+        self.prompt_caching || self.prompt_caching_mode != PromptCachingMode::None
+    }
+
+    /// Set supported reasoning effort levels (e.g. `["low", "medium", "high"]`).
+    pub fn with_reasoning_levels<I, S>(mut self, levels: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.reasoning_levels = levels.into_iter().map(Into::into).collect();
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -284,6 +381,10 @@ pub struct ModelInfo {
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<WireApi>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub source: CatalogSource,
     pub declared: ModelCapabilities,
     pub effective: ModelCapabilities,
 }
@@ -298,6 +399,8 @@ impl ModelInfo {
             id: id.into(),
             provider: provider.into(),
             api: None,
+            aliases: Vec::new(),
+            source: CatalogSource::Builtin,
             declared: capabilities.clone(),
             effective: capabilities,
         }
@@ -307,6 +410,39 @@ impl ModelInfo {
     pub fn with_api(mut self, api: WireApi) -> Self {
         self.api = Some(api);
         self
+    }
+
+    /// Attach lookup aliases (deduplicated, trimmed, non-empty).
+    pub fn with_aliases<I, S>(mut self, aliases: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut out = Vec::new();
+        for alias in aliases {
+            let trimmed = alias.into().trim().to_string();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        self.aliases = out;
+        self
+    }
+
+    /// Record the provenance layer that supplied this catalog entry.
+    pub fn with_source(mut self, source: CatalogSource) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// Provider-qualified reference to this model's canonical id.
+    pub fn model_ref(&self) -> ModelRef {
+        ModelRef::new(self.provider.as_str(), self.id.as_str())
+    }
+
+    /// Whether `query` matches one of this model's declared aliases.
+    pub fn has_alias(&self, query: &str) -> bool {
+        self.aliases.iter().any(|alias| alias == query)
     }
 
     /// Effective wire protocol: explicit `api` when set, otherwise inferred
@@ -401,34 +537,55 @@ impl ModelCatalog {
         Self { models: Vec::new() }
     }
 
+    /// Lookup a model by canonical id, falling back to declared aliases.
     pub fn get(&self, id: &str) -> Option<&ModelInfo> {
-        self.models.iter().find(|model| model.id == id)
+        self.models
+            .iter()
+            .find(|model| model.id == id)
+            .or_else(|| self.models.iter().find(|model| model.has_alias(id)))
     }
 
-    /// Lookup a model matching both provider name and model id.
+    /// Lookup a model matching both provider name and model id (or alias).
     pub fn get_for_provider(&self, provider: &str, id: &str) -> Option<&ModelInfo> {
         self.models
             .iter()
             .find(|model| model.provider == provider && model.id == id)
+            .or_else(|| {
+                self.models
+                    .iter()
+                    .find(|model| model.provider == provider && model.has_alias(id))
+            })
     }
 
-    /// Lookup a model by composite key `(api, provider, model_id)`. When
-    /// `provider` is `None`, matches the first entry with the given `api` and
-    /// `model_id`.
+    /// Resolve a provider-qualified [`ModelRef`] (matching exact id or alias).
+    pub fn resolve_ref(&self, model_ref: &ModelRef) -> Option<&ModelInfo> {
+        self.get_for_provider(&model_ref.provider, &model_ref.model)
+    }
+
+    /// Lookup a model by composite key `(api, provider, model_id)`. Exact ids
+    /// take precedence over aliases. When `provider` is `None`, matches the
+    /// first entry with the given `api` and `model_id`.
     pub fn get_by_key(
         &self,
         api: &WireApi,
         provider: Option<&str>,
         id: &str,
     ) -> Option<&ModelInfo> {
-        self.models.iter().find(|model| {
-            model.id == id
-                && model.effective_api() == *api
+        let matches_scope = |model: &&ModelInfo| {
+            model.effective_api() == *api
                 && match provider {
                     Some(provider) => model.provider == provider,
                     None => true,
                 }
-        })
+        };
+        self.models
+            .iter()
+            .find(|model| matches_scope(model) && model.id == id)
+            .or_else(|| {
+                self.models
+                    .iter()
+                    .find(|model| matches_scope(model) && model.has_alias(id))
+            })
     }
 
     /// Lookup a model matching the most specific composite constraints
@@ -694,18 +851,31 @@ impl ModelCatalog {
             .text()
             .await
             .map_err(|error| crate::errors::classify_stream_read_error("catalog", &error))?;
-        let document: CatalogDocument = serde_json::from_str(&body).map_err(|error| {
+        let mut document: CatalogDocument = serde_json::from_str(&body).map_err(|error| {
             LoomError::new(
                 ErrorKind::InvalidRequest,
                 format!("catalog document is not valid JSON: {error}"),
             )
             .with_phase(ErrorPhase::Setup)
         })?;
+        for info in &mut document.models {
+            info.source = CatalogSource::Remote;
+        }
         let stats = self.try_merge_document(&document)?;
         cache_state.etag = etag;
         cache_state.last_modified = last_modified;
         cache_state.fetched_at_ms = Some(now_ms());
         Ok(CatalogRefreshOutcome::Updated(stats))
+    }
+
+    /// Fetch and merge a remote catalog document using a default HTTP client.
+    pub async fn refresh_from_url_default(
+        &mut self,
+        url: &str,
+        cache_state: &mut CatalogCacheState,
+    ) -> Result<CatalogRefreshOutcome, LoomError> {
+        let client = reqwest::Client::new();
+        self.refresh_from_url(url, &client, cache_state).await
     }
 }
 

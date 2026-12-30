@@ -13,13 +13,13 @@ use loom_core::{
     ProviderHeaderContext,
 };
 use loom_providers::{
-    ApiKeyStore, CacheRetention, EnvApiKeyStore, OpenAiChatCompat, ProviderAuthSpec,
-    ProviderConfig, ProviderFactory, ProviderRequestContext, ProviderResponseObserver,
-    ProviderSpec, RequestHeaderHook, WireApi,
+    ApiKeyStore, AuthProvider, CacheRetention, CredentialStore, EnvApiKeyStore, OAuthConfig,
+    OpenAiChatCompat, ProviderAuth, ProviderAuthSpec, ProviderConfig, ProviderFactory,
+    ProviderRequestContext, ProviderResponseObserver, ProviderSpec, RequestHeaderHook, WireApi,
 };
 
 use crate::catalog::ResolvedModel;
-use crate::config::RuntimeConfig;
+use crate::config::{ProviderAuthConfig, RuntimeConfig};
 
 static ENV_KEYS: EnvApiKeyStore = EnvApiKeyStore;
 
@@ -79,18 +79,24 @@ pub fn is_missing_credentials_error(error: &LoomError) -> bool {
         || (error.kind == ErrorKind::Config && error.message.contains("is not set or is empty"))
 }
 
+/// Constructed provider paired with its optional [`AuthProvider`] handle so
+/// runtime sessions can wire `CredentialRefreshMiddleware` on the same refresh
+/// state.
+pub type ProviderWithAuth = (Arc<dyn ModelProvider>, Option<Arc<dyn AuthProvider>>);
+
 /// Like [`build_provider`], but falls back to [`UnconfiguredProvider`] when
 /// `allow_unconfigured` is `true` and construction fails due to missing
-/// credentials.
-pub(crate) fn build_or_unconfigured_provider(
+/// credentials. Returns the constructed [`AuthProvider`] alongside the
+/// provider so runtime sessions can attach `CredentialRefreshMiddleware`.
+pub(crate) fn build_or_unconfigured_provider_with_auth(
     config: &RuntimeConfig,
     resolved: &ResolvedModel,
     request: ProviderBuildRequest<'_>,
     allow_unconfigured: bool,
     custom_message: Option<&str>,
-) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    match build_provider(config, resolved, request) {
-        Ok(provider) => Ok(provider),
+) -> Result<ProviderWithAuth, LoomError> {
+    match build_provider_with_auth(config, resolved, request) {
+        Ok(pair) => Ok(pair),
         Err(error) if allow_unconfigured && is_missing_credentials_error(&error) => {
             let message = custom_message.map(str::to_string).unwrap_or_else(|| {
                 format!(
@@ -98,7 +104,7 @@ pub(crate) fn build_or_unconfigured_provider(
                     error.message
                 )
             });
-            Ok(Arc::new(UnconfiguredProvider::new(message)))
+            Ok((Arc::new(UnconfiguredProvider::new(message)), None))
         }
         Err(error) => Err(error),
     }
@@ -170,6 +176,8 @@ pub struct ProviderBuildRequest<'a> {
     compat: Option<OpenAiChatCompat>,
     /// Optional provider factory overriding [`ProviderFactory::builtin`].
     factory: Option<Arc<ProviderFactory>>,
+    /// Optional OAuth token store used when `[providers.<name>.auth]` selects OAuth.
+    oauth_store: Option<Arc<dyn CredentialStore>>,
     /// Optional fail-open HTTP response observers attached to built providers.
     response_observers: Vec<Arc<dyn ProviderResponseObserver>>,
 }
@@ -185,6 +193,7 @@ impl<'a> ProviderBuildRequest<'a> {
             base_url_env_key: None,
             compat: None,
             factory: None,
+            oauth_store: None,
             response_observers: Vec::new(),
         }
     }
@@ -199,6 +208,7 @@ impl<'a> ProviderBuildRequest<'a> {
             base_url_env_key: None,
             compat: None,
             factory: None,
+            oauth_store: None,
             response_observers: Vec::new(),
         }
     }
@@ -213,6 +223,7 @@ impl<'a> ProviderBuildRequest<'a> {
             base_url_env_key: None,
             compat: None,
             factory: None,
+            oauth_store: None,
             response_observers: Vec::new(),
         }
     }
@@ -227,6 +238,7 @@ impl<'a> ProviderBuildRequest<'a> {
             base_url_env_key: None,
             compat: None,
             factory: None,
+            oauth_store: None,
             response_observers: Vec::new(),
         }
     }
@@ -264,6 +276,20 @@ impl<'a> ProviderBuildRequest<'a> {
     pub fn with_factory_opt(mut self, factory: Option<Arc<ProviderFactory>>) -> Self {
         self.factory = factory;
         self
+    }
+
+    pub fn with_oauth_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
+        self.oauth_store = Some(store);
+        self
+    }
+
+    pub fn with_oauth_store_opt(mut self, store: Option<Arc<dyn CredentialStore>>) -> Self {
+        self.oauth_store = store;
+        self
+    }
+
+    pub fn oauth_store(&self) -> Option<&Arc<dyn CredentialStore>> {
+        self.oauth_store.as_ref()
     }
 
     pub fn with_response_observer(mut self, observer: Arc<dyn ProviderResponseObserver>) -> Self {
@@ -374,14 +400,26 @@ pub fn effective_prompt_cache(config: &RuntimeConfig, resolved: &ResolvedModel) 
 }
 
 /// Build a provider through [`ProviderFactory`] using config-defined provider
-/// settings (base URL, API key reference, prompt caching, compat) when one
-/// matches the resolved provider. Without a matching provider entry, the
-/// resolved model's wire API or provider name selects the registered adapter.
+/// settings (base URL, API key / OAuth auth, static headers, timeouts, prompt
+/// caching, compat) when one matches the resolved provider. Without a matching
+/// provider entry, the resolved model's wire API or provider name selects the
+/// registered adapter.
 pub fn build_provider(
     config: &RuntimeConfig,
     resolved: &ResolvedModel,
     request: ProviderBuildRequest<'_>,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
+    build_provider_with_auth(config, resolved, request).map(|(provider, _)| provider)
+}
+
+/// Like [`build_provider`], additionally returning the resolved
+/// [`AuthProvider`] handle so runtime sessions can wire
+/// `CredentialRefreshMiddleware` on the same credential/refresh state.
+pub fn build_provider_with_auth(
+    config: &RuntimeConfig,
+    resolved: &ResolvedModel,
+    request: ProviderBuildRequest<'_>,
+) -> Result<ProviderWithAuth, LoomError> {
     let factory = request
         .factory
         .clone()
@@ -390,6 +428,9 @@ pub fn build_provider(
     let header_hook = request.header_hook.clone();
     let effective_cache_retention = effective_cache_retention(config, resolved);
     let model_caps = resolved.info.effective_capabilities().clone();
+    let mut static_headers: Vec<(String, String)> = Vec::new();
+    let mut transport_cfg = loom_providers::TransportConfig::default();
+    let mut refresh_auth: Option<Arc<dyn AuthProvider>> = None;
 
     let (api, base_url, auth, compat_override) = if let Some(settings) =
         config.providers.get(&resolved.provider)
@@ -431,18 +472,102 @@ pub fn build_provider(
             .unwrap_or("");
         let explicit_compat = settings.resolve_explicit_compat(&resolved.provider, flavor_base)?;
         let compat_override = request.compat.or(explicit_compat);
-        let key_env = settings
-            .api_key_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .or_else(|| adapter.default_api_key_env());
-        let auth = match key_env {
-            Some(key_env) => Some(ProviderAuthSpec::api_key(key_value(
-                &request.keys,
-                key_env,
-            )?)),
-            None => None,
+        static_headers = settings
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Some(timeouts) = &settings.timeouts {
+            transport_cfg = timeouts.to_transport_config();
+        }
+        let auth = match &settings.auth {
+            Some(ProviderAuthConfig::Oauth {
+                token_url,
+                client_id,
+                client_secret_env,
+                scopes,
+                key,
+                account,
+            }) => {
+                if token_url.trim().is_empty() || client_id.trim().is_empty() {
+                    return Err(LoomError::config(format!(
+                        "provider `{}` oauth auth requires non-empty `token_url` and `client_id`",
+                        resolved.provider
+                    )));
+                }
+                let store = request.oauth_store.clone().ok_or_else(|| {
+                    LoomError::new(
+                        ErrorKind::Auth,
+                        format!(
+                            "provider `{}` configures OAuth authentication, but no provider OAuth token store is installed",
+                            resolved.provider
+                        ),
+                    )
+                    .with_retryable(false)
+                    .with_phase(ErrorPhase::Setup)
+                })?;
+                let mut oauth_cfg = OAuthConfig::new(token_url.trim(), client_id.trim());
+                if let Some(secret_env) = client_secret_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    oauth_cfg = oauth_cfg.with_client_secret(key_value(&request.keys, secret_env)?);
+                }
+                if let Some(scopes) = scopes {
+                    oauth_cfg = oauth_cfg.with_scopes(scopes.iter().cloned());
+                }
+                if let Some(store_key) = key
+                    .as_deref()
+                    .or(account.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    oauth_cfg = oauth_cfg.with_key(store_key);
+                }
+                let refresh_client = transport_cfg.build_client()?;
+                let provider_auth = Arc::new(
+                    ProviderAuth::oauth(oauth_cfg, store).with_refresh_client(refresh_client),
+                );
+                refresh_auth = Some(Arc::clone(&provider_auth) as Arc<dyn AuthProvider>);
+                Some(ProviderAuthSpec::custom(provider_auth))
+            }
+            Some(ProviderAuthConfig::ApiKey { api_key_env }) => {
+                let key_env = api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| {
+                        settings
+                            .api_key_env
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                    })
+                    .or_else(|| adapter.default_api_key_env());
+                match key_env {
+                    Some(key_env) => Some(ProviderAuthSpec::api_key(key_value(
+                        &request.keys,
+                        key_env,
+                    )?)),
+                    None => None,
+                }
+            }
+            None => {
+                let key_env = settings
+                    .api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| adapter.default_api_key_env());
+                match key_env {
+                    Some(key_env) => Some(ProviderAuthSpec::api_key(key_value(
+                        &request.keys,
+                        key_env,
+                    )?)),
+                    None => None,
+                }
+            }
         };
         (api, base_url, auth, compat_override)
     } else {
@@ -480,7 +605,12 @@ pub fn build_provider(
     if let Some(compat) = compat_override {
         provider_config = provider_config.with_openai_chat_compat(&compat);
     }
-    let mut spec = ProviderSpec::new(provider_config).with_capabilities(model_caps);
+    let mut spec = ProviderSpec::new(provider_config)
+        .with_capabilities(model_caps)
+        .with_transport_config(transport_cfg);
+    if !static_headers.is_empty() {
+        spec = spec.with_headers(static_headers);
+    }
     if let Some(auth) = auth {
         spec = spec.with_auth(auth);
     }
@@ -490,5 +620,6 @@ pub fn build_provider(
     if !request.response_observers.is_empty() {
         spec = spec.with_response_observers(request.response_observers.iter().cloned());
     }
-    factory.build(&spec)
+    let provider = factory.build(&spec)?;
+    Ok((provider, refresh_auth))
 }

@@ -66,6 +66,7 @@ fn multi_model_config() -> RuntimeConfig {
                     ..ProviderModelConfig::default()
                 },
             ],
+            ..Default::default()
         },
     );
     config.providers.insert(
@@ -87,6 +88,7 @@ fn multi_model_config() -> RuntimeConfig {
                 supports_tool_call: Some(true),
                 ..ProviderModelConfig::default()
             }],
+            ..Default::default()
         },
     );
     config

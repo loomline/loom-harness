@@ -261,6 +261,7 @@ fn physical_model_info(id: &str, provider: &str, window: usize, max_out: usize) 
             prompt_caching: false,
             structured_output: StructuredOutputSupport::Tool,
             pricing: None,
+            ..Default::default()
         },
     )
 }
@@ -284,6 +285,7 @@ fn router_config(default_model: &str) -> RuntimeConfig {
                 max_output_tokens: Some(2_000),
                 ..ProviderModelConfig::default()
             }],
+            ..Default::default()
         },
     );
     config

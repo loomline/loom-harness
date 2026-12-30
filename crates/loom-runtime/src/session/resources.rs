@@ -403,21 +403,13 @@ mod tests {
                 kind: "anthropic".to_string(),
                 base_url: Some("http://localhost:1".to_string()),
                 api_key_env: Some("TEST_KEY".to_string()),
-                prompt_cache: None,
-                cache_retention: None,
-                api: None,
-                request_flavor: None,
-                compat: None,
                 models: vec![ProviderModelConfig {
                     id: "test-model".to_string(),
                     context_window: Some(32_000),
                     max_output_tokens: Some(4_000),
-                    supports_images: None,
-                    reasoning: None,
-                    prompt_caching: None,
-                    supports_tool_call: None,
-                    pricing: None,
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
         );
         let catalog = try_build_catalog_with_base(&config, ModelCatalog::builtin()).unwrap();

@@ -21,6 +21,7 @@ pub mod tokens;
 mod errors;
 mod params;
 mod provider_core;
+mod refresh_middleware;
 mod shared;
 pub(crate) mod transport;
 
@@ -37,9 +38,10 @@ pub use auth::{
 };
 pub use catalog::{
     CatalogCacheState, CatalogDocument, CatalogKey, CatalogMergeStats, CatalogRefreshOutcome,
-    Modality, ModelCapabilities, ModelCatalog, ModelCatalogOverlay, ModelInfo, ModelOverride,
-    ModelPricing, ProviderId, StructuredOutputSupport, VirtualModelDefinition, WireApi,
-    media_kind_to_modality, validate_model_capabilities, validate_request_capabilities,
+    CatalogSource, Modality, ModelCapabilities, ModelCatalog, ModelCatalogOverlay, ModelInfo,
+    ModelOverride, ModelPricing, ModelRef, PromptCachingMode, ProviderId, StructuredOutputSupport,
+    VirtualModelDefinition, WireApi, media_kind_to_modality, validate_model_capabilities,
+    validate_request_capabilities,
 };
 pub use discovery::{
     DEFAULT_MODEL_DISCOVERY_TIMEOUT, DiscoveredModel, ModelDiscoveryConfig, discover_models,
@@ -65,6 +67,7 @@ pub use openai::responses::{
     build_openai_responses_request_with_capabilities, build_openai_responses_request_with_options,
     build_openai_responses_request_with_options_and_developer,
 };
+pub use refresh_middleware::{CREDENTIAL_REFRESH_MIDDLEWARE_NAME, CredentialRefreshMiddleware};
 pub use retry_after::{
     MAX_HEADER_RETRY_DELAY, RateLimitHeaders, RetryHeaders, parse_go_duration, parse_http_date,
     parse_retry_after, parse_retry_after_ms, parse_rfc3339_timestamp, parse_unix_epoch_delay,
@@ -79,7 +82,7 @@ pub use selection::{
 };
 pub use spec::{
     CacheRetention, OPTION_CACHE_RETENTION, OPTION_COMPAT, OPTION_PROMPT_CACHE, ProviderAuthSpec,
-    ProviderConfig, ProviderSpec,
+    ProviderConfig, ProviderSpec, TransportConfig,
 };
 pub use sse::SseDecoder;
 pub use tokens::{

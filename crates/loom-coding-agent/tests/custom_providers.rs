@@ -457,6 +457,7 @@ impl WireAdapter for CustomWireAdapter {
                     prompt_caching: false,
                     structured_output: Default::default(),
                     pricing: None,
+                    ..Default::default()
                 },
             )
             .with_api(self.api()),

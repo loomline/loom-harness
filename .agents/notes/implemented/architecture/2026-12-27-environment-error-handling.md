@@ -96,4 +96,4 @@ Before this design shipped, `loom-harness` had partial error primitives (`ErrorK
 
 - [Context management and cache stability](./2026-12-29-context-management-and-cache-stability.md)
 - [Context engineering system](./2026-12-23-context-engineering-system.md)
-- [System Optimization Roadmap](../../proposed/architecture/2026-12-23-system-optimization-roadmap.md)
+- [System Optimization Roadmap](2026-12-23-system-optimization-roadmap.md)

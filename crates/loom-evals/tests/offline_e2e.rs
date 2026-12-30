@@ -115,6 +115,7 @@ fn catalog_for(model: &str) -> ModelCatalog {
             prompt_caching: true,
             structured_output: Default::default(),
             pricing: None,
+            ..Default::default()
         },
     ));
     catalog
@@ -693,6 +694,7 @@ async fn runtime_session_prompt_cache_key_and_breakpoints_hold_across_sticky_too
                 max_output_tokens: Some(4_096),
                 ..ProviderModelConfig::default()
             }],
+            ..Default::default()
         },
     );
 

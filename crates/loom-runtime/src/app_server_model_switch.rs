@@ -7,20 +7,18 @@ use loom_core::{LoomError, ModelProvider, PendingModelSwitch};
 use loom_providers::ModelCatalog;
 use loom_session::SessionStore;
 
-use crate::catalog::{
-    EnvKeys, ResolvedModel, resolve_switched_model_with_provider, resolved_thinking,
-    try_build_catalog_with_extensions,
-};
+use crate::catalog::{EnvKeys, ResolvedModel, try_build_catalog_with_extensions};
 use crate::config::RuntimeConfig;
 use crate::services::SessionServices;
 use crate::session::RuntimeHooks;
-use crate::session::build::select_provider;
+use crate::session::provider_ops::select_provider_with_auth;
 
 pub(crate) struct AppliedModelSwitch {
     pub(crate) config: RuntimeConfig,
     pub(crate) catalog: ModelCatalog,
     pub(crate) resolved: ResolvedModel,
     pub(crate) provider: Arc<dyn ModelProvider>,
+    pub(crate) provider_auth: Option<Arc<dyn loom_providers::AuthProvider>>,
 }
 
 pub(crate) type SharedAppliedSwitch = Arc<std::sync::Mutex<Option<AppliedModelSwitch>>>;
@@ -79,8 +77,8 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
                 api_key_store.get(key)
             }
         };
-        let mut new_resolved = resolve_switched_model_with_provider(
-            &mut new_config,
+        let resolve_req = crate::resolver::ModelResolveRequest::switch(
+            &new_config,
             &new_catalog,
             &env_keys,
             Some(&active_provider),
@@ -88,8 +86,10 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
             explicit_provider,
             true,
             &env,
-        )?;
-        new_resolved.params.thinking = resolved_thinking(&new_config)?;
+        );
+        let mut new_resolved = self.services.model_resolver().resolve(&resolve_req)?;
+        new_config.model = Some(new_resolved.model.clone());
+        new_config.provider = Some(new_resolved.provider.clone());
         crate::session::selection::apply_selection_hooks_sync(
             &live_hooks,
             &new_catalog,
@@ -106,9 +106,9 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
             validator.validate(&new_config, &new_catalog, &new_resolved)?;
         }
         let _ = new_config.validated_context_budget(&new_resolved.info)?;
-        let new_provider = match &self.provider_override {
-            Some(provider) => Arc::clone(provider),
-            None => select_provider(
+        let (new_provider, new_provider_auth) = match &self.provider_override {
+            Some(provider) => (Arc::clone(provider), self.services.provider_auth()),
+            None => select_provider_with_auth(
                 &self.services,
                 &new_config,
                 &new_resolved,
@@ -126,6 +126,7 @@ impl ModelSwitchHandle for SessionModelSwitchHandle {
             catalog: new_catalog,
             resolved: new_resolved,
             provider: Arc::clone(&new_provider),
+            provider_auth: new_provider_auth,
         };
         let store = Arc::clone(&self.store);
         let session_id_shared = Arc::clone(&self.session_id_shared);

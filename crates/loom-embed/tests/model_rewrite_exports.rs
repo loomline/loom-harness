@@ -68,6 +68,7 @@ fn embed_config() -> RuntimeConfig {
                     ..ProviderModelConfig::default()
                 },
             ],
+            ..Default::default()
         },
     );
     config

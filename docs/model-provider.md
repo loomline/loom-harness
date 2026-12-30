@@ -2,11 +2,11 @@
 
 English | [中文](zh/model-provider.md)
 
-> Companion design record: [2026-12-23-model-provider-layer.md](../.agents/notes/proposed/architecture/2026-12-23-model-provider-layer.md)
+> Companion design record: [2026-12-23-model-provider-layer.md](../.agents/notes/implemented/architecture/2026-12-23-model-provider-layer.md)
 >
 > Cross-cutting plan: [System Optimization Plan](system-optimization-plan.md)
 >
-> Status: proposed architecture. This document specifies target contracts for the model and provider layer, not APIs that already exist. It builds on [Context Engineering](context-engineering.md), [Execution Context](execution-context.md), [Middleware](middleware.md), [Hooks](hooks.md), [Tools, Skills, and MCP](tools-skills-mcp.md), and [Subagent](subagent.md), and preserves the decisions recorded in the history notes.
+> Status: implemented architecture. This document specifies contracts for the model and provider layer. It builds on [Context Engineering](context-engineering.md), [Execution Context](execution-context.md), [Middleware](middleware.md), [Hooks](hooks.md), [Tools, Skills, and MCP](tools-skills-mcp.md), and [Subagent](subagent.md), and preserves the decisions recorded in the history notes.
 
 The model and provider layer is the seam between the harness loop and every model vendor. Its job is to turn a provider-neutral `ModelRequest` into the exact wire payload a provider expects, turn the provider's stream back into block-indexed `ModelEvent`s and one terminal `Message`, and describe what each model can do. The harness loop, compaction, structured output, subagents, and hosts all depend on this seam without knowing which vendor is on the other side.
 

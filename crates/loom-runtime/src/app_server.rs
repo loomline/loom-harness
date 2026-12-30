@@ -96,14 +96,7 @@ fn model_list_summaries_impl(
         .iter()
         .map(|info| {
             let eff = &info.effective;
-            let reasoning_levels = if eff.reasoning {
-                vec!["low", "medium", "high"]
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let reasoning_levels = eff.reasoning_levels.clone();
             let structured_output = match eff.structured_output {
                 loom_providers::StructuredOutputSupport::Native => Some("native".to_string()),
                 loom_providers::StructuredOutputSupport::Tool => Some("tool".to_string()),
@@ -236,6 +229,8 @@ impl RuntimeSessionBackend {
             let prev_catalog = std::mem::replace(&mut self.session.catalog, state.catalog);
             let prev_resolved = std::mem::replace(&mut self.session.resolved, state.resolved);
             let prev_provider = std::mem::replace(&mut self.session.provider, state.provider);
+            let prev_provider_auth =
+                std::mem::replace(&mut self.session.provider_auth, state.provider_auth);
             if let Err(error) = self.session.rebuild_agent() {
                 tracing::warn!(
                     error = %error,
@@ -245,6 +240,7 @@ impl RuntimeSessionBackend {
                 self.session.catalog = prev_catalog;
                 self.session.resolved = prev_resolved;
                 self.session.provider = prev_provider;
+                self.session.provider_auth = prev_provider_auth;
                 self.session.sync_after_rebuild();
             } else if target_changed {
                 self.session.request_projector.clear_epoch_anchor();

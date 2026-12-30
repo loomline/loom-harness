@@ -110,8 +110,10 @@ pub fn custom_provider_config(provider: &str, kind: &str, models: &[&str]) -> Ru
                     prompt_caching: None,
                     supports_tool_call: None,
                     pricing: None,
+                    ..Default::default()
                 })
                 .collect(),
+            ..Default::default()
         },
     );
     config

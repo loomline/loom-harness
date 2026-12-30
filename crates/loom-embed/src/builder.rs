@@ -15,20 +15,20 @@ use loom_layout::WorkspaceLayout;
 #[cfg(feature = "mcp")]
 use loom_mcp::OAuthTokenStore;
 use loom_protocol::WorkspaceInfo;
-use loom_providers::{ApiKeyStore, ModelCatalog, ProviderFactory};
+use loom_providers::{ApiKeyStore, AuthProvider, CredentialStore, ModelCatalog, ProviderFactory};
 use loom_resources::{
     ResourceLoader, ResourceSet, SkillBodyReader, SkillIndexRenderer, SkillLoadCache,
 };
 #[cfg(feature = "packages")]
 use loom_runtime::PackageValidator;
 use loom_runtime::apply_persisted_model;
-use loom_runtime::catalog::{EnvKeys, resolve_model};
+use loom_runtime::catalog::EnvKeys;
 #[cfg(feature = "mcp")]
 use loom_runtime::{McpConfig, McpConnectPolicy, McpSettings};
 use loom_runtime::{
-    ResolvedModel, RuntimeConfig, RuntimeHooks, RuntimeSession, SessionEventSink, SessionOptions,
-    SessionPaths, SessionServices, SkillsRuntimeConfig, options_api_key_store,
-    try_build_catalog_with_base,
+    ModelResolveRequest, ModelResolver, ResolvedModel, RuntimeConfig, RuntimeHooks, RuntimeSession,
+    SessionEventSink, SessionOptions, SessionPaths, SessionServices, SkillsRuntimeConfig,
+    TokenCounter, options_api_key_store, try_build_catalog_with_base,
 };
 use loom_session::{SessionStore, Summarizer};
 
@@ -160,6 +160,10 @@ pub struct EmbeddingBuilder {
     pub(crate) blob_store: Option<Arc<dyn BlobStore>>,
     summarizer: Option<Arc<dyn Summarizer>>,
     api_key_store: Option<Arc<dyn ApiKeyStore>>,
+    provider_oauth_store: Option<Arc<dyn CredentialStore>>,
+    provider_auth: Option<Arc<dyn AuthProvider>>,
+    model_resolver: Option<Arc<dyn ModelResolver>>,
+    token_counter: Option<Arc<dyn TokenCounter>>,
     #[cfg(feature = "mcp")]
     mcp_oauth_store: Option<Arc<dyn OAuthTokenStore>>,
     #[cfg(feature = "mcp")]
@@ -237,6 +241,10 @@ impl EmbeddingBuilder {
             blob_store: None,
             summarizer: None,
             api_key_store: None,
+            provider_oauth_store: None,
+            provider_auth: None,
+            model_resolver: None,
+            token_counter: None,
             #[cfg(feature = "mcp")]
             mcp_oauth_store: None,
             #[cfg(feature = "mcp")]
@@ -383,6 +391,26 @@ impl EmbeddingBuilder {
 
     pub fn with_api_key_store(mut self, store: Arc<dyn ApiKeyStore>) -> Self {
         self.api_key_store = Some(store);
+        self
+    }
+
+    pub fn with_provider_oauth_store(mut self, store: Arc<dyn CredentialStore>) -> Self {
+        self.provider_oauth_store = Some(store);
+        self
+    }
+
+    pub fn with_provider_auth(mut self, auth: Arc<dyn AuthProvider>) -> Self {
+        self.provider_auth = Some(auth);
+        self
+    }
+
+    pub fn with_model_resolver(mut self, resolver: Arc<dyn ModelResolver>) -> Self {
+        self.model_resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_token_counter(mut self, counter: Arc<dyn TokenCounter>) -> Self {
+        self.token_counter = Some(counter);
         self
     }
 
@@ -840,6 +868,18 @@ impl EmbeddingBuilder {
         if let Some(store) = &self.api_key_store {
             options = options.with_api_key_store(store.clone());
         }
+        if let Some(store) = &self.provider_oauth_store {
+            options = options.with_provider_oauth_store(store.clone());
+        }
+        if let Some(auth) = &self.provider_auth {
+            options = options.with_provider_auth(auth.clone());
+        }
+        if let Some(resolver) = &self.model_resolver {
+            options = options.with_model_resolver(resolver.clone());
+        }
+        if let Some(counter) = &self.token_counter {
+            options = options.with_token_counter(counter.clone());
+        }
         #[cfg(feature = "mcp")]
         if let Some(store) = &self.mcp_oauth_store {
             options = options.with_mcp_oauth_store(store.clone());
@@ -1052,7 +1092,8 @@ impl EmbeddingBuilder {
                 env_store.get(key)
             }
         };
-        let resolved = resolve_model(&config, &catalog, &env_keys, "", &env)?;
+        let resolve_req = ModelResolveRequest::startup(&config, &catalog, &env_keys, "", &env);
+        let resolved = services.model_resolver().resolve(&resolve_req)?;
         config.model = Some(resolved.model.clone());
         config.provider = Some(resolved.provider.clone());
         Ok((paths, config, resolved, options, hooks))

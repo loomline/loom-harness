@@ -63,6 +63,7 @@ fn model_info_declared_and_effective_are_separate() {
             cache_write_per_million: Some(3.75),
             cache_write_1h_per_million: None,
         }),
+        ..Default::default()
     };
     let mut effective = declared.clone();
     effective.context_window = 100_000;
@@ -190,6 +191,7 @@ fn estimate_cost_arithmetic_includes_cache_tokens() {
         prompt_caching: true,
         structured_output: Default::default(),
         pricing: Some(pricing.clone()),
+        ..Default::default()
     };
     let via_caps = capabilities.estimate_cost(&usage).unwrap();
     assert!((via_caps - 10.935).abs() < 1e-9);
@@ -274,6 +276,7 @@ fn catalog_serde_round_trip() {
             cache_write_per_million: None,
             cache_write_1h_per_million: None,
         }),
+        ..Default::default()
     };
     let info = ModelInfo::new("gpt-4o", "openai", capabilities);
 

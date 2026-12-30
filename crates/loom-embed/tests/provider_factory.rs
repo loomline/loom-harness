@@ -24,6 +24,7 @@ fn text_caps() -> ModelCapabilities {
         prompt_caching: false,
         structured_output: StructuredOutputSupport::Tool,
         pricing: None,
+        ..Default::default()
     }
 }
 

@@ -135,6 +135,7 @@ pub fn host_config(model: &str, permission_mode: Option<&str>) -> RuntimeConfig 
                 max_output_tokens: Some(4_000),
                 ..ProviderModelConfig::default()
             }],
+            ..Default::default()
         },
     );
     config

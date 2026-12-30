@@ -42,6 +42,7 @@ fn provider_config(kind: &str) -> RuntimeConfig {
             request_flavor: None,
             compat: None,
             models: Vec::new(),
+            ..Default::default()
         },
     );
     config
@@ -143,6 +144,7 @@ fn custom_model_info(id: &str, provider: &str, api: WireApi) -> ModelInfo {
             prompt_caching: false,
             structured_output: StructuredOutputSupport::Tool,
             pricing: None,
+            ..Default::default()
         },
     )
     .with_api(api)
@@ -427,6 +429,7 @@ fn configured_openai_without_base_url_leaves_compat_for_lazy_openai_default() {
             request_flavor: None,
             compat: None,
             models: Vec::new(),
+            ..Default::default()
         },
     );
 
