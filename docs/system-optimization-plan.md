@@ -207,12 +207,12 @@ To keep Phases 0–6 tightly focused on the core microkernel foundation, the fol
 | :--- | :--- | :--- | :--- |
 | [Execution Context](execution-context.md) | Implemented | [2026-12-23-execution-context.md](../.agents/notes/proposed/architecture/2026-12-23-execution-context.md) | Phase 1, 2, 5, 6 |
 | [Session Persistence & Recovery](session-persistence.md) | Implemented | [2026-12-23-session-persistence.md](../.agents/notes/proposed/architecture/2026-12-23-session-persistence.md) | Phase 1, 3, 5, 6 |
-| [Context Engineering](context-engineering.md) | Implemented | [2026-12-23-context-engineering-system.md](../.agents/notes/proposed/architecture/2026-12-23-context-engineering-system.md) | Phase 1, 4A, 4B, 6 |
+| [Context Engineering](context-engineering.md) | Implemented | [2026-12-23-context-engineering-system.md](../.agents/notes/implemented/architecture/2026-12-23-context-engineering-system.md) | Phase 1, 4A, 4B, 6 |
 | [Hooks](hooks.md) | Implemented | [2026-12-23-hooks-system.md](../.agents/notes/proposed/architecture/2026-12-23-hooks-system.md) | Phase 2, 6 |
 | [Middleware](middleware.md) | Implemented | [2026-12-23-middleware-system.md](../.agents/notes/proposed/architecture/2026-12-23-middleware-system.md) | Phase 2, 6 |
 | [Extension System](extension-system.md) | Implemented (advanced package ecosystem & builtin migration deferred) | [2026-12-21-microkernel-extension-architecture-redesign.md](../.agents/notes/implemented/architecture/2026-12-21-microkernel-extension-architecture-redesign.md) | Phase 2, 4B, 5 |
 | [Approval & Permission](approval.md) | Implemented (`AutoReviewer` deferred) | [2026-12-23-approval-system.md](../.agents/notes/proposed/architecture/2026-12-23-approval-system.md) | Phase 3, 5, 6 |
 | [Model & Provider Layer](model-provider.md) | Implemented (optional routing/fallback middleware deferred) | [2026-12-23-model-provider-layer.md](../.agents/notes/proposed/architecture/2026-12-23-model-provider-layer.md) | Phase 4A, 6 |
 | [Tools, Skills & MCP](tools-skills-mcp.md) | Implemented (MCP 2026-07-28 stateless revision deferred) | [2026-12-23-tools-skills-mcp.md](../.agents/notes/proposed/architecture/2026-12-23-tools-skills-mcp.md) | Phase 4B |
-| [Subagent Architecture](subagent.md) | Implemented | [2026-12-23-subagent-system.md](../.agents/notes/proposed/architecture/2026-12-23-subagent-system.md) | Phase 5, 6 |
+| [Subagent Architecture](subagent.md) | Implemented | [2026-12-23-subagent-system.md](../.agents/notes/implemented/architecture/2026-12-23-subagent-system.md) | Phase 5, 6 |
 | [Background Tasks](background-tasks.md) | Implemented (`loom-tasks` optional crate) | [2026-12-23-background-tasks.md](../.agents/notes/proposed/architecture/2026-12-23-background-tasks.md) | Phase 5, 6 |

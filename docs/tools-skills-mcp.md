@@ -4,7 +4,7 @@ English | [中文](zh/tools-skills-mcp.md)
 
 > Companion design record: [2026-12-23-tools-skills-mcp.md](../.agents/notes/proposed/architecture/2026-12-23-tools-skills-mcp.md)
 >
-> Related design records: [Context Engineering System](../.agents/notes/proposed/architecture/2026-12-23-context-engineering-system.md), [Execution Context](../.agents/notes/proposed/architecture/2026-12-23-execution-context.md)
+> Related design records: [Context Engineering System](../.agents/notes/implemented/architecture/2026-12-23-context-engineering-system.md), [Execution Context](../.agents/notes/proposed/architecture/2026-12-23-execution-context.md)
 >
 > Status: **Partially Implemented**. Landed on `main`: `Toolkit`/`ToolLoadout`, `tool_search`, `LazyGroupLoader`, unified skill pipeline (`SkillBuilder`, `SkillOriginScope`, `SkillRootSpec` Flat/Versioned, JSON `ManifestSpec`, 16 KiB fair-degradation S0 index, verified 1 MiB / 24,000 B paged body loading, 4 KiB bundle manifests, code-span-aware `args` expansion, `BoundedSkillLoadCache`, `ResourceSnapshotHandle`, standalone `reload_resources()` / `resource/reload`, lockfile per-file SHA-256 integrity, and `SkillsRuntimeConfig` strategy seams), `loom-mcp` client, and `McpManager` lazy connect. Remaining target hardening: tool catalog generation linked to `ContextEpoch`, MCP call binding to `(catalog_generation, server, tool, client)`, and MCP credential layer isolation.
 >

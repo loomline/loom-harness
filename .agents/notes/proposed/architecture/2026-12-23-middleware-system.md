@@ -39,7 +39,7 @@ and several concrete defects follow from that gap:
    skipping media resolution, `transform_context`, `request_context`,
    `convert_to_llm`, `before_provider_request`, and normalization
    ([loom-compaction/src/lib.rs](../../../../crates/loom-compaction/src/lib.rs),
-   analyzed in [Context Engineering](2026-12-23-context-engineering-system.md)).
+   analyzed in [Context Engineering](../../implemented/architecture/2026-12-23-context-engineering-system.md)).
    On `main`, `CompactionMiddleware` already emits `ModelEvent::ContextReplaced`
    to re-enter `RequestProjector` (`C1`).
 6. **No attempt-level observability.** Multiple `next` calls yield one terminal
@@ -63,7 +63,7 @@ This proposal complements [System Optimization Roadmap](2026-12-23-system-optimi
 (which keeps `Around` as the middleware onion and owns flat dispatch
 semantics), [Execution Context](2026-12-23-execution-context.md) (identity,
 cancellation, deadlines, scopes), [Approval](2026-12-23-approval-system.md)
-(argument-digest binding and permission ownership), and [Context Engineering](2026-12-23-context-engineering-system.md)
+(argument-digest binding and permission ownership), and [Context Engineering](../../implemented/architecture/2026-12-23-context-engineering-system.md)
 (projection and compaction re-projection). No existing note owns the middleware
 contract, so there is no full supersession.
 

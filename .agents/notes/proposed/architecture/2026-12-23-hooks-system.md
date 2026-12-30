@@ -62,7 +62,7 @@ This proposal complements
 (authoritative conflict resolutions `C2`, `C6`, `C7` and 0.1.0 clean trait refactor),
 [2026-12-21-microkernel-extension-architecture-redesign.md](../../implemented/architecture/2026-12-21-microkernel-extension-architecture-redesign.md)
 (extension host boundary and capabilities, unchanged), and
-[2026-12-23-context-engineering-system.md](2026-12-23-context-engineering-system.md)
+[2026-12-23-context-engineering-system.md](../../implemented/architecture/2026-12-23-context-engineering-system.md)
 (request projection and persistence model, which this design's payload rules
 reference). No existing note owns dispatch semantics, so there is no full
 supersession.

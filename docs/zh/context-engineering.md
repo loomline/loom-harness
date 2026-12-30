@@ -2,7 +2,7 @@
 
 [English](../context-engineering.md) | 中文
 
-> 配套设计记录：[2026-12-23-context-engineering-system.md](../../.agents/notes/proposed/architecture/2026-12-23-context-engineering-system.md) | 环境错误处理：[2026-12-27-environment-error-handling.md](../../.agents/notes/proposed/architecture/2026-12-27-environment-error-handling.md) | 横切规划：[系统优化计划](system-optimization-plan.md)
+> 配套设计记录：[2026-12-23-context-engineering-system.md](../../.agents/notes/implemented/architecture/2026-12-23-context-engineering-system.md) | 环境错误处理：[2026-12-27-environment-error-handling.md](../../.agents/notes/proposed/architecture/2026-12-27-environment-error-handling.md) | 横切规划：[系统优化计划](system-optimization-plan.md)
 >
 > 状态：**核心与 Harness 已实现（Implemented）**（已落地：`ephemeral_tail`、`S3BudgetGate`、带 fail-closed 校验与统一 Epoch 压力锚点的 `ContextBudget`、`ResultCompactability`、`ContextHandle`、`context_read`/`context_search`、批次 `microcompact`、覆盖 S2 不可信与 S3 的 `ProvenanceFormatter`、`FailureLoopGuard`（`"runtime:loop_guard"`）、`RuntimeErrorEvidenceHook`（`"runtime:error_evidence"`）、`CapabilityHealthHook`（`"runtime:capability_health"`）、`ToolGate::Unavailable`（含 `plan_ext` S0 稳定状态限制）、Tier 4 安全擦除（`erase_for_security`，含 `ToolResult.failure`、`InvocationEnded.error` 及内存态错误/循环/thrash 缓存）、位于 `loom-runtime` 的 `MediaMiddleware`、`ContextReport` 与 `ContextReportObserver`（含错误/重试/循环/synthetic/压缩遥测）+ `ObservabilityRecord::ContextSummary` / `DiagnosticSnapshot::context_report` + `loom-evals` `Expect` 报告断言、`SkillLoadCache` 压缩/Epoch/擦除失效联动、`ChildContextManifest`、`ScopedBlobStore` 与 `ScopedHandleReader`（`blob:` + `entry:`）、覆盖全部 4 条返回路径的 6,000 字符子 Agent 返回预算、wire 级缓存模拟器及离线评测场景，详见[第 8 节](#8-环境错误处理与恢复契约)）。剩余目标项：`S3ContextSource` 外部插件接线以及可选的 app-server `ContextReport` 诊断 RPC 导出。执行期身份、状态、服务、控制与委派由[执行上下文架构](execution-context.md)单独说明。
 

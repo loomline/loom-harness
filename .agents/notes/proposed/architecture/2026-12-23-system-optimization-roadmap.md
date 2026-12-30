@@ -85,14 +85,14 @@ Five capabilities are explicitly deferred outside Phases 0–6:
 
 - [Execution Context](2026-12-23-execution-context.md) — Phase 1, 2, 5, 6
 - [Session Persistence and Recovery](2026-12-23-session-persistence.md) — Phase 1, 3, 5, 6
-- [Context Engineering System](2026-12-23-context-engineering-system.md) — Phase 1, 4A, 4B, 6 (Phases 1–3B landed on `main`)
+- [Context Engineering System](../../implemented/architecture/2026-12-23-context-engineering-system.md) — Phase 1, 4A, 4B, 6 (implemented; partially superseded by [Context Management and Cache Stability](../../implemented/architecture/2026-12-29-context-management-and-cache-stability.md))
 - [Unified Hooks Architecture](2026-12-23-hooks-system.md) — Phase 2, 6
 - [Middleware System](2026-12-23-middleware-system.md) — Phase 2, 6
 - [Microkernel Extension Architecture Redesign](../../implemented/architecture/2026-12-21-microkernel-extension-architecture-redesign.md) — Phase 2, 4B, 5 (ABI/host/adapters/packages landed; leases/parity/catalog-epoch proposed)
 - [Approval System](2026-12-23-approval-system.md) — Phase 3, 5, 6
 - [Model and Provider Layer](2026-12-23-model-provider-layer.md) — Phase 4A, 6
 - [Tools, Skills, and MCP](2026-12-23-tools-skills-mcp.md) — Phase 4B
-- [Subagent System](2026-12-23-subagent-system.md) — Phase 5, 6 (`ChildContextManifest`/`ScopedBlobStore`/6K budget landed)
+- [Subagent System](../../implemented/architecture/2026-12-23-subagent-system.md) — Phase 5, 6 (implemented; extended by [Subagent and Multi-Agent Collaboration](../../implemented/architecture/2026-12-24-subagent-and-multi-agent-collaboration.md))
 - [Background Tasks](2026-12-23-background-tasks.md) — Phase 5, 6
 
 ## Alternatives considered

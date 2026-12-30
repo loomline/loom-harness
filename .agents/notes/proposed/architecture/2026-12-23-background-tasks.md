@@ -71,7 +71,7 @@ Per `C6`, `Notify` hook points `task.spawned`, `task.progress`, and `task.ended`
 - [Session Persistence](2026-12-23-session-persistence.md): durable task records and `TaskNotification` entries use atomic `Commit` envelopes, `CommitSeq`, and explicit `Interrupted` recovery on cold `Resume load`.
 - [Approval System](2026-12-23-approval-system.md): task control is a privileged non-tool action consuming the same permission service and suspension contract.
 - [Hooks System](2026-12-23-hooks-system.md): `task.spawned`/`.progress`/`.ended` are formally admitted `Notify` points (`C6`); [Middleware System](2026-12-23-middleware-system.md) adds no around point because task control tools already pass through `tool_call`.
-- [Context Engineering System](2026-12-23-context-engineering-system.md): persisted `TaskNotification` follows the `SubagentNotification` `S2` projection, 6,000-char budget, provenance, and microcompact-exclusion rules (`C4`); only ephemeral running-task status summaries use the 600-token `S3` external sub-budget.
+- [Context Engineering System](../../implemented/architecture/2026-12-23-context-engineering-system.md): persisted `TaskNotification` follows the `SubagentNotification` `S2` projection, 6,000-char budget, provenance, and microcompact-exclusion rules (`C4`); only ephemeral running-task status summaries use the 600-token `S3` external sub-budget.
 - [Subagent Architecture](../../../../docs/subagent.md) and [Tools, Skills, and MCP](../../../../docs/tools-skills-mcp.md): tasks inside a child session are child-scoped and cancel on child drop/reload; task tools participate in catalog, loadout, origin, annotations, and `tool_search`.
 
 ## Alternatives considered

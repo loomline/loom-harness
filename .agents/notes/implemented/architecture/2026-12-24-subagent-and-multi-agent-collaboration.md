@@ -4,7 +4,7 @@ Status: implemented
 
 ## Problem
 
-`loom-harness` previously had foundational delegation contracts in `loom-subagent` (`ChildExecutionSpec`, `ChildContextManifest`, `ChildReturnEnvelope`, `RolloutBudget`, `SubagentRuntime`, reusable delegation tools, and restart reconciliation), as documented in [Subagent Definitions and Lifecycle](2026-12-18-subagent-definitions-lifecycle.md) and [Subagent System](../../proposed/architecture/2026-12-23-subagent-system.md). This note extends and partially supersedes those contracts to deliver full harness-level subagent definitions, interactive multi-turn child lifecycles, approval bubbling, collaboration primitives, Lua workflow orchestration, and bundled orchestrators (`Swarm`, `Boost`, `Teamwork`) in `loom-coding-agent`.
+`loom-harness` previously had foundational delegation contracts in `loom-subagent` (`ChildExecutionSpec`, `ChildContextManifest`, `ChildReturnEnvelope`, `RolloutBudget`, `SubagentRuntime`, reusable delegation tools, and restart reconciliation), as documented in [Subagent Definitions and Lifecycle](2026-12-18-subagent-definitions-lifecycle.md) and [Subagent System](2026-12-23-subagent-system.md). This note extends and partially supersedes those contracts to deliver full harness-level subagent definitions, interactive multi-turn child lifecycles, approval bubbling, collaboration primitives, Lua workflow orchestration, and bundled orchestrators (`Swarm`, `Boost`, `Teamwork`) in `loom-coding-agent`.
 
 Gaps that previously blocked full multi-agent collaboration:
 
