@@ -133,9 +133,11 @@ impl ApprovalRecorder for RestrictingApprovalRecorder {
     }
 }
 
+type AttachRecord = (String, Option<String>, PathBuf);
+
 struct RecordingExecutionContributor {
     tag: String,
-    attach_log: Arc<Mutex<Vec<(String, Option<String>, PathBuf)>>>,
+    attach_log: Arc<Mutex<Vec<AttachRecord>>>,
     call_log: Arc<Mutex<Vec<String>>>,
     shutdown_log: Arc<Mutex<Vec<String>>>,
     fail_on_child: bool,
