@@ -643,17 +643,6 @@ impl CompositeExtensionHost {
         rpc.handler.invoke(call).await
     }
 
-    pub fn set_active_scope(&self, scope: AbiExecutionScope) {
-        let current = self
-            .active
-            .read()
-            .expect("composite active lock poisoned")
-            .clone();
-        for adapter in &current.adapters {
-            adapter.set_active_scope(scope.clone());
-        }
-    }
-
     pub fn load_errors(&self) -> Vec<ExtensionLoadError> {
         self.active
             .read()

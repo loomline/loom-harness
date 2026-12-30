@@ -82,7 +82,9 @@ impl AbiCustomPointHandler for RpcAbiCustomPointHandler {
     ) -> Result<Value, LoomError> {
         let effective_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
         let call_id = self.next_call_id();
-        let _scope_guard = self.transport.enter_call_scope(&call_id, &effective_scope);
+        let _scope_guard =
+            self.transport
+                .enter_call_scope(&call_id, &effective_scope, self.bound_lease.as_ref());
         let timeout = self.transport.request_timeout();
         let params = CustomPointCallParams {
             call_id: call_id.clone(),

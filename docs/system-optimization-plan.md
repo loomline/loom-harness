@@ -205,7 +205,7 @@ To keep Phases 0–6 tightly focused on the core microkernel foundation, the fol
 
 | Document | Current Status (vs Branch) | Companion Proposed Note | Primary Roadmap Phases |
 | :--- | :--- | :--- | :--- |
-| [Execution Context](execution-context.md) | Implemented | [2026-12-23-execution-context.md](../.agents/notes/proposed/architecture/2026-12-23-execution-context.md) | Phase 1, 2, 5, 6 |
+| [Execution Context](execution-context.md) | Implemented | [2026-12-23-execution-context.md](../.agents/notes/implemented/architecture/2026-12-23-execution-context.md) | Phase 1, 2, 5, 6 |
 | [Session Persistence & Recovery](session-persistence.md) | Implemented | [2026-12-23-session-persistence.md](../.agents/notes/proposed/architecture/2026-12-23-session-persistence.md) | Phase 1, 3, 5, 6 |
 | [Context Engineering](context-engineering.md) | Implemented | [2026-12-23-context-engineering-system.md](../.agents/notes/implemented/architecture/2026-12-23-context-engineering-system.md) | Phase 1, 4A, 4B, 6 |
 | [Hooks](hooks.md) | Implemented | [2026-12-23-hooks-system.md](../.agents/notes/proposed/architecture/2026-12-23-hooks-system.md) | Phase 2, 6 |

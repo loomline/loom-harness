@@ -21,7 +21,7 @@ use crate::abi::capability::{
 use crate::abi::contribution::ExtensionContributionSet;
 use crate::abi::manifest::AbiManifest;
 use crate::abi::origin::ExtensionOrigin;
-use crate::abi::scope::{AbiExecutionScope, AbiExecutionView, CallLease};
+use crate::abi::scope::{AbiExecutionScope, CallLease};
 use crate::abi::service::{HostServiceRouter, InputOutcome};
 
 /// Kind of middleware around-point supported by a [`RuntimeAdapter`].
@@ -360,12 +360,6 @@ pub trait AdapterGeneration: Send + Sync {
     fn contributions(&self) -> &ExtensionContributionSet;
 
     fn load_errors(&self) -> &[ExtensionLoadError];
-
-    fn set_active_scope(&self, _scope: AbiExecutionScope) {}
-
-    fn set_active_view(&self, view: AbiExecutionView) {
-        self.set_active_scope(view.scope);
-    }
 
     fn scoped_contributions(&self, _scope: AbiExecutionScope) -> ExtensionContributionSet {
         self.contributions().clone()

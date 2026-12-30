@@ -30,7 +30,7 @@ use crate::tool::convert_tool_result;
 pub(crate) struct IsolatedTool {
     vm: IsolatedVm,
     spec: IsolatedToolSpec,
-    bound_scope: Option<AbiExecutionScope>,
+    bound_scope: AbiExecutionScope,
     bound_lease: Option<CallLease>,
 }
 
@@ -38,7 +38,7 @@ impl IsolatedTool {
     pub(crate) fn new(
         vm: IsolatedVm,
         spec: IsolatedToolSpec,
-        bound_scope: Option<AbiExecutionScope>,
+        bound_scope: AbiExecutionScope,
         bound_lease: Option<CallLease>,
     ) -> Self {
         Self {
@@ -50,9 +50,7 @@ impl IsolatedTool {
     }
 
     fn resolve_scope(&self) -> AbiExecutionScope {
-        self.bound_scope
-            .clone()
-            .unwrap_or_else(|| self.vm.current_scope())
+        self.bound_scope.clone()
     }
 
     fn failure(&self, message: &str, detail: impl Into<String>) -> ToolResult {
@@ -182,7 +180,7 @@ pub(crate) struct IsolatedMiddleware {
     vm: IsolatedVm,
     id: String,
     callbacks: Vec<(IsolatedMiddlewarePoint, String)>,
-    bound_scope: Option<AbiExecutionScope>,
+    bound_scope: AbiExecutionScope,
     bound_lease: Option<CallLease>,
 }
 
@@ -191,7 +189,7 @@ impl IsolatedMiddleware {
         vm: IsolatedVm,
         id: String,
         callbacks: Vec<(IsolatedMiddlewarePoint, String)>,
-        bound_scope: Option<AbiExecutionScope>,
+        bound_scope: AbiExecutionScope,
         bound_lease: Option<CallLease>,
     ) -> Self {
         Self {
@@ -204,9 +202,7 @@ impl IsolatedMiddleware {
     }
 
     fn resolve_scope(&self) -> AbiExecutionScope {
-        self.bound_scope
-            .clone()
-            .unwrap_or_else(|| self.vm.current_scope())
+        self.bound_scope.clone()
     }
 
     fn key(&self, point: IsolatedMiddlewarePoint) -> Option<&str> {
@@ -548,7 +544,7 @@ pub(crate) struct IsolatedProvider {
     vm: IsolatedVm,
     name: String,
     callback_key: String,
-    bound_scope: Option<AbiExecutionScope>,
+    bound_scope: AbiExecutionScope,
     bound_lease: Option<CallLease>,
 }
 
@@ -557,7 +553,7 @@ impl IsolatedProvider {
         vm: IsolatedVm,
         name: String,
         callback_key: String,
-        bound_scope: Option<AbiExecutionScope>,
+        bound_scope: AbiExecutionScope,
         bound_lease: Option<CallLease>,
     ) -> Self {
         Self {
@@ -570,9 +566,7 @@ impl IsolatedProvider {
     }
 
     fn resolve_scope(&self) -> AbiExecutionScope {
-        self.bound_scope
-            .clone()
-            .unwrap_or_else(|| self.vm.current_scope())
+        self.bound_scope.clone()
     }
 
     fn provider_error_stream(&self, message: String) -> ModelStream {
@@ -881,13 +875,13 @@ impl AbiSessionMutationHandler for IsolatedSessionMutationHandler {
         if let JsonValue::Object(map) = &mut payload {
             map.insert("type".to_string(), json!(self.event_name));
         }
-        let active_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
+        let effective_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
         let reply = self
             .vm
             .invoke_with_lease(
                 self.callback_key.clone(),
                 payload,
-                active_scope,
+                effective_scope,
                 self.bound_lease.clone(),
                 CancellationToken::new(),
             )
@@ -994,13 +988,13 @@ impl AbiResourceDiscoveryHook for IsolatedResourceDiscoveryHook {
         };
         payload.insert("type".to_string(), json!(self.event_name));
         payload.insert("event".to_string(), json!(self.event_name));
-        let active_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
+        let effective_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
         let reply = self
             .vm
             .invoke_with_lease(
                 self.callback_key.clone(),
                 JsonValue::Object(payload),
-                active_scope,
+                effective_scope,
                 self.bound_lease.clone(),
                 CancellationToken::new(),
             )

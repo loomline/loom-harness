@@ -246,7 +246,6 @@ impl RuntimeSessionBackend {
                 self.session.resolved = prev_resolved;
                 self.session.provider = prev_provider;
                 self.session.sync_after_rebuild();
-                self.session.refresh_extension_scope();
             } else if target_changed {
                 self.session.request_projector.clear_epoch_anchor();
             }

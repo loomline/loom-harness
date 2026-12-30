@@ -135,7 +135,6 @@ impl RuntimeSession {
             self.catalog = previous_catalog;
             self.resolved = previous_resolved;
             self.provider = previous_provider;
-            self.refresh_extension_scope();
             return Err(error);
         }
         if target_changed
@@ -152,7 +151,6 @@ impl RuntimeSession {
             self.resolved = previous_resolved;
             self.provider = previous_provider;
             let _ = self.rebuild_agent();
-            self.refresh_extension_scope();
             return Err(error);
         }
         if target_changed {
@@ -315,7 +313,6 @@ impl RuntimeSession {
             if mcp_trust_rollback.is_some() {
                 self.sync_capability_health();
             }
-            self.refresh_extension_scope();
             return Err(error);
         }
         if target_changed
@@ -347,7 +344,6 @@ impl RuntimeSession {
             if mcp_trust_rollback.is_some() {
                 self.sync_capability_health();
             }
-            self.refresh_extension_scope();
             return Err(error);
         }
         if new_permission_mode != previous_permission_mode
@@ -378,7 +374,6 @@ impl RuntimeSession {
             if mcp_trust_rollback.is_some() {
                 self.sync_capability_health();
             }
-            self.refresh_extension_scope();
             return Err(error);
         }
         if target_changed || provider_impl_changed {
@@ -400,7 +395,6 @@ impl RuntimeSession {
         let previous = std::mem::replace(&mut self.permission_broker, broker);
         if let Err(error) = self.rebuild_agent() {
             self.permission_broker = previous;
-            self.refresh_extension_scope();
             return Err(error);
         }
         Ok(())
@@ -578,19 +572,25 @@ impl RuntimeSession {
             }
         }
         #[cfg(feature = "extensions")]
-        let ext_compaction = if !self.config.is_middleware_disabled("compaction") {
-            self.composite_host.as_ref().and_then(|host| {
-                let contributions = host.contributions();
-                let grants = host.effective_grants();
-                super::compaction::select_extension_compaction_handler(
-                    &contributions,
-                    Some(&grants),
-                    self.config.trust_project,
-                )
-            })
+        let _compaction_scope = if !self.config.is_middleware_disabled("compaction") {
+            self.composite_host
+                .as_ref()
+                .map(|host| host.scoped_contributions_guarded(self.main_scope()))
         } else {
             None
         };
+        #[cfg(feature = "extensions")]
+        let ext_compaction = _compaction_scope.as_ref().and_then(|scoped| {
+            let grants = self
+                .composite_host
+                .as_ref()
+                .map(|host| host.effective_grants());
+            super::compaction::select_extension_compaction_handler(
+                scoped.contributions(),
+                grants.as_ref(),
+                self.config.trust_project,
+            )
+        });
         #[cfg(not(feature = "extensions"))]
         let ext_compaction: Option<()> = None;
         let handler: Arc<dyn CompactionHandler> =

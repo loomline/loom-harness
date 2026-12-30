@@ -2,7 +2,7 @@
 
 [English](../execution-context.md) | 中文
 
-> 配套设计记录：[2026-12-23-execution-context.md](../../.agents/notes/proposed/architecture/2026-12-23-execution-context.md) | 跨领域方案：[系统优化方案](system-optimization-plan.md)
+> 配套设计记录：[2026-12-23-execution-context.md](../../.agents/notes/implemented/architecture/2026-12-23-execution-context.md) | 跨领域方案：[系统优化方案](system-optimization-plan.md)
 >
 > 状态：拟议架构。本文定义目标契约，不代表这些 API 已经落地。与[会话持久化架构](session-persistence.md)（规范原子提交日志底座）共同构成 `loom-harness` 的双底座。模型请求投影、前缀缓存、压缩与 `S0`–`S3` 契约见[上下文工程架构](context-engineering.md)。
 

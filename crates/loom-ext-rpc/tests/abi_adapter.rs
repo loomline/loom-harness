@@ -1001,8 +1001,8 @@ async fn rpc_nested_tool_rejects_ancestor_call_id_spoofing() {
     let seen = router.seen_parent_ids.lock().unwrap().clone();
     assert_eq!(
         seen,
-        vec![json!("call_1"), json!("call_1:nested-1")],
-        "ancestor call_id spoofing must resolve to deepest active descendant"
+        vec![json!("call_1")],
+        "spoofed ancestor call_id must fail closed instead of resolving via deepest-call heuristic"
     );
 
     generation.shutdown(Duration::from_secs(1)).await.unwrap();

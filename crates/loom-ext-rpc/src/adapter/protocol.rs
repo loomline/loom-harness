@@ -160,6 +160,8 @@ pub struct AbiInitializeParams {
     pub api_version: u32,
     pub extension_id: String,
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     pub capabilities: Vec<String>,
     pub config: Value,
     pub workspace: String,
@@ -636,15 +638,15 @@ pub struct ServiceInvokeParams {
     pub method: String,
     #[serde(default)]
     pub params: Value,
-    /// Optional opaque call lease token issued by the host for this callback.
+    /// Opaque call lease token issued by the host for this callback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_lease: Option<CallLease>,
-    /// Optional call id used to correlate this callback with an in-flight
-    /// host -> plugin call's authoritative scope.
+    /// Wire call id correlating this callback with an in-flight
+    /// host -> plugin call or notification.
     #[serde(default)]
     pub call_id: Option<String>,
     /// Ignored by the host for authorization; authoritative scope always comes
-    /// from the host's active scope tracker or validated call lease.
+    /// from the active call matched by `call_lease` / `call_id`.
     #[serde(default)]
     pub scope: Option<Value>,
 }

@@ -799,7 +799,6 @@ impl RuntimeSession {
             let agent =
                 self.agent
                     .with_execution_context(invocation_ctx, Some(op_port), Some(effect_port));
-            self.refresh_extension_scope();
             let outcome = agent
                 .execute_resumed_tool(
                     plan.tool_call_id.clone(),

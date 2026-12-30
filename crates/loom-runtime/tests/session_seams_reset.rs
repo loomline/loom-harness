@@ -279,7 +279,7 @@ async fn reset_to_new_session_swaps_identity_clears_state_and_writes_initial_ent
     assert!(
         after
             .iter()
-            .any(|entry| entry.contains(&format!("set_active_scope:{new_id}"))),
+            .any(|entry| entry == &format!("scoped:{new_id}")),
         "{after:?}"
     );
     let last_scope = adapter.scopes().last().cloned().unwrap();
@@ -386,9 +386,8 @@ async fn reset_to_new_session_rebuild_rejection_restores_session_and_extension_s
     let log = adapter.log();
     let after = &log[marker..];
     assert!(!after.iter().any(|entry| entry == "session_start:Switch"));
-    let last_scope = adapter.scopes().last().cloned().unwrap();
-    assert_eq!(last_scope.session_id, old_id);
-    assert_eq!(last_scope.agent_id, None);
+    assert_eq!(session.main_scope().session_id, old_id);
+    assert_eq!(session.main_scope().agent_id, None);
 
     hook.set_reject(None);
     let new_id = session.reset_to_new_session().unwrap();
@@ -480,9 +479,8 @@ async fn reset_to_new_session_append_failure_deletes_new_session_and_restores_ol
     let log = adapter.log();
     let after = &log[marker..];
     assert!(!after.iter().any(|entry| entry == "session_start:Switch"));
-    let last_scope = adapter.scopes().last().cloned().unwrap();
-    assert_eq!(last_scope.session_id, old_id);
-    assert_eq!(last_scope.agent_id, None);
+    assert_eq!(session.main_scope().session_id, old_id);
+    assert_eq!(session.main_scope().agent_id, None);
 
     let mut assistants = Vec::new();
     session

@@ -185,14 +185,9 @@ impl AdapterGeneration for RecordingGeneration {
         self.inner.load_errors()
     }
 
-    fn set_active_scope(&self, scope: AbiExecutionScope) {
-        lock(&self.log).push(format!("set_active_scope:{}", scope.session_id));
-        lock(&self.scopes).push(scope.clone());
-        self.inner.set_active_scope(scope);
-    }
-
     fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
         lock(&self.log).push(format!("scoped:{}", scope.session_id));
+        lock(&self.scopes).push(scope.clone());
         self.inner.scoped_contributions(scope)
     }
 
@@ -202,6 +197,7 @@ impl AdapterGeneration for RecordingGeneration {
         leases: &BTreeMap<String, CallLease>,
     ) -> ExtensionContributionSet {
         lock(&self.log).push(format!("scoped:{}", scope.session_id));
+        lock(&self.scopes).push(scope.clone());
         self.inner.with_call_leases(scope, leases)
     }
 

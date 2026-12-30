@@ -556,7 +556,7 @@ async fn concurrent_dual_session_provider_streams_do_not_collide_on_call_id() {
 }
 
 #[tokio::test]
-async fn bus_deliver_retains_notification_scope_when_active_scope_differs() {
+async fn bus_deliver_retains_notification_scope_across_sessions() {
     let router = Arc::new(LeaseEnforcingRouter {
         valid_leases: Mutex::new(BTreeMap::new()),
         seen_phases: Mutex::new(Vec::new()),
@@ -583,7 +583,6 @@ async fn bus_deliver_retains_notification_scope_when_active_scope_differs() {
         )
         .await
         .unwrap();
-    generation.set_active_scope(primary_scope);
 
     generation
         .dispatch_bus_with_leases(

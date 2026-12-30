@@ -169,25 +169,24 @@ impl TransportInner {
                 "ignoring plugin-supplied scope in service/invoke; using authoritative host scope"
             );
         }
-        let scope = self.resolve_service_scope(parsed.call_id.as_deref());
-        let cancel = self.resolve_service_cancel(parsed.call_id.as_deref());
+        let caller = self
+            .resolve_service_caller(parsed.call_id.as_deref(), parsed.call_lease.as_ref())
+            .map_err(|error| service_error_to_rpc(&error))?;
         let mut service_params = parsed.params;
         if parsed.service == loom_ext::abi::SERVICE_NESTED_TOOL
             && matches!(parsed.method.as_str(), "execute" | "execute_tool")
         {
-            let parent_call_id =
-                self.resolve_nested_tool_caller(parsed.call_id.as_deref(), &scope.session_id);
-            sanitize_nested_tool_params(&mut service_params, parent_call_id.as_deref());
+            sanitize_nested_tool_params(&mut service_params, caller.host_call_id.as_deref());
         }
         let call = ServiceCall {
             extension_id: self.extension_id.clone(),
             generation: self.generation,
-            scope,
-            cancel,
+            scope: caller.scope,
+            cancel: caller.cancel,
             service: parsed.service,
             method: parsed.method,
             params: service_params,
-            lease: parsed.call_lease,
+            lease: caller.lease,
         };
         self.router
             .invoke(call)

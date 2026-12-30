@@ -61,7 +61,7 @@ This proposal complements [System Optimization Roadmap](2026-12-23-system-optimi
 (authoritative conflict resolutions `C1`, `C3`, `C5`, `C8`, `C11`),
 [Unified Hooks Architecture](2026-12-23-hooks-system.md)
 (which keeps `Around` as the middleware onion and owns flat dispatch
-semantics), [Execution Context](2026-12-23-execution-context.md) (identity,
+semantics), [Execution Context](../../implemented/architecture/2026-12-23-execution-context.md) (identity,
 cancellation, deadlines, scopes), [Approval](2026-12-23-approval-system.md)
 (argument-digest binding and permission ownership), and [Context Engineering](../../implemented/architecture/2026-12-23-context-engineering-system.md)
 (projection and compaction re-projection). No existing note owns the middleware

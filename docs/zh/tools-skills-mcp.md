@@ -4,7 +4,7 @@
 
 > 配套设计记录：[2026-12-23-tools-skills-mcp.md](../../.agents/notes/implemented/architecture/2026-12-23-tools-skills-mcp.md)
 >
-> 相关设计记录：[上下文工程系统](../../.agents/notes/implemented/architecture/2026-12-23-context-engineering-system.md)、[执行上下文](../../.agents/notes/proposed/architecture/2026-12-23-execution-context.md)
+> 相关设计记录：[上下文工程系统](../../.agents/notes/implemented/architecture/2026-12-23-context-engineering-system.md)、[执行上下文](../../.agents/notes/implemented/architecture/2026-12-23-execution-context.md)
 >
 > 状态：**部分已实现（Partially Implemented）**。`main` 上已落地：`Toolkit`/`ToolLoadout`、`tool_search`、`LazyGroupLoader`、统一技能管线（`SkillBuilder`、`SkillOriginScope`、`SkillRootSpec` Flat/Versioned、JSON `ManifestSpec`、16 KiB 两阶段公平降级 S0 索引、1 MiB / 24,000 B 验证分页正文读取、4 KiB bundle 清单、跳过代码跨度的 `args` 展开、`BoundedSkillLoadCache`、`ResourceSnapshotHandle`、独立 `reload_resources()` / `resource/reload`、lockfile 逐文件 SHA-256 完整性与 `SkillsRuntimeConfig` 策略缝）、`loom-mcp` 客户端与 `McpManager` 惰性连接。待落地加固项：工具目录代次与 `ContextEpoch` 联动、MCP 调用绑定 `(catalog_generation, server, tool, client)`，以及 MCP 凭据层隔离。
 >

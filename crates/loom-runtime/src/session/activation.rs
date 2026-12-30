@@ -131,7 +131,6 @@ impl RuntimeSession {
                 );
             }
             self.toolkit = old_toolkit;
-            self.refresh_extension_scope();
             return Err(error);
         }
         #[cfg(feature = "extensions")]

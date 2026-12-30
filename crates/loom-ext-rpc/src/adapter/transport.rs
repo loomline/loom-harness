@@ -16,7 +16,7 @@ use futures::channel::mpsc::UnboundedSender;
 use loom_core::{
     CancellationToken, ErrorKind, ErrorPhase, LoomError, ModelEvent, ToolUpdateSender,
 };
-use loom_ext::abi::{AbiExecutionScope, HostServiceRouter};
+use loom_ext::abi::{AbiExecutionScope, CallLease, HostServiceRouter, ServiceError};
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
@@ -72,14 +72,30 @@ impl AbandonedIds {
     }
 }
 
+struct ActiveCallEntry {
+    token: u64,
+    scope: AbiExecutionScope,
+    lease: Option<CallLease>,
+    host_call_id: Option<String>,
+}
+
+struct NotifyCallEntry {
+    scope: AbiExecutionScope,
+    lease: Option<CallLease>,
+    cancel: CancellationToken,
+}
+
+pub(super) struct ResolvedRpcCaller {
+    pub(super) scope: AbiExecutionScope,
+    pub(super) cancel: CancellationToken,
+    pub(super) host_call_id: Option<String>,
+    pub(super) lease: Option<CallLease>,
+}
+
 struct ScopeState {
-    default_scope: AbiExecutionScope,
-    active_scope: Option<AbiExecutionScope>,
-    call_scopes: HashMap<String, (u64, AbiExecutionScope)>,
+    call_scopes: HashMap<String, ActiveCallEntry>,
     call_cancels: HashMap<String, (u64, CancellationToken)>,
-    tool_call_depths: HashMap<String, (u64, String, String, usize)>,
-    recent_notify_scopes: HashMap<String, AbiExecutionScope>,
-    recent_notify_cancels: HashMap<String, CancellationToken>,
+    recent_notify_scopes: HashMap<String, NotifyCallEntry>,
     recent_notify_order: VecDeque<String>,
 }
 
@@ -152,16 +168,9 @@ impl Drop for ScopeGuard {
         if scopes
             .call_scopes
             .get(&self.call_id)
-            .is_some_and(|(token, _)| *token == self.token)
+            .is_some_and(|entry| entry.token == self.token)
         {
             scopes.call_scopes.remove(&self.call_id);
-        }
-        if scopes
-            .tool_call_depths
-            .get(&self.call_id)
-            .is_some_and(|(token, _, _, _)| *token == self.token)
-        {
-            scopes.tool_call_depths.remove(&self.call_id);
         }
     }
 }
@@ -262,7 +271,6 @@ impl RpcAsyncTransport {
         generation: u64,
         launch: &RpcLaunchSpec,
         root_dir: Option<&Path>,
-        default_scope: AbiExecutionScope,
         router: Arc<dyn HostServiceRouter>,
     ) -> Result<Self, LoomError> {
         let mut command = Command::new(launch.program());
@@ -321,13 +329,9 @@ impl RpcAsyncTransport {
                 provider_streams: HashMap::new(),
             }),
             scopes: Mutex::new(ScopeState {
-                default_scope,
-                active_scope: None,
                 call_scopes: HashMap::new(),
                 call_cancels: HashMap::new(),
-                tool_call_depths: HashMap::new(),
                 recent_notify_scopes: HashMap::new(),
-                recent_notify_cancels: HashMap::new(),
                 recent_notify_order: VecDeque::new(),
             }),
             next_id: AtomicU64::new(1),
@@ -401,24 +405,17 @@ impl RpcAsyncTransport {
         self.inner.next_id.fetch_add(1, Ordering::SeqCst)
     }
 
-    pub(crate) fn set_active_scope(&self, scope: AbiExecutionScope) {
-        self.inner
-            .scopes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_scope = Some(scope);
-    }
-
-    pub(crate) fn current_scope(&self) -> AbiExecutionScope {
-        self.inner.resolve_service_scope(None)
-    }
-
     /// Retains a bounded mapping for one-way notification callbacks
     /// (`lifecycle/notify`, `bus/deliver`) so an asynchronous `service/invoke`
     /// emitted by the child after `notify().await` resolves the notification's
-    /// authoritative scope and cancellation token without clobbering
-    /// `active_scope`.
-    pub(crate) fn record_notify_scope(&self, call_id: &str, scope: &AbiExecutionScope) {
+    /// authoritative scope, lease, and cancellation token strictly by call id
+    /// or exact lease match.
+    pub(crate) fn record_notify_scope(
+        &self,
+        call_id: &str,
+        scope: &AbiExecutionScope,
+        lease: Option<&CallLease>,
+    ) {
         let mut scopes = self.inner.lock_scopes();
         if let Some(pos) = scopes
             .recent_notify_order
@@ -427,29 +424,39 @@ impl RpcAsyncTransport {
         {
             scopes.recent_notify_order.remove(pos);
         }
-        scopes
-            .recent_notify_scopes
-            .insert(call_id.to_string(), scope.clone());
-        scopes.recent_notify_cancels.insert(
+        scopes.recent_notify_scopes.insert(
             call_id.to_string(),
-            self.inner.transport_cancel.child_token(),
+            NotifyCallEntry {
+                scope: scope.clone(),
+                lease: lease.cloned(),
+                cancel: self.inner.transport_cancel.child_token(),
+            },
         );
         scopes.recent_notify_order.push_back(call_id.to_string());
         while scopes.recent_notify_order.len() > MAX_RECENT_NOTIFY_SCOPES {
             if let Some(evicted) = scopes.recent_notify_order.pop_front() {
                 scopes.recent_notify_scopes.remove(&evicted);
-                scopes.recent_notify_cancels.remove(&evicted);
             }
         }
     }
 
-    pub(crate) fn enter_call_scope(&self, call_id: &str, scope: &AbiExecutionScope) -> ScopeGuard {
+    pub(crate) fn enter_call_scope(
+        &self,
+        call_id: &str,
+        scope: &AbiExecutionScope,
+        lease: Option<&CallLease>,
+    ) -> ScopeGuard {
         let token = self.next_call_id();
         let mut scopes = self.inner.lock_scopes();
-        scopes.active_scope = Some(scope.clone());
-        scopes
-            .call_scopes
-            .insert(call_id.to_string(), (token, scope.clone()));
+        scopes.call_scopes.insert(
+            call_id.to_string(),
+            ActiveCallEntry {
+                token,
+                scope: scope.clone(),
+                lease: lease.cloned(),
+                host_call_id: None,
+            },
+        );
         ScopeGuard {
             inner: Arc::clone(&self.inner),
             call_id: call_id.to_string(),
@@ -462,22 +469,18 @@ impl RpcAsyncTransport {
         call_id: &str,
         host_call_id: &str,
         scope: &AbiExecutionScope,
-        nested_depth: usize,
+        lease: Option<&CallLease>,
     ) -> ScopeGuard {
         let token = self.next_call_id();
         let mut scopes = self.inner.lock_scopes();
-        scopes.active_scope = Some(scope.clone());
-        scopes
-            .call_scopes
-            .insert(call_id.to_string(), (token, scope.clone()));
-        scopes.tool_call_depths.insert(
+        scopes.call_scopes.insert(
             call_id.to_string(),
-            (
+            ActiveCallEntry {
                 token,
-                host_call_id.to_string(),
-                scope.session_id.clone(),
-                nested_depth,
-            ),
+                scope: scope.clone(),
+                lease: lease.cloned(),
+                host_call_id: Some(host_call_id.to_string()),
+            },
         );
         ScopeGuard {
             inner: Arc::clone(&self.inner),
@@ -619,42 +622,96 @@ impl TransportInner {
         self.scopes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn resolve_service_scope(&self, call_id: Option<&str>) -> AbiExecutionScope {
-        let scopes = self.lock_scopes();
-        if let Some(call_id) = call_id {
-            if let Some((_, scope)) = scopes.call_scopes.get(call_id) {
-                return scope.clone();
-            }
-            if let Some(scope) = scopes.recent_notify_scopes.get(call_id) {
-                return scope.clone();
-            }
-        }
-        scopes
-            .active_scope
-            .clone()
-            .unwrap_or_else(|| scopes.default_scope.clone())
-    }
-
-    pub(super) fn resolve_service_cancel(&self, call_id: Option<&str>) -> CancellationToken {
-        let scopes = self.lock_scopes();
-        if let Some(call_id) = call_id {
-            if let Some((_, token)) = scopes.call_cancels.get(call_id) {
-                return token.child_token();
-            }
-            if let Some(token) = scopes.recent_notify_cancels.get(call_id) {
-                return token.child_token();
-            }
-        }
-        self.transport_cancel.child_token()
-    }
-
-    pub(super) fn resolve_nested_tool_caller(
+    /// Resolves an inbound `service/invoke` caller strictly from an exact wire
+    /// `call_id` or a unique active `call_lease`. Never falls back to ambient
+    /// scope, prefix matching, or deepest-active-call heuristics.
+    pub(super) fn resolve_service_caller(
         &self,
         call_id: Option<&str>,
-        session_id: &str,
-    ) -> Option<String> {
+        call_lease: Option<&CallLease>,
+    ) -> Result<ResolvedRpcCaller, ServiceError> {
         let scopes = self.lock_scopes();
-        resolve_nested_tool_caller_in_map(&scopes.tool_call_depths, call_id, session_id)
+        if let Some(call_id) = call_id {
+            if let Some(entry) = scopes.call_scopes.get(call_id) {
+                validate_call_lease(entry.lease.as_ref(), call_lease)?;
+                let cancel = scopes
+                    .call_cancels
+                    .get(call_id)
+                    .map(|(_, token)| token.child_token())
+                    .unwrap_or_else(|| self.transport_cancel.child_token());
+                return Ok(ResolvedRpcCaller {
+                    scope: entry.scope.clone(),
+                    cancel,
+                    host_call_id: entry.host_call_id.clone(),
+                    lease: entry.lease.clone().or_else(|| call_lease.cloned()),
+                });
+            }
+            if let Some(entry) = scopes.recent_notify_scopes.get(call_id) {
+                validate_call_lease(entry.lease.as_ref(), call_lease)?;
+                return Ok(ResolvedRpcCaller {
+                    scope: entry.scope.clone(),
+                    cancel: entry.cancel.child_token(),
+                    host_call_id: None,
+                    lease: entry.lease.clone().or_else(|| call_lease.cloned()),
+                });
+            }
+            return Err(ServiceError::LeaseInvalid {
+                reason: format!(
+                    "service/invoke references unknown or inactive call_id `{call_id}`"
+                ),
+            });
+        }
+        let Some(lease) = call_lease else {
+            return Err(ServiceError::LeaseInvalid {
+                reason: "service/invoke requires an active `call_lease` or `call_id`".to_string(),
+            });
+        };
+        let active_matches: Vec<(&String, &ActiveCallEntry)> = scopes
+            .call_scopes
+            .iter()
+            .filter(|(_, entry)| entry.lease.as_ref() == Some(lease))
+            .collect();
+        if active_matches.len() == 1 {
+            let (matched_id, entry) = active_matches[0];
+            let cancel = scopes
+                .call_cancels
+                .get(matched_id)
+                .map(|(_, token)| token.child_token())
+                .unwrap_or_else(|| self.transport_cancel.child_token());
+            return Ok(ResolvedRpcCaller {
+                scope: entry.scope.clone(),
+                cancel,
+                host_call_id: entry.host_call_id.clone(),
+                lease: Some(lease.clone()),
+            });
+        }
+        if active_matches.len() > 1 {
+            return Err(ServiceError::LeaseInvalid {
+                reason: "service/invoke `call_lease` matches multiple active calls; pass explicit `call_id`".to_string(),
+            });
+        }
+        let notify_matches: Vec<&NotifyCallEntry> = scopes
+            .recent_notify_scopes
+            .values()
+            .filter(|entry| entry.lease.as_ref() == Some(lease))
+            .collect();
+        if notify_matches.len() == 1 {
+            let entry = notify_matches[0];
+            return Ok(ResolvedRpcCaller {
+                scope: entry.scope.clone(),
+                cancel: entry.cancel.child_token(),
+                host_call_id: None,
+                lease: Some(lease.clone()),
+            });
+        }
+        if notify_matches.len() > 1 {
+            return Err(ServiceError::LeaseInvalid {
+                reason: "service/invoke `call_lease` matches multiple notifications; pass explicit `call_id`".to_string(),
+            });
+        }
+        Err(ServiceError::LeaseInvalid {
+            reason: "service/invoke `call_lease` does not match any active call".to_string(),
+        })
     }
 
     pub(super) async fn send_value(&self, value: &Value) -> Result<(), LoomError> {
@@ -893,85 +950,18 @@ impl TransportInner {
     }
 }
 
-fn resolve_nested_tool_caller_in_map(
-    tool_call_depths: &HashMap<String, (u64, String, String, usize)>,
-    call_id: Option<&str>,
-    session_id: &str,
-) -> Option<String> {
-    if let Some(id) = call_id {
-        if let Some((_, host_id, entry_session, _)) = tool_call_depths.get(id)
-            && entry_session == session_id
-        {
-            let prefix = format!("{host_id}:");
-            return tool_call_depths
-                .values()
-                .filter(|(_, h, s, _)| s == session_id && (h == host_id || h.starts_with(&prefix)))
-                .max_by_key(|(_, _, _, depth)| *depth)
-                .map(|(_, h, _, _)| h.clone());
-        }
-        let prefix = format!("{id}:");
-        if let Some(matched) = tool_call_depths
-            .values()
-            .filter(|(_, h, s, _)| s == session_id && (h == id || h.starts_with(&prefix)))
-            .max_by_key(|(_, _, _, depth)| *depth)
-            .map(|(_, h, _, _)| h.clone())
-        {
-            return Some(matched);
-        }
-    }
-    tool_call_depths
-        .values()
-        .filter(|(_, _, s, _)| s == session_id)
-        .max_by_key(|(_, _, _, depth)| *depth)
-        .map(|(_, h, _, _)| h.clone())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_nested_tool_caller_isolates_sessions_on_fallback_and_spoofed_ids() {
-        let mut depths = HashMap::new();
-        depths.insert(
-            "a-1".to_string(),
-            (1, "a".to_string(), "sess-a".to_string(), 0),
-        );
-        depths.insert(
-            "b:nested-1-2".to_string(),
-            (2, "b:nested-1".to_string(), "sess-b".to_string(), 1),
-        );
-
-        // Omitted, unknown, or cross-session call_id never leaks Session B's deeper entry.
-        assert_eq!(
-            resolve_nested_tool_caller_in_map(&depths, None, "sess-a").as_deref(),
-            Some("a")
-        );
-        assert_eq!(
-            resolve_nested_tool_caller_in_map(&depths, Some("unknown"), "sess-a").as_deref(),
-            Some("a")
-        );
-        assert_eq!(
-            resolve_nested_tool_caller_in_map(&depths, Some("b:nested-1-2"), "sess-a").as_deref(),
-            Some("a")
-        );
-        assert_eq!(
-            resolve_nested_tool_caller_in_map(&depths, None, "sess-empty"),
-            None
-        );
-
-        // Same-session wire and raw host ancestor IDs both resolve to the deepest descendant.
-        depths.insert(
-            "a:nested-1-3".to_string(),
-            (3, "a:nested-1".to_string(), "sess-a".to_string(), 1),
-        );
-        assert_eq!(
-            resolve_nested_tool_caller_in_map(&depths, Some("a-1"), "sess-a").as_deref(),
-            Some("a:nested-1")
-        );
-        assert_eq!(
-            resolve_nested_tool_caller_in_map(&depths, Some("a"), "sess-a").as_deref(),
-            Some("a:nested-1")
-        );
+fn validate_call_lease(
+    expected: Option<&CallLease>,
+    provided: Option<&CallLease>,
+) -> Result<(), ServiceError> {
+    match (expected, provided) {
+        (Some(expected), Some(provided)) if expected == provided => Ok(()),
+        (Some(_), None) => Err(ServiceError::LeaseInvalid {
+            reason: "service/invoke missing required `call_lease` for active call".to_string(),
+        }),
+        (Some(_), Some(_)) => Err(ServiceError::LeaseInvalid {
+            reason: "service/invoke `call_lease` does not match active call".to_string(),
+        }),
+        (None, _) => Ok(()),
     }
 }

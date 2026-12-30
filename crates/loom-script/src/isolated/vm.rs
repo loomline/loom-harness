@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -131,7 +131,6 @@ struct IsolatedVmInner {
     vm_cancel: CancellationToken,
     active_call_cancel: Arc<Mutex<Option<CancellationToken>>>,
     runtime_errors: Arc<Mutex<Vec<String>>>,
-    active_scope: Arc<RwLock<AbiExecutionScope>>,
     router: Arc<dyn HostServiceRouter>,
 }
 
@@ -178,7 +177,6 @@ impl IsolatedVm {
         let vm_cancel = CancellationToken::new();
         let active_call_cancel = Arc::new(Mutex::new(None));
         let runtime_errors = Arc::new(Mutex::new(Vec::new()));
-        let active_scope = Arc::new(RwLock::new(AbiExecutionScope::root("default")));
         let bridge_handle = resolve_bridge_handle(runtime_handle.as_ref());
         let (sender, receiver) = mpsc::unbounded_channel();
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
@@ -234,7 +232,6 @@ impl IsolatedVm {
                     vm_cancel,
                     active_call_cancel,
                     runtime_errors,
-                    active_scope,
                     router,
                 }),
             }),
@@ -263,22 +260,6 @@ impl IsolatedVm {
 
     pub(crate) fn child_cancel(&self) -> CancellationToken {
         self.inner.vm_cancel.child_token()
-    }
-
-    pub(crate) fn set_active_scope(&self, scope: AbiExecutionScope) {
-        *self
-            .inner
-            .active_scope
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = scope;
-    }
-
-    pub(crate) fn current_scope(&self) -> AbiExecutionScope {
-        self.inner
-            .active_scope
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
     }
 
     pub(crate) fn record_error(&self, message: impl Into<String>) {

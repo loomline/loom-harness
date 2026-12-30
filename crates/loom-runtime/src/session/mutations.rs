@@ -133,7 +133,6 @@ impl RuntimeSession {
         self.live_permissions.set_rules(candidate);
         if let Err(error) = self.rebuild_agent() {
             self.live_permissions.set_rules(previous);
-            self.refresh_extension_scope();
             return Err(error);
         }
         Ok(added)
@@ -166,7 +165,6 @@ impl RuntimeSession {
                         "failed to restore MCP user config path after rebuild failure"
                     );
                 }
-                self.refresh_extension_scope();
                 return Err(error);
             }
             return Ok(changed);
@@ -293,7 +291,6 @@ impl RuntimeSession {
             self.restore_failed_reset(&old_id, old_groups, old_tools, old_toolkit);
             let _ = self.store.delete(&new_id);
             let _ = self.rebuild_agent();
-            self.refresh_extension_scope();
             return Err(error);
         }
         if let Some(lease) = old_lease {
@@ -340,7 +337,6 @@ impl RuntimeSession {
             }
         }
         self.sync_extension_runtime_context();
-        self.refresh_extension_scope();
         Ok(new_id)
     }
 
@@ -388,7 +384,6 @@ impl RuntimeSession {
         self.activated_groups = old_groups;
         self.activated_tools = old_tools;
         self.toolkit = old_toolkit;
-        self.refresh_extension_scope();
     }
 }
 

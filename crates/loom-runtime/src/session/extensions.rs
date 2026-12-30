@@ -517,12 +517,8 @@ impl RuntimeSession {
     }
 
     pub(crate) fn sync_extension_runtime_context(&self) {
-        let scope = self.main_scope();
         #[cfg(feature = "extensions")]
         {
-            if let Some(host) = &self.composite_host {
-                host.set_active_scope(scope);
-            }
             if let Some(controller) = &self.extension_controller {
                 controller.job_executor.set_usage_observer(
                     self.hook_config.summarizer_budget.clone().map(|budget| {
@@ -580,8 +576,6 @@ impl RuntimeSession {
                 );
             }
         }
-        #[cfg(not(feature = "extensions"))]
-        let _ = scope;
     }
 
     /// Note explicit user input on the extension admission gate (resets
@@ -958,7 +952,6 @@ impl RuntimeSession {
                 hook.on_rollback(&old_id);
             }
             let _ = self.rebuild_agent();
-            self.refresh_extension_scope();
             return Err(error);
         }
         if session_id != old_id {
@@ -1020,7 +1013,6 @@ impl RuntimeSession {
         self.steer_router.reset();
         let _ = self.model_switch_slot.take();
         self.sync_extension_runtime_context();
-        self.refresh_extension_scope();
         Ok(())
     }
 

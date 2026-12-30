@@ -25,7 +25,7 @@ use crate::adapter::transport::RpcAsyncTransport;
 pub(crate) struct RpcAbiMiddleware {
     id: String,
     transport: RpcAsyncTransport,
-    bound_scope: Option<AbiExecutionScope>,
+    bound_scope: AbiExecutionScope,
     bound_lease: Option<CallLease>,
 }
 
@@ -33,7 +33,7 @@ impl RpcAbiMiddleware {
     pub(crate) fn new(
         id: String,
         transport: RpcAsyncTransport,
-        bound_scope: Option<AbiExecutionScope>,
+        bound_scope: AbiExecutionScope,
     ) -> Self {
         Self {
             id,
@@ -51,7 +51,7 @@ impl RpcAbiMiddleware {
         Self {
             id: self.id.clone(),
             transport: self.transport.clone(),
-            bound_scope: Some(scope),
+            bound_scope: scope,
             bound_lease: lease,
         }
     }
@@ -72,12 +72,11 @@ impl RpcAbiMiddleware {
 #[async_trait]
 impl Middleware for RpcAbiMiddleware {
     async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
-        let scope = self
-            .bound_scope
-            .clone()
-            .unwrap_or_else(|| self.transport.current_scope());
+        let scope = self.bound_scope.clone();
         let call_id = self.next_call_id("model_call");
-        let _scope_guard = self.transport.enter_call_scope(&call_id, &scope);
+        let _scope_guard =
+            self.transport
+                .enter_call_scope(&call_id, &scope, self.bound_lease.as_ref());
         let timeout = self.transport.request_timeout();
         let params = MiddlewareModelCallParams {
             call_id: call_id.clone(),
@@ -196,12 +195,11 @@ impl Middleware for RpcAbiMiddleware {
     }
 
     async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
-        let scope = self
-            .bound_scope
-            .clone()
-            .unwrap_or_else(|| self.transport.current_scope());
+        let scope = self.bound_scope.clone();
         let call_id = self.next_call_id("tool_call");
-        let _scope_guard = self.transport.enter_call_scope(&call_id, &scope);
+        let _scope_guard =
+            self.transport
+                .enter_call_scope(&call_id, &scope, self.bound_lease.as_ref());
         let timeout = self.transport.request_timeout();
         let params = MiddlewareToolCallParams {
             call_id: call_id.clone(),
@@ -291,12 +289,11 @@ impl Middleware for RpcAbiMiddleware {
         messages: Vec<Message>,
         next: CompactionNext,
     ) -> Result<String, LoomError> {
-        let scope = self
-            .bound_scope
-            .clone()
-            .unwrap_or_else(|| self.transport.current_scope());
+        let scope = self.bound_scope.clone();
         let call_id = self.next_call_id("compaction");
-        let _scope_guard = self.transport.enter_call_scope(&call_id, &scope);
+        let _scope_guard =
+            self.transport
+                .enter_call_scope(&call_id, &scope, self.bound_lease.as_ref());
         let timeout = self.transport.request_timeout();
         let serialized = serde_json::to_value(&messages).map_err(|error| {
             LoomError::new(
@@ -386,12 +383,11 @@ impl Middleware for RpcAbiMiddleware {
         prompt: SystemPrompt,
         next: SystemPromptNext,
     ) -> Result<SystemPrompt, LoomError> {
-        let scope = self
-            .bound_scope
-            .clone()
-            .unwrap_or_else(|| self.transport.current_scope());
+        let scope = self.bound_scope.clone();
         let call_id = self.next_call_id("system_prompt");
-        let _scope_guard = self.transport.enter_call_scope(&call_id, &scope);
+        let _scope_guard =
+            self.transport
+                .enter_call_scope(&call_id, &scope, self.bound_lease.as_ref());
         let timeout = self.transport.request_timeout();
         let sections = serde_json::to_value(&prompt.sections).map_err(|error| {
             LoomError::new(
@@ -530,7 +526,8 @@ fn wrap_model_response_stream(
             let ModelEvent::Message(message) = event else {
                 return event;
             };
-            let _scope_guard = transport.enter_call_scope(&resp_call_id, &scope);
+            let _scope_guard =
+                transport.enter_call_scope(&resp_call_id, &scope, bound_lease.as_ref());
             let timeout = transport.request_timeout();
             let params = MiddlewareModelCallParams {
                 call_id: resp_call_id.clone(),

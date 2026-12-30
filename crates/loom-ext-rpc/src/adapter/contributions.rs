@@ -22,7 +22,7 @@ use crate::protocol::{CommandCallResult, ToolCallResult, ToolDescriptor};
 /// `loom_core::Tool` implementation forwarding calls over async JSON-RPC.
 pub(crate) struct RpcAbiTool {
     transport: RpcAsyncTransport,
-    bound_scope: Option<AbiExecutionScope>,
+    bound_scope: AbiExecutionScope,
     bound_lease: Option<CallLease>,
     name: String,
     description: String,
@@ -42,7 +42,7 @@ impl RpcAbiTool {
     pub(crate) fn from_descriptor(
         descriptor: ToolDescriptor,
         transport: RpcAsyncTransport,
-        bound_scope: Option<AbiExecutionScope>,
+        bound_scope: AbiExecutionScope,
     ) -> Result<Self, String> {
         descriptor.validate()?;
         let timeout = descriptor.timeout_ms.map(Duration::from_millis);
@@ -77,7 +77,7 @@ impl RpcAbiTool {
     ) -> Self {
         Self {
             transport: self.transport.clone(),
-            bound_scope: Some(scope),
+            bound_scope: scope,
             bound_lease: lease,
             name: self.name.clone(),
             description: self.description.clone(),
@@ -168,13 +168,13 @@ impl Tool for RpcAbiTool {
             .clone()
             .unwrap_or_else(|| host_call_id.to_string());
         let attempt = ctx.attempt;
-        let scope = self
-            .bound_scope
-            .clone()
-            .unwrap_or_else(|| self.transport.current_scope());
-        let _scope_guard =
-            self.transport
-                .enter_tool_call_scope(&call_id, host_call_id, &scope, ctx.nested_depth);
+        let scope = self.bound_scope.clone();
+        let _scope_guard = self.transport.enter_tool_call_scope(
+            &call_id,
+            host_call_id,
+            &scope,
+            self.bound_lease.as_ref(),
+        );
         let progress_guard = ctx.updates.as_ref().map(|sender| {
             self.transport
                 .register_progress(call_id.clone(), sender.clone())
@@ -332,7 +332,9 @@ impl AbiCommand for RpcAbiCommand {
             self.spec.name,
             self.transport.next_call_id()
         );
-        let _scope_guard = self.transport.enter_call_scope(&call_id, &ctx.scope);
+        let _scope_guard =
+            self.transport
+                .enter_call_scope(&call_id, &ctx.scope, self.bound_lease.as_ref());
         let params = AbiCommandCallParams {
             call_id: call_id.clone(),
             command: self.spec.name.clone(),
@@ -392,7 +394,9 @@ impl AbiCommand for RpcAbiCommand {
             self.spec.name,
             self.transport.next_call_id()
         );
-        let _scope_guard = self.transport.enter_call_scope(&call_id, &ctx.scope);
+        let _scope_guard =
+            self.transport
+                .enter_call_scope(&call_id, &ctx.scope, self.bound_lease.as_ref());
         let params = AbiCommandCompleteParams {
             call_id: call_id.clone(),
             command: self.spec.name.clone(),
@@ -483,7 +487,9 @@ impl ServiceHandler for RpcAbiServiceHandler {
             self.method,
             self.transport.next_call_id()
         );
-        let _guard = self.transport.enter_call_scope(&call_id, &call.scope);
+        let _guard = self
+            .transport
+            .enter_call_scope(&call_id, &call.scope, call.lease.as_ref());
         let params = json!({
             "call_id": call_id,
             "method": self.method,

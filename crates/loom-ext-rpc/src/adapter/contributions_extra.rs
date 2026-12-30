@@ -24,7 +24,7 @@ use crate::adapter::transport::RpcAsyncTransport;
 pub(crate) struct RpcAbiProvider {
     name: String,
     transport: RpcAsyncTransport,
-    bound_scope: Option<AbiExecutionScope>,
+    bound_scope: AbiExecutionScope,
     bound_lease: Option<CallLease>,
 }
 
@@ -32,7 +32,7 @@ impl RpcAbiProvider {
     pub(crate) fn new(
         name: String,
         transport: RpcAsyncTransport,
-        bound_scope: Option<AbiExecutionScope>,
+        bound_scope: AbiExecutionScope,
     ) -> Self {
         Self {
             name,
@@ -50,7 +50,7 @@ impl RpcAbiProvider {
         Self {
             name: self.name.clone(),
             transport: self.transport.clone(),
-            bound_scope: Some(scope),
+            bound_scope: scope,
             bound_lease: lease,
         }
     }
@@ -64,10 +64,7 @@ impl ModelProvider for RpcAbiProvider {
     fn stream(&self, request: ModelRequest) -> ModelStream {
         let transport = self.transport.clone();
         let name = self.name.clone();
-        let scope = self
-            .bound_scope
-            .clone()
-            .unwrap_or_else(|| self.transport.current_scope());
+        let scope = self.bound_scope.clone();
         let lease = self.bound_lease.clone();
         let call_id = format!(
             "rpc-abi-provider-{}-{}",
@@ -79,7 +76,7 @@ impl ModelProvider for RpcAbiProvider {
         let (tx, rx) = futures::channel::mpsc::unbounded::<ModelEvent>();
         let emitted = Arc::new(AtomicUsize::new(0));
         let request_fut = async move {
-            let _scope_guard = transport.enter_call_scope(&call_id, &scope);
+            let _scope_guard = transport.enter_call_scope(&call_id, &scope, lease.as_ref());
             let _stream_guard = transport.register_provider_stream(
                 call_id.clone(),
                 tx.clone(),
@@ -202,7 +199,9 @@ impl AbiSessionMutationHandler for RpcAbiSessionMutationHandler {
     ) -> Result<SessionMutationDecision, LoomError> {
         let effective_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
         let call_id = format!("rpc-abi-mutation-{}", self.transport.next_call_id());
-        let _guard = self.transport.enter_call_scope(&call_id, &effective_scope);
+        let _guard =
+            self.transport
+                .enter_call_scope(&call_id, &effective_scope, self.bound_lease.as_ref());
         let params = json!({
             "call_id": call_id,
             "mutation": mutation,
@@ -285,7 +284,9 @@ impl AbiCompactionHandler for RpcAbiCompactionHandler {
     ) -> Result<AbiCompactionResult, LoomError> {
         let effective_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
         let call_id = format!("rpc-abi-compact-{}", self.transport.next_call_id());
-        let _guard = self.transport.enter_call_scope(&call_id, &effective_scope);
+        let _guard =
+            self.transport
+                .enter_call_scope(&call_id, &effective_scope, self.bound_lease.as_ref());
         let params = json!({
             "call_id": call_id,
             "request": request,

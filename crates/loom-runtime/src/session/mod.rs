@@ -414,13 +414,16 @@ impl RuntimeSession {
                 )?;
                 crate::catalog::refresh_resolved_model_info(&config, &catalog, &mut resolved);
             }
-            host.set_active_scope(initial_scope.clone());
         }
         #[cfg_attr(not(feature = "extensions"), allow(unused_mut))]
         let mut selection_hooks = hooks.hooks.clone();
         #[cfg(feature = "extensions")]
-        if let Some(host) = &composite_host {
-            for hook in host.contributions().hooks() {
+        let _selection_scoped = composite_host
+            .as_ref()
+            .map(|host| host.scoped_contributions_guarded(initial_scope.clone()));
+        #[cfg(feature = "extensions")]
+        if let Some(scoped) = &_selection_scoped {
+            for hook in scoped.contributions().hooks() {
                 selection_hooks
                     .add_with_registration(Arc::clone(&hook.hook), hook.registration.clone());
             }
@@ -442,27 +445,8 @@ impl RuntimeSession {
             hooks.env_keys.as_ref().map(|keys| keys.base_url.as_str()),
             &env,
         )?;
-        #[cfg_attr(not(feature = "extensions"), allow(unused_variables))]
-        let selected_scope = {
-            let metadata = hooks
-                .scope_metadata_provider
-                .as_ref()
-                .map(|provider| provider())
-                .unwrap_or_default();
-            session_scope(
-                &session_id,
-                &workspace,
-                services.config_dir(),
-                &resolved,
-                &permission_mode,
-                initial_trigger,
-                metadata,
-            )
-        };
         #[cfg(feature = "extensions")]
-        if let Some(host) = &composite_host {
-            host.set_active_scope(selected_scope);
-        }
+        drop(_selection_scoped);
         if let Some(validator) = &hooks.model_config_validator {
             validator.validate(&config, &catalog, &resolved)?;
         }
@@ -874,7 +858,6 @@ impl RuntimeSession {
         if let Err(error) = self.rebuild_agent() {
             self.config = old_config;
             self.resolved = old_resolved;
-            self.refresh_extension_scope();
             return Err(error);
         }
         Ok(())

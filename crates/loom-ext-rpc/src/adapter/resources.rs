@@ -551,9 +551,11 @@ impl RpcResourceDiscoveryHook {
         scope: &AbiExecutionScope,
         cancel: Option<&CancellationToken>,
     ) -> Result<Value, LoomError> {
-        let active_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
+        let effective_scope = self.bound_scope.clone().unwrap_or_else(|| scope.clone());
         let call_id = self.next_call_id();
-        let _scope_guard = self.transport.enter_call_scope(&call_id, &active_scope);
+        let _scope_guard =
+            self.transport
+                .enter_call_scope(&call_id, &effective_scope, self.bound_lease.as_ref());
         let timeout = self.transport.request_timeout();
         let params = HookCallParams {
             call_id: call_id.clone(),
@@ -563,7 +565,7 @@ impl RpcResourceDiscoveryHook {
             timeout_ms: Some(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
             call_lease: self.bound_lease.clone(),
             execution: None,
-            scope: active_scope,
+            scope: effective_scope,
         };
         let params = serde_json::to_value(params).map_err(|error| {
             LoomError::new(

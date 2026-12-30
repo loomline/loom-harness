@@ -211,13 +211,6 @@ impl RuntimeSession {
         self.live_permissions.policy()
     }
 
-    pub(crate) fn refresh_extension_scope(&self) {
-        #[cfg(feature = "extensions")]
-        if let Some(host) = &self.composite_host {
-            host.set_active_scope(self.main_scope());
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn build_middlewares(
         &self,

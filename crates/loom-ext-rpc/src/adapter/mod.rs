@@ -120,12 +120,6 @@ impl AdapterGeneration for RpcAdapterGeneration {
         &self.load_errors
     }
 
-    fn set_active_scope(&self, scope: AbiExecutionScope) {
-        for ext in &self.extensions {
-            ext.transport.set_active_scope(scope.clone());
-        }
-    }
-
     fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
         self.build_scoped_contributions(scope, None, None)
     }
@@ -225,8 +219,9 @@ impl RpcAdapterGeneration {
                 ext.extension_id,
                 ext.transport.next_call_id()
             );
-            ext.transport.record_notify_scope(&call_id, &scope);
             let lease = self.resolve_lease(&ext.extension_id, leases);
+            ext.transport
+                .record_notify_scope(&call_id, &scope, lease.as_ref());
             let mut params = json!({
                 "call_id": call_id,
                 "event": &event,
@@ -271,7 +266,9 @@ impl RpcAdapterGeneration {
                 ext.extension_id,
                 ext.transport.next_call_id()
             );
-            ext.transport.record_notify_scope(&call_id, &envelope.scope);
+            let lease = self.resolve_lease(&ext.extension_id, leases);
+            ext.transport
+                .record_notify_scope(&call_id, &envelope.scope, lease.as_ref());
             let mut params = match serde_json::to_value(&envelope) {
                 Ok(value) => value,
                 Err(error) => {
@@ -286,7 +283,7 @@ impl RpcAdapterGeneration {
             };
             if let Some(map) = params.as_object_mut() {
                 map.insert("call_id".to_string(), Value::String(call_id));
-                if let Some(lease) = self.resolve_lease(&ext.extension_id, leases)
+                if let Some(lease) = lease
                     && let Ok(value) = serde_json::to_value(lease)
                 {
                     map.insert("call_lease".to_string(), value);
@@ -480,18 +477,19 @@ impl RpcRuntimeAdapter {
             generation,
             &launch,
             spec.root_dir.as_deref(),
-            scope.clone(),
             router,
         )?;
 
         let init_result = async {
             let init_call_id = format!("rpc-abi-init-{}-{generation}", spec.id);
-            let _scope_guard = transport.enter_call_scope(&init_call_id, &scope);
+            let _scope_guard =
+                transport.enter_call_scope(&init_call_id, &scope, setup_lease.as_ref());
             let init_params = AbiInitializeParams {
                 protocol_version: crate::protocol::RPC_PROTOCOL_VERSION,
                 api_version: ABI_API_VERSION,
                 extension_id: spec.id.clone(),
                 generation,
+                call_id: Some(init_call_id.clone()),
                 capabilities: granted.iter().cloned().collect(),
                 config: spec.config.clone(),
                 workspace,
@@ -526,7 +524,7 @@ impl RpcRuntimeAdapter {
                     .with_phase(ErrorPhase::Protocol)
                 })?;
             parsed.validate(&spec.id, &granted)?;
-            let loaded = build_contribution(spec, &transport, &granted, parsed)?;
+            let loaded = build_contribution(spec, &transport, &granted, parsed, &scope)?;
             loaded.base_contribution.validate()?;
             Ok::<_, LoomError>(loaded)
         }
@@ -547,18 +545,21 @@ fn build_contribution(
     transport: &RpcAsyncTransport,
     granted: &BTreeSet<String>,
     init: AbiInitializeResult,
+    scope: &AbiExecutionScope,
 ) -> Result<LoadedRpcExtension, LoomError> {
     let mut contribution = ExtensionContribution::new(spec.id.clone(), spec.origin.clone());
     let mut tools = Vec::new();
     for descriptor in init.tools {
         let tool = Arc::new(
-            RpcAbiTool::from_descriptor(descriptor, transport.clone(), None).map_err(|msg| {
-                LoomError::new(
-                    ErrorKind::Upstream,
-                    format!("RPC extension `{}` invalid tool descriptor: {msg}", spec.id),
-                )
-                .with_phase(ErrorPhase::Protocol)
-            })?,
+            RpcAbiTool::from_descriptor(descriptor, transport.clone(), scope.clone()).map_err(
+                |msg| {
+                    LoomError::new(
+                        ErrorKind::Upstream,
+                        format!("RPC extension `{}` invalid tool descriptor: {msg}", spec.id),
+                    )
+                    .with_phase(ErrorPhase::Protocol)
+                },
+            )?,
         );
         contribution
             .tools
@@ -610,7 +611,7 @@ fn build_contribution(
             transport.clone(),
             BTreeSet::from([hook_name]),
             descriptor.handler_id().map(ToOwned::to_owned),
-            None,
+            scope.clone(),
         ));
         contribution.hooks.push(HookContribution::new(
             hook.clone(),
@@ -651,7 +652,11 @@ fn build_contribution(
     for descriptor in init.middlewares {
         let id = descriptor.id().to_string();
         let points = descriptor.resolved_points();
-        let middleware = Arc::new(RpcAbiMiddleware::new(id.clone(), transport.clone(), None));
+        let middleware = Arc::new(RpcAbiMiddleware::new(
+            id.clone(),
+            transport.clone(),
+            scope.clone(),
+        ));
         contribution.middlewares.push(NamedMiddleware::for_points(
             id.clone(),
             points.iter().copied(),
@@ -664,7 +669,7 @@ fn build_contribution(
         let provider = Arc::new(RpcAbiProvider::new(
             provider_desc.name.clone(),
             transport.clone(),
-            None,
+            scope.clone(),
         ));
         contribution.providers.push(
             ProviderContribution::new(provider_desc.name.clone(), provider.clone())

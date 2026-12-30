@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::LoomError;
 use loom_ext::abi::{
-    AbiExecutionScope, AbiExecutionView, AdapterGeneration, AdapterPreview, BusEnvelope, CallLease,
+    AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope, CallLease,
     ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec, HostServiceRouter,
     LifecycleEvent, RuntimeAdapter, RuntimeSupportMatrix,
 };
@@ -95,16 +95,6 @@ impl AdapterGeneration for PartitionedGeneration {
 
     fn load_errors(&self) -> &[ExtensionLoadError] {
         &self.load_errors
-    }
-
-    fn set_active_scope(&self, scope: AbiExecutionScope) {
-        self.primary.set_active_scope(scope.clone());
-        self.secondary.set_active_scope(scope);
-    }
-
-    fn set_active_view(&self, view: AbiExecutionView) {
-        self.primary.set_active_view(view.clone());
-        self.secondary.set_active_view(view);
     }
 
     fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {

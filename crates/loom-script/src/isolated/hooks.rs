@@ -40,7 +40,7 @@ pub(crate) struct IsolatedHookEntry {
 pub(crate) struct IsolatedHook {
     vm: IsolatedVm,
     hooks: Vec<IsolatedHookEntry>,
-    bound_scope: Option<AbiExecutionScope>,
+    bound_scope: AbiExecutionScope,
     bound_lease: Option<CallLease>,
 }
 
@@ -48,7 +48,7 @@ impl IsolatedHook {
     pub(crate) fn new(
         vm: IsolatedVm,
         hooks: Vec<IsolatedHookEntry>,
-        bound_scope: Option<AbiExecutionScope>,
+        bound_scope: AbiExecutionScope,
         bound_lease: Option<CallLease>,
     ) -> Self {
         Self {
@@ -64,9 +64,7 @@ impl IsolatedHook {
     }
 
     fn resolve_scope(&self) -> AbiExecutionScope {
-        self.bound_scope
-            .clone()
-            .unwrap_or_else(|| self.vm.current_scope())
+        self.bound_scope.clone()
     }
 
     fn hooks_for(&self, kind: IsolatedHookKind) -> impl Iterator<Item = &IsolatedHookEntry> {

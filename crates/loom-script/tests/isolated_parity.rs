@@ -583,7 +583,7 @@ loom.register_tool{
 }
 
 #[tokio::test]
-async fn set_active_scope_and_scoped_contributions_propagate_subagent_scope() {
+async fn scoped_contributions_propagate_subagent_scope() {
     let dir = tempfile::tempdir().unwrap();
     let spec = make_spec(
         "scoped",
@@ -615,15 +615,9 @@ loom.register_tool{
     let root = AbiExecutionScope::root("root-sess")
         .with_host_metadata("config_dir", "/cfg")
         .with_host_metadata("plan_mode", true);
-    generation.set_active_scope(root.clone());
+    let root_set = generation.scoped_contributions(root.clone());
 
-    let root_tool = generation
-        .contributions()
-        .tools()
-        .next()
-        .unwrap()
-        .tool
-        .clone();
+    let root_tool = root_set.tools().next().unwrap().tool.clone();
     let root_res = root_tool.execute(json!({}), tool_ctx("who")).await;
     let root_json: Value = serde_json::from_str(&text_of(&root_res)).unwrap();
     assert_eq!(root_json["session_id"], "root-sess");
@@ -765,7 +759,7 @@ async fn real_loom_goal_extension_loads_and_runs_lifecycle() {
     assert_eq!(generation.contributions().hooks().count(), 1);
 
     let scope = AbiExecutionScope::root("goal-sess");
-    generation.set_active_scope(scope.clone());
+    let scoped = generation.scoped_contributions(scope.clone());
 
     generation
         .dispatch_lifecycle(
@@ -820,8 +814,7 @@ async fn real_loom_goal_extension_loads_and_runs_lifecycle() {
         "{set_out:?}"
     );
 
-    let get_tool = generation
-        .contributions()
+    let get_tool = scoped
         .tools()
         .find(|t| t.tool.name() == "get_goal")
         .unwrap()

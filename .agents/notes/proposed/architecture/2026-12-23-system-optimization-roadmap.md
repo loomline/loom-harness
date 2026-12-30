@@ -17,7 +17,7 @@ The authoritative cross-cutting plan lives in [docs/system-optimization-plan.md]
 
 ## Proposal
 
-Adopt one cross-cutting architecture anchored on two foundational substrates — **Execution Context** ([2026-12-23-execution-context.md](2026-12-23-execution-context.md)) for the control/service plane and **Canonical Session Log** ([2026-12-23-session-persistence.md](2026-12-23-session-persistence.md)) for atomic commits and recovery — governed by the global boundaries, conflict resolutions (`C1`–`C14`), engineering pillars (`E1`–`E4`), and unified Phase 0–6 roadmap below.
+Adopt one cross-cutting architecture anchored on two foundational substrates — **Execution Context** ([2026-12-23-execution-context.md](../../implemented/architecture/2026-12-23-execution-context.md)) for the control/service plane and **Canonical Session Log** ([2026-12-23-session-persistence.md](2026-12-23-session-persistence.md)) for atomic commits and recovery — governed by the global boundaries, conflict resolutions (`C1`–`C14`), engineering pillars (`E1`–`E4`), and unified Phase 0–6 roadmap below.
 
 ### Global Boundaries and 0.1.0 Evolution Policy
 
@@ -83,7 +83,7 @@ Five capabilities are explicitly deferred outside Phases 0–6:
 
 ### Subsystem Specification Index
 
-- [Execution Context](2026-12-23-execution-context.md) — Phase 1, 2, 5, 6
+- [Execution Context](../../implemented/architecture/2026-12-23-execution-context.md) — Phase 1, 2, 5, 6
 - [Session Persistence and Recovery](2026-12-23-session-persistence.md) — Phase 1, 3, 5, 6
 - [Context Engineering System](../../implemented/architecture/2026-12-23-context-engineering-system.md) — Phase 1, 4A, 4B, 6 (implemented; partially superseded by [Context Management and Cache Stability](../../implemented/architecture/2026-12-29-context-management-and-cache-stability.md))
 - [Unified Hooks Architecture](2026-12-23-hooks-system.md) — Phase 2, 6

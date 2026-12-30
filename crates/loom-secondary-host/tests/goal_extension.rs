@@ -110,7 +110,6 @@ struct GoalTool {
     kind: GoalToolKind,
     goal: GoalRuntime,
     generation: u64,
-    active_scope: Arc<Mutex<Option<AbiExecutionScope>>>,
     router: Arc<dyn HostServiceRouter>,
 }
 
@@ -120,14 +119,9 @@ impl GoalTool {
         goal: &Value,
         status_text: String,
         level: &str,
+        scope: AbiExecutionScope,
         cancel: CancellationToken,
     ) -> Result<(), String> {
-        let scope = self
-            .active_scope
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-            .ok_or_else(|| "missing active scope".to_string())?;
         self.router
             .invoke(ServiceCall {
                 extension_id: GOAL_EXTENSION_ID.to_string(),
@@ -174,8 +168,9 @@ impl Tool for GoalTool {
                     .and_then(Value::as_str)
                     .unwrap_or("unnamed");
                 let goal = self.goal.create(title);
+                let scope = AbiExecutionScope::root(&ctx.execution.session_id);
                 if let Err(error) = self
-                    .persist(&goal, format!("goal: {title}"), "info", ctx.cancel)
+                    .persist(&goal, format!("goal: {title}"), "info", scope, ctx.cancel)
                     .await
                 {
                     return ToolResult::error(error);
@@ -198,11 +193,13 @@ impl Tool for GoalTool {
                     return ToolResult::error("no active goal to update");
                 };
                 let title = goal["title"].as_str().unwrap_or("unnamed").to_string();
+                let scope = AbiExecutionScope::root(&ctx.execution.session_id);
                 if let Err(error) = self
                     .persist(
                         &goal,
                         format!("goal: {title} ({status})"),
                         "success",
+                        scope,
                         ctx.cancel,
                     )
                     .await
@@ -269,19 +266,14 @@ struct GoalExtension {
     goal: GoalRuntime,
     seen: Arc<Mutex<Vec<String>>>,
     continued: AtomicBool,
-    active_scope: Arc<Mutex<Option<AbiExecutionScope>>>,
 }
 
 impl GoalExtension {
-    fn new(
-        seen: Arc<Mutex<Vec<String>>>,
-        active_scope: Arc<Mutex<Option<AbiExecutionScope>>>,
-    ) -> Self {
+    fn new(seen: Arc<Mutex<Vec<String>>>) -> Self {
         Self {
             goal: GoalRuntime::new(),
             seen,
             continued: AtomicBool::new(false),
-            active_scope,
         }
     }
 
@@ -353,7 +345,6 @@ impl NativeExtension for GoalExtension {
                     kind,
                     goal: self.goal.clone(),
                     generation,
-                    active_scope: self.active_scope.clone(),
                     router: router.clone(),
                 }),
             ));
@@ -494,11 +485,7 @@ async fn harness_goal_extension_runs_tools_settled_continuation_and_command_surf
         ))],
     ]));
     let settled_seen = Arc::new(Mutex::new(Vec::new()));
-    let active_scope = Arc::new(Mutex::new(None));
-    let ext = Arc::new(GoalExtension::new(
-        settled_seen.clone(),
-        active_scope.clone(),
-    ));
+    let ext = Arc::new(GoalExtension::new(settled_seen.clone()));
     let adapter = Arc::new(StaticRustAdapter::new().with_extension(ext));
     let source = Arc::new(RecordingSource::new(adapter.extension_specs()));
     let extra_package = write_host_package(&env.dir.path().join("extra-pkg"), "host-pkg");
@@ -516,7 +503,6 @@ async fn harness_goal_extension_runs_tools_settled_continuation_and_command_surf
     let hooks = RuntimeHooks::new().with_package_dir(extra_package.clone());
     let mut session: RuntimeSession =
         env.start(config, "host-model", Some(provider.clone()), options, hooks);
-    *active_scope.lock().unwrap() = Some(session.main_scope());
 
     assert_eq!(source.calls(), 1);
     assert!(session.composite_host().is_some());

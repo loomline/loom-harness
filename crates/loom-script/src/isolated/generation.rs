@@ -73,16 +73,10 @@ impl AdapterGeneration for LuaAdapterGeneration {
         &self.load_errors
     }
 
-    fn set_active_scope(&self, scope: AbiExecutionScope) {
-        for entry in &self.vms {
-            entry.vm.set_active_scope(scope.clone());
-        }
-    }
-
     fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
         let mut set = ExtensionContributionSet::new();
         for entry in &self.vms {
-            set.push(entry.build_contribution(Some(scope.clone())));
+            set.push(entry.build_contribution(scope.clone()));
         }
         set
     }
@@ -94,7 +88,7 @@ impl AdapterGeneration for LuaAdapterGeneration {
     ) -> ExtensionContributionSet {
         let mut set = ExtensionContributionSet::new();
         for entry in &self.vms {
-            set.push(entry.build_contribution_with_lease(Some(scope.clone()), Some(lease.clone())));
+            set.push(entry.build_contribution_with_lease(scope.clone(), Some(lease.clone())));
         }
         set
     }
@@ -107,7 +101,7 @@ impl AdapterGeneration for LuaAdapterGeneration {
         let mut set = ExtensionContributionSet::new();
         for entry in &self.vms {
             let lease = leases.get(&entry.extension_id).cloned();
-            set.push(entry.build_contribution_with_lease(Some(scope.clone()), lease));
+            set.push(entry.build_contribution_with_lease(scope.clone(), lease));
         }
         set
     }

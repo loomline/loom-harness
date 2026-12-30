@@ -42,16 +42,20 @@ pub(super) fn handle_initialize(
         return false;
     }
     let result = hardening_init_result(init_mode).expect("checked");
+    let call_id = params.get("call_id").cloned();
     let lease = params.get("call_lease").cloned();
     let shared_clone = Arc::clone(shared);
     let id = id.clone();
     thread::spawn(move || {
-        let invoke_params = json!({
+        let mut invoke_params = json!({
             "service": "custom",
             "method": "init_ping",
             "params": { "phase": "initialize" },
             "call_lease": lease,
         });
+        if let (Some(cid), Some(obj)) = (call_id, invoke_params.as_object_mut()) {
+            obj.insert("call_id".to_string(), cid);
+        }
         match shared_clone.invoke_host("service/invoke", invoke_params) {
             Ok(_) => shared_clone.respond_result(&id, result),
             Err(err) => shared_clone.respond_error(&id, -32001, &err),

@@ -117,8 +117,14 @@ async fn load_with_configs(
 }
 
 async fn call_tool(generation: &dyn AdapterGeneration, name: &str) -> loom_core::ToolResult {
-    let tool = generation
-        .contributions()
+    call_tool_in_set(generation.contributions(), name).await
+}
+
+async fn call_tool_in_set(
+    contributions: &loom_ext::abi::ExtensionContributionSet,
+    name: &str,
+) -> loom_core::ToolResult {
+    let tool = contributions
         .tools()
         .find(|contrib| contrib.tool.name() == name)
         .unwrap_or_else(|| panic!("tool `{name}` not registered"))
@@ -445,7 +451,7 @@ fn scope(session: &str, agent: &str) -> AbiExecutionScope {
 }
 
 #[tokio::test]
-async fn session_scope_flows_through_lifecycle_and_active_scope_updates() {
+async fn session_scope_flows_through_lifecycle_and_scoped_contributions() {
     let dir = tempfile::tempdir().unwrap();
     write_script(
         dir.path(),
@@ -498,8 +504,8 @@ end }
         })
     );
 
-    generation.set_active_scope(scope("sess-scope", "agent-a"));
-    let result = call_tool(generation.as_ref(), "probe").await;
+    let scoped = generation.scoped_contributions(scope("sess-scope", "agent-a"));
+    let result = call_tool_in_set(&scoped, "probe").await;
     assert_eq!(text_result(&result), "sess-scope:agent-a:sess-scope");
 
     generation

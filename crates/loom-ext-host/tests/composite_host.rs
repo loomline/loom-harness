@@ -225,7 +225,6 @@ impl NativeExtension for VetoExt {
 struct ScopeTrackingGeneration {
     generation: u64,
     contributions: ExtensionContributionSet,
-    active_scopes: Arc<Mutex<Vec<AbiExecutionScope>>>,
     runtime_errors: Mutex<Vec<ExtensionLoadError>>,
 }
 
@@ -241,10 +240,6 @@ impl AdapterGeneration for ScopeTrackingGeneration {
 
     fn load_errors(&self) -> &[ExtensionLoadError] {
         &[]
-    }
-
-    fn set_active_scope(&self, scope: AbiExecutionScope) {
-        self.active_scopes.lock().unwrap().push(scope);
     }
 
     fn scoped_contributions(&self, scope: AbiExecutionScope) -> ExtensionContributionSet {
@@ -277,9 +272,7 @@ impl AdapterGeneration for ScopeTrackingGeneration {
     }
 }
 
-struct ScopeTrackingAdapter {
-    active_scopes: Arc<Mutex<Vec<AbiExecutionScope>>>,
-}
+struct ScopeTrackingAdapter;
 
 #[async_trait]
 impl RuntimeAdapter for ScopeTrackingAdapter {
@@ -310,7 +303,6 @@ impl RuntimeAdapter for ScopeTrackingAdapter {
         Ok(Box::new(ScopeTrackingGeneration {
             generation,
             contributions: c,
-            active_scopes: self.active_scopes.clone(),
             runtime_errors: Mutex::new(vec![ExtensionLoadError::new(
                 "tracker",
                 "track",
@@ -322,11 +314,8 @@ impl RuntimeAdapter for ScopeTrackingAdapter {
 
 #[tokio::test]
 async fn composite_host_exposes_infos_errors_scopes_mutations_and_services() {
-    let active_scopes = Arc::new(Mutex::new(Vec::new()));
     let native = Arc::new(StaticRustAdapter::new().with_extension(Arc::new(VetoExt)));
-    let tracker = Arc::new(ScopeTrackingAdapter {
-        active_scopes: active_scopes.clone(),
-    });
+    let tracker = Arc::new(ScopeTrackingAdapter);
     let bus = Arc::new(LazyBusService::new());
     let jobs = Arc::new(ScopedJobService::new());
     let ui = Arc::new(ScopedUiService::new());
@@ -396,13 +385,8 @@ async fn composite_host_exposes_infos_errors_scopes_mutations_and_services() {
     assert_eq!(runtime_errors[0].message, "transient runtime issue");
     assert!(host.take_runtime_errors().is_empty());
 
-    // set_active_scope & scoped_contributions delegate to adapters.
+    // scoped_contributions delegates explicitly per scope to adapters.
     let child = AbiExecutionScope::child(&scope, "child-9");
-    host.set_active_scope(child.clone());
-    assert_eq!(
-        active_scopes.lock().unwrap().as_slice(),
-        std::slice::from_ref(&child)
-    );
     let scoped = host.scoped_contributions(child);
     assert!(
         scoped

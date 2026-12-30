@@ -559,7 +559,6 @@ impl RuntimeSession {
         if let Err(error) = self.rebuild_agent() {
             self.permission_mode = previous.clone();
             self.live_permissions.set_mode(previous);
-            self.refresh_extension_scope();
             return Err(error);
         }
         if let Err(error) = self.store.append(
@@ -571,10 +570,8 @@ impl RuntimeSession {
             self.permission_mode = previous.clone();
             self.live_permissions.set_mode(previous);
             let _ = self.rebuild_agent();
-            self.refresh_extension_scope();
             return Err(error);
         }
-        self.refresh_extension_scope();
         Ok(())
     }
 

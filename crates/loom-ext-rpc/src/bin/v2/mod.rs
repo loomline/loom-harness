@@ -692,6 +692,22 @@ fn handle_tool_call(shared: Arc<V2Shared>, tool_mode: &str, id: Value, params: V
                 "params": args.get("params").cloned().unwrap_or(Value::Null),
                 "call_id": call_id,
             });
+            if let Some(lease) = params.get("call_lease") {
+                req["call_lease"] = lease.clone();
+            }
+            if let Some(override_lease) = args.get("override_lease") {
+                req["call_lease"] = override_lease.clone();
+            }
+            if args.get("omit_call_lease").and_then(Value::as_bool) == Some(true)
+                && let Some(obj) = req.as_object_mut()
+            {
+                obj.remove("call_lease");
+            }
+            if args.get("omit_call_id").and_then(Value::as_bool) == Some(true)
+                && let Some(obj) = req.as_object_mut()
+            {
+                obj.remove("call_id");
+            }
             if let Some(spoof_call_id) = args.get("spoof_call_id") {
                 req["call_id"] = spoof_call_id.clone();
             }

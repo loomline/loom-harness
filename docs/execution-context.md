@@ -2,7 +2,7 @@
 
 English | [中文](zh/execution-context.md)
 
-> Companion design record: [2026-12-23-execution-context.md](../.agents/notes/proposed/architecture/2026-12-23-execution-context.md) | Cross-cutting plan: [System Optimization Plan](system-optimization-plan.md)
+> Companion design record: [2026-12-23-execution-context.md](../.agents/notes/implemented/architecture/2026-12-23-execution-context.md) | Cross-cutting plan: [System Optimization Plan](system-optimization-plan.md)
 >
 > Status: proposed architecture. This document specifies target contracts, not APIs that already exist. Together with [Session Persistence](session-persistence.md) (the canonical atomic-commit log substrate), Execution Context forms the dual substrate of `loom-harness`. For the model-request projection, prefix-cache, compression, and `S0`–`S3` contracts, see [Context Engineering](context-engineering.md).
 

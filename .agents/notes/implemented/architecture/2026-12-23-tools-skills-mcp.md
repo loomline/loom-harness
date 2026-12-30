@@ -93,7 +93,7 @@ Marking a revoked or uninstalled tool `Hidden` blurs "registered for host-only u
 
 - [System Optimization Roadmap](../../proposed/architecture/2026-12-23-system-optimization-roadmap.md)
 - [Context Engineering System](./2026-12-23-context-engineering-system.md)
-- [Execution Context](../../proposed/architecture/2026-12-23-execution-context.md)
+- [Execution Context](2026-12-23-execution-context.md)
 - [Approval System](../../proposed/architecture/2026-12-23-approval-system.md)
 - [Hooks System](../../proposed/architecture/2026-12-23-hooks-system.md)
 - [Subagent System](./2026-12-23-subagent-system.md)

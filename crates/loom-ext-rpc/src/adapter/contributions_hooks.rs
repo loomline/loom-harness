@@ -25,7 +25,7 @@ pub(crate) struct RpcAbiHook {
     transport: RpcAsyncTransport,
     supported_hooks: BTreeSet<String>,
     handler_id: Option<String>,
-    bound_scope: Option<AbiExecutionScope>,
+    bound_scope: AbiExecutionScope,
     bound_lease: Option<CallLease>,
 }
 
@@ -34,7 +34,7 @@ impl RpcAbiHook {
         transport: RpcAsyncTransport,
         supported_hooks: BTreeSet<String>,
         handler_id: Option<String>,
-        bound_scope: Option<AbiExecutionScope>,
+        bound_scope: AbiExecutionScope,
     ) -> Self {
         Self {
             transport,
@@ -54,7 +54,7 @@ impl RpcAbiHook {
             transport: self.transport.clone(),
             supported_hooks: self.supported_hooks.clone(),
             handler_id: self.handler_id.clone(),
-            bound_scope: Some(scope),
+            bound_scope: scope,
             bound_lease: lease,
         }
     }
@@ -74,15 +74,14 @@ impl RpcAbiHook {
         cancel: Option<&loom_core::CancellationToken>,
         call_id_hint: Option<&str>,
     ) -> Result<Value, LoomError> {
-        let scope = self
-            .bound_scope
-            .clone()
-            .unwrap_or_else(|| self.transport.current_scope());
+        let scope = self.bound_scope.clone();
         let call_id = call_id_hint
             .filter(|id| !id.trim().is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| self.next_call_id(hook));
-        let _scope_guard = self.transport.enter_call_scope(&call_id, &scope);
+        let _scope_guard =
+            self.transport
+                .enter_call_scope(&call_id, &scope, self.bound_lease.as_ref());
         let timeout = self.transport.request_timeout();
         let params = HookCallParams {
             call_id: call_id.clone(),

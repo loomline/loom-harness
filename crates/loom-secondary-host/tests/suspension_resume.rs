@@ -56,8 +56,6 @@ impl AdapterGeneration for EmptyGen {
         &[]
     }
 
-    fn set_active_scope(&self, _scope: AbiExecutionScope) {}
-
     fn scoped_contributions(&self, _scope: AbiExecutionScope) -> ExtensionContributionSet {
         self.set.clone()
     }

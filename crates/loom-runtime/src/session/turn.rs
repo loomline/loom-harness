@@ -102,7 +102,6 @@ impl RuntimeSession {
             if let Some(provider) = previous_provider {
                 self.provider = provider;
             }
-            self.refresh_extension_scope();
             return Err(error);
         }
         if target_changed {
@@ -220,7 +219,6 @@ impl RuntimeSession {
         }
         self.note_user_prompt();
         self.set_last_trigger("user");
-        self.refresh_extension_scope();
         #[cfg(feature = "extensions")]
         if let Some(ui) = self.composite_host.as_ref().and_then(|host| host.ui()) {
             ui.clear_ephemeral_for_session(&self.session_id);
@@ -299,7 +297,6 @@ impl RuntimeSession {
             }
         };
         self.set_last_trigger(trigger);
-        self.refresh_extension_scope();
         let sink = self.services.event_sink();
         let mut forward = |env: &AgentEventEnvelope| {
             on_envelope(env);
@@ -359,7 +356,6 @@ impl RuntimeSession {
             )
             .await?;
         }
-        self.refresh_extension_scope();
         #[cfg(feature = "mcp")]
         {
             let policy = self.services.mcp_connect_policy();

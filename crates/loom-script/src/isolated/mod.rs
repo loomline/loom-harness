@@ -137,14 +137,14 @@ pub(super) struct LoadedVmHandlers {
 impl LoadedVmHandlers {
     pub(super) fn build_contribution(
         &self,
-        bound_scope: Option<AbiExecutionScope>,
+        bound_scope: AbiExecutionScope,
     ) -> ExtensionContribution {
         self.build_contribution_with_lease(bound_scope, None)
     }
 
     pub(super) fn build_contribution_with_lease(
         &self,
-        bound_scope: Option<AbiExecutionScope>,
+        bound_scope: AbiExecutionScope,
         bound_lease: Option<CallLease>,
     ) -> ExtensionContribution {
         let mut contribution = ExtensionContribution::new(&self.extension_id, self.origin.clone());
@@ -195,7 +195,7 @@ impl LoadedVmHandlers {
                             *kind,
                             event_name.clone(),
                             callback_key.clone(),
-                            bound_scope.clone(),
+                            Some(bound_scope.clone()),
                             bound_lease.clone(),
                         )),
                     ));
@@ -209,7 +209,7 @@ impl LoadedVmHandlers {
                             self.vm.clone(),
                             event_name.clone(),
                             callback_key.clone(),
-                            bound_scope.clone(),
+                            Some(bound_scope.clone()),
                             bound_lease.clone(),
                         ),
                     ));
@@ -279,7 +279,7 @@ impl LoadedVmHandlers {
                                 self.vm.clone(),
                                 point.clone(),
                                 callback_key.clone(),
-                                bound_scope.clone(),
+                                Some(bound_scope.clone()),
                                 bound_lease.clone(),
                             )),
                         ));
@@ -442,7 +442,13 @@ impl LuaRuntimeAdapter {
             },
         };
         let outcome = vm
-            .execute_script(entry_path, script, scope, setup_lease, vm.child_cancel())
+            .execute_script(
+                entry_path,
+                script,
+                scope.clone(),
+                setup_lease,
+                vm.child_cancel(),
+            )
             .await
             .map_err(|msg| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, msg))?;
 
@@ -605,7 +611,7 @@ impl LuaRuntimeAdapter {
             allow_context_read,
             allow_prompt_modify,
         };
-        let contribution = handlers.build_contribution(None);
+        let contribution = handlers.build_contribution(scope);
         if let Err(error) = contribution.validate() {
             handlers.vm.shutdown(Duration::from_millis(50)).await;
             return Err(ExtensionLoadError::new(

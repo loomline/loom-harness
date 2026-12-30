@@ -15,7 +15,7 @@ Concrete symptoms found in the tree:
 - **Token estimates drift.** `loom-providers` [tokens.rs](../../../../crates/loom-providers/src/tokens.rs) and [loom-compaction](../../../../crates/loom-compaction/src/lib.rs) each own chars-per-token and media constants.
 - **Media gating is in the wrong layer.** Capability checks live in the coding agent ([media.rs](../../../../crates/loom-coding-agent/src/media.rs)), not at the provider request boundary, and do not read effective `ModelInfo` capabilities. A secondary host can send unsupported media and get a vendor error instead of `UnsupportedMedia`.
 - **Structured output is asymmetric.** `response_schema` is silently ignored on Anthropic; the catalog has no `structured_output` strategy.
-- **Attempts lack execution context.** `ModelRequest` carries a bare `cancel` field rather than the attempt identity, deadline, and trace required by [Execution Context](2026-12-23-execution-context.md).
+- **Attempts lack execution context.** `ModelRequest` carries a bare `cancel` field rather than the attempt identity, deadline, and trace required by [Execution Context](../../implemented/architecture/2026-12-23-execution-context.md).
 - **Observability is off-wire.** `ContextReport` and attempt reports stay in tracing; [model/list](../../../../crates/loom-protocol/src/results.rs) exposes four fields and no capability/pricing data.
 - **No routing seam.** Selection runs once before a call; an optional host-owned fallback/router middleware is **Deferred / Future Track** per [System Optimization Roadmap](2026-12-23-system-optimization-roadmap.md).
 
