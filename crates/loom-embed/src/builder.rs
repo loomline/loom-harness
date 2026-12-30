@@ -184,6 +184,11 @@ pub struct EmbeddingBuilder {
     package_validator: Option<Arc<dyn PackageValidator>>,
     #[cfg(feature = "tasks")]
     task_registry: Option<Arc<loom_tasks::TaskRegistry>>,
+    #[cfg(feature = "tasks")]
+    pub(crate) task_backend: Option<Arc<dyn loom_tasks::TaskBackend>>,
+    #[cfg(feature = "tools")]
+    pub(crate) tools_config: Option<loom_tools::BaseToolsConfig>,
+    pub(crate) contributors: Vec<crate::execution_contributor::BuilderContributor>,
     pub(crate) hooks: RuntimeHooks,
     #[cfg(feature = "app-server")]
     pub(crate) hooks_factory: Option<HooksFactory>,
@@ -254,6 +259,11 @@ impl EmbeddingBuilder {
             package_validator: None,
             #[cfg(feature = "tasks")]
             task_registry: None,
+            #[cfg(feature = "tasks")]
+            task_backend: None,
+            #[cfg(feature = "tools")]
+            tools_config: None,
+            contributors: Vec::new(),
             hooks: RuntimeHooks::default(),
             #[cfg(feature = "app-server")]
             hooks_factory: None,
@@ -537,10 +547,13 @@ impl EmbeddingBuilder {
     /// Registers the standard base tool set bound to this builder's workspace
     /// root using the supplied [`loom_tools::BaseToolsConfig`] (for example to
     /// replace the shell or search backend or tighten image limits).
+    ///
+    /// When [`ExecutionContributor`](crate::ExecutionContributor)s are
+    /// registered, they receive this config to wrap or replace before tools
+    /// are built.
     #[cfg(feature = "tools")]
     pub fn with_tools_config(mut self, config: loom_tools::BaseToolsConfig) -> Self {
-        let tools = loom_tools::base_tools(self.workspace.clone(), config);
-        self.hooks.base_tools.extend(tools);
+        self.tools_config = Some(config);
         self
     }
 
@@ -956,16 +969,16 @@ impl EmbeddingBuilder {
     }
 
     #[cfg(feature = "app-server")]
-    fn install_broker(&self, session: &mut RuntimeSession) {
+    pub(crate) fn install_broker(&self, session: &mut RuntimeSession) {
         if let Some(broker) = self.host_broker() {
             session.set_extension_ui_broker(Some(broker));
         }
     }
 
     #[cfg(not(feature = "app-server"))]
-    fn install_broker(&self, _session: &mut RuntimeSession) {}
+    pub(crate) fn install_broker(&self, _session: &mut RuntimeSession) {}
 
-    fn resolve_for_builder(
+    pub(crate) fn resolve_for_builder(
         &self,
         session_id: Option<&str>,
     ) -> Result<
@@ -1024,8 +1037,13 @@ impl EmbeddingBuilder {
     }
 
     /// Creates a new session with all configured injectables.
+    ///
+    /// Fails closed when async contributors are registered; use
+    /// [`Self::build_session_async`] in that case.
     pub fn build_session(&self) -> Result<EmbeddedSession, LoomError> {
-        let (paths, config, resolved, options, hooks) = self.resolve_for_builder(None)?;
+        let (paths, config, resolved, mut options, mut hooks) = self.resolve_for_builder(None)?;
+        crate::execution_contributor::ensure_no_async_contributors(&self.contributors, &hooks)?;
+        self.apply_sync_overrides(&mut options, &mut hooks);
         let mut session = RuntimeSession::new(
             paths,
             config,
@@ -1039,9 +1057,14 @@ impl EmbeddingBuilder {
     }
 
     /// Resumes an existing session with all configured injectables.
+    ///
+    /// Fails closed when async contributors are registered; use
+    /// [`Self::resume_session_async`] in that case.
     pub fn resume_session(&self, session_id: &str) -> Result<EmbeddedSession, LoomError> {
-        let (paths, config, resolved, options, hooks) =
+        let (paths, config, resolved, mut options, mut hooks) =
             self.resolve_for_builder(Some(session_id))?;
+        crate::execution_contributor::ensure_no_async_contributors(&self.contributors, &hooks)?;
+        self.apply_sync_overrides(&mut options, &mut hooks);
         let mut session = RuntimeSession::resume(
             paths,
             config,

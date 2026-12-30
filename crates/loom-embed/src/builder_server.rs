@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use loom_app_server::{BackendCapabilities, BackendFactory, ServerConfig, serve};
+use loom_app_server::{
+    AsyncBackendFactory, BackendCapabilities, BackendFactory, ServerConfig, serve, serve_async,
+};
 use loom_artifacts::file::FileBlobStore;
 use loom_core::{ErrorKind, LoomError};
 use loom_protocol::WorkspaceInfo;
@@ -25,6 +27,10 @@ impl EmbeddingBuilder {
     /// control handle, and provider override. Fails closed when no state dir
     /// name was supplied on workspace-backed builders.
     pub fn session_factory(&self) -> Result<BackendFactory, LoomError> {
+        crate::execution_contributor::ensure_no_async_contributors(
+            &self.contributors,
+            &self.hooks,
+        )?;
         let paths = self.session_paths()?;
         let config = self.effective_config();
         let options = self.session_options();
@@ -34,13 +40,37 @@ impl EmbeddingBuilder {
         let approval_recorder = self.approval_recorder.clone();
         let active_subagents = self.active_subagents.clone();
         let subsession_control = self.subsession_control.clone();
+        let workspace = self.workspace.clone();
+        #[cfg(feature = "tools")]
+        let tools_config = self.tools_config.clone();
+        #[cfg(feature = "tasks")]
+        let task_backend = self.task_backend.clone();
         Ok(Arc::new(move |request| {
-            let session_hooks = match &hooks_factory {
+            #[cfg_attr(not(feature = "tools"), allow(unused_mut))]
+            let mut session_hooks = match &hooks_factory {
                 Some(factory) => factory(&request),
                 None => hooks.clone(),
             };
+            crate::execution_contributor::ensure_no_async_contributors(&[], &session_hooks)?;
+            #[cfg_attr(not(feature = "tasks"), allow(unused_mut))]
+            let mut session_options = options.clone();
+            #[cfg(any(feature = "tools", feature = "tasks"))]
+            crate::execution_contributor::apply_sync_execution_overrides(
+                #[cfg(feature = "tools")]
+                &workspace,
+                #[cfg(feature = "tools")]
+                tools_config.as_ref(),
+                #[cfg(feature = "tasks")]
+                task_backend.as_ref(),
+                #[cfg(feature = "tasks")]
+                &mut session_options,
+                #[cfg(feature = "tools")]
+                &mut session_hooks,
+            );
+            #[cfg(not(any(feature = "tools", feature = "tasks")))]
+            let _ = &workspace;
             let mut session_config = config.clone();
-            let services = SessionServices::new(paths.clone(), options.clone());
+            let services = SessionServices::new(paths.clone(), session_options.clone());
             let catalog = try_build_catalog_with_base(
                 &session_config,
                 services.base_model_catalog().clone(),
@@ -78,7 +108,7 @@ impl EmbeddingBuilder {
                     resolved,
                     session_id,
                     provider.clone(),
-                    options.clone(),
+                    session_options,
                     session_hooks,
                 ),
                 None => RuntimeSession::new(
@@ -86,7 +116,7 @@ impl EmbeddingBuilder {
                     session_config,
                     resolved,
                     provider.clone(),
-                    options.clone(),
+                    session_options,
                     session_hooks,
                 ),
             }
@@ -111,6 +141,147 @@ impl EmbeddingBuilder {
             }
             Ok(Box::new(backend))
         }))
+    }
+
+    /// Asynchronous backend factory supporting [`crate::SessionContributor`]
+    /// and [`crate::ExecutionContributor`] attach/rollback per session and
+    /// async shutdown hooks on session close.
+    pub fn session_factory_async(&self) -> Result<AsyncBackendFactory, LoomError> {
+        let paths = self.session_paths()?;
+        let config = self.effective_config();
+        let options = self.session_options();
+        let hooks = self.hooks.clone();
+        let hooks_factory = self.hooks_factory.clone();
+        let provider = self.provider.clone();
+        let approval_recorder = self.approval_recorder.clone();
+        let active_subagents = self.active_subagents.clone();
+        let subsession_control = self.subsession_control.clone();
+        let workspace = self.workspace.clone();
+        let contributors = self.contributors.clone();
+        #[cfg(feature = "tools")]
+        let tools_config = self.tools_config.clone();
+        #[cfg(feature = "tasks")]
+        let task_backend = self.task_backend.clone();
+        Ok(Arc::new(move |request| {
+            let paths = paths.clone();
+            let config = config.clone();
+            let options = options.clone();
+            let hooks = hooks.clone();
+            let hooks_factory = hooks_factory.clone();
+            let provider = provider.clone();
+            let approval_recorder = approval_recorder.clone();
+            let active_subagents = active_subagents.clone();
+            let subsession_control = subsession_control.clone();
+            let workspace = workspace.clone();
+            let contributors = contributors.clone();
+            #[cfg(feature = "tools")]
+            let tools_config = tools_config.clone();
+            #[cfg(feature = "tasks")]
+            let task_backend = task_backend.clone();
+            Box::pin(async move {
+                #[cfg_attr(not(feature = "tools"), allow(unused_mut))]
+                let mut session_hooks = match &hooks_factory {
+                    Some(factory) => factory(&request),
+                    None => hooks,
+                };
+                let mut session_options = options;
+                crate::execution_contributor::prepare_contributors(
+                    &workspace,
+                    &contributors,
+                    #[cfg(feature = "tools")]
+                    tools_config.as_ref(),
+                    #[cfg(feature = "tasks")]
+                    task_backend.as_ref(),
+                    &mut session_options,
+                    &mut session_hooks,
+                );
+                let mut session_config = config;
+                let services = SessionServices::new(paths.clone(), session_options.clone());
+                let catalog = try_build_catalog_with_base(
+                    &session_config,
+                    services.base_model_catalog().clone(),
+                )?;
+                let env_store = services.api_key_store();
+                let env_keys = session_hooks
+                    .env_keys
+                    .clone()
+                    .unwrap_or_else(|| EnvKeys::new("", "", ""));
+                let env = |key: &str| {
+                    if key.is_empty() {
+                        None
+                    } else {
+                        env_store.get(key)
+                    }
+                };
+                if request.model.is_none()
+                    && let Some(session_id) = request.session_id.as_deref()
+                    && let Ok(existing) = services.session_store().load(session_id)
+                {
+                    apply_persisted_model(&mut session_config, &catalog, &existing);
+                }
+                let resolved = resolve_requested_model(
+                    &mut session_config,
+                    &catalog,
+                    &env_keys,
+                    "",
+                    request.model.as_deref(),
+                    &env,
+                )?;
+                let session = match request.session_id {
+                    Some(session_id) => {
+                        RuntimeSession::resume_async(
+                            paths,
+                            session_config,
+                            resolved,
+                            session_id,
+                            provider,
+                            session_options,
+                            session_hooks,
+                        )
+                        .await
+                    }
+                    None => {
+                        RuntimeSession::new_async(
+                            paths,
+                            session_config,
+                            resolved,
+                            provider,
+                            session_options,
+                            session_hooks,
+                        )
+                        .await
+                    }
+                }
+                .map_err(|error| {
+                    if error.kind == ErrorKind::Session
+                        && error.message.starts_with("session not found")
+                    {
+                        LoomError::new(ErrorKind::NotFound, error.message)
+                    } else {
+                        error
+                    }
+                })?;
+                let mut backend = RuntimeSessionBackend::new(session);
+                if let Some(recorder) = &approval_recorder {
+                    backend = backend.with_approval_recorder(Arc::clone(recorder));
+                }
+                if let Some(counter) = &active_subagents {
+                    backend = backend.with_active_subagents_counter(Arc::clone(counter));
+                }
+                if let Some(control) = &subsession_control {
+                    backend = backend.with_subsession_control(Arc::clone(control));
+                }
+                Ok(Box::new(backend) as Box<dyn loom_app_server::SessionBackend>)
+            })
+        }))
+    }
+
+    /// Builds the `(ServerConfig, AsyncBackendFactory)` pair for serving
+    /// app-server connections with async session and execution contributors.
+    pub fn build_app_server_async(&self) -> Result<(ServerConfig, AsyncBackendFactory), LoomError> {
+        let config = self.try_server_config()?;
+        let factory = self.session_factory_async()?;
+        Ok((config, factory))
     }
 
     pub(crate) fn resolve_workspace_info(&self) -> WorkspaceInfo {
@@ -257,5 +428,17 @@ impl EmbeddingBuilder {
         let config = self.try_server_config()?;
         let factory = self.session_factory()?;
         serve(reader, writer, config, factory).await
+    }
+
+    /// Serves the app-server protocol over any async byte stream using this
+    /// builder's async session factory (supporting session and execution
+    /// contributors and async shutdown on session close).
+    pub async fn serve_app_server_async<R, W>(&self, reader: R, writer: W) -> Result<(), LoomError>
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (config, factory) = self.build_app_server_async()?;
+        serve_async(reader, writer, config, factory).await
     }
 }

@@ -28,6 +28,7 @@
 pub mod builder;
 #[cfg(feature = "app-server")]
 mod builder_server;
+pub mod execution_contributor;
 pub mod session;
 #[cfg(feature = "app-server")]
 pub mod ui_bridge;
@@ -35,14 +36,16 @@ pub mod ui_bridge;
 #[cfg(feature = "app-server")]
 pub use builder::ServerConfigHook;
 pub use builder::{Embedding, EmbeddingBuilder, ExtensionHostOption};
+pub use execution_contributor::{ExecutionAttachContext, ExecutionBackends, ExecutionContributor};
 pub use session::EmbeddedSession;
 #[cfg(feature = "app-server")]
 pub use ui_bridge::{ExtUiBrokerAdapter, ext_document_to_wire};
 
 #[cfg(feature = "app-server")]
 pub use loom_app_server::{
-    BackendCapabilities, BackendFactory, BackendRequest,
+    AsyncBackendFactory, BackendCapabilities, BackendFactory, BackendRequest,
     ExtensionUiBroker as HostExtensionUiBroker, ServerConfig, SessionOwnershipRegistry, WakeInput,
+    sync_backend_factory,
 };
 pub use loom_artifacts::BlobStore;
 #[cfg(feature = "collab")]
@@ -79,16 +82,28 @@ pub use loom_resources::{
 #[cfg(feature = "packages")]
 pub use loom_runtime::PackageValidator;
 pub use loom_runtime::SessionEventSink;
+pub use loom_runtime::session::ShutdownHook;
+#[cfg(feature = "app-server")]
 pub use loom_runtime::{
-    Clock, CommandContext, CommandExecution, CommandExecutionOutcome, CommandHandler,
-    CommandRegistry, CommandSpec, DiagnosticSnapshot, InMemoryObservabilitySink,
-    JsonlObservabilitySink, LiveModelRewriteState, ModelRewritePolicy, ProviderBuildRequest,
-    ResolvedCommandCatalog, ResourceReloadPolicy, ResourceReloadReport, RuntimeCommandHandler,
-    RuntimeConfig, RuntimeHooks, RuntimeModelRewriteContext, RuntimeSession,
-    SessionEventSink as EventSink, SessionOptions, SessionPaths, SessionServices,
-    SkillsRuntimeConfig, StatelessCommandAdapter, SystemClock, build_catalog_with_base,
-    build_skill_tool, build_skill_tool_from_handle, is_reserved_skill_prefix,
-    options_api_key_store, resolve_model_rewrite_validator, runtime_model_rewrite_validator,
+    ApprovalRecorderWrapper, RuntimeSessionBackend, app_server_factory, app_server_factory_async,
+    app_server_factory_async_with_approval_recorder, app_server_factory_async_with_default_model,
+    app_server_factory_with_approval_recorder, app_server_factory_with_default_model,
+    apply_approval_recorder_wrappers, model_list_summaries,
+};
+pub use loom_runtime::{
+    AsyncShutdownHook, Clock, CommandContext, CommandExecution, CommandExecutionOutcome,
+    CommandHandler, CommandRegistry, CommandSpec, DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT,
+    DiagnosticSnapshot, HostUiDescriptorsProvider, InMemoryObservabilitySink,
+    JsonlObservabilitySink, LiveModelRewriteState, ModelRewritePolicy, PermissionOverlay,
+    PermissionOverlayChain, PermissionOverlayFn, ProviderBuildRequest, ResolvedCommandCatalog,
+    ResourceReloadPolicy, ResourceReloadReport, RuntimeCommandHandler, RuntimeConfig, RuntimeHooks,
+    RuntimeModelRewriteContext, RuntimeSession, SessionAttachContext, SessionContribution,
+    SessionContributor, SessionEventSink as EventSink, SessionOptions, SessionPaths,
+    SessionServices, SkillsRuntimeConfig, StatelessCommandAdapter, SystemClock, UserInputSlot,
+    attach_session_contributors, attach_session_contributors_with_timeout, build_catalog_with_base,
+    build_skill_tool, build_skill_tool_from_handle, cleanup_contributions_reverse,
+    is_reserved_skill_prefix, merge_contributions_into_hooks, options_api_key_store,
+    resolve_model_rewrite_validator, runtime_model_rewrite_validator,
     validate_providers_with_factory,
 };
 #[cfg(feature = "extensions")]
@@ -100,8 +115,6 @@ pub use loom_runtime::{
 pub use loom_runtime::{McpConfig, McpConnectPolicy, McpSettings};
 #[cfg(all(feature = "extensions", feature = "collab"))]
 pub use loom_runtime::{RuntimeBoardService, RuntimeMilestoneArtifactsService};
-#[cfg(feature = "app-server")]
-pub use loom_runtime::{RuntimeSessionBackend, app_server_factory, model_list_summaries};
 pub use loom_session::{SessionStore, Summarizer};
 #[cfg(feature = "tasks")]
 pub use loom_tasks::{

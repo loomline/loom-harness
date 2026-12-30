@@ -116,6 +116,26 @@ impl EmbeddedSession {
         self.session.services().clock()
     }
 
+    #[cfg(feature = "tasks")]
+    pub fn task_registry(&self) -> Option<&Arc<loom_tasks::TaskRegistry>> {
+        self.session.task_registry()
+    }
+
+    /// Runs async and sync shutdown hooks in reverse registration order under
+    /// the configured per-hook timeout. Idempotent and safe to combine with
+    /// `Drop`.
+    pub async fn shutdown_async(&self) {
+        self.session.shutdown_async().await;
+    }
+
+    /// Gracefully shuts down this session: awaits async and sync shutdown
+    /// hooks once, then shuts down core runtime resources without double-firing
+    /// hooks on `Drop`.
+    pub async fn close(mut self) {
+        self.session.shutdown_async().await;
+        self.session.shutdown();
+    }
+
     pub fn model(&self) -> &str {
         self.session.model()
     }

@@ -87,3 +87,8 @@ required-features = ["app-server"]
 name = "hooks_factory_and_wake_errors"
 path = "tests/hooks_factory_and_wake_errors.rs"
 required-features = ["app-server", "extensions"]
+
+[[test]]
+name = "execution_contributors"
+path = "tests/execution_contributors.rs"
+required-features = ["app-server", "tools", "tasks"]
