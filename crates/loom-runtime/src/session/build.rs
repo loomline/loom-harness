@@ -91,6 +91,7 @@ pub(crate) fn select_provider(
 
 /// Like [`select_provider`], consulting an explicit candidate or committed
 /// [`loom_ext::abi::ExtensionContributionSet`] instead of querying a live host.
+#[cfg(feature = "extensions")]
 pub(crate) fn select_provider_with_contributions(
     services: &SessionServices,
     config: &RuntimeConfig,

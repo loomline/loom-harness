@@ -308,6 +308,7 @@ fn unrelated_session_grant_never_bypasses_explicit_ask_rules() {
     );
 }
 
+#[cfg(feature = "app-server")]
 #[test]
 fn runtime_approval_recorder_delegates_session_grant_invalidation_to_live_policy() {
     use loom_app_server::SessionBackend;
@@ -368,6 +369,7 @@ fn runtime_approval_recorder_delegates_session_grant_invalidation_to_live_policy
     ));
 }
 
+#[cfg(feature = "app-server")]
 #[test]
 fn rebuild_syncs_live_permission_mode_and_concurrent_switch_failure_preserves_committed_mode() {
     use loom_app_server::SessionBackend;

@@ -275,11 +275,13 @@ fn has_provider_override_reports_explicit_override_state() {
     assert!(overridden.has_provider_override());
 }
 
+#[cfg(feature = "mcp")]
 struct FailOnModelChangeStore {
     inner: Arc<MemorySessionStore>,
     fail_model_change: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(feature = "mcp")]
 impl loom_session::SessionStore for FailOnModelChangeStore {
     fn create(&self) -> Result<loom_session::Session, loom_core::LoomError> {
         self.inner.create()
