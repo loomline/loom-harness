@@ -23,6 +23,9 @@ use crate::mcp::McpServerStatus;
 use crate::subagent::SubagentNotifications;
 
 pub use crate::compaction::{ProviderSummarizer, render_transcript};
+pub use crate::host::{
+    ExecutionAttachContext, ExecutionBackends, ExecutionContributor, HostContributor,
+};
 pub use crate::prompt::{build_system_prompt, build_system_prompt_sections};
 pub use crate::session_build::{SESSIONS_SUBDIR, config_dir, sessions_dir};
 pub use loom_runtime::session::SteerHandle;
@@ -146,6 +149,13 @@ impl CodingSession {
 
     pub fn task_registry(&self) -> &Arc<loom_tasks::TaskRegistry> {
         self.host.state().task_registry()
+    }
+
+    /// Runs async and sync shutdown hooks in reverse registration order under
+    /// the configured per-hook timeout. Idempotent and safe to combine with
+    /// `Drop`.
+    pub async fn shutdown_async(&self) {
+        self.host.shutdown_async().await;
     }
 
     pub fn profile(&self) -> Option<loom_subagent::SubagentDefinition> {

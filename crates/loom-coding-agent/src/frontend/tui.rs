@@ -13,11 +13,12 @@ use loom_tui::{RunOptions, SessionTarget, TuiError};
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
-use crate::frontend::app_server::app_server_components;
+use crate::frontend::app_server::app_server_components_with_contributors;
 use crate::frontend::connections::{
     LocalWorkspace, TuiLaunch, open_connections, resolve_tui_settings,
 };
 use crate::frontend::repl::CliArgs;
+use crate::session::SessionOptions;
 
 const DUPLEX_BYTES: usize = 256 * 1024;
 
@@ -53,11 +54,22 @@ pub async fn connect_in_process(
     workspace: PathBuf,
     config: Config,
 ) -> Result<(AppClient, EventStream, JoinHandle<Result<(), LoomError>>), LoomError> {
-    let (server_config, factory) = app_server_components(workspace, config);
+    connect_in_process_with_options(workspace, config, SessionOptions::default()).await
+}
+
+/// Start the in-process app server with async session/execution contributors
+/// and connect a typed client to it.
+pub async fn connect_in_process_with_options(
+    workspace: PathBuf,
+    config: Config,
+    options: SessionOptions,
+) -> Result<(AppClient, EventStream, JoinHandle<Result<(), LoomError>>), LoomError> {
+    let (server_config, factory) =
+        app_server_components_with_contributors(workspace, config, options);
     let (server_io, client_io) = tokio::io::duplex(DUPLEX_BYTES);
     let (server_read, server_write) = tokio::io::split(server_io);
     let server = tokio::spawn(async move {
-        loom_app_server::serve(server_read, server_write, server_config, factory).await
+        loom_app_server::serve_async(server_read, server_write, server_config, factory).await
     });
     match loom_app_client::connect_stream(client_io, tui_client_config()).await {
         Ok((client, events)) => Ok((client, events, server)),
@@ -85,7 +97,7 @@ pub async fn run_tui_frontend(
 ) -> Result<(), LoomError> {
     let settings = resolve_tui_settings(&config)?;
     run_tui_frontend_with(TuiLaunch {
-        local_workspaces: vec![LocalWorkspace { workspace, config }],
+        local_workspaces: vec![LocalWorkspace::new(workspace, config)],
         connects: Vec::new(),
         resume,
         model_override,

@@ -90,6 +90,27 @@ pub struct SessionOptions {
     pub tools_config: Option<loom_tools::BaseToolsConfig>,
     /// Optional background task backend overriding [`crate::tasks::ShellTaskBackend`].
     pub task_backend: Option<Arc<dyn loom_tasks::TaskBackend>>,
+    /// Async tool-agnostic contributors attached during async session creation
+    /// and inherited by child subagents by default.
+    pub session_contributors: Vec<Arc<dyn loom_runtime::SessionContributor>>,
+    /// Async execution-backend decorator contributors attached before tools
+    /// and task backends are finalized.
+    pub execution_contributors: Vec<Arc<dyn crate::host::ExecutionContributor>>,
+    /// Additive permission overlays chained after `ChildWorktreePermissionOverlay`.
+    pub permission_overlays: Vec<Arc<dyn loom_runtime::PermissionOverlay>>,
+    /// Wrappers applied in order around the session's `ApprovalRecorder`.
+    pub approval_recorder_wrappers: Vec<loom_runtime::ApprovalRecorderWrapper>,
+    /// Extra slash command specs appended without overwriting built-ins.
+    pub extra_commands: Vec<loom_runtime::CommandSpec>,
+    /// Additive UI descriptor providers merged into `client_ui_state`.
+    pub extra_ui_descriptors: Vec<loom_runtime::HostUiDescriptorsProvider>,
+    /// Additive synchronous shutdown hooks run in reverse registration order.
+    pub shutdown_hooks: Vec<Arc<dyn loom_runtime::session::ShutdownHook>>,
+    /// Additive asynchronous shutdown hooks run in reverse registration order.
+    pub async_shutdown_hooks: Vec<Arc<dyn loom_runtime::AsyncShutdownHook>>,
+    /// Whether child subagents inherit `session_contributors` and
+    /// `execution_contributors`. Defaults to `true` when `None`.
+    pub inherit_subagent_contributors: Option<bool>,
 }
 
 impl SessionOptions {
@@ -208,6 +229,95 @@ impl SessionOptions {
         self.task_backend = Some(backend);
         self
     }
+
+    pub fn with_session_contributor(
+        mut self,
+        contributor: Arc<dyn loom_runtime::SessionContributor>,
+    ) -> Self {
+        self.session_contributors.push(contributor);
+        self
+    }
+
+    pub fn with_execution_contributor(
+        mut self,
+        contributor: Arc<dyn crate::host::ExecutionContributor>,
+    ) -> Self {
+        self.execution_contributors.push(contributor);
+        self
+    }
+
+    pub fn with_permission_overlay(
+        mut self,
+        overlay: Arc<dyn loom_runtime::PermissionOverlay>,
+    ) -> Self {
+        self.permission_overlays.push(overlay);
+        self
+    }
+
+    pub fn with_approval_recorder_wrapper(
+        mut self,
+        wrapper: loom_runtime::ApprovalRecorderWrapper,
+    ) -> Self {
+        self.approval_recorder_wrappers.push(wrapper);
+        self
+    }
+
+    pub fn with_extra_commands(
+        mut self,
+        specs: impl IntoIterator<Item = loom_runtime::CommandSpec>,
+    ) -> Self {
+        self.extra_commands.extend(specs);
+        self
+    }
+
+    pub fn with_extra_ui_descriptors(
+        mut self,
+        provider: loom_runtime::HostUiDescriptorsProvider,
+    ) -> Self {
+        self.extra_ui_descriptors.push(provider);
+        self
+    }
+
+    pub fn with_shutdown_hook(
+        mut self,
+        hook: Arc<dyn loom_runtime::session::ShutdownHook>,
+    ) -> Self {
+        self.shutdown_hooks.push(hook);
+        self
+    }
+
+    pub fn with_async_shutdown_hook(
+        mut self,
+        hook: Arc<dyn loom_runtime::AsyncShutdownHook>,
+    ) -> Self {
+        self.async_shutdown_hooks.push(hook);
+        self
+    }
+
+    pub fn with_subagent_contributors_inherited(mut self, inherit: bool) -> Self {
+        self.inherit_subagent_contributors = Some(inherit);
+        self
+    }
+
+    pub fn has_async_contributors(&self) -> bool {
+        !self.session_contributors.is_empty() || !self.execution_contributors.is_empty()
+    }
+
+    pub(crate) fn ordered_contributors(&self) -> Vec<crate::host::HostContributor> {
+        let mut ordered =
+            Vec::with_capacity(self.execution_contributors.len() + self.session_contributors.len());
+        for contributor in &self.execution_contributors {
+            ordered.push(crate::host::HostContributor::Execution(Arc::clone(
+                contributor,
+            )));
+        }
+        for contributor in &self.session_contributors {
+            ordered.push(crate::host::HostContributor::Session(Arc::clone(
+                contributor,
+            )));
+        }
+        ordered
+    }
 }
 
 /// Resolve the API key store from session options.
@@ -258,6 +368,9 @@ pub struct SessionServices {
     bundled_goal: bool,
     tools_config: Option<loom_tools::BaseToolsConfig>,
     task_backend: Option<Arc<dyn loom_tasks::TaskBackend>>,
+    contributors: Vec<crate::host::HostContributor>,
+    permission_overlays: Vec<Arc<dyn loom_runtime::PermissionOverlay>>,
+    inherit_subagent_contributors: bool,
 }
 
 impl SessionServices {
@@ -280,7 +393,25 @@ impl SessionServices {
             allow_unconfigured_provider,
             tools_config,
             task_backend,
+            session_contributors,
+            execution_contributors,
+            permission_overlays,
+            approval_recorder_wrappers: _,
+            extra_commands: _,
+            extra_ui_descriptors: _,
+            shutdown_hooks: _,
+            async_shutdown_hooks: _,
+            inherit_subagent_contributors,
         } = options;
+        let mut contributors =
+            Vec::with_capacity(execution_contributors.len() + session_contributors.len());
+        for contributor in execution_contributors {
+            contributors.push(crate::host::HostContributor::Execution(contributor));
+        }
+        for contributor in session_contributors {
+            contributors.push(crate::host::HostContributor::Session(contributor));
+        }
+        let inherit_subagent_contributors = inherit_subagent_contributors.unwrap_or(true);
         let explicit_config_dir = config_dir.is_some();
         let config_dir = config_dir.unwrap_or_else(|| crate::session_build::config_dir(&workspace));
         let explicit_blob_store = blob_store.is_some();
@@ -340,7 +471,25 @@ impl SessionServices {
             bundled_goal,
             tools_config,
             task_backend,
+            contributors,
+            permission_overlays,
+            inherit_subagent_contributors,
         }
+    }
+
+    /// Contributors propagated to child/subagent sessions (empty when
+    /// inheritance was explicitly disabled).
+    pub(crate) fn subagent_contributors(&self) -> &[crate::host::HostContributor] {
+        if self.inherit_subagent_contributors {
+            &self.contributors
+        } else {
+            &[]
+        }
+    }
+
+    /// Additive permission overlays supplied through `SessionOptions`.
+    pub(crate) fn permission_overlays(&self) -> &[Arc<dyn loom_runtime::PermissionOverlay>] {
+        &self.permission_overlays
     }
 
     /// Host-supplied base tool configuration override, if any.

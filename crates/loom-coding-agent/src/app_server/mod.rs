@@ -1,5 +1,6 @@
 mod child_backend;
 mod collab;
+mod factory_async;
 mod profile;
 mod registry;
 mod status;
@@ -34,6 +35,7 @@ use serde_json::json;
 use child_backend::CodingSubsessionControl;
 pub use child_backend::{ChildCodingSessionBackend, ParentModelSwitchHandle};
 pub use collab::{CodingArtifactListProvider, CodingBoardProvider};
+pub use factory_async::app_server_factory_async_with_registry;
 pub use loom_runtime::model_list_summaries;
 pub use registry::{SubagentHostRegistry, install_child_approval_bubbling};
 pub use triggers::{lock_free_trigger_provider, trigger_groups_for_session};
@@ -706,6 +708,10 @@ impl SessionBackend for CodingSessionBackend {
     ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
         Ok(self.session.extension_infos())
     }
+
+    async fn shutdown(&mut self) {
+        self.session.runtime_backend_mut().shutdown().await;
+    }
 }
 
 /// Builds the backend factory used by `serve`: creates new sessions or
@@ -752,6 +758,7 @@ pub fn app_server_factory_with_registry(
 ) -> BackendFactory {
     use crate::session::services::{catalog_for_options, options_api_key_store};
     Arc::new(move |request: BackendRequest| {
+        crate::host::contributors::ensure_no_async_contributors(&options)?;
         if let Some(cwd) = &request.cwd
             && !cwd_matches(cwd, &workspace)
         {
@@ -916,7 +923,7 @@ pub fn app_server_factory_with_registry(
     })
 }
 
-fn map_missing_session(error: LoomError) -> LoomError {
+pub(super) fn map_missing_session(error: LoomError) -> LoomError {
     if error.kind == ErrorKind::Session && error.message.starts_with("session not found") {
         LoomError::new(ErrorKind::NotFound, error.message)
     } else {
@@ -925,7 +932,7 @@ fn map_missing_session(error: LoomError) -> LoomError {
 }
 
 /// A session's requested working directory must name the server workspace.
-fn cwd_matches(cwd: &str, workspace: &std::path::Path) -> bool {
+pub(super) fn cwd_matches(cwd: &str, workspace: &std::path::Path) -> bool {
     let requested = std::path::Path::new(cwd);
     if requested == workspace {
         return true;

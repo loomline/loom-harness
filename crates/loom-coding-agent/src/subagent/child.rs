@@ -404,18 +404,119 @@ impl SubagentHost {
         progress: Option<SubagentProgress>,
     ) -> Result<RawChildRun, LoomError> {
         let child_session_id = spec.child_session_id.as_str();
-        let max_turns = spec.max_turns;
-        let definition = &spec.definition;
         if let Some(manifest) = &spec.context_manifest {
             self.authorize_context_refs_for(&parent_context.session_id, &manifest.context_refs)?;
         }
         let target_workspace = worktree_path
             .map(Path::to_path_buf)
             .unwrap_or_else(|| parent_context.workspace.clone());
+        let child_state_dir = parent_context
+            .services
+            .as_ref()
+            .map(|services| {
+                crate::config::project_state_dir(&target_workspace, services.config_dir())
+            })
+            .unwrap_or_else(|| crate::config::workspace_layout(&target_workspace).state_dir());
+        let inherited_contributors = parent_context
+            .services
+            .as_ref()
+            .map(|services| services.subagent_contributors().to_vec())
+            .unwrap_or_default();
+        let has_child_execution = inherited_contributors
+            .iter()
+            .any(|entry| matches!(entry, crate::host::HostContributor::Execution(_)));
+        let (child_tools_override, attached_contributions) = if !inherited_contributors.is_empty() {
+            let initial_tools = parent_context
+                .services
+                .as_ref()
+                .and_then(|services| services.tools_config().cloned())
+                .unwrap_or_else(|| {
+                    loom_tools::BaseToolsConfig::new().with_image_config(
+                        crate::tools::image_config_from_media(&parent_context.config.media),
+                    )
+                });
+            let initial_task = parent_context
+                .services
+                .as_ref()
+                .and_then(|services| services.task_backend());
+            let initial_backends = crate::host::ExecutionBackends {
+                tools: initial_tools,
+                task_backend: initial_task,
+            };
+            let attach_ctx = loom_runtime::SessionAttachContext {
+                workspace: &target_workspace,
+                state_dir: &child_state_dir,
+                session_id: child_session_id,
+                parent_session_id: Some(&parent_context.session_id),
+                interactive: false,
+                user_input_slot: loom_runtime::UserInputSlot::default(),
+            };
+            let (decorated, attached) = crate::host::contributors::attach_child_contributors(
+                &inherited_contributors,
+                &attach_ctx,
+                initial_backends,
+                loom_runtime::DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT,
+            )
+            .await?;
+            (has_child_execution.then_some(decorated.tools), attached)
+        } else {
+            (None, Vec::new())
+        };
+        let mut child_overlays: Vec<Arc<dyn loom_runtime::PermissionOverlay>> = parent_context
+            .services
+            .as_ref()
+            .map(|services| services.permission_overlays().to_vec())
+            .unwrap_or_default();
+        for contribution in &attached_contributions {
+            child_overlays.extend(contribution.permission_overlays.iter().cloned());
+        }
+        let body_result = self
+            .run_child_body_with_contributors(
+                spec,
+                resume,
+                parent_context,
+                persisted_manifest,
+                worktree_path,
+                &target_workspace,
+                provenance,
+                cancel,
+                progress,
+                child_tools_override.as_ref(),
+                child_overlays,
+            )
+            .await;
+        if !attached_contributions.is_empty() {
+            crate::host::contributors::cleanup_child_contributions(
+                &attached_contributions,
+                loom_runtime::DEFAULT_ASYNC_SHUTDOWN_HOOK_TIMEOUT,
+            )
+            .await;
+        }
+        body_result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_child_body_with_contributors(
+        &self,
+        spec: &ChildRunSpec,
+        resume: bool,
+        parent_context: &SubagentContext,
+        persisted_manifest: Option<&ChildContextManifest>,
+        worktree_path: Option<&Path>,
+        target_workspace: &Path,
+        provenance: &DefinitionProvenance,
+        cancel: CancellationToken,
+        progress: Option<SubagentProgress>,
+        child_tools_config: Option<&loom_tools::BaseToolsConfig>,
+        child_overlays: Vec<Arc<dyn loom_runtime::PermissionOverlay>>,
+    ) -> Result<RawChildRun, LoomError> {
+        let child_session_id = spec.child_session_id.as_str();
+        let max_turns = spec.max_turns;
+        let definition = &spec.definition;
         let (handle_policy, scoped_blob_store) = prepare_child_handle_scope(
             parent_context,
             child_session_id,
-            &target_workspace,
+            target_workspace,
             spec.context_manifest.as_ref().or(persisted_manifest),
             resume,
         );
@@ -445,6 +546,7 @@ impl SubagentHost {
             provenance,
             &handle_policy,
             &scoped_blob_store,
+            child_tools_config,
         )?;
         let parent_budget = self.parent_context_budget_for(&parent_context.session_id);
         let persisted_budget = persisted_manifest.and_then(|manifest| manifest.context_budget);
@@ -573,11 +675,21 @@ impl SubagentHost {
             effective_context_budget,
         );
         let (allow_broker, guarded_broker) = self.approval_broker_for_child(child_session_id);
-        let policy: Arc<dyn loom_core::PermissionPolicy> = Arc::new(ChildBrokerGatedPolicy::new(
-            child_session_id,
-            Arc::new(context.permission_snapshot.clone()),
-            allow_broker,
-        ));
+        let base_policy: Arc<dyn loom_core::PermissionPolicy> =
+            Arc::new(ChildBrokerGatedPolicy::new(
+                child_session_id,
+                Arc::new(context.permission_snapshot.clone()),
+                allow_broker,
+            ));
+        let policy: Arc<dyn loom_core::PermissionPolicy> =
+            match loom_runtime::PermissionOverlayChain::from_host_and_extras(None, &child_overlays)
+            {
+                Some(overlay) => Arc::new(crate::host::contributors::ChildOverlayPolicy::new(
+                    base_policy,
+                    overlay,
+                )),
+                None => base_policy,
+            };
         let permission_mode = context.permission_snapshot.effective_mode();
         let child_provider = context.provider.clone();
         let child_provider_name = context.provider_name.clone();

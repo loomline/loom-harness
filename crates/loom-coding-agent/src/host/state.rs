@@ -78,6 +78,7 @@ pub(crate) struct CodingHostStateInit {
     pub(crate) notifications: SubagentNotifications,
     pub(crate) subagent: SubagentHost,
     pub(crate) task_registry: Arc<loom_tasks::TaskRegistry>,
+    pub(crate) execution_backends: Arc<Mutex<super::contributors::ExecutionBackends>>,
     pub(crate) pending_approval_rules: Arc<Mutex<Vec<PermissionRule>>>,
     pub(crate) user_input_slot: UserInputSlot,
     pub(crate) user_config_path: PathBuf,
@@ -107,6 +108,7 @@ struct CodingHostInner {
     notifications: SubagentNotifications,
     subagent: SubagentHost,
     task_registry: Arc<loom_tasks::TaskRegistry>,
+    execution_backends: Arc<Mutex<super::contributors::ExecutionBackends>>,
     pending_approval_rules: Arc<Mutex<Vec<PermissionRule>>>,
     user_input_slot: UserInputSlot,
     user_config_path: Arc<Mutex<PathBuf>>,
@@ -158,6 +160,7 @@ impl CodingHostState {
                 notifications: init.notifications,
                 subagent: init.subagent,
                 task_registry: init.task_registry,
+                execution_backends: init.execution_backends,
                 pending_approval_rules: init.pending_approval_rules,
                 user_input_slot: init.user_input_slot,
                 user_config_path: Arc::new(Mutex::new(init.user_config_path)),
@@ -274,6 +277,21 @@ impl CodingHostState {
 
     pub fn task_registry(&self) -> &Arc<loom_tasks::TaskRegistry> {
         &self.inner.task_registry
+    }
+
+    pub(crate) fn execution_backends(&self) -> super::contributors::ExecutionBackends {
+        self.inner
+            .execution_backends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn shell_backend(&self) -> Arc<dyn loom_tools::ShellBackend> {
+        self.execution_backends()
+            .tools
+            .shell_backend
+            .unwrap_or_else(|| Arc::new(loom_tools::LocalShellBackend::new()))
     }
 
     pub(crate) fn profile(&self) -> Option<SubagentDefinition> {

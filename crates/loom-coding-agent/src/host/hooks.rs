@@ -316,10 +316,7 @@ fn base_tools(
     let disabled = config.disabled_builtins();
     let task_registry = Arc::clone(state.task_registry());
     let session_id_slot = state.session_id_shared();
-    let tools_config = state.services().tools_config().cloned().unwrap_or_else(|| {
-        loom_tools::BaseToolsConfig::new()
-            .with_image_config(crate::tools::image_config_from_media(&config.media))
-    });
+    let tools_config = state.execution_backends().tools;
     let shell_backend = tools_config
         .shell_backend
         .clone()
@@ -434,6 +431,7 @@ pub(crate) fn build_runtime_hooks(
     config: &Config,
     permission_broker: Option<Arc<dyn PermissionBroker>>,
     base_resources: &ResourceSet,
+    session_options: &crate::session::SessionOptions,
 ) -> Result<RuntimeHooks, LoomError> {
     let disabled = config.disabled_builtins();
     let user_input_slot = state.user_input_slot();
@@ -558,9 +556,19 @@ pub(crate) fn build_runtime_hooks(
         state: state.clone(),
         config_dir: prompt_config_dir.clone(),
     }));
+    for overlay in &session_options.permission_overlays {
+        hooks = hooks.add_permission_overlay(Arc::clone(overlay));
+    }
+    for wrapper in &session_options.approval_recorder_wrappers {
+        hooks = hooks.add_approval_recorder_wrapper(Arc::clone(wrapper));
+    }
     hooks = hooks
         .with_mcp_command(false)
-        .with_command_specs(coding_command_specs(state, &disabled));
+        .with_command_specs(coding_command_specs(state, &disabled))
+        .add_command_specs(session_options.extra_commands.clone());
+    for provider in &session_options.extra_ui_descriptors {
+        hooks = hooks.add_host_ui_descriptors(Arc::clone(provider));
+    }
     hooks.env_keys = Some(
         EnvKeys::new("LOOM_MODEL", "LOOM_PROVIDER", "LOOM_BASE_URL")
             .with_provider_base_url("anthropic", "ANTHROPIC_BASE_URL"),
@@ -578,6 +586,12 @@ pub(crate) fn build_runtime_hooks(
     hooks.shutdown_hook = Some(Arc::new(CodingShutdownHook {
         state: state.clone(),
     }));
+    for hook in &session_options.shutdown_hooks {
+        hooks = hooks.add_shutdown_hook(Arc::clone(hook));
+    }
+    for hook in &session_options.async_shutdown_hooks {
+        hooks = hooks.add_async_shutdown_hook(Arc::clone(hook));
+    }
     hooks.capability_tools = crate::builtins::capability_tool_names(base_resources);
     hooks.resource_filters = crate::config::resource_filters(config)?;
     let resource_state = state.clone();

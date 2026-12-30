@@ -84,6 +84,9 @@ fn weak_middlewares_do_not_form_arc_cycle_with_coding_host_state() {
         task_registry: Arc::new(loom_tasks::TaskRegistry::new(Arc::new(
             crate::tasks::ShellTaskBackend::new(&workspace),
         ))),
+        execution_backends: Arc::new(Mutex::new(
+            crate::host::contributors::ExecutionBackends::default(),
+        )),
         pending_approval_rules: Arc::new(Mutex::new(Vec::new())),
         user_input_slot: UserInputSlot::default(),
         user_config_path: workspace.join("config.toml"),

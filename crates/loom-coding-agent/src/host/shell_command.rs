@@ -404,7 +404,7 @@ impl RuntimeCommandHandler for ShellCommandHandler {
             &cancel,
         )
         .await?;
-        let backend = self.state.services().shell_backend();
+        let backend = self.state.shell_backend();
         let formatted = run_shell_command(backend.as_ref(), ctx.workspace(), args, cancel).await?;
         if self.record_in_context {
             ctx.session().store().append(

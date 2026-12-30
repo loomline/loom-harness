@@ -18,7 +18,8 @@ use tokio::process::{Child, ChildStderr};
 use tokio::task::JoinHandle;
 
 use crate::config::{self, Config};
-use crate::frontend::tui::{connect_in_process, tui_client_config};
+use crate::frontend::tui::{connect_in_process_with_options, tui_client_config};
+use crate::session::SessionOptions;
 
 /// Bound on waiting for in-process servers to observe client EOF.
 pub const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -71,10 +72,27 @@ pub fn resolve_tui_settings(config: &Config) -> Result<TuiSettings, LoomError> {
     })
 }
 
-/// One local workspace and its loaded configuration.
+/// One local workspace, its loaded configuration, and optional session options
+/// (including async contributors).
 pub struct LocalWorkspace {
     pub workspace: PathBuf,
     pub config: Config,
+    pub options: SessionOptions,
+}
+
+impl LocalWorkspace {
+    pub fn new(workspace: PathBuf, config: Config) -> Self {
+        Self {
+            workspace,
+            config,
+            options: SessionOptions::default(),
+        }
+    }
+
+    pub fn with_options(mut self, options: SessionOptions) -> Self {
+        self.options = options;
+        self
+    }
 }
 
 /// Everything the multi-connection TUI entry needs to open its connections.
@@ -143,8 +161,12 @@ async fn open_into(
     servers: &mut Vec<JoinHandle<Result<(), LoomError>>>,
 ) -> Result<(), LoomError> {
     for (local_index, local) in launch.local_workspaces.iter().enumerate() {
-        let (client, events, server) =
-            connect_in_process(local.workspace.clone(), local.config.clone()).await?;
+        let (client, events, server) = connect_in_process_with_options(
+            local.workspace.clone(),
+            local.config.clone(),
+            local.options.clone(),
+        )
+        .await?;
         servers.push(server);
         let workspace = local.workspace.display().to_string();
         let start = start_target(connections.len(), launch.resume.as_deref());

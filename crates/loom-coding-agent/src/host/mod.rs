@@ -9,6 +9,7 @@
 
 mod approval;
 pub(crate) mod commands;
+pub mod contributors;
 mod extension_policy;
 mod hooks;
 mod pinned_store;
@@ -45,6 +46,9 @@ use loom_subagent::{RolloutBudget, SubagentDefinition};
 use pinned_store::PinnedSessionStore;
 
 pub use approval::CodingApprovalRecorder;
+pub use contributors::{
+    ExecutionAttachContext, ExecutionBackends, ExecutionContributor, HostContributor,
+};
 pub use extension_policy::CodingExtensionLoadPolicy;
 pub use hooks::CodingSubagentValidator;
 pub use rebuild::CodingRebuildHook;
@@ -127,9 +131,9 @@ impl CodingHostOptions {
     }
 }
 
-struct ResumeSpec {
-    session_id: String,
-    honor_persisted_model: bool,
+pub(crate) struct ResumeSpec {
+    pub(crate) session_id: String,
+    pub(crate) honor_persisted_model: bool,
 }
 
 /// Prepared runtime session inputs plus the coding host state handle.
@@ -142,7 +146,7 @@ pub struct PreparedCodingHost {
     pub hooks: RuntimeHooks,
     pub state: CodingHostState,
     pub session_id: String,
-    resume: bool,
+    pub(crate) resume: bool,
 }
 
 impl PreparedCodingHost {
@@ -233,7 +237,7 @@ impl CodingHostAssembly {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_coding_host(
+pub(crate) fn prepare_coding_host(
     workspace: PathBuf,
     mut config: Config,
     catalog: ModelCatalog,
@@ -437,11 +441,28 @@ fn prepare_coding_host(
         let plan_for_ext = plan.clone();
         let task_notifications = loom_tasks::TaskNotifications::new(Arc::clone(&pinned_store));
         task_notifications.set_owner(session_id.clone());
-        let task_backend: Arc<dyn loom_tasks::TaskBackend> = services
+        let initial_tools_config = services.tools_config().cloned().unwrap_or_else(|| {
+            loom_tools::BaseToolsConfig::new()
+                .with_image_config(crate::tools::image_config_from_media(&config.media))
+        });
+        let initial_task_backend: Arc<dyn loom_tasks::TaskBackend> = services
             .task_backend()
             .unwrap_or_else(|| Arc::new(crate::tasks::ShellTaskBackend::new(workspace.clone())));
+        let execution_backends = Arc::new(Mutex::new(ExecutionBackends {
+            tools: initial_tools_config,
+            task_backend: Some(Arc::clone(&initial_task_backend)),
+        }));
+        let task_slot = (!options.session.execution_contributors.is_empty()).then(|| {
+            Arc::new(contributors::LateBoundTaskBackend::new(Some(Arc::clone(
+                &initial_task_backend,
+            ))))
+        });
+        let registry_backend: Arc<dyn loom_tasks::TaskBackend> = match &task_slot {
+            Some(slot) => Arc::clone(slot) as Arc<dyn loom_tasks::TaskBackend>,
+            None => initial_task_backend,
+        };
         let task_registry = Arc::new(
-            loom_tasks::TaskRegistry::new(task_backend).with_notifications(task_notifications),
+            loom_tasks::TaskRegistry::new(registry_backend).with_notifications(task_notifications),
         );
         let state = CodingHostState::new(CodingHostStateInit {
             workspace: workspace.clone(),
@@ -459,6 +480,7 @@ fn prepare_coding_host(
             notifications,
             subagent,
             task_registry: Arc::clone(&task_registry),
+            execution_backends: Arc::clone(&execution_backends),
             pending_approval_rules,
             user_input_slot: user_input_slot.clone(),
             user_config_path: user_config_path.clone(),
@@ -469,12 +491,20 @@ fn prepare_coding_host(
             permission_rules,
             media_capabilities,
         });
-        let hooks = build_runtime_hooks(
+        let mut hooks = build_runtime_hooks(
             &state,
             &config,
             options.permission_broker.clone(),
             &base_resources,
+            &options.session,
         )?;
+        let ordered = options.session.ordered_contributors();
+        contributors::wire_contributors_into_hooks(
+            &ordered,
+            &execution_backends,
+            task_slot.as_ref(),
+            &mut hooks,
+        );
         state.task_registry().set_hooks(hooks.hooks.clone());
         let default_mcp_paths = McpConfigPaths {
             user: Some(crate::mcp::user_mcp_config_path(&config_dir)),
@@ -611,7 +641,10 @@ fn prepare_coding_host(
     built
 }
 
-fn start_host_session(session: RuntimeSession, state: CodingHostState) -> CodingHostSession {
+pub(crate) fn start_host_session(
+    session: RuntimeSession,
+    state: CodingHostState,
+) -> CodingHostSession {
     let config = state.config();
     let skills_watcher = if config.resolved_skills_enabled() && config.skills_watcher_enabled() {
         let options = state.services().resource_load_options_for_config(&config);

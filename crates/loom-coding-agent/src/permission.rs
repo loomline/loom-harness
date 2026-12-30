@@ -41,8 +41,24 @@ pub fn coding_protected_paths(config_dir: Option<&Path>) -> Vec<String> {
     paths
 }
 
-fn is_loom_state_pattern(pattern: &str) -> bool {
-    matches!(pattern, ".loom" | ".loom/**" | "**/.loom" | "**/.loom/**")
+fn is_loom_state_pattern(pattern: &str, workspace_root: Option<&Path>) -> bool {
+    if matches!(pattern, ".loom" | ".loom/**" | "**/.loom" | "**/.loom/**") {
+        return true;
+    }
+    let Some(ws) = workspace_root else {
+        return false;
+    };
+    let worktrees_dir = crate::config::workspace_layout(ws)
+        .state_dir()
+        .join("worktrees");
+    let wt_norm = normalize_lexical(&absolutize(&worktrees_dir))
+        .to_string_lossy()
+        .replace('\\', "/");
+    let base = pattern
+        .strip_suffix("/**")
+        .unwrap_or(pattern)
+        .trim_end_matches('/');
+    !base.is_empty() && (wt_norm == base || wt_norm.starts_with(&format!("{base}/")))
 }
 
 /// Result of checking whether a mutating path targets an owned child worktree.
@@ -145,20 +161,38 @@ pub(crate) fn evaluate_protected_without_loom(
 ) -> PermissionDecision {
     let filtered: Vec<String> = protected_paths
         .iter()
-        .filter(|pattern| !is_loom_state_pattern(pattern))
+        .filter(|pattern| !is_loom_state_pattern(pattern, workspace_root))
         .cloned()
         .collect();
+    // When child worktrees live outside the parent workspace (under the user
+    // config dir's state tree), evaluate the policy against the child worktree
+    // root so accept-edits treats writes inside the owned worktree as in-root
+    // rather than rejecting them as outside the parent workspace.
+    let policy_root: Option<PathBuf> = workspace_root.map(|ws| {
+        if let Some(raw_path) = request_target_path(request)
+            && let Some(child_id) = resolve_child_worktree_id(ws, raw_path)
+        {
+            let wt_dir = crate::config::workspace_layout(ws)
+                .state_dir()
+                .join("worktrees")
+                .join(child_id);
+            if !wt_dir.starts_with(ws) && Path::new(raw_path).is_absolute() {
+                return wt_dir;
+            }
+        }
+        ws.to_path_buf()
+    });
     if snapshot {
         let mut policy = PolicySnapshot::new(mode.clone(), rules.to_vec());
-        if let Some(root) = workspace_root {
-            policy = policy.with_workspace_root(root.to_path_buf());
+        if let Some(root) = policy_root {
+            policy = policy.with_workspace_root(root);
         }
         policy = policy.with_protected_paths(filtered);
         policy.evaluate(request)
     } else {
         let mut engine = PolicyEngine::with_rules(mode.clone(), rules.to_vec());
-        if let Some(root) = workspace_root {
-            engine = engine.with_workspace_root(root.to_path_buf());
+        if let Some(root) = policy_root {
+            engine = engine.with_workspace_root(root);
         }
         engine = engine.with_protected_paths(filtered);
         engine.evaluate(request)

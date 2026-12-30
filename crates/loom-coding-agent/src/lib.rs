@@ -30,7 +30,8 @@ pub mod tools;
 pub mod workflows;
 
 pub use app_server::{
-    CodingSessionBackend, app_server_factory, app_server_factory_with_options, model_list_summaries,
+    CodingSessionBackend, app_server_factory, app_server_factory_async_with_registry,
+    app_server_factory_with_options, model_list_summaries,
 };
 pub use approval::{
     ApprovalRequest, ChannelPermissionBroker, ChannelUserInputBroker, UserInputRequest,
@@ -42,6 +43,7 @@ pub use builtin_policy::{
 };
 pub use config::Config;
 pub use frontend::{ext_cli, headless, render, repl};
+pub use host::{ExecutionAttachContext, ExecutionBackends, ExecutionContributor, HostContributor};
 pub use permission::{CodingPermissionPolicy, CodingPermissionSnapshot, PlanModeState};
 pub use session::{
     Clock, CodingSession, ExtensionHostOption, SessionEventSink, SessionOptions, SessionServices,

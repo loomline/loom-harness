@@ -349,4 +349,105 @@ impl CodingSession {
         )?;
         Ok(Self::from_host(host))
     }
+
+    /// Asynchronously creates a session with explicit provider and options,
+    /// attaching all session and execution contributors before returning.
+    pub async fn new_async_with_options(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        provider: Arc<dyn ModelProvider>,
+        options: SessionOptions,
+    ) -> Result<Self, LoomError> {
+        let host =
+            CodingHostSession::new_async_with_options(workspace, config, provider, options).await?;
+        Ok(Self::from_host(host))
+    }
+
+    /// Asynchronously creates a session from resolved model, explicit provider,
+    /// and options.
+    pub async fn new_async_with_provider_and_resolved_and_options(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        resolved: ResolvedModel,
+        provider: Arc<dyn ModelProvider>,
+        options: SessionOptions,
+    ) -> Result<Self, LoomError> {
+        let host = CodingHostSession::new_async_with_provider_and_resolved_and_options(
+            workspace, config, resolved, provider, options,
+        )
+        .await?;
+        Ok(Self::from_host(host))
+    }
+
+    /// Asynchronously creates a session from loaded config, resolved model, and
+    /// options.
+    pub async fn new_async_with_config_and_resolved_and_options(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        resolved: ResolvedModel,
+        options: SessionOptions,
+    ) -> Result<Self, LoomError> {
+        let host = CodingHostSession::new_async_with_config_and_resolved_and_options(
+            workspace, config, resolved, options,
+        )
+        .await?;
+        Ok(Self::from_host(host))
+    }
+
+    /// Asynchronously resumes a session with resolved model, explicit provider,
+    /// and options.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_async_with_provider_and_resolved_and_options(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        session_id: &str,
+        resolved: ResolvedModel,
+        provider: Arc<dyn ModelProvider>,
+        honor_persisted_model: bool,
+        options: SessionOptions,
+    ) -> Result<Self, LoomError> {
+        let host = CodingHostSession::resume_async_with_resolved_and_options(
+            workspace,
+            config,
+            session_id,
+            resolved,
+            Some(provider),
+            honor_persisted_model,
+            options,
+        )
+        .await?;
+        Ok(Self::from_host(host))
+    }
+
+    /// Asynchronously resumes a session from loaded config, resolved model, and
+    /// options (honoring any persisted model change).
+    pub async fn resume_async_with_config_and_resolved_and_options(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        session_id: &str,
+        resolved: ResolvedModel,
+        options: SessionOptions,
+    ) -> Result<Self, LoomError> {
+        let host = CodingHostSession::resume_async_with_resolved_and_options(
+            workspace, config, session_id, resolved, None, true, options,
+        )
+        .await?;
+        Ok(Self::from_host(host))
+    }
+
+    /// Asynchronously resumes a session pinned to an explicit resolved model
+    /// (ignoring persisted `ModelChange`) with injected options.
+    pub async fn resume_async_with_config_and_resolved_explicit_model_and_options(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        session_id: &str,
+        resolved: ResolvedModel,
+        options: SessionOptions,
+    ) -> Result<Self, LoomError> {
+        let host = CodingHostSession::resume_async_with_resolved_and_options(
+            workspace, config, session_id, resolved, None, false, options,
+        )
+        .await?;
+        Ok(Self::from_host(host))
+    }
 }

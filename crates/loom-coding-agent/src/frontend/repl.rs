@@ -696,5 +696,6 @@ pub async fn run_repl_with_lines_mode<W: Write>(
     }
     session.set_extension_ui_broker(None);
     ui.shutdown("line REPL closed");
+    session.shutdown_async().await;
     Ok(())
 }

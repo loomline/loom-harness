@@ -261,6 +261,7 @@ pub(crate) fn derive_child_context_with_provenance(
         provenance,
         &handle_policy,
         &scoped_blob_store,
+        None,
     )?;
     Ok(derived.context)
 }
@@ -276,6 +277,7 @@ pub(crate) fn derive_child_context_for_run(
     provenance: &DefinitionProvenance,
     handle_policy: &ScopedHandlePolicy,
     scoped_blob_store: &Arc<dyn BlobStore>,
+    child_tools_config: Option<&loom_tools::BaseToolsConfig>,
 ) -> Result<DerivedChildRun, LoomError> {
     let loaded = host.resolve_loaded_definition(&definition.name);
     validate_child_mcp_servers(loaded.as_ref(), definition, parent)?;
@@ -524,10 +526,19 @@ pub(crate) fn derive_child_context_for_run(
         {
             continue;
         }
-        if worktree_path.is_some()
+        let effective_tools_config =
+            child_tools_config.or_else(|| parent.services.as_ref().and_then(|s| s.tools_config()));
+        if (worktree_path.is_some() || child_tools_config.is_some())
             && is_parent_builtin(name)
-            && let Some(rebound) =
-                workspace_tool(name, &child_workspace, image_config, &parent.config)
+            && let Some(rebound) = match effective_tools_config {
+                Some(tools_cfg) => crate::host::contributors::workspace_tool_from_config(
+                    name,
+                    &child_workspace,
+                    tools_cfg,
+                )
+                .map(|tool| wrap_child_tool(tool, &parent.config)),
+                None => workspace_tool(name, &child_workspace, image_config, &parent.config),
+            }
         {
             assembled_pairs.push((rebound, origin.clone()));
         } else {

@@ -255,14 +255,8 @@ async fn multi_local_connections_have_distinct_identities_and_start_targets() {
 
     let launch = launch(
         vec![
-            LocalWorkspace {
-                workspace: first.clone(),
-                config: test_config(),
-            },
-            LocalWorkspace {
-                workspace: second.clone(),
-                config: test_config(),
-            },
+            LocalWorkspace::new(first.clone(), test_config()),
+            LocalWorkspace::new(second.clone(), test_config()),
         ],
         Vec::new(),
         Some("session-1".to_string()),
