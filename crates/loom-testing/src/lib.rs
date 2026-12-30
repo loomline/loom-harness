@@ -9,6 +9,8 @@
 //!   calls, deterministic request ids, and scripted responses or errors.
 //! - [`run_session_store_conformance`] and
 //!   [`run_file_session_store_crash_conformance`] verify canonical store invariants.
+//! - [`FullMetadataProbeTool`], [`assert_tool_delegates_all`], and
+//!   [`assert_tool_delegates_all_except`] verify `Tool` decorator delegation.
 
 pub mod cache_sim;
 pub mod extension_conformance;
@@ -16,6 +18,7 @@ mod memory_blob;
 mod memory_session;
 mod mock_ui;
 pub mod session_conformance;
+pub mod tool_delegation_conformance;
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -36,6 +39,10 @@ pub use memory_session::MemorySessionStore;
 pub use mock_ui::{MockUiBroker, MockUiCall};
 pub use session_conformance::{
     run_file_session_store_crash_conformance, run_session_store_conformance,
+};
+pub use tool_delegation_conformance::{
+    ALL_DELEGATED_TOOL_METHODS, FullMetadataProbeTool, assert_tool_delegates_all,
+    assert_tool_delegates_all_except,
 };
 
 /// Scripted [`ModelProvider`] returning queued event batches in order and

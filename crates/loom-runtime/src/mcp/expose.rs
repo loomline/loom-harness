@@ -2,13 +2,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::{
-    ExecutionMode, ReplaySafety, ResultCompactability, Tool, ToolAnnotations, ToolContext,
-    ToolExposure, ToolGroup, ToolResult, ToolScope,
-};
+use loom_core::{Tool, ToolContext, ToolGroup, ToolResult};
 use loom_mcp::{MAX_TOOL_NAME_LENGTH, create_mcp_tool_name};
 use serde_json::Value;
 
@@ -19,64 +15,10 @@ struct DisambiguatedTool {
 
 #[async_trait]
 impl Tool for DisambiguatedTool {
+    loom_core::delegate_tool_methods!(self.inner, except[name]);
+
     fn name(&self) -> &str {
         &self.exposed_name
-    }
-
-    fn description(&self) -> &str {
-        self.inner.description()
-    }
-
-    fn parameters(&self) -> Value {
-        self.inner.parameters()
-    }
-
-    fn timeout(&self) -> Option<Duration> {
-        self.inner.timeout()
-    }
-
-    fn execution_mode(&self) -> ExecutionMode {
-        self.inner.execution_mode()
-    }
-
-    fn scope(&self) -> ToolScope {
-        self.inner.scope()
-    }
-
-    fn exposure(&self) -> ToolExposure {
-        self.inner.exposure()
-    }
-
-    fn namespace(&self) -> Option<&str> {
-        self.inner.namespace()
-    }
-
-    fn default_active(&self) -> bool {
-        self.inner.default_active()
-    }
-
-    fn annotations(&self) -> ToolAnnotations {
-        self.inner.annotations()
-    }
-
-    fn result_compactability(&self) -> ResultCompactability {
-        self.inner.result_compactability()
-    }
-
-    fn is_read_only(&self) -> bool {
-        self.inner.is_read_only()
-    }
-
-    fn is_concurrency_safe(&self) -> bool {
-        self.inner.is_concurrency_safe()
-    }
-
-    fn replay_safety(&self) -> ReplaySafety {
-        self.inner.replay_safety()
-    }
-
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        self.inner.as_any()
     }
 
     async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
@@ -275,10 +217,10 @@ mod tests {
             json!({})
         }
 
-        fn annotations(&self) -> ToolAnnotations {
-            ToolAnnotations {
+        fn annotations(&self) -> loom_core::ToolAnnotations {
+            loom_core::ToolAnnotations {
                 read_only_hint: self.read_only_hint,
-                ..ToolAnnotations::default()
+                ..loom_core::ToolAnnotations::default()
             }
         }
 
@@ -345,5 +287,29 @@ mod tests {
             beta[1].spec().is_result_compactable(),
             "Compactable must override read_only_hint == false through DisambiguatedTool"
         );
+    }
+
+    #[test]
+    fn disambiguated_tool_delegates_all_metadata_except_name_and_updates_spec() {
+        let probe = loom_testing::FullMetadataProbeTool::named("shared_probe")
+            .with_probe_token(0xD15A_B001);
+        let mut server_tools: BTreeMap<String, Vec<Arc<dyn Tool>>> = BTreeMap::new();
+        server_tools.insert(
+            "alpha".to_string(),
+            vec![Arc::new(StaticTool {
+                name: "shared_probe".to_string(),
+            })],
+        );
+        server_tools.insert("beta".to_string(), vec![Arc::new(probe.clone())]);
+
+        let exposed = build_exposed_tools(&server_tools, &BTreeMap::new());
+        let wrapped = exposed
+            .by_server
+            .get("beta")
+            .and_then(|tools| tools.first())
+            .expect("disambiguated beta tool");
+        assert_ne!(wrapped.name(), probe.name());
+        assert_eq!(wrapped.spec().name, wrapped.name());
+        loom_testing::assert_tool_delegates_all_except(&probe, wrapped.as_ref(), &["name"]);
     }
 }

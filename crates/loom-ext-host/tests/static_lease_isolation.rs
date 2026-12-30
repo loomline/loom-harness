@@ -756,3 +756,134 @@ async fn scoped_contributions_isolate_leases_for_provider_mutation_discovery_and
             .contains("missing required call lease")
     );
 }
+
+#[tokio::test]
+async fn lease_scoped_wrappers_delegate_all_tool_metadata_and_middleware_retry_flag() {
+    use loom_core::{Middleware, MiddlewarePoint, StreamMode};
+    use loom_ext::abi::{MIDDLEWARE_REGISTER, MODEL_REQUEST, NamedMiddleware, RuntimeAdapter};
+
+    struct RetryAwareMiddleware {
+        allows_retry: bool,
+    }
+
+    #[async_trait]
+    impl Middleware for RetryAwareMiddleware {
+        fn name(&self) -> &str {
+            "retry-aware-mw"
+        }
+
+        fn stream_mode(&self) -> StreamMode {
+            StreamMode::WrapStream
+        }
+
+        fn max_next_calls(&self, point: MiddlewarePoint) -> Option<u32> {
+            (point == MiddlewarePoint::ModelCall).then_some(4)
+        }
+
+        fn allows_retry_attempt_increment(&self) -> bool {
+            self.allows_retry
+        }
+    }
+
+    struct DelegationExt {
+        probe: loom_testing::FullMetadataProbeTool,
+    }
+
+    impl NativeExtension for DelegationExt {
+        fn id(&self) -> &str {
+            "ext-delegation"
+        }
+
+        fn origin(&self) -> ExtensionOrigin {
+            ExtensionOrigin::extension("ext-delegation")
+        }
+
+        fn manifest(&self) -> AbiManifest {
+            let mut m = AbiManifest::minimal("ext-delegation", "1.0.0");
+            m.runtime = Some("native".to_string());
+            m.requires = vec![
+                TOOL_REGISTER.to_string(),
+                MIDDLEWARE_REGISTER.to_string(),
+                MODEL_REQUEST.to_string(),
+            ];
+            m
+        }
+
+        fn build_contributions(
+            &self,
+            _router: Arc<dyn HostServiceRouter>,
+        ) -> Result<ExtensionContribution, LoomError> {
+            let mut c = ExtensionContribution::new(self.id(), self.origin());
+            c.tools.push(ToolContribution::new(
+                self.origin(),
+                Arc::new(self.probe.clone()),
+            ));
+            c.middlewares.push(NamedMiddleware::for_points(
+                "retry-mw-true",
+                [MiddlewarePoint::ModelCall],
+                Arc::new(RetryAwareMiddleware { allows_retry: true }),
+            ));
+            c.middlewares.push(NamedMiddleware::for_points(
+                "retry-mw-false",
+                [MiddlewarePoint::ModelCall],
+                Arc::new(RetryAwareMiddleware {
+                    allows_retry: false,
+                }),
+            ));
+            Ok(c)
+        }
+    }
+
+    let probe = loom_testing::FullMetadataProbeTool::new().with_probe_token(0x1EA5_E001);
+    let ext = Arc::new(DelegationExt {
+        probe: probe.clone(),
+    });
+    let adapter = Arc::new(StaticRustAdapter::new());
+    adapter.register(ext.clone());
+    let caps = std::collections::BTreeSet::from([
+        TOOL_REGISTER.to_string(),
+        MIDDLEWARE_REGISTER.to_string(),
+        MODEL_REQUEST.to_string(),
+    ]);
+    let router = Arc::new(ScopedServiceRouter::new());
+    let ext_spec = ExtensionLoadSpec {
+        id: ext.id().to_string(),
+        origin: ext.origin(),
+        manifest: ext.manifest(),
+        root_dir: None,
+        config: json!({}),
+        consented_capabilities: None,
+    };
+
+    let loaded = adapter
+        .load_generation(11, &[ext_spec], &caps, router)
+        .await
+        .unwrap();
+    assert!(
+        loaded.load_errors().is_empty(),
+        "{:?}",
+        loaded.load_errors()
+    );
+    let scoped = loaded.with_call_leases(
+        AbiExecutionScope::root("sess-delegation"),
+        &std::collections::BTreeMap::new(),
+    );
+
+    let wrapped_tool = scoped.tools().next().expect("wrapped tool").tool.clone();
+    loom_testing::assert_tool_delegates_all(&probe, wrapped_tool.as_ref());
+
+    let mut mws = scoped.middlewares();
+    let mw_true = mws.next().expect("retry-mw-true").middleware.clone();
+    let mw_false = mws.next().expect("retry-mw-false").middleware.clone();
+    assert_eq!(mw_true.name(), "retry-aware-mw");
+    assert_eq!(mw_true.stream_mode(), StreamMode::WrapStream);
+    assert_eq!(mw_true.max_next_calls(MiddlewarePoint::ModelCall), Some(4));
+    assert!(
+        mw_true.allows_retry_attempt_increment(),
+        "LeaseScopedMiddleware must forward allows_retry_attempt_increment() == true"
+    );
+    assert!(
+        !mw_false.allows_retry_attempt_increment(),
+        "LeaseScopedMiddleware must forward allows_retry_attempt_increment() == false"
+    );
+}

@@ -1848,6 +1848,7 @@ dependencies = [
  "async-trait",
  "futures",
  "loom-core",
+ "loom-testing",
  "serde",
  "serde_json",
  "tempfile",

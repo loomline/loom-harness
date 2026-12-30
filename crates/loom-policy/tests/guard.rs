@@ -343,3 +343,12 @@ fn guarded_tool_forwards_replay_safety() {
 fn block_on_tool(tool: &GuardedTool, args: Value) -> ToolResult {
     futures::executor::block_on(tool.execute(args, context()))
 }
+
+#[test]
+fn guarded_tool_delegates_all_metadata_and_as_any() {
+    let probe = loom_testing::FullMetadataProbeTool::new().with_probe_token(0xABCD_1234);
+    let inner: Arc<dyn Tool> = Arc::new(probe.clone());
+    let policy: Arc<dyn PermissionPolicy> = Arc::new(FixedPolicy(PermissionDecision::allow()));
+    let wrapped = GuardedTool::new(inner, policy, PermissionMode::new(PermissionMode::DEFAULT));
+    loom_testing::assert_tool_delegates_all(&probe, &wrapped);
+}

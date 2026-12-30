@@ -1,11 +1,9 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::{
-    ErrorKind, ExecutionMode, PermissionDecision, PermissionMode, PermissionPolicy,
-    PermissionRequest, ReplaySafety, ResultCompactability, Tool, ToolAnnotations, ToolContext,
-    ToolExposure, ToolResult, ToolScope,
+    ErrorKind, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest, Tool,
+    ToolContext, ToolResult,
 };
 
 /// Tool decorator that gates execution through a [`PermissionPolicy`].
@@ -34,61 +32,7 @@ impl GuardedTool {
 
 #[async_trait]
 impl Tool for GuardedTool {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn description(&self) -> &str {
-        self.inner.description()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        self.inner.parameters()
-    }
-
-    fn timeout(&self) -> Option<Duration> {
-        self.inner.timeout()
-    }
-
-    fn execution_mode(&self) -> ExecutionMode {
-        self.inner.execution_mode()
-    }
-
-    fn annotations(&self) -> ToolAnnotations {
-        self.inner.annotations()
-    }
-
-    fn scope(&self) -> ToolScope {
-        self.inner.scope()
-    }
-
-    fn exposure(&self) -> ToolExposure {
-        self.inner.exposure()
-    }
-
-    fn namespace(&self) -> Option<&str> {
-        self.inner.namespace()
-    }
-
-    fn default_active(&self) -> bool {
-        self.inner.default_active()
-    }
-
-    fn result_compactability(&self) -> ResultCompactability {
-        self.inner.result_compactability()
-    }
-
-    fn is_read_only(&self) -> bool {
-        self.inner.is_read_only()
-    }
-
-    fn is_concurrency_safe(&self) -> bool {
-        self.inner.is_concurrency_safe()
-    }
-
-    fn replay_safety(&self) -> ReplaySafety {
-        self.inner.replay_safety()
-    }
+    loom_core::delegate_tool_methods!(self.inner);
 
     async fn execute(&self, args: serde_json::Value, ctx: ToolContext) -> ToolResult {
         let request = PermissionRequest::new(

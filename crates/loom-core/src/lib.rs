@@ -31,6 +31,7 @@ pub mod streaming_json;
 pub mod tool;
 mod tool_batch;
 mod tool_batch_types;
+mod tool_delegate;
 mod tool_exec;
 mod tool_failure;
 mod tool_preflight;
@@ -127,3 +128,6 @@ pub use tool::{
 pub use tool_validate::{coerce_tool_arguments, validate_tool_arguments};
 pub use toolkit::{SearchOutcome, ToolGroup, Toolkit};
 pub use toolkit_search::{DEFAULT_TOOL_SEARCH_LIMIT, MAX_TOOL_SEARCH_LIMIT, tokenize_search_terms};
+
+#[doc(hidden)]
+pub use serde_json as __serde_json;
