@@ -99,7 +99,15 @@ async fn approval_approve_resolves_waiter_and_persists_idempotently() {
     let resolved = client
         .call(
             "interaction/resolve",
-            json!({"session_id": session_id, "interaction_id": interaction_id, "resolution": {"type": "approved"}}),
+            json!({
+                "session_id": session_id,
+                "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
+                "resolution": {"type": "approved"}
+            }),
         )
         .await;
     assert_eq!(resolved["interaction_id"], interaction_id);
@@ -169,7 +177,15 @@ async fn approval_approve_resolves_waiter_and_persists_idempotently() {
     let repeat = client
         .call(
             "interaction/resolve",
-            json!({"session_id": session_id, "interaction_id": interaction_id, "resolution": {"type": "approved"}}),
+            json!({
+                "session_id": session_id,
+                "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
+                "resolution": {"type": "approved"}
+            }),
         )
         .await;
     assert_eq!(repeat["status"], "already_resolved");
@@ -179,7 +195,15 @@ async fn approval_approve_resolves_waiter_and_persists_idempotently() {
     let unknown = client
         .call(
             "interaction/resolve",
-            json!({"session_id": session_id, "interaction_id": "nope", "resolution": {"type": "approved"}}),
+            json!({
+                "session_id": session_id,
+                "interaction_id": "nope",
+                "invocation_id": "inv-nope",
+                "operation_id": "op-nope",
+                "attempt": 1,
+                "argument_digest": "sha256:nope",
+                "resolution": {"type": "approved"}
+            }),
         )
         .await;
     assert_eq!(unknown["status"], "unknown");
@@ -213,6 +237,10 @@ async fn approval_deny_maps_reason_and_unblocks_tool_as_error() {
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction.id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "denied", "reason": "not on my watch"}
             }),
         )
@@ -381,7 +409,15 @@ async fn loading_session_resolves_stale_pending_interactions_without_events() {
     let already = client
         .call(
             "interaction/resolve",
-            json!({"session_id": session.id, "interaction_id": stale_id, "resolution": {"type": "approved"}}),
+            json!({
+                "session_id": session.id,
+                "interaction_id": stale_id,
+                "invocation_id": "inv-stale",
+                "operation_id": "op-stale",
+                "attempt": 1,
+                "argument_digest": "sha256:stale",
+                "resolution": {"type": "approved"}
+            }),
         )
         .await;
     assert_eq!(already["status"], "already_resolved");
@@ -428,7 +464,15 @@ async fn resolve_is_unknown_for_unregistered_sessions() {
     let result = client
         .call(
             "interaction/resolve",
-            json!({"session_id": session.id, "interaction_id": "hidden-1", "resolution": {"type": "approved"}}),
+            json!({
+                "session_id": session.id,
+                "interaction_id": "hidden-1",
+                "invocation_id": "inv-hidden",
+                "operation_id": "op-hidden",
+                "attempt": 1,
+                "argument_digest": "sha256:hidden",
+                "resolution": {"type": "approved"}
+            }),
         )
         .await;
     assert_eq!(result["status"], "unknown");

@@ -740,12 +740,22 @@ async fn app_server_surfaces_durable_suspension_and_resumes_via_interaction_reso
     }
 
     // Resolve step 2 -> completes and continues model loop.
+    let snap2 = client
+        .call("session/read", json!({"session_id": session_id}))
+        .await;
+    let ix2: loom_core::PendingInteraction =
+        serde_json::from_value(snap2["result"]["snapshot"]["pending_interactions"][0].clone())
+            .unwrap();
     let res2 = client
         .call(
             "interaction/resolve",
             json!({
                 "session_id": session_id,
                 "interaction_id": "ix-step-2",
+                "invocation_id": ix2.invocation_id,
+                "operation_id": ix2.operation_id,
+                "attempt": ix2.attempt,
+                "argument_digest": ix2.argument_digest,
                 "resolution": {"type": "approved"}
             }),
         )

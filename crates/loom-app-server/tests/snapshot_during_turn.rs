@@ -58,15 +58,22 @@ impl SessionBackend for SlowEmitBackend {
         _cancel: CancellationToken,
         on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
     ) -> Result<AgentEndReason, LoomError> {
+        let user_message = input.to_user_message();
         self.store.append(
             &self.session_id,
             EntryKind::Message {
-                message: input.to_user_message(),
+                message: user_message.clone(),
             },
         )?;
         let mut emit = |event: AgentEvent| on_event(&event);
         emit(AgentEvent::AgentStart);
         emit(AgentEvent::TurnStart { turn: 0 });
+        emit(AgentEvent::MessageStart {
+            message: user_message.clone(),
+        });
+        emit(AgentEvent::MessageEnd {
+            message: user_message,
+        });
         emit(AgentEvent::MessageStart {
             message: Message::new(Role::Assistant, vec![]),
         });
@@ -129,15 +136,22 @@ impl SessionBackend for GatedPersistBackend {
     ) -> Result<AgentEndReason, LoomError> {
         self.started.notify_one();
         self.release.notified().await;
+        let user_message = input.to_user_message();
         self.store.append(
             &self.session_id,
             EntryKind::Message {
-                message: input.to_user_message(),
+                message: user_message.clone(),
             },
         )?;
         let mut emit = |event: AgentEvent| on_event(&event);
         emit(AgentEvent::AgentStart);
         emit(AgentEvent::TurnStart { turn: 0 });
+        emit(AgentEvent::MessageStart {
+            message: user_message.clone(),
+        });
+        emit(AgentEvent::MessageEnd {
+            message: user_message,
+        });
         emit(AgentEvent::MessageStart {
             message: Message::new(Role::Assistant, vec![]),
         });
@@ -173,7 +187,7 @@ fn snapshot_has_text(snapshot: &serde_json::Value, role: &str, text: &str) -> bo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn snapshot_includes_synthesized_user_message_before_backend_persists_it() {
+async fn snapshot_omits_user_message_before_backend_commits_it() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("sessions");
     let started = Arc::new(Notify::new());
@@ -214,8 +228,8 @@ async fn snapshot_includes_synthesized_user_message_before_backend_persists_it()
         .await
         .expect("backend turn started");
 
-    // The synthetic user message_end already advanced seq, but the backend has
-    // not persisted the input yet. Snapshots must still include it.
+    // Before the backend commits the prompt to the canonical session log, no
+    // fabricated user message may appear in snapshots.
     let load = tokio::time::timeout(
         Duration::from_secs(2),
         client.call("session/load", json!({"session_id": session_id})),
@@ -223,18 +237,8 @@ async fn snapshot_includes_synthesized_user_message_before_backend_persists_it()
     .await
     .expect("load response");
     assert!(
-        snapshot_has_text(&load["snapshot"], "user", "pending prompt"),
-        "snapshot missing synthesized user message: {load}"
-    );
-    let pending_entry = load["snapshot"]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["message"]["role"] == "user")
-        .expect("pending user message");
-    assert!(
-        pending_entry.get("entry_id").is_none(),
-        "synthetic pending message must not have an entry_id: {pending_entry}"
+        !snapshot_has_text(&load["snapshot"], "user", "pending prompt"),
+        "snapshot must not fabricate uncommitted user message: {load}"
     );
     let subscribe = tokio::time::timeout(
         Duration::from_secs(2),
@@ -243,8 +247,8 @@ async fn snapshot_includes_synthesized_user_message_before_backend_persists_it()
     .await
     .expect("subscribe response");
     assert!(
-        snapshot_has_text(&subscribe["snapshot"], "user", "pending prompt"),
-        "subscribe snapshot missing synthesized user message: {subscribe}"
+        !snapshot_has_text(&subscribe["snapshot"], "user", "pending prompt"),
+        "subscribe snapshot must not fabricate uncommitted user message: {subscribe}"
     );
 
     release.notify_one();
@@ -446,8 +450,8 @@ async fn snapshot_keeps_duplicate_pending_prompt_distinct_from_persisted_copy() 
         .await;
     assert_eq!(
         count_prompts(&load["snapshot"]),
-        2,
-        "snapshot must keep the pending duplicate alongside the persisted copy: {load}"
+        1,
+        "snapshot must not fabricate an uncommitted duplicate alongside the persisted copy: {load}"
     );
 
     release.notify_one();
@@ -460,7 +464,7 @@ async fn snapshot_keeps_duplicate_pending_prompt_distinct_from_persisted_copy() 
     assert_eq!(
         count_prompts(&final_load["snapshot"]),
         2,
-        "persisted duplicate must replace the pending copy exactly once: {final_load}"
+        "committed duplicate must appear alongside the earlier persisted copy: {final_load}"
     );
 }
 

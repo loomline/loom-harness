@@ -1,6 +1,7 @@
 //! Explicit recovery modes (`Read`, `Attach`, `ResumeLoad`, `ContinueWork`)
 //! and durable suspension resume planning.
 
+mod replay;
 mod suspension;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,10 +9,11 @@ use std::sync::Arc;
 
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, ApprovalAuditEvent, ApprovalReason, CancellationToken,
-    CommitSeq, DecisionSource, ErrorKind, ExecutionFrame, ExecutionRef, ExecutionTrigger,
-    FailureRecord, InteractionResolution, InvocationIdentity, LoomError, ModelProvider,
-    OperationKind, OperationOutcomeRecord, OperationOutcomeStatus, PermissionDecision,
-    PermissionPolicy, PermissionRequest, SuspensionRequest, SuspensionResolutionEntry, ToolOrigin,
+    CommitSeq, ContentBlock, DecisionSource, ErrorKind, ExecutionFrame, ExecutionRef,
+    ExecutionTrigger, FailureRecord, InteractionResolution, InvocationIdentity, LoomError,
+    ModelProvider, OperationKind, OperationOutcomeRecord, OperationOutcomeStatus,
+    PermissionDecision, PermissionPolicy, PermissionRequest, ReplaySafety, SuspensionRequest,
+    SuspensionResolutionEntry, ToolOrigin,
 };
 use loom_session::{
     AuditProjection, BranchId, ClientProjection, CommitReceipt, DEFAULT_BRANCH_ID, DurabilityLevel,
@@ -64,6 +66,8 @@ pub struct ResumeReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContinuationPolicy {
     pub allow_replay_safe_retry: bool,
+    /// Maximum continuation invocations allowed in the logical root lineage.
+    /// `0` means no limit.
     pub max_restarts: u32,
     pub recovery_note: Option<String>,
 }
@@ -89,8 +93,13 @@ pub struct SuspensionResumePlan {
 #[derive(Default)]
 struct BranchRecoveryScan {
     orphan_intents: Vec<loom_core::OperationIntentRecord>,
+    replay_candidates: Vec<loom_core::OperationIntentRecord>,
     pending_suspensions: Vec<SuspensionRequest>,
     abandoned_invocation: Option<(ExecutionRef, String)>,
+    latest_root_id: Option<String>,
+    continue_restarts_by_root: BTreeMap<String, u32>,
+    tool_call_ids: BTreeSet<String>,
+    tool_result_ids: BTreeSet<String>,
     latest_failure: Option<FailureRecord>,
 }
 
@@ -125,6 +134,7 @@ fn scan_branch_for_recovery(session: &Session) -> Result<BranchRecoveryScan, Loo
     let mut intents_by_op: BTreeMap<String, loom_core::OperationIntentRecord> = BTreeMap::new();
     let mut intent_order: Vec<String> = Vec::new();
     let mut settled_ops: BTreeSet<String> = BTreeSet::new();
+    let mut latest_outcome_by_op: BTreeMap<String, OperationOutcomeStatus> = BTreeMap::new();
 
     let mut suspensions_by_id: BTreeMap<String, SuspensionRequest> = BTreeMap::new();
     let mut suspension_order: Vec<String> = Vec::new();
@@ -132,10 +142,27 @@ fn scan_branch_for_recovery(session: &Session) -> Result<BranchRecoveryScan, Loo
 
     let mut open_invocations: BTreeMap<String, (ExecutionRef, String)> = BTreeMap::new();
     let mut invocation_order: Vec<String> = Vec::new();
+    let mut continue_restarts_by_root: BTreeMap<String, u32> = BTreeMap::new();
+    let mut latest_root_id: Option<String> = None;
+    let mut tool_call_ids: BTreeSet<String> = BTreeSet::new();
+    let mut tool_result_ids: BTreeSet<String> = BTreeSet::new();
     let mut latest_failure: Option<FailureRecord> = None;
 
     for entry in path {
         match &entry.kind {
+            EntryKind::Message { message } => {
+                for block in &message.content {
+                    match block {
+                        ContentBlock::ToolCall { id, .. } => {
+                            tool_call_ids.insert(id.clone());
+                        }
+                        ContentBlock::ToolResult { tool_call_id, .. } => {
+                            tool_result_ids.insert(tool_call_id.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
             EntryKind::OperationIntent { intent } => {
                 if let Some(op_id) = &intent.execution.operation_id {
                     if !intents_by_op.contains_key(op_id) {
@@ -147,6 +174,7 @@ fn scan_branch_for_recovery(session: &Session) -> Result<BranchRecoveryScan, Loo
             EntryKind::OperationOutcome { outcome } => {
                 if let Some(op_id) = &outcome.execution.operation_id {
                     settled_ops.insert(op_id.clone());
+                    latest_outcome_by_op.insert(op_id.clone(), outcome.status.clone());
                 }
             }
             EntryKind::SuspensionRecord { request, .. } => {
@@ -162,6 +190,7 @@ fn scan_branch_for_recovery(session: &Session) -> Result<BranchRecoveryScan, Loo
             EntryKind::InvocationStarted {
                 execution,
                 root_invocation_id,
+                trigger,
                 ..
             } => {
                 let inv_id = execution.invocation_id.clone();
@@ -169,6 +198,12 @@ fn scan_branch_for_recovery(session: &Session) -> Result<BranchRecoveryScan, Loo
                     invocation_order.push(inv_id.clone());
                 }
                 open_invocations.insert(inv_id, (execution.clone(), root_invocation_id.clone()));
+                latest_root_id = Some(root_invocation_id.clone());
+                if matches!(trigger, ExecutionTrigger::Custom(name) if name == "continue_work") {
+                    *continue_restarts_by_root
+                        .entry(root_invocation_id.clone())
+                        .or_insert(0) += 1;
+                }
             }
             EntryKind::InvocationEnded {
                 execution, error, ..
@@ -192,6 +227,23 @@ fn scan_branch_for_recovery(session: &Session) -> Result<BranchRecoveryScan, Loo
         .map(SuspensionRequest::operation_id)
         .collect();
 
+    let replay_candidates: Vec<loom_core::OperationIntentRecord> = intent_order
+        .iter()
+        .filter(|op_id| !suspended_ops.contains(op_id.as_str()))
+        .filter_map(|op_id| {
+            let intent = intents_by_op.get(op_id)?;
+            if !matches!(intent.replay_safety, ReplaySafety::ReplaySafe { .. }) {
+                return None;
+            }
+            let eligible_status = match latest_outcome_by_op.get(op_id) {
+                None => true,
+                Some(OperationOutcomeStatus::Interrupted { .. }) => true,
+                Some(_) => false,
+            };
+            eligible_status.then(|| intent.clone())
+        })
+        .collect();
+
     let orphan_intents = intent_order
         .into_iter()
         .filter(|op_id| !settled_ops.contains(op_id) && !suspended_ops.contains(op_id.as_str()))
@@ -205,8 +257,13 @@ fn scan_branch_for_recovery(session: &Session) -> Result<BranchRecoveryScan, Loo
 
     Ok(BranchRecoveryScan {
         orphan_intents,
+        replay_candidates,
         pending_suspensions,
         abandoned_invocation,
+        latest_root_id,
+        continue_restarts_by_root,
+        tool_call_ids,
+        tool_result_ids,
         latest_failure,
     })
 }
@@ -484,6 +541,42 @@ impl RuntimeSession {
         let loaded = self.load_session()?;
         let branch_id = self.update_branch_from_snapshot(&loaded.branch_id);
         let scan = scan_branch_for_recovery(&loaded)?;
+
+        let target_root = scan
+            .abandoned_invocation
+            .as_ref()
+            .map(|(_, root)| root.as_str())
+            .or(scan.latest_root_id.as_deref());
+        if policy.max_restarts > 0 {
+            let prior_restarts = target_root
+                .and_then(|root| scan.continue_restarts_by_root.get(root).copied())
+                .unwrap_or(0);
+            if prior_restarts >= policy.max_restarts {
+                return Err(LoomError::new(
+                    ErrorKind::BudgetExhausted,
+                    format!(
+                        "continuation restart limit reached ({prior_restarts}/{})",
+                        policy.max_restarts
+                    ),
+                )
+                .with_retryable(false)
+                .with_details(serde_json::json!({
+                    "code": "max_restarts_exceeded",
+                    "prior_restarts": prior_restarts,
+                    "max_restarts": policy.max_restarts,
+                })));
+            }
+        }
+
+        // Validate every opt-in replay-safe retry BEFORE closing the abandoned
+        // invocation or running any side effects so policy denials, missing
+        // tools, or digest mismatches fail closed.
+        let validated_retries = if policy.allow_replay_safe_retry {
+            replay::validate_replay_safe_retries(self, &scan.replay_candidates)?
+        } else {
+            Vec::new()
+        };
+
         let new_inv_id = format!("inv-{}", uuid::Uuid::new_v4().simple());
 
         let identity = if let Some((abandoned_exec, root_id)) = scan.abandoned_invocation {
@@ -513,12 +606,33 @@ impl RuntimeSession {
             .with_branch(Some(branch_id))
         };
 
-        let note = policy.recovery_note.unwrap_or_else(|| {
+        let (replay_notes, replay_cancelled) = if !validated_retries.is_empty() {
+            replay::execute_replay_safe_retries(
+                self,
+                validated_retries,
+                &scan.tool_call_ids,
+                &scan.tool_result_ids,
+                &cancel,
+                on_event,
+            )
+            .await?
+        } else {
+            (Vec::new(), false)
+        };
+        if replay_cancelled {
+            return Ok((identity, AgentEndReason::Cancelled));
+        }
+
+        let mut note = policy.recovery_note.unwrap_or_else(|| {
             scan.latest_failure
                 .as_ref()
                 .map(format_recovery_note)
                 .unwrap_or_else(|| DEFAULT_RECOVERY_NOTE.to_string())
         });
+        if !replay_notes.is_empty() {
+            note.push(' ');
+            note.push_str(&replay_notes.join(" "));
+        }
         let reason = self
             .run_turn_with_identity(
                 AgentInput::text(note),

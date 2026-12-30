@@ -52,10 +52,10 @@ enum PromptEvent {
 #[derive(Debug, Clone)]
 struct InteractionCorrelation {
     session_id: String,
-    invocation_id: Option<String>,
-    operation_id: Option<String>,
-    attempt: Option<u32>,
-    argument_digest: Option<String>,
+    invocation_id: String,
+    operation_id: String,
+    attempt: u32,
+    argument_digest: String,
 }
 
 struct RouterShared {
@@ -369,20 +369,41 @@ async fn route_events(mut events: EventStream, shared: Arc<RouterShared>, client
                             .session_id
                             .clone()
                             .unwrap_or_else(|| session_id.clone());
-                        shared
-                            .interactions
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .insert(
-                                interaction.id.clone(),
-                                InteractionCorrelation {
-                                    session_id: target_session.clone(),
-                                    invocation_id: interaction.invocation_id.clone(),
-                                    operation_id: interaction.operation_id.clone(),
-                                    attempt: interaction.attempt,
-                                    argument_digest: interaction.argument_digest.clone(),
-                                },
-                            );
+                        if let (
+                            Some(invocation_id),
+                            Some(operation_id),
+                            Some(attempt),
+                            Some(argument_digest),
+                        ) = (
+                            interaction
+                                .invocation_id
+                                .clone()
+                                .filter(|v| !v.trim().is_empty()),
+                            interaction
+                                .operation_id
+                                .clone()
+                                .filter(|v| !v.trim().is_empty()),
+                            interaction.attempt,
+                            interaction
+                                .argument_digest
+                                .clone()
+                                .filter(|v| !v.trim().is_empty()),
+                        ) {
+                            shared
+                                .interactions
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .insert(
+                                    interaction.id.clone(),
+                                    InteractionCorrelation {
+                                        session_id: target_session.clone(),
+                                        invocation_id,
+                                        operation_id,
+                                        attempt,
+                                        argument_digest,
+                                    },
+                                );
+                        }
                         child_interaction = Some((target_session, interaction.clone()));
                     }
                     loom_app_client::SessionEvent::InteractionResolved {

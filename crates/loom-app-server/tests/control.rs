@@ -95,12 +95,19 @@ impl SessionBackend for ControlBackend {
         cancel: CancellationToken,
         on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
     ) -> Result<AgentEndReason, LoomError> {
+        let user_message = input.to_user_message();
         self.store.append(
             &self.session_id,
             EntryKind::Message {
-                message: input.to_user_message(),
+                message: user_message.clone(),
             },
         )?;
+        on_event(&AgentEvent::MessageStart {
+            message: user_message.clone(),
+        });
+        on_event(&AgentEvent::MessageEnd {
+            message: user_message,
+        });
         let behavior = self
             .shared
             .behaviors

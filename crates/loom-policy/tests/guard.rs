@@ -301,6 +301,45 @@ fn forwards_scope_exposure_namespace_and_default_active_metadata() {
     }
 }
 
+#[test]
+fn guarded_tool_forwards_replay_safety() {
+    struct ReplayStub(loom_core::ReplaySafety);
+
+    #[async_trait]
+    impl Tool for ReplayStub {
+        fn name(&self) -> &str {
+            "replay_stub"
+        }
+        fn description(&self) -> &str {
+            "replay stub"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn replay_safety(&self) -> loom_core::ReplaySafety {
+            self.0.clone()
+        }
+        async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+            ToolResult::text("ok")
+        }
+    }
+
+    let policy: Arc<dyn PermissionPolicy> = Arc::new(FixedPolicy(PermissionDecision::allow()));
+    for safety in [
+        loom_core::ReplaySafety::NotReplaySafe,
+        loom_core::ReplaySafety::ReplaySafe {
+            idempotency_key: "idem-key-1".to_string(),
+        },
+    ] {
+        let wrapped = GuardedTool::new(
+            Arc::new(ReplayStub(safety.clone())),
+            policy.clone(),
+            PermissionMode::new(PermissionMode::DEFAULT),
+        );
+        assert_eq!(wrapped.replay_safety(), safety);
+    }
+}
+
 fn block_on_tool(tool: &GuardedTool, args: Value) -> ToolResult {
     futures::executor::block_on(tool.execute(args, context()))
 }

@@ -384,6 +384,10 @@ async fn approved_always_auto_allows_matching_request_through_runtime_backend() 
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "approved_always"}
             }),
         )
@@ -497,6 +501,10 @@ async fn factory_injected_approval_recorder_handles_approved_always_resolution()
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction.id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "approved_always"}
             }),
         )

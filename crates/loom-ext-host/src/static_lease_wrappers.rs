@@ -15,8 +15,8 @@ use loom_core::{
     AgentInput, CancellationToken, ContextItem, ContextTransform, ExecutionMode, Hook, HookEvent,
     InputClaimed, LoomError, Message, Middleware, MiddlewareContext, MiddlewarePoint,
     ModelProvider, ModelRequest, ModelSelectionAction, ModelSelectionContext, ModelStream, Next,
-    PromptSection, ProviderHeaderContext, RequestContext, ResultCompactability, StreamMode,
-    SystemPrompt, Tool, ToolAnnotations, ToolCallContext, ToolCallPayload, ToolContext,
+    PromptSection, ProviderHeaderContext, ReplaySafety, RequestContext, ResultCompactability,
+    StreamMode, SystemPrompt, Tool, ToolAnnotations, ToolCallContext, ToolCallPayload, ToolContext,
     ToolExposure, ToolGate, ToolLoadout, ToolResult, ToolResultAction, ToolScope, ToolSpec,
     TurnEndAction, Verdict,
 };
@@ -283,6 +283,10 @@ impl Tool for LeaseScopedTool {
 
     fn is_concurrency_safe(&self) -> bool {
         self.inner.is_concurrency_safe()
+    }
+
+    fn replay_safety(&self) -> ReplaySafety {
+        self.inner.replay_safety()
     }
 
     fn spec(&self) -> ToolSpec {

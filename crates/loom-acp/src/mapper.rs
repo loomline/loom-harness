@@ -369,18 +369,32 @@ impl EventMapper {
                     }
                     InteractionKind::UserInput { .. } => {
                         // ACP permission requests cannot carry free-form input;
-                        // deny fail-closed so the prompt does not stall.
-                        if let Some(client) = self.client.clone() {
+                        // deny fail-closed when authoritative correlation is present.
+                        if let (
+                            Some(client),
+                            Some(session_id),
+                            Some(invocation_id),
+                            Some(operation_id),
+                            Some(attempt),
+                            Some(argument_digest),
+                        ) = (
+                            self.client.clone(),
+                            interaction.session_id.filter(|v| !v.trim().is_empty()),
+                            interaction.invocation_id.filter(|v| !v.trim().is_empty()),
+                            interaction.operation_id.filter(|v| !v.trim().is_empty()),
+                            interaction.attempt,
+                            interaction.argument_digest.filter(|v| !v.trim().is_empty()),
+                        ) {
                             let params = InteractionResolveParams {
-                                session_id: interaction.session_id.unwrap_or_default(),
+                                session_id,
                                 interaction_id: interaction.id,
                                 resolution: InteractionResolution::denied(Some(
                                     "interactive user input is not supported over ACP".to_string(),
                                 )),
-                                invocation_id: interaction.invocation_id,
-                                operation_id: interaction.operation_id,
-                                attempt: interaction.attempt,
-                                argument_digest: interaction.argument_digest,
+                                invocation_id,
+                                operation_id,
+                                attempt,
+                                argument_digest,
                             };
                             tokio::spawn(async move {
                                 let _ = client.interaction_resolve_params(params).await;

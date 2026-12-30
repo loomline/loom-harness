@@ -458,6 +458,7 @@ async fn authoritative_interaction_resolve_rejects_wrong_session_and_digest() {
                     None,
                 )
                 .with_session_id(&s2)
+                .with_execution_correlation(Some("inv-42".into()), Some("op-42".into()), Some(1))
                 .with_argument_digest("sha256:abc"),
             },
         )
@@ -468,6 +469,10 @@ async fn authoritative_interaction_resolve_rejects_wrong_session_and_digest() {
             json!({
                 "session_id": s1,
                 "interaction_id": "int-42",
+                "invocation_id": "inv-42",
+                "operation_id": "op-42",
+                "attempt": 1,
+                "argument_digest": "sha256:abc",
                 "resolution": {"type": "approved"}
             }),
         )
@@ -479,6 +484,9 @@ async fn authoritative_interaction_resolve_rejects_wrong_session_and_digest() {
             json!({
                 "session_id": s2,
                 "interaction_id": "int-42",
+                "invocation_id": "inv-42",
+                "operation_id": "op-42",
+                "attempt": 1,
                 "argument_digest": "sha256:wrong",
                 "resolution": {"type": "approved"}
             }),
@@ -491,6 +499,9 @@ async fn authoritative_interaction_resolve_rejects_wrong_session_and_digest() {
             json!({
                 "session_id": s2,
                 "interaction_id": "int-42",
+                "invocation_id": "inv-42",
+                "operation_id": "op-42",
+                "attempt": 1,
                 "argument_digest": "sha256:abc",
                 "resolution": {"type": "approved"}
             }),

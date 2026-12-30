@@ -46,7 +46,7 @@ pub fn check_expected_revision(
     Ok(current)
 }
 
-/// Validates supplied authoritative correlation fields on
+/// Validates required authoritative correlation fields on
 /// `interaction/resolve` against the persisted pending interaction.
 pub fn verify_interaction_correlation(
     pending: &PendingInteraction,
@@ -60,33 +60,43 @@ pub fn verify_interaction_correlation(
             params.session_id
         )));
     }
-    if let Some(supplied) = &params.invocation_id
-        && pending.invocation_id.as_deref() != Some(supplied.as_str())
-    {
+    if params.invocation_id.trim().is_empty() {
+        return Err(RpcError::invalid_params(format!(
+            "interaction invocation_id is required for {}",
+            params.interaction_id
+        )));
+    }
+    if params.operation_id.trim().is_empty() {
+        return Err(RpcError::invalid_params(format!(
+            "interaction operation_id is required for {}",
+            params.interaction_id
+        )));
+    }
+    if params.argument_digest.trim().is_empty() {
+        return Err(RpcError::invalid_params(format!(
+            "interaction argument_digest is required for {}",
+            params.interaction_id
+        )));
+    }
+    if pending.invocation_id.as_deref() != Some(params.invocation_id.as_str()) {
         return Err(RpcError::invalid_params(format!(
             "interaction invocation_id mismatch for {}",
             params.interaction_id
         )));
     }
-    if let Some(supplied) = &params.operation_id
-        && pending.operation_id.as_deref() != Some(supplied.as_str())
-    {
+    if pending.operation_id.as_deref() != Some(params.operation_id.as_str()) {
         return Err(RpcError::invalid_params(format!(
             "interaction operation_id mismatch for {}",
             params.interaction_id
         )));
     }
-    if let Some(supplied) = params.attempt
-        && pending.attempt != Some(supplied)
-    {
+    if pending.attempt != Some(params.attempt) {
         return Err(RpcError::invalid_params(format!(
             "interaction attempt mismatch for {}",
             params.interaction_id
         )));
     }
-    if let Some(supplied) = &params.argument_digest
-        && pending.argument_digest.as_deref() != Some(supplied.as_str())
-    {
+    if pending.argument_digest.as_deref() != Some(params.argument_digest.as_str()) {
         return Err(RpcError::invalid_params(format!(
             "interaction argument_digest mismatch for {}",
             params.interaction_id

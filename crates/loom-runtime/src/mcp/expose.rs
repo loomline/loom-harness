@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::{
-    ExecutionMode, ResultCompactability, Tool, ToolAnnotations, ToolContext, ToolExposure,
-    ToolGroup, ToolResult, ToolScope,
+    ExecutionMode, ReplaySafety, ResultCompactability, Tool, ToolAnnotations, ToolContext,
+    ToolExposure, ToolGroup, ToolResult, ToolScope,
 };
 use loom_mcp::{MAX_TOOL_NAME_LENGTH, create_mcp_tool_name};
 use serde_json::Value;
@@ -69,6 +69,10 @@ impl Tool for DisambiguatedTool {
 
     fn is_concurrency_safe(&self) -> bool {
         self.inner.is_concurrency_safe()
+    }
+
+    fn replay_safety(&self) -> ReplaySafety {
+        self.inner.replay_safety()
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {

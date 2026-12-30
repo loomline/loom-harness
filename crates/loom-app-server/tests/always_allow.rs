@@ -158,6 +158,10 @@ async fn approved_always_records_matcher_and_auto_allows_subsequent_request() {
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "approved_always"}
             }),
         )
@@ -279,6 +283,10 @@ async fn approved_always_recorder_failure_leaves_pending_until_approved() {
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "approved_always"}
             }),
         )
@@ -302,6 +310,10 @@ async fn approved_always_recorder_failure_leaves_pending_until_approved() {
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "approved"}
             }),
         )
@@ -347,6 +359,10 @@ async fn approved_always_without_recorder_fails_closed_and_keeps_pending() {
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "approved_always"}
             }),
         )
@@ -369,6 +385,10 @@ async fn approved_always_without_recorder_fails_closed_and_keeps_pending() {
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "approved"}
             }),
         )
@@ -408,6 +428,10 @@ async fn approved_always_is_rejected_for_user_input() {
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "approved_always"}
             }),
         )
@@ -430,6 +454,10 @@ async fn approved_always_is_rejected_for_user_input() {
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "answered", "answer": "a.rs"}
             }),
         )
@@ -490,6 +518,10 @@ async fn approved_grant_scope_variants_honor_once_session_and_deny() {
             json!({
                 "session_id": session_id,
                 "interaction_id": p1.id,
+                "invocation_id": p1.invocation_id,
+                "operation_id": p1.operation_id,
+                "attempt": p1.attempt,
+                "argument_digest": p1.argument_digest,
                 "resolution": {"type": "approved", "grant_scope": {"type": "once"}}
             }),
         )
@@ -520,6 +552,10 @@ async fn approved_grant_scope_variants_honor_once_session_and_deny() {
             json!({
                 "session_id": session_id,
                 "interaction_id": p2.id,
+                "invocation_id": p2.invocation_id,
+                "operation_id": p2.operation_id,
+                "attempt": p2.attempt,
+                "argument_digest": p2.argument_digest,
                 "resolution": InteractionResolution::approved_with_scope(session_scope.clone())
             }),
         )
@@ -545,6 +581,10 @@ async fn approved_grant_scope_variants_honor_once_session_and_deny() {
             json!({
                 "session_id": session_id,
                 "interaction_id": p3.id,
+                "invocation_id": p3.invocation_id,
+                "operation_id": p3.operation_id,
+                "attempt": p3.attempt,
+                "argument_digest": p3.argument_digest,
                 "resolution": {
                     "type": "approved",
                     "grant_scope": {"type": "deny", "rule": "blocked by user"}

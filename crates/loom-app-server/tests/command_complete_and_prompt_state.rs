@@ -338,12 +338,20 @@ async fn nested_ui_prompts_track_exact_depth_and_survive_snapshot_read() {
         .await;
 
     // Close prompt A -> count drops to 0, waiting_for_input = false.
+    let pending_a = client
+        .call("session/read", json!({ "session_id": session_id }))
+        .await["snapshot"]["pending_interactions"][0]
+        .clone();
     client
         .call(
             "interaction/resolve",
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction_id,
+                "invocation_id": pending_a["invocation_id"],
+                "operation_id": pending_a["operation_id"],
+                "attempt": pending_a["attempt"],
+                "argument_digest": pending_a["argument_digest"],
                 "resolution": { "type": "denied", "reason": "done" },
             }),
         )
@@ -513,12 +521,25 @@ async fn rejected_suspension_prepare_leaves_sibling_pending_interactions_intact(
             },
         )
         .unwrap();
+    let pending_bad = client
+        .call("session/read", json!({ "session_id": session_id }))
+        .await["snapshot"]["pending_interactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "ix-bad")
+        .cloned()
+        .expect("ix-bad pending");
     let err = client
         .call_err(
             "interaction/resolve",
             json!({
                 "session_id": session_id,
                 "interaction_id": "ix-bad",
+                "invocation_id": pending_bad["invocation_id"],
+                "operation_id": pending_bad["operation_id"],
+                "attempt": pending_bad["attempt"],
+                "argument_digest": pending_bad["argument_digest"],
                 "resolution": { "type": "answered", "answer": "yes" },
             }),
         )
@@ -956,12 +977,25 @@ async fn queued_steer_during_failing_suspension_prepare_is_preserved_as_follow_u
 
     // Issue interaction/resolve without blocking the reader so we can send a
     // concurrent steer while `resume_suspension` is active.
+    let pending_fail = client
+        .call("session/read", json!({ "session_id": session_id }))
+        .await["snapshot"]["pending_interactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "ix-fail-steer")
+        .cloned()
+        .expect("ix-fail-steer pending");
     let resolve_id = client
         .request_id(
             "interaction/resolve",
             json!({
                 "session_id": session_id,
                 "interaction_id": "ix-fail-steer",
+                "invocation_id": pending_fail["invocation_id"],
+                "operation_id": pending_fail["operation_id"],
+                "attempt": pending_fail["attempt"],
+                "argument_digest": pending_fail["argument_digest"],
                 "resolution": { "type": "answered", "answer": "yes" },
             }),
         )

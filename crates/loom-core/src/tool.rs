@@ -10,7 +10,7 @@ use crate::artifact::ArtifactRef;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, LoomError};
 use crate::execution::{
-    Context, ExecutionEffects, ExecutionRef, StateDelta, StateKey, SuspensionRequest,
+    Context, ExecutionEffects, ExecutionRef, ReplaySafety, StateDelta, StateKey, SuspensionRequest,
     ToolResumeContext,
 };
 pub use crate::message::ToolResult;
@@ -660,6 +660,12 @@ pub trait Tool: Send + Sync {
     /// mutable state must opt out.
     fn is_concurrency_safe(&self) -> bool {
         true
+    }
+
+    /// Whether an interrupted call to this tool may be retried inside an
+    /// explicit host-triggered continuation invocation.
+    fn replay_safety(&self) -> ReplaySafety {
+        ReplaySafety::NotReplaySafe
     }
 
     fn spec(&self) -> ToolSpec {

@@ -346,6 +346,12 @@ async fn child_interaction_pending_bubbles_through_parent_prompt_and_resolves_ag
     )
     .with_session_id("child-99")
     .with_parent_session_id("parent-1")
+    .with_execution_correlation(
+        Some("inv-child-1".into()),
+        Some("op-child-1".into()),
+        Some(1),
+    )
+    .with_argument_digest("sha256:child-1")
     .with_suggestions(vec!["path: out.txt".to_string()]);
 
     let server = tokio::spawn(async move {

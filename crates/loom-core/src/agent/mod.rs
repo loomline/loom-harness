@@ -9,8 +9,8 @@ use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, LoomError};
 use crate::execution::{
     EffectCommitPort, InvocationContext, OperationCommitPort, OperationIntentRecord,
-    OperationOutcomeRecord, OperationOutcomeStatus, ReplaySafety, SuspensionRequest,
-    ToolResumeContext, canonical_arguments_digest, merge_batch_effects,
+    OperationOutcomeRecord, OperationOutcomeStatus, SuspensionRequest, ToolResumeContext,
+    canonical_arguments_digest, merge_batch_effects,
 };
 use crate::hooks::{Hook, HookRegistry};
 use crate::message::{AgentInput, Message, ToolResult};
@@ -578,7 +578,7 @@ impl Agent {
                 arguments: Some(arguments.clone()),
                 policy_fingerprint: None,
                 extension_generation: None,
-                replay_safety: ReplaySafety::NotReplaySafe,
+                replay_safety: tool.replay_safety(),
             }])
             .await?;
         }

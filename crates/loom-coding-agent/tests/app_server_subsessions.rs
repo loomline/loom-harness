@@ -685,6 +685,10 @@ async fn child_approval_bubbles_with_attribution_and_clamps_approved_always() {
             json!({
                 "session_id": child_id,
                 "interaction_id": interaction.id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "approved_always"}
             }),
         )
@@ -928,6 +932,10 @@ async fn child_approval_resolves_when_both_parent_and_child_are_subscribed() {
             json!({
                 "session_id": child_id,
                 "interaction_id": interaction.id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "approved"}
             }),
         )

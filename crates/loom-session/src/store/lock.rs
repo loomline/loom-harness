@@ -1,8 +1,8 @@
-//! Per-session mutexes, single-writer epoch lease registry, and Unix `flock`
-//! advisory file locking for cross-process contention.
+//! Per-session mutexes, single-writer epoch lease registry, and OS advisory
+//! file locking (`std::fs::File::try_lock`) for cross-process contention.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -47,7 +47,7 @@ pub(crate) fn lock_file_path(session_path: &Path) -> PathBuf {
     session_path.with_file_name(name)
 }
 
-/// Held OS advisory file lock (Unix `flock(LOCK_EX | LOCK_NB)`).
+/// Held OS advisory file lock acquired via `std::fs::File::try_lock`.
 pub(crate) struct FileLockGuard {
     file: File,
 }
@@ -74,7 +74,7 @@ impl FileLockGuard {
                     lock_path.display()
                 ))
             })?;
-        try_flock_exclusive(&file, lock_path)?;
+        try_lock_exclusive(&file, lock_path)?;
         Ok(Self { file })
     }
 
@@ -103,39 +103,24 @@ impl FileLockGuard {
     }
 }
 
-#[cfg(unix)]
-fn try_flock_exclusive(file: &File, lock_path: &Path) -> Result<(), LoomError> {
-    use std::os::unix::io::AsRawFd;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
-    if err.kind() == std::io::ErrorKind::WouldBlock {
-        return Err(LoomError::session_active(format!(
+fn try_lock_exclusive(file: &File, lock_path: &Path) -> Result<(), LoomError> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(LoomError::session_active(format!(
             "session lock is held by another process: {}",
             lock_path.display()
-        )));
+        ))),
+        Err(TryLockError::Error(err)) => Err(LoomError::session(format!(
+            "failed to lock session file {}: {err}",
+            lock_path.display()
+        ))),
     }
-    Err(LoomError::session(format!(
-        "failed to lock session file {}: {err}",
-        lock_path.display()
-    )))
 }
 
-#[cfg(unix)]
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self.file.unlock();
     }
-}
-
-#[cfg(not(unix))]
-fn try_flock_exclusive(_file: &File, _lock_path: &Path) -> Result<(), LoomError> {
-    Ok(())
 }
 
 fn read_epoch_from_disk(lock_path: &Path) -> u64 {

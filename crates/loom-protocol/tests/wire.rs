@@ -198,10 +198,10 @@ fn session_params_roundtrip() {
             session_id: "s1".into(),
             interaction_id: "i1".into(),
             resolution: InteractionResolution::approved(),
-            invocation_id: None,
-            operation_id: None,
-            attempt: None,
-            argument_digest: None,
+            invocation_id: "inv-1".into(),
+            operation_id: "op-1".into(),
+            attempt: 1,
+            argument_digest: "sha256:abc".into(),
         })
         .unwrap(),
         serde_json::to_value(AttachmentBeginParams {

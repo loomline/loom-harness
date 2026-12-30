@@ -251,12 +251,19 @@ impl SessionBackend for TestBackend {
         on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
     ) -> Result<AgentEndReason, LoomError> {
         self.hooks.inputs.lock().unwrap().push(input.clone());
+        let user_message = input.to_user_message();
         self.store.append(
             &self.session_id,
             EntryKind::Message {
-                message: input.to_user_message(),
+                message: user_message.clone(),
             },
         )?;
+        on_event(&AgentEvent::MessageStart {
+            message: user_message.clone(),
+        });
+        on_event(&AgentEvent::MessageEnd {
+            message: user_message,
+        });
         let behavior = self
             .hooks
             .behaviors

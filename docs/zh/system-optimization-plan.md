@@ -206,7 +206,7 @@ flowchart TD
 | 文档 | 当前状态（对照当前分支） | 配套拟议设计记录 | 主要路线图阶段 |
 | :--- | :--- | :--- | :--- |
 | [执行上下文](execution-context.md) | 已实现 | [2026-12-23-execution-context.md](../../.agents/notes/implemented/architecture/2026-12-23-execution-context.md) | Phase 1、2、5、6 |
-| [会话持久化与恢复](session-persistence.md) | 已实现 | [2026-12-23-session-persistence.md](../../.agents/notes/proposed/architecture/2026-12-23-session-persistence.md) | Phase 1、3、5、6 |
+| [会话持久化与恢复](session-persistence.md) | 已实现 | [2026-12-23-session-persistence.md](../../.agents/notes/implemented/architecture/2026-12-23-session-persistence.md) | Phase 1、3、5、6 |
 | [上下文工程](context-engineering.md) | 已实现 | [2026-12-23-context-engineering-system.md](../../.agents/notes/implemented/architecture/2026-12-23-context-engineering-system.md) | Phase 1、4A、4B、6 |
 | [Hooks](hooks.md) | 已实现 | [2026-12-23-hooks-system.md](../../.agents/notes/implemented/architecture/2026-12-23-hooks-system.md) | Phase 2、6 |
 | [Middleware](middleware.md) | 已实现 | [2026-12-23-middleware-system.md](../../.agents/notes/implemented/architecture/2026-12-23-middleware-system.md) | Phase 2、6 |

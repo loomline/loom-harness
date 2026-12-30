@@ -113,6 +113,31 @@ fn suspension_to_pending_interaction_with_args(
         && !digest.trim().is_empty()
     {
         pending = pending.with_argument_digest(digest.to_string());
+    } else {
+        // Leave `ConfirmationRequired` without a synthetic digest when scrubbed
+        // or missing so Tier 4 erasure stays redacted and resolution fails closed.
+        let fallback_payload = match request {
+            SuspensionRequest::ConfirmationRequired { .. } => None,
+            SuspensionRequest::CredentialRequired {
+                audience,
+                scopes,
+                reason,
+                ..
+            } => Some(serde_json::json!({
+                "audience": audience,
+                "scopes": scopes,
+                "reason": reason,
+            })),
+            SuspensionRequest::UserInput {
+                prompt, options, ..
+            } => Some(serde_json::json!({
+                "prompt": prompt,
+                "options": options,
+            })),
+        };
+        if let Some(payload) = fallback_payload {
+            pending = pending.with_argument_digest(canonical_arguments_digest(&payload));
+        }
     }
     if let SuspensionRequest::ConfirmationRequired {
         suggestions,

@@ -109,17 +109,31 @@ impl PermissionBroker for ProtocolPermissionBroker {
                 return PermissionDecision::allow();
             }
             let invocation_id = if !request.execution.invocation_id.is_empty() {
-                Some(request.execution.invocation_id.clone())
+                request.execution.invocation_id.clone()
+            } else if let Some(active) = state.active.as_ref() {
+                active.turn_id.clone()
             } else {
-                state.active.as_ref().map(|active| active.turn_id.clone())
+                format!("inv-{interaction_id}")
             };
             let operation_id = if !request.operation_id.is_empty() {
-                Some(request.operation_id.clone())
+                request.operation_id.clone()
+            } else if let Some(op_id) = request
+                .execution
+                .operation_id
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+            {
+                op_id
+            } else if !request.call_id.trim().is_empty() {
+                request.call_id.clone()
             } else {
-                request.execution.operation_id.clone()
+                format!("op-{interaction_id}")
             };
-            interaction =
-                interaction.with_execution_correlation(invocation_id, operation_id, Some(1));
+            interaction = interaction.with_execution_correlation(
+                Some(invocation_id),
+                Some(operation_id),
+                Some(1),
+            );
             if let Some(deadline) = deadline {
                 state
                     .interaction_deadlines
@@ -238,8 +252,19 @@ impl ProtocolPermissionBroker {
             .map(|timeout| Instant::now() + timeout);
         {
             let mut state = self.shared.state.lock().await;
-            let invocation_id = state.active.as_ref().map(|active| active.turn_id.clone());
-            interaction = interaction.with_execution_correlation(invocation_id, None, Some(1));
+            let invocation_id = state
+                .active
+                .as_ref()
+                .map(|active| active.turn_id.clone())
+                .unwrap_or_else(|| format!("inv-{interaction_id}"));
+            let operation_id = format!("user-input-{interaction_id}");
+            let argument_digest = canonical_arguments_digest(&serde_json::json!({
+                "prompt": prompt,
+                "options": options,
+            }));
+            interaction = interaction
+                .with_execution_correlation(Some(invocation_id), Some(operation_id), Some(1))
+                .with_argument_digest(argument_digest);
             if let Some(deadline) = deadline {
                 state
                     .interaction_deadlines

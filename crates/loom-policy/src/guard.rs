@@ -4,8 +4,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::{
     ErrorKind, ExecutionMode, PermissionDecision, PermissionMode, PermissionPolicy,
-    PermissionRequest, ResultCompactability, Tool, ToolAnnotations, ToolContext, ToolExposure,
-    ToolResult, ToolScope,
+    PermissionRequest, ReplaySafety, ResultCompactability, Tool, ToolAnnotations, ToolContext,
+    ToolExposure, ToolResult, ToolScope,
 };
 
 /// Tool decorator that gates execution through a [`PermissionPolicy`].
@@ -84,6 +84,10 @@ impl Tool for GuardedTool {
 
     fn is_concurrency_safe(&self) -> bool {
         self.inner.is_concurrency_safe()
+    }
+
+    fn replay_safety(&self) -> ReplaySafety {
+        self.inner.replay_safety()
     }
 
     async fn execute(&self, args: serde_json::Value, ctx: ToolContext) -> ToolResult {

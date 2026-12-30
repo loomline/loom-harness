@@ -149,7 +149,7 @@ async fn wake_steer_emits_single_user_message_end_through_run_turn_task() {
         }
     }
     assert_eq!(
-        user_message_ends, 1,
-        "wake steer must emit exactly one user MessageEnd via Translator"
+        user_message_ends, 2,
+        "initial prompt + wake steer must each emit one user MessageEnd via Translator"
     );
 }

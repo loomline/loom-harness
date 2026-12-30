@@ -547,7 +547,7 @@ async fn client_flow_against_real_server() {
         .await
         .expect("approval prompt");
     assert!(!prompt.queued);
-    let interaction_id = loop {
+    let (interaction_id, interaction) = loop {
         let params = next_session_event(&mut harness.events).await;
         if matches!(params.event, SessionEvent::UiPromptStateChanged { .. }) {
             assert_eq!(cursor.advance(&params), CursorAdvance::Transient);
@@ -569,18 +569,14 @@ async fn client_flow_against_real_server() {
                     }
                     other => panic!("unexpected interaction kind: {other:?}"),
                 }
-                break interaction.id.clone();
+                break (interaction.id.clone(), interaction.clone());
             }
             _ => assert!(!changed),
         }
     };
 
     let resolved = client
-        .interaction_resolve(
-            &session_id,
-            &interaction_id,
-            InteractionResolution::approved(),
-        )
+        .interaction_resolve_for(&interaction, InteractionResolution::approved())
         .await
         .expect("resolve interaction");
     assert_eq!(resolved.interaction_id, interaction_id);

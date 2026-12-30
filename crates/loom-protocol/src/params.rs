@@ -477,14 +477,10 @@ pub struct InteractionResolveParams {
     pub session_id: String,
     pub interaction_id: String,
     pub resolution: InteractionResolution,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub invocation_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attempt: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub argument_digest: Option<String>,
+    pub invocation_id: String,
+    pub operation_id: String,
+    pub attempt: u32,
+    pub argument_digest: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

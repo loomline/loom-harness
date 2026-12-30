@@ -407,14 +407,15 @@ async fn coding_backend_switches_permission_mode_while_approval_holds_turn_lock(
     )
     .await
     .expect("expected pending approval for mutating command");
-    let interaction_id = events
+    let interaction = events
         .iter()
         .rev()
         .find_map(|params| match &params.event {
-            SessionEvent::InteractionPending { interaction } => Some(interaction.id.clone()),
+            SessionEvent::InteractionPending { interaction } => Some(interaction.clone()),
             _ => None,
         })
         .expect("interaction_pending");
+    let interaction_id = interaction.id.clone();
 
     // Mid-turn mode switch must complete immediately without blocking on backend.lock().
     let switched = tokio::time::timeout(
@@ -435,6 +436,10 @@ async fn coding_backend_switches_permission_mode_while_approval_holds_turn_lock(
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "denied", "reason": "done"},
             }),
         )

@@ -18,7 +18,7 @@ use crate::error::ErrorKind;
 use crate::event::AgentEvent;
 use crate::execution::{
     ExecutionEffects, ExecutionFrame, ExecutionRef, OperationIntentRecord, OperationKind,
-    OperationOutcomeStatus, ReadonlyContext, ReplaySafety, merge_batch_effects,
+    OperationOutcomeStatus, ReadonlyContext, merge_batch_effects,
 };
 use crate::guard::guard_hook;
 use crate::hooks::HookEvent;
@@ -193,7 +193,12 @@ pub(crate) fn run_tool_batch(
             let intents: Vec<OperationIntentRecord> = prepared
                 .iter()
                 .filter_map(|item| match &item.state {
-                    PreparedState::Execute { call, approved, .. } => Some(OperationIntentRecord {
+                    PreparedState::Execute {
+                        tool,
+                        call,
+                        approved,
+                        ..
+                    } => Some(OperationIntentRecord {
                         execution: op_execs[item.index].clone(),
                         tool_call_id: call.call_id.clone(),
                         tool_name: call.tool_name.clone(),
@@ -203,7 +208,7 @@ pub(crate) fn run_tool_batch(
                         arguments: Some(call.arguments().clone()),
                         policy_fingerprint: None,
                         extension_generation: None,
-                        replay_safety: ReplaySafety::NotReplaySafe,
+                        replay_safety: tool.replay_safety(),
                     }),
                     PreparedState::Result(_) => None,
                 })

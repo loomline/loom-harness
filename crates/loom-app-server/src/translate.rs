@@ -89,10 +89,9 @@ pub struct Translator {
     agent_end_emitted: bool,
     context_window: Option<u64>,
     cache_tracker: loom_session::CacheMissTracker,
-    /// When false (parent sessions), the initial caller prompt echo is dropped
-    /// because the app-server synthesizes it; delivered steers and hook-injected
-    /// user messages are forwarded live once the agent loop consumes them.
-    /// Child event forwarding sets this true so all child user inputs appear.
+    /// Parent sessions emit user messages strictly from the backend's
+    /// post-commit `AgentEvent` stream so rejected or failed prompts never
+    /// surface fabricated messages.
     include_user_messages: bool,
     user_phase: UserMessagePhase,
 }
@@ -118,7 +117,7 @@ impl Translator {
             agent_end_emitted: false,
             context_window: None,
             cache_tracker: loom_session::CacheMissTracker::new(),
-            include_user_messages: false,
+            include_user_messages: true,
             user_phase: UserMessagePhase::InitialPrompt,
         }
     }
@@ -912,3 +911,5 @@ fn parse_truncation_note(text: &str) -> Option<TruncatedOutput> {
 mod cache_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod user_message_tests;

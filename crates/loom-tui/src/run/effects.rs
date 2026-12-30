@@ -368,20 +368,33 @@ pub(crate) async fn execute_effect_with_workspace(
             resolution,
         } => {
             let effective_session = target_session_id.unwrap_or_else(|| session_id.to_string());
+            let result = match (
+                invocation_id.filter(|v| !v.trim().is_empty()),
+                operation_id.filter(|v| !v.trim().is_empty()),
+                attempt,
+                argument_digest.filter(|v| !v.trim().is_empty()),
+            ) {
+                (Some(invocation_id), Some(operation_id), Some(attempt), Some(argument_digest)) => {
+                    client
+                        .interaction_resolve_params(loom_app_client::InteractionResolveParams {
+                            session_id: effective_session,
+                            interaction_id: interaction_id.clone(),
+                            resolution,
+                            invocation_id,
+                            operation_id,
+                            attempt,
+                            argument_digest,
+                        })
+                        .await
+                }
+                _ => Err(ClientError::Protocol(format!(
+                    "pending interaction '{interaction_id}' is missing required correlation fields"
+                ))),
+            };
             RpcOutcome::Resolved {
                 session_id: session_id.to_string(),
-                interaction_id: interaction_id.clone(),
-                result: client
-                    .interaction_resolve_params(loom_app_client::InteractionResolveParams {
-                        session_id: effective_session,
-                        interaction_id,
-                        resolution,
-                        invocation_id,
-                        operation_id,
-                        attempt,
-                        argument_digest,
-                    })
-                    .await,
+                interaction_id,
+                result,
             }
         }
         Effect::ExtensionUiResolve {

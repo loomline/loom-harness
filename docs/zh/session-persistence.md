@@ -2,7 +2,7 @@
 
 [English](../session-persistence.md) | 中文
 
-> 配套设计记录：[2026-12-23-session-persistence.md](../../.agents/notes/proposed/architecture/2026-12-23-session-persistence.md) | 跨领域方案：[系统优化方案](system-optimization-plan.md)
+> 配套设计记录：[2026-12-23-session-persistence.md](../../.agents/notes/implemented/architecture/2026-12-23-session-persistence.md) | 跨领域方案：[系统优化方案](system-optimization-plan.md)
 >
 > 状态：拟议架构。本文定义目标契约，不代表这些 API 已经落地。执行身份、状态作用域、挂起与子任务派生见[执行上下文架构](execution-context.md)；审批生命周期与授权见[审批与权限架构](approval.md)；后台工作见[后台任务架构](background-tasks.md)；子会话见[子 Agent 架构](subagent.md)；模型投影与句柄见[上下文工程架构](context-engineering.md)。
 

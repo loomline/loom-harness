@@ -136,7 +136,13 @@ pub async fn activate_turn_locked(
     if shared.is_deleted() {
         return;
     }
-    emit_user_message_locked(&shared, state, &turn_id, &input, entry_backed).await;
+    // Initial prompts and queued follow-ups emit MessageStart/MessageEnd ONLY
+    // after the backend commits them to the canonical session log. Wake turns
+    // represent already-persisted backend entries that bypass `agent.start`
+    // input echo, so they still emit here when not entry-backed.
+    if wake {
+        emit_user_message_locked(&shared, state, &turn_id, &input, entry_backed).await;
+    }
     let (pause_tx, pause_rx) = mpsc::unbounded_channel();
     let execution = if wake {
         TurnExecution::Wake(input)

@@ -74,6 +74,7 @@ async fn resolve_interaction_routes_authoritatively_by_session_id() {
                     None,
                 )
                 .with_session_id(&target_id)
+                .with_execution_correlation(Some("inv-1".into()), Some("op-1".into()), Some(1))
                 .with_argument_digest("sha256:expected"),
             },
         )
@@ -112,22 +113,56 @@ async fn resolve_interaction_routes_authoritatively_by_session_id() {
     let wrong = Request::new(1, methods::INTERACTION_RESOLVE).with_params(serde_json::json!({
         "session_id": other_id,
         "interaction_id": "int-1",
+        "invocation_id": "inv-1",
+        "operation_id": "op-1",
+        "attempt": 1,
+        "argument_digest": "sha256:expected",
         "resolution": {"type": "approved"}
     }));
     let res = resolve_interaction(&state, &wrong).await.unwrap();
     assert_eq!(res["status"], serde_json::json!("unknown"));
-    // Matching session_id with wrong digest fails closed.
-    let bad_digest = Request::new(2, methods::INTERACTION_RESOLVE).with_params(serde_json::json!({
+    // Missing required correlation fields fail closed as invalid params.
+    let missing_corr =
+        Request::new(2, methods::INTERACTION_RESOLVE).with_params(serde_json::json!({
+            "session_id": target_id,
+            "interaction_id": "int-1",
+            "resolution": {"type": "approved"}
+        }));
+    assert_eq!(
+        resolve_interaction(&state, &missing_corr)
+            .await
+            .unwrap_err()
+            .code,
+        loom_protocol::error_codes::INVALID_PARAMS
+    );
+    // Mismatched invocation_id, operation_id, attempt, or digest all fail closed.
+    for (id, inv, op, attempt, digest) in [
+        (3, "inv-wrong", "op-1", 1, "sha256:expected"),
+        (4, "inv-1", "op-wrong", 1, "sha256:expected"),
+        (5, "inv-1", "op-1", 2, "sha256:expected"),
+        (6, "inv-1", "op-1", 1, "sha256:wrong"),
+    ] {
+        let bad = Request::new(id, methods::INTERACTION_RESOLVE).with_params(serde_json::json!({
+            "session_id": target_id,
+            "interaction_id": "int-1",
+            "invocation_id": inv,
+            "operation_id": op,
+            "attempt": attempt,
+            "argument_digest": digest,
+            "resolution": {"type": "approved"}
+        }));
+        assert_eq!(
+            resolve_interaction(&state, &bad).await.unwrap_err().code,
+            loom_protocol::error_codes::INVALID_PARAMS
+        );
+    }
+    // Correct session_id + authoritative correlation resolves cleanly.
+    let ok = Request::new(7, methods::INTERACTION_RESOLVE).with_params(serde_json::json!({
         "session_id": target_id,
         "interaction_id": "int-1",
-        "argument_digest": "sha256:wrong",
-        "resolution": {"type": "approved"}
-    }));
-    assert!(resolve_interaction(&state, &bad_digest).await.is_err());
-    // Correct session_id + digest resolves cleanly.
-    let ok = Request::new(3, methods::INTERACTION_RESOLVE).with_params(serde_json::json!({
-        "session_id": target_id,
-        "interaction_id": "int-1",
+        "invocation_id": "inv-1",
+        "operation_id": "op-1",
+        "attempt": 1,
         "argument_digest": "sha256:expected",
         "resolution": {"type": "approved"}
     }));

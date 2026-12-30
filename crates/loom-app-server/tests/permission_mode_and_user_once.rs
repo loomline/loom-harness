@@ -139,7 +139,7 @@ async fn broker_populates_scope_plan_and_executor_clamps_user_once() {
     let broker_task = tokio::spawn(async move { broker.request_approval(&req).await });
 
     // Wait until the pending interaction is persisted.
-    let pending_id = loop {
+    let pending_item = loop {
         let session = store.load(&created.id).unwrap();
         let pending = loom_session::pending_ephemeral_interactions(&session).unwrap();
         if let Some(item) = pending.into_iter().next() {
@@ -147,10 +147,11 @@ async fn broker_populates_scope_plan_and_executor_clamps_user_once() {
             assert_eq!(item.scope_options, vec![GrantScope::Once]);
             assert_eq!(item.execution_scope_label.as_deref(), Some("Local host"));
             assert!(item.always_allow_unavailable_reason.is_some());
-            break item.id;
+            break item;
         }
         tokio::task::yield_now().await;
     };
+    let pending_id = pending_item.id.clone();
 
     // Attempt to force Persistent grant on a UserOnce approval; executor must clamp to Once.
     let params = InteractionResolveParams {
@@ -160,10 +161,10 @@ async fn broker_populates_scope_plan_and_executor_clamps_user_once() {
             rule: "rm *".to_string(),
             destination: "project".to_string(),
         }),
-        invocation_id: None,
-        operation_id: None,
-        attempt: None,
-        argument_digest: None,
+        invocation_id: pending_item.invocation_id.unwrap(),
+        operation_id: pending_item.operation_id.unwrap(),
+        attempt: pending_item.attempt.unwrap(),
+        argument_digest: pending_item.argument_digest.unwrap(),
     };
     resolve_interaction_authoritative(&shared_for_resolve, &params)
         .await
@@ -241,22 +242,22 @@ async fn broker_never_bypasses_user_once_with_remembered_approval() {
     .with_approval_mode(ApprovalMode::UserOnce);
 
     let broker_task = tokio::spawn(async move { broker.request_approval(&req).await });
-    let pending_id = loop {
+    let pending_item = loop {
         let session = store.load(&created.id).unwrap();
         let pending = loom_session::pending_ephemeral_interactions(&session).unwrap();
         if let Some(item) = pending.into_iter().next() {
-            break item.id;
+            break item;
         }
         tokio::task::yield_now().await;
     };
     let params = InteractionResolveParams {
         session_id: created.id.clone(),
-        interaction_id: pending_id,
+        interaction_id: pending_item.id,
         resolution: InteractionResolution::denied(Some("no".to_string())),
-        invocation_id: None,
-        operation_id: None,
-        attempt: None,
-        argument_digest: None,
+        invocation_id: pending_item.invocation_id.unwrap(),
+        operation_id: pending_item.operation_id.unwrap(),
+        attempt: pending_item.attempt.unwrap(),
+        argument_digest: pending_item.argument_digest.unwrap(),
     };
     resolve_interaction_authoritative(&shared, &params)
         .await
@@ -334,7 +335,7 @@ async fn broker_session_scope_approval_honors_authoritative_invalidation() {
         let session = store.load(&created.id).unwrap();
         let pending = loom_session::pending_ephemeral_interactions(&session).unwrap();
         if let Some(item) = pending.into_iter().next() {
-            break item.id;
+            break item;
         }
         tokio::task::yield_now().await;
     };
@@ -342,14 +343,14 @@ async fn broker_session_scope_approval_honors_authoritative_invalidation() {
         &shared_resolve,
         &InteractionResolveParams {
             session_id: created.id.clone(),
-            interaction_id: pending_id,
+            interaction_id: pending_id.id,
             resolution: InteractionResolution::approved_with_scope(GrantScope::Session {
                 key: "Command prefix: cargo test *".to_string(),
             }),
-            invocation_id: None,
-            operation_id: None,
-            attempt: None,
-            argument_digest: None,
+            invocation_id: pending_id.invocation_id.unwrap(),
+            operation_id: pending_id.operation_id.unwrap(),
+            attempt: pending_id.attempt.unwrap(),
+            argument_digest: pending_id.argument_digest.unwrap(),
         },
     )
     .await
@@ -370,7 +371,7 @@ async fn broker_session_scope_approval_honors_authoritative_invalidation() {
         let session = store.load(&created.id).unwrap();
         let pending = loom_session::pending_ephemeral_interactions(&session).unwrap();
         if let Some(item) = pending.into_iter().next() {
-            break item.id;
+            break item;
         }
         tokio::task::yield_now().await;
     };
@@ -378,12 +379,12 @@ async fn broker_session_scope_approval_honors_authoritative_invalidation() {
         &shared_resolve,
         &InteractionResolveParams {
             session_id: created.id.clone(),
-            interaction_id: pending_id_2,
+            interaction_id: pending_id_2.id,
             resolution: InteractionResolution::denied(Some("re-prompted".to_string())),
-            invocation_id: None,
-            operation_id: None,
-            attempt: None,
-            argument_digest: None,
+            invocation_id: pending_id_2.invocation_id.unwrap(),
+            operation_id: pending_id_2.operation_id.unwrap(),
+            attempt: pending_id_2.attempt.unwrap(),
+            argument_digest: pending_id_2.argument_digest.unwrap(),
         },
     )
     .await

@@ -101,6 +101,10 @@ async fn user_input_answer_resolves_waiter_and_persists_idempotently() {
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "answered", "answer": "a.rs"}
             }),
         )
@@ -142,6 +146,10 @@ async fn user_input_answer_resolves_waiter_and_persists_idempotently() {
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "answered", "answer": "b.rs"}
             }),
         )
@@ -173,6 +181,10 @@ async fn user_input_denied_reason_reaches_backend_as_error() {
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction.id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "denied", "reason": "not telling"}
             }),
         )
@@ -269,6 +281,10 @@ async fn loading_session_resolves_stale_pending_user_input_without_events() {
             json!({
                 "session_id": session.id,
                 "interaction_id": stale_id,
+                "invocation_id": "inv-stale",
+                "operation_id": "op-stale",
+                "attempt": 1,
+                "argument_digest": "sha256:stale",
                 "resolution": {"type": "answered", "answer": "a.rs"}
             }),
         )
@@ -320,6 +336,10 @@ async fn structured_user_input_options_survive_pending_event_and_snapshot() {
             json!({
                 "session_id": session_id,
                 "interaction_id": interaction.id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "answered", "answer": "a.rs"}
             }),
         )

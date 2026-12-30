@@ -363,6 +363,10 @@ async fn grace_period_keeps_turn_and_approval_alive_on_reconnect_and_cleans_up_o
             json!({
                 "session_id": session_id,
                 "interaction_id": pending_ev.id,
+                "invocation_id": pending_ev.invocation_id,
+                "operation_id": pending_ev.operation_id,
+                "attempt": pending_ev.attempt,
+                "argument_digest": pending_ev.argument_digest,
                 "resolution": { "type": "approved" }
             }),
         )

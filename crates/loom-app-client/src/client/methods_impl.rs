@@ -502,24 +502,6 @@ impl AppClient {
         .await
     }
 
-    pub async fn interaction_resolve(
-        &self,
-        session_id: &str,
-        interaction_id: &str,
-        resolution: InteractionResolution,
-    ) -> Result<InteractionResolveResult, ClientError> {
-        self.interaction_resolve_params(InteractionResolveParams {
-            session_id: session_id.to_string(),
-            interaction_id: interaction_id.to_string(),
-            resolution,
-            invocation_id: None,
-            operation_id: None,
-            attempt: None,
-            argument_digest: None,
-        })
-        .await
-    }
-
     /// Resolves a pending interaction using caller-supplied authoritative params.
     pub async fn interaction_resolve_params(
         &self,
@@ -531,26 +513,67 @@ impl AppClient {
 
     /// Resolves a pending interaction forwarding its authoritative
     /// `session_id`, `invocation_id`, `operation_id`, `attempt`, and
-    /// `argument_digest`. Fails closed if `interaction.session_id` is absent.
+    /// `argument_digest`. Fails closed if any correlation field is missing or
+    /// empty.
     pub async fn interaction_resolve_for(
         &self,
         interaction: &PendingInteraction,
         resolution: InteractionResolution,
     ) -> Result<InteractionResolveResult, ClientError> {
-        let session_id = interaction.session_id.clone().ok_or_else(|| {
+        let session_id = interaction
+            .session_id
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                ClientError::Protocol(format!(
+                    "pending interaction '{}' is missing authoritative session_id",
+                    interaction.id
+                ))
+            })?;
+        let invocation_id = interaction
+            .invocation_id
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                ClientError::Protocol(format!(
+                    "pending interaction '{}' is missing authoritative invocation_id",
+                    interaction.id
+                ))
+            })?;
+        let operation_id = interaction
+            .operation_id
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                ClientError::Protocol(format!(
+                    "pending interaction '{}' is missing authoritative operation_id",
+                    interaction.id
+                ))
+            })?;
+        let attempt = interaction.attempt.ok_or_else(|| {
             ClientError::Protocol(format!(
-                "pending interaction '{}' is missing authoritative session_id",
+                "pending interaction '{}' is missing authoritative attempt",
                 interaction.id
             ))
         })?;
+        let argument_digest = interaction
+            .argument_digest
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                ClientError::Protocol(format!(
+                    "pending interaction '{}' is missing authoritative argument_digest",
+                    interaction.id
+                ))
+            })?;
         self.interaction_resolve_params(InteractionResolveParams {
             session_id,
             interaction_id: interaction.id.clone(),
             resolution,
-            invocation_id: interaction.invocation_id.clone(),
-            operation_id: interaction.operation_id.clone(),
-            attempt: interaction.attempt,
-            argument_digest: interaction.argument_digest.clone(),
+            invocation_id,
+            operation_id,
+            attempt,
+            argument_digest,
         })
         .await
     }

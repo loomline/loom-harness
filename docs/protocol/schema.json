@@ -1332,7 +1332,11 @@
       "required": [
         "session_id",
         "interaction_id",
-        "resolution"
+        "resolution",
+        "invocation_id",
+        "operation_id",
+        "attempt",
+        "argument_digest"
       ],
       "type": "object"
     },

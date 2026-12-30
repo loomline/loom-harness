@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::{
-    ExecutionMode, ResultCompactability, Tool, ToolAnnotations, ToolContext, ToolExposure,
-    ToolResult, ToolScope,
+    ExecutionMode, ReplaySafety, ResultCompactability, Tool, ToolAnnotations, ToolContext,
+    ToolExposure, ToolResult, ToolScope,
 };
 
 /// Adapter that overrides a tool's declared timeout with a configured value.
@@ -79,6 +79,10 @@ impl Tool for TimeoutTool {
         self.inner.is_concurrency_safe()
     }
 
+    fn replay_safety(&self) -> ReplaySafety {
+        self.inner.replay_safety()
+    }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         self.inner.as_any()
     }
@@ -127,6 +131,43 @@ mod tests {
             );
             assert_eq!(wrapped.result_compactability(), mode);
             assert_eq!(wrapped.spec().result_compactability, mode);
+        }
+    }
+
+    #[test]
+    fn timeout_tool_forwards_replay_safety() {
+        struct ReplayStub(ReplaySafety);
+
+        #[async_trait]
+        impl Tool for ReplayStub {
+            fn name(&self) -> &str {
+                "replay_stub"
+            }
+            fn description(&self) -> &str {
+                "replay stub"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                json!({"type": "object"})
+            }
+            fn replay_safety(&self) -> ReplaySafety {
+                self.0.clone()
+            }
+            async fn execute(&self, _args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
+                ToolResult::text("ok")
+            }
+        }
+
+        for safety in [
+            ReplaySafety::NotReplaySafe,
+            ReplaySafety::ReplaySafe {
+                idempotency_key: "stable-timeout-key".to_string(),
+            },
+        ] {
+            let wrapped = TimeoutTool::new(
+                Arc::new(ReplayStub(safety.clone())),
+                Some(Duration::from_secs(5)),
+            );
+            assert_eq!(wrapped.replay_safety(), safety);
         }
     }
 }

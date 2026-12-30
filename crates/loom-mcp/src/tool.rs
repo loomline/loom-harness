@@ -176,6 +176,12 @@ impl Tool for McpToolAdapter {
                 .is_some_and(|annotations| annotations.read_only_hint == Some(true))
     }
 
+    // Remote MCP tools lack a protocol-level idempotency-key contract, so they
+    // stay `ReplaySafety::NotReplaySafe` even when `idempotent_hint` is true.
+    fn replay_safety(&self) -> loom_core::ReplaySafety {
+        loom_core::ReplaySafety::NotReplaySafe
+    }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

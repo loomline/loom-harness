@@ -2,7 +2,7 @@
 
 English | [中文](zh/session-persistence.md)
 
-> Companion design record: [2026-12-23-session-persistence.md](../.agents/notes/proposed/architecture/2026-12-23-session-persistence.md) | Cross-cutting plan: [System Optimization Plan](system-optimization-plan.md)
+> Companion design record: [2026-12-23-session-persistence.md](../.agents/notes/implemented/architecture/2026-12-23-session-persistence.md) | Cross-cutting plan: [System Optimization Plan](system-optimization-plan.md)
 >
 > Status: proposed architecture. This document specifies target contracts, not APIs that already exist. Execution identity, state scopes, suspension, and child derivation follow [Execution Context](execution-context.md); approval lifetime and grants follow [Approval](approval.md); detached work follows [Background Tasks](background-tasks.md); child sessions follow [Subagent](subagent.md); model projection and handles follow [Context Engineering](context-engineering.md).
 

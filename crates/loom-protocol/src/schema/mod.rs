@@ -13,6 +13,7 @@ use crate::results::SNAPSHOT_MESSAGE_LIMIT;
 mod board_defs;
 mod core_defs;
 mod event_defs;
+mod session_defs;
 mod task_defs;
 mod ui_defs;
 
@@ -143,6 +144,7 @@ fn definitions() -> Value {
     let mut defs = Map::new();
     board_defs::add_definitions(&mut defs);
     core_defs::add_definitions(&mut defs);
+    session_defs::add_definitions(&mut defs);
     event_defs::add_definitions(&mut defs);
     task_defs::add_definitions(&mut defs);
     ui_defs::add_definitions(&mut defs);

@@ -485,6 +485,7 @@ impl RuntimeSession {
         let mut pending_calls: Vec<(String, String)> = Vec::new();
         let mut end_reason: Option<AgentEndReason> = None;
         let mut last_error: Option<LoomError> = None;
+        let mut deferred_user_start: Option<AgentEventEnvelope> = None;
 
         let run_loop = async {
             let (mut run, core_steer) = agent.start(context, agent_input, cancel)?;
@@ -509,12 +510,24 @@ impl RuntimeSession {
                         }
                     }
                     AgentEvent::TurnStart { turn } if *turn > 1 => {
+                        deferred_user_start = None;
                         user_phase = UserMessagePhase::Steer;
                         steer_router.sync_from_core();
                     }
                     AgentEvent::MessageStart { message } if message.role == Role::Assistant => {
+                        deferred_user_start = None;
                         user_phase = UserMessagePhase::HookInjected;
                         steer_router.sync_from_core();
+                    }
+                    AgentEvent::MessageStart { message }
+                        if message.role == Role::User && !invocation_started_committed =>
+                    {
+                        // Hold the user MessageStart envelope until the atomic
+                        // PowerLoss commit of InvocationStarted + user message
+                        // succeeds on MessageEnd so a failed commit emits zero
+                        // fabricated user message events.
+                        deferred_user_start = Some(envelope);
+                        continue;
                     }
                     AgentEvent::MessageEnd { message } => {
                         if message.role == Role::User {
@@ -542,6 +555,9 @@ impl RuntimeSession {
                                             DurabilityLevel::PowerLoss,
                                         )?;
                                         invocation_started_committed = true;
+                                        if let Some(start_env) = deferred_user_start.take() {
+                                            on_event(&start_env);
+                                        }
                                     } else {
                                         store.append(
                                             &session_id,
@@ -606,6 +622,9 @@ impl RuntimeSession {
                                             DurabilityLevel::PowerLoss,
                                         )?;
                                         invocation_started_committed = true;
+                                        if let Some(start_env) = deferred_user_start.take() {
+                                            on_event(&start_env);
+                                        }
                                     } else {
                                         store.append(
                                             &session_id,
@@ -669,6 +688,7 @@ impl RuntimeSession {
                         }
                     }
                     AgentEvent::TurnEnd { .. } => {
+                        deferred_user_start = None;
                         user_phase = UserMessagePhase::HookInjected;
                         if !turn_tool_results.is_empty() {
                             let blocks = std::mem::take(&mut turn_tool_results);

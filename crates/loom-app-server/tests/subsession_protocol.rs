@@ -787,6 +787,10 @@ async fn narrowed_child_clamps_approved_always_and_attributes_pending_interactio
             json!({
                 "session_id": child_id,
                 "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "approved_always"}
             }),
         )
@@ -1031,13 +1035,14 @@ async fn emit_subsession_updated_uses_each_runtimes_epoch_without_grandparent_le
     )
     .await
     .expect("bubbled approval");
-    let interaction_id = pending_batch
+    let interaction = pending_batch
         .into_iter()
         .find_map(|p| match p.event {
-            SessionEvent::InteractionPending { interaction } => Some(interaction.id),
+            SessionEvent::InteractionPending { interaction } => Some(interaction),
             _ => None,
         })
-        .expect("interaction id");
+        .expect("interaction");
+    let interaction_id = interaction.id.clone();
     let resolved_child = ownership.get_child_shared(&child_id).await.unwrap();
     assert!(resolved_child.has_interaction_waiter(&interaction_id).await);
     let res = client
@@ -1046,6 +1051,10 @@ async fn emit_subsession_updated_uses_each_runtimes_epoch_without_grandparent_le
             json!({
                 "session_id": child_id,
                 "interaction_id": interaction_id,
+                "invocation_id": interaction.invocation_id,
+                "operation_id": interaction.operation_id,
+                "attempt": interaction.attempt,
+                "argument_digest": interaction.argument_digest,
                 "resolution": {"type": "approved"}
             }),
         )

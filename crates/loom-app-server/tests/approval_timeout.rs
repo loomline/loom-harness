@@ -229,21 +229,21 @@ async fn explicit_denial_returns_user_rejected_decision() {
     let events = client
         .events_until(|params| matches!(params.event, SessionEvent::InteractionPending { .. }))
         .await;
-    let interaction_id = events
+    let interaction = events
         .into_iter()
         .find_map(|params| match params.event {
-            SessionEvent::InteractionPending { interaction } => Some(interaction.id),
+            SessionEvent::InteractionPending { interaction } => Some(interaction),
             _ => None,
         })
         .expect("interaction_pending");
     let params = InteractionResolveParams {
         session_id: session_id.clone(),
-        interaction_id,
+        interaction_id: interaction.id,
         resolution: InteractionResolution::denied(Some("not now".to_string())),
-        invocation_id: None,
-        operation_id: None,
-        attempt: None,
-        argument_digest: None,
+        invocation_id: interaction.invocation_id.unwrap(),
+        operation_id: interaction.operation_id.unwrap(),
+        attempt: interaction.attempt.unwrap(),
+        argument_digest: interaction.argument_digest.unwrap(),
     };
     let _ = client
         .call("interaction/resolve", serde_json::to_value(params).unwrap())
@@ -310,7 +310,13 @@ async fn late_resolve_after_user_input_deadline_returns_approval_timeout() {
     );
     let interaction_id = "ui-expired-1".to_string();
     let interaction = PendingInteraction::user_input(interaction_id.clone(), "confirm?")
-        .with_session_id(&session.id);
+        .with_session_id(&session.id)
+        .with_execution_correlation(
+            Some("inv-expired".into()),
+            Some("op-expired".into()),
+            Some(1),
+        )
+        .with_argument_digest("sha256:expired");
     store
         .append(&session.id, EntryKind::PendingInteraction { interaction })
         .unwrap();
@@ -328,10 +334,10 @@ async fn late_resolve_after_user_input_deadline_returns_approval_timeout() {
         session_id: session.id.clone(),
         interaction_id,
         resolution: InteractionResolution::answered("yes"),
-        invocation_id: None,
-        operation_id: None,
-        attempt: None,
-        argument_digest: None,
+        invocation_id: "inv-expired".into(),
+        operation_id: "op-expired".into(),
+        attempt: 1,
+        argument_digest: "sha256:expired".into(),
     };
     let err = resolve_interaction_authoritative(&shared, &params)
         .await
