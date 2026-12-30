@@ -70,7 +70,11 @@ impl NativeExtension for FakeExtension {
     }
 
     fn manifest(&self) -> AbiManifest {
-        abi_manifest("fake-ext", "native")
+        let mut manifest = abi_manifest("fake-ext", "native");
+        manifest
+            .requires
+            .push(loom_ext::abi::MODEL_REQUEST.to_string());
+        manifest
     }
 
     fn build_contributions(
@@ -89,8 +93,9 @@ impl NativeExtension for FakeExtension {
                 loom_core::HookPoint::PromptAssemble,
                 Arc::new(HostPromptHook),
             ));
-        contrib.middlewares.push(NamedMiddleware::new(
+        contrib.middlewares.push(NamedMiddleware::for_points(
             "counting",
+            [loom_core::MiddlewarePoint::ModelCall],
             Arc::new(CountingMiddleware {
                 calls: self.middleware_calls.clone(),
             }),
@@ -134,6 +139,7 @@ async fn injected_extension_host_supplies_tool_hook_middleware_and_command() {
         json!({"enabled": true, "mode": "fast"}),
     );
     let spec = ExtensionHostSpec::new()
+        .with_capability(loom_ext::abi::MODEL_REQUEST)
         .with_adapter(adapter)
         .with_source(source.clone());
     let options = env.options().with_extension_host_spec(spec);
@@ -326,6 +332,7 @@ async fn preloaded_composite_host_is_first_class_and_disabled_safely() {
             .with_adapter(adapter.clone())
             .with_capabilities(
                 loom_ext::abi::HostCapabilities::standard()
+                    .with_capability(loom_ext::abi::MODEL_REQUEST)
                     .tokens()
                     .iter()
                     .map(str::to_string),

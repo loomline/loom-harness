@@ -9,10 +9,10 @@ use loom_core::{
     CancellationToken, ContentBlock, Message, PromptSection, SystemPrompt, ToolContext,
 };
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AbiManifest, EVENT_SUBSCRIBE, ExtensionLoadSpec,
-    ExtensionOrigin, HOOK_REGISTER, HostServiceRouter, LifecycleEvent, MIDDLEWARE_REGISTER,
-    RuntimeAdapter, SERVICE_INPUT_ADMISSION, SERVICE_UI, ServiceCall, ServiceError, TOOL_REGISTER,
-    TURN_REQUEST, UI_REQUEST,
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, CONTEXT_READ, EVENT_SUBSCRIBE,
+    ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER, HostServiceRouter, LifecycleEvent,
+    MIDDLEWARE_REGISTER, RuntimeAdapter, SERVICE_INPUT_ADMISSION, SERVICE_UI, ServiceCall,
+    ServiceError, TOOL_REGISTER, TURN_REQUEST, UI_REQUEST,
 };
 use loom_script::isolated::LuaRuntimeAdapter;
 use serde_json::{Value, json};
@@ -381,7 +381,7 @@ loom.register_middleware({{
             &dir,
             &format!("mw-{point}"),
             &script,
-            &[MIDDLEWARE_REGISTER, UI_REQUEST],
+            &[MIDDLEWARE_REGISTER, CONTEXT_READ, UI_REQUEST],
         );
         let wait_started = Arc::new(tokio::sync::Notify::new());
         let router = Arc::new(HangingUiRouter {
@@ -395,7 +395,7 @@ loom.register_middleware({{
                 .load_generation(
                     1,
                     &[spec],
-                    &caps(&[MIDDLEWARE_REGISTER, UI_REQUEST]),
+                    &caps(&[MIDDLEWARE_REGISTER, CONTEXT_READ, UI_REQUEST]),
                     router,
                 )
                 .await

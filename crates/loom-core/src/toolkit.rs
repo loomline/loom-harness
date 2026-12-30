@@ -117,6 +117,10 @@ pub(crate) struct DynamicCatalog {
     /// Monotonic generation bumped only when an active tool is removed,
     /// replaced with a changed schema/description/origin, or reordered (C9).
     pub(crate) catalog_generation: AtomicU64,
+    /// Monotonic generation bumped when an active tool or extension is removed
+    /// or revoked for security/trust reasons so request projection can emit
+    /// `EpochSwitchReason::SecurityRevocation`.
+    pub(crate) revocation_generation: AtomicU64,
 }
 
 impl Default for DynamicCatalog {
@@ -126,6 +130,7 @@ impl Default for DynamicCatalog {
             entry_groups: HashMap::new(),
             groups: Vec::new(),
             catalog_generation: AtomicU64::new(1),
+            revocation_generation: AtomicU64::new(0),
         }
     }
 }
@@ -275,8 +280,31 @@ impl Toolkit {
             .saturating_add(self.local_generation_bumps)
     }
 
+    /// Monotonic security-revocation generation for this toolkit view.
+    ///
+    /// Incremented when an active tool or extension is revoked or pruned by
+    /// host policy/trust checks so request projection classifies the epoch
+    /// transition as a security revocation rather than a routine schema edit.
+    pub fn revocation_generation(&self) -> u64 {
+        let dynamic = self.dynamic.read().unwrap_or_else(|e| e.into_inner());
+        dynamic.revocation_generation.load(Ordering::Acquire)
+    }
+
+    /// Explicitly advance both `catalog_generation` and
+    /// `revocation_generation` for a security or trust revocation.
+    pub fn bump_revocation_generation(&mut self) -> (u64, u64) {
+        let dynamic = self.dynamic.read().unwrap_or_else(|e| e.into_inner());
+        let rev_gen = dynamic.revocation_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let cat_gen = dynamic
+            .catalog_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+            .saturating_add(self.local_generation_bumps);
+        (cat_gen, rev_gen)
+    }
+
     /// Explicitly advance the shared catalog generation (for example on
-    /// security revocation or host-initiated catalog reset).
+    /// host-initiated catalog reset).
     pub fn bump_catalog_generation(&mut self) -> u64 {
         self.bump_generation_internal()
             .saturating_add(self.local_generation_bumps)

@@ -63,6 +63,8 @@ pub struct ProjectionLedger {
     pub last_leaf_id: Option<EntryId>,
     /// Last observed monotonic `Toolkit::catalog_generation()` (C9).
     pub catalog_generation: Option<u64>,
+    /// Last observed monotonic `Toolkit::revocation_generation()`.
+    pub revocation_generation: Option<u64>,
     pub frozen_overrides: HashMap<FrozenOverrideKey, CompactedView>,
     pub last_stable_prefix_bytes: Vec<u8>,
     pub(crate) last_messages_prefix_bytes: Vec<u8>,
@@ -102,6 +104,7 @@ impl ProjectionLedger {
             s1_compaction_entry_id: None,
             last_leaf_id: None,
             catalog_generation: None,
+            revocation_generation: None,
             frozen_overrides: HashMap::new(),
             last_stable_prefix_bytes: Vec::new(),
             last_messages_prefix_bytes: Vec::new(),
@@ -132,6 +135,7 @@ impl ProjectionLedger {
         self.last_leaf_id = None;
         self.s1_compaction_entry_id = None;
         self.catalog_generation = None;
+        self.revocation_generation = None;
         self.last_omitted_media_count = 0;
         self.last_max_context_images = None;
         self.last_committed_message_count = 0;
@@ -183,24 +187,51 @@ impl ProjectionLedger {
     /// projection (C9). Returns `true` when the ledger opened a new
     /// `ToolSchemaChanged` epoch.
     pub fn evaluate_catalog_generation(&mut self, current: Option<u64>) -> bool {
-        let Some(next) = current else {
-            return false;
-        };
+        self.evaluate_catalog_and_revocation(current, None)
+            .is_some()
+    }
+
+    /// Check whether `Toolkit::revocation_generation()` or
+    /// `Toolkit::catalog_generation()` advanced since the last projection.
+    ///
+    /// Security revocations take precedence over routine catalog changes so
+    /// the epoch switch records [`EpochSwitchReason::SecurityRevocation`].
+    pub fn evaluate_catalog_and_revocation(
+        &mut self,
+        current_catalog: Option<u64>,
+        current_revocation: Option<u64>,
+    ) -> Option<EpochSwitchReason> {
         if !self.initialized {
-            self.catalog_generation = Some(next);
-            return false;
+            if let Some(next) = current_catalog {
+                self.catalog_generation = Some(next);
+            }
+            if let Some(rev) = current_revocation {
+                self.revocation_generation = Some(rev);
+            }
+            return None;
         }
-        match self.catalog_generation {
-            Some(prev) if next != prev => {
-                self.bump_epoch(EpochSwitchReason::ToolSchemaChanged);
-                self.catalog_generation = Some(next);
-                true
-            }
-            None => {
-                self.catalog_generation = Some(next);
-                false
-            }
-            Some(_) => false,
+        let revoked = matches!(
+            (self.revocation_generation, current_revocation),
+            (Some(prev), Some(next)) if next != prev
+        ) || matches!((self.revocation_generation, current_revocation), (None, Some(next)) if next > 0);
+        let catalog_changed = matches!(
+            (self.catalog_generation, current_catalog),
+            (Some(prev), Some(next)) if next != prev
+        );
+        if let Some(next) = current_catalog {
+            self.catalog_generation = Some(next);
+        }
+        if let Some(rev) = current_revocation {
+            self.revocation_generation = Some(rev);
+        }
+        if revoked {
+            self.bump_epoch(EpochSwitchReason::SecurityRevocation);
+            Some(EpochSwitchReason::SecurityRevocation)
+        } else if catalog_changed {
+            self.bump_epoch(EpochSwitchReason::ToolSchemaChanged);
+            Some(EpochSwitchReason::ToolSchemaChanged)
+        } else {
+            None
         }
     }
 

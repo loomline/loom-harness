@@ -21,6 +21,8 @@ use super::RuntimeSession;
 use super::build::session_scope;
 pub(crate) use super::extensions_load::{ExtensionLoadInputs, load_session_extensions};
 
+#[path = "background.rs"]
+mod background;
 #[path = "live_state.rs"]
 mod live_state;
 pub(crate) use live_state::LiveSessionState;
@@ -365,16 +367,6 @@ impl RuntimeSession {
             active: ext_active.saturating_add(host.active),
             queued: ext_queued.saturating_add(host.queued),
         }
-    }
-
-    pub fn set_wake_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
-        #[cfg(feature = "extensions")]
-        if let Some(controller) = &self.extension_controller {
-            controller.admitter.set_waker(Some(notifier.clone()));
-            controller.session_log.set_waker(Some(notifier));
-        }
-        #[cfg(not(feature = "extensions"))]
-        let _ = notifier;
     }
 
     pub fn set_extension_user_input_pending_flag(&self, flag: Arc<AtomicBool>) {
@@ -846,7 +838,12 @@ impl RuntimeSession {
             )
             .await?;
         }
-        self.apply_switch_session(session_id)
+        let old_id = self.session_id.clone();
+        self.apply_switch_session(session_id)?;
+        if session_id != old_id {
+            self.notify_branch_changed(&old_id, None).await;
+        }
+        Ok(())
     }
 
     /// Synchronous variant of [`Self::switch_session`] for hosts whose
@@ -867,7 +864,12 @@ impl RuntimeSession {
                 .await
             })?;
         }
-        self.apply_switch_session(session_id)
+        let old_id = self.session_id.clone();
+        self.apply_switch_session(session_id)?;
+        if session_id != old_id {
+            self.notify_branch_changed_sync(&old_id, None);
+        }
+        Ok(())
     }
 
     fn validate_switch_session(&self, session_id: &str) -> Result<(), LoomError> {

@@ -133,8 +133,9 @@ fn wrap_entry(
         .middlewares
         .iter()
         .map(|mw| {
-            NamedMiddleware::new(
+            NamedMiddleware::for_points(
                 mw.id.clone(),
+                mw.points.iter().copied(),
                 Arc::new(LeaseScopedMiddleware {
                     inner: Arc::clone(&mw.middleware),
                     generation,

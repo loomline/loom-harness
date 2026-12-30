@@ -2,7 +2,7 @@
 
 English | [中文](zh/background-tasks.md)
 
-> Companion design record: [2026-12-23-background-tasks.md](../.agents/notes/proposed/architecture/2026-12-23-background-tasks.md)
+> Companion design record: [2026-12-23-background-tasks.md](../.agents/notes/implemented/architecture/2026-12-23-background-tasks.md)
 >
 > Status: proposed architecture. This document specifies target contracts, not APIs that already exist. Cross-cutting contracts, conflict resolutions, and delivery phases are governed by the [System Optimization Plan](system-optimization-plan.md). Task identity, lineage, control, state, and services follow [Execution Context](execution-context.md); durable commits and recovery follow [Session Persistence](session-persistence.md); authority re-review follows [Approval](approval.md); lifecycle hook points follow [Hooks](hooks.md) and [Middleware](middleware.md); notification projection follows [Context Engineering](context-engineering.md) and [Subagent Architecture](subagent.md); tool exposure follows [Tools, Skills, and MCP](tools-skills-mcp.md).
 

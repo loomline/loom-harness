@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use loom_core::{ErrorKind, ErrorPhase, HookRegistration, LoomError};
+use loom_core::{ErrorKind, ErrorPhase, HookRegistration, LoomError, MiddlewarePoint};
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AbiExecutionView, COMMAND_REGISTER, COMPACTION_REGISTER,
-    CallLease, CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER, MCP_REGISTER,
-    MIDDLEWARE_REGISTER, PROMPT_MODIFY, PROVIDER_REGISTER, PromptSectionContribution,
+    ABI_API_VERSION, ALL_MIDDLEWARE_POINTS, AbiExecutionScope, AbiExecutionView, COMMAND_REGISTER,
+    COMPACTION_REGISTER, CallLease, CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER,
+    MCP_REGISTER, MIDDLEWARE_REGISTER, PROMPT_MODIFY, PROVIDER_REGISTER, PromptSectionContribution,
     RichCommandSpec, SUBAGENT_REGISTER, ServiceError, TOOL_REGISTER, ToolGroupContribution,
+    required_middleware_capability,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -244,6 +245,24 @@ impl MiddlewareDescriptor {
         }
     }
 
+    /// Resolves declared middleware points, defaulting to all four points when
+    /// none were listed (fail-closed for capability checks and wrapping).
+    pub fn resolved_points(&self) -> BTreeSet<MiddlewarePoint> {
+        if self.points().is_empty() {
+            return ALL_MIDDLEWARE_POINTS.iter().copied().collect();
+        }
+        self.points()
+            .iter()
+            .filter_map(|p| match p.as_str() {
+                "model_call" => Some(MiddlewarePoint::ModelCall),
+                "tool_call" => Some(MiddlewarePoint::ToolCall),
+                "compaction" => Some(MiddlewarePoint::Compaction),
+                "system_prompt" => Some(MiddlewarePoint::SystemPrompt),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.id().trim().is_empty() {
             return Err("middleware descriptor `id` must not be empty".to_string());
@@ -427,7 +446,7 @@ pub struct AbiInitializeResult {
 }
 
 impl AbiInitializeResult {
-    pub(crate) fn validate(
+    pub fn validate(
         &self,
         extension_id: &str,
         granted: &BTreeSet<String>,
@@ -567,6 +586,14 @@ impl AbiInitializeResult {
         }
         if !self.middlewares.is_empty() && !granted.contains(MIDDLEWARE_REGISTER) {
             return Err(missing_cap(extension_id, MIDDLEWARE_REGISTER));
+        }
+        for middleware in &self.middlewares {
+            for point in middleware.resolved_points() {
+                let required = required_middleware_capability(point);
+                if !granted.contains(required) {
+                    return Err(missing_cap(extension_id, required));
+                }
+            }
         }
         if !self.providers.is_empty() && !granted.contains(PROVIDER_REGISTER) {
             return Err(missing_cap(extension_id, PROVIDER_REGISTER));

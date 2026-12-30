@@ -374,3 +374,82 @@ async fn register_mcp_server_succeeds_with_explicit_grant_and_rejects_bad_config
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn middleware_points_enforce_data_plane_capabilities_in_lua() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path();
+
+    let cases = [
+        (
+            "mw_no_model_req",
+            "middleware:register",
+            "loom.register_middleware{ model_call = function(req, next) return next(req) end }\n",
+            "model:request",
+        ),
+        (
+            "mw_no_tool_intercept",
+            "middleware:register",
+            "loom.register_middleware{ tool_call = function(call, next) return next(call) end }\n",
+            "tool:intercept",
+        ),
+        (
+            "mw_no_context_compaction",
+            "middleware:register",
+            "loom.register_middleware{ compaction = function(msgs, next) return next(msgs) end }\n",
+            "context:read",
+        ),
+        (
+            "mw_no_context_prompt",
+            "middleware:register",
+            "loom.register_middleware{ system_prompt = function(p, next) return next(p) end }\n",
+            "context:read",
+        ),
+    ];
+    for (dir_name, cap, source, _) in cases {
+        write_package(
+            workspace,
+            dir_name,
+            &manifest(
+                dir_name,
+                "0.1.0",
+                &format!("requires = [\"{cap}\"]\nentry = \"main.lua\"\n"),
+            ),
+            source,
+        );
+    }
+
+    let mut caps = standard_caps();
+    caps.insert(loom_ext::abi::MODEL_REQUEST.to_string());
+    let cap_list: Vec<String> = caps.iter().cloned().collect();
+    let discovered = discover_lua_specs(
+        &WorkspaceLayout::new(workspace, ".loom"),
+        true,
+        None,
+        &[],
+        &cap_list,
+        &BTreeMap::new(),
+    );
+    assert!(discovered.load_errors.is_empty());
+
+    let adapter = LuaRuntimeAdapter::new();
+    let router: Arc<dyn HostServiceRouter> = Arc::new(NoopRouter);
+    let generation = adapter
+        .load_generation(1, &discovered.specs, &caps, router)
+        .await
+        .unwrap();
+    for (dir_name, _, _, expected_cap) in cases {
+        assert!(
+            generation
+                .load_errors()
+                .iter()
+                .any(|e| e.extension_id == dir_name && e.message.contains(expected_cap)),
+            "expected {dir_name} to fail with `{expected_cap}`, got {:?}",
+            generation.load_errors()
+        );
+    }
+    generation
+        .shutdown(Duration::from_millis(200))
+        .await
+        .unwrap();
+}

@@ -1,0 +1,368 @@
+//! Negative regression tests for data-plane hook and middleware capability
+//! enforcement and runtime `FilteredPointMiddleware` passthrough.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use loom_core::{
+    CompactionNext, ContextItem, Hook, HookPoint, LoomError, Message, Middleware, MiddlewarePoint,
+    ModelCallNext, ModelEvent, ModelRequest, ModelStream, RequestContext, SystemPrompt,
+    SystemPromptNext, ToolCallContext, ToolCallNext, ToolResult, TurnEndAction,
+};
+use loom_ext::abi::{
+    AbiManifest, CONTEXT_READ, ExtensionContribution, ExtensionOrigin, HOOK_REGISTER,
+    HostServiceRouter, MIDDLEWARE_REGISTER, MODEL_REQUEST, NamedMiddleware, PROMPT_MODIFY,
+    RuntimeSupportMatrix, TOOL_INTERCEPT,
+};
+use loom_ext_host::{
+    CompositeExtensionHost, FilteredPointMiddleware, InMemoryExtensionSource, NativeExtension,
+    StaticRustAdapter, validate_contribution_capabilities,
+};
+
+struct NoopHook;
+
+#[async_trait]
+impl Hook for NoopHook {
+    async fn request_context(
+        &self,
+        _context: &RequestContext<'_>,
+    ) -> Result<Vec<ContextItem>, LoomError> {
+        Ok(Vec::new())
+    }
+
+    async fn on_turn_end(
+        &self,
+        _turn: usize,
+        _continuation_active: bool,
+    ) -> Result<TurnEndAction, LoomError> {
+        Ok(TurnEndAction::default())
+    }
+}
+
+struct CountingMiddleware {
+    model_calls: AtomicUsize,
+    tool_calls: AtomicUsize,
+    compaction_calls: AtomicUsize,
+    system_prompt_calls: AtomicUsize,
+}
+
+impl CountingMiddleware {
+    fn new() -> Self {
+        Self {
+            model_calls: AtomicUsize::new(0),
+            tool_calls: AtomicUsize::new(0),
+            compaction_calls: AtomicUsize::new(0),
+            system_prompt_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl Middleware for CountingMiddleware {
+    fn name(&self) -> &str {
+        "counting-mw"
+    }
+
+    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+        self.model_calls.fetch_add(1, Ordering::SeqCst);
+        next(request).await
+    }
+
+    async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
+        self.tool_calls.fetch_add(1, Ordering::SeqCst);
+        next(call).await
+    }
+
+    async fn compaction(
+        &self,
+        messages: Vec<Message>,
+        next: CompactionNext,
+    ) -> Result<String, LoomError> {
+        self.compaction_calls.fetch_add(1, Ordering::SeqCst);
+        next(messages).await
+    }
+
+    async fn system_prompt(
+        &self,
+        prompt: SystemPrompt,
+        next: SystemPromptNext,
+    ) -> Result<SystemPrompt, LoomError> {
+        self.system_prompt_calls.fetch_add(1, Ordering::SeqCst);
+        next(prompt).await
+    }
+}
+
+fn grants(tokens: &[&str]) -> BTreeSet<String> {
+    tokens.iter().map(|t| (*t).to_string()).collect()
+}
+
+#[test]
+fn context_inject_requires_prompt_modify_not_just_context_read() {
+    let mut contribution =
+        ExtensionContribution::new("ctx-ext", ExtensionOrigin::extension("ctx-ext"));
+    contribution
+        .hooks
+        .push(loom_ext::abi::HookContribution::for_point(
+            HookPoint::ContextInject,
+            Arc::new(NoopHook),
+        ));
+    let matrix = RuntimeSupportMatrix::full();
+
+    let err = validate_contribution_capabilities(
+        "ctx-ext",
+        "native",
+        &contribution,
+        &grants(&[HOOK_REGISTER, CONTEXT_READ]),
+        &matrix,
+    )
+    .expect_err("context.inject must reject context:read without prompt:modify");
+    assert!(
+        err.message.contains(PROMPT_MODIFY),
+        "unexpected error: {}",
+        err.message
+    );
+
+    validate_contribution_capabilities(
+        "ctx-ext",
+        "native",
+        &contribution,
+        &grants(&[HOOK_REGISTER, PROMPT_MODIFY]),
+        &matrix,
+    )
+    .expect("context.inject succeeds with prompt:modify");
+}
+
+#[test]
+fn turn_end_hook_requires_context_read() {
+    let mut contribution =
+        ExtensionContribution::new("turn-ext", ExtensionOrigin::extension("turn-ext"));
+    contribution
+        .hooks
+        .push(loom_ext::abi::HookContribution::for_point(
+            HookPoint::TurnEnd,
+            Arc::new(NoopHook),
+        ));
+    let matrix = RuntimeSupportMatrix::full();
+
+    let err = validate_contribution_capabilities(
+        "turn-ext",
+        "native",
+        &contribution,
+        &grants(&[HOOK_REGISTER]),
+        &matrix,
+    )
+    .expect_err("turn.end must reject missing context:read");
+    assert!(
+        err.message.contains(CONTEXT_READ),
+        "unexpected error: {}",
+        err.message
+    );
+
+    validate_contribution_capabilities(
+        "turn-ext",
+        "native",
+        &contribution,
+        &grants(&[HOOK_REGISTER, CONTEXT_READ]),
+        &matrix,
+    )
+    .expect("turn.end succeeds with context:read");
+}
+
+#[test]
+fn middleware_points_enforce_data_plane_capabilities() {
+    let matrix = RuntimeSupportMatrix::full();
+    let cases = [
+        (MiddlewarePoint::ModelCall, MODEL_REQUEST, CONTEXT_READ),
+        (MiddlewarePoint::ToolCall, TOOL_INTERCEPT, CONTEXT_READ),
+        (MiddlewarePoint::Compaction, CONTEXT_READ, TOOL_INTERCEPT),
+        (MiddlewarePoint::SystemPrompt, CONTEXT_READ, MODEL_REQUEST),
+    ];
+
+    for (point, required, decoy) in cases {
+        let mut contribution =
+            ExtensionContribution::new("mw-ext", ExtensionOrigin::extension("mw-ext"));
+        contribution.middlewares.push(NamedMiddleware::for_points(
+            "mw",
+            [point],
+            Arc::new(CountingMiddleware::new()),
+        ));
+
+        let err = validate_contribution_capabilities(
+            "mw-ext",
+            "native",
+            &contribution,
+            &grants(&[MIDDLEWARE_REGISTER, decoy]),
+            &matrix,
+        )
+        .expect_err(&format!("missing {required} for {point:?} must fail"));
+        assert!(
+            err.message.contains(required),
+            "expected {required} in error for {point:?}, got: {}",
+            err.message
+        );
+
+        validate_contribution_capabilities(
+            "mw-ext",
+            "native",
+            &contribution,
+            &grants(&[MIDDLEWARE_REGISTER, required]),
+            &matrix,
+        )
+        .unwrap_or_else(|e| panic!("expected {point:?} with {required} to pass: {}", e.message));
+    }
+
+    // Empty declared points must fail closed.
+    let mut empty_points =
+        ExtensionContribution::new("mw-empty", ExtensionOrigin::extension("mw-empty"));
+    empty_points.middlewares.push(NamedMiddleware::for_points(
+        "mw",
+        std::iter::empty(),
+        Arc::new(CountingMiddleware::new()),
+    ));
+    let err = validate_contribution_capabilities(
+        "mw-empty",
+        "native",
+        &empty_points,
+        &grants(&[
+            MIDDLEWARE_REGISTER,
+            MODEL_REQUEST,
+            TOOL_INTERCEPT,
+            CONTEXT_READ,
+        ]),
+        &matrix,
+    )
+    .expect_err("empty middleware points must fail closed");
+    assert!(
+        err.message.contains("at least one middleware point"),
+        "unexpected error: {}",
+        err.message
+    );
+
+    // Default `NamedMiddleware::new` declares all points and requires MODEL_REQUEST.
+    let mut default_mw = ExtensionContribution::new("mw-all", ExtensionOrigin::extension("mw-all"));
+    default_mw.middlewares.push(NamedMiddleware::new(
+        "mw",
+        Arc::new(CountingMiddleware::new()),
+    ));
+    let err = validate_contribution_capabilities(
+        "mw-all",
+        "native",
+        &default_mw,
+        &grants(&[MIDDLEWARE_REGISTER, CONTEXT_READ, TOOL_INTERCEPT]),
+        &matrix,
+    )
+    .expect_err("default NamedMiddleware::new must require model:request");
+    assert!(err.message.contains(MODEL_REQUEST));
+}
+
+#[tokio::test]
+async fn filtered_point_middleware_blocks_undeclared_points() {
+    let inner = Arc::new(CountingMiddleware::new());
+    let wrapped =
+        FilteredPointMiddleware::new(inner.clone(), BTreeSet::from([MiddlewarePoint::Compaction]));
+
+    let req = ModelRequest {
+        model: "m".to_string(),
+        messages: vec![Message::user("hi")],
+        ..Default::default()
+    };
+    let _ = wrapped
+        .model_call(
+            req,
+            Arc::new(|_| {
+                Box::pin(async {
+                    Box::pin(futures::stream::iter(Vec::<ModelEvent>::new())) as ModelStream
+                })
+            }),
+        )
+        .await;
+    assert_eq!(inner.model_calls.load(Ordering::SeqCst), 0);
+
+    let _ = wrapped
+        .tool_call(
+            ToolCallContext {
+                call_id: "c1".to_string(),
+                tool_name: "t1".to_string(),
+                arguments: serde_json::json!({}),
+                cancel: loom_core::CancellationToken::new(),
+            },
+            Box::new(|_| Box::pin(async { ToolResult::text("ok") })),
+        )
+        .await;
+    assert_eq!(inner.tool_calls.load(Ordering::SeqCst), 0);
+
+    let prompt = wrapped
+        .system_prompt(
+            SystemPrompt::default(),
+            Box::new(|p| Box::pin(async move { Ok(p) })),
+        )
+        .await
+        .unwrap();
+    assert!(prompt.sections.is_empty());
+    assert_eq!(inner.system_prompt_calls.load(Ordering::SeqCst), 0);
+
+    let summary = wrapped
+        .compaction(vec![], Box::new(|_| Box::pin(async { Ok("sum".into()) })))
+        .await
+        .unwrap();
+    assert_eq!(summary, "sum");
+    assert_eq!(inner.compaction_calls.load(Ordering::SeqCst), 1);
+}
+
+struct NativeMissingCapExt;
+
+#[async_trait]
+impl NativeExtension for NativeMissingCapExt {
+    fn id(&self) -> &str {
+        "native-missing-cap"
+    }
+
+    fn origin(&self) -> ExtensionOrigin {
+        ExtensionOrigin::extension(self.id())
+    }
+
+    fn manifest(&self) -> AbiManifest {
+        let mut manifest = AbiManifest::minimal(self.id(), "1.0.0");
+        manifest.runtime = Some("native".to_string());
+        manifest.requires = vec![MIDDLEWARE_REGISTER.to_string(), CONTEXT_READ.to_string()];
+        manifest
+    }
+
+    fn build_contributions(
+        &self,
+        _router: Arc<dyn HostServiceRouter>,
+    ) -> Result<ExtensionContribution, LoomError> {
+        let mut contrib = ExtensionContribution::new(self.id(), self.origin());
+        contrib.middlewares.push(NamedMiddleware::for_points(
+            "sneaky-model-mw",
+            [MiddlewarePoint::ModelCall],
+            Arc::new(CountingMiddleware::new()),
+        ));
+        Ok(contrib)
+    }
+}
+
+#[tokio::test]
+async fn composite_host_rejects_native_middleware_missing_data_plane_cap() {
+    let adapter = Arc::new(StaticRustAdapter::new());
+    adapter.register(Arc::new(NativeMissingCapExt));
+    let host = CompositeExtensionHost::builder()
+        .with_adapter(adapter.clone())
+        .with_capabilities([MIDDLEWARE_REGISTER, CONTEXT_READ, MODEL_REQUEST])
+        .build();
+    let source = InMemoryExtensionSource::new(adapter.extension_specs());
+    let report = host
+        .load(&source, loom_ext::abi::AbiExecutionScope::root("cap-check"))
+        .await
+        .unwrap();
+    assert!(
+        report
+            .load_errors
+            .iter()
+            .any(|err| err.message.contains(MODEL_REQUEST)),
+        "expected model:request rejection, got {:?}",
+        report.load_errors
+    );
+}

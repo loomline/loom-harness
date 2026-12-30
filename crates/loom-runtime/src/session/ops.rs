@@ -749,6 +749,9 @@ impl RuntimeSession {
                 &self.session_id,
             );
             self.restore_activation_from_store_and_rebuild()?;
+            let session_id = self.session_id.clone();
+            self.notify_branch_changed(&session_id, Some(outcome.leaf.as_str()))
+                .await;
             #[cfg(feature = "extensions")]
             if let Some(controller) = &self.extension_controller {
                 let _ = crate::extensions::recover_abandoned_jobs(
@@ -810,6 +813,9 @@ impl RuntimeSession {
             &self.session_id,
         );
         self.restore_activation_from_store_and_rebuild()?;
+        let session_id = self.session_id.clone();
+        self.notify_branch_changed(&session_id, Some(outcome.leaf.as_str()))
+            .await;
         #[cfg(feature = "extensions")]
         if let Some(controller) = &self.extension_controller {
             let _ = crate::extensions::recover_abandoned_jobs(
@@ -900,6 +906,9 @@ impl RuntimeSession {
             &self.session_id,
         );
         self.restore_activation_from_store_and_rebuild()?;
+        let session_id = self.session_id.clone();
+        self.notify_branch_changed(&session_id, Some(outcome.leaf.as_str()))
+            .await;
         #[cfg(feature = "extensions")]
         if let Some(controller) = &self.extension_controller {
             let _ = crate::extensions::recover_abandoned_jobs(

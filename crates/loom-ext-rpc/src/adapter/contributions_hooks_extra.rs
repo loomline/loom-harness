@@ -20,7 +20,11 @@ pub(crate) fn hook_invalid_request(hook_name: &str, message: impl Into<String>) 
     .with_phase(ErrorPhase::Hook)
 }
 
-pub(crate) fn hook_points_for_name(name: &str, allow_prompt_modify: bool) -> BTreeSet<HookPoint> {
+pub(crate) fn hook_points_for_name(
+    name: &str,
+    allow_context_read: bool,
+    allow_prompt_modify: bool,
+) -> BTreeSet<HookPoint> {
     match name {
         "transform_input" => BTreeSet::from([HookPoint::InputTransform]),
         "claim_input" => BTreeSet::from([HookPoint::InputClaim]),
@@ -46,7 +50,9 @@ pub(crate) fn hook_points_for_name(name: &str, allow_prompt_modify: bool) -> BTr
                 .copied()
                 .filter(|p| matches!(p.dispatch_kind(), HookDispatchKind::Notify))
                 .collect();
-            points.insert(HookPoint::TurnEnd);
+            if allow_context_read {
+                points.insert(HookPoint::TurnEnd);
+            }
             if allow_prompt_modify {
                 points.insert(HookPoint::PromptAssemble);
             }
@@ -60,7 +66,7 @@ pub(crate) fn primary_hook_point_for_name(name: &str) -> Option<HookPoint> {
     if name == "on_event" {
         return None;
     }
-    hook_points_for_name(name, true).into_iter().next()
+    hook_points_for_name(name, true, true).into_iter().next()
 }
 
 pub(super) async fn call_transform_input(

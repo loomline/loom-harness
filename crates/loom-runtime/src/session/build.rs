@@ -907,6 +907,11 @@ impl RuntimeSession {
             .set_catalog_generation_reader(Some(Arc::new(move || {
                 gen_toolkit.catalog_generation()
             })));
+        let rev_toolkit = prepared.toolkit.clone();
+        self.request_projector
+            .set_revocation_generation_reader(Some(Arc::new(move || {
+                rev_toolkit.revocation_generation()
+            })));
         let compaction_cfg = self.config.compaction_config(&self.resolved.info);
         let budget = compaction_cfg.context_budget();
         let input_limit = budget.input_limit();

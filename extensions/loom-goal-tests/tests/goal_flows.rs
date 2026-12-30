@@ -529,6 +529,7 @@ async fn goal_request_context_emits_s3_priority_and_dedupe_metadata() {
         EVENT_SUBSCRIBE,
         HOOK_REGISTER,
         loom_ext::abi::CONTEXT_READ,
+        loom_ext::abi::PROMPT_MODIFY,
         TOOL_REGISTER,
         COMMAND_REGISTER,
         SESSION_WRITE,

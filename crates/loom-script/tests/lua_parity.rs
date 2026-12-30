@@ -11,8 +11,8 @@ use loom_core::{
 };
 use loom_ext::abi::{
     AbiExecutionScope, AbiManifest, CallLease, ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER,
-    HostServiceRouter, MIDDLEWARE_REGISTER, RuntimeAdapter, ServiceCall, ServiceError,
-    TOOL_REGISTER,
+    HostServiceRouter, MIDDLEWARE_REGISTER, MODEL_REQUEST, RuntimeAdapter, ServiceCall,
+    ServiceError, TOOL_INTERCEPT, TOOL_REGISTER,
 };
 use loom_script::isolated::LuaRuntimeAdapter;
 use serde_json::{Value, json};
@@ -52,7 +52,13 @@ impl HostServiceRouter for LeaseCapturingRouter {
 
 fn lua_spec(dir: &TempDir, script: &str) -> (ExtensionLoadSpec, BTreeSet<String>) {
     std::fs::write(dir.path().join("main.lua"), script).unwrap();
-    let caps = [TOOL_REGISTER, HOOK_REGISTER, MIDDLEWARE_REGISTER];
+    let caps = [
+        TOOL_REGISTER,
+        HOOK_REGISTER,
+        MIDDLEWARE_REGISTER,
+        MODEL_REQUEST,
+        TOOL_INTERCEPT,
+    ];
     let spec = ExtensionLoadSpec {
         id: "lua-parity".to_string(),
         origin: ExtensionOrigin::extension("lua-parity"),

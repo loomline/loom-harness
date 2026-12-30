@@ -694,6 +694,15 @@ async fn secondary_host_enforces_hook_points_data_plane_caps_and_single_load_rel
     let adapter = Arc::new(StaticRustAdapter::new());
     adapter.register(Arc::new(HookOnlyExt {
         id: "turn-only".to_string(),
+        requires: vec![
+            loom_ext::abi::HOOK_REGISTER.to_string(),
+            loom_ext::abi::CONTEXT_READ.to_string(),
+        ],
+        hook: hook.clone(),
+        point: HookPoint::TurnEnd,
+    }));
+    adapter.register(Arc::new(HookOnlyExt {
+        id: "missing-turn-ctx".to_string(),
         requires: vec![loom_ext::abi::HOOK_REGISTER.to_string()],
         hook: hook.clone(),
         point: HookPoint::TurnEnd,
@@ -707,7 +716,11 @@ async fn secondary_host_enforces_hook_points_data_plane_caps_and_single_load_rel
 
     let host = CompositeExtensionHost::builder()
         .with_adapter(adapter.clone())
-        .with_capabilities([loom_ext::abi::HOOK_REGISTER, loom_ext::abi::MODEL_REQUEST])
+        .with_capabilities([
+            loom_ext::abi::HOOK_REGISTER,
+            loom_ext::abi::CONTEXT_READ,
+            loom_ext::abi::MODEL_REQUEST,
+        ])
         .build();
     let source = InMemoryExtensionSource::new(adapter.extension_specs());
     let report = host
@@ -715,6 +728,10 @@ async fn secondary_host_enforces_hook_points_data_plane_caps_and_single_load_rel
         .await
         .unwrap();
 
+    // `missing-turn-ctx` rejected because it declared TurnEnd without `context:read`.
+    assert!(report.load_errors.iter().any(|e| {
+        e.extension_id == "missing-turn-ctx" && e.message.contains(loom_ext::abi::CONTEXT_READ)
+    }));
     // `missing-model-req` rejected because it declared ModelRequest without `model:request`.
     assert!(report.load_errors.iter().any(|e| {
         e.extension_id == "missing-model-req" && e.message.contains(loom_ext::abi::MODEL_REQUEST)

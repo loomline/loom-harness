@@ -8,6 +8,7 @@ requires = [
   "event:subscribe",
   "hook:register",
   "context:read",
+  "prompt:modify",
   "tool:register",
   "command:register",
   "session:write",

@@ -213,6 +213,10 @@ impl BackgroundInputHook for CodingBackgroundInputHook {
         self.state.notifications().take_wake_inputs()
     }
 
+    fn set_wake_notifier(&self, notifier: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.state.notifications().set_waker(notifier);
+    }
+
     fn shutdown(&self) {
         self.state.notifications().clear_wake_inputs();
     }

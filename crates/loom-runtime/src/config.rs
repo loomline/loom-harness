@@ -110,6 +110,7 @@ pub struct PermissionsSettings {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PermissionRuleConfig {
     pub action: String,
     pub tool: String,

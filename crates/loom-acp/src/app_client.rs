@@ -694,7 +694,16 @@ impl AcpBackend for AppClientBackend {
                             }
                             // The target turn ended while the stream was
                             // resyncing; no terminal event will follow.
-                            return Ok(mapper.stop_from_snapshot());
+                            let saw_last_error = mapper.map_session_last_error(
+                                resumed.snapshot.info.last_error.as_ref(),
+                                &events,
+                            );
+                            let stop = mapper.stop_from_snapshot();
+                            return Ok(if saw_last_error && stop == AcpStopReason::EndTurn {
+                                AcpStopReason::Refusal
+                            } else {
+                                stop
+                            });
                         }
                     }
                 }

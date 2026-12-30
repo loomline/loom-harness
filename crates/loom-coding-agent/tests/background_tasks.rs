@@ -204,3 +204,321 @@ async fn tasks_command_lists_active_and_stops_background_task() {
         .unwrap();
     assert!(stopped.contains("cancelled"), "{stopped}");
 }
+
+#[tokio::test]
+async fn host_task_notification_spills_oversized_output_to_session_blob_store() {
+    let ws = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(loom_testing::MemoryBlobStore::new());
+    let config = Config {
+        model: Some("claude-sonnet-4-5".to_string()),
+        provider: Some("anthropic".to_string()),
+        ..Config::default()
+    };
+    let options = loom_coding_agent::SessionOptions::default().with_blob_store(blobs.clone());
+    let session = CodingSession::new_with_options(
+        ws.path(),
+        config,
+        Arc::new(ScriptedProvider::new(vec![])),
+        options,
+    )
+    .unwrap();
+    let session_id = session.session_id().to_string();
+
+    let oversized = "z".repeat(loom_tasks::DEFAULT_NOTIFICATION_MAX_CHARS + 500);
+    let artifact_ref = session
+        .task_registry()
+        .notifications()
+        .expect("task notifications wired")
+        .deliver(
+            &session_id,
+            "t-spill",
+            "shell",
+            &loom_tasks::TaskState::Exited(loom_tasks::TaskExit::code(0)),
+            Some("exit code 0".to_string()),
+            &oversized,
+        )
+        .await
+        .unwrap();
+    let artifact = artifact_ref.expect("oversized task output must spill to blob store");
+    let stored_len = loom_artifacts::BlobStore::len(blobs.as_ref(), &artifact)
+        .await
+        .unwrap();
+    assert_eq!(stored_len, oversized.len() as u64);
+
+    let loaded = session.store().load(&session_id).unwrap();
+    let persisted_ref = loaded.entries.iter().find_map(|entry| match &entry.kind {
+        loom_session::EntryKind::TaskNotification {
+            task_id,
+            artifact_ref,
+            ..
+        } if task_id == "t-spill" => artifact_ref.clone(),
+        _ => None,
+    });
+    assert_eq!(persisted_ref, Some(artifact));
+}
+
+#[tokio::test]
+async fn host_task_authorizer_enforces_live_deny_rules_and_plan_mode() {
+    let ws = tempfile::tempdir().unwrap();
+    let config = Config {
+        model: Some("claude-sonnet-4-5".to_string()),
+        provider: Some("anthropic".to_string()),
+        ..Config::default()
+    };
+    let mut session = CodingSession::new_with_provider(
+        ws.path(),
+        config,
+        Arc::new(ScriptedProvider::new(vec![])),
+    )
+    .unwrap();
+    let session_id = session.session_id().to_string();
+
+    let bash = session
+        .toolkit()
+        .all_tools_with_origins()
+        .into_iter()
+        .find_map(|(tool, _)| (tool.name() == "bash").then_some(tool))
+        .expect("bash tool registered");
+    let bg = bash
+        .execute(
+            json!({
+                "command": "cat",
+                "run_in_background": true,
+                "interactive": true,
+                "yield_ms": 1
+            }),
+            ToolContext::new("auth-bg", "bash", CancellationToken::new()),
+        )
+        .await;
+    assert!(!bg.is_error);
+    let task_id = bg.structured_output.unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Baseline default mode allows direct control after spawn.
+    session
+        .task_registry()
+        .send_input(&session_id, &task_id, b"ok\n")
+        .unwrap();
+
+    // Active plan mode blocks mutating task_input fail-closed.
+    session.set_plan_mode(true);
+    let plan_denied = session
+        .task_registry()
+        .send_input(&session_id, &task_id, b"in-plan\n")
+        .unwrap_err();
+    assert_eq!(plan_denied.kind, loom_core::ErrorKind::Permission);
+    session.set_plan_mode(false);
+
+    // Adding a live deny rule blocks task_input fail-closed.
+    session
+        .add_permission_rule(loom_policy::PermissionRule::new(
+            "task_input",
+            loom_core::PermissionDecision::deny("blocked by test"),
+        ))
+        .unwrap();
+    let denied = session
+        .task_registry()
+        .send_input(&session_id, &task_id, b"blocked\n")
+        .unwrap_err();
+    assert_eq!(denied.kind, loom_core::ErrorKind::Permission);
+
+    // Explicit deny rule on task_stop blocks stop fail-closed.
+    session
+        .add_permission_rule(loom_policy::PermissionRule::new(
+            "task_stop",
+            loom_core::PermissionDecision::deny("stop blocked by test"),
+        ))
+        .unwrap();
+    let stop_denied = session
+        .task_registry()
+        .stop(&session_id, &task_id)
+        .await
+        .unwrap_err();
+    assert_eq!(stop_denied.kind, loom_core::ErrorKind::Permission);
+
+    // Shutdown cleans up the background task.
+    session.task_registry().shutdown_session(&session_id);
+}
+
+#[tokio::test]
+async fn host_wake_notifier_forwards_to_both_subagents_and_background_tasks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ws = tempfile::tempdir().unwrap();
+    let config = Config {
+        model: Some("claude-sonnet-4-5".to_string()),
+        provider: Some("anthropic".to_string()),
+        ..Config::default()
+    };
+    let session = CodingSession::new_with_provider(
+        ws.path(),
+        config,
+        Arc::new(ScriptedProvider::new(vec![])),
+    )
+    .unwrap();
+    let session_id = session.session_id().to_string();
+
+    let wake_hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&wake_hits);
+    session.set_wake_notifier(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    // 1. Background task notification wakes the session.
+    session
+        .task_registry()
+        .notifications()
+        .expect("task notifications wired")
+        .deliver(
+            &session_id,
+            "t-wake",
+            "shell",
+            &loom_tasks::TaskState::Exited(loom_tasks::TaskExit::code(0)),
+            Some("done".to_string()),
+            "ok",
+        )
+        .await
+        .unwrap();
+    assert_eq!(wake_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Subagent notification wakes the same session through BackgroundInputHook.
+    session
+        .notifications()
+        .deliver(
+            &session_id,
+            loom_session::SubagentNotificationKind::Completed,
+            "child-1",
+            None,
+            "subagent ok",
+        )
+        .unwrap();
+    assert_eq!(wake_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn host_resume_reconciles_orphan_running_tasks() {
+    let ws = tempfile::tempdir().unwrap();
+    let store: Arc<dyn loom_session::SessionStore> =
+        Arc::new(loom_testing::MemorySessionStore::new());
+    let config = Config {
+        model: Some("claude-sonnet-4-5".to_string()),
+        provider: Some("anthropic".to_string()),
+        ..Config::default()
+    };
+    let options = loom_coding_agent::SessionOptions::default().with_session_store(store.clone());
+    let session = CodingSession::new_with_options(
+        ws.path(),
+        config.clone(),
+        Arc::new(ScriptedProvider::new(vec![])),
+        options.clone(),
+    )
+    .unwrap();
+    let session_id = session.session_id().to_string();
+    drop(session);
+
+    let orphan = loom_tasks::TaskRecord {
+        id: loom_tasks::TaskId::new("t-host-orphan"),
+        session_id: session_id.clone(),
+        branch_id: None,
+        execution: None,
+        origin_call_id: None,
+        kind: loom_tasks::TaskKind::new("shell"),
+        label: "sleep 30".to_string(),
+        metadata: Default::default(),
+        state: loom_tasks::TaskState::Running,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        finished_at_ms: None,
+        clocks: TaskClocks::default(),
+        output: Default::default(),
+        authority: loom_tasks::LaunchAuthorityDescriptor::new(&session_id, "bash", "d1", 1),
+        interactive: false,
+        notified: false,
+    };
+    loom_tasks::persist_task_record(store.as_ref(), &session_id, &orphan).unwrap();
+
+    let _resumed = CodingSession::resume_with_provider_and_options(
+        ws.path(),
+        config,
+        &session_id,
+        Arc::new(ScriptedProvider::new(vec![])),
+        options,
+    )
+    .unwrap();
+
+    let loaded = store.load(&session_id).unwrap();
+    let reconciled: loom_tasks::TaskRecord = serde_json::from_value(
+        loom_session::session_metadata(&loaded, loom_tasks::TASK_RECORD_METADATA_NAMESPACE)
+            ["t-host-orphan"]
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        reconciled.state,
+        loom_tasks::TaskState::Interrupted {
+            reason: "resumed".to_string()
+        }
+    );
+}
+
+#[tokio::test]
+async fn host_switch_leaf_cancels_running_background_tasks_with_branch_changed() {
+    let ws = tempfile::tempdir().unwrap();
+    let config = Config {
+        model: Some("claude-sonnet-4-5".to_string()),
+        provider: Some("anthropic".to_string()),
+        ..Config::default()
+    };
+    let mut session = CodingSession::new_with_provider(
+        ws.path(),
+        config,
+        Arc::new(ScriptedProvider::new(vec![])),
+    )
+    .unwrap();
+    let session_id = session.session_id().to_string();
+    let root_entry = session
+        .store()
+        .append(
+            &session_id,
+            loom_session::EntryKind::Message {
+                message: loom_core::Message::user("before-branch"),
+            },
+        )
+        .unwrap();
+
+    let bash = session
+        .toolkit()
+        .all_tools_with_origins()
+        .into_iter()
+        .find_map(|(tool, _)| (tool.name() == "bash").then_some(tool))
+        .expect("bash tool registered");
+    let bg = bash
+        .execute(
+            json!({
+                "command": "sleep 30",
+                "run_in_background": true,
+                "yield_ms": 1
+            }),
+            ToolContext::new("branch-bg", "bash", CancellationToken::new()),
+        )
+        .await;
+    assert!(!bg.is_error);
+    let task_id = bg.structured_output.unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let _ = session.switch_leaf(&root_entry.id, false).await.unwrap();
+    assert_eq!(
+        session
+            .task_registry()
+            .get(&session_id, &task_id)
+            .unwrap()
+            .state,
+        loom_tasks::TaskState::Cancelled {
+            reason: loom_tasks::TaskCancelReason::BranchChanged
+        }
+    );
+}

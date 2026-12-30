@@ -27,7 +27,9 @@ use tracing::warn;
 use crate::composite::{
     ActiveGeneration, CompositeExtensionHost, ExtensionSource, ReloadReport, build_extension_infos,
 };
-use crate::hook_guard::{validate_contribution_capabilities, wrap_contribution_hooks};
+use crate::hook_guard::{
+    validate_contribution_capabilities, wrap_contribution_hooks, wrap_contribution_middlewares,
+};
 use crate::router::ScopedServiceRouter;
 use crate::services::jobs::ScopedJobService;
 use crate::services::timer::LazyTimerService;
@@ -470,6 +472,7 @@ impl CompositeExtensionHost {
                 continue;
             }
             wrap_contribution_hooks(&mut entry);
+            wrap_contribution_middlewares(&mut entry);
             validated_entries.push(entry);
         }
         new_contributions.entries = validated_entries;

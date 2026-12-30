@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::{ErrorKind, ErrorPhase, HookPoint, HookRegistration, LoomError};
+use loom_core::{ErrorKind, ErrorPhase, HookPoint, HookRegistration, LoomError, MiddlewarePoint};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, BusEnvelope, CallLease,
     ExtensionContribution, ExtensionContributionSet, ExtensionLoadError, ExtensionLoadSpec,
@@ -90,7 +90,7 @@ struct LoadedRpcExtension {
     hooks: Vec<(HookRegistration, BTreeSet<HookPoint>, Arc<RpcAbiHook>)>,
     custom_points: Vec<(String, HookRegistration, Arc<RpcAbiCustomPointHandler>)>,
     resource_discovery_hook: Option<Arc<RpcResourceDiscoveryHook>>,
-    middlewares: Vec<(String, Arc<RpcAbiMiddleware>)>,
+    middlewares: Vec<(String, BTreeSet<MiddlewarePoint>, Arc<RpcAbiMiddleware>)>,
     providers: Vec<(String, Vec<Value>, Arc<RpcAbiProvider>)>,
     session_mutation: Option<Arc<RpcAbiSessionMutationHandler>>,
     compaction_handler: Option<Arc<RpcAbiCompactionHandler>>,
@@ -348,9 +348,10 @@ impl RpcAdapterGeneration {
                         Arc::new(handler.with_scope_and_lease(scope.clone(), lease.clone())),
                     ));
             }
-            for (id, mw) in &ext.middlewares {
-                contribution.middlewares.push(NamedMiddleware::new(
+            for (id, points, mw) in &ext.middlewares {
+                contribution.middlewares.push(NamedMiddleware::for_points(
                     id.clone(),
+                    points.iter().copied(),
                     Arc::new(mw.with_scope_and_lease(scope.clone(), lease.clone())),
                 ));
             }
@@ -594,8 +595,11 @@ fn build_contribution(
             has_resource_discovery = true;
             continue;
         }
-        let points =
-            hook_points_for_name(&hook_name, granted.contains(loom_ext::abi::PROMPT_MODIFY));
+        let points = hook_points_for_name(
+            &hook_name,
+            granted.contains(loom_ext::abi::CONTEXT_READ),
+            granted.contains(loom_ext::abi::PROMPT_MODIFY),
+        );
         let mut registration = descriptor.to_registration(&spec.id, index);
         if let Some(primary) = primary_hook_point_for_name(&hook_name) {
             registration = registration.with_point(primary);
@@ -646,11 +650,14 @@ fn build_contribution(
     let mut middlewares = Vec::new();
     for descriptor in init.middlewares {
         let id = descriptor.id().to_string();
+        let points = descriptor.resolved_points();
         let middleware = Arc::new(RpcAbiMiddleware::new(id.clone(), transport.clone(), None));
-        contribution
-            .middlewares
-            .push(NamedMiddleware::new(id.clone(), middleware.clone()));
-        middlewares.push((id, middleware));
+        contribution.middlewares.push(NamedMiddleware::for_points(
+            id.clone(),
+            points.iter().copied(),
+            middleware.clone(),
+        ));
+        middlewares.push((id, points, middleware));
     }
     let mut providers = Vec::new();
     for provider_desc in init.providers {
@@ -750,7 +757,7 @@ impl RuntimeAdapter for RpcRuntimeAdapter {
     fn support_matrix(&self) -> RuntimeSupportMatrix {
         let mut supported_hooks = BTreeSet::new();
         for name in SUPPORTED_RPC_HOOKS {
-            supported_hooks.extend(hook_points_for_name(name, true));
+            supported_hooks.extend(hook_points_for_name(name, true, true));
         }
         RuntimeSupportMatrix {
             supported_hooks,

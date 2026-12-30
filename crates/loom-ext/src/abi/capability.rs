@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use loom_core::{ErrorKind, HookPoint, LoomError};
+use loom_core::{ErrorKind, HookPoint, LoomError, MiddlewarePoint};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::abi::manifest::AbiManifest;
@@ -123,19 +123,29 @@ pub const MCP_REGISTER: &str = "mcp:register";
 pub const fn required_data_plane_capability(point: HookPoint) -> Option<&'static str> {
     match point {
         HookPoint::ContextTransform
-        | HookPoint::ContextInject
         | HookPoint::ModelConvert
         | HookPoint::ModelResponse
         | HookPoint::CompactBefore
         | HookPoint::CompactSummary
         | HookPoint::InputTransform
-        | HookPoint::InputClaim => Some(CONTEXT_READ),
-        HookPoint::PromptAssemble => Some(PROMPT_MODIFY),
+        | HookPoint::InputClaim
+        | HookPoint::TurnEnd => Some(CONTEXT_READ),
+        HookPoint::PromptAssemble | HookPoint::ContextInject => Some(PROMPT_MODIFY),
         HookPoint::ModelRequest => Some(MODEL_REQUEST),
         HookPoint::ToolBefore | HookPoint::ToolAfter | HookPoint::ToolLoadout => {
             Some(TOOL_INTERCEPT)
         }
         _ => None,
+    }
+}
+
+/// Returns the data-plane capability required to register a middleware
+/// intercepting `point`.
+pub const fn required_middleware_capability(point: MiddlewarePoint) -> &'static str {
+    match point {
+        MiddlewarePoint::ModelCall => MODEL_REQUEST,
+        MiddlewarePoint::ToolCall => TOOL_INTERCEPT,
+        MiddlewarePoint::Compaction | MiddlewarePoint::SystemPrompt => CONTEXT_READ,
     }
 }
 

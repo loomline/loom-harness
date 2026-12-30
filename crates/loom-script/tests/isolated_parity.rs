@@ -15,7 +15,7 @@ use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, AgentKind, COMMAND_REGISTER, CONTEXT_READ,
     CommandContext, EVENT_PUBLISH, EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin,
     HOOK_REGISTER, HostServiceRouter, LifecycleEvent, MIDDLEWARE_REGISTER, MODEL_CALL,
-    PROVIDER_REGISTER, RuntimeAdapter, SESSION_CONTROL, SESSION_READ, SESSION_WRITE,
+    PROMPT_MODIFY, PROVIDER_REGISTER, RuntimeAdapter, SESSION_CONTROL, SESSION_READ, SESSION_WRITE,
     SKILL_REGISTER, STATE_WRITE, SUBAGENT_REGISTER, ServiceCall, ServiceError, SessionMutation,
     SessionMutationDecision, SessionStartReason, TEMPLATE_REGISTER, TOOL_REGISTER, TURN_REQUEST,
     UI_REQUEST, parse_abi_manifest_toml,
@@ -151,6 +151,7 @@ fn all_caps() -> BTreeSet<String> {
         MODEL_CALL,
         UI_REQUEST,
         CONTEXT_READ,
+        PROMPT_MODIFY,
     ]
     .into_iter()
     .map(str::to_string)

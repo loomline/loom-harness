@@ -20,6 +20,7 @@ mod skills_command;
 mod skills_watcher;
 mod state;
 mod state_support;
+mod task_authorizer;
 mod trust_command;
 
 use std::collections::HashSet;
@@ -312,6 +313,10 @@ pub(crate) fn prepare_coding_host(
             underlying_store.as_ref(),
             &spec.session_id,
         )?;
+        let _ = loom_tasks::reconcile_orphan_running_tasks(
+            underlying_store.as_ref(),
+            &spec.session_id,
+        )?;
     }
     let budget: Option<Arc<RolloutBudget>> = match (&budget_config, &resume) {
         (Some(settings), Some(spec)) => {
@@ -439,8 +444,18 @@ pub(crate) fn prepare_coding_host(
         let media_capabilities = resolved.info.effective_capabilities().clone();
         let pending_approval_rules = Arc::new(Mutex::new(Vec::new()));
         let plan_for_ext = plan.clone();
-        let task_notifications = loom_tasks::TaskNotifications::new(Arc::clone(&pinned_store));
+        let task_notifications = loom_tasks::TaskNotifications::new(Arc::clone(&pinned_store))
+            .with_blob_store(services.blob_store());
         task_notifications.set_owner(session_id.clone());
+        let initial_task_authorizer =
+            Arc::new(task_authorizer::CodingTaskControlAuthorizer::initial(
+                session_id.clone(),
+                workspace.clone(),
+                crate::permission::coding_protected_paths(Some(&config_dir)),
+                plan.clone(),
+                permission_mode.clone(),
+                permission_rules.clone(),
+            ));
         let initial_tools_config = services.tools_config().cloned().unwrap_or_else(|| {
             loom_tools::BaseToolsConfig::new()
                 .with_image_config(crate::tools::image_config_from_media(&config.media))
@@ -462,7 +477,9 @@ pub(crate) fn prepare_coding_host(
             None => initial_task_backend,
         };
         let task_registry = Arc::new(
-            loom_tasks::TaskRegistry::new(registry_backend).with_notifications(task_notifications),
+            loom_tasks::TaskRegistry::new(registry_backend)
+                .with_notifications(task_notifications)
+                .with_authorizer(initial_task_authorizer),
         );
         let state = CodingHostState::new(CodingHostStateInit {
             workspace: workspace.clone(),
@@ -645,6 +662,9 @@ pub(crate) fn start_host_session(
     session: RuntimeSession,
     state: CodingHostState,
 ) -> CodingHostSession {
+    state.task_registry().set_authorizer(Some(Arc::new(
+        task_authorizer::CodingTaskControlAuthorizer::from_session(&session, &state),
+    )));
     let config = state.config();
     let skills_watcher = if config.resolved_skills_enabled() && config.skills_watcher_enabled() {
         let options = state.services().resource_load_options_for_config(&config);
@@ -926,8 +946,7 @@ impl CodingHostSession {
     }
 
     pub fn set_wake_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
-        self.session().set_wake_notifier(notifier.clone());
-        self.state.notifications().set_waker(Some(notifier));
+        self.session().set_wake_notifier(notifier);
     }
 
     pub fn set_child_event_sink(

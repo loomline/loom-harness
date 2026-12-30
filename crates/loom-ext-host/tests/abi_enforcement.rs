@@ -408,11 +408,11 @@ async fn prepare_reload_loads_once_without_redundant_preview_and_enforces_matrix
 
     let host = CompositeExtensionHost::builder()
         .with_adapter(adapter)
-        .with_capabilities([HOOK_REGISTER, MODEL_REQUEST])
+        .with_capabilities([HOOK_REGISTER, CONTEXT_READ, MODEL_REQUEST])
         .build();
     let mut manifest = AbiManifest::minimal("ext-once", "1.0.0");
     manifest.runtime = Some("counting".to_string());
-    manifest.requires = vec![HOOK_REGISTER.to_string()];
+    manifest.requires = vec![HOOK_REGISTER.to_string(), CONTEXT_READ.to_string()];
     let source = InMemoryExtensionSource::new(vec![spec_from_manifest("ext-once", manifest)]);
     let prepared = host
         .prepare_reload(&source, &AbiExecutionScope::root("s-once"), None)
@@ -425,7 +425,11 @@ async fn prepare_reload_loads_once_without_redundant_preview_and_enforces_matrix
     // Unsupported capability declared in `requires` is rejected before loading.
     let mut unsupported_manifest = AbiManifest::minimal("ext-once", "1.0.0");
     unsupported_manifest.runtime = Some("counting".to_string());
-    unsupported_manifest.requires = vec![HOOK_REGISTER.to_string(), MODEL_REQUEST.to_string()];
+    unsupported_manifest.requires = vec![
+        HOOK_REGISTER.to_string(),
+        CONTEXT_READ.to_string(),
+        MODEL_REQUEST.to_string(),
+    ];
     let bad_source =
         InMemoryExtensionSource::new(vec![spec_from_manifest("ext-once", unsupported_manifest)]);
     let report = host

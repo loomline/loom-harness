@@ -687,6 +687,7 @@ impl RuntimeSession {
             session.restore_permission_mode_from_session(&existing);
             session.error_evidence.reload_from_session(&existing);
         }
+        session.bind_background_store();
         session.rebuild_agent()?;
         #[cfg(all(feature = "extensions", feature = "tasks"))]
         session.install_task_lifecycle_bridge();

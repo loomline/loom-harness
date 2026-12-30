@@ -6,12 +6,15 @@ use loom_app_client::{
     AppClient, InteractionResolveParams, MessageDelta, SessionEvent, ToolUpdate, UiDocument, UiNode,
 };
 use loom_core::{
-    AgentEndReason, ApprovalReason, ContentBlock as CoreContentBlock, InteractionKind,
-    InteractionResolution, Role, StopReason, ToolResult,
+    AgentEndReason, ApprovalReason, ContentBlock as CoreContentBlock, FailureRecord,
+    InteractionKind, InteractionResolution, Role, StopReason, ToolResult,
 };
 use serde_json::json;
 
 use crate::backend::AcpEventSink;
+use crate::mapper_errors::{
+    format_failure_record_message, sanitize_failure_record, sanitize_tool_failure,
+};
 use crate::protocol::{
     AcpEvent, AcpStopReason, PermissionToolCall, RequestPermissionParams, SessionUpdate,
     ToolCallContent, ToolCallStatus, ToolKind,
@@ -32,6 +35,7 @@ pub(crate) struct EventMapper {
     streams: HashMap<String, StreamFlags>,
     client: Option<AppClient>,
     allow_always: bool,
+    last_emitted_error: Option<FailureRecord>,
 }
 
 impl EventMapper {
@@ -45,6 +49,7 @@ impl EventMapper {
             // Fail closed: keep `allow_always` out of options unless the
             // backend explicitly reports remembered-approval support.
             allow_always: false,
+            last_emitted_error: None,
         }
     }
 
@@ -65,6 +70,30 @@ impl EventMapper {
     /// no terminal event can arrive anymore.
     pub(crate) fn stop_from_snapshot(&mut self) -> AcpStopReason {
         self.turn_end_stop.take().unwrap_or(AcpStopReason::EndTurn)
+    }
+
+    /// Surfaces a sanitized `SessionInfo.last_error` as an ACP session update,
+    /// suppressing `AuditOnly` records and consecutive duplicates. Returns
+    /// `true` when a visible error record was present.
+    pub(crate) fn map_session_last_error(
+        &mut self,
+        last_error: Option<&FailureRecord>,
+        events: &AcpEventSink,
+    ) -> bool {
+        let Some(sanitized) = last_error.and_then(sanitize_failure_record) else {
+            if last_error.is_none() {
+                self.last_emitted_error = None;
+            }
+            return false;
+        };
+        if self.last_emitted_error.as_ref() != Some(&sanitized) {
+            emit(
+                events,
+                SessionUpdate::message_chunk(format_failure_record_message(&sanitized)),
+            );
+            self.last_emitted_error = Some(sanitized);
+        }
+        true
     }
 
     /// Maps a protocol extension UI document to a plain-text fallback update.
@@ -276,9 +305,12 @@ impl EventMapper {
             } => {
                 let ToolResult {
                     content: blocks,
+                    synthetic,
+                    failure,
                     structured_output,
                     ..
                 } = result;
+                let sanitized_failure = failure.as_ref().map(sanitize_tool_failure);
                 let mut content = Vec::new();
                 render_authored_blocks(&blocks, &mut content);
                 if content.is_empty() {
@@ -301,7 +333,9 @@ impl EventMapper {
                     raw_input: None,
                     raw_output: Some(json!({
                         "isError": is_error,
+                        "synthetic": synthetic,
                         "error": error,
+                        "failure": sanitized_failure,
                         "truncated": truncated,
                         "structuredOutput": structured_output,
                     })),
@@ -356,7 +390,10 @@ impl EventMapper {
                 }
                 None
             }
-            SessionEvent::StateChanged { .. } => None,
+            SessionEvent::StateChanged { info } => {
+                self.map_session_last_error(info.last_error.as_ref(), events);
+                None
+            }
             SessionEvent::Error { error, turn_id } => {
                 if turn_id
                     .as_deref()

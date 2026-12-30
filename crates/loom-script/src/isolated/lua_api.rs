@@ -10,11 +10,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use loom_core::{ExecutionMode, HookRegistration, ToolAnnotations, ToolScope};
+use loom_core::{ExecutionMode, HookRegistration, MiddlewarePoint, ToolAnnotations, ToolScope};
 use loom_ext::abi::{
     COMMAND_REGISTER, CapabilityGrant, CommandOutputMode, EVENT_SUBSCRIBE, HOOK_REGISTER,
     HostServiceRouter, MIDDLEWARE_REGISTER, PROVIDER_REGISTER, ResourceKind, RichCommandSpec,
-    TOOL_REGISTER,
+    TOOL_REGISTER, required_middleware_capability,
 };
 use mlua::{Function, Lua, Result as LuaResult, Table, Value};
 use serde_json::{Value as JsonValue, json};
@@ -191,6 +191,15 @@ impl IsolatedMiddlewarePoint {
             Self::ToolCall => "tool_call",
             Self::Compaction => "compaction",
             Self::SystemPrompt => "system_prompt",
+        }
+    }
+
+    pub(crate) fn to_core(self) -> MiddlewarePoint {
+        match self {
+            Self::ModelCall => MiddlewarePoint::ModelCall,
+            Self::ToolCall => MiddlewarePoint::ToolCall,
+            Self::Compaction => MiddlewarePoint::Compaction,
+            Self::SystemPrompt => MiddlewarePoint::SystemPrompt,
         }
     }
 }
@@ -998,6 +1007,9 @@ fn install_middleware_registration(
                 match field(&spec, point.as_str()) {
                     Value::Nil => {}
                     Value::Function(func) => {
+                        let required = required_middleware_capability(point.to_core());
+                        st.borrow()
+                            .begin_registration("loom.register_middleware", required)?;
                         let key = st.borrow_mut().next_key("mw", point.as_str());
                         store_callback(lua, &key, func)?;
                         callbacks.push((point, key));

@@ -242,8 +242,9 @@ impl NativeExtension for FakeExtension {
                     log: self.hook_log.clone(),
                 }),
             ));
-        contrib.middlewares.push(NamedMiddleware::new(
+        contrib.middlewares.push(NamedMiddleware::for_points(
             "inject_middleware",
+            [loom_core::MiddlewarePoint::SystemPrompt],
             Arc::new(InjectMiddleware {
                 log: self.middleware_log.clone(),
             }),

@@ -94,7 +94,7 @@ Forensic analysis of a live 40-turn session (`input_tokens = 352,099`, `cache_re
    - Excludes `SubagentNotification`, `TaskNotification`, `BranchSummary`, and `ExtensionContent` from Compaction v2 user turn boundaries and forbids cuts inside open `ToolCall -> ToolResult` spans.
    - Reserves truncation receipt length inside `OutputBudgetMiddleware`'s `max_chars`, fails closed on `BlobStore::put` errors, emits an explicit marker for omitted `ContentBlock::Custom`, deduplicates turn-1 `PromptSnapshot`, and latches `CaptureOnAcceptStream` only on real provider acceptance events.
 
-Related notes: partially supersedes [Context engineering system](./2026-12-23-context-engineering-system.md) (microcompaction defaults, idle TTL, static `ToolSearchTool` description, OpenAI `developer` S3 projection, `CacheRetention` 1h/24h, batch media hysteresis, `STAGE_FINAL`, warm-cache summarizer); related to [Environment error handling](../../proposed/architecture/2026-12-27-environment-error-handling.md).
+Related notes: partially supersedes [Context engineering system](./2026-12-23-context-engineering-system.md) (microcompaction defaults, idle TTL, static `ToolSearchTool` description, OpenAI `developer` S3 projection, `CacheRetention` 1h/24h, batch media hysteresis, `STAGE_FINAL`, warm-cache summarizer); related to [Environment error handling](./2026-12-27-environment-error-handling.md).
 
 ## Alternatives considered
 

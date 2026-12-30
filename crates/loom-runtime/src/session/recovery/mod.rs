@@ -232,28 +232,54 @@ pub(crate) fn complete_resume_load(session: &RuntimeSession) -> Result<ResumeRep
     let loaded = session.load_session()?;
     let scan = scan_branch_for_recovery(&loaded)?;
     let mut closed_orphan_operations = Vec::new();
-    if !scan.orphan_intents.is_empty() {
-        let mut entries = Vec::with_capacity(scan.orphan_intents.len());
-        for intent in &scan.orphan_intents {
-            if let Some(op_id) = &intent.execution.operation_id {
-                closed_orphan_operations.push(op_id.clone());
-            }
-            entries.push(EntryKind::OperationOutcome {
-                outcome: OperationOutcomeRecord {
-                    execution: intent.execution.clone(),
-                    tool_call_id: intent.tool_call_id.clone(),
-                    tool_name: intent.tool_name.clone(),
-                    attempt: intent.attempt,
-                    status: OperationOutcomeStatus::Interrupted {
-                        outcome_unknown: true,
-                    },
-                    result: None,
-                    error_kind: None,
-                    artifacts: Vec::new(),
-                    suspension: None,
-                },
-            });
+    let mut entries = Vec::with_capacity(scan.orphan_intents.len());
+    for intent in &scan.orphan_intents {
+        if let Some(op_id) = &intent.execution.operation_id {
+            closed_orphan_operations.push(op_id.clone());
         }
+        entries.push(EntryKind::OperationOutcome {
+            outcome: OperationOutcomeRecord {
+                execution: intent.execution.clone(),
+                tool_call_id: intent.tool_call_id.clone(),
+                tool_name: intent.tool_name.clone(),
+                attempt: intent.attempt,
+                status: OperationOutcomeStatus::Interrupted {
+                    outcome_unknown: true,
+                },
+                result: None,
+                error_kind: None,
+                artifacts: Vec::new(),
+                suspension: None,
+            },
+        });
+    }
+    if let Some(hook) = &session.hook_config.background_input_hook {
+        entries.extend(hook.on_resume(&session.session_id, &loaded)?);
+    }
+    #[cfg(feature = "tasks")]
+    if session.task_registry.is_some() {
+        let (_, task_entries) = loom_tasks::reconcile_orphan_running_task_entries(&loaded)?;
+        let seen_metadata: BTreeSet<(String, String)> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                EntryKind::SessionMetadata { namespace, key, .. } => {
+                    Some((namespace.clone(), key.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for entry in task_entries {
+            let duplicate = matches!(
+                &entry,
+                EntryKind::SessionMetadata { namespace, key, .. }
+                    if seen_metadata.contains(&(namespace.clone(), key.clone()))
+            );
+            if !duplicate {
+                entries.push(entry);
+            }
+        }
+    }
+    if !entries.is_empty() {
         session.commit_entries(entries, DurabilityLevel::PowerLoss)?;
     }
     let final_session = session.load_session()?;

@@ -2,7 +2,7 @@
 
 [English](../tools-skills-mcp.md) | 中文
 
-> 配套设计记录：[2026-12-23-tools-skills-mcp.md](../../.agents/notes/proposed/architecture/2026-12-23-tools-skills-mcp.md)
+> 配套设计记录：[2026-12-23-tools-skills-mcp.md](../../.agents/notes/implemented/architecture/2026-12-23-tools-skills-mcp.md)
 >
 > 相关设计记录：[上下文工程系统](../../.agents/notes/implemented/architecture/2026-12-23-context-engineering-system.md)、[执行上下文](../../.agents/notes/proposed/architecture/2026-12-23-execution-context.md)
 >

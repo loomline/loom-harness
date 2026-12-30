@@ -10,7 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_core::{
     CancellationToken, CompactionTrigger, Hook, HookPoint, HookRegistration, LoomError, Message,
-    Middleware, ModelProvider, PromptSection, Tool, ToolGroup, ToolOrigin,
+    Middleware, MiddlewarePoint, ModelProvider, PromptSection, Tool, ToolGroup, ToolOrigin,
 };
 use loom_ui_contract::KeybindingHint;
 use serde::{Deserialize, Serialize};
@@ -150,19 +150,60 @@ impl HookContribution {
     }
 }
 
-/// Middleware carrying an explicit stable identifier for policy targeting.
+/// All closed middleware around-points.
+pub const ALL_MIDDLEWARE_POINTS: &[MiddlewarePoint] = &[
+    MiddlewarePoint::ModelCall,
+    MiddlewarePoint::ToolCall,
+    MiddlewarePoint::Compaction,
+    MiddlewarePoint::SystemPrompt,
+];
+
+/// Middleware carrying an explicit stable identifier and declared
+/// [`MiddlewarePoint`] set for capability checks and runtime filtering.
 #[derive(Clone)]
 pub struct NamedMiddleware {
     pub id: String,
     pub middleware: Arc<dyn Middleware>,
+    pub points: BTreeSet<MiddlewarePoint>,
 }
 
 impl NamedMiddleware {
+    /// Declares all four middleware around-points by default so callers cannot
+    /// silently bypass data-plane capability enforcement. Use
+    /// [`Self::for_points`] or [`Self::with_points`] to narrow the grant.
     pub fn new(id: impl Into<String>, middleware: Arc<dyn Middleware>) -> Self {
         Self {
             id: id.into(),
             middleware,
+            points: ALL_MIDDLEWARE_POINTS.iter().copied().collect(),
         }
+    }
+
+    pub fn for_points(
+        id: impl Into<String>,
+        points: impl IntoIterator<Item = MiddlewarePoint>,
+        middleware: Arc<dyn Middleware>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            middleware,
+            points: points.into_iter().collect(),
+        }
+    }
+
+    pub fn with_points(mut self, points: impl IntoIterator<Item = MiddlewarePoint>) -> Self {
+        self.points = points.into_iter().collect();
+        self
+    }
+
+    pub fn with_point(mut self, point: MiddlewarePoint) -> Self {
+        self.points.clear();
+        self.points.insert(point);
+        self
+    }
+
+    pub fn has_point(&self, point: MiddlewarePoint) -> bool {
+        self.points.contains(&point)
     }
 }
 

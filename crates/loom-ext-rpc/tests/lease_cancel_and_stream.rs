@@ -9,10 +9,10 @@ use loom_core::{
     ToolAnnotations, ToolCallPayload, ToolContext, ToolExposure, ToolGate, ToolSpec,
 };
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusEnvelope, COMMAND_REGISTER, CallLease,
-    EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER, HostServiceRouter,
-    LifecycleEvent, MIDDLEWARE_REGISTER, PROVIDER_REGISTER, RuntimeAdapter, ServiceCall,
-    ServiceError, SessionStartReason, TOOL_REGISTER,
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, BusEnvelope, COMMAND_REGISTER, CONTEXT_READ,
+    CallLease, EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER,
+    HostServiceRouter, LifecycleEvent, MIDDLEWARE_REGISTER, MODEL_REQUEST, PROVIDER_REGISTER,
+    RuntimeAdapter, ServiceCall, ServiceError, SessionStartReason, TOOL_INTERCEPT, TOOL_REGISTER,
 };
 use loom_ext_rpc::{RPC_RUNTIME_KIND, RpcRuntimeAdapter};
 use serde_json::{Value, json};
@@ -24,6 +24,9 @@ const CAPS: &[&str] = &[
     EVENT_SUBSCRIBE,
     HOOK_REGISTER,
     MIDDLEWARE_REGISTER,
+    CONTEXT_READ,
+    TOOL_INTERCEPT,
+    MODEL_REQUEST,
     PROVIDER_REGISTER,
     "custom:test",
 ];

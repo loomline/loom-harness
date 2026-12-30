@@ -2,7 +2,7 @@
 
 English | [中文](zh/tools-skills-mcp.md)
 
-> Companion design record: [2026-12-23-tools-skills-mcp.md](../.agents/notes/proposed/architecture/2026-12-23-tools-skills-mcp.md)
+> Companion design record: [2026-12-23-tools-skills-mcp.md](../.agents/notes/implemented/architecture/2026-12-23-tools-skills-mcp.md)
 >
 > Related design records: [Context Engineering System](../.agents/notes/implemented/architecture/2026-12-23-context-engineering-system.md), [Execution Context](../.agents/notes/proposed/architecture/2026-12-23-execution-context.md)
 >

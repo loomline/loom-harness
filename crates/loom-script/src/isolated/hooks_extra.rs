@@ -31,6 +31,7 @@ pub(crate) fn hook_invalid_request(
 
 pub(crate) fn hook_points_for_kind(
     kind: IsolatedHookKind,
+    allow_context_read: bool,
     allow_prompt_modify: bool,
 ) -> BTreeSet<HookPoint> {
     match kind {
@@ -58,7 +59,9 @@ pub(crate) fn hook_points_for_kind(
                 .copied()
                 .filter(|p| matches!(p.dispatch_kind(), HookDispatchKind::Notify))
                 .collect();
-            points.insert(HookPoint::TurnEnd);
+            if allow_context_read {
+                points.insert(HookPoint::TurnEnd);
+            }
             if allow_prompt_modify {
                 points.insert(HookPoint::PromptAssemble);
             }
@@ -70,7 +73,7 @@ pub(crate) fn hook_points_for_kind(
 pub(crate) fn primary_hook_point(kind: IsolatedHookKind) -> Option<HookPoint> {
     match kind {
         IsolatedHookKind::OnEvent => None,
-        other => hook_points_for_kind(other, true).into_iter().next(),
+        other => hook_points_for_kind(other, true, true).into_iter().next(),
     }
 }
 

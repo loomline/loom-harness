@@ -9,12 +9,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_coding_agent::session::{CodingSession, SessionOptions};
 use loom_core::{
-    AgentEndReason, CancellationToken, LoomError, Middleware, ModelCallNext, ModelRequest,
-    ModelStream,
+    AgentEndReason, CancellationToken, LoomError, Middleware, MiddlewarePoint, ModelCallNext,
+    ModelRequest, ModelStream,
 };
 use loom_ext::abi::{
     ABI_API_VERSION, AbiManifest, ExtensionContribution, ExtensionLoadSpec, ExtensionOrigin,
-    HostServiceRouter, MIDDLEWARE_REGISTER, NamedMiddleware,
+    HostServiceRouter, MIDDLEWARE_REGISTER, MODEL_REQUEST, NamedMiddleware,
 };
 use loom_ext_host::static_adapter::NATIVE_RUNTIME_KIND;
 use loom_ext_host::{NativeExtension, StaticRustAdapter};
@@ -60,7 +60,7 @@ impl NativeExtension for ChildSwapExtension {
             version: "1.0.0".to_string(),
             api_version: ABI_API_VERSION,
             runtime: Some(NATIVE_RUNTIME_KIND.to_string()),
-            requires: vec![MIDDLEWARE_REGISTER.to_string()],
+            requires: vec![MIDDLEWARE_REGISTER.to_string(), MODEL_REQUEST.to_string()],
             ..AbiManifest::default()
         }
     }
@@ -70,8 +70,9 @@ impl NativeExtension for ChildSwapExtension {
         _router: Arc<dyn HostServiceRouter>,
     ) -> Result<ExtensionContribution, LoomError> {
         let mut contrib = ExtensionContribution::new(self.id(), self.origin());
-        contrib.middlewares.push(NamedMiddleware::new(
+        contrib.middlewares.push(NamedMiddleware::for_points(
             "child-swap-unknown",
+            [MiddlewarePoint::ModelCall],
             Arc::new(ChildSwapToUnknownModelMiddleware),
         ));
         Ok(contrib)
@@ -115,6 +116,7 @@ async fn child_subagent_rejects_unauthorized_model_rewrite_before_provider_strea
         consented_capabilities: None,
     };
     let host_spec = ExtensionHostSpec::new()
+        .with_capability(MODEL_REQUEST)
         .with_adapter(Arc::new(adapter))
         .with_source(Arc::new(InMemoryRuntimeSource::new(vec![spec])));
 

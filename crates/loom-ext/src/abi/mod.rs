@@ -46,18 +46,18 @@ pub use capability::{
     STANDARD_CAPABILITIES, STATE_WRITE, SUBAGENT_CONTROL, SUBAGENT_REGISTER, TASKS_READ,
     TASKS_WRITE, TEMPLATE_REGISTER, THEME_REGISTER, TIMER_SCHEDULE, TOOL_EXECUTE, TOOL_INTERCEPT,
     TOOL_REGISTER, TOOLS_CONTROL, TOOLS_READ, TURN_READ, TURN_REQUEST, UI_DESCRIPTOR, UI_REQUEST,
-    UI_RESOURCE, required_data_plane_capability,
+    UI_RESOURCE, required_data_plane_capability, required_middleware_capability,
 };
 pub use contribution::{
-    AbiCommand, AbiCompactionHandler, AbiCompactionRequest, AbiCompactionResult,
-    AbiResourceDiscoveryHook, AbiSessionMutationHandler, CommandCompletionItem, CommandContext,
-    CommandOutcome, CommandOutputMode, ExtensionContribution, ExtensionContributionSet,
-    HookContribution, MAX_COMMAND_COMPLETION_ITEMS, MAX_COMMAND_COMPLETION_TEXT_BYTES,
-    McpServerContribution, NamedMiddleware, PromptSectionContribution, ProviderContribution,
-    ResourceContribution, ResourceKind, RichCommandSpec, RpcMethodContribution, SessionMutation,
-    SessionMutationDecision, ToolContribution, ToolGroupContribution, check_session_mutation,
-    clamp_command_completion_text, sanitize_command_completion_items,
-    validate_tool_read_only_consistency,
+    ALL_MIDDLEWARE_POINTS, AbiCommand, AbiCompactionHandler, AbiCompactionRequest,
+    AbiCompactionResult, AbiResourceDiscoveryHook, AbiSessionMutationHandler,
+    CommandCompletionItem, CommandContext, CommandOutcome, CommandOutputMode,
+    ExtensionContribution, ExtensionContributionSet, HookContribution,
+    MAX_COMMAND_COMPLETION_ITEMS, MAX_COMMAND_COMPLETION_TEXT_BYTES, McpServerContribution,
+    NamedMiddleware, PromptSectionContribution, ProviderContribution, ResourceContribution,
+    ResourceKind, RichCommandSpec, RpcMethodContribution, SessionMutation, SessionMutationDecision,
+    ToolContribution, ToolGroupContribution, check_session_mutation, clamp_command_completion_text,
+    sanitize_command_completion_items, validate_tool_read_only_consistency,
 };
 pub use custom_points::{
     AbiCustomPointHandler, CompiledSchema, CustomPointContribution, CustomPointDescriptor,

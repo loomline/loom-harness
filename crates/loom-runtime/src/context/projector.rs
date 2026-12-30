@@ -86,6 +86,7 @@ pub struct RuntimeRequestProjector {
     middleware_report_reader: Arc<Mutex<Option<MiddlewareReportReader>>>,
     last_middleware_report: Arc<Mutex<Option<MiddlewareReport>>>,
     catalog_generation_reader: Arc<Mutex<Option<CatalogGenerationReader>>>,
+    revocation_generation_reader: Arc<Mutex<Option<CatalogGenerationReader>>>,
     provenance_formatter: Arc<Mutex<Option<Arc<dyn ProvenanceFormatter>>>>,
     last_formatted_s2_digests: Arc<Mutex<HashSet<String>>>,
     pub(crate) telemetry: Arc<Mutex<ContextTelemetry>>,
@@ -144,6 +145,7 @@ impl RuntimeRequestProjector {
             middleware_report_reader: Arc::new(Mutex::new(None)),
             last_middleware_report: Arc::new(Mutex::new(None)),
             catalog_generation_reader: Arc::new(Mutex::new(None)),
+            revocation_generation_reader: Arc::new(Mutex::new(None)),
             provenance_formatter: Arc::new(Mutex::new(None)),
             last_formatted_s2_digests: Arc::new(Mutex::new(HashSet::new())),
             telemetry: Arc::new(Mutex::new(ContextTelemetry::default())),
@@ -373,17 +375,41 @@ impl RuntimeRequestProjector {
             .unwrap_or_else(|e| e.into_inner()) = reader;
     }
 
-    /// Attach a [`Toolkit`] whose monotonic `catalog_generation()` drives C9
-    /// epoch transitions when active tools change or are revoked.
+    /// Bind a reader callback supplying [`Toolkit::revocation_generation`].
+    pub fn set_revocation_generation_reader(&self, reader: Option<CatalogGenerationReader>) {
+        *self
+            .revocation_generation_reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = reader;
+    }
+
+    /// Attach a [`Toolkit`] whose monotonic `catalog_generation()` and
+    /// `revocation_generation()` drive C9 and security-revocation epoch
+    /// transitions when active tools change or are revoked.
     pub fn with_toolkit_generation(self, toolkit: &Toolkit) -> Self {
-        let toolkit = toolkit.clone();
-        self.set_catalog_generation_reader(Some(Arc::new(move || toolkit.catalog_generation())));
+        let gen_toolkit = toolkit.clone();
+        self.set_catalog_generation_reader(Some(Arc::new(move || {
+            gen_toolkit.catalog_generation()
+        })));
+        let rev_toolkit = toolkit.clone();
+        self.set_revocation_generation_reader(Some(Arc::new(move || {
+            rev_toolkit.revocation_generation()
+        })));
         self
     }
 
     fn current_catalog_generation(&self) -> Option<u64> {
         let reader = self
             .catalog_generation_reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        reader.map(|read| read())
+    }
+
+    fn current_revocation_generation(&self) -> Option<u64> {
+        let reader = self
+            .revocation_generation_reader
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -766,6 +792,7 @@ impl RequestProjector for RuntimeRequestProjector {
             false
         };
         let current_catalog_gen = self.current_catalog_generation();
+        let current_revocation_gen = self.current_revocation_generation();
         let input_limit = self.input_limit_tokens();
         let soft_limit = self.soft_limit_tokens();
         let idle_ttl = *self
@@ -812,6 +839,7 @@ impl RequestProjector for RuntimeRequestProjector {
             candidate_ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
             candidate_ledger.last_leaf_id = anchors.leaf_id;
             candidate_ledger.catalog_generation = current_catalog_gen;
+            candidate_ledger.revocation_generation = current_revocation_gen;
             candidate_ledger.frozen_overrides.clear();
             candidate_ledger.last_omitted_media_count = 0;
             if reason == EpochSwitchReason::DurableCompaction {
@@ -846,9 +874,10 @@ impl RequestProjector for RuntimeRequestProjector {
             }
 
             if epoch_switch_reason.is_none()
-                && candidate_ledger.evaluate_catalog_generation(current_catalog_gen)
+                && let Some(reason) = candidate_ledger
+                    .evaluate_catalog_and_revocation(current_catalog_gen, current_revocation_gen)
             {
-                epoch_switch_reason = Some(EpochSwitchReason::ToolSchemaChanged);
+                epoch_switch_reason = Some(reason);
             }
 
             if epoch_switch_reason.is_some() {
@@ -858,6 +887,7 @@ impl RequestProjector for RuntimeRequestProjector {
                 candidate_ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
                 candidate_ledger.last_leaf_id = anchors.leaf_id;
                 candidate_ledger.catalog_generation = current_catalog_gen;
+                candidate_ledger.revocation_generation = current_revocation_gen;
             } else {
                 if !staged_commit {
                     let s0 = candidate_ledger.evaluate_s0(
@@ -873,6 +903,7 @@ impl RequestProjector for RuntimeRequestProjector {
                 candidate_ledger.s1_compaction_entry_id = anchors.latest_compaction_id;
                 candidate_ledger.last_leaf_id = anchors.leaf_id;
                 candidate_ledger.catalog_generation = current_catalog_gen;
+                candidate_ledger.revocation_generation = current_revocation_gen;
             }
         }
 

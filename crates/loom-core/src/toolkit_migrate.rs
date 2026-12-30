@@ -40,6 +40,7 @@ impl Toolkit {
         allow_dynamic_tool: impl Fn(&str, &ToolOrigin) -> bool,
     ) {
         let prev_gen = previous.catalog_generation();
+        let prev_rev_gen = previous.revocation_generation();
         let prev_active = active_fingerprints(previous);
         let prev_known_groups: HashSet<String> = previous
             .groups()
@@ -74,6 +75,7 @@ impl Toolkit {
             && prev_active_groups.is_empty()
             && prev_extra_active.is_empty()
             && prev_gen <= 1
+            && prev_rev_gen == 0
         {
             return;
         }
@@ -195,6 +197,15 @@ impl Toolkit {
                 prev_gen.saturating_add(1)
             }
         };
+        let revoked_active_tool = !disallowed_dyn_tools.is_empty()
+            && prev_active
+                .iter()
+                .any(|(name, _, _, _)| disallowed_dyn_tools.contains(name));
+        let target_rev_gen = if revoked_active_tool {
+            prev_rev_gen.saturating_add(1)
+        } else {
+            prev_rev_gen
+        };
         let stored_gen = target_gen
             .saturating_sub(self.local_generation_bumps)
             .max(1);
@@ -202,5 +213,10 @@ impl Toolkit {
         dynamic
             .catalog_generation
             .fetch_max(stored_gen, Ordering::AcqRel);
+        if target_rev_gen > 0 {
+            dynamic
+                .revocation_generation
+                .fetch_max(target_rev_gen, Ordering::AcqRel);
+        }
     }
 }

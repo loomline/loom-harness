@@ -22,8 +22,8 @@ pub use composite::{
 };
 pub use custom_points::current_custom_point_lease;
 pub use hook_guard::{
-    FilteredPointHook, validate_contribution_capabilities, validate_resource_capabilities,
-    wrap_contribution_hooks,
+    FilteredPointHook, FilteredPointMiddleware, validate_contribution_capabilities,
+    validate_resource_capabilities, wrap_contribution_hooks, wrap_contribution_middlewares,
 };
 pub use lease::{CallLeaseGuard, CallLeaseRegistry};
 pub use partitioned_adapter::PartitionedRuntimeAdapter;

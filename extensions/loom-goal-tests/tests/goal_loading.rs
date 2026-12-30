@@ -8,10 +8,11 @@ use loom_core::AgentEndReason;
 use loom_protocol::results::CommandKind;
 use serde_json::json;
 
-const EXPECTED_CAPABILITIES: [&str; 11] = [
+const EXPECTED_CAPABILITIES: [&str; 12] = [
     "turn:request",
     "session:read",
     "context:read",
+    "prompt:modify",
     "model:call",
     "state:write",
     "event:subscribe",

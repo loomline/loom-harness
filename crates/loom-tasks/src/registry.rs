@@ -14,16 +14,14 @@ use loom_core::{CancellationToken, ErrorKind, HookEvent, HookRegistry, LoomError
 use serde_json::json;
 use tokio::sync::Notify;
 
-use crate::backend::{
-    RunningTask, TaskBackend, TaskOutcome, TaskOutputSink, TaskSpawner, TokioTaskSpawner,
-};
+use crate::backend::{RunningTask, TaskBackend, TaskOutputSink, TaskSpawner, TokioTaskSpawner};
 use crate::buffer::{TaskOutputBuffer, TaskOutputRead};
 use crate::notifications::{TaskNotifications, TaskWakeInput};
 use crate::observers::{TaskObserverGuard, TaskObservers};
+use crate::supervisor::{supervise_task, terminal_summary};
 use crate::types::{
     TaskCancelReason, TaskClocks, TaskControlAction, TaskControlAuthorizer, TaskError, TaskId,
     TaskLimits, TaskOutputState, TaskRecord, TaskSnapshot, TaskSpec, TaskState, TaskSummary,
-    TaskTimeoutKind,
 };
 
 fn system_now_ms() -> u64 {
@@ -36,16 +34,17 @@ fn system_now_ms() -> u64 {
 
 type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-struct LiveTaskEntry {
+pub(crate) struct LiveTaskEntry {
     record: Mutex<TaskRecord>,
     buffer: Mutex<TaskOutputBuffer>,
     notify: Arc<Notify>,
     cancel: CancellationToken,
+    cancel_reason: Mutex<Option<TaskCancelReason>>,
     running: Mutex<Option<Arc<dyn RunningTask>>>,
     finalized: AtomicBool,
     finalization_complete: AtomicBool,
     origin_instant: Instant,
-    last_output_ms: AtomicU64,
+    pub(crate) last_output_ms: AtomicU64,
     last_progress_emit_ms: AtomicU64,
     completed_notify: Arc<Notify>,
 }
@@ -57,6 +56,7 @@ impl LiveTaskEntry {
             buffer: Mutex::new(TaskOutputBuffer::new(buffer_cap)),
             notify: Arc::new(Notify::new()),
             cancel,
+            cancel_reason: Mutex::new(None),
             running: Mutex::new(None),
             finalized: AtomicBool::new(false),
             finalization_complete: AtomicBool::new(false),
@@ -67,7 +67,23 @@ impl LiveTaskEntry {
         }
     }
 
-    fn elapsed_ms(&self) -> u64 {
+    /// Record the cancellation reason if none has been claimed yet, returning
+    /// `true` when this caller claimed the reason.
+    pub(crate) fn claim_cancel_reason(&self, reason: TaskCancelReason) -> bool {
+        let mut slot = self.cancel_reason.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(reason);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn cancel_reason(&self) -> Option<TaskCancelReason> {
+        *self.cancel_reason.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.origin_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
@@ -135,7 +151,7 @@ struct TaskRegistryInner {
     observers: TaskObservers,
     notifications: Option<TaskNotifications>,
     blob_store: Option<Arc<dyn BlobStore>>,
-    authorizer: Option<Arc<dyn TaskControlAuthorizer>>,
+    authorizer: Mutex<Option<Arc<dyn TaskControlAuthorizer>>>,
     clock: ClockFn,
     tasks: Mutex<HashMap<TaskId, Arc<LiveTaskEntry>>>,
 }
@@ -191,20 +207,7 @@ impl TaskRegistryInner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .snapshot_text();
-            let summary = match &record.state {
-                TaskState::Exited(exit) => exit.summary.clone(),
-                TaskState::Failed(err) => Some(err.message.clone()),
-                TaskState::Cancelled { reason } => Some(format!("cancelled: {}", reason.as_str())),
-                TaskState::TimedOut { kind } => Some(format!(
-                    "timed out ({})",
-                    match kind {
-                        TaskTimeoutKind::Idle => "idle",
-                        TaskTimeoutKind::Lifetime => "lifetime",
-                    }
-                )),
-                TaskState::Interrupted { reason } => Some(format!("interrupted: {reason}")),
-                TaskState::Queued | TaskState::Running => None,
-            };
+            let summary = terminal_summary(&record.state);
             let result = notifications
                 .deliver(
                     &record.session_id,
@@ -328,7 +331,12 @@ impl TaskRegistryInner {
             )
             .with_retryable(false));
         }
-        if let Some(authorizer) = &self.authorizer {
+        let authorizer = self
+            .authorizer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(authorizer) = authorizer {
             authorizer.authorize(caller_session_id, &record, action)?;
         }
         Ok(())
@@ -398,7 +406,7 @@ impl TaskRegistry {
                 observers: TaskObservers::new(),
                 notifications: None,
                 blob_store: None,
-                authorizer: None,
+                authorizer: Mutex::new(None),
                 clock: Arc::new(system_now_ms),
                 tasks: Mutex::new(HashMap::new()),
             }),
@@ -470,11 +478,18 @@ impl TaskRegistry {
         self
     }
 
-    pub fn with_authorizer(mut self, authorizer: Arc<dyn TaskControlAuthorizer>) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.authorizer = Some(authorizer);
-        }
+    pub fn with_authorizer(self, authorizer: Arc<dyn TaskControlAuthorizer>) -> Self {
+        self.set_authorizer(Some(authorizer));
         self
+    }
+
+    /// Replace or clear the post-spawn [`TaskControlAuthorizer`].
+    pub fn set_authorizer(&self, authorizer: Option<Arc<dyn TaskControlAuthorizer>>) {
+        *self
+            .inner
+            .authorizer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = authorizer;
     }
 
     pub fn with_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
@@ -853,14 +868,95 @@ impl TaskRegistry {
         })
     }
 
-    async fn stop_entry(&self, entry: &Arc<LiveTaskEntry>, reason: TaskCancelReason) {
+    async fn stop_entry(&self, entry: &Arc<LiveTaskEntry>, reason: TaskCancelReason) -> bool {
+        let claimed = entry.claim_cancel_reason(reason);
         entry.cancel.cancel();
         if let Some(running) = entry.get_running() {
             let _ = AssertUnwindSafe(running.stop()).catch_unwind().await;
         }
-        self.inner
+        let finalized = self
+            .inner
             .finalize_and_notify(entry, TaskState::Cancelled { reason })
             .await;
+        claimed || finalized
+    }
+
+    fn active_entries_for_session(&self, session_id: &str) -> Vec<Arc<LiveTaskEntry>> {
+        self.inner
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|entry| {
+                let record = entry.record.lock().unwrap_or_else(|e| e.into_inner());
+                record.session_id == session_id && !record.state.is_terminal()
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Cancel all active tasks belonging to `session_id` with
+    /// [`TaskCancelReason::BranchChanged`], awaiting backend stop, `TaskEnded`
+    /// hooks, and `TaskNotification` delivery. Returns the number of tasks
+    /// cancelled.
+    pub async fn cancel_branch(&self, session_id: &str) -> usize {
+        let entries = self.active_entries_for_session(session_id);
+        let mut cancelled = 0;
+        for entry in entries {
+            if self
+                .stop_entry(&entry, TaskCancelReason::BranchChanged)
+                .await
+            {
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
+    /// Synchronous counterpart to [`Self::cancel_branch`] for synchronous
+    /// session-switch hosts. Spawns async stop and notification delivery when a
+    /// Tokio runtime is active, otherwise finalizes synchronously.
+    pub fn cancel_branch_sync(&self, session_id: &str) -> usize {
+        let entries = self.active_entries_for_session(session_id);
+        let mut cancelled = 0;
+        for entry in entries {
+            let claimed = entry.claim_cancel_reason(TaskCancelReason::BranchChanged);
+            entry.cancel.cancel();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let inner = Arc::clone(&self.inner);
+                let entry_clone = Arc::clone(&entry);
+                handle.spawn(async move {
+                    if let Some(running) = entry_clone.get_running() {
+                        let _ = AssertUnwindSafe(running.stop()).catch_unwind().await;
+                    }
+                    inner
+                        .finalize_and_notify(
+                            &entry_clone,
+                            TaskState::Cancelled {
+                                reason: TaskCancelReason::BranchChanged,
+                            },
+                        )
+                        .await;
+                });
+                if claimed {
+                    cancelled += 1;
+                }
+            } else if let Some(record) = self.inner.finalize_sync(
+                &entry,
+                TaskState::Cancelled {
+                    reason: TaskCancelReason::BranchChanged,
+                },
+            ) {
+                entry.mark_finalization_complete();
+                self.inner.observers.emit_best_effort(HookEvent::TaskEnded {
+                    session_id: Some(record.session_id),
+                    task_id: record.id.to_string(),
+                    status: record.state.status_label().to_string(),
+                });
+                cancelled += 1;
+            }
+        }
+        cancelled
     }
 
     pub fn get(&self, session_id: &str, task_id: &str) -> Result<TaskRecord, LoomError> {
@@ -910,19 +1006,9 @@ impl TaskRegistry {
     /// Cancel all active tasks owned by `session_id` (synchronous fast path
     /// safe to call from `Drop` or session shutdown).
     pub fn shutdown_session(&self, session_id: &str) {
-        let entries: Vec<Arc<LiveTaskEntry>> = self
-            .inner
-            .tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter(|entry| {
-                let record = entry.record.lock().unwrap_or_else(|e| e.into_inner());
-                record.session_id == session_id && !record.state.is_terminal()
-            })
-            .cloned()
-            .collect();
+        let entries = self.active_entries_for_session(session_id);
         for entry in entries {
+            entry.claim_cancel_reason(TaskCancelReason::SessionShutdown);
             entry.cancel.cancel();
             if let Some(running) = entry.get_running()
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -981,63 +1067,5 @@ impl TaskRegistry {
             now_ms < finished.saturating_add(record.clocks.retention_ttl_ms)
         });
         before - tasks.len()
-    }
-}
-
-async fn supervise_task(
-    running: Arc<dyn RunningTask>,
-    entry: Arc<LiveTaskEntry>,
-    cancel: CancellationToken,
-    clocks: TaskClocks,
-) -> TaskState {
-    let wait_fut = running.wait();
-    tokio::pin!(wait_fut);
-
-    let lifetime_fut = async {
-        match clocks.max_lifetime_ms {
-            Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
-            None => std::future::pending::<()>().await,
-        }
-    };
-    tokio::pin!(lifetime_fut);
-
-    let idle_fut = async {
-        let Some(idle_ms) = clocks.idle_timeout_ms else {
-            return std::future::pending::<()>().await;
-        };
-        loop {
-            let last_ms = entry.last_output_ms.load(Ordering::Acquire);
-            let elapsed_ms = entry.elapsed_ms();
-            let idle_for = elapsed_ms.saturating_sub(last_ms);
-            if idle_for >= idle_ms {
-                return;
-            }
-            let sleep_for = idle_ms - idle_for;
-            tokio::time::sleep(Duration::from_millis(sleep_for.max(1))).await;
-        }
-    };
-    tokio::pin!(idle_fut);
-
-    tokio::select! {
-        result = &mut wait_fut => match result {
-            Ok(TaskOutcome::Exited(exit)) => TaskState::Exited(exit),
-            Ok(TaskOutcome::Failed(err)) => TaskState::Failed(err),
-            Ok(TaskOutcome::Cancelled(reason)) => TaskState::Cancelled { reason },
-            Err(err) => TaskState::Failed(TaskError::new(err.to_string()).with_code("wait_failed")),
-        },
-        _ = cancel.cancelled() => {
-            let _ = AssertUnwindSafe(running.stop()).catch_unwind().await;
-            TaskState::Cancelled { reason: TaskCancelReason::Requested }
-        }
-        _ = &mut idle_fut => {
-            cancel.cancel();
-            let _ = AssertUnwindSafe(running.stop()).catch_unwind().await;
-            TaskState::TimedOut { kind: TaskTimeoutKind::Idle }
-        }
-        _ = &mut lifetime_fut => {
-            cancel.cancel();
-            let _ = AssertUnwindSafe(running.stop()).catch_unwind().await;
-            TaskState::TimedOut { kind: TaskTimeoutKind::Lifetime }
-        }
     }
 }

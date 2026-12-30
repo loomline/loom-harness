@@ -9,6 +9,7 @@ pub mod app_client;
 pub mod backend;
 pub mod error;
 mod mapper;
+mod mapper_errors;
 pub mod protocol;
 pub mod server;
 pub mod wire;

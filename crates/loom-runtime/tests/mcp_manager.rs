@@ -799,7 +799,9 @@ for raw in sys.stdin:
         .clone();
     assert!(!untrusted.is_read_only());
     assert!(!untrusted.annotations().read_only_hint);
-    assert!(untrusted.annotations().idempotent_hint);
+    assert!(untrusted.annotations().destructive_hint);
+    assert!(!untrusted.annotations().idempotent_hint);
+    assert!(untrusted.annotations().open_world_hint);
 
     let trusted = manager
         .tools()

@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use loom_core::{HookDispatchKind, HookPoint, LoomError};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AdapterGeneration, AdapterPreview, COMPACTION_REGISTER,
-    CallLease, CapabilityGrant, ExtensionContribution, ExtensionContributionSet,
+    CONTEXT_READ, CallLease, CapabilityGrant, ExtensionContribution, ExtensionContributionSet,
     ExtensionLoadError, ExtensionLoadSpec, ExtensionOrigin, HookContribution, HostCapabilities,
     HostServiceRouter, MiddlewareKind, NamedMiddleware, PROMPT_MODIFY, ProviderContribution,
     ResourceContribution, RichCommandSpec, RpcMethodContribution, RuntimeAdapter,
@@ -130,6 +130,7 @@ pub(super) struct LoadedVmHandlers {
     static_prompt_sections: Vec<loom_ext::abi::PromptSectionContribution>,
     static_mcp_servers: Vec<loom_ext::abi::McpServerContribution>,
     static_custom_slots: Vec<(String, JsonValue)>,
+    allow_context_read: bool,
     allow_prompt_modify: bool,
 }
 
@@ -161,7 +162,11 @@ impl LoadedVmHandlers {
                     ));
                 }
                 RetainedItem::Hook(entry) => {
-                    let points = hook_points_for_kind(entry.kind, self.allow_prompt_modify);
+                    let points = hook_points_for_kind(
+                        entry.kind,
+                        self.allow_context_read,
+                        self.allow_prompt_modify,
+                    );
                     let registration = if let Some(point) = primary_hook_point(entry.kind) {
                         entry.registration.clone().with_point(point)
                     } else {
@@ -210,8 +215,10 @@ impl LoadedVmHandlers {
                     ));
                 }
                 RetainedItem::Middleware { id, callbacks } => {
-                    contribution.middlewares.push(NamedMiddleware::new(
+                    let points = callbacks.iter().map(|(point, _)| point.to_core());
+                    contribution.middlewares.push(NamedMiddleware::for_points(
                         id.clone(),
+                        points,
                         Arc::new(IsolatedMiddleware::new(
                             self.vm.clone(),
                             id.clone(),
@@ -400,6 +407,7 @@ impl LuaRuntimeAdapter {
         }
         let grant = CapabilityGrant::from_requirements(effective_tokens, &host_caps)
             .map_err(|e| ExtensionLoadError::new(&spec.id, RUNTIME_KIND, e.message))?;
+        let allow_context_read = grant.contains(CONTEXT_READ);
         let allow_prompt_modify = grant.contains(PROMPT_MODIFY);
 
         let (entry_path, script) = read_entry_source(spec)
@@ -594,6 +602,7 @@ impl LuaRuntimeAdapter {
             static_prompt_sections,
             static_mcp_servers,
             static_custom_slots,
+            allow_context_read,
             allow_prompt_modify,
         };
         let contribution = handlers.build_contribution(None);

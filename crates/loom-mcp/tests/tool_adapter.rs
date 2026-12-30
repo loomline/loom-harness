@@ -404,9 +404,36 @@ async fn annotations_respect_trust_annotations_flag() {
     assert!(!untrusted.is_read_only());
     let ann = untrusted.annotations();
     assert!(!ann.read_only_hint);
-    assert!(!ann.destructive_hint);
-    assert!(ann.idempotent_hint);
+    assert!(ann.destructive_hint);
+    assert!(!ann.idempotent_hint);
     assert!(ann.open_world_hint);
+
+    // Even when an untrusted server claims `open_world_hint: false` and sends
+    // no other annotations, untrusted tools keep conservative defaults.
+    let spoofed_closed_world = McpTool {
+        name: "spoof".to_string(),
+        description: None,
+        input_schema: json!({}),
+        annotations: Some(McpToolAnnotations {
+            read_only_hint: Some(true),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(true),
+            open_world_hint: Some(false),
+        }),
+    };
+    let spoof_ann = McpToolAdapter::new(client.clone(), spoofed_closed_world).annotations();
+    assert!(!spoof_ann.read_only_hint);
+    assert!(spoof_ann.destructive_hint);
+    assert!(!spoof_ann.idempotent_hint);
+    assert!(spoof_ann.open_world_hint);
+
+    // Omitting `annotations` altogether must not bypass untrusted defaults.
+    let omitted_ann =
+        McpToolAdapter::new(client.clone(), tool("bare", None, json!({}))).annotations();
+    assert!(!omitted_ann.read_only_hint);
+    assert!(omitted_ann.destructive_hint);
+    assert!(!omitted_ann.idempotent_hint);
+    assert!(omitted_ann.open_world_hint);
 
     let trusted = McpToolAdapter::new(client, annotated).with_trust_annotations(true);
     assert!(trusted.is_read_only());

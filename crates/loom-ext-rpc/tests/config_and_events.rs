@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, BusEnvelope, COMMAND_REGISTER, EVENT_SUBSCRIBE,
-    HOOK_REGISTER, LifecycleEvent, MIDDLEWARE_REGISTER, RuntimeAdapter, SessionStartReason,
-    TOOL_REGISTER,
+    ABI_API_VERSION, AbiExecutionScope, BusEnvelope, COMMAND_REGISTER, CONTEXT_READ,
+    EVENT_SUBSCRIBE, HOOK_REGISTER, LifecycleEvent, MIDDLEWARE_REGISTER, MODEL_REQUEST,
+    RuntimeAdapter, SessionStartReason, TOOL_INTERCEPT, TOOL_REGISTER,
 };
 use loom_ext_rpc::{RPC_PROTOCOL_VERSION, RpcRuntimeAdapter};
 use serde_json::{Value, json};
@@ -267,6 +267,9 @@ async fn missing_capability_for_advertised_contributions_fails_closed_and_reaps(
                 COMMAND_REGISTER,
                 HOOK_REGISTER,
                 MIDDLEWARE_REGISTER,
+                CONTEXT_READ,
+                TOOL_INTERCEPT,
+                MODEL_REQUEST,
             ][..],
             EVENT_SUBSCRIBE,
         ),

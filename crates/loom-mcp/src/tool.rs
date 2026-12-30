@@ -144,11 +144,23 @@ impl Tool for McpToolAdapter {
     }
 
     fn annotations(&self) -> ToolAnnotations {
+        if !self.trust_annotations {
+            // Untrusted servers must not spoof safety hints (`read_only_hint = true`,
+            // `destructive_hint = false`, `idempotent_hint = true`, or
+            // `open_world_hint = false`).
+            return ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: false,
+                open_world_hint: true,
+                ..ToolAnnotations::default()
+            };
+        }
         let Some(annotations) = &self.annotations else {
             return ToolAnnotations::default();
         };
         ToolAnnotations {
-            read_only_hint: self.trust_annotations && annotations.read_only_hint == Some(true),
+            read_only_hint: annotations.read_only_hint == Some(true),
             destructive_hint: annotations.destructive_hint.unwrap_or(false),
             idempotent_hint: annotations.idempotent_hint.unwrap_or(false),
             open_world_hint: annotations.open_world_hint.unwrap_or(false),

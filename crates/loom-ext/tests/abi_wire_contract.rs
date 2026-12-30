@@ -285,7 +285,7 @@ fn data_plane_capability_mapping_and_support_matrix_checks() {
     );
     assert_eq!(
         required_data_plane_capability(HookPoint::ContextInject),
-        Some(CONTEXT_READ)
+        Some(PROMPT_MODIFY)
     );
     assert_eq!(
         required_data_plane_capability(HookPoint::ModelConvert),
@@ -331,7 +331,10 @@ fn data_plane_capability_mapping_and_support_matrix_checks() {
         required_data_plane_capability(HookPoint::ToolLoadout),
         Some(TOOL_INTERCEPT)
     );
-    assert_eq!(required_data_plane_capability(HookPoint::TurnEnd), None);
+    assert_eq!(
+        required_data_plane_capability(HookPoint::TurnEnd),
+        Some(CONTEXT_READ)
+    );
     assert_eq!(required_data_plane_capability(HookPoint::RunStart), None);
 
     let full = RuntimeSupportMatrix::full();

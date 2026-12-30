@@ -724,6 +724,7 @@ pub(crate) fn commit_staged_into_ledger(
                 reason,
                 EpochSwitchReason::SystemPromptChanged
                     | EpochSwitchReason::ToolSchemaChanged
+                    | EpochSwitchReason::SecurityRevocation
                     | EpochSwitchReason::PrefixDiverged
             ) && !prev_prefix_bytes.is_empty()
             {

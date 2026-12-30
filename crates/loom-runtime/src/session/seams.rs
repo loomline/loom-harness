@@ -57,6 +57,37 @@ pub trait BackgroundInputHook: Send + Sync {
         Vec::new()
     }
 
+    /// Register or clear the callback invoked when host-owned background work
+    /// queues wake inputs for an idle session.
+    fn set_wake_notifier(&self, _notifier: Option<Arc<dyn Fn() + Send + Sync>>) {}
+
+    /// Bind the session's leased [`SessionStore`] so host-owned background
+    /// persistence writes under the active writer lease.
+    fn set_store(&self, _store: Arc<dyn SessionStore>) {}
+
+    /// Called after the active branch or session identity changes (leaf switch,
+    /// fork, or session switch) so hosts can cancel or retarget branch-scoped
+    /// background work.
+    ///
+    /// For leaf switches and forks, `new_head` is the new leaf entry id. When
+    /// switching away from `session_id` to another session, `new_head` is
+    /// `None`.
+    fn on_branch_changed(&self, _session_id: &str, _new_head: Option<&str>) {}
+
+    /// Produce durable entries reconciling host-owned background state during
+    /// [`RuntimeSession::resume_load`](super::RuntimeSession::resume_load).
+    ///
+    /// Never called during pure [`RuntimeSession::read_only`](super::RuntimeSession::read_only).
+    /// Returned entries are committed atomically under the session's active
+    /// writer lease.
+    fn on_resume(
+        &self,
+        _session_id: &str,
+        _session: &loom_session::Session,
+    ) -> Result<Vec<loom_session::EntryKind>, LoomError> {
+        Ok(Vec::new())
+    }
+
     /// Release host background resources during session shutdown.
     fn shutdown(&self) {}
 }

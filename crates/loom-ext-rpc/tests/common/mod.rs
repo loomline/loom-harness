@@ -10,9 +10,9 @@ use async_trait::async_trait;
 use loom_core::{CancellationToken, Tool, ToolContext, ToolResult, ToolUpdateSender};
 use loom_ext::abi::{
     ABI_API_VERSION, AbiExecutionScope, AbiManifest, AdapterGeneration, COMMAND_REGISTER,
-    CommandContext, EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER,
-    HostServiceRouter, MIDDLEWARE_REGISTER, RuntimeAdapter, ServiceCall, ServiceError,
-    TOOL_REGISTER,
+    CONTEXT_READ, CommandContext, EVENT_SUBSCRIBE, ExtensionLoadSpec, ExtensionOrigin,
+    HOOK_REGISTER, HostServiceRouter, MIDDLEWARE_REGISTER, MODEL_REQUEST, RuntimeAdapter,
+    ServiceCall, ServiceError, TOOL_INTERCEPT, TOOL_REGISTER,
 };
 use loom_ext_rpc::{RPC_RUNTIME_KIND, RpcRuntimeAdapter};
 use serde_json::{Value, json};
@@ -23,6 +23,9 @@ pub const STANDARD_CAPS: &[&str] = &[
     EVENT_SUBSCRIBE,
     HOOK_REGISTER,
     MIDDLEWARE_REGISTER,
+    CONTEXT_READ,
+    TOOL_INTERCEPT,
+    MODEL_REQUEST,
     "custom:echo",
 ];
 

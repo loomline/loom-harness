@@ -2,7 +2,7 @@
 
 [English](../background-tasks.md) | 中文
 
-> 配套设计记录：[2026-12-23-background-tasks.md](../../.agents/notes/proposed/architecture/2026-12-23-background-tasks.md)
+> 配套设计记录：[2026-12-23-background-tasks.md](../../.agents/notes/implemented/architecture/2026-12-23-background-tasks.md)
 >
 > 状态：拟议架构。本文定义目标契约，不代表这些 API 已经落地。横切契约、冲突裁决与交付阶段由[系统优化计划](system-optimization-plan.md)统筹。任务身份、血缘、控制、状态与服务遵循[执行上下文架构](execution-context.md)；持久提交与恢复遵循[会话持久化与恢复架构](session-persistence.md)；权限重审遵循[审批与权限架构](approval.md)；生命周期钩子点遵循[Hooks 架构](hooks.md)与[中间件架构](middleware.md)；通知投影遵循[上下文工程架构](context-engineering.md)与[子代理架构](subagent.md)；工具暴露遵循[工具、技能与 MCP 架构](tools-skills-mcp.md)。
 

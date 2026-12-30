@@ -213,6 +213,6 @@ flowchart TD
 | [扩展系统](extension-system.md) | 已实现（高级包生态与内建能力迁移已延后） | [2026-12-21-microkernel-extension-architecture-redesign.md](../../.agents/notes/implemented/architecture/2026-12-21-microkernel-extension-architecture-redesign.md) | Phase 2、4B、5 |
 | [审批与权限](approval.md) | 已实现（`AutoReviewer` 已延后） | [2026-12-23-approval-system.md](../../.agents/notes/proposed/architecture/2026-12-23-approval-system.md) | Phase 3、5、6 |
 | [模型与 Provider 层](model-provider.md) | 已实现（可选路由/回退 middleware 已延后） | [2026-12-23-model-provider-layer.md](../../.agents/notes/proposed/architecture/2026-12-23-model-provider-layer.md) | Phase 4A、6 |
-| [工具、技能与 MCP](tools-skills-mcp.md) | 已实现（MCP 2026-07-28 无状态修订版已延后） | [2026-12-23-tools-skills-mcp.md](../../.agents/notes/proposed/architecture/2026-12-23-tools-skills-mcp.md) | Phase 4B |
+| [工具、技能与 MCP](tools-skills-mcp.md) | 已实现（MCP 2026-07-28 无状态修订版已延后） | [2026-12-23-tools-skills-mcp.md](../../.agents/notes/implemented/architecture/2026-12-23-tools-skills-mcp.md) | Phase 4B |
 | [子 Agent 架构](subagent.md) | 已实现 | [2026-12-23-subagent-system.md](../../.agents/notes/implemented/architecture/2026-12-23-subagent-system.md) | Phase 5、6 |
-| [后台任务](background-tasks.md) | 已实现（可选 `loom-tasks` crate） | [2026-12-23-background-tasks.md](../../.agents/notes/proposed/architecture/2026-12-23-background-tasks.md) | Phase 5、6 |
+| [后台任务](background-tasks.md) | 已实现（可选 `loom-tasks` crate） | [2026-12-23-background-tasks.md](../../.agents/notes/implemented/architecture/2026-12-23-background-tasks.md) | Phase 5、6 |

@@ -12,9 +12,9 @@ use loom_core::{
     ToolContext, ToolResumeContext, canonical_arguments_digest,
 };
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiManifest, COMMAND_REGISTER, EVENT_SUBSCRIBE, ExtensionLoadSpec,
-    ExtensionOrigin, HOOK_REGISTER, HostServiceRouter, MIDDLEWARE_REGISTER, RuntimeAdapter,
-    ServiceCall, ServiceError, TOOL_REGISTER,
+    ABI_API_VERSION, AbiManifest, COMMAND_REGISTER, CONTEXT_READ, EVENT_SUBSCRIBE,
+    ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER, HostServiceRouter, MIDDLEWARE_REGISTER,
+    MODEL_REQUEST, RuntimeAdapter, ServiceCall, ServiceError, TOOL_INTERCEPT, TOOL_REGISTER,
 };
 use loom_ext_rpc::{RPC_RUNTIME_KIND, RpcRuntimeAdapter};
 use serde_json::{Value, json};
@@ -69,6 +69,9 @@ async fn rpc_tool_returns_structured_suspend_and_forwards_resume_context() {
                 EVENT_SUBSCRIBE.to_string(),
                 HOOK_REGISTER.to_string(),
                 MIDDLEWARE_REGISTER.to_string(),
+                CONTEXT_READ.to_string(),
+                TOOL_INTERCEPT.to_string(),
+                MODEL_REQUEST.to_string(),
             ],
             optional_requires: Vec::new(),
             depends_on: Vec::new(),
@@ -84,6 +87,9 @@ async fn rpc_tool_returns_structured_suspend_and_forwards_resume_context() {
             EVENT_SUBSCRIBE.to_string(),
             HOOK_REGISTER.to_string(),
             MIDDLEWARE_REGISTER.to_string(),
+            CONTEXT_READ.to_string(),
+            TOOL_INTERCEPT.to_string(),
+            MODEL_REQUEST.to_string(),
         ])),
     };
 
@@ -94,6 +100,9 @@ async fn rpc_tool_returns_structured_suspend_and_forwards_resume_context() {
         EVENT_SUBSCRIBE.to_string(),
         HOOK_REGISTER.to_string(),
         MIDDLEWARE_REGISTER.to_string(),
+        CONTEXT_READ.to_string(),
+        TOOL_INTERCEPT.to_string(),
+        MODEL_REQUEST.to_string(),
     ]);
     let router: Arc<dyn HostServiceRouter> = Arc::new(NoopRouter);
     let loaded_gen = adapter

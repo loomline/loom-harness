@@ -9,7 +9,7 @@ use loom_coding_agent::host::{CodingHostAssembly, CodingHostOptions};
 use loom_coding_agent::session::SessionOptions;
 use loom_core::{
     CancellationToken, CompactionNext, ContentBlock, ErrorKind, Hook, HookEvent, HookPoint,
-    LoomError, Message, Middleware, ModelEvent,
+    LoomError, Message, Middleware, MiddlewarePoint, ModelEvent,
 };
 use loom_ext::abi::{
     AbiManifest, CONTEXT_READ, ExtensionContribution, ExtensionLoadSpec, ExtensionOrigin,
@@ -147,8 +147,9 @@ impl NativeExtension for CompactionExt {
             loom_core::HookRegistration::new(format!("{}:hook", self.id)),
             [HookPoint::CompactSummary, HookPoint::CompactAfter],
         ));
-        contribution.middlewares.push(NamedMiddleware::new(
+        contribution.middlewares.push(NamedMiddleware::for_points(
             format!("{}:mw", self.id),
+            [MiddlewarePoint::Compaction],
             Arc::clone(&self.middleware),
         ));
         Ok(contribution)

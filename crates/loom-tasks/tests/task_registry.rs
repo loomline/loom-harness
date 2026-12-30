@@ -778,3 +778,200 @@ async fn shutdown_session_clears_pending_wake_inputs() {
     assert_eq!(registry.pending_wake_count(&session_id), 0);
     assert!(registry.take_wake_inputs(&session_id).is_empty());
 }
+
+#[tokio::test]
+async fn cancel_branch_cancels_only_target_session_with_branch_changed_and_notifies() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let s1 = store.create().unwrap().id;
+    let s2 = store.create().unwrap().id;
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut hooks = HookRegistry::new();
+    hooks.add(Arc::new(RecordingHook {
+        events: Arc::clone(&events),
+    }));
+
+    let notifications = TaskNotifications::new(Arc::clone(&store));
+    let backend = Arc::new(ClosureBackend::new(|spec, _cancel, output| {
+        let handle = ScriptedTaskHandle::new(output, false);
+        if spec.label == "already-done" {
+            handle.finish(TaskOutcome::Exited(TaskExit::code(0)));
+        }
+        Box::pin(async move { Ok(Box::new(handle) as Box<dyn RunningTask>) })
+    }));
+    let registry = TaskRegistry::new(backend)
+        .with_hooks(hooks)
+        .with_notifications(notifications)
+        .with_clocks(TaskClocks {
+            spawn_yield_ms: 50,
+            default_wait_ms: 50,
+            ..TaskClocks::default()
+        });
+
+    registry
+        .spawn(spec_for(&s1, "t-s1-done", "already-done"))
+        .await
+        .unwrap();
+    registry
+        .spawn(spec_for(&s1, "t-s1-live", "live"))
+        .await
+        .unwrap();
+    registry
+        .spawn(spec_for(&s2, "t-s2-live", "live"))
+        .await
+        .unwrap();
+
+    let cancelled = registry.cancel_branch(&s1).await;
+    assert_eq!(cancelled, 1);
+
+    let s1_live = registry.get(&s1, "t-s1-live").unwrap();
+    assert_eq!(
+        s1_live.state,
+        TaskState::Cancelled {
+            reason: TaskCancelReason::BranchChanged
+        }
+    );
+    assert!(s1_live.notified);
+
+    let s1_done = registry.get(&s1, "t-s1-done").unwrap();
+    assert_eq!(s1_done.state, TaskState::Exited(TaskExit::code(0)));
+
+    let s2_live = registry.get(&s2, "t-s2-live").unwrap();
+    assert_eq!(s2_live.state, TaskState::Running);
+
+    let seen = events.lock().unwrap().clone();
+    assert!(
+        seen.iter().any(|e| e == "ended:t-s1-live:cancelled"),
+        "{seen:?}"
+    );
+
+    let loaded_s1 = store.load(&s1).unwrap();
+    let branch_notice = loaded_s1
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::TaskNotification {
+                task_id,
+                kind,
+                summary,
+                ..
+            } if task_id == "t-s1-live" => Some((kind.clone(), summary.clone())),
+            _ => None,
+        });
+    let (kind, summary) = branch_notice.expect("persisted branch cancel notification");
+    assert!(kind.ends_with(":cancelled"), "{kind}");
+    assert_eq!(summary.as_deref(), Some("cancelled: branch_changed"));
+
+    assert_eq!(registry.cancel_branch(&s1).await, 0);
+    registry.shutdown().await;
+}
+
+#[tokio::test]
+async fn set_authorizer_replaces_authorizer_after_construction() {
+    let backend = Arc::new(ClosureBackend::new(|_spec, _cancel, output| {
+        let handle = ScriptedTaskHandle::new(output, true);
+        Box::pin(async move { Ok(Box::new(handle) as Box<dyn RunningTask>) })
+    }));
+    let registry = TaskRegistry::new(backend).with_clocks(TaskClocks {
+        spawn_yield_ms: 0,
+        ..TaskClocks::default()
+    });
+    registry
+        .spawn(spec_for("s1", "t-swap", "swap"))
+        .await
+        .unwrap();
+
+    registry.send_input("s1", "t-swap", b"before").unwrap();
+    registry.set_authorizer(Some(Arc::new(DenyInputAuthorizer)));
+    let denied = registry.send_input("s1", "t-swap", b"after").unwrap_err();
+    assert_eq!(denied.kind, ErrorKind::Permission);
+
+    registry.set_authorizer(None);
+    registry.send_input("s1", "t-swap", b"cleared").unwrap();
+    registry.shutdown().await;
+}
+
+#[test]
+fn reconcile_orphan_running_task_entries_is_pure_and_idempotent() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let session_id = store.create().unwrap().id;
+    let record = TaskRecord {
+        id: TaskId::new("t-pure"),
+        session_id: session_id.clone(),
+        branch_id: None,
+        execution: None,
+        origin_call_id: None,
+        kind: loom_tasks::TaskKind::new("job"),
+        label: "pure".to_string(),
+        metadata: Default::default(),
+        state: TaskState::Queued,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        finished_at_ms: None,
+        clocks: TaskClocks::default(),
+        output: Default::default(),
+        authority: LaunchAuthorityDescriptor::new(&session_id, "job", "d", 1),
+        interactive: false,
+        notified: false,
+    };
+    persist_task_record(store.as_ref(), &session_id, &record).unwrap();
+
+    let before = store.load(&session_id).unwrap();
+    let (ids, entries) = loom_tasks::reconcile_orphan_running_task_entries(&before).unwrap();
+    assert_eq!(ids, vec![TaskId::new("t-pure")]);
+    assert_eq!(entries.len(), 1);
+    // Pure helper performs zero store writes.
+    assert_eq!(
+        store.load(&session_id).unwrap().entries.len(),
+        before.entries.len()
+    );
+
+    for entry in entries {
+        store.append(&session_id, entry).unwrap();
+    }
+    let after = store.load(&session_id).unwrap();
+    let (ids2, entries2) = loom_tasks::reconcile_orphan_running_task_entries(&after).unwrap();
+    assert!(ids2.is_empty());
+    assert!(entries2.is_empty());
+}
+
+#[tokio::test]
+async fn cancel_branch_sync_cancels_active_tasks_with_branch_changed() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let s1 = store.create().unwrap().id;
+    let notifications = TaskNotifications::new(Arc::clone(&store));
+    let backend = Arc::new(ClosureBackend::new(|_spec, _cancel, output| {
+        let handle = ScriptedTaskHandle::new(output, false);
+        Box::pin(async move { Ok(Box::new(handle) as Box<dyn RunningTask>) })
+    }));
+    let registry = TaskRegistry::new(backend)
+        .with_notifications(notifications)
+        .with_clocks(TaskClocks {
+            spawn_yield_ms: 0,
+            ..TaskClocks::default()
+        });
+    registry
+        .spawn(spec_for(&s1, "t-sync-cancel", "sync"))
+        .await
+        .unwrap();
+
+    assert_eq!(registry.cancel_branch_sync(&s1), 1);
+    for _ in 0..50 {
+        if registry
+            .get(&s1, "t-sync-cancel")
+            .unwrap()
+            .state
+            .is_terminal()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        registry.get(&s1, "t-sync-cancel").unwrap().state,
+        TaskState::Cancelled {
+            reason: TaskCancelReason::BranchChanged
+        }
+    );
+    assert_eq!(registry.active_count(&s1), 0);
+}

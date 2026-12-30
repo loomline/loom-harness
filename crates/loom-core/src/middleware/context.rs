@@ -14,7 +14,7 @@ use crate::provider::ModelRequest;
 use super::next::BoxFuture;
 
 /// Closed catalog of middleware around-points.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MiddlewarePoint {
     ModelCall,

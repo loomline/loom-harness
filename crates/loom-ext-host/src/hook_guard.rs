@@ -6,17 +6,20 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentInput, ContextItem, ContextTransform, Hook, HookDispatchTarget, HookEvent, HookPoint,
-    InputClaimed, LoomError, Message, ModelRequest, ModelSelectionAction, ModelSelectionContext,
-    PromptSection, ProviderHeaderContext, RequestContext, ToolCallPayload, ToolGate, ToolLoadout,
-    ToolResult, ToolResultAction, TurnEndAction, Verdict,
+    AgentInput, CompactionNext, ContextItem, ContextTransform, Hook, HookDispatchTarget, HookEvent,
+    HookPoint, InputClaimed, LoomError, Message, Middleware, MiddlewarePoint, ModelCallNext,
+    ModelRequest, ModelSelectionAction, ModelSelectionContext, ModelStream, PromptSection,
+    ProviderHeaderContext, RequestContext, StreamMode, SystemPrompt, SystemPromptNext,
+    ToolCallContext, ToolCallNext, ToolCallPayload, ToolGate, ToolLoadout, ToolResult,
+    ToolResultAction, TurnEndAction, Verdict,
 };
 use loom_ext::abi::{
     COMMAND_REGISTER, COMPACTION_REGISTER, ExtensionContribution, ExtensionLoadError,
     HOOK_REGISTER, INPUT_ADMIT, MCP_REGISTER, MIDDLEWARE_REGISTER, PROMPT_MODIFY,
     PROVIDER_REGISTER, RESOURCE_REGISTER, ResourceKind, RuntimeSupportMatrix, SKILL_REGISTER,
     SUBAGENT_REGISTER, TEMPLATE_REGISTER, THEME_REGISTER, TOOL_REGISTER,
-    required_data_plane_capability, validate_tool_read_only_consistency,
+    required_data_plane_capability, required_middleware_capability,
+    validate_tool_read_only_consistency,
 };
 
 /// Decorator that forwards only [`HookPoint`] methods explicitly declared by
@@ -231,6 +234,93 @@ impl Hook for FilteredPointHook {
     }
 }
 
+/// Decorator that forwards only [`MiddlewarePoint`] methods explicitly
+/// declared on a [`loom_ext::abi::NamedMiddleware`].
+///
+/// Undeclared points pass straight through to `next` so an extension can
+/// never execute middleware code outside its checked data-plane capabilities.
+pub struct FilteredPointMiddleware {
+    inner: Arc<dyn Middleware>,
+    points: BTreeSet<MiddlewarePoint>,
+}
+
+impl FilteredPointMiddleware {
+    pub fn new(inner: Arc<dyn Middleware>, points: BTreeSet<MiddlewarePoint>) -> Self {
+        Self { inner, points }
+    }
+
+    pub fn points(&self) -> &BTreeSet<MiddlewarePoint> {
+        &self.points
+    }
+
+    fn allows(&self, point: MiddlewarePoint) -> bool {
+        self.points.contains(&point)
+    }
+}
+
+#[async_trait]
+impl Middleware for FilteredPointMiddleware {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn stream_mode(&self) -> StreamMode {
+        if self.allows(MiddlewarePoint::ModelCall) {
+            self.inner.stream_mode()
+        } else {
+            StreamMode::Passthrough
+        }
+    }
+
+    fn max_next_calls(&self, point: MiddlewarePoint) -> Option<u32> {
+        if self.allows(point) {
+            self.inner.max_next_calls(point)
+        } else {
+            Some(1)
+        }
+    }
+
+    fn allows_retry_attempt_increment(&self) -> bool {
+        self.allows(MiddlewarePoint::ModelCall) && self.inner.allows_retry_attempt_increment()
+    }
+
+    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+        if !self.allows(MiddlewarePoint::ModelCall) {
+            return next(request).await;
+        }
+        self.inner.model_call(request, next).await
+    }
+
+    async fn tool_call(&self, call: ToolCallContext, next: ToolCallNext) -> ToolResult {
+        if !self.allows(MiddlewarePoint::ToolCall) {
+            return next(call).await;
+        }
+        self.inner.tool_call(call, next).await
+    }
+
+    async fn compaction(
+        &self,
+        messages: Vec<Message>,
+        next: CompactionNext,
+    ) -> Result<String, LoomError> {
+        if !self.allows(MiddlewarePoint::Compaction) {
+            return next(messages).await;
+        }
+        self.inner.compaction(messages, next).await
+    }
+
+    async fn system_prompt(
+        &self,
+        prompt: SystemPrompt,
+        next: SystemPromptNext,
+    ) -> Result<SystemPrompt, LoomError> {
+        if !self.allows(MiddlewarePoint::SystemPrompt) {
+            return next(prompt).await;
+        }
+        self.inner.system_prompt(prompt, next).await
+    }
+}
+
 /// Wraps every contributed hook in a [`FilteredPointHook`] enforcing its
 /// declared [`HookPoint`] set and [`HookDispatchTarget`] at runtime.
 pub fn wrap_contribution_hooks(entry: &mut ExtensionContribution) {
@@ -239,6 +329,16 @@ pub fn wrap_contribution_hooks(entry: &mut ExtensionContribution) {
         let points = hook.points.clone();
         let target = hook.registration.target;
         hook.hook = Arc::new(FilteredPointHook::with_target(inner, points, target));
+    }
+}
+
+/// Wraps every contributed middleware in a [`FilteredPointMiddleware`]
+/// enforcing its declared [`MiddlewarePoint`] set at runtime.
+pub fn wrap_contribution_middlewares(entry: &mut ExtensionContribution) {
+    for middleware in &mut entry.middlewares {
+        let inner = Arc::clone(&middleware.middleware);
+        let points = middleware.points.clone();
+        middleware.middleware = Arc::new(FilteredPointMiddleware::new(inner, points));
     }
 }
 
@@ -334,6 +434,32 @@ pub fn validate_contribution_capabilities(
             runtime_kind,
             format!("middleware registration requires capability `{MIDDLEWARE_REGISTER}`"),
         ));
+    }
+    for middleware in &contribution.middlewares {
+        if middleware.points.is_empty() {
+            return Err(ExtensionLoadError::new(
+                extension_id,
+                runtime_kind,
+                format!(
+                    "middleware `{}` must declare at least one middleware point",
+                    middleware.id
+                ),
+            ));
+        }
+        for &point in &middleware.points {
+            let cap = required_middleware_capability(point);
+            if !grants.contains(cap) {
+                return Err(ExtensionLoadError::new(
+                    extension_id,
+                    runtime_kind,
+                    format!(
+                        "middleware `{}` point `{}` requires capability `{cap}`",
+                        middleware.id,
+                        point.as_str()
+                    ),
+                ));
+            }
+        }
     }
     if !contribution.commands.is_empty() && !grants.contains(COMMAND_REGISTER) {
         return Err(ExtensionLoadError::new(

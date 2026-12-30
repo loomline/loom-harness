@@ -11,9 +11,10 @@ use loom_core::{
     ToolResult, ToolResultAction, ToolSpec, TurnControl, Verdict,
 };
 use loom_ext::abi::{
-    ABI_API_VERSION, AbiExecutionScope, AbiManifest, COMMAND_REGISTER, CallLease, CommandContext,
-    ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER, HostServiceRouter, MIDDLEWARE_REGISTER,
-    RuntimeAdapter, ServiceCall, ServiceError, TOOL_REGISTER,
+    ABI_API_VERSION, AbiExecutionScope, AbiManifest, COMMAND_REGISTER, CONTEXT_READ, CallLease,
+    CommandContext, ExtensionLoadSpec, ExtensionOrigin, HOOK_REGISTER, HostServiceRouter,
+    MIDDLEWARE_REGISTER, MODEL_REQUEST, RuntimeAdapter, ServiceCall, ServiceError, TOOL_INTERCEPT,
+    TOOL_REGISTER,
 };
 use loom_ext_rpc::{RPC_RUNTIME_KIND, RpcRuntimeAdapter};
 use serde_json::{Value, json};
@@ -23,6 +24,9 @@ const CAPS: &[&str] = &[
     COMMAND_REGISTER,
     HOOK_REGISTER,
     MIDDLEWARE_REGISTER,
+    CONTEXT_READ,
+    TOOL_INTERCEPT,
+    MODEL_REQUEST,
     "echo:use",
 ];
 

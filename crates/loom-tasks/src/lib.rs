@@ -12,6 +12,7 @@ pub mod notifications;
 pub mod observers;
 pub mod reconciliation;
 pub mod registry;
+mod supervisor;
 pub mod tools;
 pub mod types;
 
@@ -25,7 +26,8 @@ pub use buffer::{
 pub use notifications::{TaskNotifications, TaskWakeInput};
 pub use observers::TaskObserverGuard;
 pub use reconciliation::{
-    TASK_RECORD_METADATA_NAMESPACE, persist_task_record, reconcile_orphan_running_tasks,
+    TASK_RECORD_METADATA_NAMESPACE, persist_task_record, reconcile_orphan_running_task_entries,
+    reconcile_orphan_running_tasks,
 };
 pub use registry::{MAX_TASK_READ_WAIT_MS, TaskRegistry};
 pub use tools::{
